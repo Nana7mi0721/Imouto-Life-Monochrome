@@ -72,6 +72,11 @@ tools/package/release-data.manifest
 | png-only + sparse | 97,166,496 B | -3.58% | 3,606,576 B | PNG 无损 |
 | png-only，无 sparse | 97,735,056 B | -3.01% | 3,038,016 B | PNG 无损 |
 
+`release-dist` 的 `media-pack` 重打 exact 档得到相同的
+82,949,312 B 与相同 SHA-256
+`8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`，
+因此上述大小不是 debug 二进制差异。
+
 图像目录子集（不含音频）的对照：
 
 | 方案 | 图像 pack | 相对基线 |
