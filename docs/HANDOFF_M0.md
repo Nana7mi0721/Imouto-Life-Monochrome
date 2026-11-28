@@ -263,6 +263,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-28）
 
+* **2026-11-28 提交规则改为每轮自主提交推送**：`AGENTS.md` §5 规定
+  Lead 在该轮适用验证通过后自行 `git add`、commit 并
+  `push origin master`，不再逐次等待确认；仍不得夹带用户已有且与
+  本轮无关的改动，子代理不自行 commit/push。推送失败时保留提交并
+  报告具体错误。
+
 * **2026-11-28 `37955f8` 全量审计核实与整改（未重打包）**：核实
   `full_audit_refactor_and_perf_report_37955f8.md`，修复 Godot
   四项三端缺陷（重复行动力条、模态 60 Hz 重绘、后台音频、音频 FIFO）、

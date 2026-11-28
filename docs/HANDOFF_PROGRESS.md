@@ -2712,3 +2712,11 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `ce249_probe.txt`；保留 `work/Data`、`work/out/dist/0.1.2` 与
     `work/out/package-logs/`。清理后 `du -sh .` = **5.9 GB**
     （`target` 5.6 GB，其中 debug 4.7 GB；`work` 226 MB）。
+
+* **2026-11-28 提交规则更新**：
+  * `AGENTS.md` §5 将 Lead 的提交约定从“自主提交、默认不 push”
+    改为“每轮适用验证通过后自主 commit 并 push origin master”；
+    仍禁止夹带用户已有且与本轮无关的改动，子代理不自行 commit/push，
+    push 失败时保留提交并报告具体错误。
+  * 本次仅改流程文档；`godot/project.godot` 的既有未提交改动继续保留，
+    不纳入本轮提交。

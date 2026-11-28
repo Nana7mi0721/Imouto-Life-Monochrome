@@ -48,7 +48,7 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 - 仓库是 Cargo workspace，9 个 crate：wolf-format / wolf-save / wolf-vm / wolf-render / wolf-audio / wolf-game / wolf-cli / wolf-launcher / wolf-gdext。Godot 前端代码在 `godot/`（GDScript + 工程文件），不是 Cargo crate。
 - 不新增外部依赖，除非有充分理由并先问 lead。`wolf-gdext` 的 `godot`（gdext）依赖是 Godot 迁移的既定选择，版本锁定 0.5.5 + `api-4-7`。
-- **Lead 每轮改动完成后自主提交**：该轮适用的验证通过后，Lead 直接 `git add` 本轮相关文件并提交，不再等待用户逐次确认。子代理仍只汇报、不自行 commit。提交前检查 `git status`，只纳入本轮相关文件；工作区里用户已有且不属于本轮的改动不要擅自带上。提交信息使用仓库本地维护者身份；默认不 push，除非用户明确要求。
+- **Lead 每轮改动完成后自主提交并推送**：该轮适用的验证通过后，Lead 直接 `git add` 本轮相关文件，完成 commit 后执行 `git -c http.proxy= -c https.proxy= push origin master`，不再等待用户逐次确认。子代理仍只汇报、不自行 commit/push。提交前检查 `git status`，只纳入本轮相关文件；工作区里用户已有且不属于本轮的改动不要擅自带上。提交信息使用仓库本地维护者身份。推送失败时保留提交并报告具体错误，不静默跳过。
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
 - push：全局 http.proxy 是死代理，必须 `git -c http.proxy= -c https.proxy= push origin master`。
 - 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、prt sc/、docs/相关链接.txt。
