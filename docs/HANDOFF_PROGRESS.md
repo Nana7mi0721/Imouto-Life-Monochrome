@@ -2672,3 +2672,43 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.2`），
     上传九包与根 `SHA256SUMS.txt`；API 返回的资产大小和 SHA-256 校验
     全部与本地一致。`v0.1.0` 仍保持 latest 正式版。
+
+* **2026-11-28 `37955f8` 全量审计核实与整改**：
+  * 逐项核实 `docs/reviews/full_audit_refactor_and_perf_report_37955f8.md`：
+    `BUG-N1..N5` 全部属实并修复；`BUG-N6` 的 `v90/v91/v92` 部分与
+    `CE279` 既有语义冲突，否决；计时器组按“整组归零才擦”保守落地。
+    详细结论见 `docs/reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md`。
+  * Godot（`GameView.gd`）：混合 blend 路径移除重复 `ap`；模态窗首帧后
+    停止 60 Hz 基础层重绘；后台暂停/恢复 BGM/BGS 用 `stream_paused`；
+    音频缓存升级为真 LRU（短 SE 优先保留、64 条上限）；冻结帧在
+    高 DPI 下先缩放到 1024x576。`godot/tests/smoke.gd` 同步新的
+    overlay/ap 批处理契约。
+  * Rust：`GameHost::key_code` / `key_code_auto` 先短路键盘/`125`
+    自动键，不再无谓消费同帧鼠标位；新增
+    `crates/wolf-game/tests/audit_37955f8_runtime.rs` 4 条回归。
+    `raid_cleanup` 新增 `v155/v160/v170/v178` 整组归零时即时擦
+    `510..=511`（依据 `CE249` pc1954 单独清 `v155`、pc3097/3232 先擦；
+    `v90/v91/v92` 仍不即时擦，保留 `m22` 反向回归）。
+  * 清理 11 处过时注释（`tenths UI`、`previous port`、陈旧 TODO、
+    `BUG-17` 裸编号等）；`AGENTS.md` 增加“仅保留约束型注释”的约定。
+  * GDExtension：诊断数组按 `(len, counts_sum)` 签名缓存，静止帧不再
+    每帧执行 20 次 `format!`/`GString` 分配；packet 仍每帧返回完整数组。
+  * 新增 `tools/package_tui.py` + `tools/package_tui.bat` +
+    `docs/release/PACKAGE_TUI.md`，仿姊妹作提供交互菜单与
+    `--profile` CLI，统一包装现有打包脚本并做产物/校验和检查。
+  * 验证：`cargo fmt --all -- --check`、整仓 Clippy、
+    `WOLF_DATA_ROOT="$PWD/work/__no_data__" cargo test -q --workspace` 通过；
+    实数据 `audit_37955f8_runtime` 4/4、`m16_parallel_input` 5/5、
+    `m22_raid_cleanup` 14/14、`m28` 3/3、`m19_picture_motion` 14/14、
+    `m19_balloon_ui` 1/1；`verify` PASS 64/1、`verify --wolf`
+    PASS 72/1361；Godot 4.7.2 smoke exit 0，P0 `pictures=4 sprites=4`；
+    实际 CLI 打包 `0.1.2`（3 文件 + 3 checksum）全过。
+  * 已知边界：本机 `work/Data` 存在时直接跑整套 workspace 仍会命中
+    `m17_ui_regressions` 的既有夹具失败（22/23，`adac9c3` 基线已记录）。
+    `Opt-1/3/4` 与 `game.rs`/`GameView.gd`/`exec.rs` 大型拆分留待
+    专项性能/重构里程碑；`godot/project.godot` 的未提交改动是本次
+    开始前已有内容，未触碰。
+  * 清理：删除 `target/release`、`target/debug/incremental` 与临时
+    `ce249_probe.txt`；保留 `work/Data`、`work/out/dist/0.1.2` 与
+    `work/out/package-logs/`。清理后 `du -sh .` = **5.9 GB**
+    （`target` 5.6 GB，其中 debug 4.7 GB；`work` 226 MB）。

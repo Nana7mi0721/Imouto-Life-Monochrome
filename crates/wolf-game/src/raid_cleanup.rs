@@ -21,6 +21,11 @@
 //!   but that branch forgets `v155/v160` and the `510..=511` timer band until
 //!   the event returns to the bedroom. Catching `v154`'s falling edge closes
 //!   the timer events and erases the band on the next frame.
+//! * **Timer gate** - `CE 249` also clears `v155` alone at pc1954 on a stage
+//!   transition. If `CE 274` is parked in a wait at that moment, the scheduler
+//!   stops it before it can run its own erase. The shared `510..=511` band is
+//!   therefore erased when the whole timer group (`v155/v160/v170/v178`)
+//!   reaches zero, never while a sibling timer is still running.
 //! * **Scene exit** - the fallback closes every meter and erases all three
 //!   bands when `CE 249/256/259/295/298` or the deep-night interface ends.
 //!
@@ -66,6 +71,11 @@ pub const RAID_BANDS: &[(i32, i32)] = &[(500, 503), (510, 511), (520, 521)];
 pub const RAID_GATE_VARS: &[usize] = &[90, 91, 92, 154, 155, 160, 170, 178];
 
 const BIT_V154: u8 = 1 << 3;
+const BIT_V155: u8 = 1 << 4;
+const BIT_V160: u8 = 1 << 5;
+const BIT_V170: u8 = 1 << 6;
+const BIT_V178: u8 = 1 << 7;
+const TIMER_GATE_MASK: u8 = BIT_V155 | BIT_V160 | BIT_V170 | BIT_V178;
 
 /// Whether a scene that owns the HUD meters is alive right now.
 #[must_use]
@@ -132,6 +142,14 @@ pub fn sync_raid_hud(game: &mut Game) -> bool {
         changed |= erase_if_present(game, 500, 502);
         changed |= erase_if_present(game, 510, 511);
         changed |= erase_if_present(game, 520, 521);
+    }
+
+    // `CE 273/274/294/299` erase `510..=511` on their natural endings, but an
+    // external clear (for example `CE 249` pc1954 clearing `v155`) can stop one
+    // of them while it is parked in a wait. Wait for the whole timer group to
+    // reach zero so a still-running sibling bar is not blanked for a frame.
+    if dropped & TIMER_GATE_MASK != 0 && current_mask & TIMER_GATE_MASK == 0 {
+        changed |= erase_if_present(game, 510, 511);
     }
 
     // Fallback layer: the scene itself ends.

@@ -473,10 +473,15 @@ var bgm_player: AudioStreamPlayer
 var bgs_player: AudioStreamPlayer
 var se_players: Array[AudioStreamPlayer] = []
 var audio_cache: Dictionary = {}
-## Insertion order for [member audio_cache]. The cache is capped at 64 streams,
-## enough for the current scene plus recent voices; the oldest entry that no player
-## still references is dropped first.
+## LRU order for [member audio_cache]. The cache is capped at 64 streams; a hit
+## moves its path to the back, and eviction prefers entries that are not still
+## assigned to a player.
 const AUDIO_CACHE_LIMIT := 64
+## Decoded payload size per cache path. Short SE voices bypass the normal LRU
+## eviction order while a larger candidate exists, because re-decoding
+## `[SE]Cursor`/`[SE]Enter` on the main thread is a visible frame spike.
+const AUDIO_SHORT_SE_BYTES := 64 * 1024
+var audio_cache_sizes: Dictionary = {}
 var audio_cache_order: Array[String] = []
 var bgm_tween: Tween
 var bgs_tween: Tween
@@ -604,6 +609,12 @@ var _pending_click := Vector2i(-1, -1)
 ## still-held click that dismissed the modal into a fresh click on the screen
 ## underneath it.
 var _modal_release_guard := false
+## The modal branch hides the runtime-painted pointer and redraws the base once.
+## Further idle modal frames must not repaint the whole scene at 60 Hz.
+var _modal_cursor_hidden := false
+## Set when the OS reports the application going to the background. The audio
+## players are only resumed when this flag says we paused them.
+var _app_audio_paused := false
 ## The slot the daily auto-save writes to, 0 when it is off.
 var _auto_save_slot := 0
 var _modal_layer: _ModalLayer
@@ -934,14 +945,18 @@ func _physics_process(_delta: float) -> void:
 	if modal_open:
 		# The dialog owns the screen: do not advance WOLF's clock or its
 		# animations behind it. Keep the last rendered packet, but hide the
-		# runtime-painted pointer so only the system arrow is visible.
+		# runtime-painted pointer so only the system arrow is visible. The
+		# runtime state is frozen while the modal is up, so this filter and the
+		# full-scene redraw are only needed on the first modal frame.
 		mouse_latch = 0
 		wheel_notches = 0
-		var held_sprites: Array = packet.get("sprites", [])
-		if not held_sprites.is_empty():
-			packet["sprites"] = _without_runtime_cursor(held_sprites)
-		_update_mouse_cursor(packet.get("sprites", []))
-		queue_redraw()
+		if not _modal_cursor_hidden:
+			_modal_cursor_hidden = true
+			var held_sprites: Array = packet.get("sprites", [])
+			if not held_sprites.is_empty():
+				packet["sprites"] = _without_runtime_cursor(held_sprites)
+			_update_mouse_cursor(packet.get("sprites", []))
+			queue_redraw()
 		return
 	# Consume the focus-in marker: only the first tick after a focus-in skips the
 	# level query; later ticks trust it again for genuinely held buttons.
@@ -1597,10 +1612,12 @@ func _close_modal() -> void:
 	_modal_actions = []
 	_modal_slot = {}
 	_modal_click = Vector2i(-1, -1)
+	_modal_cursor_hidden = false
 	if _modal_layer != null:
 		_modal_layer.open = false
 		_modal_layer.body_multiline = false
 		_modal_layer.queue_redraw()
+	queue_redraw()
 
 
 ## Moves the keyboard focus between the buttons.
@@ -2915,6 +2932,7 @@ func _notification(what: int) -> void:
 		# back; let the next physics tick ignore that level so it cannot become a
 		# synthetic edge press on a hotspot.
 		focus_gained = true
+		_resume_audio_after_background()
 	elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		# Without focus the key-up events never arrive; a stale held key would
 		# otherwise look pressed forever.
@@ -2924,8 +2942,11 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_WM_GO_BACK_REQUEST:
 		_handle_back_request()
 	elif what == NOTIFICATION_APPLICATION_PAUSED:
+		_pause_audio_for_background()
 		_save_settings_on_exit()
 		_clear_held_input()
+	elif what == NOTIFICATION_APPLICATION_RESUMED:
+		_resume_audio_after_background()
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
 		if not _is_mobile_touch():
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -3429,7 +3450,7 @@ func _draw() -> void:
 			"ap": {},
 		})
 
-	_append_action_bar_and_overlays(batches, overlays, packet.get("ap", {}))
+	_append_action_bar_and_overlays(batches, overlays)
 
 	# Acquire / reuse _BlendBatch child nodes from _batch_pool
 	while _batch_pool.size() < batches.size():
@@ -3476,25 +3497,24 @@ func _record_draw_time(started: int) -> void:
 	perf_draw_us_max = maxi(perf_draw_us_max, draw_us)
 
 
-## Energy and screen overlays must use normal blending even when the last sprite
-## batch is ADD/SUB/MUL. Otherwise the white stamina bar inherits the preceding
-## material and can disappear behind an effect.
+## Screen overlays must use normal blending even when the last sprite batch is
+## ADD/SUB/MUL, otherwise a flash inherits the effect material. Action points do
+## not belong here: they ride the z=230 item inside `items`, so higher-z layers
+## keep occluding the bar in the mixed-blend path.
 func _append_action_bar_and_overlays(
 	batches: Array[Dictionary],
-	overlays: Array,
-	ap: Dictionary
+	overlays: Array
 ) -> void:
-	if overlays.is_empty() and ap.is_empty():
+	if overlays.is_empty():
 		return
 	if not batches.is_empty() and batches[-1]["blend"] == 0:
 		batches[-1]["overlays"] = overlays
-		batches[-1]["ap"] = ap
 		return
 	batches.append({
 		"blend": 0,
 		"items": [],
 		"overlays": overlays,
-		"ap": ap,
+		"ap": {},
 	})
 
 
@@ -3655,6 +3675,30 @@ func _setup_audio() -> void:
 		se_players.append(player)
 
 
+## Pauses the looping music buses when the OS backgrounds the app. Some mobile
+## devices keep the mixer running after the window disappears otherwise.
+func _pause_audio_for_background() -> void:
+	if _app_audio_paused:
+		return
+	_app_audio_paused = true
+	if bgm_player != null:
+		bgm_player.stream_paused = true
+	if bgs_player != null:
+		bgs_player.stream_paused = true
+
+
+## Resumes only a pause this front-end installed. `stream_paused` keeps the
+## playback position, so this never restarts a track from 0 s.
+func _resume_audio_after_background() -> void:
+	if not _app_audio_paused:
+		return
+	_app_audio_paused = false
+	if bgm_player != null:
+		bgm_player.stream_paused = false
+	if bgs_player != null:
+		bgs_player.stream_paused = false
+
+
 func _apply_sounds(sounds: Array) -> void:
 	for cmd in sounds:
 		var channel: String = cmd.get("channel", "")
@@ -3766,10 +3810,16 @@ func _load_audio(file: String) -> AudioStream:
 		return null
 	var path := data_root.path_join(file)
 	if audio_cache.has(path):
+		_touch_audio_cache(path)
 		return audio_cache[path]
 	var packed := PackedByteArray()
 	if wolf != null and wolf.has_method("read_media"):
 		packed = wolf.read_media(file)
+	var payload_size := packed.size()
+	if payload_size == 0:
+		var file_access := FileAccess.open(path, FileAccess.READ)
+		if file_access != null:
+			payload_size = file_access.get_length()
 	var stream: AudioStream = null
 	var format := path.get_extension().to_lower()
 	if packed.size() >= 4 \
@@ -3807,9 +3857,18 @@ func _load_audio(file: String) -> AudioStream:
 		push_warning("audio: cannot load " + path)
 		return null
 	audio_cache[path] = stream
+	audio_cache_sizes[path] = payload_size
 	audio_cache_order.append(path)
 	_prune_audio_cache()
 	return stream
+
+
+## Moves a cache hit to the back of the LRU order.
+func _touch_audio_cache(path: String) -> void:
+	var index := audio_cache_order.find(path)
+	if index >= 0:
+		audio_cache_order.remove_at(index)
+	audio_cache_order.append(path)
 
 
 func _audio_in_use(stream: AudioStream) -> bool:
@@ -3824,17 +3883,32 @@ func _audio_in_use(stream: AudioStream) -> bool:
 
 
 func _prune_audio_cache() -> void:
-	if audio_cache.size() <= AUDIO_CACHE_LIMIT:
-		return
-	var index := 0
-	while audio_cache.size() > AUDIO_CACHE_LIMIT and index < audio_cache_order.size():
-		var path: String = audio_cache_order[index]
-		var stream: AudioStream = audio_cache.get(path)
-		if stream != null and _audio_in_use(stream):
-			index += 1
-			continue
-		audio_cache.erase(path)
-		audio_cache_order.remove_at(index)
+	while audio_cache.size() > AUDIO_CACHE_LIMIT:
+		var victim := -1
+		var short_fallback := -1
+		for index in range(audio_cache_order.size()):
+			var path: String = audio_cache_order[index]
+			var stream: AudioStream = audio_cache.get(path)
+			if stream == null:
+				victim = index
+				break
+			if _audio_in_use(stream):
+				continue
+			if short_fallback < 0:
+				short_fallback = index
+			if int(audio_cache_sizes.get(path, 0)) >= AUDIO_SHORT_SE_BYTES:
+				victim = index
+				break
+		if victim < 0:
+			# Every remaining candidate is a short SE: keep the cache bounded by
+			# evicting the oldest one instead of growing without limit.
+			victim = short_fallback
+		if victim < 0:
+			return
+		var victim_path: String = audio_cache_order[victim]
+		audio_cache.erase(victim_path)
+		audio_cache_sizes.erase(victim_path)
+		audio_cache_order.remove_at(victim)
 
 
 func _free_se_player() -> AudioStreamPlayer:
@@ -3870,6 +3944,13 @@ func _update_frozen_frame(packet: Dictionary) -> void:
 func _capture_frozen_frame() -> void:
 	var started := Time.get_ticks_usec()
 	var previous := get_viewport().get_texture().get_image()
+	# The frozen snapshot is always stretched back over the 1024x576 logical
+	# canvas. On high-DPI phones the viewport can be 2-4x that size; resampling
+	# once here avoids keeping and uploading a multi-megapixel texture for a
+	# ten-frame dissolve. Never upscale a smaller viewport.
+	var logical := Vector2i(int(LOGICAL_SIZE.x), int(LOGICAL_SIZE.y))
+	if previous.get_width() > logical.x or previous.get_height() > logical.y:
+		previous.resize(logical.x, logical.y, Image.INTERPOLATE_BILINEAR)
 	# A second 161 can arrive before the first dissolve has fully cleared the
 	# snapshot. Refresh it rather than keeping the old scene; reuse the GPU
 	# texture when the viewport size is unchanged.

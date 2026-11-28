@@ -68,18 +68,19 @@ func _check_action_points_batch() -> int:
 		"overlays": [],
 		"ap": {},
 	}]
-	var ap := {
-		"current": 60,
-		"max": 65,
-		"bar": Rect2(Vector2(608.0, 20.0), Vector2(54.0, 8.0)),
-	}
-	view._append_action_bar_and_overlays(batches, [], ap)
+	var overlays := [{
+		"kind": "colour",
+		"color": Color.WHITE,
+		"alpha": 0.5,
+	}]
+	view._append_action_bar_and_overlays(batches, overlays)
 	if (
 		batches.size() != 2
 		or int(batches[-1]["blend"]) != 0
-		or batches[-1]["ap"] != ap
+		or not batches[-1]["ap"].is_empty()
+		or batches[-1]["overlays"] != overlays
 	):
-		push_error("smoke: action points must get a normal-blend batch after a mixed sprite")
+		push_error("smoke: overlays must get a normal-blend batch after a mixed sprite")
 		view.free()
 		return 1
 
@@ -89,11 +90,20 @@ func _check_action_points_batch() -> int:
 		"overlays": [],
 		"ap": {},
 	}]
-	view._append_action_bar_and_overlays(normal, [], ap)
-	if normal.size() != 1 or normal[0]["ap"] != ap:
-		push_error("smoke: action points should reuse a final normal-blend batch")
+	view._append_action_bar_and_overlays(normal, overlays)
+	if (
+		normal.size() != 1
+		or not normal[0]["ap"].is_empty()
+		or normal[0]["overlays"] != overlays
+	):
+		push_error("smoke: overlays should reuse a final normal-blend batch")
 		view.free()
 		return 1
+	for batch in batches + normal:
+		if not batch["ap"].is_empty():
+			push_error("smoke: action points must not be injected into a blend batch")
+			view.free()
+			return 1
 
 	print("smoke: action_points_normal_batch=ok")
 	view.free()

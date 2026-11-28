@@ -48,11 +48,13 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 - 仓库是 Cargo workspace，9 个 crate：wolf-format / wolf-save / wolf-vm / wolf-render / wolf-audio / wolf-game / wolf-cli / wolf-launcher / wolf-gdext。Godot 前端代码在 `godot/`（GDScript + 工程文件），不是 Cargo crate。
 - 不新增外部依赖，除非有充分理由并先问 lead。`wolf-gdext` 的 `godot`（gdext）依赖是 Godot 迁移的既定选择，版本锁定 0.5.5 + `api-4-7`。
+- **Lead 每轮改动完成后自主提交**：该轮适用的验证通过后，Lead 直接 `git add` 本轮相关文件并提交，不再等待用户逐次确认。子代理仍只汇报、不自行 commit。提交前检查 `git status`，只纳入本轮相关文件；工作区里用户已有且不属于本轮的改动不要擅自带上。提交信息使用仓库本地维护者身份；默认不 push，除非用户明确要求。
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
 - push：全局 http.proxy 是死代理，必须 `git -c http.proxy= -c https.proxy= push origin master`。
 - 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、prt sc/、docs/相关链接.txt。
 - 不要提交 Godot 生成物：`godot/.godot/`、`godot/bin/*.dll`、`godot/bin/*.pdb`；`godot/bin/wolf_gdext.gdextension` 与 `godot/` 下的脚本/场景要提交。
 - 每推进一步在 docs/HANDOFF_PROGRESS.md 末尾追加一条进度（历史日志），并把当前状态同步到 docs/HANDOFF_M0.md §11.1（方便下次交接）；里程碑结束写对应的 docs/M*_*.md 说明。
+- 源码注释只保留约束型信息：不可违背的调用顺序、原版字节码/编码硬边界、平台 OS 限制与 `unsafe` 不变量。删除复述代码、历史排障日记、旧编号（`BUG-xx` / `T12` / `previous port`）和已下线机制名（如 `tenths UI`）；历史细节留在 `docs/reviews/`。原生菜单文本统一称 `12xxx save-grid`。
 
 
 ## 6. 内容安全

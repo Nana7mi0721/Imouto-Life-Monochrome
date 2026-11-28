@@ -180,7 +180,7 @@ impl Engine {
         volume: f32,
     ) -> Result<(), AudioError> {
         // Retail scripts re-issue the same BGM command from several update branches.
-        // Restarting the voice each time produced an audible retrigger (BUG-17); only a
+        // Restarting the voice each time would produce an audible retrigger; only a
         // genuinely different track replaces the current one. Volume-only repeats still
         // take effect.
         if self.lock().bgm_playing() && self.bgm_file.as_deref() == Some(file) {

@@ -43,7 +43,7 @@
 //!
 //! Everything else the tokeniser knows about (ruby, inline icons, typewriter speed,
 //! letter spacing, `\ax`/`\ay` absolute positioning) is layout-neutral here and is
-//! dropped with a TODO rather than guessed at.
+//! dropped intentionally rather than guessed at.
 //!
 //! # Anchors
 //!
@@ -125,8 +125,8 @@ pub const TEXT_TOP_NUDGE_RATIO: f32 = 0.3;
 ///
 /// The retail HUD puts 24 px `19:30` ink at y 11 for a picture at y 7, four pixels
 /// below the ink position the half-leading lift produces; 18 px `周一` and 16 px
-/// `持有金钱` show the same four-to-five pixel gap. Tenths UI blocks (save-slot
-/// labels) match without it, so this is only added when `ui <= 1`.
+/// `持有金钱` show the same four-to-five pixel gap. Save-grid rows (12xxx slots)
+/// match without it, so this is only added when `ui <= 1`.
 pub const PLAIN_TEXT_TOP_OFFSET: f32 = 4.0;
 
 /// Smallest font size an escape may set, in pixels.

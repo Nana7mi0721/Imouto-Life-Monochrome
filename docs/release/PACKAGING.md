@@ -6,6 +6,17 @@
 
 ## 1. 一键打包
 
+需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
+
+```bash
+python tools/package_tui.py            # 交互菜单
+python tools/package_tui.py --list     # 查看 profile
+python tools/package_tui.py --profile godot --dry-run
+```
+
+它只是现有脚本的统一入口，说明见 `docs/release/PACKAGE_TUI.md`。
+下面的命令仍可直接单独使用。
+
 msys / git-bash（推荐）：
 
 ```bash

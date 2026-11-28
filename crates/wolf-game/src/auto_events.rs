@@ -26,9 +26,7 @@
 //! holds only at the title, but the event itself draws once and ends. It therefore
 //! starts on the title-menu gate's rising edge, not whenever the level stays true;
 //! [`crate::game::Game::frame`] replays it on a cursor change so the highlight tracks
-//! the player's selection. The previous port excluded it as a "dead title variant" and
-//! painted an inferred text panel instead, which is why the title menu looked wrong;
-//! see docs/milestones/M3_TITLE_UX.md.
+//! the player's selection. See docs/milestones/M3_TITLE_UX.md.
 
 use std::collections::BTreeMap;
 
@@ -59,9 +57,8 @@ pub struct AutoEvent {
 
 /// Events this scheduler deliberately does not start.
 ///
-/// Empty: every `run_condition == 2` event in this data set is live. Event 43, once
-/// listed here as a "dead title variant", is actually the title menu renderer and is
-/// scheduled normally; see the module documentation.
+/// Empty: every `run_condition == 2` event in this data set is live. Event 43 is
+/// the title menu renderer and is scheduled normally; see the module documentation.
 pub const SKIPPED: &[u32] = &[];
 
 /// `run_condition == 0` events that the engine never starts on its own but that

@@ -175,7 +175,7 @@ pub struct TextItem {
     /// Optional `\E` outline, drawn behind the body.
     pub outline: Option<Outline>,
     /// Font weight for the retail face. `700` is Microsoft YaHei UI Bold, the only
-    /// face `Game.dat` names; `400` is used by the tenths save-slot labels.
+    /// face `Game.dat` names; `400` is used by regular save-grid labels.
     pub weight: u16,
 }
 

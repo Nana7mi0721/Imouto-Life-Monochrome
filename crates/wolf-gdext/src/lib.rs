@@ -98,6 +98,8 @@ struct WolfGame {
     root: Option<PathBuf>,
     touch_mode: bool,
     asset_cache_bytes: Option<usize>,
+    diagnostics_cache: Array<GString>,
+    diagnostics_signature: (usize, u64),
 }
 
 #[godot_api]
@@ -110,6 +112,8 @@ impl IRefCounted for WolfGame {
             root: None,
             touch_mode: false,
             asset_cache_bytes: None,
+            diagnostics_cache: Array::new(),
+            diagnostics_signature: (0, 0),
         }
     }
 }
@@ -144,6 +148,8 @@ impl WolfGame {
                     env!("CARGO_PKG_VERSION")
                 );
                 self.root = Some(root);
+                self.diagnostics_cache.clear();
+                self.diagnostics_signature = (0, 0);
                 self.game = Some(game);
                 true
             }
@@ -649,7 +655,13 @@ impl WolfGame {
     #[func]
     fn frame(&mut self) -> VarDictionary {
         let mut packet = VarDictionary::new();
-        let Self { game, atlas, .. } = self;
+        let Self {
+            game,
+            atlas,
+            diagnostics_cache,
+            diagnostics_signature,
+            ..
+        } = self;
         let Some(game) = game.as_mut() else {
             return packet;
         };
@@ -800,11 +812,23 @@ impl WolfGame {
             sounds.push(&dict);
         }
 
-        let mut diagnostics: Array<GString> = Array::new();
-        for (text, count) in game.diagnostics.iter().take(20) {
-            let line = format!("{count}x {text}");
-            let line = GString::from(line.as_str());
-            diagnostics.push(&line);
+        // Diagnostics only grow during a session: entries are never removed and
+        // their counts only increase. A cheap (len, sum) signature is therefore
+        // enough to tell whether the formatted snapshot changed, and it keeps
+        // twenty `format!` allocations off every idle frame.
+        let signature = (
+            game.diagnostics.len(),
+            game.diagnostics
+                .values()
+                .fold(0u64, |total, count| total.wrapping_add(*count)),
+        );
+        if *diagnostics_signature != signature {
+            *diagnostics_signature = signature;
+            diagnostics_cache.clear();
+            for (text, count) in game.diagnostics.iter().take(20) {
+                let line = format!("{count}x {text}");
+                diagnostics_cache.push(&GString::from(line.as_str()));
+            }
         }
 
         let mut options: Array<GString> = Array::new();
@@ -841,7 +865,7 @@ impl WolfGame {
         // Opcode 175 (title → おわる) asks the process to exit; the front-end owns the
         // window, so it polls this instead of the engine calling exit() mid-frame.
         packet.set("quit", game.quit_requested);
-        packet.set("diagnostics", &diagnostics);
+        packet.set("diagnostics", &*diagnostics_cache);
         let mut stats = VarDictionary::new();
         stats.set("frames", game.stats.frames as i64);
         stats.set("instructions", game.stats.instructions as i64);

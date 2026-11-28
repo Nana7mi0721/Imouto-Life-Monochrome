@@ -142,7 +142,7 @@ pub struct TextQuad {
     pub colour: [u8; 3],
     /// True when the run asked for the \E outline.
     pub outline: bool,
-    /// Font weight the retail face is drawn with (`400` for the tenths UI labels,
+    /// Font weight the retail face is drawn with (`400` for the regular 12xxx save-grid labels,
     /// `700` for the bold HUD/message text). Stored per quad because one screen can
     /// mix the save-slot raster labels with bold top-bar text.
     pub weight: u16,

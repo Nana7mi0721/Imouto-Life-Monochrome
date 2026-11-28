@@ -23,6 +23,7 @@
 | [T13_UI_REGRESSION_AUDIT.md](T13_UI_REGRESSION_AUDIT.md) | 现行 · UI专项 | 用户 15 项截图缺陷逐项复核与命中判定测试 |
 | [public_release_deep_audit_4f77b128.md](public_release_deep_audit_4f77b128.md) | 现行 · 公开发布审计 | 基线 `4f77b128` 的 P0 构建阻断、存档原子写、输入/Android/隐私缺陷与包体优化方向 |
 | [PUBLIC_RELEASE_FIX_REPORT.md](PUBLIC_RELEASE_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的修复落点、媒体/模板/Rust 瘦身数据与验证基线 |
+| [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `37955f8` 全量审计逐项核实：N1–N5、计时器组 N6、11 处注释、诊断/冻结帧性能与打包控制台 |
 
 ## 3. 云端只读审查轮次
 

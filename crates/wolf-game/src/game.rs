@@ -3776,7 +3776,7 @@ impl Game {
         // space-bearing HUD block - the top-right 同居 / 1天 block is the clearest
         // case - measures 9-10 px narrow and its right anchor pushes the whole block
         // that far right. Use the retail 0.5 em space for plain-pixel (UI scale 1)
-        // text. Tenths UI blocks (save-slot rows) keep the real face advance:
+        // text. Save-grid rows (12xxx slots) keep the real face advance:
         // "データ 1" matches the screenshot only with it.
         let metrics = self.font_metrics.as_ref();
         let advance = |ch: char, px: f32| -> f32 {
@@ -3840,8 +3840,8 @@ impl Game {
             // of it, while WOLF anchors the ink near the picture y. Lift the quad by the
             // half-leading so the two agree (see textpic::TEXT_TOP_NUDGE_RATIO).
             // Plain-pixel text pictures (the HUD, message window) sit four pixels lower
-            // in the retail build than the half-leading lift alone predicts; tenths UI
-            // blocks (save-slot labels) are already calibrated without this.
+            // in the retail build than the half-leading lift alone predicts; save-grid
+            // rows (12xxx slots) are already calibrated without this.
             let top = run.y - run.font_px * crate::textpic::TEXT_TOP_NUDGE_RATIO
                 + if regular_ui {
                     0.0
@@ -3912,7 +3912,7 @@ impl Game {
                     font_px: run.font_px,
                     colour: crate::textpic::rgb(ctx, run.colour).unwrap_or([255, 255, 255]),
                     outline: run.outline,
-                    // Tenths UI blocks (save-slot data/time/name rows) match the retail
+                    // Save-grid rows (12xxx data/time/name slots) match the retail
                     // screenshots with the regular face; plain-pixel text uses the
                     // Game.dat bold face, without which cosmic-text borrows digits from
                     // Segoe UI Symbol and draws them ~12% too narrow.
@@ -6119,9 +6119,9 @@ fn hover_picture(
         };
     }
     // The hit box is the same rectangle the renderer draws: text metrics, window
-    // box / native texture size, anchor, independent X/Y scale, the running 290
-    // shift/shake and the tenths UI block scale. Sharing `picture_rect` keeps a
-    // click and the pixels it lands on in one law. In particular a negative slot
+    // box / native texture size, anchor, independent X/Y scale and the running 290
+    // shift/shake. Sharing `picture_rect` keeps a click and the pixels it lands on
+    // in one law. In particular a negative slot
     // is *not* automatically a full-screen layer: picture -7 is the 48x48 album
     // icon, and giving it the viewport as its box stole clicks from the data icon.
     let dst = if matches!(number, -7 | -5 | -4 | 1108 | 1109 | 1110 | 1117) {
@@ -6892,14 +6892,21 @@ impl Host for GameHost<'_> {
                 // The request decides which keys count: a poll that only accepts
                 // decide must read 0 while the player holds a direction. A mouse
                 // click joins the held keyboard bits as an edge, so the command
-                // menus (opcode 123) react to the mouse too.
+                // menus (opcode 123) react to the mouse too. A keyboard key that
+                // already answers the poll returns first, so this frame's click
+                // stays available to the next parallel poll or host hotspot.
                 let base = if query.wait {
                     self.repeat_bits
                 } else {
                     self.key_bits
                 };
-                let held = base | self.mouse_key_bits(query, crate::key::from_wolf_bits(banned));
-                crate::key::code_for(held, query, crate::key::from_wolf_bits(banned))
+                let banned = crate::key::from_wolf_bits(banned);
+                let code = crate::key::code_for(base, query, banned);
+                if code != crate::key::CODE_NONE {
+                    return code;
+                }
+                let held = base | self.mouse_key_bits(query, banned);
+                crate::key::code_for(held, query, banned)
             }
         }
     }
@@ -6918,10 +6925,14 @@ impl Host for GameHost<'_> {
         } else {
             self.key_bits
         };
-        let held = base
-            | crate::key::from_wolf_bits(auto)
-            | self.mouse_key_bits(query, crate::key::from_wolf_bits(banned));
-        crate::key::code_for(held, query, crate::key::from_wolf_bits(banned))
+        let banned = crate::key::from_wolf_bits(banned);
+        let keyed = base | crate::key::from_wolf_bits(auto);
+        let code = crate::key::code_for(keyed, query, banned);
+        if code != crate::key::CODE_NONE {
+            return code;
+        }
+        let held = keyed | self.mouse_key_bits(query, banned);
+        crate::key::code_for(held, query, banned)
     }
 
     fn picture_state(&mut self, number: i32, field: i32) -> Option<i32> {

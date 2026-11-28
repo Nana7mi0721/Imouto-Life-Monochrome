@@ -261,7 +261,21 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-11-23）
+### 11.1 当前状态（2026-11-28）
+
+* **2026-11-28 `37955f8` 全量审计核实与整改（未重打包）**：核实
+  `full_audit_refactor_and_perf_report_37955f8.md`，修复 Godot
+  四项三端缺陷（重复行动力条、模态 60 Hz 重绘、后台音频、音频 FIFO）、
+  Rust 输入短路与计时器组即时清理；清理 11 处过时注释；GDExtension
+  诊断缓存与冻结帧缩放落地；新增 `tools/package_tui.py` 打包控制台。
+  `BUG-N6` 的 `v90/v91/v92` 即时擦除因会提前抹掉执行条而否决，
+  `v155/v160/v170/v178` 采用整组归零后擦 `510..=511`。验证：
+  fmt、整仓 Clippy、无数据 workspace、实数据定向回归、`verify`
+  PASS 64/1、`verify --wolf` 1361/1361、Godot smoke exit 0、
+  实际 CLI 打包 3 文件/3 checksum 全过。直接跑含 `work/Data` 的整套
+  workspace 仍只有既有 `m17_ui_regressions` 22/23 夹具失败；`Opt-1/3/4`
+  与大型文件拆分留待专项里程碑。清理后仓库 5.9 GB。
+  详见 `docs/reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md`。
 
 * **2026-11-23 格子进度条残留复发修复（0.1.2 包待重打）**：核实
   `regression_audit_and_progress_bar_fix_adac9c3.md` §1.2 的四处缺口属实。

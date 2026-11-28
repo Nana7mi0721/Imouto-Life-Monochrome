@@ -1750,10 +1750,9 @@ impl Screen {
     ///
     /// `opcode 124 hover` and the save-grid pointer mapping must land on the pixels
     /// the player sees: text metrics from the window box, window panels from their
-    /// box, ordinary pictures from their texture's native size, plus the tenths UI
-    /// Treating every negative slot as a full-screen layer would give the 48x48 album
-    /// icon at
-    /// picture -7 a 1024x576 hit box and swallowed clicks meant for the data icon.
+    /// box, and ordinary pictures from their texture's native size. Treating every
+    /// negative slot as a full-screen layer would give the 48x48 album icon at
+    /// picture -7 a 1024x576 hit box and swallow clicks meant for the data icon.
     #[must_use]
     pub fn picture_rect<F>(&self, number: i32, mut tex_size: F) -> Option<[f32; 4]>
     where
