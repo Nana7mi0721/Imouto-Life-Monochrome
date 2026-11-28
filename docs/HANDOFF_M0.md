@@ -261,7 +261,18 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-11-28）
+### 11.1 当前状态（2026-11-29）
+
+* **2026-11-29 标准包 `WOLFDLT1` 可行性实测（未接入生产）**：按 manifest
+  剪枝后的 733 条标准媒体做差分候选树，再用现有 `media-pack` 实测。严格
+  无损档（JPEG/PNG 均无损 WebP、阈值 0、无稀疏裁剪）把 `media.pak` 从
+  100,773,072 B 降到 82,949,312 B（-17.69%，省 17,823,760 B），342/342
+  patch 逐像素一致；JPEG Q90 + 稀疏裁剪可降到 79,108,512 B（-21.50%），
+  但有 6,595/94,434,332 个可见像素通道差 > 8、最大 19，且稀疏区隐藏
+  RGB 不保留。仅 PNG 差分只省约 3.0~3.6 MB。结论与接入风险见
+  `docs/research/media_delta_compression_standard_feasibility.md`；建议走
+  opt-in `standard-delta`，不改现有标准/`slim` 包线，先做只读
+  `--report-json` 工具，不直接改 `assets.rs`。
 
 * **2026-11-28 `37955f8` 复核的两条 Low 清理完成**：删除
   `_BlendBatch.ap` 死字段及全部批次赋值，辅助函数更名为

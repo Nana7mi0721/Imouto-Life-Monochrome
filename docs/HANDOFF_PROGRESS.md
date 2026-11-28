@@ -2733,3 +2733,20 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     --all-targets -- -D warnings` 通过；完整 `tools/smoke-godot.sh`
     exit 0，`overlay_normal_batch=ok`、P0 `pictures=4 sprites=4`，
     UI/输入/存档路径全部通过。
+
+* **2026-11-29 标准包媒体差分压缩可行性**：
+  * 按 `docs/research/media_delta_compression_guide.md` 的 `WOLFDLT1`
+    思路，对 manifest 剪枝后的 733 条标准媒体做只读候选树：
+    671 张图片 + 62 条音频；基线 `media.pak` 100,773,072 B。
+  * 严格无损档（JPEG/PNG 均无损 WebP、差异阈值 0、关闭稀疏裁剪）：
+    342 个矩形 patch（146 JPEG + 196 PNG），`media.pak` 82,949,312 B，
+    -17.69%，逐像素校验 0 差异；推荐作为标准包的可选质量档。
+  * JPEG Q90 + 稀疏裁剪：`media.pak` 79,108,512 B，-21.50%，
+    但 6,595/94,434,332 个可见像素通道差 >8、最大 19，且稀疏区隐藏
+    RGB 不保留；只适合“体积优先”并需单独视觉验收。
+  * 仅 PNG 差分只省 3.0~3.6 MB，不足以抵消运行时/打包复杂度；详细
+    结论、代码接入点、base/mod 风险和 opt-in 路径见
+    `docs/research/media_delta_compression_standard_feasibility.md`。
+  * 本轮未改生产代码；临时探测/校验脚本在
+    `work/out/media-delta-feasibility/`（git 忽略）。下一步先把严格档
+    固化为只读 `--report-json` 工具，再决定是否实现 `standard-delta`。
