@@ -32,6 +32,19 @@ pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 /// Refuse absurd dimensions early: a corrupt header must not ask for a 4 GiB buffer.
 pub const MAX_DIMENSION: u32 = 16_384;
 
+/// The self-describing delta body used by the optional slim media pipeline.
+const DELTA_MAGIC: &[u8; 8] = b"WOLFDLT1";
+const DELTA_HEADER_LEN: usize = 24;
+const DELTA_MODE_RECT_PATCH: u8 = 1;
+const DELTA_MODE_SPARSE_CROP: u8 = 2;
+const MAX_DELTA_BASE_PATH: usize = 512;
+
+/// Upper bound for a reconstructed `WOLFDLT1` canvas.
+///
+/// The retail data's largest image is well below this; the cap keeps a corrupt
+/// header from turning a small delta into a multi-gigabyte allocation.
+pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
+
 /// Upper bound for decoded RGBA held by [`Assets`].
 ///
 /// One image may exceed this on its own; refusing to cache that image would
@@ -214,6 +227,13 @@ pub enum AssetError {
         /// Underlying pack error.
         source: MediaPackError,
     },
+    /// A `WOLFDLT1` body has an invalid header, base or payload.
+    Delta {
+        /// The requested asset name.
+        name: String,
+        /// Why reconstruction failed.
+        detail: String,
+    },
 }
 
 impl fmt::Display for AssetError {
@@ -231,6 +251,9 @@ impl fmt::Display for AssetError {
                 height,
             } => write!(f, "asset {name} has unusable size {width}x{height}"),
             Self::Pack { name, source } => write!(f, "cannot read packed asset {name}: {source}"),
+            Self::Delta { name, detail } => {
+                write!(f, "cannot reconstruct delta asset {name}: {detail}")
+            }
         }
     }
 }
@@ -286,6 +309,9 @@ pub struct Assets {
     /// `clear()` drops the decoded images it was derived from. Two levels rather
     /// than one flat key so a hit borrows the name instead of allocating it.
     alpha_bounds_cache: AlphaBoundsCache,
+    /// Names whose bodies are `WOLFDLT1` deltas. The set survives LRU eviction so
+    /// a cached base cannot silently turn a nested delta into a valid dependency.
+    delta_names: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +371,7 @@ impl Assets {
             fallbacks: Vec::new(),
             patches,
             alpha_bounds_cache: HashMap::new(),
+            delta_names: HashSet::new(),
         }
     }
 
@@ -414,6 +441,7 @@ impl Assets {
         self.cache_bytes = 0;
         self.cache_clock = 0;
         self.alpha_bounds_cache.clear();
+        self.delta_names.clear();
     }
 
     /// Non-transparent bounding box of `name` inside `region`, memoised.
@@ -588,15 +616,31 @@ impl Assets {
     /// `Io`/`Decode` for unreadable or corrupt files, `BadSize` for zero or absurd
     /// dimensions.
     pub fn load(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
+        self.load_inner(name, 0)
+    }
+
+    /// Decodes an image, following at most one `WOLFDLT1` base dependency.
+    ///
+    /// `depth == 0` is a normal caller. A base is loaded at depth 1; a delta at
+    /// that depth is rejected even when its composed image is already cached.
+    fn load_inner(&mut self, name: &str, depth: u8) -> Result<Arc<ImageData>, AssetError> {
+        let normalized = normalize(name);
+        if depth > 0 {
+            if let Some(normalized) = normalized.as_deref() {
+                if self.delta_names.contains(normalized) {
+                    return Err(delta_error(name, "nested WOLFDLT1 base is forbidden"));
+                }
+            }
+        }
         if let Some(hit) = self.cached(name) {
             self.touch_cache(name);
             return Ok(hit);
         }
-        if normalize(name).is_none() {
+        let Some(normalized) = normalized else {
             return Err(AssetError::BadName {
                 name: name.to_owned(),
             });
-        }
+        };
         let (bytes, alias) = self.read_bytes(name)?;
         if let Some(alias) = &alias {
             let message = format!("asset fallback: {name} -> {alias}");
@@ -604,6 +648,19 @@ impl Assets {
                 self.fallbacks.push(message);
             }
         }
+
+        if let Some(delta) = parse_delta(name, &bytes)? {
+            if depth > 0 {
+                return Err(delta_error(name, "nested WOLFDLT1 base is forbidden"));
+            }
+            // Record the name before loading the base. A self-reference is then
+            // caught by the depth-1 entry check, and a later delta that tries to
+            // use this already cached delta as its base is rejected as well.
+            self.delta_names.insert(normalized);
+            let composed = self.compose_delta(name, depth, &delta)?;
+            return Ok(self.cache_decoded(name, composed));
+        }
+
         let decoded = image::load_from_memory(&bytes).map_err(|source| AssetError::Decode {
             name: name.to_owned(),
             source,
@@ -617,11 +674,94 @@ impl Assets {
             });
         }
         let rgba = decoded.to_rgba8().into_raw();
-        let data = ImageData {
+        let data = ImageData::new(width, height, rgba).ok_or_else(|| AssetError::BadSize {
+            name: name.to_owned(),
             width,
             height,
-            rgba,
+        })?;
+        Ok(self.cache_decoded(name, data))
+    }
+
+    /// Reconstructs one delta body and validates every dimension before allocating.
+    fn compose_delta(
+        &mut self,
+        name: &str,
+        depth: u8,
+        delta: &DeltaHeader<'_>,
+    ) -> Result<ImageData, AssetError> {
+        let patch = image::load_from_memory(delta.payload)
+            .map_err(|source| delta_error(name, format!("cannot decode patch: {source}")))?;
+        let (patch_w, patch_h) = (patch.width(), patch.height());
+        if patch_w != delta.w || patch_h != delta.h {
+            return Err(delta_error(
+                name,
+                format!(
+                    "patch is {patch_w}x{patch_h}, expected {}x{}",
+                    delta.w, delta.h
+                ),
+            ));
+        }
+        let patch_rgba = patch.to_rgba8().into_raw();
+        let canvas_len = usize::try_from(delta.canvas_w)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(delta.canvas_h)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| delta_error(name, "canvas byte length overflows usize"))?;
+
+        let mut rgba = match delta.mode {
+            DELTA_MODE_RECT_PATCH => {
+                let base = self.load_inner(
+                    delta.base_path,
+                    depth
+                        .checked_add(1)
+                        .ok_or_else(|| delta_error(name, "delta depth overflow"))?,
+                )?;
+                if base.width != delta.canvas_w || base.height != delta.canvas_h {
+                    return Err(delta_error(
+                        name,
+                        format!(
+                            "base is {}x{}, expected {}x{}",
+                            base.width, base.height, delta.canvas_w, delta.canvas_h
+                        ),
+                    ));
+                }
+                if base.rgba.len() != canvas_len {
+                    return Err(delta_error(name, "base RGBA length disagrees with canvas"));
+                }
+                base.rgba.clone()
+            }
+            DELTA_MODE_SPARSE_CROP => {
+                let mut pixels = Vec::new();
+                pixels
+                    .try_reserve_exact(canvas_len)
+                    .map_err(|_| delta_error(name, "cannot allocate delta canvas"))?;
+                pixels.resize(canvas_len, 0);
+                pixels
+            }
+            _ => return Err(delta_error(name, "unsupported delta mode")),
         };
+
+        if !blit_rect(
+            &mut rgba,
+            delta.canvas_w,
+            &patch_rgba,
+            delta.x,
+            delta.y,
+            delta.w,
+            delta.h,
+        ) {
+            return Err(delta_error(name, "patch rectangle is outside the canvas"));
+        }
+        ImageData::new(delta.canvas_w, delta.canvas_h, rgba)
+            .ok_or_else(|| delta_error(name, "reconstructed RGBA length disagrees with canvas"))
+    }
+
+    /// Inserts one fully decoded image into the existing LRU accounting.
+    fn cache_decoded(&mut self, name: &str, data: ImageData) -> Arc<ImageData> {
         let shared = Arc::new(data);
         let stored_bytes = shared.rgba.len();
         self.cache_clock = self.cache_clock.wrapping_add(1);
@@ -634,7 +774,7 @@ impl Assets {
             },
         );
         self.evict_cache(Some(name));
-        Ok(shared)
+        shared
     }
 
     fn touch_cache(&mut self, name: &str) {
@@ -775,6 +915,171 @@ fn word_effect_alias(name: &str) -> Option<String> {
         return None;
     }
     Some(format!("hword/{file}"))
+}
+
+struct DeltaHeader<'a> {
+    mode: u8,
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    base_path: &'a str,
+    payload: &'a [u8],
+}
+
+fn delta_error(name: &str, detail: impl Into<String>) -> AssetError {
+    AssetError::Delta {
+        name: name.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// Parses a `WOLFDLT1` body, returning `None` for an ordinary image.
+///
+/// Every field is validated before any pixel buffer is allocated or any base is
+/// loaded. The returned slices borrow the caller's bytes for the duration of
+/// reconstruction.
+fn parse_delta<'a>(name: &str, bytes: &'a [u8]) -> Result<Option<DeltaHeader<'a>>, AssetError> {
+    if !bytes.starts_with(DELTA_MAGIC) {
+        return Ok(None);
+    }
+    if bytes.len() < DELTA_HEADER_LEN {
+        return Err(delta_error(name, "truncated header"));
+    }
+    let mode = bytes[8];
+    let flags = bytes[9];
+    if flags != 0 {
+        return Err(delta_error(
+            name,
+            format!("unsupported flags 0x{flags:02X}"),
+        ));
+    }
+    let read_u16 =
+        |offset: usize| u32::from(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]));
+    let canvas_w = read_u16(10);
+    let canvas_h = read_u16(12);
+    let x = read_u16(14);
+    let y = read_u16(16);
+    let w = read_u16(18);
+    let h = read_u16(20);
+    let base_len = usize::from(u16::from_le_bytes([bytes[22], bytes[23]]));
+
+    if canvas_w == 0 || canvas_h == 0 {
+        return Err(delta_error(name, "canvas dimensions are zero"));
+    }
+    if canvas_w > MAX_DIMENSION || canvas_h > MAX_DIMENSION {
+        return Err(delta_error(name, "canvas dimensions exceed MAX_DIMENSION"));
+    }
+    if u64::from(canvas_w) * u64::from(canvas_h) > MAX_DELTA_PIXELS {
+        return Err(delta_error(
+            name,
+            format!("canvas exceeds MAX_DELTA_PIXELS ({MAX_DELTA_PIXELS})"),
+        ));
+    }
+    if w == 0 || h == 0 {
+        return Err(delta_error(name, "patch dimensions are zero"));
+    }
+    if x.checked_add(w).is_none_or(|end| end > canvas_w)
+        || y.checked_add(h).is_none_or(|end| end > canvas_h)
+    {
+        return Err(delta_error(name, "patch rectangle is outside the canvas"));
+    }
+    if base_len > MAX_DELTA_BASE_PATH {
+        return Err(delta_error(
+            name,
+            format!("base path is longer than {MAX_DELTA_BASE_PATH} bytes"),
+        ));
+    }
+    let payload_start = DELTA_HEADER_LEN
+        .checked_add(base_len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| delta_error(name, "base path is truncated"))?;
+    let base_path = std::str::from_utf8(&bytes[DELTA_HEADER_LEN..payload_start])
+        .map_err(|_| delta_error(name, "base path is not UTF-8"))?;
+    match mode {
+        DELTA_MODE_RECT_PATCH => {
+            if !valid_delta_base_path(base_path) {
+                return Err(delta_error(name, "base path is not a safe relative path"));
+            }
+        }
+        DELTA_MODE_SPARSE_CROP => {
+            if !base_path.is_empty() {
+                return Err(delta_error(name, "sparse crop must not carry a base path"));
+            }
+        }
+        _ => return Err(delta_error(name, format!("unsupported mode {mode}"))),
+    }
+    let payload = &bytes[payload_start..];
+    if payload.is_empty() {
+        return Err(delta_error(name, "empty WebP payload"));
+    }
+    Ok(Some(DeltaHeader {
+        mode,
+        canvas_w,
+        canvas_h,
+        x,
+        y,
+        w,
+        h,
+        base_path,
+        payload,
+    }))
+}
+
+fn valid_delta_base_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_DELTA_BASE_PATH
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Copies a patch rectangle into a tightly packed RGBA canvas.
+///
+/// The header parser has already checked the rectangle against the canvas; the
+/// length checks here are defensive so a future caller cannot index out of bounds.
+fn blit_rect(dst: &mut [u8], dst_w: u32, src: &[u8], x: u32, y: u32, w: u32, h: u32) -> bool {
+    let Ok(dst_stride) = usize::try_from(dst_w) else {
+        return false;
+    };
+    let Ok(row_bytes) = usize::try_from(w).map(|value| value.saturating_mul(4)) else {
+        return false;
+    };
+    let Ok(rows) = usize::try_from(h) else {
+        return false;
+    };
+    let Ok(x_offset) = usize::try_from(x).map(|value| value.saturating_mul(4)) else {
+        return false;
+    };
+    let Ok(y_offset) = usize::try_from(y) else {
+        return false;
+    };
+    let dst_stride = match dst_stride.checked_mul(4) {
+        Some(value) => value,
+        None => return false,
+    };
+    let Some(src_len) = row_bytes.checked_mul(rows) else {
+        return false;
+    };
+    let Some(dst_len) = dst_stride.checked_mul(rows + y_offset) else {
+        return false;
+    };
+    if src.len() < src_len || dst.len() < dst_len {
+        return false;
+    }
+    for row in 0..rows {
+        let src_start = row * row_bytes;
+        let dst_start = (y_offset + row) * dst_stride + x_offset;
+        dst[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+    true
 }
 
 #[cfg(test)]

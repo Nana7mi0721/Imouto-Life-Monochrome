@@ -3,7 +3,7 @@
 - **日期**：2026-11-29
 - **输入报告**：`docs/research/media_delta_compression_guide.md`（本轮用户提供，尚未纳入 git）
 - **范围**：只处理 manifest 剪枝后的**标准包原版媒体**；不改 `-slim` 的整图 WebP 媒体源
-- **结论**：技术可行，但不能按原报告的“只改 `assets.rs`、标准包不变”直接落地。严格像素不变的标准包可省 **17.82 MB / 17.69%** 的最终 `media.pak`；接受 JPEG Q90 差分可省 **21.66 MB / 21.50%**，但有可测的非零像素误差。
+- **结论**：技术可行，但不能按原报告的“只改 `assets.rs`、标准包不变”直接落地。严格档可省 **17.82 MB / 17.69%** 的最终 `media.pak`；其中 PNG 逐字节一致，JPEG 仅因解码器 IDCT 差异产生最大 2 的通道舍入。接受 JPEG Q90 差分可省 **21.66 MB / 21.50%**，但有更明显的可测非零误差。
 
 ## 1. 当前基线
 
@@ -65,7 +65,7 @@ tools/package/release-data.manifest
 | 方案 | `media.pak` | 相对基线 | 节省 | 质量 |
 |---|---:|---:|---:|---|
 | 基线 | 100,773,072 B | — | — | 原版 |
-| **exact（推荐严格档）** | **82,949,312 B** | **-17.69%** | **17,823,760 B** | RGBA 逐字节一致 |
+| **exact（推荐严格档）** | **82,949,312 B** | **-17.69%** | **17,823,760 B** | PNG 逐字节一致；JPEG 最大通道差 2 |
 | lossless-8 + sparse | 81,738,496 B | -18.89% | 19,034,576 B | JPEG 最大残差 5，非严格一致 |
 | lossless-8，无 sparse | 82,680,528 B | -17.95% | 18,092,544 B | 同上 |
 | lossy-q90 + sparse | 79,108,512 B | -21.50% | 21,664,560 B | JPEG 有极小非零误差；稀疏区隐藏 RGB 不保留 |
@@ -88,7 +88,7 @@ tools/package/release-data.manifest
 结论：
 
 - **只做 PNG 差分不值得**：最终总包只省 3 MB 左右，远低于接入运行时解码和新测试的成本。
-- **严格无损全图差分有明确收益**：17.82 MB，且像素完全一致；代价是 342 个 patch、无损 WebP 编码较慢。
+- **严格无损全图差分有明确收益**：17.82 MB；PNG 完全一致，JPEG 最大通道差 2。代价是 342 个 patch、无损 WebP 编码较慢。
 - **JPEG Q90 多省约 3.84 MB**，但标准包不再是逐字节原版；是否接受应作为独立质量决策。
 - **稀疏裁剪对总包收益很小**：与关闭 sparse 的严格档相比，只多省约 0.57~0.94 MB，却会丢失透明像素下的隐藏 RGB，并增加 mode 2 语义。
 
@@ -97,8 +97,11 @@ tools/package/release-data.manifest
 严格 exact 档共 342 个矩形差分：
 
 - 146 个 JPEG 源、196 个 PNG 源；
-- 342/342 个 patch 还原后与源图逐字节一致；
-- 校验覆盖 105,941,008 个像素，差异像素 **0**；
+- 打包器侧 342/342 个 patch 还原后与源图一致；
+- 在真实 `WOLFDLT1` 实包上通过 Rust `Assets::load` 复核：196 个 PNG
+  patch 逐字节一致；146 个 JPEG patch 因 Pillow 与 Rust `image` 的 IDCT
+  实现不同，共 145,077 个像素位置不同，最大通道差 **2**（最差
+  `cg/scene9_02.jpg`）。因此不能宣称 JPEG 路径在运行时逐字节一致；
 - 所有 base 都是完整原图，未发现嵌套 `WOLFDLT1`。
 
 lossy-q90 档：
@@ -183,14 +186,42 @@ lossy-q90 档：
 
 **可以实施，但应作为标准包的可选新包线，而不是直接替换现有标准包。**
 
-如果目标是“剪枝后原版素材保持像素不变”，选 **exact**：
+如果目标是“剪枝后原版素材的 PNG 保持逐字节不变、JPEG 仅有不可见
+解码舍入”，选 **exact**：
 
 - 最终 `media.pak` 82,949,312 B；
 - 省 17,823,760 B（17.69%）；
-- 342/342 patch 逐像素一致；
+- PNG patch 逐字节一致；JPEG patch 最大通道差 2；
 - 不启用稀疏裁剪，避免隐藏 RGB 和 atlas 语义问题。
 
 如果目标是“尽量小”，lossy-q90 可再省约 3.84 MB，但必须接受 JPEG 差分的微小非零误差，并单独做视觉验收。
 
-本轮未修改生产代码；临时探测/校验脚本位于
-`work/out/media-delta-feasibility/`（git 忽略）。下一步建议先把 exact 档固化为只读 `--report-json` 工具，再决定是否进入 `standard-delta` 实现。
+## 10. 生产接入结果（0.1.3）
+
+exact 档已经接入生产链路：
+
+- `crates/wolf-game/src/assets.rs` 的 `Assets::load()` 识别 `WOLFDLT1`，
+  支持 mode 1 矩形覆写和 mode 2 稀疏画布；拒绝嵌套/自引用 delta，
+  校验 base 路径、画布/矩形边界、payload 尺寸和像素上限，并复用现有
+  256 MiB LRU。`texture_size()` 仍走 `load()`，不改变 HUD 几何契约。
+- `tools/package/delta_media.py` 生成可复现的 exact staging；
+  `tools/package-android.sh --delta/--delta-src` 将其作为 opt-in
+  `standard-delta` 包线，不改变现有 standard/slim 语义。
+- 实包 `media.pak`：82,949,312 B，SHA-256
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`；
+  733 个媒体文件，342 个 patch（146 JPEG + 196 PNG）。
+- Rust 实包 sweep：PNG patch 逐字节一致；JPEG patch 因 Pillow 与
+  Rust `image` 的 IDCT 舍入不同，共有 145,077 个像素位置差异，
+  最大通道差 2。该差异已在发布说明中如实标注，不宣称 JPEG 逐字节一致。
+- Android 0.1.3 打包链路已用 `versionCode=4`、`versionName=0.1.3`
+  验证：debug APK 使用官方 debug 模板；release 测试 APK 使用本轮从
+  Godot 4.7.2 源码构建的 aggressive 模板，并用 0.1.2 aggressive 引擎
+  模板交叉验证。两者均包含上述 delta `media.pak`，且
+  `libwolf_gdext.so`、zipalign 和 `verify-apk --require-so` 通过。
+
+**发布签名仍是硬阻塞**：0.1.2 的 release keystore
+`work/out/android/private/imouto-life-release.keystore` 已不在工作区，
+全盘/历史会话/回收站/归档检索均未找到副本。没有原始私钥就无法生成与
+0.1.2 相同证书的 APK；debug 或新 keystore 只能用于设备测试，不能作为
+覆盖升级的 0.1.3 发布包。恢复 keystore 后可直接重打或重签已验收的
+候选 APK。

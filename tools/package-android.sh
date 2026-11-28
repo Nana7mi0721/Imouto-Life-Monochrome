@@ -2,8 +2,9 @@
 # tools/package-android.sh - build and package the Android arm64-v8a APK.
 #
 # Profiles:
-#   standard -> work/out/dist/android/<version>/
-#   slim     -> work/out/dist/android-slim/<version>/
+#   standard       -> work/out/dist/android/<version>/
+#   standard-delta -> work/out/dist/android/<version>/ (exact WOLFDLT1 mode-1 media)
+#   slim           -> work/out/dist/android-slim/<version>/
 #
 # Produces:
 #   <profile output>/<version>/
@@ -42,6 +43,8 @@ DATA_ROOT="work/Data"
 MANIFEST="tools/package/release-data.manifest"
 OUT_DIR=""
 SLIM=0
+DELTA=0
+DELTA_SRC_OPT=""
 RELEASE_PROFILE="standard"
 SYSTEM_SAVE_OPT=""
 GODOT="${GODOT_BIN:-$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)}"
@@ -80,8 +83,13 @@ Usage: tools/package-android.sh [options]
   --manifest FILE      release Data allowlist
                        (default: tools/package/release-data.manifest)
   --slim               build the slim media profile (WebP stage before media.pak)
+  --delta              build the exact standard media profile with WOLFDLT1
+                       mode-1 rect patches (lossless WebP payloads)
+  --delta-src DIR      reuse an existing delta staging tree named media-src
+                       (implies --delta; cannot be combined with --slim)
   --out-dir DIR        output folder (default: work/out/dist/android/<version>,
-                       or work/out/dist/android-slim/<version> with --slim)
+                       or work/out/dist/android-slim/<version> with --slim;
+                       --delta keeps the standard output root and APK name)
   --system-save FILE   clean System.sav to ship (default: retail template,
                        then <data-root>/Save/System.sav)
   --godot PATH         Godot editor executable (default: GODOT_BIN or PATH)
@@ -177,6 +185,8 @@ while [ "$#" -gt 0 ]; do
         --data-root)   need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
         --manifest)    need_arg "$@"; MANIFEST="$2"; shift 2 ;;
         --slim)        SLIM=1; shift ;;
+        --delta)       DELTA=1; shift ;;
+        --delta-src)   need_arg "$@"; DELTA=1; DELTA_SRC_OPT="$2"; shift 2 ;;
         --out-dir)     need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --system-save) need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
         --godot)       need_arg "$@"; GODOT="$2"; shift 2 ;;
@@ -197,6 +207,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$SLIM" -eq 1 ] && [ "$DELTA" -eq 1 ]; then
+    die "--slim and --delta are mutually exclusive"
+fi
+
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
         | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -208,6 +222,11 @@ if [ "$SLIM" -eq 1 ]; then
     PROFILE_LABEL="slim（精简版）"
     PROFILE_NOTE="slim：media.pak 由 WebP 重编码后的媒体源生成。"
     DEFAULT_OUT_ROOT="$REPO/work/out/dist/android-slim"
+elif [ "$DELTA" -eq 1 ]; then
+    RELEASE_PROFILE="standard-delta"
+    PROFILE_LABEL="standard-delta（标准版·精确差分）"
+    PROFILE_NOTE="standard-delta：media.pak 由 WOLFDLT1 mode-1 无损差分媒体源生成。"
+    DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
 else
     PROFILE_LABEL="standard（标准版）"
     PROFILE_NOTE="standard：media.pak 直接使用原版媒体文件。"
@@ -235,10 +254,13 @@ DEFAULT_DEBUG_KEYSTORE="$ANDROID_WORK_DIR/debug.keystore"
 MEDIA_PACK_BIN="$REPO/target/release-dist/media-pack.exe"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 SLIM_MEDIA_TOOL="$REPO/tools/package/slim_media.py"
+DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
 ANDROID_DATA_TOOL="$REPO/tools/package/android_data.py"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
 BUILD_ANDROID_SCRIPT="$REPO/tools/build-android.sh"
 SLIM_MEDIA_ROOT="$REPO/work/out/slim/$VERSION/media-src"
+DELTA_MEDIA_ROOT="$REPO/work/out/delta/$VERSION/media-src"
+DELTA_REPORT="$REPO/work/out/delta/$VERSION/delta-report.json"
 PACK_SOURCE_ROOT="$DATA_ROOT"
 if [ "$SLIM" -eq 1 ]; then
     APK_NAME="ImoutoLife-${VERSION}-android-arm64-slim.apk"
@@ -255,12 +277,23 @@ APK_PATH="$OUT_DIR/$APK_NAME"
 if [ "$SLIM" -eq 1 ] && [ ! -f "$SLIM_MEDIA_TOOL" ]; then
     die "slim media helper missing: $SLIM_MEDIA_TOOL"
 fi
+if [ "$DELTA" -eq 1 ] && [ ! -f "$DELTA_MEDIA_TOOL" ]; then
+    die "delta media helper missing: $DELTA_MEDIA_TOOL"
+fi
 [ -f "$ANDROID_DATA_TOOL" ] || die "Android Data helper missing: $ANDROID_DATA_TOOL"
 [ -f "$PRESET_TEMPLATE_TOOL" ] || die "export-template helper missing: $PRESET_TEMPLATE_TOOL"
 [ -f "$BUILD_ANDROID_SCRIPT" ] || die "Android build script missing: $BUILD_ANDROID_SCRIPT"
 [ -x "$GODOT" ] || die "Godot executable not found: $GODOT"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
+
+DELTA_SRC=""
+if [ -n "$DELTA_SRC_OPT" ]; then
+    DELTA_SRC="$(abs_path "$DELTA_SRC_OPT")"
+    [ -d "$DELTA_SRC" ] || die "delta media staging tree missing: $DELTA_SRC"
+    [ "$(basename "$DELTA_SRC")" = "media-src" ] || \
+        die "delta media staging tree must be named media-src: $DELTA_SRC"
+fi
 
 SYSTEM_SAVE=""
 SYSTEM_SAVE_SOURCE=""
@@ -568,6 +601,29 @@ if [ "$DRY_RUN" -eq 1 ]; then
         python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
         PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
         echo "    would pack media from the staged slim tree, manifest remains: $MANIFEST"
+    elif [ "$DELTA" -eq 1 ]; then
+        DELTA_ARGS=(
+            --root "$DATA_ROOT"
+            --manifest "$MANIFEST"
+            --dest "${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+            --dry-run
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            DELTA_ARGS+=(--include-prefix "$prefix")
+        done
+        if [ -n "$DELTA_SRC" ]; then
+            echo "==> delta media staging: reuse $DELTA_SRC"
+            DELTA_ARGS+=(--verify-only)
+        else
+            echo "==> delta media staging: $DELTA_MEDIA_ROOT"
+            echo "    would write report: $DELTA_REPORT"
+        fi
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            echo "      $prefix"
+        done
+        python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+        PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+        echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
     else
         echo "==> standard media staging: use original data root"
     fi
@@ -724,6 +780,28 @@ if [ "$SLIM" -eq 1 ]; then
     python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
     [ -d "$SLIM_MEDIA_ROOT" ] || die "slim media staging tree missing: $SLIM_MEDIA_ROOT"
     PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
+elif [ "$DELTA" -eq 1 ]; then
+    DELTA_ARGS=(
+        --root "$DATA_ROOT"
+        --manifest "$MANIFEST"
+    )
+    for prefix in "${MEDIA_PREFIXES[@]}"; do
+        DELTA_ARGS+=(--include-prefix "$prefix")
+    done
+    if [ -n "$DELTA_SRC" ]; then
+        echo "==> verifying existing delta media staging: $DELTA_SRC"
+        DELTA_ARGS+=(--dest "$DELTA_SRC" --verify-only)
+    else
+        mkdir -p "$(dirname "$DELTA_REPORT")"
+        echo "==> staging exact WOLFDLT1 mode-1 media source: $DELTA_MEDIA_ROOT"
+        DELTA_ARGS+=(
+            --dest "$DELTA_MEDIA_ROOT"
+            --report-json "$DELTA_REPORT"
+        )
+    fi
+    python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+    PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+    [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
 fi
 
 # 2. Pack media into work/out/android/media.pak.

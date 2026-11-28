@@ -2740,8 +2740,9 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     671 张图片 + 62 条音频；基线 `media.pak` 100,773,072 B。
   * 严格无损档（JPEG/PNG 均无损 WebP、差异阈值 0、关闭稀疏裁剪）：
     342 个矩形 patch（146 JPEG + 196 PNG），`media.pak` 82,949,312 B，
-    -17.69%，逐像素校验 0 差异；`release-dist` 重打得到相同大小与
-    SHA-256，确认不是 debug 差异。推荐作为标准包的可选质量档。
+    -17.69%；PNG patch 逐字节一致，JPEG 最大通道差 2；`release-dist`
+    重打得到相同大小与 SHA-256，确认不是 debug 差异。推荐作为标准包的
+    可选质量档。
   * JPEG Q90 + 稀疏裁剪：`media.pak` 79,108,512 B，-21.50%，
     但 6,595/94,434,332 个可见像素通道差 >8、最大 19，且稀疏区隐藏
     RGB 不保留；只适合“体积优先”并需单独视觉验收。
@@ -2751,3 +2752,49 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * 本轮未改生产代码；临时探测/校验脚本在
     `work/out/media-delta-feasibility/`（git 忽略）。下一步先把严格档
     固化为只读 `--report-json` 工具，再决定是否实现 `standard-delta`。
+
+* **2026-11-29 0.1.3 standard-delta 接入与 Android 发布尝试**：
+  * `Cargo.toml`/`Cargo.lock` 升到 `0.1.3`；`godot/export_presets.cfg`
+    Android `versionCode=4`、`versionName=0.1.3`，Windows/iOS preset
+    同步到 0.1.3。
+  * `crates/wolf-game/src/assets.rs` 接入 `WOLFDLT1`：mode 1 矩形覆写、
+    mode 2 稀疏画布，单层 base，拒绝嵌套/自引用，校验 base 路径、
+    画布/矩形边界、payload 尺寸和 `MAX_DELTA_PIXELS`，复用 256 MiB LRU；
+    `texture_size()` 继续走 `load()`。新增
+    `crates/wolf-game/tests/media_delta.rs`（7 项）。
+  * 新增 `tools/package/delta_media.py`；`tools/package-android.sh` 新增
+    `--delta`、`--delta-src DIR` 和 `standard-delta` profile，`--slim`
+    与 `--delta` 互斥，标准 APK 名/输出根不变。
+  * `tools/build-godot-template.sh` 修正单独构建 Android 时缺少
+    `win-env.bat` 的问题；Gradle 依赖解析在 `work/out` 临时配置中走
+    `127.0.0.1:7890` 代理和阿里云 Maven 镜像。
+  * exact staging：733 个媒体文件，342 个 patch（146 JPEG + 196 PNG）；
+    打包 `media.pak` 82,949,312 B，SHA-256
+    `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`。
+  * 验证：`cargo fmt --all -- --check`、`cargo clippy -q --workspace
+    --all-targets -- -D warnings`、`media_delta`/`media_pack`/
+    `public_release_slim_media` 定向测试全通过。
+  * Android debug APK（官方 debug 模板）：114,424,616 B，
+    SHA-256 `15ac5869b06bd97c18a2e231d0c0f2749e60d1ee3e303ce2f5c0d0a55da83478`，
+    `versionCode=4`/`0.1.3`，delta 媒体哈希和 arm64 SO 均正确。
+  * 从 Godot 4.7.2 源码成功构建 aggressive Android 模板（Gradle
+    10m28s）：`work/out/godot-template/out/4.7.2-aggressive/android/
+    android_release.apk` 21,775,866 B；`libgodot_android.so`
+    56,326,880 B / SHA-256
+    `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`。
+  * Android release 测试 APK（fresh aggressive 模板 + 临时测试 key）：
+    107,972,937 B，SHA-256
+    `f7213a696c07c92c8ee1cbf3de007742e2ba0f19501bb2c6c1592775ded585d3`；
+    delta 媒体哈希 `8761e605...`，`versionCode=4`/`0.1.3`，zipalign 与
+    `verify-apk --require-so` 通过。另用 0.1.2 aggressive 引擎模板
+    交叉验证 109,922,633 B / SHA-256
+    `344c19086a246709637099b8bfd559a607837aa94160e616de5afcc684ed7741`。
+  * **签名阻塞**：0.1.2 release keystore
+    `work/out/android/private/imouto-life-release.keystore` 已丢失。
+    子代理检索当前/姊妹仓库、E/D/C 常用目录、回收站、Git 历史、
+    ZIP/APK/IPA 归档和 Codex 会话日志，均无副本；无法生成与 0.1.2
+    证书 SHA-256 `ea94042afd8ced39ddbd03137bfaeee4fdb74ae31220a1698fb368544a4dd653`
+    相同的 APK。debug/测试 key APK 已移到
+    `work/out/device-test/android/`，`work/out/dist/android/0.1.3/`
+    不保留任何未签名/异签名成品。
+  * `work/out/package_tui_config.json` 的版本已从 0.1.2 更新到 0.1.3。

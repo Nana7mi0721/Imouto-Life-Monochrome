@@ -342,6 +342,8 @@ build_android() {
     local sdk="$1" ndk="$2" jdk="$3" java_tmp="$4"
     local flags
     flags="$(android_flags | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    [ -n "$VCVARS" ] || die "MSVC vcvars64.bat was not found"
+    make_windows_env "$VCVARS"
     export ANDROID_HOME="$(to_win_path "$sdk")"
     export ANDROID_NDK_ROOT="$(to_win_path "$ndk")"
 

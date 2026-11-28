@@ -263,7 +263,46 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-29）
 
-* **2026-11-29 标准包 `WOLFDLT1` 可行性实测（未接入生产）**：按 manifest
+* **2026-11-29 0.1.3 standard-delta 与 Android 打包（release 签名受阻）**：
+  版本已升至 `0.1.3`，Android `versionCode=4`、`versionName=0.1.3`；
+  Windows/iOS preset 同步到 0.1.3。运行时 `Assets::load()` 已接入
+  `WOLFDLT1`（mode 1/2、单层 base、嵌套/循环拒绝、尺寸/路径/内存上限、
+  LRU 逐出后重载），新增 `crates/wolf-game/tests/media_delta.rs`；
+  `tools/package/delta_media.py` 与 `tools/package-android.sh
+  --delta/--delta-src` 提供 opt-in `standard-delta` staging。
+  exact 媒体包为 82,949,312 B，SHA-256
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`，
+  比 100,773,072 B 基线省 17.69%；733 个媒体文件中 342 个 patch
+  （146 JPEG + 196 PNG）。PNG patch 逐字节一致；JPEG 因解码器 IDCT
+  舍入有 145,077 个像素位置差异、最大通道差 2，已在研究文档如实标注。
+  Android debug APK（官方 debug 模板，114,424,616 B）与 release 测试
+  APK（测试 key）均验证 `versionCode=4`/`0.1.3`、delta 媒体哈希、
+  arm64 `libwolf_gdext.so`、zipalign 与 `verify-apk --require-so`
+  通过。本轮还从 Godot 4.7.2 源码成功构建 aggressive Android 模板
+  （`work/out/godot-template/out/4.7.2-aggressive/android/android_release.apk`，
+  21,775,866 B；引擎 56,326,880 B /
+  `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`），
+  用该模板生成的 release 测试 APK 为 107,972,937 B；另用 0.1.2
+  aggressive 引擎模板交叉验证 109,922,633 B。测试 APK 仅作设备验证，
+  已移到 `work/out/device-test/android/`，`work/out/dist/android/0.1.3/`
+  暂不保留任何成品。
+
+  **硬阻塞**：0.1.2 release keystore
+  `work/out/android/private/imouto-life-release.keystore` 已丢失，子代理
+  已检索仓库、姊妹仓库、E/D/C 常用目录、回收站、Git 历史、ZIP/APK/IPA
+  归档和 Codex 会话日志，均无副本。没有原始私钥无法生成与 0.1.2 相同
+  证书 SHA-256 `ea94042afd8ced39ddbd03137bfaeee4fdb74ae31220a1698fb368544a4dd653`
+  的 APK；不得用 debug 或新 key 冒充发布包。需用户提供 keystore 离线
+  备份或其路径，再用同一 alias/口令重打/重签。
+
+  本轮同时修正 `tools/build-godot-template.sh` Android 构建缺少
+  `win-env.bat` 的问题；定制模板 Gradle 依赖解析需显式走本机
+  `127.0.0.1:7890` 代理并使用阿里云 Maven 镜像（仅 `work/out` 构建
+  临时目录，未改仓库构建文件）。验证：`cargo fmt --check`、整仓
+  Clippy、`media_delta`/`media_pack`/`public_release_slim_media`
+  定向测试通过；更完整的 workspace/smoke 见后续发布记录。
+
+* **2026-11-29 标准包 `WOLFDLT1` 可行性实测（当时尚未接入生产）**：按 manifest
   剪枝后的 733 条标准媒体做差分候选树，再用现有 `media-pack` 实测。严格
   无损档（JPEG/PNG 均无损 WebP、阈值 0、无稀疏裁剪）把 `media.pak` 从
   100,773,072 B 降到 82,949,312 B（-17.69%，省 17,823,760 B），342/342
@@ -271,8 +310,8 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   但有 6,595/94,434,332 个可见像素通道差 > 8、最大 19，且稀疏区隐藏
   RGB 不保留。仅 PNG 差分只省约 3.0~3.6 MB。结论与接入风险见
   `docs/research/media_delta_compression_standard_feasibility.md`；建议走
-  opt-in `standard-delta`，不改现有标准/`slim` 包线，先做只读
-  `--report-json` 工具，不直接改 `assets.rs`。
+  opt-in `standard-delta`，不改现有标准/`slim` 包线；该路径随后已落地
+  runtime 与 `--delta`（见上条），不是直接替换现有 standard。
 
 * **2026-11-28 `37955f8` 复核的两条 Low 清理完成**：删除
   `_BlendBatch.ap` 死字段及全部批次赋值，辅助函数更名为
