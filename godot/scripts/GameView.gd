@@ -181,7 +181,6 @@ class _BlendBatch extends Node2D:
 	var save_transfer_visible := false
 	var save_transfer_bold_font: Font
 	var save_transfer_regular_font: Font
-	var ap: Dictionary = {}
 
 	func _draw() -> void:
 		for item in items:
@@ -3392,7 +3391,6 @@ func _draw() -> void:
 		for batch in _batch_pool:
 			batch.items.clear()
 			batch.overlays.clear()
-			batch.ap = {}
 			batch.frozen_texture = null
 			batch.save_transfer_visible = false
 			batch.visible = false
@@ -3437,7 +3435,6 @@ func _draw() -> void:
 					"blend": current_blend,
 					"items": current_items,
 					"overlays": [],
-					"ap": {},
 				})
 				current_items = []
 			current_blend = item_blend
@@ -3447,10 +3444,9 @@ func _draw() -> void:
 			"blend": current_blend,
 			"items": current_items,
 			"overlays": [],
-			"ap": {},
 		})
 
-	_append_action_bar_and_overlays(batches, overlays)
+	_append_overlay_batch(batches, overlays)
 
 	# Acquire / reuse _BlendBatch child nodes from _batch_pool
 	while _batch_pool.size() < batches.size():
@@ -3475,7 +3471,6 @@ func _draw() -> void:
 		batch.save_transfer_visible = _save_transfer_visible()
 		batch.save_transfer_bold_font = bold_font
 		batch.save_transfer_regular_font = regular_font
-		batch.ap = b_info["ap"]
 		batch.visible = true
 		batch.queue_redraw()
 
@@ -3483,7 +3478,6 @@ func _draw() -> void:
 		var unused := _batch_pool[i]
 		unused.items.clear()
 		unused.overlays.clear()
-		unused.ap = {}
 		unused.frozen_texture = null
 		unused.save_transfer_texture = null
 		unused.save_transfer_visible = false
@@ -3498,10 +3492,9 @@ func _record_draw_time(started: int) -> void:
 
 
 ## Screen overlays must use normal blending even when the last sprite batch is
-## ADD/SUB/MUL, otherwise a flash inherits the effect material. Action points do
-## not belong here: they ride the z=230 item inside `items`, so higher-z layers
-## keep occluding the bar in the mixed-blend path.
-func _append_action_bar_and_overlays(
+## ADD/SUB/MUL, otherwise a flash inherits the effect material. Action points ride
+## the z=230 item inside `items`, so they are not duplicated into this batch.
+func _append_overlay_batch(
 	batches: Array[Dictionary],
 	overlays: Array
 ) -> void:
@@ -3514,7 +3507,6 @@ func _append_action_bar_and_overlays(
 		"blend": 0,
 		"items": [],
 		"overlays": overlays,
-		"ap": {},
 	})
 
 

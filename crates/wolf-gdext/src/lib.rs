@@ -865,6 +865,8 @@ impl WolfGame {
         // Opcode 175 (title → おわる) asks the process to exit; the front-end owns the
         // window, so it polls this instead of the engine calling exit() mid-frame.
         packet.set("quit", game.quit_requested);
+        // GDScript must treat this as read-only: it aliases the cache, so appending
+        // or clearing it would corrupt the signature-only reuse path.
         packet.set("diagnostics", &*diagnostics_cache);
         let mut stats = VarDictionary::new();
         stats.set("frames", game.stats.frames as i64);

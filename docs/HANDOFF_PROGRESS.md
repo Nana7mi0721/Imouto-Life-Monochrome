@@ -2720,3 +2720,16 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     push 失败时保留提交并报告具体错误。
   * 本次仅改流程文档；`godot/project.godot` 的既有未提交改动继续保留，
     不纳入本轮提交。
+
+* **2026-11-28 `37955f8` 复核的两条 Low 清理**：
+  * 删除 `_BlendBatch.ap` 死字段及批次构造/复用/回池路径上的全部
+    `ap` 赋值；覆盖层辅助函数更名为 `_append_overlay_batch()`；
+    `godot/tests/smoke.gd` 去掉 `batch["ap"]` 空字典断言，改为校验
+    覆盖层批次始终为空 `items`。
+  * `crates/wolf-gdext/src/lib.rs` 的 `diagnostics` 继续共享缓存，
+    保留签名未变时的零分配路径；在发布点写明 GDScript 只读约束，
+    禁止前端修改后反向污染 Rust 缓存。
+  * 验证：`cargo fmt --all -- --check`、`cargo clippy -q -p wolf-gdext
+    --all-targets -- -D warnings` 通过；完整 `tools/smoke-godot.sh`
+    exit 0，`overlay_normal_batch=ok`、P0 `pictures=4 sprites=4`，
+    UI/输入/存档路径全部通过。

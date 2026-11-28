@@ -28,7 +28,8 @@
 
 ### 2.1 Godot 前端（`godot/scripts/GameView.gd`）
 
-- **N1**：`_append_action_bar_and_overlays()` 改为只接收 overlays；混合 blend
+- **N1**：覆盖层批次辅助函数改为只接收 overlays（后更名为
+  `_append_overlay_batch()`）；混合 blend
   路径中行动力条只保留 z=230 的 item，因此 z>230 的高层遮罩仍能正常遮挡，
   不会出现穿透或重影。
 - **N2**：新增 `_modal_cursor_hidden`。模态首帧执行一次
@@ -159,3 +160,20 @@ overlays 使用正常 blend，且任何 blend 批次的 `ap` 都为空。
 - `tools/package_tui.py`、`tools/package_tui.bat`（新增）
 - `docs/release/PACKAGE_TUI.md`（新增）
 - `docs/reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md`（本文件）
+
+## 6. 后续低优先级清理（2026-11-28）
+
+复核意见中的两条 Low 项均已落地：
+
+- 删除 `_BlendBatch.ap` 死字段，以及批次构造、复用和回池路径上的
+  `ap` 赋值；覆盖层辅助函数同步更名为 `_append_overlay_batch()`。
+  `smoke.gd` 移除 `batch["ap"]` 断言，改为校验覆盖层批次始终为空
+  `items`。
+- `wolf-gdext` 的诊断数组继续共享缓存，以保留签名未变时的零分配路径；
+  在 `packet.set("diagnostics", ...)` 处明确写入 GDScript 只读约束，
+  禁止前端 `append`/`clear` 反向修改 Rust 缓存。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy -q -p wolf-gdext
+--all-targets -- -D warnings`、完整 `bash tools/smoke-godot.sh` 均通过；
+Godot 4.7.2 smoke 输出 `overlay_normal_batch=ok`、P0
+`pictures=4 sprites=4`，其余 UI/输入/存档路径全部通过。

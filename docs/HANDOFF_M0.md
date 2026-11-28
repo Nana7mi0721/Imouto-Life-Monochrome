@@ -263,6 +263,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-28）
 
+* **2026-11-28 `37955f8` 复核的两条 Low 清理完成**：删除
+  `_BlendBatch.ap` 死字段及全部批次赋值，辅助函数更名为
+  `_append_overlay_batch()`，`smoke.gd` 改为校验覆盖层批次为空 `items`；
+  GDExtension 诊断数组保留共享缓存，并写明 GDScript 只读约束。验证：
+  `cargo fmt --check`、`clippy -p wolf-gdext`、完整 Godot headless
+  smoke 全过（`overlay_normal_batch=ok`、P0 `pictures=4 sprites=4`）。
+
 * **2026-11-28 提交规则改为每轮自主提交推送**：`AGENTS.md` §5 规定
   Lead 在该轮适用验证通过后自行 `git add`、commit 并
   `push origin master`，不再逐次等待确认；仍不得夹带用户已有且与

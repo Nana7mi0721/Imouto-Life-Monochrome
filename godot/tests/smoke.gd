@@ -18,7 +18,7 @@ class _FrozenSnapshotProbe extends "res://scripts/GameView.gd":
 
 
 func _init() -> void:
-	if _check_action_points_batch() != 0:
+	if _check_overlay_batch() != 0:
 		quit(1)
 		return
 	if _check_transition_snapshot_once() != 0:
@@ -60,24 +60,23 @@ func _init() -> void:
 	quit(0)
 
 
-func _check_action_points_batch() -> int:
+func _check_overlay_batch() -> int:
 	var view := _FrozenSnapshotProbe.new()
 	var batches: Array[Dictionary] = [{
 		"blend": 3,
 		"items": [],
 		"overlays": [],
-		"ap": {},
 	}]
 	var overlays := [{
 		"kind": "colour",
 		"color": Color.WHITE,
 		"alpha": 0.5,
 	}]
-	view._append_action_bar_and_overlays(batches, overlays)
+	view._append_overlay_batch(batches, overlays)
 	if (
 		batches.size() != 2
 		or int(batches[-1]["blend"]) != 0
-		or not batches[-1]["ap"].is_empty()
+		or not batches[-1]["items"].is_empty()
 		or batches[-1]["overlays"] != overlays
 	):
 		push_error("smoke: overlays must get a normal-blend batch after a mixed sprite")
@@ -88,24 +87,18 @@ func _check_action_points_batch() -> int:
 		"blend": 0,
 		"items": [],
 		"overlays": [],
-		"ap": {},
 	}]
-	view._append_action_bar_and_overlays(normal, overlays)
+	view._append_overlay_batch(normal, overlays)
 	if (
 		normal.size() != 1
-		or not normal[0]["ap"].is_empty()
+		or not normal[0]["items"].is_empty()
 		or normal[0]["overlays"] != overlays
 	):
 		push_error("smoke: overlays should reuse a final normal-blend batch")
 		view.free()
 		return 1
-	for batch in batches + normal:
-		if not batch["ap"].is_empty():
-			push_error("smoke: action points must not be injected into a blend batch")
-			view.free()
-			return 1
 
-	print("smoke: action_points_normal_batch=ok")
+	print("smoke: overlay_normal_batch=ok")
 	view.free()
 	return 0
 
