@@ -263,16 +263,23 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-30）
 
-* **2026-11-30 0.1.3 三端最终本地候选（未发布）**：
+* **2026-11-30 0.1.3 三端最终本地候选（未发布；Windows/Android 已用最新工具链重打）**：
   Windows/Android/iOS 均已使用定制 Godot 4.7.2 aggressive 模板与同一份
   manifest 剪枝 `standard-delta` 媒体包（733 个文件、342 个 patch、
   `media.pak` 82,949,312 B / SHA-256
   `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`）。
-  Windows 便携 ZIP 110,878,358 B / `7fd1f82e...`，NSIS 安装包
-  104,311,338 B / `9ad1cf25...`，headless 180 帧返回 0 且为
-  `v4.7.2.stable.custom_build`。Android 从当前 master 重新构建
-  `libwolf_gdext.so`，以 `versionCode=5` / `versionName=0.1.3` 重打，
-  APK 107,977,033 B / `a2cda522...`；定制引擎
+  工具链已升级到 Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 /
+  rustup 1.29.3 / NSIS 3.13；`package_tui.bat` 优先 `PYTHON_BIN` /
+  `py -3`，TUI 把同一解释器传给子脚本并预检 Pillow，Android debug
+  产物隔离到 `android-debug` / `android-slim-debug`，NSIS 自动探测
+  最高版本。Windows 便携 ZIP 111,511,918 B / `6d5f353a...`，NSIS
+  安装包 104,317,100 B / `54c13a2b...`，`wolf_gdext.dll` 2,446,848 B /
+  `718987cb...`；headless 180 帧返回 0，源码 smoke 240 帧为
+  `pictures=4 sprites=4`，均为 `v4.7.2.stable.custom_build` /
+  `[build v0.1.3]`。Android 从当前 master 重新构建
+  `libwolf_gdext.so`，以 `versionCode=6` / `versionName=0.1.3` 重打，
+  APK 107,981,129 B / `a8080f39...`；GDExtension 2,270,872 B /
+  `068d317d...`，定制引擎
   `12f6a51e...`，新证书 `568b54bb...`，v2/v3、zipalign 与
   `verify-apk --require-so` 通过。iOS 定制模板 `ios.zip`
   245,850,709 B / `961cf177...`，设备 release 库
@@ -282,8 +289,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   ZIP CRC 与 `Data/Save` 校验通过。
   `tools/package_tui.py` 已能自动探测本机 JDK/NDK、为 `ios-inject`
   选择已打包 Data，并在 `--profile verify` 接受 `checksums.txt` 注释行；
-  现有 22 个候选检查 `failed=0`。当前仍无 `v0.1.3` tag/Release，
-  未上传任何发布资产；Windows 仅 headless、Android/iOS 尚未真机验收。
+  现有 22 个候选检查 `failed=0`。`cargo test -q --workspace` 运行至
+  `m17_ui_regressions::night_message_click_is_not_eaten_by_parallel_pollers`
+  失败，该用例依赖既有本地存档状态、与本轮打包脚本改动无关；已执行
+  套件均通过，其余套件因 cargo 提前中止未执行。`cargo fmt --check`、
+  `bash -n tools/*.sh`、`compileall` 均通过。当前仍无 `v0.1.3`
+  tag/Release，未上传任何发布资产；Windows 仅 headless、Android/iOS
+  尚未真机验收。
 
 * **2026-11-30 `d82037a` 全仓深度审计整改（当时未重打包；最终候选已另见上条）**：修复外部存档导入
   P0 OOM（`vardb` 空/纯字符串字段配置的 `u32::MAX` 行数）、`WOLFDLT1`
@@ -301,7 +313,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`。
 
   **注意**：当时的 `versionCode=4` Android 候选 APK 构建于本轮整改之前，
-  不包含这些修复，已作废；后续已从当前 master 以 `versionCode=5` 重打。
+  不包含这些修复，已作废；后续已从当前 master 以 `versionCode=6` 重打。
   误创建的 `v0.1.3` tag/Release 已撤下，撤下前共有 3 次资产下载；
   GitHub latest 仍为 `v0.1.2`。未取得用户明确验收与发布授权前不得重新发布。
 

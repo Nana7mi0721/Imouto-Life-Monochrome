@@ -128,6 +128,24 @@ need_arg() {
     fi
 }
 
+find_python() {
+    local candidate
+    for candidate in "${PYTHON_BIN:-}" "${PYTHON:-}" python3 python; do
+        [ -n "$candidate" ] || continue
+        if command -v "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
+    die "Python 3.9 or newer is required: $PYTHON_BIN"
+export PYTHON_BIN
+export PYTHON="$PYTHON_BIN"
+
 to_posix_path() {
     local raw="$1"
     [ -n "$raw" ] || return 0
@@ -172,7 +190,7 @@ apply_custom_template() {
     TEMPLATE_BACKUP="$REPO/work/out/export_presets.android.$$.cfg"
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
-    python "$PRESET_TEMPLATE_TOOL" \
+    "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
         --preset-file "$PRESET_FILE" \
         --preset "$PRESET_NAME" \
         --template "$TEMPLATE_OPT"
@@ -487,6 +505,17 @@ is_valid_ndk_dir() {
     [ -n "$dir" ] && [ -d "$dir/toolchains/llvm/prebuilt/windows-x86_64/bin" ]
 }
 
+ndk_revision() {
+    local dir="$1"
+    if [ -f "$dir/source.properties" ]; then
+        awk -F= '/^Pkg.Revision[[:space:]]*=/ {
+            gsub(/[[:space:]]/, "", $2)
+            print $2
+            exit
+        }' "$dir/source.properties"
+    fi
+}
+
 pick_latest_ndk_glob() {
     local pattern="$1"
     local candidates=()
@@ -623,7 +652,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
             SLIM_ARGS+=(--exclude-prefix "$prefix")
         done
         echo "==> slim media staging: $SLIM_MEDIA_ROOT"
-        python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
+        "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
         PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
         echo "    would pack media from the staged slim tree, manifest remains: $MANIFEST"
     elif [ "$DELTA" -eq 1 ]; then
@@ -646,7 +675,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         for prefix in "${MEDIA_PREFIXES[@]}"; do
             echo "      $prefix"
         done
-        python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+        "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
         PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
         echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
     else
@@ -658,7 +687,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    Android staging also excludes the retail Japanese fonts:"
     echo "      ◆GenJyuuGothicX-P-Bold.ttf"
     echo "      07やさしさゴシックボールド.ttf"
-    python "$RELEASE_DATA_TOOL" "${RELEASE_PLAN_ARGS[@]}"
+    "$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${RELEASE_PLAN_ARGS[@]}"
     echo "    would create media.pak: $MEDIA_PAK"
     echo "    would stage temporarily: $STAGE_DATA_DIR (auto-cleaned on EXIT)"
 
@@ -692,7 +721,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
 
     if find_ndk; then
-        echo "==> dry run: Android NDK available: $NDK_DIR"
+        echo "==> dry run: Android NDK available: $NDK_DIR (Pkg.Revision $(ndk_revision "$NDK_DIR"))"
     else
         echo "==> dry run: Android NDK not detected (real build needs ANDROID_NDK_HOME or --ndk <PATH>, unless --skip-build)"
     fi
@@ -727,7 +756,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
 
     echo "==> dry run: would export $RELEASE_PROFILE APK to: $APK_PATH"
-    echo "==> dry run: would verify APK with: python tools/package/android_data.py verify-apk --apk \"$APK_PATH\" --require-so"
+    echo "==> dry run: would verify APK with: $PYTHON_BIN tools/package/android_data.py verify-apk --apk \"$APK_PATH\" --require-so"
     echo "==> dry run: would publish SHA256SUMS.txt in: $OUT_DIR"
     echo "    it will cover whichever of these current-version artifacts exist:"
     for name in "${ANDROID_ARTIFACT_NAMES[@]}"; do
@@ -802,7 +831,7 @@ if [ "$SLIM" -eq 1 ]; then
         SLIM_ARGS+=(--exclude-prefix "$prefix")
     done
     echo "==> staging slim media source: $SLIM_MEDIA_ROOT"
-    python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
+    "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
     [ -d "$SLIM_MEDIA_ROOT" ] || die "slim media staging tree missing: $SLIM_MEDIA_ROOT"
     PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
 elif [ "$DELTA" -eq 1 ]; then
@@ -824,7 +853,7 @@ elif [ "$DELTA" -eq 1 ]; then
             --report-json "$DELTA_REPORT"
         )
     fi
-    python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+    "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
     PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
     [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
 fi
@@ -851,7 +880,7 @@ echo "==> packing $RELEASE_PROFILE media into $MEDIA_PAK"
 
 # 3. Stage Android data into godot/android_data/.
 echo "==> staging Android data into $STAGE_DATA_DIR"
-python "$ANDROID_DATA_TOOL" stage \
+"$PYTHON_BIN" "$ANDROID_DATA_TOOL" stage \
     --root "$DATA_ROOT" \
     --manifest "$MANIFEST" \
     --media-pak "$MEDIA_PAK" \
@@ -870,7 +899,7 @@ else
     die "Android launcher icon not found (checked tools/package/icon_android.png and $DATA_ROOT/icon_android.png)"
 fi
 echo "==> staging Android launcher icons from $ANDROID_ICON_SRC"
-python "$ANDROID_DATA_TOOL" stage-icons \
+"$PYTHON_BIN" "$ANDROID_DATA_TOOL" stage-icons \
     --src "$ANDROID_ICON_SRC" \
     --dest-dir "$GODOT_PROJECT/bin"
 
@@ -943,7 +972,7 @@ echo "==> exporting Android APK ($BUILD_MODE): $APK_PATH"
 
 # 8. Verify APK contents.
 echo "==> verifying exported APK"
-python "$ANDROID_DATA_TOOL" verify-apk --apk "$APK_PATH" --require-so
+"$PYTHON_BIN" "$ANDROID_DATA_TOOL" verify-apk --apk "$APK_PATH" --require-so
 
 # 9. Write README_ANDROID.txt and checksums.txt.
 BUILT="$(date -u +%Y-%m-%d)"

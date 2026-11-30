@@ -34,26 +34,35 @@
   `--profile verify` 不再把 `checksums.txt` 的 `#` 注释行误报为坏校验行；
   `ios-inject` 默认选择已含 `media.pak` 的打包 Data，并拒绝注入缺少
   `media.pak` / `Save/System.sav` 的目录。
+- **打包工具链与 debug 隔离**：`package_tui.bat` 优先 `PYTHON_BIN` /
+  `py -3`，TUI 将同一解释器传给底层脚本并预检 Pillow；
+  `package-godot.sh` / `package-android.sh` 不再依赖裸 `python`。
+  Android TUI 的 debug APK 改写到 `android-debug` / `android-slim-debug`，
+  不再覆盖正式 release 目录。NSIS 自动选择项目内最高版本（当前 3.13）。
+  本机升级到 Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 /
+  rustup 1.29.3 / NSIS 3.13，Android `versionCode` 升至 6。
 
 ## [0.1.3] - 待验收（本地构建 2026-11-30）
 
 ### 本地候选（未发布）
 - **Android 0.1.3**：从当前审计整改后的 master 重打 arm64-v8a 本地候选
-  APK，`versionName=0.1.3`、`versionCode=5`。候选 APK 为 107,977,033 B，
+  APK，`versionName=0.1.3`、`versionCode=6`。候选 APK 为 107,981,129 B，
   SHA-256
-  `a2cda522180d5aa4ff65b048d238c865f9267f755b6be0aff68250798a4ce8c0`；
+  `a8080f3940aec12000b4ac154cbe9aaabb23404bbc7586adb3d162506dd14e05`；
   使用 Godot 4.7.2 aggressive 定制模板（引擎
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）
-  与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,267,664 B /
-  `5f99e0df49072b1879434276aead62659556f9339c28f1f6612cd048012139a8`。
+  与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,270,872 B /
+  `068d317d1def10970db0997a2e2d797418bf9114d9f8fef1bd680a769947ae10`。
   本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
-  旧 `versionCode=4` 候选已作废，不再作为最终交付文件。
+  旧 `versionCode=4/5` 候选已作废，不再作为最终交付文件。
 - **Windows 0.1.3**：从当前审计整改后的工作树重打，使用
   `standard-delta` 与 52,120,576 B 的 Godot 4.7.2 aggressive Windows
-  定制模板。便携 ZIP 110,878,358 B / SHA-256
-  `7fd1f82ef4d8ad52c278d0de779158141879381af5196f8e19787ca47ef00bbb`，
-  NSIS 安装包 104,311,338 B / SHA-256
-  `9ad1cf25dd01839a568ad59224ad2e94ebc292f8790e9c86030be731c1df0467`。
+  定制模板。便携 ZIP 111,511,918 B / SHA-256
+  `6d5f353a230ae8877a0979c849adde0288750d60a649f53721ccbe3418d706c2`，
+  NSIS 安装包 104,317,100 B / SHA-256
+  `54c13a2b9c6f828a4a89039b3c152cc0e48be30438d345648560f72c984053f6`。
+  `bin/wolf_gdext.dll` 2,446,848 B /
+  `718987cb571a804353e53d938a4e4d5db6ddd5a82cf96b3050c1313db41c4b5d`。
   首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
 - **iOS 0.1.3 定制模板与 full IPA**：`build-godot-template.sh` 新增 macOS
   `--ios`，以官方 `ios.zip` 为骨架替换自建 aggressive release arm64

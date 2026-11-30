@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, replace
+from importlib import metadata
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -49,12 +50,21 @@ CHECKSUM_RE = re.compile(r"^([0-9a-fA-F]{64}) (?: |\*)(.+)$")
 def _reconfigure_stdout() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(
+                encoding="utf-8", errors="replace", line_buffering=True
+            )
         except (AttributeError, ValueError):
             pass
 
 
 _reconfigure_stdout()
+
+
+def pillow_version() -> str:
+    try:
+        return metadata.version("Pillow")
+    except metadata.PackageNotFoundError:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -104,7 +114,8 @@ PROFILES: dict[str, Profile] = {
     "android": Profile(
         "android",
         "Android arm64 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
-        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot Android 导出，默认 debug 签名",
+        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot Android 导出，"
+        "默认 debug 签名并隔离到 android-debug",
         "tools/package-android.sh --delta",
         needs_data=True,
         native_dry_run=True,
@@ -112,7 +123,7 @@ PROFILES: dict[str, Profile] = {
     "android-slim": Profile(
         "android-slim",
         "Android arm64 精简 APK",
-        "同标准 APK，媒体使用 WebP 精简源",
+        "同标准 APK，媒体使用 WebP 精简源；debug 产物隔离到 android-slim-debug",
         "tools/package-android.sh --slim",
         needs_data=True,
         native_dry_run=True,
@@ -377,6 +388,9 @@ def print_environment(opts: Options) -> None:
     print(f"仓库      : {REPO_ROOT}")
     print(f"版本      : {opts.version}")
     print(f"主机      : {platform.system()} {platform.machine()}")
+    print(f"Python    : {platform.python_version()} ({sys.executable})")
+    pillow = pillow_version()
+    print(f"Pillow    : {pillow or '未安装（Godot/Android 媒体打包必需）'}")
     print(f"Bash      : {bash or '未找到（Windows 需 Git Bash）'}")
     print(f"Godot     : {godot or '未找到（Godot/Android 打包需要）'}")
     print(
@@ -534,14 +548,17 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         args = [bash, script_path, *common()]
         if profile_name == "android-slim":
             args.append("--slim")
+            debug_out = f"work/out/dist/android-slim-debug/{version}"
         else:
             args.append("--delta")
             delta_source = find_delta_source(version)
             if delta_source is not None:
                 args.extend(["--delta-src", shell_path(delta_source)])
+            debug_out = f"work/out/dist/android-debug/{version}"
         template = find_custom_template("android")
         if template is not None:
             args.extend(["--template", shell_path(template)])
+        args.extend(["--debug", "--out-dir", debug_out])
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -608,6 +625,11 @@ def preflight(
             warnings.append("未找到 Godot；实际导出前请设置 GODOT_BIN 或加入 PATH。")
         else:
             errors.append("未找到 Godot；请设置 GODOT_BIN 或加入 PATH。")
+        if not pillow_version():
+            errors.append(
+                "Pillow 未安装；Godot/Android 媒体打包需要 Pillow。"
+                f' 请运行: "{sys.executable}" -m pip install Pillow'
+            )
 
     if "ios" in profile_names and platform.system() != "Darwin":
         message = "iOS 引擎壳只能在 macOS 上构建；Windows 请用 ios-inject。"
@@ -676,6 +698,10 @@ def run_command(command: Command, session: str) -> int:
     print(f"    日志: {rel(log_path)}")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
+    python_bin = to_posix_path(sys.executable)
+    env["PYTHON_BIN"] = python_bin
+    env["PYTHON"] = python_bin
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     godot = find_godot()
     if godot:
         env.setdefault("GODOT_BIN", godot)
@@ -854,19 +880,27 @@ def archive_specs(profile_name: str, version: str) -> list[Artifact]:
             ]
         )
     elif profile_name in ("android", "android-slim"):
-        folder = "android" if profile_name == "android" else "android-slim"
-        base = dist / folder / version
         suffix = "" if profile_name == "android" else "-slim"
-        specs.extend(
-            [
-                Artifact(
-                    base / f"ImoutoLife-{version}-android-arm64{suffix}.apk",
-                    "zip",
-                ),
-                Artifact(base / "checksums.txt", "checksums"),
-                Artifact(base / "SHA256SUMS.txt", "checksums"),
-            ]
+        folders = (
+            ["android-debug", "android"]
+            if profile_name == "android"
+            else ["android-slim-debug", "android-slim"]
         )
+        apk_name = f"ImoutoLife-{version}-android-arm64{suffix}.apk"
+        present = [
+            folder
+            for folder in folders
+            if (dist / folder / version / apk_name).is_file()
+        ]
+        for folder in present or [folders[1]]:
+            base = dist / folder / version
+            specs.extend(
+                [
+                    Artifact(base / apk_name, "zip"),
+                    Artifact(base / "checksums.txt", "checksums"),
+                    Artifact(base / "SHA256SUMS.txt", "checksums"),
+                ]
+            )
     elif profile_name == "ios":
         base = dist / "ios" / version
         specs.extend(

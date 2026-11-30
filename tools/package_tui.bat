@@ -11,28 +11,36 @@ if errorlevel 1 (
 )
 
 set "PY="
-where python >nul 2>nul
-if not errorlevel 1 set "PY=python"
-if not defined PY (
+set "PY_ARGS="
+if defined PYTHON_BIN (
+    set "PY=%PYTHON_BIN%"
+) else (
     where py >nul 2>nul
-    if not errorlevel 1 set "PY=py -3"
+    if not errorlevel 1 (
+        set "PY=py"
+        set "PY_ARGS=-3"
+    ) else (
+        where python >nul 2>nul
+        if not errorlevel 1 set "PY=python"
+    )
 )
 if not defined PY (
     echo [ERROR] Python 3 not found on PATH.
-    echo         Install Python 3.9+ or run this from a shell with Python.
+    echo         Install Python 3.9+ or set PYTHON_BIN to python.exe.
     popd
     pause
     exit /b 2
 )
-%PY% -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>nul
+"%PY%" %PY_ARGS% -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3.9 or newer is required.
+    echo         Selected: %PY% %PY_ARGS%
     popd
     pause
     exit /b 2
 )
 
-%PY% "tools\package_tui.py" %*
+"%PY%" %PY_ARGS% "tools\package_tui.py" %*
 set "RC=%ERRORLEVEL%"
 popd
 

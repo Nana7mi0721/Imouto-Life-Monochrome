@@ -9,12 +9,13 @@
 需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
 
 ```bash
-python tools/package_tui.py            # 交互菜单
-python tools/package_tui.py --list     # 查看 profile
-python tools/package_tui.py --profile godot --dry-run
+py -3 tools/package_tui.py            # 交互菜单（Windows）
+py -3 tools/package_tui.py --list     # 查看 profile
+py -3 tools/package_tui.py --profile godot --dry-run
 ```
 
 它只是现有脚本的统一入口，说明见 `docs/release/PACKAGE_TUI.md`。
+非 Windows 环境把 `py -3` 换成 `python3`。
 下面的命令仍可直接单独使用。
 
 msys / git-bash（推荐）：
@@ -339,7 +340,8 @@ unexpected 失败，7 个媒体前缀目录还会被脚本显式检查必须不�
 
 生成安装版需要 NSIS 3.x 的 `makensis.exe`。脚本依次查找
 `MAKENSIS_BIN`、`--makensis PATH`、项目内
-`work/out/tools/nsis-3.11/nsis-3.11/makensis.exe` 以及常见系统安装路径；
+`work/out/tools/nsis-*/nsis-*/makensis.exe` 中版本最高者（当前 3.13）
+以及常见系统安装路径；低于 3.13 时给出警告；
 缺失时真实打包会停止，`--no-setup` 可只生成便携包。编译时脚本把
 `TEMP`/`TMP` 指向 `work/out/nsis/temp`，避免本机临时目录权限导致
 `Internal compiler error #12345`。
@@ -991,6 +993,11 @@ SHA-256。该 run 证明模板构建、GDExtension、Godot 导出、无签名 `x
 
 ### 8.15 0.1.3 三端最终本地候选（2026-11-30，未发布）
 
+> **已被 §8.16 取代（Windows/Android）**：本节是 Rust 1.99.1、
+> Python 3.10.11、NSIS 3.11 工具链下的候选；最终验收请使用 §8.16
+> 用 Rust 1.100.1 / Python 3.15.2 / NSIS 3.13 重打的 Windows 与
+> Android 包。iOS 本轮未重打，仍沿用本节产物。
+
 本轮从当前 master（`27eadda` 加本轮打包脚本/预设改动）重打三端候选，
 取代 §8.12 的 `versionCode=4` Android 旧包。Windows、Android 与 iOS
 均使用定制 Godot 4.7.2 aggressive 导出模板：
@@ -1054,4 +1061,90 @@ iOS 模板内设备 release 引擎库为
 发布状态：未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传
 任何发布资产；GitHub latest 仍为 `v0.1.2`。旧 `versionCode=4` APK 不再
 作为交付候选。
+
+### 8.16 0.1.3 打包工具链整改与重打（2026-11-30，未发布）
+
+本节记录 `package_tui.bat` / `package_tui.py` 的流程、环境与工具链审计
+整改结果，以及用新工具链重打的 Windows/Android 本地候选。iOS 的模板、
+engine-only IPA 与 full IPA 未改动，仍使用 §8.15 的产物。
+
+**工具链**
+
+| 组件 | 整改前 | 整改后 | 备注 |
+|---|---|---|---|
+| Python | PATH 默认 3.10.11 | 3.15.2 | `package_tui.bat` 优先 `PYTHON_BIN`，否则 `py -3` |
+| Pillow | 3.10 下 12.3.0、3.14 下 12.2.0 | 13.0.0 | 标准差分与 slim 都需要，不再只写“WebP 工具” |
+| Rust | 1.99.1 | 1.100.1 | `rust-toolchain.toml` 仍指向 stable；本机 stable = 1.100.1 |
+| rustup | 1.29.2 | 1.29.3 | 补装 `aarch64-linux-android` target |
+| NSIS | 3.11 | 3.13 | 项目内 `work/out/tools/nsis-3.13/nsis-3.13/makensis.exe`，`-VERSION` 输出 `v3.13` |
+| Godot | 4.7.2 | 4.7.2 | 当前稳定版，三端 aggressive 模板匹配 |
+| JDK | 21 | 21.0.12.1 LTS | `package_tui.py` 自动探测 |
+| Android NDK | 目录名易误读 | r30 | 目录 `29.0.14206865` 的 `source.properties` 为 `Pkg.Revision=30.0.16248370`；预检改为打印该字段 |
+| SDK build-tools | 36.0.0 / 36.1.0 | 36.0.0 | Godot 本次实际选择 36.0.0 |
+
+**脚本整改**
+
+- `tools/package_tui.bat` 先读 `PYTHON_BIN`，其次 `py -3`，最后才回退
+  `python`；版本检查与 `--no-pause` 行为保留。
+- `run_command()` 把同一个解释器的 POSIX 路径写入 `PYTHON_BIN` /
+  `PYTHON`，`package-godot.sh`、`package-android.sh` 的所有 Python
+  调用统一改为 `"$PYTHON_BIN"`，不再依赖 PATH 中恰好是旧 Python。
+- TUI 环境行新增 Python 与 Pillow 版本；Godot/Android 预检在 Pillow
+  缺失时直接失败并给出安装命令。
+- Android TUI 默认 debug 产物隔离到 `work/out/dist/android-debug/<version>`
+  与 `android-slim-debug/<version>`，并显式传 `--debug --out-dir`；
+  `dist/android/<version>` 只保留正式 release APK，避免 debug 包覆盖
+  release 包。
+- `find_makensis()` 自动选择 `work/out/tools/nsis-*/nsis-*/makensis.exe`
+  中版本最高者，并打印 `makensis -VERSION`；低于 3.13 时警告。
+- `godot/export_presets.cfg` 的 Android `version/code` 从 5 升到 6，
+  `version/name` 保持 `0.1.3`。
+
+**重打产物**
+
+| 文件 | 字节数 | SHA-256 |
+|---|---:|---|
+| `work/out/dist/godot/0.1.3/Imouto Life.exe` | 52,488,256 | `3f3ad2b8cb1d4bcbd90733903419157f29062279aa645068dbc2eca679c391b4` |
+| `work/out/dist/godot/0.1.3/bin/wolf_gdext.dll` | 2,446,848 | `718987cb571a804353e53d938a4e4d5db6ddd5a82cf96b3050c1313db41c4b5d` |
+| `work/out/dist/godot/0.1.3/Data/media.pak` | 82,949,312 | `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,511,918 | `6d5f353a230ae8877a0979c849adde0288750d60a649f53721ccbe3418d706c2` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,317,100 | `54c13a2b9c6f828a4a89039b3c152cc0e48be30438d345648560f72c984053f6` |
+| `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `a8080f3940aec12000b4ac154cbe9aaabb23404bbc7586adb3d162506dd14e05` |
+
+Android 包内：
+
+- `versionCode=6` / `versionName=0.1.3` / arm64-v8a / minSdk 24 /
+  targetSdk 36；
+- `libwolf_gdext.so` 2,270,872 B /
+  `068d317d1def10970db0997a2e2d797418bf9114d9f8fef1bd680a769947ae10`，
+  与本轮 `godot/bin/android/arm64-v8a/` 产物一致；
+- `libgodot_android.so` 与 Android aggressive 模板引擎
+  `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`
+  一致；
+- `assets/android_data/media.pak.blob.cfb` 82,949,312 B /
+  `8761e605...`，与 Windows `Data/media.pak` 相同；
+- release 证书 SHA-256 `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`，
+  APK Signature Scheme v2/v3 通过，`zipalign -c -v 4` 通过，
+  `verify-apk --require-so` 通过。
+
+**验证**
+
+- `package_tui.bat --list` 显示 Python 3.15.2 / Pillow 13.0.0；
+  `godot --dry-run` 显示 NSIS 3.13；`android --dry-run` 显示 JDK 21、
+  NDK r30 与隔离后的 `android-debug` 输出路径。
+- Windows 成品 `--headless --quit-after 180` 返回 0，
+  `runtime v4.7.2.stable.custom_build`、`[build v0.1.3]`；ZIP 28 个
+  entry（22 个文件）CRC 通过；`sha256sum -c` 通过。
+- Android `aapt2 dump badging`、`apksigner verify --verbose --print-certs`、
+  `zipalign -c -v 4`、`verify-apk --require-so` 均通过。
+- `cargo fmt --all -- --check`、`bash -n tools/*.sh`、
+  `py -3.15 -m compileall -q tools` 通过；`bash tools/smoke-godot.sh`
+  240 帧为 `pictures=4 sprites=4`，全部 Godot 回归脚本通过；
+  `cargo test -q --workspace` 运行至既有本地存档状态相关的
+  `m17_ui_regressions::night_message_click_is_not_eaten_by_parallel_pollers`
+  失败；已执行套件均通过，其余套件因 cargo 提前中止未执行。该用例与
+  本轮打包脚本改动无关。
+
+发布状态：未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传
+任何发布资产；GitHub latest 仍为 `v0.1.2`。
 

@@ -1,8 +1,15 @@
 # 打包控制台（TUI / CLI）
 
 `tools/package_tui.py` 是现有打包脚本的统一入口，仿照姊妹作的
-`release_tui.py`，但只用 Python 3.9+ 标准库。它不复制任何打包逻辑：真正的
-导出、媒体打包、NSIS 与签名仍由 `tools/package*.sh` 完成。
+`release_tui.py`。控制台本身只用 Python 3.9+ 标准库；真正的导出、媒体
+打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android 的标准
+差分与 slim 媒体都会调用 Pillow，因此这两个 profile 要求当前 Python
+解释器已安装 Pillow。
+
+本机基准工具链（2026-11-30）：Python 3.15.2、Pillow 13.0.0、
+Rust 1.100.1、NSIS 3.13、Godot 4.7.2。`package_tui.bat` 优先使用
+`PYTHON_BIN`，否则使用 `py -3`（本机最新 Python），最后才回退到
+`python`；TUI 会把同一个解释器通过 `PYTHON_BIN` / `PYTHON` 传给底层脚本。
 
 ## 1. 启动
 
@@ -16,11 +23,12 @@ tools\package_tui.bat
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
-python tools/package_tui.py
-python tools/package_tui.py --list
+py -3 tools/package_tui.py
+py -3 tools/package_tui.py --list
 ```
 
-无参数进入交互菜单；菜单会显示版本、主机、数据根与 Godot 状态。
+无参数进入交互菜单；菜单会显示版本、主机、Python/Pillow、数据根与
+Godot 状态。显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
 `package_tui.bat` 结束时会暂停，便于双击查看结果；加 `--no-pause` 关闭。
 
 ## 2. Profile
@@ -29,10 +37,10 @@ python tools/package_tui.py --list
 | --- | --- | --- |
 | `cli` | `work/out/dist/<version>/` 诊断 CLI 包 | Rust 工具链 |
 | `playable` | `work/out/dist/<version>-playable/` 可双击完整包 | `work/Data`、Rust |
-| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-delta） | Godot 4.7.x、NSIS、`work/Data`、aggressive Windows 模板 |
-| `godot-slim` | `work/out/dist/godot-slim/<version>/` + zip/setup | 同上，另需 WebP 工具 |
-| `android` | `work/out/dist/android/<version>/*.apk`（standard-delta） | aggressive Android 模板、JDK、NDK、`work/Data` |
-| `android-slim` | `work/out/dist/android-slim/<version>/*.apk` | 同上，另需 WebP 工具 |
+| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-delta） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
+| `godot-slim` | `work/out/dist/godot-slim/<version>/` + zip/setup | 同上，另需 WebP 支持（Pillow） |
+| `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-delta，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
+| `android-slim` | `work/out/dist/android-slim-debug/<version>/*.apk` | 同上，另需 WebP 支持（Pillow） |
 | `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode + aggressive iOS 模板 |
 | `ios-inject` | 指定输出 IPA | engine-only IPA、`work/Data` |
 | `windows-all` | 依次执行 playable、godot、godot-slim | 同各 profile |
@@ -40,54 +48,59 @@ python tools/package_tui.py --list
 | `verify` | 不构建，只校验已有产物 | Python 标准库 |
 
 Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适合本地
-安装；正式 release 签名请直接使用底层脚本的 `--release --keystore ...`。
-本工具不保存、不打印任何口令。
+安装。为避免覆盖正式 release APK，TUI 会把 debug 产物隔离到
+`android-debug` / `android-slim-debug`，并显式传 `--debug --out-dir`；
+`work/out/dist/android/<version>` 只保留底层脚本的正式 release 输出。
+正式 release 签名请直接使用底层脚本的
+`--release --keystore ...`。本工具不保存、不打印任何口令。
 
 Android 预检会在 `JAVA_HOME` / `JAVA21_HOME`、常见 Windows JDK 安装根、
 `ANDROID_NDK_HOME` / `ANDROID_SDK_ROOT`、Android SDK 的 `ndk/` 目录与
 已挂载盘符的 `ProgramData/android-sdk` 中探测 JDK 与 NDK；显式环境变量
-仍优先。
+仍优先。NDK 预检读取 `source.properties` 的 `Pkg.Revision`，不依赖目录名。
 
 Windows/Android 标准 profile 会优先复用
 `work/out/delta/<version>/media-src`，并把已构建的
 `work/out/godot-template/out/*-aggressive/` 模板通过 `--template` 传给
 底层脚本；slim profile 不变。若模板或 delta 源不存在，底层脚本仍可按其
-默认路径生成，CLI 会显示实际命令。
+默认路径生成，CLI 会显示实际命令。Windows NSIS 自动选择
+`work/out/tools/nsis-*/nsis-*/makensis.exe` 中版本最高者；也可用
+`MAKENSIS_BIN` 或 `--makensis PATH` 显式覆盖。
 
 ## 3. 常用命令
 
 ```bash
 # 只列出 profile
-python tools/package_tui.py --list
+py -3 tools/package_tui.py --list
 
 # 只打印命令并做预检（不会构建或复制大文件）
-python tools/package_tui.py --profile cli --dry-run
-python tools/package_tui.py --profile godot --dry-run
-python tools/package_tui.py --profile all --dry-run
+py -3 tools/package_tui.py --profile cli --dry-run
+py -3 tools/package_tui.py --profile godot --dry-run
+py -3 tools/package_tui.py --profile all --dry-run
 
 # 构建单个渠道并在结束后校验
-python tools/package_tui.py --profile playable --yes --verify
+py -3 tools/package_tui.py --profile playable --yes --verify
 
 # Windows 三连：playable + Godot 标准/精简
-python tools/package_tui.py --profile windows-all --yes --verify
+py -3 tools/package_tui.py --profile windows-all --yes --verify
 
 # 复用已有 release 产物
-python tools/package_tui.py --profile godot --skip-build --yes
+py -3 tools/package_tui.py --profile godot --skip-build --yes
 
 # 覆盖已有输出目录
-python tools/package_tui.py --profile godot --force --yes
+py -3 tools/package_tui.py --profile godot --force --yes
 
 # Windows 上向 CI 产出的 engine-only IPA 注入私有 Data
 # 默认自动选择 work/out/dist/godot/<version>/Data（其次 godot-slim）；
 # 也可显式传 --data-root 指定已含 media.pak 的 Data。
-python tools/package_tui.py --profile ios-inject \
+py -3 tools/package_tui.py --profile ios-inject \
   --ios-ipa work/out/ios-actions/engine-ipa-extracted/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
   --ios-out work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
   --ios-font work/out/ios-fonts/NotoSansCJKsc-Bold.otf \
   --yes
 
 # 只校验现有产物
-python tools/package_tui.py --profile verify
+py -3 tools/package_tui.py --profile verify
 ```
 
 非交互环境执行实际打包必须带 `--yes`，避免 CI 里误触长时间构建。
@@ -106,6 +119,9 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 `--verify` / `profile verify` 检查：
 
 - 预期文件是否存在、是否为空；
+- Android 会优先检查已存在的 `android-debug` / `android-slim-debug`
+  产物，同时保留对正式 `android` / `android-slim` release 目录的检查；
+  两者都存在时都校验；
 - Windows `.exe` / `.dll` 是否有 `MZ` 头；
 - `.zip` / `.apk` / `.ipa` 是否是 ZIP 容器；
 - `checksums.txt` / `SHA256SUMS.txt` 能否解析、路径是否逃逸、SHA-256 是否一致。

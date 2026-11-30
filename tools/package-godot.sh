@@ -116,6 +116,24 @@ need_arg() {
     fi
 }
 
+find_python() {
+    local candidate
+    for candidate in "${PYTHON_BIN:-}" "${PYTHON:-}" python3 python; do
+        [ -n "$candidate" ] || continue
+        if command -v "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
+    die "Python 3.9 or newer is required: $PYTHON_BIN"
+export PYTHON_BIN
+export PYTHON="$PYTHON_BIN"
+
 abs_path() {
     local path
     case "$1" in
@@ -140,7 +158,7 @@ apply_custom_template() {
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
     trap restore_export_preset EXIT
-    python "$PRESET_TEMPLATE_TOOL" \
+    "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
         --preset-file "$PRESET_FILE" \
         --preset "$PRESET_NAME" \
         --template "$TEMPLATE_OPT"
@@ -428,16 +446,18 @@ check_export_templates() {
 }
 
 find_makensis() {
-    local candidate
+    local bundled candidate
     if [ -n "$MAKENSIS_OPT" ]; then
         candidate="$(abs_path "$MAKENSIS_OPT")"
         [ -x "$candidate" ] || return 1
         MAKENSIS="$candidate"
         return 0
     fi
+    bundled="$(printf '%s\n' "$REPO"/work/out/tools/nsis-*/nsis-*/makensis.exe 2>/dev/null |
+        LC_ALL=C sort -V | tail -n 1 || true)"
     for candidate in \
         "${MAKENSIS_BIN:-}" \
-        "$REPO/work/out/tools/nsis-3.11/nsis-3.11/makensis.exe" \
+        "$bundled" \
         "/c/Program Files (x86)/NSIS/makensis.exe" \
         "/c/Program Files/NSIS/makensis.exe"
     do
@@ -461,7 +481,14 @@ check_makensis() {
         echo "       Install NSIS or pass --makensis PATH / set MAKENSIS_BIN." >&2
         return 1
     fi
-    echo "==> NSIS compiler: $MAKENSIS"
+    MAKENSIS_VERSION="$("$MAKENSIS" -VERSION 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+    echo "==> NSIS compiler: $MAKENSIS (${MAKENSIS_VERSION:-unknown})"
+    case "$MAKENSIS_VERSION" in
+        v3.13*) ;;
+        *)
+            echo "warning: NSIS 3.13 is recommended; found ${MAKENSIS_VERSION:-unknown}." >&2
+            ;;
+    esac
 }
 
 publish_sha256sums() {
@@ -516,7 +543,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
             SLIM_ARGS+=(--exclude-prefix "$prefix")
         done
         echo "==> slim media staging: $SLIM_MEDIA_ROOT"
-        python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
+        "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
         PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
         echo "    would pack media from the staged slim tree, manifest remains: $MANIFEST"
     elif [ "$DELTA" -eq 1 ]; then
@@ -536,7 +563,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
             echo "==> delta media staging: $DELTA_MEDIA_ROOT"
             echo "    would write report: $DELTA_REPORT"
         fi
-        python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+        "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
         PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
         echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
     else
@@ -546,7 +573,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    include prefixes: $PACK_PREFIX_SUMMARY"
     echo "    compression: auto (per-entry zstd level 9 when smaller)"
     echo "    expected payload: 733 files / 113,002,637 bytes (current manifest; plan recomputes)"
-    python "$RELEASE_DATA_TOOL" "${RELEASE_PLAN_ARGS[@]}"
+    "$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${RELEASE_PLAN_ARGS[@]}"
     echo "    would create: $MEDIA_PAK"
     if [ -x "$MEDIA_PACK_BIN" ]; then
         echo "==> dry run: media-pack available: $MEDIA_PACK_BIN"
@@ -631,7 +658,7 @@ if [ "$SLIM" -eq 1 ]; then
         SLIM_ARGS+=(--exclude-prefix "$prefix")
     done
     echo "==> staging slim media source: $SLIM_MEDIA_ROOT"
-    python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
+    "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
     [ -d "$SLIM_MEDIA_ROOT" ] || die "slim media staging tree missing: $SLIM_MEDIA_ROOT"
     PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
 elif [ "$DELTA" -eq 1 ]; then
@@ -653,7 +680,7 @@ elif [ "$DELTA" -eq 1 ]; then
             --report-json "$DELTA_REPORT"
         )
     fi
-    python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+    "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
     PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
     [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
 fi
@@ -684,7 +711,7 @@ echo "==> exporting Godot release"
 
 [ -f "$EXPORT_EXE" ] || die "Godot export did not create: $EXPORT_EXE"
 echo "==> setting Windows version-resource language to zh-CN"
-python "$VERSION_LANGUAGE_TOOL" --exe "$EXPORT_EXE"
+"$PYTHON_BIN" "$VERSION_LANGUAGE_TOOL" --exe "$EXPORT_EXE"
 if [ -f "$OUT_DIR/wolf_gdext.dll" ]; then
     mkdir -p "$OUT_DIR/bin"
     mv -f -- "$OUT_DIR/wolf_gdext.dll" "$OUT_DIR/bin/wolf_gdext.dll"
@@ -693,7 +720,7 @@ fi
     die "Godot export did not place wolf_gdext.dll at bin/wolf_gdext.dll"
 grep -aFq 'bin/wolf_gdext.gdextension' "$EXPORT_EXE" || \
     die "exported executable does not contain bin/wolf_gdext.gdextension"
-python "$RELEASE_DATA_TOOL" verify-pck \
+"$PYTHON_BIN" "$RELEASE_DATA_TOOL" verify-pck \
     --exe "$EXPORT_EXE" \
     --forbid-prefix "addons/godot_ai/" \
     --forbid-prefix "tests/" \
@@ -744,7 +771,7 @@ for prefix in "${MEDIA_PREFIXES[@]}"; do
     VERIFY_ARGS+=(--exclude-prefix "$prefix")
     PACK_ARGS+=(--include-prefix "$prefix")
 done
-python "$RELEASE_DATA_TOOL" "${STAGE_ARGS[@]}"
+"$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${STAGE_ARGS[@]}"
 SAVE_EXTRA="$(find "$OUT_DIR/Data/Save" -maxdepth 1 -type f ! -iname 'System.sav' -print -quit)"
 [ -z "$SAVE_EXTRA" ] || die "release Data/Save must contain only System.sav: $SAVE_EXTRA"
 [ ! -e "$MEDIA_PAK" ] || die "media.pak already exists before packing: $MEDIA_PAK"
@@ -758,7 +785,7 @@ for prefix in "${MEDIA_PREFIXES[@]}"; do
 done
 
 echo "==> verifying the exact release Data file set"
-python "$RELEASE_DATA_TOOL" "${VERIFY_ARGS[@]}"
+"$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${VERIFY_ARGS[@]}"
 
 BUILT="$(date -u +%Y-%m-%d)"
 echo "==> writing README.txt"
@@ -841,7 +868,7 @@ if [ "$MAKE_ZIP" -eq 1 ]; then
         tar -xf -
     )
     ZIP_WIN="$(cygpath -w "$ZIP_PATH")"
-    PYTHONIOENCODING=utf-8 python - "$PORTABLE_STAGE" "$GAME_FOLDER_NAME" "$ZIP_WIN" <<'PY' || \
+    PYTHONIOENCODING=utf-8 "$PYTHON_BIN" - "$PORTABLE_STAGE" "$GAME_FOLDER_NAME" "$ZIP_WIN" <<'PY' || \
         die "zip archive creation failed: $ZIP_PATH"
 import os
 import sys
@@ -905,7 +932,7 @@ if [ "$MAKE_SETUP" -eq 1 ]; then
     mkdir -p "$ZIP_DIR" "$NSIS_BUILD_DIR" "$NSIS_TEMP_DIR"
     check_makensis || exit 1
     echo "==> rendering NSIS script: $NSI_FILE"
-    python "$NSIS_RENDERER" \
+    "$PYTHON_BIN" "$NSIS_RENDERER" \
         --template "$NSIS_TEMPLATE" \
         --output "$NSI_FILE" \
         --source-dir "$OUT_DIR" \

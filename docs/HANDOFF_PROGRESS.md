@@ -2994,3 +2994,54 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `work` 1.5G（`work/Data` 182M、`work/out` 1.3G，其中 dist 617M、
     aggressive 模板 out 359M、delta 166M），`target` 11G；
     `work/out/dist`、三端模板、delta 源、签名材料与 iOS 字体均保留。
+
+* **2026-11-30 `package_tui.bat` 工具链审计与 0.1.3 Windows/Android 重打**：
+  * 审计发现 PATH 默认 Python 3.10.11、Rust 1.99.1、NSIS 3.11，
+    且 TUI Android debug 会写入正式 `dist/android/<version>`。已升级到
+    Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 / rustup 1.29.3 /
+    NSIS 3.13；stable 工具链补齐 `rustfmt`、`clippy` 与
+    `aarch64-linux-android` target。
+  * `package_tui.bat` 改为优先 `PYTHON_BIN`、其次 `py -3`、最后
+    `python`；`run_command()` 把同一解释器的 POSIX 路径写入
+    `PYTHON_BIN` / `PYTHON`。`package-godot.sh`、`package-android.sh`
+    的所有 Python 调用统一为 `"$PYTHON_BIN"`；TUI 环境行显示
+    Python/Pillow，Godot/Android 预检要求 Pillow。
+  * Android TUI debug 隔离到 `work/out/dist/android-debug/<version>` 与
+    `android-slim-debug/<version>`，显式传 `--debug --out-dir`；
+    `dist/android/<version>` 仅保留 release。`archive_specs()` 会校验
+    已存在的 debug 与/或 release 目录。
+  * `find_makensis()` 自动选择 `work/out/tools/nsis-*/nsis-*/makensis.exe`
+    最高版本；NSIS 3.13 由官方 `v313` 源码本地编译并验证
+    `makensis -VERSION = v3.13`。Android preset `version/code` 升到 6。
+  * Windows 重打：ZIP 111,511,918 B /
+    `6d5f353a230ae8877a0979c849adde0288750d60a649f53721ccbe3418d706c2`；
+    setup 104,317,100 B /
+    `54c13a2b9c6f828a4a89039b3c152cc0e48be30438d345648560f72c984053f6`；
+    `wolf_gdext.dll` 2,446,848 B /
+    `718987cb571a804353e53d938a4e4d5db6ddd5a82cf96b3050c1313db41c4b5d`。
+    `media.pak` 仍为 82,949,312 B / `8761e605...`。
+  * Android release 重打：`versionCode=6` / `versionName=0.1.3`，APK
+    107,981,129 B /
+    `a8080f3940aec12000b4ac154cbe9aaabb23404bbc7586adb3d162506dd14e05`；
+    `libwolf_gdext.so` 2,270,872 B /
+    `068d317d1def10970db0997a2e2d797418bf9114d9f8fef1bd680a769947ae10`；
+    引擎 `12f6a51e...`、media `8761e605...`、证书 `568b54bb...`，
+    v2/v3、zipalign、`verify-apk --require-so` 均通过。
+  * 验证：`tools/package_tui.bat --list` 显示 Python 3.15.2 /
+    Pillow 13.0.0；Godot/Android dry-run 通过并显示 NSIS 3.13、JDK 21、
+    NDK `Pkg.Revision=30.0.16248370`。`bash tools/smoke-godot.sh`
+    240 帧 `pictures=4 sprites=4` 且全部回归脚本通过；Windows 成品
+    headless 180 帧返回 0。`cargo fmt --check`、`bash -n tools/*.sh`、
+    `py -3.15 -m compileall -q tools` 通过。`cargo test -q --workspace`
+    运行至 `m17_ui_regressions::night_message_click_is_not_eaten_by_parallel_pollers`
+    因本地 `SaveData01.sav` 状态失败；已执行套件均通过，其余套件因 cargo
+    提前中止未执行。该用例与本轮打包改动无关。
+  * 清理：删除 `target/debug`、`target/godot`、
+    `target/aarch64-linux-android`、`work/out/portable`、NSIS 源码/
+    下载包/旧 3.11。清理后 `du -sh .` = **3.02G**；`work` 1.39G
+    （`work/Data` 0.17G、`work/out` 1.22G，其中 dist 0.60G、
+    aggressive 模板 0.35G、delta 0.16G），`target` 1.56G（仅
+    `release-dist`）。`work/out/dist`、三端模板、delta 源、签名材料、
+    iOS 字体与 NSIS 3.13 保留。
+  * 未创建/推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传发布
+    资产；GitHub latest 仍为 `v0.1.2`，等待用户验收。
