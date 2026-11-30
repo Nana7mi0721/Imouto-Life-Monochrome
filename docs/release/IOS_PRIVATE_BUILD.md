@@ -296,3 +296,25 @@ engine-only IPA；随后在 Windows 侧注入标准/slim Data 与
 按用户要求，本轮**没有上传 `v0.1.2` 的任何 IPA，也没有创建 GitHub Release
 或 tag**。正式分发前仍需由 Sideloadly/开发者证书重新签名，并在真机验证
 标题页、系统 Files 导入/导出与存档保留。
+
+## 12. 0.1.3 build 5 构建产物（2026-11-30，未上传）
+
+GitHub Actions `iOS Unsigned IPA` run `46439058346`（提交 `61049a5`）在
+macOS 上重建 aggressive 定制模板与 GDExtension。此前 run `46434080076`
+的日志显示 `GameView.gd` 因 `WolfGame` 静态类型在编辑器导出阶段无法解析；
+现已改为 `ClassDB.instantiate("WolfGame")`，第二次日志无 GDScript 解析错误。
+
+| 产物 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,559,925 B | `3a6962068089b0457ab583aa649e00bd2297da4d2c23ec66050726a03085c27e` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 130,474,407 B | `24701eaffc4aaa604e19e85d37547ec409805fd9e2ae596b0991b31dd7955df4` |
+
+新 `ios.zip` SHA-256 为
+`2e1d91f6dc50820a5ab5c71de3f644d592fe1cebcfb84446a791d59b52b9ba3d`。
+full IPA 的 `Info.plist` 为 0.1.3 / build 5，Bundle ID
+`com.inusuku.imoutolife`，最低 iOS 15.0；`Data/Save` 仅 `System.sav`，
+media 哈希与 Windows/Android 一致。两个 IPA 的 `SHA256SUMS.txt` 均通过
+`sha256sum -c`，尚未做真机或模拟器启动验收。
+
+本轮没有创建或推送 `v0.1.3` tag，没有创建/编辑 GitHub Release，也没有
+上传任何发布资产。

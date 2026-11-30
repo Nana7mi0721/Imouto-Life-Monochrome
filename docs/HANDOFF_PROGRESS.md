@@ -3045,3 +3045,27 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     iOS 字体与 NSIS 3.13 保留。
   * 未创建/推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传发布
     资产；GitHub latest 仍为 `v0.1.2`，等待用户验收。
+
+* **2026-11-30 iOS 0.1.3 build 5 重打与导出兼容修复**：
+  * 第一次 macOS run `46434080076` 虽成功上传 IPA，但日志显示
+    `GameView.gd` 因 iOS 静态 GDExtension 在编辑器侧不可加载，无法解析
+    `WolfGame` 静态类型及多个 `:=` 返回值。该包不纳入交付。
+  * `GameView.gd` 改为 `var wolf: Object` +
+    `ClassDB.instantiate("WolfGame")`，增加空实例启动错误；其余调用点
+    使用显式 `int` / `Vector2i` / `PackedByteArray` 类型。本地通过
+    `smoke.gd`、`gameview_title_wheel.gd` 与真实存档 `load_save.gd`。
+  * iOS preset `application/version` 由 4 升到 5。第二次 GitHub Actions
+    run `46439058346`（提交 `61049a5`）成功，日志无 `SCRIPT ERROR` /
+    parse error；定制 `ios.zip` SHA-256
+    `2e1d91f6dc50820a5ab5c71de3f644d592fe1cebcfb84446a791d59b52b9ba3d`。
+  * 新 engine-only IPA 26,559,925 B /
+    `3a6962068089b0457ab583aa649e00bd2297da4d2c23ec66050726a03085c27e`；
+    注入当前 Data 与 Noto 字体后，full IPA 130,474,407 B /
+    `24701eaffc4aaa604e19e85d37547ec409805fd9e2ae596b0991b31dd7955df4`。
+  * full IPA 校验：0.1.3 / build 5、Bundle ID
+    `com.inusuku.imoutolife`、iOS 15.0+、`Data/Save` 仅
+    `System.sav`、media `8761e605...`、字体 `b5f0d1a1...`、
+    可执行权限 `100755`、38 个 entry 无重复且 CRC 通过；
+    `tools/package_tui.py --profile verify` 为 `failed=0`。
+  * 旧 build 4 保留在 `work/out/ios-actions/previous-build4/`；
+    未创建/推送 tag 或 Release，未上传发布资产，iOS 尚未真机验收。

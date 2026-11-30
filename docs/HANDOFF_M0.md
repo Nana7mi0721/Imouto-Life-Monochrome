@@ -263,7 +263,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-30）
 
-* **2026-11-30 0.1.3 三端最终本地候选（未发布；Windows/Android 已用最新工具链重打）**：
+* **2026-11-30 0.1.3 三端最终本地候选（未发布；三端均已重打）**：
   Windows/Android/iOS 均已使用定制 Godot 4.7.2 aggressive 模板与同一份
   manifest 剪枝 `standard-delta` 媒体包（733 个文件、342 个 patch、
   `media.pak` 82,949,312 B / SHA-256
@@ -281,12 +281,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   APK 107,981,129 B / `a8080f39...`；GDExtension 2,270,872 B /
   `068d317d...`，定制引擎
   `12f6a51e...`，新证书 `568b54bb...`，v2/v3、zipalign 与
-  `verify-apk --require-so` 通过。iOS 定制模板 `ios.zip`
-  245,850,709 B / `961cf177...`，设备 release 库
-  `fbee5ada...`；CI engine-only IPA 在本地注入同一份 Data 与
-  `NotoSansCJKsc-Bold.otf`，engine-only IPA 26,559,962 B / `a680fffe...`，
-  full IPA 129,735,792 B / `03d3e3a9...`，Info 为 0.1.3 / build 4，
-  ZIP CRC 与 `Data/Save` 校验通过。
+  `verify-apk --require-so` 通过。iOS 已在 macOS CI run `46439058346`
+  重出定制模板与 engine-only IPA；新 `ios.zip` SHA-256
+  `2e1d91f6...`，CI 日志无 GDScript 解析错误。engine-only IPA
+  26,559,925 B / `3a696206...`，在本地注入同一份 Data 与
+  `NotoSansCJKsc-Bold.otf` 后，full IPA 130,474,407 B /
+  `24701eaf...`，Info 为 0.1.3 / build 5，`Data/Save` 仅
+  `System.sav`，媒体、字体、可执行权限与 ZIP CRC 校验通过。
   `tools/package_tui.py` 已能自动探测本机 JDK/NDK、为 `ios-inject`
   选择已打包 Data，并在 `--profile verify` 接受 `checksums.txt` 注释行；
   现有 22 个候选检查 `failed=0`。`cargo test -q --workspace` 运行至

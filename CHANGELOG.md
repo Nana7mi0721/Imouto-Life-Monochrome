@@ -67,14 +67,19 @@
 - **iOS 0.1.3 定制模板与 full IPA**：`build-godot-template.sh` 新增 macOS
   `--ios`，以官方 `ios.zip` 为骨架替换自建 aggressive release arm64
   引擎库，保留 MoltenVK；`package-ios.sh` 支持 `--template` 并校验导出
-  后引擎库哈希。GitHub Actions run `46400460043` 已在 macOS 上完成定制
-  模板、GDExtension、Godot 导出与无签名 `xcodebuild`；模板产物
-  `ios.zip` 245,850,709 B / SHA-256
-  `961cf177306502662c1d6c8d33fabcb9ae6bc3445369b4b1440fa78ace5a2a04`。
+  后引擎库哈希。修复 `GameView.gd` 在 iOS 静态 GDExtension 导出阶段引用
+  `WolfGame` 静态类型导致脚本编译失败的问题，改为运行时
+  `ClassDB.instantiate()`。GitHub Actions run `46439058346` 已在 macOS
+  上重出定制模板、GDExtension、Godot 导出与无签名 `xcodebuild`；
+  新模板 `ios.zip` SHA-256
+  `2e1d91f6dc50820a5ab5c71de3f644d592fe1cebcfb84446a791d59b52b9ba3d`，
+  CI 日志无 GDScript 解析错误。
   engine-only IPA 随后在 Windows 注入同一份 `standard-delta` Data 与
-  `NotoSansCJKsc-Bold.otf`，得到 full IPA 129,735,792 B / SHA-256
-  `03d3e3a954599bf9ef188b4518b6d681fba067ab08f75c0d5a0daf6b587c58d7`；
-  `Info.plist` 为 0.1.3 / build 4。尚无 tag/Release，也未做 iOS 真机或
+  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,559,925 B / SHA-256
+  `3a6962068089b0457ab583aa649e00bd2297da4d2c23ec66050726a03085c27e`，
+  full IPA 130,474,407 B / SHA-256
+  `24701eaffc4aaa604e19e85d37547ec409805fd9e2ae596b0991b31dd7955df4`；
+  `Info.plist` 为 0.1.3 / build 5。尚无 tag/Release，也未做 iOS 真机或
   模拟器启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为

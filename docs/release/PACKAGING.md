@@ -993,10 +993,10 @@ SHA-256。该 run 证明模板构建、GDExtension、Godot 导出、无签名 `x
 
 ### 8.15 0.1.3 三端最终本地候选（2026-11-30，未发布）
 
-> **已被 §8.16 取代（Windows/Android）**：本节是 Rust 1.99.1、
+> **已被 §8.16 取代（三端）**：本节是 Rust 1.99.1、
 > Python 3.10.11、NSIS 3.11 工具链下的候选；最终验收请使用 §8.16
 > 用 Rust 1.100.1 / Python 3.15.2 / NSIS 3.13 重打的 Windows 与
-> Android 包。iOS 本轮未重打，仍沿用本节产物。
+> Android 包，以及重新构建的 iOS build 5 包。
 
 本轮从当前 master（`27eadda` 加本轮打包脚本/预设改动）重打三端候选，
 取代 §8.12 的 `versionCode=4` Android 旧包。Windows、Android 与 iOS
@@ -1065,8 +1065,7 @@ iOS 模板内设备 release 引擎库为
 ### 8.16 0.1.3 打包工具链整改与重打（2026-11-30，未发布）
 
 本节记录 `package_tui.bat` / `package_tui.py` 的流程、环境与工具链审计
-整改结果，以及用新工具链重打的 Windows/Android 本地候选。iOS 的模板、
-engine-only IPA 与 full IPA 未改动，仍使用 §8.15 的产物。
+整改结果，以及用新工具链重打的 Windows/Android/iOS 本地候选。
 
 **工具链**
 
@@ -1098,7 +1097,11 @@ engine-only IPA 与 full IPA 未改动，仍使用 §8.15 的产物。
 - `find_makensis()` 自动选择 `work/out/tools/nsis-*/nsis-*/makensis.exe`
   中版本最高者，并打印 `makensis -VERSION`；低于 3.13 时警告。
 - `godot/export_presets.cfg` 的 Android `version/code` 从 5 升到 6，
-  `version/name` 保持 `0.1.3`。
+  `version/name` 保持 `0.1.3`；iOS `application/version` 从 4 升到 5。
+- `GameView.gd` 对 `WolfGame` 的静态类型改为运行时
+  `ClassDB.instantiate("WolfGame")`，调用返回值使用显式内建类型。
+  iOS 静态 GDExtension 在 macOS 编辑器导出阶段不可加载，原写法会让
+  `GameView.gd` 编译失败；新 CI 日志已无 `SCRIPT ERROR` / parse error。
 
 **重打产物**
 
@@ -1110,6 +1113,8 @@ engine-only IPA 与 full IPA 未改动，仍使用 §8.15 的产物。
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,511,918 | `6d5f353a230ae8877a0979c849adde0288750d60a649f53721ccbe3418d706c2` |
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,317,100 | `54c13a2b9c6f828a4a89039b3c152cc0e48be30438d345648560f72c984053f6` |
 | `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `a8080f3940aec12000b4ac154cbe9aaabb23404bbc7586adb3d162506dd14e05` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,559,925 | `3a6962068089b0457ab583aa649e00bd2297da4d2c23ec66050726a03085c27e` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 130,474,407 | `24701eaffc4aaa604e19e85d37547ec409805fd9e2ae596b0991b31dd7955df4` |
 
 Android 包内：
 
@@ -1127,6 +1132,22 @@ Android 包内：
   APK Signature Scheme v2/v3 通过，`zipalign -c -v 4` 通过，
   `verify-apk --require-so` 通过。
 
+iOS 包内：
+
+- GitHub Actions `iOS Unsigned IPA` run `46439058346`（提交 `61049a5`）
+  在 macOS 上重建 aggressive 定制模板与 GDExtension，新 `ios.zip`
+  SHA-256 `2e1d91f6dc50820a5ab5c71de3f644d592fe1cebcfb84446a791d59b52b9ba3d`；
+- `Info.plist` 为 `0.1.3` / build `5`，Bundle ID
+  `com.inusuku.imoutolife`，最低 iOS 15.0；
+- `Data/media.pak` 82,949,312 B /
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`，
+  与 Windows/Android 相同；
+- Noto 字体 17,002,248 B / `b5f0d1a1...`，`Data/Save` 仅
+  `System.sav`，主可执行文件保留 `100755` 权限，ZIP 38 个 entry 无重复、
+  CRC 通过；
+- 两个 IPA 的 `sha256sum -c` 通过，TUI `--profile verify` 为
+  `failed=0`。
+
 **验证**
 
 - `package_tui.bat --list` 显示 Python 3.15.2 / Pillow 13.0.0；
@@ -1137,6 +1158,9 @@ Android 包内：
   entry（22 个文件）CRC 通过；`sha256sum -c` 通过。
 - Android `aapt2 dump badging`、`apksigner verify --verbose --print-certs`、
   `zipalign -c -v 4`、`verify-apk --require-so` 均通过。
+- iOS CI 日志中无 `GameView.gd` 解析错误；修复前 run `46434080076`
+  曾在静态类型 `WolfGame` 上失败。新包仍为未签名 IPA，
+  尚未做真机或模拟器启动验收。
 - `cargo fmt --all -- --check`、`bash -n tools/*.sh`、
   `py -3.15 -m compileall -q tools` 通过；`bash tools/smoke-godot.sh`
   240 帧为 `pictures=4 sprites=4`，全部 Godot 回归脚本通过；
