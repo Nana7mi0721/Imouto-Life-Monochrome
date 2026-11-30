@@ -509,7 +509,7 @@ work/out/android/private/release-keystore.txt
 
 > **已被 0.1.3 取代**：上述 0.1.2 及更早版本的 release keystore 已丢失。
 > 自 0.1.3 起改用 §8.12 记录的新证书；0.1.0–0.1.2 与新包不能互相覆盖安装。
-> 旧证书指纹仅用于历史核验，不得再用它描述 0.1.3 发布包。
+> 旧证书指纹仅用于历史核验，不得再用它描述 0.1.3 候选包。
 
 发布后清理了 `target/`、`work/out` 顶层一次性截图/日志/提交说明、旧
 `ImoutoLife_fix_bundle_*.zip`、重复的 Android `media.pak`、`portable/`、
@@ -785,11 +785,11 @@ release id `455119795`），上传九个包与根 `SHA256SUMS.txt`。GitHub API
 release keystore、iOS 字体、`work/out/retail_saves/System.sav`、`work/Data`
 与最终 0.1.2 包均保留。
 
-### 8.12 0.1.3 Android 新签名正式发布（2026-11-30）
+### 8.12 0.1.3 Android 新签名本地候选（2026-11-30，未发布）
 
-用户确认 0.1.3 改用新 release 证书，不再要求与 0.1.2 同签名。本轮仅发布
-Android arm64-v8a 正式包；Windows/iOS 最新可用发行包仍为 0.1.2。发布提交以
-annotated tag `v0.1.3` 为准。
+用户确认 0.1.3 改用新 release 证书，不再要求与 0.1.2 同签名。本轮仅构建
+Android arm64-v8a 本地候选；Windows/iOS 最新可用发行包仍为 0.1.2。该候选
+尚未经用户实机验收，不得上传或发布。
 
 构建输入：
 
@@ -804,7 +804,7 @@ annotated tag `v0.1.3` 为准。
 - 干净 `System.sav`：155,615 B / SHA-256
   `aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`。
 
-输出目录 `work/out/dist/android/0.1.3/`：
+本地候选输出目录 `work/out/dist/android/0.1.3/`：
 
 | 文件 | 字节数 | SHA-256 |
 |---|---:|---|
@@ -850,14 +850,9 @@ work/out/android/private/imouto-life-release-2026-backup.zip
   smoke 均通过。
 
 升级要求：0.1.2 及更早版本与 0.1.3 的签名不同，Android 会拒绝直接覆盖
-安装。升级前先在旧版中导出/备份存档，再卸载旧版并安装 0.1.3；卸载会删除
-应用私有目录中的存档。首次安装 0.1.3 后，后续正式版必须继续使用本证书。
-
-GitHub Release：`v0.1.3`
-（`https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3`），
-上传 `ImoutoLife-0.1.3-android-arm64.apk`、`README_ANDROID.txt` 与
-`SHA256SUMS.txt`。Release 说明必须包含新签名迁移警告，不得声称该包与
-0.1.2 同签名。
+安装。若该候选验收通过并发布，升级前先在旧版中导出/备份存档，再卸载旧版并
+安装新版；卸载会删除应用私有目录中的存档。首次安装后，后续正式版必须继续
+使用本证书。
 
 本轮清理移除了 `target/debug/incremental`、`target/release`、
 `target/test-scratch`、旧测试 APK、`_probe/`、`android-test-custom-template/`、
@@ -865,9 +860,15 @@ GitHub Release：`v0.1.3`
 可重建或一次性产物。清理后仓库 14G，`work` 3.5G（`work/Data` 182M、
 `work/out` 3.3G，其中 dist 117M、定制模板 3.0G），`target` 11G。
 
-> **v0.1.3 后续审计修复未重打包**：2026-11-30 的 `d82037a` 全仓审计整改
-> 已在 tag `v0.1.3` 之后合入 master，但本 Release 已上传的 APK 不包含
-> 这些修复（含外部存档导入 P0 防护）。不得在不升版本的情况下替换已发布
-> APK、校验和与 Release 说明；若需交付修复，应 bump `versionCode` /
-> `versionName` 后重打并发布新版本（建议 `0.1.4`）。
+公开状态与误发布事故：
+
+- 该候选未经用户验收即被误创建 tag `v0.1.3` 与 GitHub Release
+  `463134201`；用户指出后，Release 与远端/本地 tag 均已删除。撤下前三个
+  资产各有 1 次下载（APK、`README_ANDROID.txt`、`SHA256SUMS.txt`，共 3
+  次），该影响无法回收。
+- 当前仓库不存在 `v0.1.3` tag/Release，GitHub latest 仍为 `v0.1.2`。
+  未取得用户明确验收与发布授权前，不得重新创建 tag/Release 或上传资产。
+- 本候选构建于全仓审计整改 `65ff945` 之前，不包含这些修复（含外部存档
+  导入 P0 防护），且尚未重打。若验收后需要发布，应从当前 master 重新
+  构建并递增 `versionCode`，不得复用或替换本次误发布的构建。
 

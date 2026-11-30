@@ -8,7 +8,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.3-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
 </p>
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
@@ -57,23 +57,25 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 ### 1. Download Release Packages
 
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-and choose the package for your platform. The current Android build is `v0.1.3`;
-the latest available Windows/iOS builds remain `v0.1.2`.
+and choose the package for your platform. Android 0.1.3 is still in local
+acceptance testing and has not been published; the latest available release is
+`v0.1.2`.
 
-> **Android signing change**: starting with 0.1.3, Android releases use a new
-> release certificate that is incompatible with 0.1.2 and earlier. Before
-> upgrading, back up saves in the old build, uninstall it, and then install
-> 0.1.3. Installing over the old build will fail because the signatures differ;
-> uninstalling removes saves stored in the app-private directory.
+> **Android signing change (not yet released)**: if 0.1.3 passes acceptance and
+> is released, it will use a new certificate that is incompatible with 0.1.2 and
+> earlier. When it ships, back up saves, uninstall the old build, and then
+> install the new package. Installing over the old build will fail because the
+> signatures differ; uninstalling removes saves stored in the app-private
+> directory.
 
 - **Android**:
-  - `ImoutoLife-0.1.3-android-arm64.apk`: arm64-v8a standard-media build using
-    `standard-delta` exact media patches; 64-bit devices only.
+  - The 0.1.3 local candidate is not uploaded; continue using `v0.1.2` from
+    the Releases page.
 - **Windows / iOS**:
   - The latest available releases remain `v0.1.2`; select the matching version
     and platform on the Releases page.
-- Each version's `SHA256SUMS.txt` covers the APKs published for that version;
-  the Android package also includes `README_ANDROID.txt`.
+- Download names and the signing migration note will be updated after 0.1.3
+  passes acceptance testing.
 
 ### 2. Game Data
 

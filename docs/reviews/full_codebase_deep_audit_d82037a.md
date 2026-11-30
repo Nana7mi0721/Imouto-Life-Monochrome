@@ -1,14 +1,15 @@
 # Imouto-Life-Monochrome (`d82037a`) 全仓冷启动深度静态审查与修复指导报告
 
-- **审查基线**：`d82037ac1ba6d6ff225b6c681980c9ea08b400ea`（`v0.1.3`）
+- **审查基线**：`d82037ac1ba6d6ff225b6c681980c9ea08b400ea`（曾临时标注
+  `v0.1.3`，该 tag 与对应误发布 Release 已删除）
 - **审查范围**：全仓冷启动通扫，覆盖全部 **9 个 Rust crate**（`wolf-format`、`wolf-save`、`wolf-vm`、`wolf-audio`、`wolf-render`、`wolf-game`、`wolf-gdext`、`wolf-cli`、`wolf-launcher`）、**Godot 前端**（`GameView.gd`、`WolfKeys.gd`、`WolfText.gd`、`project.godot`、`export_presets.cfg`）及 **打包/工具链**（`tools/`、`.github/workflows/`）。
 - **核心成果**：在先前增量审查覆盖之外，本次全仓深挖额外发现了 **1 处 P0 级外部导入存档 OOM 崩溃漏洞**、**4 处 P1 级缺陷/回归** 与 **5 处 P2 级边界隐患**；下文同步给出每项问题的精确代码级修复指导、回归测试写法与验证命令，确保与既有修复零冲突。
 
 > **整改状态（2026-11-30）**：`AUD-01`..`AUD-09` 已落地，`AUD-10` 的重复
 > 解码优化已落地，三端 standard-delta profile 对齐暂缓。逐项证据与验证结果见
 > [full_codebase_deep_audit_d82037a_FIX_REPORT.md](full_codebase_deep_audit_d82037a_FIX_REPORT.md)。
-> 文末关于 0.1.2 旧 keystore 的阻塞提醒已由 0.1.3 新签名发布解决，不影响本轮
-> 代码整改。
+> 文末关于 0.1.2 旧 keystore 的阻塞提醒已由 0.1.3 新签名本地候选解决；候选
+> 尚未经用户验收和发布，不影响本轮代码整改。
 
 ---
 
@@ -214,4 +215,4 @@
 - **`wolf-vm` 执行与算术**：除零与 `i32::MIN / -1` 均使用 `wrapping_div` 安全处理；协程数量受 `MAX_INSTANCES = 4_096` 硬保护。
 - **`wolf-audio/src/mixer.rs`**：`FadeIn`/`FadeOut` 对 `frames_total == 0` 均有除零保护，采样输出均 `clamp(-1.0, 1.0)`。
 - **`wolf-gdext` / `wolf-launcher` 的 `unsafe` 块**：全部集中在 Windows Win32 图标/时钟与 iOS Objective-C FFI 桥接，边界清晰、空指针与生命周期处理规范。
-- **外部发版阻塞提醒**：`0.1.2` Android release keystore（SHA-256 `ea94042a...`）找回前，切勿用新签名覆盖发布 `0.1.3` Android 正式包。
+- **外部发版提醒**：`0.1.2` Android release keystore（SHA-256 `ea94042a...`）已丢失；`0.1.3` 本地候选已改用新签名。候选尚未经用户验收，禁止创建 tag/Release 或上传资产。

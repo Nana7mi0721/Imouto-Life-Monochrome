@@ -212,18 +212,18 @@ exact 档已经接入生产链路：
   733 个媒体文件，342 个 patch（146 JPEG + 196 PNG）。
 - Rust 实包 sweep：PNG patch 逐字节一致；JPEG patch 因 Pillow 与
   Rust `image` 的 IDCT 舍入不同，共有 145,077 个像素位置差异，
-  最大通道差 2。该差异已在发布说明中如实标注，不宣称 JPEG 逐字节一致。
+  最大通道差 2。该差异已在研究记录中如实标注，不宣称 JPEG 逐字节一致。
 - Android 0.1.3 打包链路已用 `versionCode=4`、`versionName=0.1.3`
   验证：debug APK 使用官方 debug 模板；release 测试 APK 使用本轮从
   Godot 4.7.2 源码构建的 aggressive 模板，并用 0.1.2 aggressive 引擎
   模板交叉验证。两者均包含上述 delta `media.pak`，且
   `libwolf_gdext.so`、zipalign 和 `verify-apk --require-so` 通过。
 
-**发布签名（2026-11-30 已解决）**：0.1.2 的 release keystore
+**签名决策（2026-11-30）**：0.1.2 的 release keystore
 `work/out/android/private/imouto-life-release.keystore` 已不在工作区，
 全盘/历史会话/回收站/归档检索均未找到副本。在“必须与 0.1.2 同签名”
-的前提下，debug 或新 keystore 不能作为覆盖升级的 0.1.3 发布包；恢复
-keystore 后才能直接重签已验收的候选 APK。用户随后确认 0.1.3 改用新
-release 证书；正式 APK 已用新 keystore 重打并通过 v2/v3 校验，0.1.2
-及更早版本必须先备份存档并卸载旧版再安装。证书与产物详见
+的前提下，debug 或新 keystore 不能作为覆盖升级的 0.1.3 正式产物；用户随后
+确认 0.1.3 改用新 release 证书。本地候选 APK 已用新 keystore 重打并通过
+v2/v3 校验，但尚未经用户验收或发布；若验收后发布，0.1.2 及更早版本必须
+先备份存档并卸载旧版再安装。证书与产物详见
 `docs/release/PACKAGING.md` §8.12。

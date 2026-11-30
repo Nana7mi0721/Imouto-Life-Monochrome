@@ -27,21 +27,23 @@
 - **打包效率**：`delta_media.py` 分组阶段不再对全部图片重复 `load()`，
   保留相同的媒体格式与输出结果。
 
-## [0.1.3] - 2026-11-30
+## [0.1.3] - 待验收（本地构建 2026-11-30）
 
-### 发布（Release）
-- **Android 0.1.3**：仅发布 arm64-v8a APK，`versionName=0.1.3`、
-  `versionCode=4`。正式包为 107,972,937 B，SHA-256
+### 本地候选（未发布）
+- **Android 0.1.3**：仅构建 arm64-v8a 本地候选 APK，`versionName=0.1.3`、
+  `versionCode=4`。候选 APK 为 107,972,937 B，SHA-256
   `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`；
   使用 Godot 4.7.2 aggressive 定制模板与 `standard-delta` 媒体包构建。
-  Release 同时提供 `README_ANDROID.txt` 和 `SHA256SUMS.txt`。
+  本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
-  新包通过 APK Signature Scheme v2/v3 校验，但无法覆盖安装 0.1.2 或更早
-  版本；升级前必须备份存档并卸载旧版。卸载会删除应用私有目录中的存档。
-- **平台范围**：本轮仅发布 Android 包；Windows/iOS 最新可用发行包仍为
-  `v0.1.2`，不要使用 0.1.3 的版本号描述这些平台的已发布包。
+  候选包通过 APK Signature Scheme v2/v3 校验，但无法覆盖安装 0.1.2 或更早
+  版本；验收后若发布，升级前必须备份存档并卸载旧版。卸载会删除应用私有
+  目录中的存档。
+- **公开状态**：0.1.3 tag 与误创建的 GitHub Release 已撤下；当前 Releases
+  最新可用包仍为 `v0.1.2`。撤下前三个资产各有 1 次下载（共 3 次），该影响
+  无法回收；验收完成前不得重新创建 0.1.3 tag/Release 或上传 0.1.3。
 
 ### 新增（Added）
 - **原版媒体精确差分压缩**：对 manifest 剪枝后的 733 个标准媒体文件启用

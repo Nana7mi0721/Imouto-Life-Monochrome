@@ -2,9 +2,9 @@
 
 - 审计基线：`d82037ac1ba6d6ff225b6c681980c9ea08b400ea`
 - 审计报告：[full_codebase_deep_audit_d82037a.md](full_codebase_deep_audit_d82037a.md)
-- 整改范围：`AUD-01`..`AUD-10`；本轮只发布 Android，未重打包
+- 整改范围：`AUD-01`..`AUD-10`；本轮只整改源码，未重打包任何平台包
 - 结论：1 个 P0、4 个 P1 与 4 个 P2 已完成；`AUD-10` 的重复解码已优化，
-  Windows/iOS/TUI 的 standard-delta 对齐按当前发布范围暂缓
+  Windows/iOS/TUI 的 standard-delta 对齐按当前 Android 候选范围暂缓
 
 ## 逐项状态
 
@@ -95,7 +95,14 @@ GODOT_BIN=... bash tools/smoke-godot.sh
 
 ## 发布状态
 
-本轮整改发生在已发布 `v0.1.3` tag 之后。GitHub Release 上已有的 APK
-不包含这些修复，未覆盖 APK、`SHA256SUMS.txt` 或 Release 说明。若要向
-玩家交付修复，应提升 `versionCode` / `versionName` 后重打，建议发布
-`0.1.4`。
+本轮整改未重新打包。现有 0.1.3 Android APK 构建于整改之前，不包含这些
+修复；它仅是本地候选，尚未经用户实机验收。
+
+此前误操作曾创建 `v0.1.3` tag 与 GitHub Release `463134201`，现已全部
+撤下。撤下前 APK、`README_ANDROID.txt`、`SHA256SUMS.txt` 各有 1 次下载
+（共 3 次），该影响无法回收。当前 GitHub latest 仍为 `v0.1.2`，仓库不存在
+`v0.1.3` tag/Release。
+
+未取得用户明确验收与发布授权前，不得重新创建 tag/Release 或上传资产。
+若验收后需要发布，应从当前 master 重新构建并递增 `versionCode`，不得复用
+或替换本次误发布的构建。

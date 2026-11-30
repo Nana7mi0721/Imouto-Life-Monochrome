@@ -275,11 +275,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   交接见 `docs/reviews/full_codebase_deep_audit_d82037a.md` 与
   `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`。
 
-  **注意**：这些修复在已发布 tag `v0.1.3` 之后进入 master；GitHub Release
-  `v0.1.3` 的 APK 不包含本轮修复，未擅自覆盖已发布资产/哈希。若将修复
-  交付给玩家，应升版重打（建议 `0.1.4`），不要直接替换 `v0.1.3`。
+  **注意**：0.1.3 Android 候选 APK 构建于本轮整改之前，不包含这些修复；
+  本轮未重建、未发布。误创建的 `v0.1.3` tag/Release 已撤下，撤下前共有
+  3 次资产下载；GitHub latest 仍为 `v0.1.2`。未取得用户明确验收与发布授权
+  前不得重新发布。若验收后需要交付修复，应从当前 master 重打并递增
+  `versionCode`。
 
-* **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名发布**：
+* **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名本地候选**：
   版本已升至 `0.1.3`，Android `versionCode=4`、`versionName=0.1.3`；
   Windows/iOS preset 同步到 0.1.3。运行时 `Assets::load()` 已接入
   `WOLFDLT1`（mode 1/2、单层 base、嵌套/循环拒绝、尺寸/路径/内存上限、
@@ -300,7 +302,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`），
   用该模板生成的 release 测试 APK 为 107,972,937 B；另用 0.1.2
   aggressive 引擎模板交叉验证 109,922,633 B。测试 APK 仅作设备验证，
-  未作为发布资产；正式包改用新 release 证书重打。
+  未作为发布资产；本地候选改用新 release 证书重打。
 
   **签名决策（2026-11-30）**：用户确认放弃与 0.1.2 同证书，0.1.3 改用新
   release keystore。旧证书 SHA-256
@@ -312,20 +314,20 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `release-keystore.txt`，另生成
   `imouto-life-release-2026-backup.zip`；必须立即复制到离线介质。
 
-  正式 APK 为 `work/out/dist/android/0.1.3/
+  本地候选 APK 为 `work/out/dist/android/0.1.3/
   ImoutoLife-0.1.3-android-arm64.apk`，107,972,937 B / SHA-256
   `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`。
   已核验 `versionCode=4`/`0.1.3`、arm64-v8a、v2/v3 新签名、zipalign、
   `verify-apk --require-so`、delta 媒体哈希与 arm64 SO 哈希；0.1.2 及更早
-  版本不可直接覆盖升级，必须先备份存档并卸载旧版。GitHub Release
-  `v0.1.3` 仅发布 Android 包，Windows/iOS 最新可用包仍为 0.1.2。
+  版本不可直接覆盖升级，若验收后发布，升级前必须先备份存档并卸载旧版。
+  该候选尚未经用户实机验收；当前 GitHub latest 仍为 0.1.2。
 
   本轮同时修正 `tools/build-godot-template.sh` Android 构建缺少
   `win-env.bat` 的问题；定制模板 Gradle 依赖解析需显式走本机
   `127.0.0.1:7890` 代理并使用阿里云 Maven 镜像（仅 `work/out` 构建
   临时目录，未改仓库构建文件）。最终验证：`cargo fmt --check`、整仓
   Clippy、无数据 workspace 测试、`wolf-cli verify`（PASS 64 / 1 pending）
-  与完整 Godot headless smoke 全通过。发布细节见
+  与完整 Godot headless smoke 全通过。打包细节见
   `docs/release/PACKAGING.md` §8.12。
 
 * **2026-11-29 标准包 `WOLFDLT1` 可行性实测（当时尚未接入生产）**：按 manifest

@@ -2799,7 +2799,7 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     不保留任何未签名/异签名成品。
   * `work/out/package_tui_config.json` 的版本已从 0.1.2 更新到 0.1.3。
 
-* **2026-11-30 0.1.3 Android 新签名正式发布**：
+* **2026-11-30 0.1.3 Android 新签名本地候选构建与误发布撤回**：
   * 用户确认放弃与 0.1.2 同证书。新 release keystore 一次性生成于
     `work/out/android/private/imouto-life-release-2026.keystore`（PKCS#12、
     RSA 4096、alias `imoutolife`、有效期 10000 天）；证书 SHA-256
@@ -2810,11 +2810,11 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     说明：0.1.3 起换证书，0.1.2 及更早版本直接覆盖会失败，升级前必须备份
     存档并卸载旧版，卸载会删除应用私有目录中的存档。
   * 使用 Godot 4.7.2 aggressive 定制模板与
-    `work/out/delta/0.1.3/media-src` 重打正式包：
+    `work/out/delta/0.1.3/media-src` 重打本地候选包：
     `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk`
     107,972,937 B / SHA-256
     `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`。
-  * 发布核验：`aapt` 为 `com.inusuku.imoutolife` / `versionCode=4` /
+  * 候选包核验：`aapt` 为 `com.inusuku.imoutolife` / `versionCode=4` /
     `versionName=0.1.3` / arm64-v8a；`apksigner` v2/v3 通过且新证书指纹
     一致；`zipalign -c -P 16 4` 与 `verify-apk --require-so` 通过；APK 内
     delta 媒体哈希 `8761e605...`、`System.sav` 哈希 `aaf62fc5...`、
@@ -2822,10 +2822,14 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * 整仓验证复跑通过：`cargo fmt --all -- --check`、`cargo clippy -q
     --workspace --all-targets -- -D warnings`、无数据 workspace 测试、
     `wolf-cli verify`（PASS 64 / 1 pending）和完整 Godot headless smoke。
-  * 文档同步：README/README_EN 改为 Android 0.1.3、Windows/iOS 仍为
-    0.1.2，并加入换签名迁移警告；CHANGELOG 新增 0.1.3；
+  * 文档同步：README/README_EN 先把 Android 0.1.3 写成已发布，随后已纠正为
+    本地验收、未发布；CHANGELOG 新增 0.1.3；
     `docs/release/PACKAGING.md` 新增 §8.12 记录构建输入、哈希、证书与
     升级要求；`docs/HANDOFF_M0.md` §11.1 更新当前状态。
+  * **误发布撤回**：用户指出尚未测试修改效果后，已删除误创建的 GitHub
+    Release `463134201` 与远端/本地 tag `v0.1.3`；GitHub latest 恢复为
+    `v0.1.2`。撤下前 APK、`README_ANDROID.txt`、`SHA256SUMS.txt` 各有
+    1 次下载（共 3 次），该影响无法回收。
   * 里程碑清理：移除 `target/debug/incremental`、`target/release`、
     `target/test-scratch`、旧测试 APK（`work/out/device-test/`）、
     `_probe/`、`android-test-custom-template/`、`release-cache/`、
@@ -2856,7 +2860,7 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     早退时更新当前 voice 音量而不重启，新增实时降音量且保持播放位置的回归。
   * **AUD-10（部分）**：`delta_media.py` 分组阶段移除多余 `opened.load()`，
     避免 671 张图二次完整像素解码；Windows/iOS/TUI 的
-    standard-delta profile 对齐按当前仅 Android 发布范围暂缓。
+    standard-delta profile 对齐按当前仅 Android 候选范围暂缓。
   * 验证：`cargo fmt --all -- --check`、整仓
     `cargo clippy --workspace --all-targets -- -D warnings`、无数据
     workspace 测试全通过；`wolf-cli verify` 为 PASS 64 / 1 pending；
@@ -2865,8 +2869,9 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     差 2）；`python tools/package_tui.py --profile android --dry-run --yes`
     与完整 Godot headless smoke 通过（`app_version_fallback=0.1.3`、
     save_transfer 通过）。
-  * 已发布 `v0.1.3` APK 构建于 tag 之前，不含本轮修复；未覆盖 Release
-    资产/校验和。若向玩家交付修复，应升版重打（建议 0.1.4）。
+  * 0.1.3 Android 候选 APK 构建于本轮整改之前，不含这些修复；本轮未
+    重打包、未发布。若用户验收后交付修复，应从当前 master 重打并递增
+    `versionCode`。
   * 审计报告与整改交接已归档到
     `docs/reviews/full_codebase_deep_audit_d82037a.md` 与
     `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`，
@@ -2875,3 +2880,12 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     一次性基线 media.pak（97M）、Godot roundtrip 存档与 Python
     `__pycache__`。清理后仓库 14G，`work` 3.5G（`work/Data` 182M、
     `work/out` 3.3G，其中 dist 117M），`target` 11G。
+
+* **2026-11-30 发布闸门与状态纠正**：
+  * 在 `AGENTS.md` §5 增加硬性发布闸门：自主 commit/push 不等于发版；
+    未经用户明确确认“已验收、可以发布”，禁止创建或推送 `v*` tag、创建或
+    编辑 GitHub Release、上传任何发布资产。
+  * README/README_EN、CHANGELOG、`docs/HANDOFF_M0.md`、本文件、
+    `docs/release/PACKAGING.md` 与审计报告统一改为：0.1.3 仅为本地候选，
+    尚未验收；误创建 Release `463134201` 后已删除，tag 已删除，撤下前
+    共有 3 次资产下载；当前最新公开版本仍为 0.1.2。
