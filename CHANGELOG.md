@@ -4,6 +4,29 @@
 
 ---
 
+## [未发布]
+
+### 修复（Fixed）
+- **外部存档导入 OOM（P0）**：`VariableType::parse` 不再允许
+  `numeric == 0` 绕过剩余字节检查。空字段配置限制为 65,536 行，非空配置按
+  每字段至少 4 字节校验，并限制行向量预分配；恶意 `.sav` 不再能借
+  `u32::MAX` 行数触发巨量分配。
+- **差分底图来源混用（P1）**：`WOLFDLT1` 现在区分 `media.pak` 与外部来源。
+  `media.pak` 内的 delta 只接受同样来自 pack 的底图；overlay、散文件或
+  byte patch 覆写底图时返回 `Delta` 错误，不再静默合成错图。裸文件 delta
+  测试夹具保持兼容。
+- **GDExtension 读档软锁（P1）**：`WolfGame.load_save()` 改用
+  `resume_loaded_map_with_fallback()`，与游戏帧内读档一致；地图快照无法
+  匹配时回退 `SampleMapA`，避免有画面但没有活动地图事件。
+- **版本与隐私回归（P1）**：Godot 的 `APP_VERSION_FALLBACK` 升至 0.1.3，
+  smoke 校验其与 Cargo 版本一致；`package_tui.py` 删除本机私人 Godot
+  路径，并在 Cargo 版本无法解析时明确失败。
+- **防御边界与音频对称性（P2）**：差分路径大小写比较统一为 ASCII 小写；
+  `blit_rect` 增加跨行、偏移和加法溢出检查；重复的 BGS 同曲指令会即时
+  更新当前音轨音量且不重启播放。
+- **打包效率**：`delta_media.py` 分组阶段不再对全部图片重复 `load()`，
+  保留相同的媒体格式与输出结果。
+
 ## [0.1.3] - 2026-11-30
 
 ### 发布（Release）

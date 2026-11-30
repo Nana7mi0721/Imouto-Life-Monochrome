@@ -2834,3 +2834,44 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `work/Data`、干净 `System.sav` 与新签名材料。
   * 清理后占用：仓库 `14G`，`work` 3.5G（`work/Data` 182M、
     `work/out` 3.3G，其中 dist 117M、定制模板 3.0G），`target` 11G。
+
+* **2026-11-30 `d82037a` 全仓深度审计整改（未重打包）**：
+  * **AUD-01 / P0**：`VariableType::parse` 对空字段配置设 65,536 行硬上限；
+    非空配置按每字段至少 4 字节（含字符串长度前缀）执行 `ensure_fits`；
+    `Vec::with_capacity` 设为 `row_count.min(4096)`。新增空 config 与纯字符串
+    config 的 `u32::MAX` 行数回归，阻断恶意 `.sav` 导入 OOM。
+  * **AUD-03 / AUD-07 / AUD-08**：`Assets` 新增 `AssetSource` 与
+    大小写不敏感的 `asset_sources` 映射；pack 内 delta 的底图若被
+    overlay/散文件/byte patch 覆盖则返回 `Delta` 错误。`delta_names` 改
+    ASCII 小写 key；`blit_rect` 补跨行、偏移与加法溢出检查。新增 pack +
+    overlay 冲突、无 overlay 成功及 blit 越界回归。
+  * **AUD-04 / AUD-06**：GDExtension `load_save()` 改用
+    `resume_loaded_map_with_fallback()`；`validate_save_bytes` 注释改为
+    “结构有效”，保留 F-05 坏 checksum 仅警告的既有策略。
+  * **AUD-02 / AUD-05**：Godot `APP_VERSION_FALLBACK` 升到 0.1.3；
+    `smoke.gd` 新增 Cargo.toml 版本一致性断言。`package_tui.py` 删除
+    `E:\Study...` / `D:\Program...` 私人路径，Cargo 版本缺失时明确退出。
+    同步修正 `save_transfer.gd` 仍硬编码 `version=0.1.2` 的夹具。
+  * **AUD-09**：Mixer 新增 `set_bgs_voice_volume()`；Engine 对同路径 BGS
+    早退时更新当前 voice 音量而不重启，新增实时降音量且保持播放位置的回归。
+  * **AUD-10（部分）**：`delta_media.py` 分组阶段移除多余 `opened.load()`，
+    避免 671 张图二次完整像素解码；Windows/iOS/TUI 的
+    standard-delta profile 对齐按当前仅 Android 发布范围暂缓。
+  * 验证：`cargo fmt --all -- --check`、整仓
+    `cargo clippy --workspace --all-targets -- -D warnings`、无数据
+    workspace 测试全通过；`wolf-cli verify` 为 PASS 64 / 1 pending；
+    `media_delta` 8/8、assets lib 11/11；重新生成基线 media.pak 后执行
+    733 图实包 sweep 通过（PNG 逐字节一致，JPEG 145,077 像素差、最大通道
+    差 2）；`python tools/package_tui.py --profile android --dry-run --yes`
+    与完整 Godot headless smoke 通过（`app_version_fallback=0.1.3`、
+    save_transfer 通过）。
+  * 已发布 `v0.1.3` APK 构建于 tag 之前，不含本轮修复；未覆盖 Release
+    资产/校验和。若向玩家交付修复，应升版重打（建议 0.1.4）。
+  * 审计报告与整改交接已归档到
+    `docs/reviews/full_codebase_deep_audit_d82037a.md` 与
+    `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`，
+    并在 `docs/reviews/README.md` 索引。
+  * 收尾清理删除 `target/debug/incremental`、`target/test-scratch`、
+    一次性基线 media.pak（97M）、Godot roundtrip 存档与 Python
+    `__pycache__`。清理后仓库 14G，`work` 3.5G（`work/Data` 182M、
+    `work/out` 3.3G，其中 dist 117M），`target` 11G。

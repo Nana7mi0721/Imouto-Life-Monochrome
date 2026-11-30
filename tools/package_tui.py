@@ -189,14 +189,20 @@ def workspace_version() -> str:
     cargo = REPO_ROOT / "Cargo.toml"
     try:
         text = cargo.read_text(encoding="utf-8")
-    except OSError:
-        return "0.1.0"
-    match = re.search(
-        r"^\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"",
-        text,
-        re.MULTILINE,
-    )
-    return match.group(1) if match else "0.1.0"
+    except OSError as error:
+        raise SystemExit(f"error: cannot read {cargo}: {error}") from error
+    in_workspace_package = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("["):
+            in_workspace_package = line == "[workspace.package]"
+            continue
+        if not in_workspace_package or not line.startswith("version"):
+            continue
+        match = re.fullmatch(r'version\s*=\s*"([^"]+)"', line)
+        if match:
+            return match.group(1)
+    raise SystemExit(f"error: [workspace.package].version is missing from {cargo}")
 
 
 def load_config() -> dict[str, object]:
@@ -293,10 +299,6 @@ def find_godot() -> str | None:
         REPO_ROOT.parent.parent
         / "tools"
         / "Godot_v4.7.2-stable"
-        / "Godot_v4.7.2-stable_win64.exe",
-        Path(r"E:\Study\github program\Godot_v4.7.2-stable")
-        / "Godot_v4.7.2-stable_win64.exe",
-        Path(r"D:\Program\Godot_v4.7.2-stable")
         / "Godot_v4.7.2-stable_win64.exe",
     ]
     for guess in guesses:

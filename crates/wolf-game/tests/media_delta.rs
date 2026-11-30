@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wolf_format::media_pack::MediaPack;
+use wolf_format::media_pack::{MediaPack, MediaPackWriter};
 use wolf_game::assets::{AssetError, Assets, DEFAULT_CACHE_BYTES, MAX_DELTA_PIXELS};
 
 const WEBP_2X2: &[u8] = &[
@@ -122,6 +122,62 @@ fn mode1_reconstructs_the_exact_rectangle_and_reports_the_canvas_size() {
     assert_eq!(image.size(), (3, 3));
     assert_eq!(image.rgba, expected_mode1());
     assert!(assets.cached("Picture/delta.png").is_some());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
+    let root = scratch_dir("pack-override");
+    let pack_source = root.join("pack-source");
+    fs::create_dir_all(&pack_source).expect("pack source dir");
+    let base_path = pack_source.join("base.png");
+    image::save_buffer(&base_path, &base_3x3(), 3, 3, image::ColorType::Rgba8).expect("base png");
+    let delta_path = pack_source.join("delta.png");
+    fs::write(
+        &delta_path,
+        delta_bytes(1, (3, 3), (1, 1, 2, 2), "Picture/base.png", WEBP_2X2),
+    )
+    .expect("delta body");
+
+    let mut writer = MediaPackWriter::new();
+    writer
+        .add_file("Picture/base.png", &base_path)
+        .expect("pack base");
+    writer
+        .add_file("Picture/delta.png", &delta_path)
+        .expect("pack delta");
+    writer.write(root.join("media.pak")).expect("write pack");
+
+    let mut packed = Assets::new(&root);
+    let image = packed
+        .load("Picture/delta.png")
+        .expect("pack-internal base loads");
+    assert_eq!(image.rgba, expected_mode1());
+
+    let overlay = root.join("overlay");
+    fs::create_dir_all(overlay.join("Picture")).expect("overlay dir");
+    let mut changed = base_3x3();
+    changed[0] ^= 0xFF;
+    image::save_buffer(
+        overlay.join("Picture/base.png"),
+        &changed,
+        3,
+        3,
+        image::ColorType::Rgba8,
+    )
+    .expect("overlay base png");
+
+    let mut overridden = Assets::with_overlays(&root, vec![overlay]);
+    let error = overridden
+        .load("Picture/delta.png")
+        .expect_err("pack delta must not accept an external base");
+    assert!(
+        matches!(
+            &error,
+            AssetError::Delta { detail, .. } if detail.contains("external")
+        ),
+        "unexpected error: {error:?}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 

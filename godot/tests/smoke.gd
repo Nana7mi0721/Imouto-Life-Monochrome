@@ -18,6 +18,9 @@ class _FrozenSnapshotProbe extends "res://scripts/GameView.gd":
 
 
 func _init() -> void:
+	if _check_version_fallback() != 0:
+		quit(1)
+		return
 	if _check_overlay_batch() != 0:
 		quit(1)
 		return
@@ -58,6 +61,54 @@ func _init() -> void:
 		quit(1)
 		return
 	quit(0)
+
+
+func _check_version_fallback() -> int:
+	var script: Script = load("res://scripts/GameView.gd")
+	if script == null:
+		push_error("smoke: cannot load GameView.gd for the version check")
+		return 1
+	var constants: Dictionary = script.get_script_constant_map()
+	var fallback := str(constants.get("APP_VERSION_FALLBACK", ""))
+	if fallback.is_empty():
+		push_error("smoke: GameView.gd has no APP_VERSION_FALLBACK")
+		return 1
+
+	var cargo_path := ProjectSettings.globalize_path("res://").path_join(
+		"../Cargo.toml"
+	).simplify_path()
+	var cargo := FileAccess.open(cargo_path, FileAccess.READ)
+	if cargo == null:
+		push_error("smoke: cannot read Cargo.toml at " + cargo_path)
+		return 1
+	var cargo_text := cargo.get_as_text()
+	cargo.close()
+
+	var cargo_version := ""
+	var in_workspace_package := false
+	for raw_line in cargo_text.split("\n"):
+		var line := raw_line.strip_edges()
+		if line.begins_with("["):
+			in_workspace_package = line == "[workspace.package]"
+			continue
+		if not in_workspace_package or not line.begins_with("version"):
+			continue
+		var parts := line.split("=", true, 1)
+		if parts.size() == 2 and parts[0].strip_edges() == "version":
+			cargo_version = parts[1].strip_edges().trim_prefix("\"").trim_suffix("\"")
+			break
+
+	if cargo_version.is_empty():
+		push_error("smoke: Cargo.toml has no [workspace.package].version")
+		return 1
+	if fallback != cargo_version:
+		push_error(
+			"smoke: APP_VERSION_FALLBACK=%s, Cargo.toml workspace version=%s"
+			% [fallback, cargo_version]
+		)
+		return 1
+	print("smoke: app_version_fallback=", fallback)
+	return 0
 
 
 func _check_overlay_batch() -> int:

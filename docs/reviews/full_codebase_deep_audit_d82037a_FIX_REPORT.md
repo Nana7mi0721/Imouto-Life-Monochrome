@@ -1,0 +1,101 @@
+# `d82037a` 全仓深度审计整改交接
+
+- 审计基线：`d82037ac1ba6d6ff225b6c681980c9ea08b400ea`
+- 审计报告：[full_codebase_deep_audit_d82037a.md](full_codebase_deep_audit_d82037a.md)
+- 整改范围：`AUD-01`..`AUD-10`；本轮只发布 Android，未重打包
+- 结论：1 个 P0、4 个 P1 与 4 个 P2 已完成；`AUD-10` 的重复解码已优化，
+  Windows/iOS/TUI 的 standard-delta 对齐按当前发布范围暂缓
+
+## 逐项状态
+
+| 编号 | 状态 | 落地内容 |
+|---|---|---|
+| AUD-01 | 完成 | `VariableType::parse` 对空 config 限制 65,536 行；非空 config 按每字段至少 4 字节校验；行向量预分配上限 4,096 |
+| AUD-02 | 完成 | `APP_VERSION_FALLBACK="0.1.3"`；Godot smoke 校验 Cargo workspace 版本；TUI 版本解析失败直接报错 |
+| AUD-03 | 完成（无格式变更） | `Assets` 记录 `AssetSource`；pack delta 的 base 被 overlay、散文件或 byte patch 覆盖时返回 `Delta` 错误 |
+| AUD-04 | 完成 | GDExtension `load_save()` 改调 `resume_loaded_map_with_fallback()` |
+| AUD-05 | 完成 | 删除 TUI 中两处本机私人 Godot 路径，仅保留通用相对/PATH 探测 |
+| AUD-06 | 完成（按 F-05） | 注释改为“结构有效”；坏 checksum 仍允许导入并告警，不改变既有契约 |
+| AUD-07 | 完成 | `delta_names` 与来源映射统一使用 ASCII 小写 key |
+| AUD-08 | 完成 | `blit_rect` 增加跨行、行宽、目标长度与加法溢出检查 |
+| AUD-09 | 完成 | `set_bgs_voice_volume()` + Engine 同曲早退更新当前 BGS 音量且不重启 |
+| AUD-10 | 部分完成 | 删除 delta 分组阶段多余 `opened.load()`；三端 standard-delta profile 对齐暂缓 |
+
+## 关键设计
+
+### 外部存档 OOM
+
+`ensure_fits(count, item)` 在 `item == 0` 时恒通过，原来的
+`numeric * 4` 正好落入该分支。修复同时覆盖两种情况：
+
+- 空 config：没有字段可消费字节，直接限制行数；
+- 纯字符串 config：每行至少包含每个字段的 4 字节长度前缀；
+- 所有路径的 `Vec::with_capacity` 最多预分配 4,096 行，其余由实际输入
+  字节继续约束。
+
+新增两条不依赖真实数据的回归，分别覆盖空 config 与 `[2000]` 字符串
+config 的 `u32::MAX` 行数。
+
+### WOLFDLT1 底图来源
+
+不改变 `WOLFDLT1` 二进制格式。`read_one` / `read_bytes` 现在返回私有
+`AssetSource`：
+
+- 命中 overlay、根目录散文件或发生 byte patch -> `External`；
+- 直接来自只读 `media.pak` -> `MediaPack`。
+
+来源映射按 normalize 后的小写路径保留到 LRU 淘汰之后，并在 `clear()`
+清空。`media.pak` 内 delta 只接受 `media.pak` 内 base；散文件 delta 仍可
+使用散文件 base，因此既有测试夹具不受影响。
+
+本方案不引入 `base_crc32`，不能识别“同名但内容已替换的另一个
+media.pak”；如需强绑定应新增 `WOLFDLT2`。
+
+### GDExtension 读档
+
+裸 `load_save` 与帧内 `220 SaveLoad` 现在都走：
+
+```rust
+game.resume_loaded_map_with_fallback()
+```
+
+快照无法匹配时回退 `SampleMapA` 并写入诊断，避免读档后只有画面、没有
+活动地图事件。
+
+### 音频与渲染防御
+
+- 同路径 BGS 指令更新当前 voice 增益，不重置采样位置或 fade-in；
+- `blit_rect` 使用 checked 运算并显式限制
+  `x_offset + row_bytes <= dst_stride`。
+
+## 验证记录
+
+已执行：
+
+```text
+cargo fmt --all -- --check
+cargo clippy -q --workspace --all-targets -- -D warnings
+WOLF_DATA_ROOT="$PWD/work/__no_data__" cargo test -q --workspace
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
+cargo test -q -p wolf-game --test media_delta
+cargo test -q -p wolf-game --lib assets::tests
+python tools/package_tui.py --profile android --dry-run --yes
+GODOT_BIN=... bash tools/smoke-godot.sh
+```
+
+结果：
+
+- workspace 无数据测试全绿；`media_delta` 8/8，assets lib 11/11；
+- `wolf-cli verify`：PASS 64 / 1 pending；
+- 重新生成基线 `media.pak` 后，733 张图 delta sweep 通过：
+  PNG 逐字节一致；JPEG 已知 145,077 像素差、最大通道差 2；
+- Android TUI dry-run 正确显示 `0.1.3` 与 delta 之外的现有打包计划；
+- 完整 Godot headless smoke 通过，包含
+  `app_version_fallback=0.1.3`、save transfer 与全部既有交互断言。
+
+## 发布状态
+
+本轮整改发生在已发布 `v0.1.3` tag 之后。GitHub Release 上已有的 APK
+不包含这些修复，未覆盖 APK、`SHA256SUMS.txt` 或 Release 说明。若要向
+玩家交付修复，应提升 `versionCode` / `versionName` 后重打，建议发布
+`0.1.4`。

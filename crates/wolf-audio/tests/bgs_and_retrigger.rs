@@ -128,3 +128,48 @@ fn replaying_the_same_bgm_path_does_not_restart_the_voice() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn replaying_the_same_bgs_path_updates_volume_without_restarting() {
+    let (root, step) = step_wav();
+    let mut engine = Engine::null_with_overlays(&root, Vec::new());
+    let file = step
+        .strip_prefix(&root)
+        .expect("fixture below root")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    engine
+        .play_bgs_with_fade(&file, true, 1.0, 0)
+        .expect("first play");
+    let before = engine.render_offline(32_000);
+    let tail = *before.last().expect("samples");
+    assert!(
+        tail > 0.7,
+        "the BGS must have reached its loud half before the repeat: {tail}"
+    );
+
+    engine
+        .play_bgs_with_fade(&file, true, 0.25, 0)
+        .expect("repeat play");
+    let after = engine.render_offline(64);
+    assert!(
+        (after[0] - 0.2).abs() < 1e-5,
+        "a repeated BGS command must update the live voice gain without restarting it: {}",
+        after[0]
+    );
+
+    engine.stop_bgs(0);
+    engine
+        .play_bgs_with_fade(&file, true, 1.0, 0)
+        .expect("play after stop");
+    let restarted = engine.render_offline(64);
+    for sample in &restarted {
+        assert!(
+            sample.abs() < 0.01,
+            "after a stop the BGS must start from the beginning: {sample}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

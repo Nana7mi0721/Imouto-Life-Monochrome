@@ -312,6 +312,13 @@ impl Mixer {
         self.bgm_volume = volume.clamp(0.0, 1.0);
     }
 
+    /// Update the gain of the currently playing BGS voice without restarting it.
+    pub fn set_bgs_voice_volume(&mut self, volume: f32) {
+        if let Some(voice) = self.bgs.as_mut() {
+            voice.volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
     pub fn set_se_volume(&mut self, volume: f32) {
         self.se_volume = volume.clamp(0.0, 1.0);
     }

@@ -321,7 +321,6 @@ def main() -> None:
         source = sources[rel]
         try:
             with Image.open(source) as opened:
-                opened.load()
                 groups[
                     (
                         str(Path(rel).parent),

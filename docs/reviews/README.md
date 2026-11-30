@@ -10,6 +10,7 @@
 | [HANDOFF_DEEP_REVIEW_FIX.md](HANDOFF_DEEP_REVIEW_FIX.md) | **现行 · 完成交接** | 深度审查 BUG-25..48 的 T0–T11 落地细节、反编译证据与最终验证结果 |
 | [TASKS_REMAINING_BUGS.md](TASKS_REMAINING_BUGS.md) | 现行 · 执行记录 | 缺陷修复任务卡分工、写作用域与执行状态台账 |
 | [GEMINI_FULL_AUDIT_GUIDE.md](GEMINI_FULL_AUDIT_GUIDE.md) | 现行 · 审查指南 | 全量只读审计任务书（需求闭环、正确性、性能、素材封包检查标准） |
+| [full_codebase_deep_audit_d82037a.md](full_codebase_deep_audit_d82037a.md) | 现行 · 审计事实源 | 基线 `d82037a` 全仓冷启动审计：P0 存档 OOM、4 个 P1 与 5 个 P2 |
 
 ## 2. 轮次修复报告（Fix Reports）
 
@@ -24,6 +25,7 @@
 | [public_release_deep_audit_4f77b128.md](public_release_deep_audit_4f77b128.md) | 现行 · 公开发布审计 | 基线 `4f77b128` 的 P0 构建阻断、存档原子写、输入/Android/隐私缺陷与包体优化方向 |
 | [PUBLIC_RELEASE_FIX_REPORT.md](PUBLIC_RELEASE_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的修复落点、媒体/模板/Rust 瘦身数据与验证基线 |
 | [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `37955f8` 全量审计逐项核实：N1–N5、计时器组 N6、11 处注释、诊断/冻结帧性能与打包控制台 |
+| [full_codebase_deep_audit_d82037a_FIX_REPORT.md](full_codebase_deep_audit_d82037a_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的逐项整改、回归测试、实包 delta sweep 与发布状态说明 |
 
 ## 3. 云端只读审查轮次
 

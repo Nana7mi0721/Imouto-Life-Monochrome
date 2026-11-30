@@ -178,10 +178,27 @@ impl VariableType {
         }
 
         let row_count = r.u32()?;
-        // Every row costs at least one number per numeric field.
-        let numeric = config.iter().filter(|def| **def < 2000).count();
-        ensure_fits(r, row_count as usize, numeric * 4, "VariableType rows")?;
-        let mut rows = Vec::with_capacity(row_count as usize);
+        // Both numeric fields and string length prefixes consume at least four
+        // bytes per configured field. An empty config consumes nothing, so cap
+        // that case explicitly instead of letting row_count drive allocation.
+        const MAX_EMPTY_CONFIG_ROWS: u32 = 65_536;
+        if config.is_empty() {
+            if row_count > MAX_EMPTY_CONFIG_ROWS {
+                return Err(wolf_format::error::Error::field(
+                    "VariableType rows",
+                    r.pos(),
+                    format!("{row_count} empty rows exceeds limit {MAX_EMPTY_CONFIG_ROWS}"),
+                ));
+            }
+        } else {
+            ensure_fits(
+                r,
+                row_count as usize,
+                config.len().saturating_mul(4),
+                "VariableType rows",
+            )?;
+        }
+        let mut rows = Vec::with_capacity((row_count as usize).min(4_096));
         for index in 0..row_count {
             rows.push(VariableRow::parse(r, &config, index)?);
         }
@@ -578,5 +595,39 @@ impl VariableRow {
                 self.fields.insert(at, VariableField { id, value });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database_with_type(unknown: i32, dis: Option<i32>, config: &[u32], rows: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8]; // database unknown byte
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // one type
+        bytes.extend_from_slice(&unknown.to_le_bytes());
+        if unknown <= -2 {
+            bytes.extend_from_slice(&dis.unwrap_or(0).to_le_bytes());
+        }
+        if unknown <= -1 {
+            bytes.extend_from_slice(&(config.len() as u32).to_le_bytes());
+        }
+        for field in config {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&rows.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn empty_config_rejects_absurd_row_count() {
+        let bytes = database_with_type(-1, None, &[], u32::MAX);
+        assert!(parse_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn string_only_config_rejects_absurd_row_count() {
+        let bytes = database_with_type(-2, Some(0), &[2000], u32::MAX);
+        assert!(parse_bytes(&bytes).is_err());
     }
 }

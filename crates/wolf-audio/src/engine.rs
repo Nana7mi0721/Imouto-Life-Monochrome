@@ -254,6 +254,7 @@ impl Engine {
         fade_frames: u32,
     ) -> Result<(), AudioError> {
         if self.lock().bgs_playing() && self.bgs_file.as_deref() == Some(file) {
+            self.lock().set_bgs_voice_volume(volume);
             return Ok(());
         }
         let audio = self.load(file)?;

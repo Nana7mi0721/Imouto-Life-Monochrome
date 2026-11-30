@@ -263,6 +263,22 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-30）
 
+* **2026-11-30 `d82037a` 全仓深度审计整改（未重打包）**：修复外部存档导入
+  P0 OOM（`vardb` 空/纯字符串字段配置的 `u32::MAX` 行数）、`WOLFDLT1`
+  pack 底图被 overlay/散文件/byte patch 覆盖时的来源混用、GDExtension
+  `load_save()` 未走 `resume_loaded_map_with_fallback()` 的软锁路径，以及
+  Godot 版本回退常量、TUI 私人路径、存档导入注释契约、差分大小写、
+  `blit_rect` 溢出边界、BGS 同曲音量更新和 delta 分组重复解码等问题。
+  验证：fmt、整仓 Clippy、无数据 workspace 测试、实包 733 图 delta sweep
+  （PNG 逐字节一致，JPEG 仍为已知最大通道差 2）、`wolf-cli verify`
+  （PASS 64 / 1 pending）和完整 Godot headless smoke 全通过。审计与整改
+  交接见 `docs/reviews/full_codebase_deep_audit_d82037a.md` 与
+  `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`。
+
+  **注意**：这些修复在已发布 tag `v0.1.3` 之后进入 master；GitHub Release
+  `v0.1.3` 的 APK 不包含本轮修复，未擅自覆盖已发布资产/哈希。若将修复
+  交付给玩家，应升版重打（建议 `0.1.4`），不要直接替换 `v0.1.3`。
+
 * **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名发布**：
   版本已升至 `0.1.3`，Android `versionCode=4`、`versionName=0.1.3`；
   Windows/iOS preset 同步到 0.1.3。运行时 `Assets::load()` 已接入

@@ -1008,7 +1008,7 @@ impl WolfGame {
                         path
                     );
                 }
-                match game.resume_loaded_map() {
+                match game.resume_loaded_map_with_fallback() {
                     Ok(map) => {
                         godot_print!("wolf-gdext: loaded save, map {map}");
                         true
@@ -1026,10 +1026,12 @@ impl WolfGame {
         }
     }
 
-    /// Returns true when `bytes` is a complete, checksum-valid WOLF `.sav`.
+    /// Returns true when `bytes` parses as a structurally valid WOLF `.sav`.
     ///
     /// The front-end uses this before a direct single-save import so a renamed
-    /// ZIP or an unrelated binary cannot be written into a save slot.
+    /// ZIP or an unrelated binary cannot be written into a save slot. Checksum
+    /// mismatches are intentionally accepted here: loading warns but keeps the
+    /// save usable (F-05), so import follows the same policy.
     #[func]
     fn validate_save_bytes(&self, bytes: PackedByteArray) -> bool {
         wolf_save::SaveFile::parse(bytes.as_slice()).is_ok()

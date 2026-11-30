@@ -65,6 +65,15 @@ pub struct ImageData {
 type AlphaBoundsKey = ([u32; 4], u8);
 type AlphaBoundsCache = HashMap<String, HashMap<AlphaBoundsKey, Option<[u32; 4]>>>;
 
+/// Where an asset body came from before decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetSource {
+    /// An overlay, a loose file under the data root, or bytes changed by a mod patch.
+    External,
+    /// The untouched read-only media pack.
+    MediaPack,
+}
+
 impl ImageData {
     /// Wraps raw pixels, rejecting a buffer whose length disagrees with the size.
     #[must_use]
@@ -312,6 +321,9 @@ pub struct Assets {
     /// Names whose bodies are `WOLFDLT1` deltas. The set survives LRU eviction so
     /// a cached base cannot silently turn a nested delta into a valid dependency.
     delta_names: HashSet<String>,
+    /// Last source observed for each normalized asset name. Kept across LRU
+    /// eviction so a cached delta base still carries its provenance.
+    asset_sources: HashMap<String, AssetSource>,
 }
 
 #[derive(Clone, Debug)]
@@ -372,6 +384,7 @@ impl Assets {
             patches,
             alpha_bounds_cache: HashMap::new(),
             delta_names: HashSet::new(),
+            asset_sources: HashMap::new(),
         }
     }
 
@@ -442,6 +455,7 @@ impl Assets {
         self.cache_clock = 0;
         self.alpha_bounds_cache.clear();
         self.delta_names.clear();
+        self.asset_sources.clear();
     }
 
     /// Non-transparent bounding box of `name` inside `region`, memoised.
@@ -533,18 +547,18 @@ impl Assets {
     /// `BadName` for an illegal relative name, `NotFound` when no layer has the
     /// file, `Io` for unreadable loose files, and `Pack` for a corrupt pack.
     pub fn read_raw(&self, name: &str) -> Result<Vec<u8>, AssetError> {
-        self.read_bytes(name).map(|(bytes, _)| bytes)
+        self.read_bytes(name).map(|(bytes, _, _)| bytes)
     }
 
-    /// Reads an asset plus the fallback alias that supplied it, then applies
-    /// any byte patches that target either name.
-    fn read_bytes(&self, name: &str) -> Result<(Vec<u8>, Option<String>), AssetError> {
+    /// Reads an asset, its fallback alias, and the source layer that supplied it,
+    /// then applies any byte patches that target either name.
+    fn read_bytes(&self, name: &str) -> Result<(Vec<u8>, Option<String>, AssetSource), AssetError> {
         let relative = normalize(name).ok_or_else(|| AssetError::BadName {
             name: name.to_owned(),
         })?;
         let mut alias = None;
-        let mut bytes = match self.read_one(&relative, name)? {
-            Some(bytes) => bytes,
+        let (mut bytes, mut source) = match self.read_one(&relative, name)? {
+            Some((bytes, source)) => (bytes, source),
             None => {
                 // Only the author's `Picture/word_effect* -> hword/` typo gets an
                 // alias (docs/HSCENE.md 4.6); every other miss stays fatal.
@@ -554,14 +568,14 @@ impl Assets {
                         root: self.root.clone(),
                     });
                 };
-                let Some(bytes) = self.read_one(&fallback, name)? else {
+                let Some((bytes, source)) = self.read_one(&fallback, name)? else {
                     return Err(AssetError::NotFound {
                         name: name.to_owned(),
                         root: self.root.clone(),
                     });
                 };
                 alias = Some(fallback);
-                bytes
+                (bytes, source)
             }
         };
         // Byte patches run on the raw bytes, before any decoder sees them.
@@ -569,14 +583,20 @@ impl Assets {
         if let Some(alias) = alias.as_deref() {
             candidates.push(alias);
         }
-        if let Err(error) = self.patches.apply_bytes(&mut bytes, &candidates) {
-            eprintln!("mod patch: asset {name}: {error}");
+        match self.patches.apply_bytes(&mut bytes, &candidates) {
+            Ok(applied) if applied > 0 => source = AssetSource::External,
+            Ok(_) => {}
+            Err(error) => eprintln!("mod patch: asset {name}: {error}"),
         }
-        Ok((bytes, alias))
+        Ok((bytes, alias, source))
     }
 
     /// Reads one normalized name from every layer, in priority order.
-    fn read_one(&self, relative: &str, requested: &str) -> Result<Option<Vec<u8>>, AssetError> {
+    fn read_one(
+        &self,
+        relative: &str,
+        requested: &str,
+    ) -> Result<Option<(Vec<u8>, AssetSource)>, AssetError> {
         for root in self
             .overlays
             .iter()
@@ -588,14 +608,17 @@ impl Assets {
                     name: requested.to_owned(),
                     source,
                 })?;
-                return Ok(Some(bytes));
+                return Ok(Some((bytes, AssetSource::External)));
             }
         }
         if let Some(pack) = &self.media {
-            return pack.read(relative).map_err(|source| AssetError::Pack {
-                name: requested.to_owned(),
-                source,
-            });
+            return pack
+                .read(relative)
+                .map(|bytes| bytes.map(|bytes| (bytes, AssetSource::MediaPack)))
+                .map_err(|source| AssetError::Pack {
+                    name: requested.to_owned(),
+                    source,
+                });
         }
         if let Some(detail) = &self.media_open_error {
             return Err(AssetError::Pack {
@@ -626,8 +649,8 @@ impl Assets {
     fn load_inner(&mut self, name: &str, depth: u8) -> Result<Arc<ImageData>, AssetError> {
         let normalized = normalize(name);
         if depth > 0 {
-            if let Some(normalized) = normalized.as_deref() {
-                if self.delta_names.contains(normalized) {
+            if let Some(key) = normalized.as_deref().map(str::to_ascii_lowercase) {
+                if self.delta_names.contains(&key) {
                     return Err(delta_error(name, "nested WOLFDLT1 base is forbidden"));
                 }
             }
@@ -641,8 +664,13 @@ impl Assets {
                 name: name.to_owned(),
             });
         };
-        let (bytes, alias) = self.read_bytes(name)?;
+        let normalized_key = normalized.to_ascii_lowercase();
+        let (bytes, alias, source) = self.read_bytes(name)?;
+        self.asset_sources.insert(normalized_key.clone(), source);
         if let Some(alias) = &alias {
+            if let Some(alias_key) = normalize(alias).map(|value| value.to_ascii_lowercase()) {
+                self.asset_sources.insert(alias_key, source);
+            }
             let message = format!("asset fallback: {name} -> {alias}");
             if !self.fallbacks.iter().any(|existing| existing == &message) {
                 self.fallbacks.push(message);
@@ -656,8 +684,8 @@ impl Assets {
             // Record the name before loading the base. A self-reference is then
             // caught by the depth-1 entry check, and a later delta that tries to
             // use this already cached delta as its base is rejected as well.
-            self.delta_names.insert(normalized);
-            let composed = self.compose_delta(name, depth, &delta)?;
+            self.delta_names.insert(normalized_key);
+            let composed = self.compose_delta(name, depth, &delta, source)?;
             return Ok(self.cache_decoded(name, composed));
         }
 
@@ -688,6 +716,7 @@ impl Assets {
         name: &str,
         depth: u8,
         delta: &DeltaHeader<'_>,
+        delta_source: AssetSource,
     ) -> Result<ImageData, AssetError> {
         let patch = image::load_from_memory(delta.payload)
             .map_err(|source| delta_error(name, format!("cannot decode patch: {source}")))?;
@@ -720,6 +749,21 @@ impl Assets {
                         .checked_add(1)
                         .ok_or_else(|| delta_error(name, "delta depth overflow"))?,
                 )?;
+                let base_key = normalize(delta.base_path)
+                    .map(|value| value.to_ascii_lowercase())
+                    .ok_or_else(|| delta_error(name, "delta base path is invalid"))?;
+                let base_source = self.asset_sources.get(&base_key).copied();
+                if delta_source == AssetSource::MediaPack
+                    && base_source != Some(AssetSource::MediaPack)
+                {
+                    return Err(delta_error(
+                        name,
+                        format!(
+                            "delta base {} was overridden by an external overlay, loose file, or byte patch",
+                            delta.base_path
+                        ),
+                    ));
+                }
                 if base.width != delta.canvas_w || base.height != delta.canvas_h {
                     return Err(delta_error(
                         name,
@@ -1048,26 +1092,40 @@ fn blit_rect(dst: &mut [u8], dst_w: u32, src: &[u8], x: u32, y: u32, w: u32, h: 
     let Ok(dst_stride) = usize::try_from(dst_w) else {
         return false;
     };
-    let Ok(row_bytes) = usize::try_from(w).map(|value| value.saturating_mul(4)) else {
+    let Ok(width) = usize::try_from(w) else {
+        return false;
+    };
+    let Some(row_bytes) = width.checked_mul(4) else {
         return false;
     };
     let Ok(rows) = usize::try_from(h) else {
         return false;
     };
-    let Ok(x_offset) = usize::try_from(x).map(|value| value.saturating_mul(4)) else {
+    let Ok(x_pixels) = usize::try_from(x) else {
+        return false;
+    };
+    let Some(x_offset) = x_pixels.checked_mul(4) else {
         return false;
     };
     let Ok(y_offset) = usize::try_from(y) else {
         return false;
     };
-    let dst_stride = match dst_stride.checked_mul(4) {
-        Some(value) => value,
-        None => return false,
+    let Some(dst_stride) = dst_stride.checked_mul(4) else {
+        return false;
+    };
+    let Some(row_end) = x_offset.checked_add(row_bytes) else {
+        return false;
+    };
+    if row_end > dst_stride {
+        return false;
+    }
+    let Some(end_row) = rows.checked_add(y_offset) else {
+        return false;
     };
     let Some(src_len) = row_bytes.checked_mul(rows) else {
         return false;
     };
-    let Some(dst_len) = dst_stride.checked_mul(rows + y_offset) else {
+    let Some(dst_len) = dst_stride.checked_mul(end_row) else {
         return false;
     };
     if src.len() < src_len || dst.len() < dst_len {
@@ -1075,7 +1133,12 @@ fn blit_rect(dst: &mut [u8], dst_w: u32, src: &[u8], x: u32, y: u32, w: u32, h: 
     }
     for row in 0..rows {
         let src_start = row * row_bytes;
-        let dst_start = (y_offset + row) * dst_stride + x_offset;
+        let Some(dst_start) = (y_offset + row)
+            .checked_mul(dst_stride)
+            .and_then(|offset| offset.checked_add(x_offset))
+        else {
+            return false;
+        };
         dst[dst_start..dst_start + row_bytes]
             .copy_from_slice(&src[src_start..src_start + row_bytes]);
     }
@@ -1113,6 +1176,24 @@ mod tests {
         assert!(normalize("../secret.png").is_none());
         assert!(normalize("Kagura/../../secret.png").is_none());
         assert!(normalize("C:/Windows/system32/x.png").is_none());
+    }
+
+    #[test]
+    fn blit_rect_rejects_cross_row_and_overflowing_offsets() {
+        let mut dst = vec![0u8; 3 * 2 * 4];
+        let src = vec![1u8; 3 * 2 * 4];
+        assert!(
+            !blit_rect(&mut dst, 3, &src, 1, 0, 3, 1),
+            "a row may not cross the destination stride"
+        );
+        assert!(
+            !blit_rect(&mut dst, 3, &src, 0, 1, 3, 2),
+            "the final row must stay inside the destination"
+        );
+        assert!(
+            !blit_rect(&mut dst, 3, &src, 0, u32::MAX, 1, 1),
+            "an overflowing y offset must be rejected"
+        );
     }
 
     #[test]

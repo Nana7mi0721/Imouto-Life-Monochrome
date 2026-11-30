@@ -137,8 +137,10 @@ func _check_zip_round_trip(root: String) -> bool:
 	_check(not files.has("notes.txt"), "unknown files are not exported")
 	var manifest := reader.read_file("manifest.txt").get_string_from_utf8()
 	reader.close()
+	var view_constants: Dictionary = load("res://scripts/GameView.gd").get_script_constant_map()
+	var app_version := str(view_constants.get("APP_VERSION_FALLBACK", ""))
 	_check(
-		manifest.contains("version=0.1.2"),
+		not app_version.is_empty() and manifest.contains("version=" + app_version),
 		"manifest contains the current app version"
 	)
 	_check(manifest.contains("created="), "manifest contains a timestamp")

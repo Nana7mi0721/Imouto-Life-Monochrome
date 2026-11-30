@@ -865,3 +865,9 @@ GitHub Release：`v0.1.3`
 可重建或一次性产物。清理后仓库 14G，`work` 3.5G（`work/Data` 182M、
 `work/out` 3.3G，其中 dist 117M、定制模板 3.0G），`target` 11G。
 
+> **v0.1.3 后续审计修复未重打包**：2026-11-30 的 `d82037a` 全仓审计整改
+> 已在 tag `v0.1.3` 之后合入 master，但本 Release 已上传的 APK 不包含
+> 这些修复（含外部存档导入 P0 防护）。不得在不升版本的情况下替换已发布
+> APK、校验和与 Release 说明；若需交付修复，应 bump `versionCode` /
+> `versionName` 后重打并发布新版本（建议 `0.1.4`）。
+
