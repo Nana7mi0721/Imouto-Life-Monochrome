@@ -2957,3 +2957,40 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * 已同步 `docs/release/PACKAGING.md` §8.14、`docs/release/GODOT_TEMPLATE.md`
     与 `docs/HANDOFF_M0.md` §11.1。当前仍无 0.1.3 tag/Release，也无任何
     发布资产上传。
+
+* **2026-11-30 0.1.3 三端最终本地候选与打包 CLI 收尾（未发布）**：
+  * Windows 沿用 aggressive 定制模板与 `standard-delta` 重打产物：
+    便携 ZIP 110,878,358 B / `7fd1f82e...`，NSIS 104,311,338 B /
+    `9ad1cf25...`；headless 180 帧返回 0，`custom_build` /
+    `[build v0.1.3]` 均确认。
+  * Android 从当前 master 实际重建 `libwolf_gdext.so`
+    （2,267,664 B / `5f99e0df...`），用 aggressive 模板、同一 delta 源和
+    新 release 证书重打 `versionCode=5` APK：107,977,033 B /
+    `a2cda522...`。模板引擎 `12f6a51e...`、`media.pak`
+    `8761e605...`、证书 `568b54bb...`、arm64、v2/v3、zipalign 与
+    `verify-apk --require-so` 全部通过；旧 `versionCode=4` 包作废。
+  * iOS CI 模板 artifact（run `46400460043`）下载后核验：
+    artifact ZIP 241,946,784 B / `1c8749...`；内部 `ios.zip`
+    245,850,709 B / `961cf177...`，76 条目、ZIP CRC 通过；
+    设备 release `libgodot.a` 222,133,360 B / `fbee5ada...`，
+    `MoltenVK.xcframework` 保留，已落到 aggressive 模板目录。
+  * iOS engine-only IPA 在 Windows 注入 `dist/godot/0.1.3/Data` 与
+    `NotoSansCJKsc-Bold.otf`：full IPA 129,735,792 B /
+    `03d3e3a9...`，Info 0.1.3 / build 4，`Data/Save` 仅 `System.sav`，
+    media 哈希与三端一致；engine-only IPA 26,559,962 B /
+    `a680fffe...` 也保留在 `dist/ios/0.1.3/`。
+  * `tools/package-android.sh` 新增挂载盘符/标准安装根的 JDK 与 NDK
+    探测；`tools/package_tui.py` 忽略 `checksums.txt` 的 `#` 注释行，
+    并让 `ios-inject` 默认选择已含 `media.pak` 的打包 Data。
+    Android dry-run 自动找到 JDK 21 / NDK r30；`--profile verify` 现有
+    22 个产物 `failed=0`（iOS 两项 checksum 覆盖 engine/full IPA）。
+  * 验证：`bash -n tools/*.sh`、`python -m compileall -q tools`、
+    `cargo fmt --all -- --check`、`git diff --check`、三端 SHA-256
+    `sha256sum -c` 全通过。iOS/Android 尚未做真机启动验收，Windows
+    仅 headless；未创建 tag/Release，未上传发布资产。
+  * 清理：删除模板源码/缓存（`src` 8.8G、Gradle home 1.1G、下载包与
+    pyenv）、`work/out/verify`、`work/out/portable`、iOS 下载中间件与
+    `target/debug/incremental`。清理后 `du -sh .` = **13G**；
+    `work` 1.5G（`work/Data` 182M、`work/out` 1.3G，其中 dist 617M、
+    aggressive 模板 out 359M、delta 166M），`target` 11G；
+    `work/out/dist`、三端模板、delta 源、签名材料与 iOS 字体均保留。

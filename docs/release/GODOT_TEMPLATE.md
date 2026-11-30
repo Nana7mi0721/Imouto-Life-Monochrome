@@ -12,10 +12,14 @@
   `--headless` 运行 180 帧，GDExtension 正常加载。
 - **Android arm64 aggressive 模板已构建**：模板 APK 21,775,866 B，
   `lib/arm64-v8a/libgodot_android.so` 56,326,888 B；尚未做模拟器/真机运行测试。
-- **iOS arm64 aggressive 模板已接入 CI**：macOS Runner 构建 release 设备
-  引擎库，再以官方 `ios.zip` 为骨架替换设备 release `.a`，保留
-  `MoltenVK.xcframework`、Xcode 工程与模拟器/debug 切片。实际 CI 产物与
-  哈希以 Actions artifact 为准。
+- **iOS arm64 aggressive 模板已构建并下载验收**：macOS Runner 构建
+  release 设备引擎库，再以官方 `ios.zip` 为骨架替换设备 release `.a`，
+  保留 `MoltenVK.xcframework`、Xcode 工程与模拟器/debug 切片。
+  `ios.zip` 为 245,850,709 B / SHA-256
+  `961cf177306502662c1d6c8d33fabcb9ae6bc3445369b4b1440fa78ace5a2a04`，
+  76 个条目；设备 release 库 222,133,360 B / SHA-256
+  `fbee5ada187ac05e830a87943e3a7d9c071799e31495ea501374c3f8462c2376`。
+  尚无真机/模拟器启动验收。
 - safe 档产物保留作回退：Windows 65,948,160 B，Android APK 27,043,886 B。
 - 两档都去掉 Vulkan / D3D12 / Metal / AccessKit / SDL / ANGLE，保留 GLES3。
 
@@ -126,8 +130,8 @@ work/out/godot-template/out/4.7.2-aggressive/android/
   libgodot_android.arm64.so                          56,326,888 B
 
 work/out/godot-template/out/4.7.2-aggressive/ios/
-  ios.zip                                            macOS CI 组装产物
-  ios.zip.sha256
+  ios.zip                                            245,850,709 B
+  ios.zip.sha256                                     961cf177...a2a04
 ```
 
 `android_release.apk` 内含 `lib/arm64-v8a/libgodot_android.so` 与
@@ -157,9 +161,10 @@ godot --headless --path <temp-project> --export-release "Windows Desktop" \
 - 没有 `Failed to load class method`、`non-existent interface function` 或
   `SCRIPT ERROR`。
 
-Android **只做了构建与 APK 内容检查**（`lib/arm64-v8a/libgodot_android.so`
-存在、`get_godot_version` 接口仍在），没有做 APK 导出、模拟器或真机启动测试；
-在发布前应补一次 Android 运行验证。
+Android 模板已用于真实 release APK 导出与内容检查
+（`lib/arm64-v8a/libgodot_android.so` 与模板哈希一致、
+`get_godot_version` 接口仍在、APK v2/v3 签名与 zipalign 通过），但没有做
+模拟器或真机启动测试；在发布前应补一次 Android 运行验证。
 
 iOS 模板使用以下验证：
 
@@ -173,6 +178,10 @@ iOS 模板使用以下验证：
 - 2026-11-30 首次 macOS CI run #7（run id `46400460043`，提交 `73eef66`）
   全部步骤通过：aggressive 模板构建、iOS GDExtension、Godot 导出、
   无签名 `xcodebuild` 与 artifact 上传均成功；
+- 本地下载的模板 artifact ZIP 为 241,946,784 B / SHA-256
+  `1c874969...e7356b1`；解包后的 `ios.zip` 通过 ZIP CRC 与伴随
+  `.sha256`，含 `MoltenVK.xcframework/ios-arm64/libMoltenVK.a`（6,917,632 B）
+  与自建 `libgodot.ios.release.xcframework/ios-arm64/libgodot.a`；
 - IPA ZIP 结构、真机/模拟器启动与 180 帧实机验证仍需在验收阶段完成。
 
 ## 接入发布脚本

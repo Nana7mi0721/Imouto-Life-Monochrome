@@ -37,6 +37,8 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 - **🖥️ Native Cross-Platform Support**
   - **Windows**: Clean standalone launcher, portable ZIP, and full NSIS installer integration.
   - **Android**: ARM64 native dynamic library support with touch-optimized gesture and interaction boundaries.
+- **iOS**: Custom Godot export template built in macOS CI, unsigned engine-only
+  IPA generation, and local Data injection for unsigned full IPA candidates.
 - **🎨 High-Fidelity Rendering Beyond Original Limits**
   - Break free from the fixed 1024x576 resolution with smooth arbitrary scaling and tear-free fullscreen rendering.
   - Pixel-exact reproduction of rendering layers, alpha blending math, and typography (**99.779%** pixel match on the title screen).
@@ -57,10 +59,13 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 ### 1. Download Release Packages
 
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-and choose the package for your platform. The Windows and Android 0.1.3
+and choose the package for your platform. The Windows, Android and iOS 0.1.3
 candidates are still in local acceptance testing and have not been published;
-the latest available release is `v0.1.2`. iOS now has a macOS CI custom-template
-pipeline, but it still needs Actions and device acceptance before release.
+the latest available release is `v0.1.2`. All three platforms use custom Godot
+export templates and the same manifest-pruned `standard-delta` media pack. The
+iOS custom template and engine-only IPA were built successfully in macOS CI,
+and the full IPA has been assembled locally with game Data, but device or
+simulator acceptance is still pending.
 
 > **Android signing change (not yet released)**: if 0.1.3 passes acceptance and
 > is released, it will use a new certificate that is incompatible with 0.1.2 and
@@ -73,8 +78,9 @@ pipeline, but it still needs Actions and device acceptance before release.
   - The 0.1.3 local candidates are not uploaded; continue using `v0.1.2` from
     the Releases page.
 - **iOS**:
-  - The latest available release remains `v0.1.2`; the 0.1.3 custom template
-    and IPA are CI candidates only.
+  - The latest available release remains `v0.1.2`; the 0.1.3 custom template,
+    engine-only IPA and locally injected full IPA are unreleased candidates
+    and have not passed device acceptance.
 - Download names and the signing migration note will be updated after 0.1.3
   passes acceptance testing.
 

@@ -58,9 +58,11 @@
 ### 1. 获取发行包
 
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-按平台下载发行包。0.1.3 的 Windows 与 Android 包仍处于本地验收阶段，
-尚未发布；当前 Releases 最新可用包为 `v0.1.2`。iOS 已接入 macOS CI
-定制模板构建链路，仍需等 Actions 与真机验收后再决定是否发布。
+按平台下载发行包。0.1.3 的 Windows、Android 与 iOS 包仍处于本地验收
+阶段，尚未发布；当前 Releases 最新可用包为 `v0.1.2`。三端均使用定制
+Godot 导出模板和同一份 manifest 剪枝后的 `standard-delta` 媒体包。iOS
+定制模板与 engine-only IPA 已由 macOS CI 构建成功，full IPA 已在本地注入
+Data，但仍需真机或模拟器验收后再决定是否发布。
 
 > **Android 签名变更（尚未发布）**：若 0.1.3 验收通过并发布，将使用新 release
 > 证书，与 0.1.2 及更早版本不兼容。发布后升级前需先备份存档、卸载旧版，再安装
@@ -69,7 +71,8 @@
 - **Windows / Android 用户**：
   - 0.1.3 本地验收包尚未上传。当前请继续使用 Releases 中的 `v0.1.2`。
 - **iOS 用户**：
-  - 最新可用发行包仍为 `v0.1.2`；0.1.3 定制模板与 IPA 仅作为 CI 候选。
+  - 最新可用发行包仍为 `v0.1.2`；0.1.3 定制模板、engine-only IPA 与
+    本地注入的 full IPA 仅作为未发布候选，尚未做真机验收。
 - 待 0.1.3 验收完成后再更新本页的下载文件名与签名迁移说明。
 
 ### 2. 游戏数据

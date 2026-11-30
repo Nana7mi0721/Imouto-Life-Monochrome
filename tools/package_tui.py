@@ -345,6 +345,14 @@ def resolve_data_root(raw: str) -> Path:
     return user_path(raw)
 
 
+def packaged_data_root(version: str) -> Path | None:
+    for channel in ("godot", "godot-slim"):
+        data = REPO_ROOT / "work/out/dist" / channel / version / "Data"
+        if (data / "BasicData").is_dir() and (data / "media.pak").is_file():
+            return data
+    return None
+
+
 def data_root_ok(raw: str) -> bool:
     return (resolve_data_root(raw) / "BasicData").is_dir()
 
@@ -613,6 +621,14 @@ def preflight(
             errors.append("ios-inject 需要 --ios-ipa 指定 engine-only IPA。")
         elif not user_path(opts.ios_ipa).is_file():
             errors.append(f"iOS 输入 IPA 不存在: {opts.ios_ipa}")
+        data = resolve_data_root(opts.data_root)
+        if not (data / "media.pak").is_file():
+            errors.append(
+                "ios-inject 需要已打包的 Data/media.pak；请先构建 godot/android "
+                "标准包，或用 --data-root 指定对应 Data。"
+            )
+        if not (data / "Save/System.sav").is_file():
+            errors.append(f"ios-inject 的 Data 缺少 Save/System.sav: {data}")
         output = expected_ios_output(opts)
         if output.exists() and not opts.force:
             errors.append(f"iOS 输出已存在且未加 --force: {output}")
@@ -712,6 +728,12 @@ def run_profile(name: str, opts: Options) -> int:
         if not available and not opts.dry_run:
             print(f"ERROR: {reason}")
             return 2
+    if "ios-inject" in profile_names and not (
+        resolve_data_root(opts.data_root) / "media.pak"
+    ).is_file():
+        packaged = packaged_data_root(opts.version)
+        if packaged is not None:
+            opts.data_root = str(packaged)
     bash = find_bash()
     if bash is None:
         print("ERROR: 未找到 bash。")
@@ -911,7 +933,7 @@ def verify_checksums(path: Path, summary: CheckSummary) -> bool:
     entries = 0
     for line_no, line in enumerate(lines, 1):
         line = line.rstrip()
-        if not line:
+        if not line or line.lstrip().startswith("#"):
             continue
         match = CHECKSUM_RE.match(line)
         if not match:

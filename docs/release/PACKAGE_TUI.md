@@ -43,6 +43,11 @@ Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适�
 安装；正式 release 签名请直接使用底层脚本的 `--release --keystore ...`。
 本工具不保存、不打印任何口令。
 
+Android 预检会在 `JAVA_HOME` / `JAVA21_HOME`、常见 Windows JDK 安装根、
+`ANDROID_NDK_HOME` / `ANDROID_SDK_ROOT`、Android SDK 的 `ndk/` 目录与
+已挂载盘符的 `ProgramData/android-sdk` 中探测 JDK 与 NDK；显式环境变量
+仍优先。
+
 Windows/Android 标准 profile 会优先复用
 `work/out/delta/<version>/media-src`，并把已构建的
 `work/out/godot-template/out/*-aggressive/` 模板通过 `--template` 传给
@@ -73,9 +78,12 @@ python tools/package_tui.py --profile godot --skip-build --yes
 python tools/package_tui.py --profile godot --force --yes
 
 # Windows 上向 CI 产出的 engine-only IPA 注入私有 Data
+# 默认自动选择 work/out/dist/godot/<version>/Data（其次 godot-slim）；
+# 也可显式传 --data-root 指定已含 media.pak 的 Data。
 python tools/package_tui.py --profile ios-inject \
-  --ios-ipa work/out/dist/ios/ImoutoLife-0.1.2-ios-arm64-unsigned.ipa \
-  --ios-out work/out/dist/ios/ImoutoLife-0.1.2-ios-arm64-unsigned-full.ipa \
+  --ios-ipa work/out/ios-actions/engine-ipa-extracted/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
+  --ios-out work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
+  --ios-font work/out/ios-fonts/NotoSansCJKsc-Bold.otf \
   --yes
 
 # 只校验现有产物

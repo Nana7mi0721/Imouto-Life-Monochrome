@@ -216,11 +216,12 @@ exact 档已经接入生产链路：
 - Rust 实包 sweep：PNG patch 逐字节一致；JPEG patch 因 Pillow 与
   Rust `image` 的 IDCT 舍入不同，共有 145,077 个像素位置差异，
   最大通道差 2。该差异已在研究记录中如实标注，不宣称 JPEG 逐字节一致。
-- Android 0.1.3 打包链路已用 `versionCode=4`、`versionName=0.1.3`
-  验证：debug APK 使用官方 debug 模板；release 测试 APK 使用本轮从
-  Godot 4.7.2 源码构建的 aggressive 模板，并用 0.1.2 aggressive 引擎
-  模板交叉验证。两者均包含上述 delta `media.pak`，且
-  `libwolf_gdext.so`、zipalign 和 `verify-apk --require-so` 通过。
+- Android 0.1.3 最终候选已从当前 master 以 `versionCode=5`、
+  `versionName=0.1.3` 重打：APK 107,977,033 B / SHA-256
+  `a2cda522...`，使用本轮 Godot 4.7.2 aggressive 模板与新 release
+  证书；包含上述 delta `media.pak`，且 `libwolf_gdext.so`、v2/v3
+  签名、zipalign 和 `verify-apk --require-so` 通过。早期
+  `versionCode=4` 测试 APK 仅作历史记录，已作废。
 - Windows 0.1.3 本地候选已使用同一份 delta staging 重打：Windows
   aggressive 模板、stdout 为 `custom_build`，`media.pak` 与 Android
   完全同哈希；headless 启动 180 帧返回 0。iOS 的完整 IPA 通过

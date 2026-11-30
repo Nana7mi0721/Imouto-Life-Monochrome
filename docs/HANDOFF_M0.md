@@ -263,7 +263,29 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-30）
 
-* **2026-11-30 `d82037a` 全仓深度审计整改（未重打包）**：修复外部存档导入
+* **2026-11-30 0.1.3 三端最终本地候选（未发布）**：
+  Windows/Android/iOS 均已使用定制 Godot 4.7.2 aggressive 模板与同一份
+  manifest 剪枝 `standard-delta` 媒体包（733 个文件、342 个 patch、
+  `media.pak` 82,949,312 B / SHA-256
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`）。
+  Windows 便携 ZIP 110,878,358 B / `7fd1f82e...`，NSIS 安装包
+  104,311,338 B / `9ad1cf25...`，headless 180 帧返回 0 且为
+  `v4.7.2.stable.custom_build`。Android 从当前 master 重新构建
+  `libwolf_gdext.so`，以 `versionCode=5` / `versionName=0.1.3` 重打，
+  APK 107,977,033 B / `a2cda522...`；定制引擎
+  `12f6a51e...`，新证书 `568b54bb...`，v2/v3、zipalign 与
+  `verify-apk --require-so` 通过。iOS 定制模板 `ios.zip`
+  245,850,709 B / `961cf177...`，设备 release 库
+  `fbee5ada...`；CI engine-only IPA 在本地注入同一份 Data 与
+  `NotoSansCJKsc-Bold.otf`，engine-only IPA 26,559,962 B / `a680fffe...`，
+  full IPA 129,735,792 B / `03d3e3a9...`，Info 为 0.1.3 / build 4，
+  ZIP CRC 与 `Data/Save` 校验通过。
+  `tools/package_tui.py` 已能自动探测本机 JDK/NDK、为 `ios-inject`
+  选择已打包 Data，并在 `--profile verify` 接受 `checksums.txt` 注释行；
+  现有 22 个候选检查 `failed=0`。当前仍无 `v0.1.3` tag/Release，
+  未上传任何发布资产；Windows 仅 headless、Android/iOS 尚未真机验收。
+
+* **2026-11-30 `d82037a` 全仓深度审计整改（当时未重打包；最终候选已另见上条）**：修复外部存档导入
   P0 OOM（`vardb` 空/纯字符串字段配置的 `u32::MAX` 行数）、`WOLFDLT1`
   pack 底图被 overlay/散文件/byte patch 覆盖时的来源混用、GDExtension
   `load_save()` 未走 `resume_loaded_map_with_fallback()` 的软锁路径，以及
@@ -278,13 +300,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   交接见 `docs/reviews/full_codebase_deep_audit_d82037a.md` 与
   `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`。
 
-  **注意**：0.1.3 Android 候选 APK 构建于本轮整改之前，不包含这些修复；
-  本轮未重建、未发布。误创建的 `v0.1.3` tag/Release 已撤下，撤下前共有
-  3 次资产下载；GitHub latest 仍为 `v0.1.2`。未取得用户明确验收与发布授权
-  前不得重新发布。若验收后需要交付修复，应从当前 master 重打并递增
-  `versionCode`。
+  **注意**：当时的 `versionCode=4` Android 候选 APK 构建于本轮整改之前，
+  不包含这些修复，已作废；后续已从当前 master 以 `versionCode=5` 重打。
+  误创建的 `v0.1.3` tag/Release 已撤下，撤下前共有 3 次资产下载；
+  GitHub latest 仍为 `v0.1.2`。未取得用户明确验收与发布授权前不得重新发布。
 
-* **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名本地候选**：
+* **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名本地候选（历史，vc4 已被 vc5 取代）**：
   版本已升至 `0.1.3`，Android `versionCode=4`、`versionName=0.1.3`；
   Windows/iOS preset 同步到 0.1.3。运行时 `Assets::load()` 已接入
   `WOLFDLT1`（mode 1/2、单层 base、嵌套/循环拒绝、尺寸/路径/内存上限、

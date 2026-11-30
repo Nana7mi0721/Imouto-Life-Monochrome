@@ -28,15 +28,26 @@
   更新当前音轨音量且不重启播放。
 - **打包效率**：`delta_media.py` 分组阶段不再对全部图片重复 `load()`，
   保留相同的媒体格式与输出结果。
+- **CLI 打包器**：Android 预检会从 `JAVA_HOME` / `JAVA21_HOME`、常见
+  Windows JDK 安装根、`ANDROID_NDK_HOME` / `ANDROID_SDK_ROOT`、SDK
+  `ndk/` 与已挂载盘符的 `ProgramData/android-sdk` 自动发现 JDK 与 NDK；
+  `--profile verify` 不再把 `checksums.txt` 的 `#` 注释行误报为坏校验行；
+  `ios-inject` 默认选择已含 `media.pak` 的打包 Data，并拒绝注入缺少
+  `media.pak` / `Save/System.sav` 的目录。
 
 ## [0.1.3] - 待验收（本地构建 2026-11-30）
 
 ### 本地候选（未发布）
-- **Android 0.1.3**：仅构建 arm64-v8a 本地候选 APK，`versionName=0.1.3`、
-  `versionCode=4`。候选 APK 为 107,972,937 B，SHA-256
-  `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`；
-  使用 Godot 4.7.2 aggressive 定制模板与 `standard-delta` 媒体包构建。
+- **Android 0.1.3**：从当前审计整改后的 master 重打 arm64-v8a 本地候选
+  APK，`versionName=0.1.3`、`versionCode=5`。候选 APK 为 107,977,033 B，
+  SHA-256
+  `a2cda522180d5aa4ff65b048d238c865f9267f755b6be0aff68250798a4ce8c0`；
+  使用 Godot 4.7.2 aggressive 定制模板（引擎
+  `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）
+  与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,267,664 B /
+  `5f99e0df49072b1879434276aead62659556f9339c28f1f6612cd048012139a8`。
   本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
+  旧 `versionCode=4` 候选已作废，不再作为最终交付文件。
 - **Windows 0.1.3**：从当前审计整改后的工作树重打，使用
   `standard-delta` 与 52,120,576 B 的 Godot 4.7.2 aggressive Windows
   定制模板。便携 ZIP 110,878,358 B / SHA-256
@@ -44,11 +55,18 @@
   NSIS 安装包 104,311,338 B / SHA-256
   `9ad1cf25dd01839a568ad59224ad2e94ebc292f8790e9c86030be731c1df0467`。
   首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
-- **iOS 0.1.3 定制模板链路**：`build-godot-template.sh` 新增 macOS
+- **iOS 0.1.3 定制模板与 full IPA**：`build-godot-template.sh` 新增 macOS
   `--ios`，以官方 `ios.zip` 为骨架替换自建 aggressive release arm64
   引擎库，保留 MoltenVK；`package-ios.sh` 支持 `--template` 并校验导出
-  后引擎库哈希。GitHub Actions 已改为构建并上传定制模板与 unsigned IPA，
-  尚无 tag/Release。
+  后引擎库哈希。GitHub Actions run `46400460043` 已在 macOS 上完成定制
+  模板、GDExtension、Godot 导出与无签名 `xcodebuild`；模板产物
+  `ios.zip` 245,850,709 B / SHA-256
+  `961cf177306502662c1d6c8d33fabcb9ae6bc3445369b4b1440fa78ace5a2a04`。
+  engine-only IPA 随后在 Windows 注入同一份 `standard-delta` Data 与
+  `NotoSansCJKsc-Bold.otf`，得到 full IPA 129,735,792 B / SHA-256
+  `03d3e3a954599bf9ef188b4518b6d681fba067ab08f75c0d5a0daf6b587c58d7`；
+  `Info.plist` 为 0.1.3 / build 4。尚无 tag/Release，也未做 iOS 真机或
+  模拟器启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。

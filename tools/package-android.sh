@@ -416,8 +416,13 @@ check_android_templates() {
 
 JDK_DIR=""
 KEYTOOL_BIN=""
+windows_drive_roots() {
+    command -v mount >/dev/null 2>&1 || return 0
+    mount | sed -n 's/^\([A-Za-z]\): on \(\/[A-Za-z]\) .*/\2/p' | sort -u
+}
+
 find_jdk() {
-    local raw candidate kt_bin d root
+    local raw candidate kt_bin d root drive java_bin java_home
     local search_list=(
         "${JAVA_HOME:-}"
         "${JAVA21_HOME:-}"
@@ -427,6 +432,10 @@ find_jdk() {
     for root in "${ProgramW6432:-}" "${ProgramFiles:-}"; do
         [ -n "$root" ] || continue
         search_roots+=("$(to_posix_path "$root")")
+    done
+    for drive in $(windows_drive_roots); do
+        [ -d "$drive" ] || continue
+        search_roots+=("$drive/Program Files" "$drive")
     done
     if [ -n "${LOCALAPPDATA:-}" ]; then
         search_roots+=("$(to_posix_path "$LOCALAPPDATA")/Programs/Eclipse Adoptium")
@@ -442,6 +451,13 @@ find_jdk() {
         done
     done
     shopt -u nullglob
+
+    java_bin="$(command -v java.exe 2>/dev/null || command -v java 2>/dev/null || true)"
+    if [ -n "$java_bin" ]; then
+        java_home="$("$java_bin" -XshowSettings:properties -version 2>&1 \
+            | sed -n 's/^[[:space:]]*java\.home = //p' | head -n1 | tr -d '\r')"
+        [ -n "$java_home" ] && search_list+=("$java_home")
+    fi
 
     for raw in "${search_list[@]}"; do
         [ -n "$raw" ] || continue
@@ -514,6 +530,20 @@ find_ndk() {
         [ -n "$raw" ] || continue
         sdk_dir="$(to_posix_path "$raw")"
         if found="$(pick_latest_ndk_glob "$sdk_dir/ndk/*")"; then
+            NDK_DIR="$found"
+            return 0
+        fi
+    done
+
+    for raw in "${PROGRAMDATA:-}"; do
+        [ -n "$raw" ] || continue
+        if found="$(pick_latest_ndk_glob "$(to_posix_path "$raw")/android-sdk/ndk/*")"; then
+            NDK_DIR="$found"
+            return 0
+        fi
+    done
+    for raw in $(windows_drive_roots); do
+        if found="$(pick_latest_ndk_glob "$raw/ProgramData/android-sdk/ndk/*")"; then
             NDK_DIR="$found"
             return 0
         fi
