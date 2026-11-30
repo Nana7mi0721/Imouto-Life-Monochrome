@@ -2,6 +2,9 @@ name: iOS Unsigned IPA
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/ios-unsigned.yml
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,7 +15,7 @@ jobs:
   build:
     name: Build unsigned arm64 IPA
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -32,7 +35,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-apple-ios
 
-      - name: Download Godot editor and iOS export templates
+      - name: Download Godot editor and base iOS template
         run: |
           set -euo pipefail
           TOOLS_DIR="$RUNNER_TEMP/godot-ios"
@@ -63,16 +66,41 @@ jobs:
 
           TEMPLATE_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable"
           mkdir -p "$TEMPLATE_DIR"
-          cp -R "$TOOLS_DIR/templates/templates/." "$TEMPLATE_DIR/"
-
+          cp -f "$TOOLS_DIR/templates/templates/ios.zip" "$TEMPLATE_DIR/ios.zip"
+          rm -rf "$TOOLS_DIR/templates" "$TEMPLATES_TPZ" "$EDITOR_ZIP"
           test -f "$TEMPLATE_DIR/ios.zip"
-          echo "installed iOS export templates into $TEMPLATE_DIR"
+          echo "installed base iOS template into $TEMPLATE_DIR"
+
+      - name: Build aggressive iOS export template
+        run: |
+          set -euo pipefail
+          bash tools/build-godot-template.sh --aggressive --ios
+          TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
+          test -s "$TEMPLATE_ZIP"
+          echo "custom iOS template: $TEMPLATE_ZIP"
+          shasum -a 256 "$TEMPLATE_ZIP"
+          rm -f "$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable/ios.zip"
+          rm -rf work/out/godot-template/src work/out/godot-template/pyenv
+          echo "removed the official base template and Godot source tree"
 
       - name: Build GDExtension iOS static library
         run: bash tools/build-ios.sh
 
       - name: Package unsigned IPA
-        run: bash tools/package-ios.sh --skip-build --unsigned --force
+        run: |
+          set -euo pipefail
+          TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
+          bash tools/package-ios.sh --skip-build --unsigned --force --template "$TEMPLATE_ZIP"
+
+      - name: Upload custom iOS export template
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImoutoLife-${{ steps.version.outputs.version }}-ios-custom-template
+          path: |
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4

@@ -87,9 +87,9 @@ PROFILES: dict[str, Profile] = {
     ),
     "godot": Profile(
         "godot",
-        "Godot Windows 标准包",
-        "Godot release 导出 + GDExtension + 标准 media.pak",
-        "tools/package-godot.sh",
+        "Godot Windows 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
+        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot release 导出 + GDExtension",
+        "tools/package-godot.sh --delta",
         needs_data=True,
         native_dry_run=True,
     ),
@@ -103,9 +103,9 @@ PROFILES: dict[str, Profile] = {
     ),
     "android": Profile(
         "android",
-        "Android arm64 标准 APK",
-        "Godot Android 导出，默认 debug 签名，适合本地安装",
-        "tools/package-android.sh",
+        "Android arm64 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
+        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot Android 导出，默认 debug 签名",
+        "tools/package-android.sh --delta",
         needs_data=True,
         native_dry_run=True,
     ),
@@ -283,6 +283,28 @@ def shell_path(value: str | Path) -> str:
     if path.is_absolute():
         return to_posix_path(path)
     return str(value).replace("\\", "/")
+
+
+def find_custom_template(kind: str) -> Path | None:
+    roots = sorted(
+        (REPO_ROOT / "work/out/godot-template/out").glob("*-aggressive"),
+        reverse=True,
+    )
+    relative = {
+        "windows": Path("windows/godot_windows_template_release_x86_64.exe"),
+        "android": Path("android/android_release.apk"),
+        "ios": Path("ios/ios.zip"),
+    }[kind]
+    for root in roots:
+        candidate = root / relative
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def find_delta_source(version: str) -> Path | None:
+    candidate = REPO_ROOT / "work/out/delta" / version / "media-src"
+    return candidate if candidate.is_dir() else None
 
 
 def find_godot() -> str | None:
@@ -487,6 +509,14 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         args = [bash, script_path, *common()]
         if profile_name == "godot-slim":
             args.append("--slim")
+        else:
+            args.append("--delta")
+            delta_source = find_delta_source(version)
+            if delta_source is not None:
+                args.extend(["--delta-src", shell_path(delta_source)])
+        template = find_custom_template("windows")
+        if template is not None:
+            args.extend(["--template", shell_path(template)])
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -496,6 +526,14 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         args = [bash, script_path, *common()]
         if profile_name == "android-slim":
             args.append("--slim")
+        else:
+            args.append("--delta")
+            delta_source = find_delta_source(version)
+            if delta_source is not None:
+                args.extend(["--delta-src", shell_path(delta_source)])
+        template = find_custom_template("android")
+        if template is not None:
+            args.extend(["--template", shell_path(template)])
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -503,6 +541,9 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
     elif profile_name == "ios":
         args = [bash, script_path, "--unsigned", *common()]
+        template = find_custom_template("ios")
+        if template is not None:
+            args.extend(["--template", shell_path(template)])
         commands.append(Command("ios", profile.title, args, native_dry_run=False))
     elif profile_name == "ios-inject":
         if not opts.ios_ipa:
@@ -1049,9 +1090,9 @@ def print_menu(opts: Options) -> None:
     print("-" * 72)
     print("  1) cli           诊断 CLI 包（不含 Data）")
     print("  2) playable      Windows 可双击完整包（含 Data）")
-    print("  3) godot         Godot Windows 标准包")
+    print("  3) godot         Godot Windows 标准版（精确差分/剪枝 + WOLFDLT1 + zstd 9）")
     print("  4) godot-slim    Godot Windows 精简包")
-    print("  5) android       Android arm64 标准 APK")
+    print("  5) android       Android arm64 标准版（精确差分/剪枝 + WOLFDLT1 + zstd 9）")
     print("  6) android-slim  Android arm64 精简 APK")
     print("  7) ios           iOS engine-only IPA（仅 macOS）")
     print("  8) ios-inject    向 iOS IPA 注入 Data")

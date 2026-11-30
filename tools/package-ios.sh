@@ -3,7 +3,9 @@
 #
 # macOS only. The unsigned IPA contains only the engine/exported project
 # resources; private game data can be injected later on Windows with
-# tools/inject-ios-data.sh (or locally with --data-dir).
+# tools/inject-ios-data.sh (or locally with --data-dir). Passing --template
+# selects a Godot iOS custom template bundle produced by
+# tools/build-godot-template.sh --ios.
 #
 # Usage:
 #   tools/package-ios.sh --unsigned
@@ -36,6 +38,9 @@ GODOT="${GODOT_BIN:-}"
 SKIP_BUILD=0
 FORCE=0
 UNSIGNED=1
+TEMPLATE_OPT="${GODOT_TEMPLATE_IOS:-}"
+TEMPLATE_BACKUP=""
+PYTHON_BIN="${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}"
 
 usage() {
     cat <<'USAGE'
@@ -47,6 +52,8 @@ Usage: tools/package-ios.sh [options]
                      zipping (private local full build; CI must omit this)
   --godot PATH       Godot editor executable (default: GODOT_BIN or PATH)
   --skip-build       reuse godot/bin/ios/libwolf_gdext.a
+  --template FILE    custom iOS release template zip (default:
+                     GODOT_TEMPLATE_IOS; empty uses the official ios.zip)
   --unsigned         build without code signing (the only supported mode;
                      kept explicit for CI and release scripts)
   --force            replace an existing --out-dir under work/out
@@ -77,12 +84,55 @@ abs_path() {
     esac
 }
 
+restore_export_preset() {
+    if [ -n "$TEMPLATE_BACKUP" ] && [ -f "$TEMPLATE_BACKUP" ]; then
+        cp -f -- "$TEMPLATE_BACKUP" "$PRESET_FILE"
+        rm -f -- "$TEMPLATE_BACKUP"
+        TEMPLATE_BACKUP=""
+    fi
+}
+
+verify_custom_template() {
+    local listing name
+    [ -n "$TEMPLATE_OPT" ] || return 0
+    TEMPLATE_OPT="$(abs_path "$TEMPLATE_OPT")"
+    [ -f "$TEMPLATE_OPT" ] || die "custom iOS template not found: $TEMPLATE_OPT"
+    command -v unzip >/dev/null 2>&1 || die "unzip was not found"
+    listing="$(unzip -Z1 "$TEMPLATE_OPT")" || die "cannot read custom iOS template: $TEMPLATE_OPT"
+    for name in \
+        godot_apple_embedded.xcodeproj/project.pbxproj \
+        godot_apple_embedded/export_options.plist \
+        libgodot.ios.release.xcframework/Info.plist \
+        libgodot.ios.release.xcframework/ios-arm64/libgodot.a
+    do
+        grep -Fxq "$name" <<< "$listing" || \
+            die "custom iOS template is missing: $name"
+    done
+}
+
+apply_custom_template() {
+    [ -n "$TEMPLATE_OPT" ] || return 0
+    [ -n "$PYTHON_BIN" ] || die "Python 3 was not found; set PYTHON"
+    [ -f "$PRESET_TEMPLATE_TOOL" ] || \
+        die "export-template helper missing: $PRESET_TEMPLATE_TOOL"
+    TEMPLATE_BACKUP="$REPO/work/out/export_presets.ios.$$.cfg"
+    mkdir -p "$REPO/work/out"
+    cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
+    trap restore_export_preset EXIT
+    "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
+        --preset-file "$PRESET_FILE" \
+        --preset "iOS" \
+        --template "$TEMPLATE_OPT"
+    echo "==> custom iOS template: $TEMPLATE_OPT"
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)   need_arg "$@"; VERSION="$2"; shift 2 ;;
         --out-dir)   need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --data-dir)  need_arg "$@"; DATA_DIR="$2"; shift 2 ;;
         --godot)     need_arg "$@"; GODOT="$2"; shift 2 ;;
+        --template)  need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --unsigned)  UNSIGNED=1; shift ;;
         --force)     FORCE=1; shift ;;
@@ -130,6 +180,7 @@ GDEXT_FILE="$REPO/godot/bin/wolf_gdext.gdextension"
 IOS_LIB="$REPO/godot/bin/ios/libwolf_gdext.a"
 BUILD_SCRIPT="$REPO/tools/build-ios.sh"
 IOS_ICON="$REPO/godot/icon_android.png"
+PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
 [ -f "$IOS_ICON" ] || die "missing iOS app icon: $IOS_ICON"
@@ -141,6 +192,7 @@ grep -Fq 'application/export_project_only=true' "$PRESET_FILE" || \
     die "iOS export preset must set application/export_project_only=true"
 grep -Eq '^ios\.release\.arm64[[:space:]]*=' "$GDEXT_FILE" || \
     die "$GDEXT_FILE does not declare ios.release.arm64"
+verify_custom_template
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     [ -f "$BUILD_SCRIPT" ] || die "iOS build script missing: $BUILD_SCRIPT"
@@ -164,6 +216,7 @@ fi
 
 EXPORT_TARGET="$OUT_DIR/ImoutoLife.xcodeproj"
 echo "==> exporting Godot iOS project only: $EXPORT_TARGET"
+apply_custom_template
 "$GODOT" --headless --path "$REPO/godot" --export-release "iOS" "$EXPORT_TARGET"
 
 find_xcodeproj() {
@@ -186,6 +239,21 @@ find_xcodeproj() {
 
 XCODEPROJ="$(find_xcodeproj)"
 [ -n "$XCODEPROJ" ] || die "Godot export did not create an .xcodeproj under: $OUT_DIR"
+
+if [ -n "$TEMPLATE_OPT" ]; then
+    EXPORTED_IOS_LIB="$(find "$OUT_DIR" -type f \
+        -path '*/ios-arm64/libgodot.a' \
+        -print -quit 2>/dev/null || true)"
+    [ -n "$EXPORTED_IOS_LIB" ] || \
+        die "exported project is missing its ios-arm64/libgodot.a library"
+    TEMPLATE_LIB_SHA="$(unzip -p "$TEMPLATE_OPT" \
+        'libgodot.ios.release.xcframework/ios-arm64/libgodot.a' \
+        | shasum -a 256 | awk '{print $1}')"
+    EXPORTED_LIB_SHA="$(shasum -a 256 "$EXPORTED_IOS_LIB" | awk '{print $1}')"
+    [ "$TEMPLATE_LIB_SHA" = "$EXPORTED_LIB_SHA" ] || \
+        die "exported iOS library does not match the custom template"
+    echo "==> custom iOS template library sha256=$EXPORTED_LIB_SHA"
+fi
 
 XCODEBUILD="$(command -v xcodebuild 2>/dev/null || true)"
 [ -n "$XCODEBUILD" ] || die "xcodebuild was not found; install Xcode and select it with xcode-select"

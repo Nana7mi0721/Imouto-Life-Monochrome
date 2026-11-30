@@ -872,3 +872,93 @@ work/out/android/private/imouto-life-release-2026-backup.zip
   导入 P0 防护），且尚未重打。若验收后需要发布，应从当前 master 重新
   构建并递增 `versionCode`，不得复用或替换本次误发布的构建。
 
+### 8.13 0.1.3 Windows standard-delta 本地候选（2026-11-30，未发布）
+
+Windows 首次构建误用了官方模板与未剪枝标准媒体，已整包作废。随后从当前
+`master` 工作树重打，使用：
+
+- Godot 4.7.2 aggressive Windows 定制模板
+  `work/out/godot-template/out/4.7.2-aggressive/windows/godot_windows_template_release_x86_64.exe`
+  52,120,576 B / SHA-256
+  `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e`；
+- `tools/package-godot.sh --delta --delta-src work/out/delta/0.1.3/media-src`；
+- manifest 剪枝后的 733 个媒体文件（342 个 `WOLFDLT1` mode-1 patch：
+  146 JPEG + 196 PNG），再经现有 `media-pack --compression auto
+  --zstd-level 9` 逐条打包；
+- 干净 `System.sav`：155,615 B / SHA-256
+  `aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`。
+
+构建命令：
+
+```bash
+GODOT_BIN="/e/Study/tools/Godot_v4.7.2-stable/Godot_v4.7.2-stable_win64.exe" \
+GODOT_TEMPLATE_WINDOWS="$PWD/work/out/godot-template/out/4.7.2-aggressive/windows/godot_windows_template_release_x86_64.exe" \
+bash tools/package-godot.sh --delta \
+  --delta-src work/out/delta/0.1.3/media-src --force
+```
+
+产物：
+
+| 文件 | 字节数 | SHA-256 |
+|---|---:|---|
+| `0.1.3/Imouto Life.exe` | 52,488,256 | `3f3ad2b8cb1d4bcbd90733903419157f29062279aa645068dbc2eca679c391b4` |
+| `0.1.3/bin/wolf_gdext.dll` | 2,444,288 | `94bbcc24ceff4b8ee1ea701532c5ca5aa21cf281512b5dcbe483f1cb7949fb30` |
+| `0.1.3/Data/media.pak` | 82,949,312 | `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57` |
+| `ImoutoLife-0.1.3-windows-amd64.zip` | 110,878,358 | `7fd1f82ef4d8ad52c278d0de779158141879381af5196f8e19787ca47ef00bbb` |
+| `ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,311,338 | `9ad1cf25dd01839a568ad59224ad2e94ebc292f8790e9c86030be731c1df0467` |
+
+标准媒体基线为 100,773,072 B / SHA-256
+`69cedce1b07e024f1856bbecd6a6a324eab316a3fd5646ffa8128152bc7e329c`；
+delta 包减少 17,823,760 B（17.687%）。两个包均使用同一 `media-pack` 与
+`--zstd-level 9`；delta 包显式重打后逐字节一致。
+
+无损边界：
+
+- 容器、音频、329 张 full 图和 62 个非图像文件逐字节无损；
+- 196 个 PNG patch 解码后 RGBA 逐字节一致；
+- 146 个 JPEG patch 因 Pillow 打包解码与 Rust `image` 运行时 IDCT 舍入不同，
+  共 145,077 个像素位置有差异，最大通道差 2；patch 本身为无损 WebP `VP8L`，
+  没有启用 Q90 或稀疏裁剪。
+
+验证：
+
+- `Data/media.pak` 大小与 SHA-256 精确匹配 Android 0.1.3 候选；
+- 包内 `checksums.txt`、外层 `SHA256SUMS.txt`、ZIP CRC 与便携包顶层目录
+  `妹！生活 ～单色～ Godot/` 全部通过；
+- `Imouto Life.exe --headless --quit-after 180` 返回 0，日志为
+  `Godot Engine v4.7.2.stable.custom_build`、
+  `runtime v4.7.2.stable.custom_build`、`[build v0.1.3]`；
+- 打包后 `godot/export_presets.cfg` 已恢复，`custom_template/release` 仍为空。
+
+该包仅作为本地验收候选，未创建 tag、未上传 Release，也未改动 GitHub 上的
+0.1.2 发行包。
+
+### 8.14 iOS 定制模板接入（2026-11-30）
+
+iOS 自定义模板必须是 ZIP，而不是裸 `.a` 或目录。Godot 4.7.2 的
+`generate_bundle=yes` 会生成完整 Xcode 工程 bundle；若直接使用该 bundle，
+CI 环境缺少 MoltenVK 时可能因 Xcode 工程无条件引用
+`MoltenVK.xcframework` 而失败。因此采用更稳妥的组装方式：
+
+1. `tools/build-godot-template.sh --aggressive --ios` 在 macOS 上以
+   `platform=ios target=template_release arch=arm64 generate_bundle=yes`
+   构建 aggressive 引擎；
+2. 以官方 `4.7.2.stable/ios.zip` 为骨架，保留 Xcode 工程、模拟器/debug
+   切片和 `MoltenVK.xcframework`；
+3. 仅替换 `libgodot.ios.release.xcframework/ios-arm64/libgodot.a` 为自建
+   release 设备库，重新生成 `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`；
+4. `tools/package-ios.sh --template <ios.zip>` 临时写入 iOS preset 的
+   `custom_template/release`，导出后比对
+   `ImoutoLife.xcframework/ios-arm64/libgodot.a` 哈希并自动恢复 preset。
+
+`.github/workflows/ios-unsigned.yml` 已改为：
+
+- 先下载官方模板仅作为骨架；
+- 在 `macos-latest` 上编译 aggressive iOS 模板；
+- 删除官方 `ios.zip` 与 Godot 源码树后再打包，防止静默回退官方模板；
+- 上传 `ImoutoLife-<version>-ios-custom-template` 与 unsigned IPA 两个
+  Actions artifact；不创建 tag/Release。
+
+该工作流的实际 run、模板大小与哈希在首次 macOS CI 完成后补记；在此之前
+不得声称 iOS 定制模板已经通过实机验证。
+

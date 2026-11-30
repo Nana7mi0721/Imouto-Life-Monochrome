@@ -2906,3 +2906,35 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `python -m compileall -q tools` 通过；`setpath.ps1` 通过 PowerShell
     语法解析；`tools/` 私有盘符扫描为 0；Android JDK 探测用临时
     `ProgramW6432` 夹具验证通过。
+
+* **2026-11-30 0.1.3 Windows standard-delta 重打与 iOS 定制模板链路**：
+  * 首次 Windows 构建误用官方模板和未剪枝标准媒体，整包作废；未上传。
+  * `tools/package-godot.sh` 新增 `--delta/--delta-src`，dry-run 与正式
+    构建都复用 `work/out/delta/<version>/media-src`，仍走
+    `media-pack --compression auto --zstd-level 9`。
+  * 从 Godot 4.7.2 源码完成 aggressive Windows 模板：52,120,576 B /
+    SHA-256
+    `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e`。
+    重打后的 `media.pak` 82,949,312 B /
+    `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`；
+    便携 ZIP 110,878,358 B / `7fd1f82e...`，NSIS 104,311,338 B /
+    `9ad1cf25...`；包内 checksums、外层 SHA256SUMS、ZIP CRC 均通过。
+  * Windows 成品 `--headless --quit-after 180` 返回 0；日志确认
+    `Godot Engine v4.7.2.stable.custom_build`、
+    `runtime v4.7.2.stable.custom_build`、`[build v0.1.3]`。
+  * 独立复验：733 文件 / 342 patch（146 JPEG + 196 PNG）结构一致；
+    同源 zstd-9 重打逐字节一致；PNG 像素精确，JPEG 145,077 个像素位置
+    差异、最大通道差 2（无损 VP8L patch 的解码器 IDCT 舍入差异）。
+  * `tools/build-godot-template.sh` 新增 macOS `--ios`；以官方 `ios.zip`
+    为骨架替换自建 aggressive release arm64 `libgodot.a`，保留
+    `MoltenVK.xcframework`。`tools/package-ios.sh` 新增 `--template`，
+    导出后比对 `ImoutoLife.xcframework/ios-arm64/libgodot.a` 哈希并
+    恢复 preset。`.github/workflows/ios-unsigned.yml` 先构建模板、删除
+    官方 `ios.zip` 后再打包，上传模板与 unsigned IPA artifact。
+  * `tools/package_tui.py` 的 Windows/Android 标准 profile 默认追加
+    `--delta`、复用已存在的 delta 源，并自动传入 aggressive 模板；
+    slim profile 保持原语义。
+  * 验证：`bash -n`、`python -m py_compile`、`build-godot-template.sh
+    --check`、`package-godot.sh --delta --dry-run`、TUI `godot/android`
+    dry-run、`git diff --check` 通过。iOS CI 结果待首次 macOS run 补记；
+    当前仍无 0.1.3 tag/Release。

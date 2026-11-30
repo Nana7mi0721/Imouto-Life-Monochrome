@@ -170,7 +170,8 @@ lossy-q90 档：
 - 每个 patch 的源/差分字节、base、矩形、面积比；
 - full/patch 数量与依赖闭包检查；
 - 最终 `media.pak` 大小和 SHA-256；
-- 与基线相比的字节差、像素差/PSNR（exact 档应为 0）。
+- 与基线相比的字节差、像素差/PSNR（PNG patch 应为 0；JPEG patch 需报告
+  解码舍入后的差异像素与最大通道差）。
 
 ## 8. 风险排序
 
@@ -205,8 +206,10 @@ exact 档已经接入生产链路：
   校验 base 路径、画布/矩形边界、payload 尺寸和像素上限，并复用现有
   256 MiB LRU。`texture_size()` 仍走 `load()`，不改变 HUD 几何契约。
 - `tools/package/delta_media.py` 生成可复现的 exact staging；
-  `tools/package-android.sh --delta/--delta-src` 将其作为 opt-in
-  `standard-delta` 包线，不改变现有 standard/slim 语义。
+  `tools/package-android.sh` 与 `tools/package-godot.sh` 均提供
+  `--delta/--delta-src`，将其作为 `standard-delta` 包线；standard/slim
+  入口仍保留。`tools/package_tui.py` 的 Windows/Android 标准 profile
+  默认使用同一份 `media-src`，并自动选择 aggressive 定制模板。
 - 实包 `media.pak`：82,949,312 B，SHA-256
   `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`；
   733 个媒体文件，342 个 patch（146 JPEG + 196 PNG）。
@@ -218,6 +221,11 @@ exact 档已经接入生产链路：
   Godot 4.7.2 源码构建的 aggressive 模板，并用 0.1.2 aggressive 引擎
   模板交叉验证。两者均包含上述 delta `media.pak`，且
   `libwolf_gdext.so`、zipalign 和 `verify-apk --require-so` 通过。
+- Windows 0.1.3 本地候选已使用同一份 delta staging 重打：Windows
+  aggressive 模板、stdout 为 `custom_build`，`media.pak` 与 Android
+  完全同哈希；headless 启动 180 帧返回 0。iOS 的完整 IPA 通过
+  `tools/inject-ios-data.sh` 复用该 `media.pak`，因此三端不需要分别生成
+  delta 源。
 
 **签名决策（2026-11-30）**：0.1.2 的 release keystore
 `work/out/android/private/imouto-life-release.keystore` 已不在工作区，

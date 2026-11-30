@@ -37,6 +37,18 @@
   `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`；
   使用 Godot 4.7.2 aggressive 定制模板与 `standard-delta` 媒体包构建。
   本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
+- **Windows 0.1.3**：从当前审计整改后的工作树重打，使用
+  `standard-delta` 与 52,120,576 B 的 Godot 4.7.2 aggressive Windows
+  定制模板。便携 ZIP 110,878,358 B / SHA-256
+  `7fd1f82ef4d8ad52c278d0de779158141879381af5196f8e19787ca47ef00bbb`，
+  NSIS 安装包 104,311,338 B / SHA-256
+  `9ad1cf25dd01839a568ad59224ad2e94ebc292f8790e9c86030be731c1df0467`。
+  首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
+- **iOS 0.1.3 定制模板链路**：`build-godot-template.sh` 新增 macOS
+  `--ios`，以官方 `ios.zip` 为骨架替换自建 aggressive release arm64
+  引擎库，保留 MoltenVK；`package-ios.sh` 支持 `--template` 并校验导出
+  后引擎库哈希。GitHub Actions 已改为构建并上传定制模板与 unsigned IPA，
+  尚无 tag/Release。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
@@ -55,7 +67,11 @@
   运行时支持单层 base、尺寸/路径/内存上限与 LRU 逐出后重载。
 - **差分打包链路**：新增 `tools/package/delta_media.py`，并为
   `tools/package-android.sh` 增加 `--delta`、`--delta-src` 与
-  `standard-delta` profile；APK 内媒体保持可从安装包直接随机读取。
+  `standard-delta` profile；`tools/package-godot.sh` 同步支持
+  `--delta`、`--delta-src`。APK 内媒体保持可从安装包直接随机读取。
+- **打包控制台**：Windows/Android 标准 profile 默认使用剪枝后的
+  `standard-delta` 和同一份 `work/out/delta/<version>/media-src`；
+  自动使用已构建的 aggressive Windows/Android/iOS 模板，slim 入口不变。
 - **Android 安装说明**：生成的 `README_ANDROID.txt` 现在明确提示 0.1.3
   新签名、升级前备份与卸载步骤。
 

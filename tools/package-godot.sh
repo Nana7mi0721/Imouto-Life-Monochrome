@@ -2,8 +2,9 @@
 # tools/package-godot.sh - build and package the Godot front-end release.
 #
 # Profiles:
-#   standard -> work/out/dist/godot/<version>/
-#   slim     -> work/out/dist/godot-slim/<version>/
+#   standard       -> work/out/dist/godot/<version>/
+#   standard-delta -> work/out/dist/godot/<version>/ (pruned manifest + WOLFDLT1 media)
+#   slim           -> work/out/dist/godot-slim/<version>/
 #
 # Produces:
 #   <profile output>/<version>/
@@ -43,6 +44,8 @@ DATA_ROOT="work/Data"
 OUT_DIR=""
 ZIP_DIR="work/out/dist/godot"
 SLIM=0
+DELTA=0
+DELTA_SRC_OPT=""
 RELEASE_PROFILE="standard"
 SYSTEM_SAVE_OPT=""
 GODOT="${GODOT_BIN:-$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)}"
@@ -75,6 +78,10 @@ Usage: tools/package-godot.sh [options]
   --manifest FILE      release Data allowlist
                        (default: tools/package/release-data.manifest)
   --slim               build the slim media profile (WebP stage before media.pak)
+  --delta              build standard-delta: pruned manifest plus exact WOLFDLT1
+                       mode-1 media, then normal media.pak compression
+  --delta-src DIR      reuse an existing delta staging tree named media-src
+                       (implies --delta; cannot be combined with --slim)
   --out-dir DIR        release folder (default: work/out/dist/godot/<version>,
                        or work/out/dist/godot-slim/<version> with --slim)
   --zip-dir DIR        release archive folder (default: work/out/dist/godot)
@@ -157,6 +164,8 @@ while [ "$#" -gt 0 ]; do
         --data-root)   need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
         --manifest)    need_arg "$@"; MANIFEST="$2"; shift 2 ;;
         --slim)        SLIM=1; shift ;;
+        --delta)       DELTA=1; shift ;;
+        --delta-src)   need_arg "$@"; DELTA=1; DELTA_SRC_OPT="$2"; shift 2 ;;
         --out-dir)     need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --zip-dir)     need_arg "$@"; ZIP_DIR="$2"; shift 2 ;;
         --system-save) need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
@@ -174,6 +183,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$SLIM" -eq 1 ] && [ "$DELTA" -eq 1 ]; then
+    die "--slim and --delta are mutually exclusive"
+fi
+
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
         | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -185,6 +198,11 @@ if [ "$SLIM" -eq 1 ]; then
     PROFILE_LABEL="slim（精简版）"
     PROFILE_NOTE="slim：media.pak 由 WebP 重编码后的媒体源生成。"
     DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot-slim"
+elif [ "$DELTA" -eq 1 ]; then
+    RELEASE_PROFILE="standard-delta"
+    PROFILE_LABEL="standard-delta（标准版·精确差分）"
+    PROFILE_NOTE="standard-delta：media.pak 由 manifest 剪枝后的 WOLFDLT1 mode-1 无损差分媒体源生成。"
+    DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
 else
     PROFILE_LABEL="standard（标准版）"
     PROFILE_NOTE="standard：media.pak 直接使用原版媒体文件。"
@@ -243,13 +261,19 @@ DLL_FILE="$GODOT_PROJECT/bin/wolf_gdext.dll"
 EXPORT_EXE="$OUT_DIR/Imouto Life.exe"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 SLIM_MEDIA_TOOL="$REPO/tools/package/slim_media.py"
+DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
 [ -f "$RELEASE_DATA_TOOL" ] || die "release Data helper missing: $RELEASE_DATA_TOOL"
 if [ "$SLIM" -eq 1 ] && [ ! -f "$SLIM_MEDIA_TOOL" ]; then
     die "slim media helper missing: $SLIM_MEDIA_TOOL"
 fi
+if [ "$DELTA" -eq 1 ] && [ ! -f "$DELTA_MEDIA_TOOL" ]; then
+    die "delta media helper missing: $DELTA_MEDIA_TOOL"
+fi
 MEDIA_PACK_BIN="$REPO/target/release-dist/media-pack.exe"
 MEDIA_PAK="$OUT_DIR/Data/media.pak"
 SLIM_MEDIA_ROOT="$REPO/work/out/slim/$VERSION/media-src"
+DELTA_MEDIA_ROOT="$REPO/work/out/delta/$VERSION/media-src"
+DELTA_REPORT="$REPO/work/out/delta/$VERSION/delta-report.json"
 PACK_SOURCE_ROOT="$DATA_ROOT"
 VERSION_LANGUAGE_TOOL="$REPO/tools/package/windows_version_language.py"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
@@ -263,6 +287,14 @@ NSIS_RENDERER="$REPO/tools/package/render_nsis.py"
 NSIS_INTEGRITY_FIXER="$REPO/tools/package/normalize_windows_integrity.sh"
 SETUP_ICON="$REPO/tools/package/icon_windows.ico"
 KEYBOARD_GUIDE_SOURCE="$REPO/tools/package/KEYBOARD_GUIDE.txt"
+
+DELTA_SRC=""
+if [ -n "$DELTA_SRC_OPT" ]; then
+    DELTA_SRC="$(abs_path "$DELTA_SRC_OPT")"
+    [ -d "$DELTA_SRC" ] || die "delta media staging tree missing: $DELTA_SRC"
+    [ "$(basename "$DELTA_SRC")" = "media-src" ] || \
+        die "delta media staging tree must be named media-src: $DELTA_SRC"
+fi
 
 SYSTEM_SAVE=""
 SYSTEM_SAVE_SOURCE=""
@@ -487,6 +519,26 @@ if [ "$DRY_RUN" -eq 1 ]; then
         python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
         PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
         echo "    would pack media from the staged slim tree, manifest remains: $MANIFEST"
+    elif [ "$DELTA" -eq 1 ]; then
+        DELTA_ARGS=(
+            --root "$DATA_ROOT"
+            --manifest "$MANIFEST"
+            --dest "${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+            --dry-run
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            DELTA_ARGS+=(--include-prefix "$prefix")
+        done
+        if [ -n "$DELTA_SRC" ]; then
+            echo "==> delta media staging: reuse $DELTA_SRC"
+            DELTA_ARGS+=(--verify-only)
+        else
+            echo "==> delta media staging: $DELTA_MEDIA_ROOT"
+            echo "    would write report: $DELTA_REPORT"
+        fi
+        python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+        PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+        echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
     else
         echo "==> standard media staging: use original data root"
     fi
@@ -582,6 +634,28 @@ if [ "$SLIM" -eq 1 ]; then
     python "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
     [ -d "$SLIM_MEDIA_ROOT" ] || die "slim media staging tree missing: $SLIM_MEDIA_ROOT"
     PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
+elif [ "$DELTA" -eq 1 ]; then
+    DELTA_ARGS=(
+        --root "$DATA_ROOT"
+        --manifest "$MANIFEST"
+    )
+    for prefix in "${MEDIA_PREFIXES[@]}"; do
+        DELTA_ARGS+=(--include-prefix "$prefix")
+    done
+    if [ -n "$DELTA_SRC" ]; then
+        echo "==> verifying existing delta media staging: $DELTA_SRC"
+        DELTA_ARGS+=(--dest "$DELTA_SRC" --verify-only)
+    else
+        mkdir -p "$(dirname "$DELTA_REPORT")"
+        echo "==> staging exact WOLFDLT1 mode-1 media source: $DELTA_MEDIA_ROOT"
+        DELTA_ARGS+=(
+            --dest "$DELTA_MEDIA_ROOT"
+            --report-json "$DELTA_REPORT"
+        )
+    fi
+    python "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+    PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+    [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
 fi
 
 if [ -e "$OUT_DIR" ]; then

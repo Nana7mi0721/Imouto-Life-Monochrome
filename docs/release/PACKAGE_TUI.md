@@ -29,11 +29,11 @@ python tools/package_tui.py --list
 | --- | --- | --- |
 | `cli` | `work/out/dist/<version>/` 诊断 CLI 包 | Rust 工具链 |
 | `playable` | `work/out/dist/<version>-playable/` 可双击完整包 | `work/Data`、Rust |
-| `godot` | `work/out/dist/godot/<version>/` + zip/setup | Godot 4.7.x、NSIS、`work/Data` |
+| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-delta） | Godot 4.7.x、NSIS、`work/Data`、aggressive Windows 模板 |
 | `godot-slim` | `work/out/dist/godot-slim/<version>/` + zip/setup | 同上，另需 WebP 工具 |
-| `android` | `work/out/dist/android/<version>/*.apk` | Godot Android 模板、JDK、NDK、`work/Data` |
+| `android` | `work/out/dist/android/<version>/*.apk`（standard-delta） | aggressive Android 模板、JDK、NDK、`work/Data` |
 | `android-slim` | `work/out/dist/android-slim/<version>/*.apk` | 同上，另需 WebP 工具 |
-| `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode |
+| `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode + aggressive iOS 模板 |
 | `ios-inject` | 指定输出 IPA | engine-only IPA、`work/Data` |
 | `windows-all` | 依次执行 playable、godot、godot-slim | 同各 profile |
 | `all` | 全部 Windows/Android；macOS 追加 iOS | 同各 profile |
@@ -42,6 +42,12 @@ python tools/package_tui.py --list
 Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适合本地
 安装；正式 release 签名请直接使用底层脚本的 `--release --keystore ...`。
 本工具不保存、不打印任何口令。
+
+Windows/Android 标准 profile 会优先复用
+`work/out/delta/<version>/media-src`，并把已构建的
+`work/out/godot-template/out/*-aggressive/` 模板通过 `--template` 传给
+底层脚本；slim profile 不变。若模板或 delta 源不存在，底层脚本仍可按其
+默认路径生成，CLI 会显示实际命令。
 
 ## 3. 常用命令
 
@@ -104,11 +110,11 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 | --- | --- |
 | `cli` | `bash tools/package.sh --version V ...` |
 | `playable` | `bash tools/package-playable.sh --version V --data-root DIR ...` |
-| `godot` | `bash tools/package-godot.sh --version V --data-root DIR ...` |
+| `godot` | `bash tools/package-godot.sh --version V --data-root DIR --delta [--delta-src ...] [--template ...] ...` |
 | `godot-slim` | 同上加 `--slim` |
-| `android` | `bash tools/package-android.sh --version V --data-root DIR ...` |
+| `android` | `bash tools/package-android.sh --version V --data-root DIR --delta [--delta-src ...] [--template ...] ...` |
 | `android-slim` | 同上加 `--slim` |
-| `ios` | `bash tools/package-ios.sh --unsigned ...` |
+| `ios` | `bash tools/package-ios.sh --unsigned [--template ...] ...` |
 | `ios-inject` | `bash tools/inject-ios-data.sh <ipa> <Data> --out ...` |
 
 因此底层脚本新增选项时，应同步在 `tools/package_tui.py` 的

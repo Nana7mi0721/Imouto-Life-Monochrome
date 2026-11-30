@@ -11,7 +11,9 @@
 #   tools/build-godot-template.sh --check
 #   tools/build-godot-template.sh --windows
 #   tools/build-godot-template.sh --android
-#   tools/build-godot-template.sh            # both, when prerequisites exist
+#   tools/build-godot-template.sh --ios      # macOS + Xcode only
+#   tools/build-godot-template.sh --ios --ios-base-template FILE
+#   tools/build-godot-template.sh            # all platforms available on this host
 #   tools/build-godot-template.sh --force    # clean before building
 #   tools/build-godot-template.sh --aggressive --windows
 #       additionally removes 3D/XR/navigation/physics classes; only works
@@ -24,6 +26,8 @@
 #   work/out/godot-template/out/4.7.2/android/
 #     android_release.apk
 #     libgodot_android.arm64.so
+#   work/out/godot-template/out/4.7.2/ios/
+#     ios.zip                                (Godot custom_template/release bundle)
 #   work/out/godot-template/out/4.7.2-aggressive/...   (with --aggressive)
 #
 # This script never creates a release package and never writes work/out/dist.
@@ -33,29 +37,47 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 source tools/env.sh >/dev/null 2>&1
 
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 GODOT_VERSION="4.7.2"
 SOURCE_URL="https://codeload.github.com/godotengine/godot/tar.gz/refs/tags/${GODOT_VERSION}-stable"
 NDK_VERSION="29.0.14206865"
 WORK="$REPO/work/out/godot-template"
 SRC="$WORK/src"
 SCONS_PY="$WORK/pyenv"
-SCONS="$SCONS_PY/bin/scons.exe"
+if [ "$HOST_OS" = "Darwin" ]; then
+    SCONS="$SCONS_PY/bin/scons"
+else
+    SCONS="$SCONS_PY/bin/scons.exe"
+fi
 OUT_ROOT="$WORK/out/$GODOT_VERSION"
-PYTHON="${PYTHON:-python}"
+if [ -z "${PYTHON:-}" ]; then
+    PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+fi
 
 BUILD_WINDOWS=0
 BUILD_ANDROID=0
+BUILD_IOS=0
+PLATFORM_SELECTED=0
+IOS_BASE_TEMPLATE_OPT="${GODOT_IOS_BASE_TEMPLATE:-}"
+IOS_BASE_TEMPLATE=""
 CHECK_ONLY=0
 FORCE=0
 AGGRESSIVE=0
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
     echo "error: $*" >&2
     exit 1
+}
+
+need_arg() {
+    if [ "$#" -lt 2 ]; then
+        echo "option requires a value: $1" >&2
+        exit 2
+    fi
 }
 
 info() {
@@ -81,8 +103,10 @@ join_flags() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --windows) BUILD_WINDOWS=1; shift ;;
-        --android) BUILD_ANDROID=1; shift ;;
+        --windows) BUILD_WINDOWS=1; PLATFORM_SELECTED=1; shift ;;
+        --android) BUILD_ANDROID=1; PLATFORM_SELECTED=1; shift ;;
+        --ios)     BUILD_IOS=1; PLATFORM_SELECTED=1; shift ;;
+        --ios-base-template) need_arg "$@"; IOS_BASE_TEMPLATE_OPT="$2"; shift 2 ;;
         --check)   CHECK_ONLY=1; shift ;;
         --force)   FORCE=1; shift ;;
         --aggressive) AGGRESSIVE=1; shift ;;
@@ -91,9 +115,17 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$BUILD_WINDOWS" -eq 0 ] && [ "$BUILD_ANDROID" -eq 0 ]; then
-    BUILD_WINDOWS=1
-    BUILD_ANDROID=1
+if [ "$PLATFORM_SELECTED" -eq 0 ]; then
+    if [ "$HOST_OS" = "Darwin" ]; then
+        BUILD_IOS=1
+    else
+        BUILD_WINDOWS=1
+        BUILD_ANDROID=1
+    fi
+fi
+
+if [ "$BUILD_IOS" -eq 1 ] && [ "$HOST_OS" != "Darwin" ] && [ "$CHECK_ONLY" -eq 0 ]; then
+    die "the iOS custom template requires macOS with Xcode; current host is $HOST_OS"
 fi
 
 if [ "$AGGRESSIVE" -eq 1 ]; then
@@ -103,6 +135,7 @@ fi
 mkdir -p "$WORK" "$WORK/tmp" "$OUT_ROOT"
 
 find_python() {
+    [ -n "$PYTHON" ] || die "Python 3 was not found; set PYTHON"
     command -v "$PYTHON" >/dev/null 2>&1 || die "Python was not found: $PYTHON"
 }
 
@@ -161,6 +194,21 @@ find_sdk() {
     do
         [ -n "$candidate" ] && [ -d "$candidate/platform-tools" ] && \
             { printf '%s\n' "$candidate"; return 0; }
+    done
+    return 1
+}
+
+find_ios_base_template() {
+    local candidate
+    for candidate in \
+        "$IOS_BASE_TEMPLATE_OPT" \
+        "$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable/ios.zip" \
+        "${GODOT_EXPORT_TEMPLATES:-}/$GODOT_VERSION.stable/ios.zip"
+    do
+        [ -n "$candidate" ] && [ -f "$candidate" ] && {
+            printf '%s\n' "$candidate"
+            return 0
+        }
     done
     return 1
 }
@@ -319,6 +367,16 @@ EOF
     fi
 }
 
+ios_flags() {
+    cat <<'EOF'
+platform=ios target=template_release arch=arm64 generate_bundle=yes
+production=yes lto=thin vulkan=no metal=no opengl3=yes
+EOF
+    if [ "$AGGRESSIVE" -eq 1 ]; then
+        printf '%s\n' 'disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes'
+    fi
+}
+
 build_windows() {
     local vcvars="$1"
     local flags
@@ -387,6 +445,80 @@ EOF
     printf 'android: %s\n' "$out/android_release.apk"
 }
 
+build_ios() {
+    local base="$1"
+    [ "$HOST_OS" = "Darwin" ] || die "the iOS custom template requires macOS"
+    [ -f "$base" ] || die "base iOS export template not found; pass --ios-base-template FILE"
+    command -v xcodebuild >/dev/null 2>&1 || \
+        die "xcodebuild was not found; install Xcode and select it with xcode-select"
+    xcodebuild -version >/dev/null 2>&1 || \
+        die "xcodebuild is not usable; run xcodebuild -license accept"
+
+    local flags jobs zip out
+    flags="$(ios_flags | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    jobs="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+    info "build trimmed iOS arm64 device template"
+    if [ "$FORCE" -eq 1 ]; then
+        (cd "$SRC" && PYTHONPATH="$SCONS_PY" "$SCONS" $flags -c) >/dev/null
+    fi
+    (cd "$SRC" && PYTHONPATH="$SCONS_PY" "$SCONS" $flags "-j$jobs")
+
+    zip="$SRC/bin/godot_ios.zip"
+    [ -s "$zip" ] || die "iOS template bundle was not produced: $zip"
+    out="$OUT_ROOT/ios"
+    mkdir -p "$out"
+    "$PYTHON" - "$zip" "$out/ios.zip" "$base" <<'PY'
+import os
+import sys
+import zipfile
+
+built_path, path, base_path = sys.argv[1:]
+target = "libgodot.ios.release.xcframework/ios-arm64/libgodot.a"
+required = (
+    "godot_apple_embedded.xcodeproj/project.pbxproj",
+    "godot_apple_embedded/export_options.plist",
+    "libgodot.ios.release.xcframework/Info.plist",
+    target,
+    "MoltenVK.xcframework/Info.plist",
+    "MoltenVK.xcframework/ios-arm64/libMoltenVK.a",
+)
+with zipfile.ZipFile(built_path) as built:
+    try:
+        custom_library = built.read(target)
+    except KeyError:
+        raise SystemExit(f"built iOS template is missing: {target}")
+if len(custom_library) < 1_000_000:
+    raise SystemExit("iOS release library is unexpectedly small")
+
+temporary = path + ".new"
+with zipfile.ZipFile(base_path) as base, zipfile.ZipFile(
+    temporary, "w", allowZip64=True, compresslevel=9
+) as output:
+    base_names = set(base.namelist())
+    missing = [name for name in required if name not in base_names]
+    if missing:
+        raise SystemExit("base iOS template is missing: " + ", ".join(missing))
+    for info in base.infolist():
+        data = custom_library if info.filename == target else base.read(info)
+        output.writestr(info, data)
+os.replace(temporary, path)
+with zipfile.ZipFile(path) as archive:
+    names = set(archive.namelist())
+    missing = [name for name in required if name not in names]
+    if missing:
+        raise SystemExit("assembled iOS template is missing: " + ", ".join(missing))
+    if archive.read(target) != custom_library:
+        raise SystemExit("assembled iOS template does not contain the custom library")
+print(f"iOS template bundle verified: {len(names)} entries")
+PY
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$out/ios.zip" > "$out/ios.zip.sha256"
+    else
+        shasum -a 256 "$out/ios.zip" > "$out/ios.zip.sha256"
+    fi
+    printf 'ios: %s\n' "$out/ios.zip"
+}
+
 find_python
 ensure_source
 ensure_scons
@@ -402,9 +534,13 @@ if [ "$BUILD_ANDROID" -eq 1 ]; then
     JDK="$(ensure_jdk || true)"
     JAVA_TMP="$(ensure_java_tmp || true)"
 fi
+if [ "$BUILD_IOS" -eq 1 ]; then
+    IOS_BASE_TEMPLATE="$(find_ios_base_template || true)"
+fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
     echo "Godot version: $GODOT_VERSION"
+    echo "host:          $HOST_OS"
     echo "source:        ${SRC} ($([ -f "$SRC/version.py" ] && echo present || echo missing))"
     echo "scons:         ${SCONS} ($([ -x "$SCONS" ] && echo present || echo missing))"
     echo "MSVC:          ${VCVARS:-missing}"
@@ -412,8 +548,10 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     echo "Android NDK:   ${NDK:-missing}"
     echo "JDK 17-21:     ${JDK:-missing}"
     echo "Java temp:     ${JAVA_TMP:-missing}"
+    echo "iOS base ZIP:  ${IOS_BASE_TEMPLATE:-missing}"
     echo "Windows output: $OUT_ROOT/windows/godot_windows_template_release_x86_64.exe"
     echo "Android output: $OUT_ROOT/android/android_release.apk"
+    echo "iOS output:     $OUT_ROOT/ios/ios.zip"
     exit 0
 fi
 
@@ -430,6 +568,10 @@ if [ "$BUILD_ANDROID" -eq 1 ]; then
     ensure_sdk_components "$SDK"
     ensure_ndk_link "$SDK" "$NDK"
     build_android "$SDK" "$NDK" "$JDK" "$JAVA_TMP"
+fi
+
+if [ "$BUILD_IOS" -eq 1 ]; then
+    build_ios "$IOS_BASE_TEMPLATE"
 fi
 
 info "done; this script does not create a release package"

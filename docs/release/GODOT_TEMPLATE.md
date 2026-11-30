@@ -12,6 +12,10 @@
   `--headless` 运行 180 帧，GDExtension 正常加载。
 - **Android arm64 aggressive 模板已构建**：模板 APK 21,775,866 B，
   `lib/arm64-v8a/libgodot_android.so` 56,326,888 B；尚未做模拟器/真机运行测试。
+- **iOS arm64 aggressive 模板已接入 CI**：macOS Runner 构建 release 设备
+  引擎库，再以官方 `ios.zip` 为骨架替换设备 release `.a`，保留
+  `MoltenVK.xcframework`、Xcode 工程与模拟器/debug 切片。实际 CI 产物与
+  哈希以 Actions artifact 为准。
 - safe 档产物保留作回退：Windows 65,948,160 B，Android APK 27,043,886 B。
 - 两档都去掉 Vulkan / D3D12 / Metal / AccessKit / SDL / ANGLE，保留 GLES3。
 
@@ -44,9 +48,11 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 bash tools/build-godot-template.sh --check
 bash tools/build-godot-template.sh --windows
 bash tools/build-godot-template.sh --android
+bash tools/build-godot-template.sh --ios      # macOS + Xcode + 官方 ios.zip 骨架
 bash tools/build-godot-template.sh --windows --aggressive
 bash tools/build-godot-template.sh --android --aggressive
-bash tools/build-godot-template.sh            # 有前置条件时两端都构建
+bash tools/build-godot-template.sh --ios --aggressive
+bash tools/build-godot-template.sh            # 本机可用的全部平台
 bash tools/build-godot-template.sh --force    # 先 clean 再构建
 ```
 
@@ -60,6 +66,9 @@ bash tools/build-godot-template.sh --force    # 先 clean 再构建
 - Android：Android SDK（`platforms/android-36`、`build-tools/36.1.0`）、
   Android NDK（r30 已实测）、JDK 17–21；缺少 JDK 21 时脚本会下载 Temurin 21 到
   `work/out/godot-template/jdk21`。
+- iOS：macOS + Xcode；官方 4.7.2 `ios.zip` 作为 Xcode 工程和 MoltenVK 骨架，
+  可用 `--ios-base-template FILE` 或 `GODOT_IOS_BASE_TEMPLATE` 指定。脚本
+  只替换 `libgodot.ios.release.xcframework/ios-arm64/libgodot.a`。
 
 脚本首次运行会下载并解包 Godot 4.7.2 源码到
 `work/out/godot-template/src`（约 8 GB 构建树）。
@@ -86,6 +95,14 @@ opengl3=yes swappy=no module_raycast_enabled=no silence_msvc=no
 disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes   # 仅 aggressive
 ```
 
+iOS：
+
+```text
+platform=ios target=template_release arch=arm64 generate_bundle=yes
+production=yes lto=thin vulkan=no metal=no opengl3=yes
+disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes   # 仅 aggressive
+```
+
 Android 不使用 `lto=full`：NDK r30 的 `ld.lld` 在 full LTO 链接阶段崩溃，`lto=thin`
 可稳定产出。
 
@@ -107,6 +124,10 @@ work/out/godot-template/out/4.7.2-aggressive/windows/
 work/out/godot-template/out/4.7.2-aggressive/android/
   android_release.apk                                21,775,866 B
   libgodot_android.arm64.so                          56,326,888 B
+
+work/out/godot-template/out/4.7.2-aggressive/ios/
+  ios.zip                                            macOS CI 组装产物
+  ios.zip.sha256
 ```
 
 `android_release.apk` 内含 `lib/arm64-v8a/libgodot_android.so` 与
@@ -140,6 +161,18 @@ Android **只做了构建与 APK 内容检查**（`lib/arm64-v8a/libgodot_androi
 存在、`get_godot_version` 接口仍在），没有做 APK 导出、模拟器或真机启动测试；
 在发布前应补一次 Android 运行验证。
 
+iOS 模板使用以下验证：
+
+- 组装后的 ZIP 必须包含 Xcode 工程、`export_options.plist`、
+  `libgodot.ios.release.xcframework/ios-arm64/libgodot.a` 和
+  `MoltenVK.xcframework/ios-arm64/libMoltenVK.a`；
+- `.github/workflows/ios-unsigned.yml` 在打包前删除官方 `ios.zip`，确保
+  `--template` 自定义包是唯一可用的 iOS release 模板；
+- `tools/package-ios.sh` 在导出后比对
+  `ImoutoLife.xcframework/ios-arm64/libgodot.a` 与模板内 `.a` 的 SHA-256；
+- `xcodebuild` 无签名 Release 构建、IPA ZIP 结构与 180 帧实机验证仍需在
+  真机/模拟器验收阶段完成。
+
 ## 接入发布脚本
 
 发布脚本应通过环境变量选择模板，而不是修改 `export_presets.cfg` 的默认值：
@@ -147,6 +180,7 @@ Android **只做了构建与 APK 内容检查**（`lib/arm64-v8a/libgodot_androi
 ```bash
 export GODOT_TEMPLATE_WINDOWS="$PWD/work/out/godot-template/out/4.7.2-aggressive/windows/godot_windows_template_release_x86_64.exe"
 export GODOT_TEMPLATE_ANDROID="$PWD/work/out/godot-template/out/4.7.2-aggressive/android/android_release.apk"
+export GODOT_TEMPLATE_IOS="$PWD/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
 ```
 
 导出前把对应 preset 的 `custom_template/release` 指向该路径即可。标准版与 slim 版

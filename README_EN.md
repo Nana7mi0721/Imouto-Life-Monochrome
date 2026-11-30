@@ -13,7 +13,7 @@
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
 
-Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hybrid frontend**, achieving 100% pixel-level behavioral fidelity with the original engine while providing modern enhancements such as arbitrary viewport scaling, dual-platform Windows/Android support, mod patching, and runtime TSV localization.
+Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hybrid frontend**, achieving 100% pixel-level behavioral fidelity with the original engine while providing modern enhancements such as arbitrary viewport scaling, Windows/Android/iOS support, mod patching, and runtime TSV localization.
 
 </div>
 
@@ -57,9 +57,10 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 ### 1. Download Release Packages
 
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-and choose the package for your platform. Android 0.1.3 is still in local
-acceptance testing and has not been published; the latest available release is
-`v0.1.2`.
+and choose the package for your platform. The Windows and Android 0.1.3
+candidates are still in local acceptance testing and have not been published;
+the latest available release is `v0.1.2`. iOS now has a macOS CI custom-template
+pipeline, but it still needs Actions and device acceptance before release.
 
 > **Android signing change (not yet released)**: if 0.1.3 passes acceptance and
 > is released, it will use a new certificate that is incompatible with 0.1.2 and
@@ -68,12 +69,12 @@ acceptance testing and has not been published; the latest available release is
 > signatures differ; uninstalling removes saves stored in the app-private
 > directory.
 
-- **Android**:
-  - The 0.1.3 local candidate is not uploaded; continue using `v0.1.2` from
+- **Windows / Android**:
+  - The 0.1.3 local candidates are not uploaded; continue using `v0.1.2` from
     the Releases page.
-- **Windows / iOS**:
-  - The latest available releases remain `v0.1.2`; select the matching version
-    and platform on the Releases page.
+- **iOS**:
+  - The latest available release remains `v0.1.2`; the 0.1.3 custom template
+    and IPA are CI candidates only.
 - Download names and the signing migration note will be updated after 0.1.3
   passes acceptance testing.
 

@@ -333,6 +333,24 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   与完整 Godot headless smoke 全通过。打包细节见
   `docs/release/PACKAGING.md` §8.12。
 
+* **2026-11-30 0.1.3 Windows 重打与 iOS 定制模板接入（未发布）**：
+  Windows 首次误用官方模板/未剪枝媒体，整包作废；随后用 4.7.2
+  aggressive Windows 模板（52,120,576 B / SHA-256
+  `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e`）
+  与 `work/out/delta/0.1.3/media-src` 重打 `standard-delta`。便携 ZIP
+  110,878,358 B、NSIS 104,311,338 B，`media.pak` 82,949,312 B 且与
+  Android 同哈希。`--headless --quit-after 180` 返回 0，日志为
+  `v4.7.2.stable.custom_build` / `[build v0.1.3]`。
+
+  `tools/package-godot.sh` 新增 `--delta/--delta-src`，TUI 的
+  Windows/Android 标准 profile 默认使用同一份 delta 源并自动选择
+  aggressive 模板；slim 入口不变。iOS 新增 `--ios` 模板构建：以官方
+  `ios.zip` 为骨架，仅替换自建 release arm64 `libgodot.a`，保留
+  MoltenVK；`package-ios.sh --template` 会临时设置 preset 并比对导出库
+  哈希。GitHub Actions `iOS Unsigned IPA` 改为在 macOS 上构建定制模板，
+  删除官方 `ios.zip` 后再打包，防止回退。iOS CI 结果待首次 run 补记；
+  当前仍无 tag/Release。
+
 * **2026-11-29 标准包 `WOLFDLT1` 可行性实测（当时尚未接入生产）**：按 manifest
   剪枝后的 733 条标准媒体做差分候选树，再用现有 `media-pack` 实测。严格
   无损档（JPEG/PNG 均无损 WebP、阈值 0、无稀疏裁剪）把 `media.pak` 从
