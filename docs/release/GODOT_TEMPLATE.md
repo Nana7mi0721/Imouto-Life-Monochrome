@@ -170,8 +170,10 @@ iOS 模板使用以下验证：
   `--template` 自定义包是唯一可用的 iOS release 模板；
 - `tools/package-ios.sh` 在导出后比对
   `ImoutoLife.xcframework/ios-arm64/libgodot.a` 与模板内 `.a` 的 SHA-256；
-- `xcodebuild` 无签名 Release 构建、IPA ZIP 结构与 180 帧实机验证仍需在
-  真机/模拟器验收阶段完成。
+- 2026-11-30 首次 macOS CI run #7（run id `46400460043`，提交 `73eef66`）
+  全部步骤通过：aggressive 模板构建、iOS GDExtension、Godot 导出、
+  无签名 `xcodebuild` 与 artifact 上传均成功；
+- IPA ZIP 结构、真机/模拟器启动与 180 帧实机验证仍需在验收阶段完成。
 
 ## 接入发布脚本
 

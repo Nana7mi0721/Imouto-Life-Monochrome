@@ -959,6 +959,18 @@ CI 环境缺少 MoltenVK 时可能因 Xcode 工程无条件引用
 - 上传 `ImoutoLife-<version>-ios-custom-template` 与 unsigned IPA 两个
   Actions artifact；不创建 tag/Release。
 
-该工作流的实际 run、模板大小与哈希在首次 macOS CI 完成后补记；在此之前
-不得声称 iOS 定制模板已经通过实机验证。
+首次 macOS CI 验证（2026-11-30，工作流 run #7 / run id `46400460043`，
+提交 `73eef66`）全部步骤成功：模板构建 10:30:10Z–10:36:53Z，GDExtension
+10:36:53Z–10:39:33Z，Godot 导出与无签名 `xcodebuild` 10:39:33Z–10:43:53Z。
+两个 artifact 均上传成功：
+
+- `ImoutoLife-0.1.3-ios-custom-template`，231 MB，GitHub artifact digest
+  `sha256:1c874969785a2c336657115065539f033c2d96f784bf9d79854da54d0e7356b1`；
+- `ImoutoLife-0.1.3-ios-arm64-unsigned`，25.2 MB，GitHub artifact digest
+  `sha256:f1eb1ed5da69780505b6e435398190ea019d69602a6f09779c27f26b19bfc78d`。
+
+上述 digest 是 GitHub artifact ZIP 的摘要，不是模板 ZIP 或 IPA 文件本身的
+SHA-256。该 run 证明模板构建、GDExtension、Godot 导出、无签名 `xcodebuild`
+与 artifact 上传链路已贯通；尚未完成真机/模拟器启动和 180 帧验收，不能
+据此声称 iOS 定制模板已通过实机验证。
 

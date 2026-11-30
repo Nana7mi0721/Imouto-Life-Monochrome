@@ -348,8 +348,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `ios.zip` 为骨架，仅替换自建 release arm64 `libgodot.a`，保留
   MoltenVK；`package-ios.sh --template` 会临时设置 preset 并比对导出库
   哈希。GitHub Actions `iOS Unsigned IPA` 改为在 macOS 上构建定制模板，
-  删除官方 `ios.zip` 后再打包，防止回退。iOS CI 结果待首次 run 补记；
-  当前仍无 tag/Release。
+  删除官方 `ios.zip` 后再打包，防止回退。首次 macOS CI run #7
+  （run id `46400460043`，提交 `73eef66`）于 2026-11-30 全步骤成功，
+  产出模板 artifact 231 MB（digest `1c8749...`）与 unsigned IPA artifact
+  25.2 MB（digest `f1eb1e...`）；digest 为 GitHub artifact ZIP 摘要。
+  模板构建、GDExtension、Godot 导出与无签名 `xcodebuild` 均已通过，
+  但尚未做真机/模拟器启动和 180 帧验收；当前仍无 tag/Release。
 
 * **2026-11-29 标准包 `WOLFDLT1` 可行性实测（当时尚未接入生产）**：按 manifest
   剪枝后的 733 条标准媒体做差分候选树，再用现有 `media-pack` 实测。严格
