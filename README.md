@@ -8,7 +8,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.3-blueviolet.svg" alt="Version"></a>
 </p>
 
 《妹！生活 ～単色～》（いぬすく 2019，WOLF RPG Editor，zh-CN 汉化 2.03）的高性能现代化跨平台重构工程。
@@ -56,22 +56,21 @@
 
 ### 1. 获取发行包
 
-请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases) 下载对应平台的最新正式版本（当前最新版本：`v0.1.2`）：
+请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
+按平台下载发行包。Android 当前版本为 `v0.1.3`；Windows/iOS 最新可用包仍为
+`v0.1.2`。
 
-> 注：`v0.1.2` 三端包已本地构建并完成校验，但截至 2026-11-23 尚未上传
-> GitHub Release；下列 0.1.2 文件将在发布后可用。
+> **Android 签名变更**：0.1.3 起使用新的 release 证书，与 0.1.2 及更早版本
+> 不兼容。升级前请先在旧版中备份存档，再卸载旧版后安装 0.1.3。直接覆盖安装
+> 会因签名不一致而失败；卸载会删除应用私有目录中的存档。
 
-- **Windows 用户**：
-  - `ImoutoLife-0.1.2-windows-amd64-setup.exe`：一键安装程序（包含桌面快捷方式与控制面板卸载集成）。
-  - `ImoutoLife-0.1.2-windows-amd64.zip`：便携压缩包（解压至任意目录双击 `Imouto Life.exe` 即可运行）。
-  - `ImoutoLife-0.1.2-windows-amd64-setup-slim.exe` / `ImoutoLife-0.1.2-windows-amd64-slim.zip`：媒体重编码的精简版，与标准版存档格式一致。
 - **Android 用户**：
-  - `ImoutoLife-0.1.2-android-arm64.apk`：直接安装至安卓设备。
-  - `ImoutoLife-0.1.2-android-arm64-slim.apk`：精简媒体版。
-- **iOS 用户**：
-  - `ImoutoLife-0.1.2-ios-arm64-unsigned.ipa`：标准整包，需使用 Sideloadly 或自己的 Apple ID 重签名。
-  - `ImoutoLife-0.1.2-ios-arm64-unsigned-slim.ipa`：精简媒体整包，签名方式相同。
-- Release 根目录的 `SHA256SUMS.txt` 覆盖当前全部八个平台包。
+  - `ImoutoLife-0.1.3-android-arm64.apk`：arm64-v8a 标准媒体包，使用
+    `standard-delta` 精确差分媒体，仅支持 64 位设备。
+- **Windows / iOS 用户**：
+  - 最新可用发行包仍为 `v0.1.2`，请在 Releases 页面选择对应版本与平台。
+- 每个版本的 `SHA256SUMS.txt` 覆盖该版本当前发布的 APK；Android 包旁还提供
+  `README_ANDROID.txt`。
 
 ### 2. 游戏数据
 

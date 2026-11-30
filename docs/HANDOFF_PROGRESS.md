@@ -2798,3 +2798,39 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `work/out/device-test/android/`，`work/out/dist/android/0.1.3/`
     不保留任何未签名/异签名成品。
   * `work/out/package_tui_config.json` 的版本已从 0.1.2 更新到 0.1.3。
+
+* **2026-11-30 0.1.3 Android 新签名正式发布**：
+  * 用户确认放弃与 0.1.2 同证书。新 release keystore 一次性生成于
+    `work/out/android/private/imouto-life-release-2026.keystore`（PKCS#12、
+    RSA 4096、alias `imoutolife`、有效期 10000 天）；证书 SHA-256
+    `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
+    口令说明同目录本地保存，另生成
+    `imouto-life-release-2026-backup.zip`；签名材料均被 git 忽略。
+  * `tools/package-android.sh` 的 `README_ANDROID.txt` 生成模板新增正式签名
+    说明：0.1.3 起换证书，0.1.2 及更早版本直接覆盖会失败，升级前必须备份
+    存档并卸载旧版，卸载会删除应用私有目录中的存档。
+  * 使用 Godot 4.7.2 aggressive 定制模板与
+    `work/out/delta/0.1.3/media-src` 重打正式包：
+    `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk`
+    107,972,937 B / SHA-256
+    `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`。
+  * 发布核验：`aapt` 为 `com.inusuku.imoutolife` / `versionCode=4` /
+    `versionName=0.1.3` / arm64-v8a；`apksigner` v2/v3 通过且新证书指纹
+    一致；`zipalign -c -P 16 4` 与 `verify-apk --require-so` 通过；APK 内
+    delta 媒体哈希 `8761e605...`、`System.sav` 哈希 `aaf62fc5...`、
+    `libwolf_gdext.so` 哈希 `8cfc1185...` 均与输入一致。
+  * 整仓验证复跑通过：`cargo fmt --all -- --check`、`cargo clippy -q
+    --workspace --all-targets -- -D warnings`、无数据 workspace 测试、
+    `wolf-cli verify`（PASS 64 / 1 pending）和完整 Godot headless smoke。
+  * 文档同步：README/README_EN 改为 Android 0.1.3、Windows/iOS 仍为
+    0.1.2，并加入换签名迁移警告；CHANGELOG 新增 0.1.3；
+    `docs/release/PACKAGING.md` 新增 §8.12 记录构建输入、哈希、证书与
+    升级要求；`docs/HANDOFF_M0.md` §11.1 更新当前状态。
+  * 里程碑清理：移除 `target/debug/incremental`、`target/release`、
+    `target/test-scratch`、旧测试 APK（`work/out/device-test/`）、
+    `_probe/`、`android-test-custom-template/`、`release-cache/`、
+    `media-delta-feasibility/`、`verify-apk-media.pak` 等可重建/一次性
+    产物；保留 `work/out/dist`、delta staging、aggressive 模板、
+    `work/Data`、干净 `System.sav` 与新签名材料。
+  * 清理后占用：仓库 `14G`，`work` 3.5G（`work/Data` 182M、
+    `work/out` 3.3G，其中 dist 117M、定制模板 3.0G），`target` 11G。

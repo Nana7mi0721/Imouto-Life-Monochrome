@@ -8,7 +8,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.3-blueviolet.svg" alt="Version"></a>
 </p>
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
@@ -56,23 +56,24 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 
 ### 1. Download Release Packages
 
-Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases) to grab the latest build (current version: `v0.1.2`):
+Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
+and choose the package for your platform. The current Android build is `v0.1.3`;
+the latest available Windows/iOS builds remain `v0.1.2`.
 
-> Note: the `v0.1.2` packages have been built and verified locally, but were
-> not uploaded to GitHub Releases as of 2026-11-23. The 0.1.2 files below
-> become available once the release is published.
+> **Android signing change**: starting with 0.1.3, Android releases use a new
+> release certificate that is incompatible with 0.1.2 and earlier. Before
+> upgrading, back up saves in the old build, uninstall it, and then install
+> 0.1.3. Installing over the old build will fail because the signatures differ;
+> uninstalling removes saves stored in the app-private directory.
 
-- **Windows**:
-  - `ImoutoLife-0.1.2-windows-amd64-setup.exe`: NSIS installer with desktop shortcuts and uninstaller integration.
-  - `ImoutoLife-0.1.2-windows-amd64.zip`: Portable package (extract and double-click `Imouto Life.exe`).
-  - `ImoutoLife-0.1.2-windows-amd64-setup-slim.exe` / `ImoutoLife-0.1.2-windows-amd64-slim.zip`: Media-reencoded slim builds with the same save format.
 - **Android**:
-  - `ImoutoLife-0.1.2-android-arm64.apk`: Sideload directly to your Android device.
-  - `ImoutoLife-0.1.2-android-arm64-slim.apk`: Slim-media build.
-- **iOS**:
-  - `ImoutoLife-0.1.2-ios-arm64-unsigned.ipa`: Standard full build; re-sign with Sideloadly or your Apple ID.
-  - `ImoutoLife-0.1.2-ios-arm64-unsigned-slim.ipa`: Slim-media full build with the same signing flow.
-- The release-root `SHA256SUMS.txt` covers all eight platform packages.
+  - `ImoutoLife-0.1.3-android-arm64.apk`: arm64-v8a standard-media build using
+    `standard-delta` exact media patches; 64-bit devices only.
+- **Windows / iOS**:
+  - The latest available releases remain `v0.1.2`; select the matching version
+    and platform on the Releases page.
+- Each version's `SHA256SUMS.txt` covers the APKs published for that version;
+  the Android package also includes `README_ANDROID.txt`.
 
 ### 2. Game Data
 

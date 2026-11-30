@@ -507,6 +507,10 @@ work/out/android/private/release-keystore.txt
 后续覆盖升级必须继续使用同一 keystore 和 alias。口令只保存在同目录的本地说明文件
 中，不写入仓库。
 
+> **已被 0.1.3 取代**：上述 0.1.2 及更早版本的 release keystore 已丢失。
+> 自 0.1.3 起改用 §8.12 记录的新证书；0.1.0–0.1.2 与新包不能互相覆盖安装。
+> 旧证书指纹仅用于历史核验，不得再用它描述 0.1.3 发布包。
+
 发布后清理了 `target/`、`work/out` 顶层一次性截图/日志/提交说明、旧
 `ImoutoLife_fix_bundle_*.zip`、重复的 Android `media.pak`、`portable/`、
 `re_all/`、`wolfmanual/` 等临时或可重建产物。`work/out` 现在只保留：
@@ -780,4 +784,84 @@ release id `455119795`），上传九个包与根 `SHA256SUMS.txt`。GitHub API
 清理只移除可重建构建缓存和一次性临时产物；`work/out/godot-template/`、
 release keystore、iOS 字体、`work/out/retail_saves/System.sav`、`work/Data`
 与最终 0.1.2 包均保留。
+
+### 8.12 0.1.3 Android 新签名正式发布（2026-11-30）
+
+用户确认 0.1.3 改用新 release 证书，不再要求与 0.1.2 同签名。本轮仅发布
+Android arm64-v8a 正式包；Windows/iOS 最新可用发行包仍为 0.1.2。发布提交以
+annotated tag `v0.1.3` 为准。
+
+构建输入：
+
+- Rust/GDScript 当前工作树、Godot 4.7.2 aggressive Android 模板
+  `work/out/godot-template/out/4.7.2-aggressive/android/android_release.apk`
+  （21,775,866 B；引擎 56,326,880 B / SHA-256
+  `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）。
+- manifest 剪枝后的 `standard-delta` 媒体树
+  `work/out/delta/0.1.3/media-src`：733 个文件、342 个 patch；打包
+  `media.pak` 82,949,312 B / SHA-256
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`。
+- 干净 `System.sav`：155,615 B / SHA-256
+  `aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`。
+
+输出目录 `work/out/dist/android/0.1.3/`：
+
+| 文件 | 字节数 | SHA-256 |
+|---|---:|---|
+| `ImoutoLife-0.1.3-android-arm64.apk` | 107,972,937 | `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75` |
+| `README_ANDROID.txt` | 2,166 | `5ad47fd3718bb592c49c926c88b169539b536c91113e9556de7599db19680d8e` |
+| `SHA256SUMS.txt` | 101 | `06065e6ad7fc1c2365dcce874d30ad4167c75dffa018e211199422fc8c393114` |
+| `checksums.txt` | 333 | `f4e98df6e268a4b5b31bee7deac95c605741d7272a71ea0ee53acf278d32a3af` |
+| `ImoutoLife-0.1.3-android-arm64.apk.idsig` | 858,686 | `baecd8a000074a1cf4a86e84d6b416d5b9ac19f4c6c1e101898e7d866a6401f5` |
+
+新 release 签名材料：
+
+```text
+work/out/android/private/imouto-life-release-2026.keystore
+work/out/android/private/release-keystore.txt
+work/out/android/private/imouto-life-release-2026-backup.zip
+```
+
+- alias：`imoutolife`；PKCS#12；RSA 4096；有效期 10000 天。
+- 证书 DN：`CN=Imouto Life, OU=Release, O=Inusuku, L=Shanghai, ST=Shanghai, C=CN`。
+- 证书 SHA-256：
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
+- 旧证书 SHA-256
+  `ea94042afd8ced39ddbd03137bfaeee4fdb74ae31220a1698fb368544a4dd653`
+  仅用于历史记录；0.1.3 不包含旧私钥，也无法生成与 0.1.2 相同的签名。
+- 口令只保存在本地说明文件；签名材料被 git 忽略，不得上传。新备份 ZIP 必须
+  立即复制到离线介质；一旦丢失，后续版本无法覆盖升级。
+
+验证结果：
+
+- `aapt dump badging`：`com.inusuku.imoutolife`、`versionCode=4`、
+  `versionName=0.1.3`、`minSdk=24`、`targetSdk=36`、`arm64-v8a`。
+- `apksigner verify --print-certs`：v2/v3 均通过；证书 SHA-256 与 keystore
+  一致，RSA 4096；v1 未启用。
+- `zipalign -c -P 16 -v 4` 通过；`android_data.py verify-apk --require-so`
+  通过（124 个 ZIP 条目、36 个 assets、15 个 manifest 文件、arm64 SO 存在）。
+- APK 内 `assets/android_data/media.pak.blob.cfb` 的 SHA-256 为
+  `8761e605…7e57`，与 staging 的 `media.pak` 一致；`libwolf_gdext.so` 为
+  2,263,776 B / SHA-256
+  `8cfc1185027728d571aede260e57426aa4d2442b1bdd549df764d1a89a86e3ac`，
+  与 `godot/bin/android/arm64-v8a/` 构建产物一致。
+- `cargo fmt --all -- --check`、整仓 Clippy、无数据 workspace 测试、
+  `wolf-cli verify`（PASS 64 / 1 pending）与完整 Godot headless
+  smoke 均通过。
+
+升级要求：0.1.2 及更早版本与 0.1.3 的签名不同，Android 会拒绝直接覆盖
+安装。升级前先在旧版中导出/备份存档，再卸载旧版并安装 0.1.3；卸载会删除
+应用私有目录中的存档。首次安装 0.1.3 后，后续正式版必须继续使用本证书。
+
+GitHub Release：`v0.1.3`
+（`https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3`），
+上传 `ImoutoLife-0.1.3-android-arm64.apk`、`README_ANDROID.txt` 与
+`SHA256SUMS.txt`。Release 说明必须包含新签名迁移警告，不得声称该包与
+0.1.2 同签名。
+
+本轮清理移除了 `target/debug/incremental`、`target/release`、
+`target/test-scratch`、旧测试 APK、`_probe/`、`android-test-custom-template/`、
+`release-cache/`、`media-delta-feasibility/`、`verify-apk-media.pak` 等
+可重建或一次性产物。清理后仓库 14G，`work` 3.5G（`work/Data` 182M、
+`work/out` 3.3G，其中 dist 117M、定制模板 3.0G），`target` 11G。
 

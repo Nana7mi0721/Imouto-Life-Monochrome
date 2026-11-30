@@ -922,6 +922,20 @@ python "$ANDROID_DATA_TOOL" verify-apk --apk "$APK_PATH" --require-so
 
 # 9. Write README_ANDROID.txt and checksums.txt.
 BUILT="$(date -u +%Y-%m-%d)"
+if [ "$BUILD_MODE" = "release" ]; then
+    SIGNING_NOTE="$(printf '%s\n' \
+        "  - 本包由正式 release keystore 签名。" \
+        "  - 自 0.1.3 起，正式包使用新的 release 证书签名；该证书与" \
+        "    0.1.2 及更早版本的证书不同。" \
+        "  - 从 0.1.2 或更早版本升级：请先在旧版中备份存档，再卸载旧版，" \
+        "    最后安装本 APK。直接覆盖安装会因签名不一致而失败。" \
+        "  - 卸载应用会删除其私有目录中的存档；未备份的数据无法恢复。" \
+        "  - 首次安装本签名版本后，后续正式版可沿用同一证书覆盖升级。")"
+else
+    SIGNING_NOTE="$(printf '%s\n' \
+        "  - debug 构建使用本地 debug keystore 签名，仅适合自测与验证；" \
+        "    覆盖安装不同签名版本前请先卸载旧版（注意备份存档）。")"
+fi
 echo "==> writing README_ANDROID.txt"
 sed 's/$/\r/' > "$OUT_DIR/README_ANDROID.txt" <<EOF
 ========================================================================
@@ -945,9 +959,7 @@ sed 's/$/\r/' > "$OUT_DIR/README_ANDROID.txt" <<EOF
   - 本 APK 不申请网络权限，所有存档均保存在设备本地。
 
 【签名说明】
-  - debug 构建使用本地 debug keystore 签名，仅适合自测与验证；
-    覆盖安装不同签名版本前请先卸载旧版（注意备份存档）。
-  - release 构建需配合正式 keystore（--release --keystore ...）。
+$SIGNING_NOTE
 
 【文件清单】
   $APK_NAME           ← Android 安装包（arm64-v8a）

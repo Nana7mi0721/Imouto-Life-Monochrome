@@ -219,9 +219,11 @@ exact 档已经接入生产链路：
   模板交叉验证。两者均包含上述 delta `media.pak`，且
   `libwolf_gdext.so`、zipalign 和 `verify-apk --require-so` 通过。
 
-**发布签名仍是硬阻塞**：0.1.2 的 release keystore
+**发布签名（2026-11-30 已解决）**：0.1.2 的 release keystore
 `work/out/android/private/imouto-life-release.keystore` 已不在工作区，
-全盘/历史会话/回收站/归档检索均未找到副本。没有原始私钥就无法生成与
-0.1.2 相同证书的 APK；debug 或新 keystore 只能用于设备测试，不能作为
-覆盖升级的 0.1.3 发布包。恢复 keystore 后可直接重打或重签已验收的
-候选 APK。
+全盘/历史会话/回收站/归档检索均未找到副本。在“必须与 0.1.2 同签名”
+的前提下，debug 或新 keystore 不能作为覆盖升级的 0.1.3 发布包；恢复
+keystore 后才能直接重签已验收的候选 APK。用户随后确认 0.1.3 改用新
+release 证书；正式 APK 已用新 keystore 重打并通过 v2/v3 校验，0.1.2
+及更早版本必须先备份存档并卸载旧版再安装。证书与产物详见
+`docs/release/PACKAGING.md` §8.12。

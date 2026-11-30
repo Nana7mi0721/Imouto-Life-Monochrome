@@ -261,9 +261,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-11-29）
+### 11.1 当前状态（2026-11-30）
 
-* **2026-11-29 0.1.3 standard-delta 与 Android 打包（release 签名受阻）**：
+* **2026-11-29/30 0.1.3 standard-delta 与 Android 新签名发布**：
   版本已升至 `0.1.3`，Android `versionCode=4`、`versionName=0.1.3`；
   Windows/iOS preset 同步到 0.1.3。运行时 `Assets::load()` 已接入
   `WOLFDLT1`（mode 1/2、单层 base、嵌套/循环拒绝、尺寸/路径/内存上限、
@@ -284,23 +284,33 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`），
   用该模板生成的 release 测试 APK 为 107,972,937 B；另用 0.1.2
   aggressive 引擎模板交叉验证 109,922,633 B。测试 APK 仅作设备验证，
-  已移到 `work/out/device-test/android/`，`work/out/dist/android/0.1.3/`
-  暂不保留任何成品。
+  未作为发布资产；正式包改用新 release 证书重打。
 
-  **硬阻塞**：0.1.2 release keystore
-  `work/out/android/private/imouto-life-release.keystore` 已丢失，子代理
-  已检索仓库、姊妹仓库、E/D/C 常用目录、回收站、Git 历史、ZIP/APK/IPA
-  归档和 Codex 会话日志，均无副本。没有原始私钥无法生成与 0.1.2 相同
-  证书 SHA-256 `ea94042afd8ced39ddbd03137bfaeee4fdb74ae31220a1698fb368544a4dd653`
-  的 APK；不得用 debug 或新 key 冒充发布包。需用户提供 keystore 离线
-  备份或其路径，再用同一 alias/口令重打/重签。
+  **签名决策（2026-11-30）**：用户确认放弃与 0.1.2 同证书，0.1.3 改用新
+  release keystore。旧证书 SHA-256
+  `ea94042afd8ced39ddbd03137bfaeee4fdb74ae31220a1698fb368544a4dd653`
+  的私钥确已丢失；新证书 DN 不变，SHA-256
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`
+  （PKCS#12、RSA 4096、alias `imoutolife`）。签名材料位于 git 忽略的
+  `work/out/android/private/imouto-life-release-2026.keystore` 与
+  `release-keystore.txt`，另生成
+  `imouto-life-release-2026-backup.zip`；必须立即复制到离线介质。
+
+  正式 APK 为 `work/out/dist/android/0.1.3/
+  ImoutoLife-0.1.3-android-arm64.apk`，107,972,937 B / SHA-256
+  `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`。
+  已核验 `versionCode=4`/`0.1.3`、arm64-v8a、v2/v3 新签名、zipalign、
+  `verify-apk --require-so`、delta 媒体哈希与 arm64 SO 哈希；0.1.2 及更早
+  版本不可直接覆盖升级，必须先备份存档并卸载旧版。GitHub Release
+  `v0.1.3` 仅发布 Android 包，Windows/iOS 最新可用包仍为 0.1.2。
 
   本轮同时修正 `tools/build-godot-template.sh` Android 构建缺少
   `win-env.bat` 的问题；定制模板 Gradle 依赖解析需显式走本机
   `127.0.0.1:7890` 代理并使用阿里云 Maven 镜像（仅 `work/out` 构建
-  临时目录，未改仓库构建文件）。验证：`cargo fmt --check`、整仓
-  Clippy、`media_delta`/`media_pack`/`public_release_slim_media`
-  定向测试通过；更完整的 workspace/smoke 见后续发布记录。
+  临时目录，未改仓库构建文件）。最终验证：`cargo fmt --check`、整仓
+  Clippy、无数据 workspace 测试、`wolf-cli verify`（PASS 64 / 1 pending）
+  与完整 Godot headless smoke 全通过。发布细节见
+  `docs/release/PACKAGING.md` §8.12。
 
 * **2026-11-29 标准包 `WOLFDLT1` 可行性实测（当时尚未接入生产）**：按 manifest
   剪枝后的 733 条标准媒体做差分候选树，再用现有 `media-pack` 实测。严格

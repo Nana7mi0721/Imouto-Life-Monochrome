@@ -4,7 +4,33 @@
 
 ---
 
-## [未发布]
+## [0.1.3] - 2026-11-30
+
+### 发布（Release）
+- **Android 0.1.3**：仅发布 arm64-v8a APK，`versionName=0.1.3`、
+  `versionCode=4`。正式包为 107,972,937 B，SHA-256
+  `35dbd2b9e1d927de7eb737bf9e62828e82a82c24db515a66f0260138a7d8ea75`；
+  使用 Godot 4.7.2 aggressive 定制模板与 `standard-delta` 媒体包构建。
+  Release 同时提供 `README_ANDROID.txt` 和 `SHA256SUMS.txt`。
+- **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
+  起启用新证书。证书 DN 不变，SHA-256 为
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
+  新包通过 APK Signature Scheme v2/v3 校验，但无法覆盖安装 0.1.2 或更早
+  版本；升级前必须备份存档并卸载旧版。卸载会删除应用私有目录中的存档。
+- **平台范围**：本轮仅发布 Android 包；Windows/iOS 最新可用发行包仍为
+  `v0.1.2`，不要使用 0.1.3 的版本号描述这些平台的已发布包。
+
+### 新增（Added）
+- **原版媒体精确差分压缩**：对 manifest 剪枝后的 733 个标准媒体文件启用
+  `WOLFDLT1` mode-1 无损 WebP patch（342 个 patch：146 JPEG + 196 PNG），
+  媒体包由 100,773,072 B 降至 82,949,312 B（-17.69%），SHA-256
+  `8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`。
+  运行时支持单层 base、尺寸/路径/内存上限与 LRU 逐出后重载。
+- **差分打包链路**：新增 `tools/package/delta_media.py`，并为
+  `tools/package-android.sh` 增加 `--delta`、`--delta-src` 与
+  `standard-delta` profile；APK 内媒体保持可从安装包直接随机读取。
+- **Android 安装说明**：生成的 `README_ANDROID.txt` 现在明确提示 0.1.3
+  新签名、升级前备份与卸载步骤。
 
 ### 修复（Fixed）
 - **被当场发现时浴室计时条即时消失**：`CE 249` pc197 只清警戒度 `v154`，
