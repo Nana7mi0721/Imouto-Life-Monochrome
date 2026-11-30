@@ -458,7 +458,9 @@ class _ModalLayer extends Node2D:
 			regular_font
 		)
 
-var wolf: WolfGame
+## iOS links the GDExtension statically, so the macOS editor cannot resolve the
+## class while exporting. Keep this dynamic and instantiate it at runtime.
+var wolf: Object
 var atlas_texture: ImageTexture
 var atlas_len: int = -1
 var atlas_pixel_size := Vector2i.ZERO
@@ -734,7 +736,10 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 		return
 
 	_setup_audio()
-	wolf = WolfGame.new()
+	wolf = ClassDB.instantiate("WolfGame")
+	if wolf == null:
+		_fail_startup("WolfGame GDExtension 未注册，无法创建游戏实例。", root)
+		return
 	var open_started := Time.get_ticks_usec()
 	var opened := false
 	var media_file: FileAccess = null
@@ -799,7 +804,7 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 		# frame never appears, and a new game started from this menu runs without the
 		# HUD/UI setup. Prime the engine exactly like the load path above.
 		var prime_started := Time.get_ticks_usec()
-		var primed := wolf.prime_engine()
+		var primed: int = wolf.prime_engine()
 		print("startup: prime_engine_ms=", "%.1f" % ((Time.get_ticks_usec() - prime_started) / 1000.0))
 		print("wolf: prime_engine frames=", primed)
 		if not wolf.start_title():
@@ -1037,7 +1042,7 @@ func _physics_process(_delta: float) -> void:
 	perf_sync_us_total += sync_us
 	perf_sync_us_max = maxi(perf_sync_us_max, sync_us)
 	perf_sync_calls += 1
-	var atlas_revision := wolf.atlas_len()
+	var atlas_revision: int = wolf.atlas_len()
 	if atlas_revision != perf_atlas_revision:
 		perf_atlas_revision = atlas_revision
 		perf_atlas_revision_changes += 1
@@ -3961,18 +3966,18 @@ func _clear_frozen_frame() -> void:
 
 
 func _sync_atlas() -> void:
-	var generation := wolf.atlas_len()
+	var generation: int = wolf.atlas_len()
 	if generation == atlas_len and atlas_texture != null:
 		return
 	var upload_started := Time.get_ticks_usec()
 	atlas_len = generation
-	var size := wolf.atlas_size()
+	var size: Vector2i = wolf.atlas_size()
 	if size.x <= 0 or size.y <= 0:
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
-	var bytes := wolf.atlas_pixels()
-	var expected := size.x * size.y * 4
+	var bytes: PackedByteArray = wolf.atlas_pixels()
+	var expected: int = size.x * size.y * 4
 	if bytes.size() != expected:
 		push_error(
 			"atlas byte count %d does not match %dx%d RGBA (%d)"
@@ -4691,7 +4696,7 @@ func _raw_key_codes() -> PackedInt32Array:
 func _key_bits(raw_keys: PackedInt32Array) -> int:
 	# Same rules as `App::bits()` in wolf-cli play: Sys52/54/56 are read live from
 	# the game, so rebinding in CE132 takes effect without a restart.
-	var revision := wolf.key_config_revision()
+	var revision: int = wolf.key_config_revision()
 	if revision != key_config_revision_cache:
 		key_config_revision_cache = revision
 		key_config_cache = Array(wolf.key_config())
