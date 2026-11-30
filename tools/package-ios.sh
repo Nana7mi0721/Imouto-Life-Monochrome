@@ -40,6 +40,11 @@ FORCE=0
 UNSIGNED=1
 TEMPLATE_OPT="${GODOT_TEMPLATE_IOS:-}"
 TEMPLATE_BACKUP=""
+CLEAN_DATA_STAGE=""
+CLEAN_INJECT_DATA=""
+CLEAN_TEXT=1
+TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
+CLEAN_CLI="${WOLF_CLI_BIN:-}"
 PYTHON_BIN="${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}"
 
 usage() {
@@ -54,6 +59,7 @@ Usage: tools/package-ios.sh [options]
   --skip-build       reuse godot/bin/ios/libwolf_gdext.a
   --template FILE    custom iOS release template zip (default:
                      GODOT_TEMPLATE_IOS; empty uses the official ios.zip)
+  --no-clean-text    keep the staged display strings byte-for-byte
   --unsigned         build without code signing (the only supported mode;
                      kept explicit for CI and release scripts)
   --force            replace an existing --out-dir under work/out
@@ -92,6 +98,63 @@ restore_export_preset() {
     fi
 }
 
+cleanup_temp() {
+    restore_export_preset
+    if [ -n "$CLEAN_DATA_STAGE" ] && [ -e "$CLEAN_DATA_STAGE" ]; then
+        rm -rf -- "$CLEAN_DATA_STAGE"
+    fi
+}
+trap cleanup_temp EXIT
+
+ensure_clean_cli() {
+    [ "$CLEAN_TEXT" -eq 1 ] || return 0
+    [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
+    if [ -z "$CLEAN_CLI" ]; then
+        for candidate in \
+            "$REPO/target/release/wolf-cli" \
+            "$REPO/target/release/wolf-cli.exe"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$CLEAN_CLI" ]; then
+        echo "==> building wolf-cli for display-text cleanup"
+        ( cd "$REPO" && cargo build -q --release -p wolf-cli )
+        for candidate in \
+            "$REPO/target/release/wolf-cli" \
+            "$REPO/target/release/wolf-cli.exe"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+}
+
+clean_data_for_injection() {
+    local source="$1"
+    CLEAN_INJECT_DATA="$source"
+    if [ "$CLEAN_TEXT" -eq 0 ]; then
+        echo "==> display-text cleanup skipped (--no-clean-text)"
+        return 0
+    fi
+    ensure_clean_cli
+    mkdir -p "$REPO/work/out"
+    CLEAN_DATA_STAGE="$REPO/work/out/ios-data-clean.$$"
+    rm -rf -- "$CLEAN_DATA_STAGE"
+    mkdir -p "$CLEAN_DATA_STAGE"
+    echo "==> staging iOS Data for display-text cleanup"
+    ditto "$source" "$CLEAN_DATA_STAGE/Data"
+    echo "==> cleaning display text in $CLEAN_DATA_STAGE/Data"
+    "$CLEAN_CLI" clean-data --in "$CLEAN_DATA_STAGE/Data" --map "$TEXT_MAP"
+    CLEAN_INJECT_DATA="$CLEAN_DATA_STAGE/Data"
+}
+
 verify_custom_template() {
     local listing name
     [ -n "$TEMPLATE_OPT" ] || return 0
@@ -118,7 +181,6 @@ apply_custom_template() {
     TEMPLATE_BACKUP="$REPO/work/out/export_presets.ios.$$.cfg"
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
-    trap restore_export_preset EXIT
     "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
         --preset-file "$PRESET_FILE" \
         --preset "iOS" \
@@ -133,6 +195,7 @@ while [ "$#" -gt 0 ]; do
         --data-dir)  need_arg "$@"; DATA_DIR="$2"; shift 2 ;;
         --godot)     need_arg "$@"; GODOT="$2"; shift 2 ;;
         --template)  need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
+        --no-clean-text) CLEAN_TEXT=0; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --unsigned)  UNSIGNED=1; shift ;;
         --force)     FORCE=1; shift ;;
@@ -318,9 +381,12 @@ echo "==> staging Payload/$APP_NAME"
 ditto "$APP_SRC" "$APP_DEST"
 
 if [ -n "$DATA_DIR" ]; then
+    clean_data_for_injection "$DATA_DIR"
+    INJECT_DATA="$CLEAN_INJECT_DATA"
+    [ -d "$INJECT_DATA/BasicData" ] || die "cleaned Data has no BasicData: $INJECT_DATA"
     echo "==> injecting private Data into $APP_DEST/Data"
     rm -rf -- "$APP_DEST/Data"
-    ditto "$DATA_DIR" "$APP_DEST/Data"
+    ditto "$INJECT_DATA" "$APP_DEST/Data"
     [ -d "$APP_DEST/Data/BasicData" ] || die "injected Data has no BasicData: $APP_DEST/Data"
 fi
 

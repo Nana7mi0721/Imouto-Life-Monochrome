@@ -3069,3 +3069,35 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `tools/package_tui.py --profile verify` 为 `failed=0`。
   * 旧 build 4 保留在 `work/out/ios-actions/previous-build4/`；
     未创建/推送 tag 或 Release，未上传发布资产，iOS 尚未真机验收。
+
+* **2026-11-30 方案二显示文本清洗与编码兜底落地（未重打包）**：
+  * 运行时 `decode_wolf_str` 新增高特异性修复：仅在严格 GBK 失败、原 CP932
+    读法含 `U+FF61`、修复文本严格 GBK 且得分超过 `cp_total + 2` 时，处理
+    字符边界奇数 `0xA1` 与末尾孤立 GBK lead；全语料 82,485 条字符串
+    `U+FFFD=0`，修复仅命中 5 个唯一 payload（CE247/CE250×2/CE257/CE259），
+    `op250` 与 `MapData` 显示串 0 变化，合法日文标签未误修。
+  * 新增 `wolf-cli clean-data`、命令字符串精确 span 扫描与
+    `tools/package/text_cleanup_map.toml`；按位置 + SHA-256 应用显式规则，
+    自动修复奇数 `0xA1` / 截断 lead，统一写回 UTF-8，并在写回后强制重解析、
+    比对事件/指令统计、非目标字符串与全部 `op250` 标签。CE247/CE259/
+    CE301/CE303/CE280 与 `DataBase 25:1:9` 已纳入规则。
+  * Windows/Android/iOS/TUI 打包入口全部默认接入清洗，支持
+    `--no-clean-text` 对照；Android 支持 `.blob` staging，清洗后由
+    `android_data.py refresh-manifest` 重算 `total_bytes` 与 staging digest；
+    iOS 在临时副本清洗后注入，不污染源 Data。
+  * 验证：`cargo test -q -p wolf-format` 全绿（lib 46 passed）；
+    带本作数据跑 `m3_string_decode` 5 passed、`display_text_spans` 3 passed；
+    `wolf-cli clean_data::tests` 4 passed；Windows staging 16 文件、
+    `release_data.py verify` 精确通过；Android staging 15 个 `.blob`，
+    manifest `total_bytes=3,506,381`、`op250=11,096` 未变；iOS 注入测试
+    产物 32,610,811 B / `c49a2d16...`；清洗前后 `work/Data` 的
+    `BasicData`、`MapData` 逐文件 SHA-256 一致。`cargo fmt --check`、
+    `git diff --check`、Python `compileall`、`bash -n` 通过。
+  * 完整 `cargo test -q --workspace --no-fail-fast` 退出 101，24 个
+    `wolf-game`/`wolf-save` target 失败，均为既有 `SaveData01` 夹具状态
+    漂移（当前为 21:00 / 55 pictures，非基线 19:30 / 50 pictures），
+    与本轮未改动的文本清洗源码无关；该次运行后 `work/Data/Save` 时间戳
+    变为 23:50，目录被 gitignore，未纳入提交，后续需恢复/重建夹具。
+  * 本轮未重建 0.1.3 Windows/Android/iOS 最终候选；现有候选包早于本
+    清洗链路。未创建/推送 `v0.1.3` tag，未创建/编辑 Release，GitHub
+    latest 仍为 `v0.1.2`，等待用户验收。

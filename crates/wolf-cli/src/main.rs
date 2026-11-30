@@ -5,6 +5,7 @@
 //! regression ratchet: if a parser change moves one of them, the change is a bug
 //! until proven otherwise.
 
+mod clean_data;
 mod hotkeys;
 mod localclock;
 mod play;
@@ -86,7 +87,11 @@ fn main() -> ExitCode {
     // The retail engine reads the *local* wall clock; the game layer is pure
     // Rust, so the host hands it a reader before any game is built.
     localclock::install();
-    let mut args = std::env::args().skip(1);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|arg| arg == "clean-data") {
+        return clean_data::run(&raw_args[1..]);
+    }
+    let mut args = raw_args.into_iter();
     let mut root: Option<PathBuf> = None;
     let mut command: Option<String> = None;
     let mut event: Option<u32> = None;
@@ -665,6 +670,9 @@ fn print_help() {
     println!(
         "    wolf-cli [--root <DIR>] translations [--template <FILE>] [--check <FILE>] [--strict]"
     );
+    println!(
+        "    wolf-cli clean-data --in <DIR> [--map <FILE>] [--blob-suffix S] [--dry-run] [--report <FILE>]"
+    );
     println!();
     println!("COMMANDS:");
     println!(
@@ -690,6 +698,9 @@ fn print_help() {
     println!("                headless cross-check against any screenshot.");
     println!("    translations  Count the script's literal messages/choices, write a fill-in TSV");
     println!("                template, and check an existing catalog's coverage.");
+    println!(
+        "    clean-data    Repair display strings in a staging Data tree and verify invariants."
+    );
     println!();
     println!("OPTIONS:");
     println!("    -e, --event <ID>  Common event id for 'run', or the scene entry for");

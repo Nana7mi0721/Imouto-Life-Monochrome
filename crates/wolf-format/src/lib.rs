@@ -15,6 +15,7 @@ pub mod bytes;
 pub mod command;
 pub mod commonevent;
 pub mod database;
+pub mod display_text;
 pub mod dxarchive;
 pub mod error;
 pub mod gamedat;

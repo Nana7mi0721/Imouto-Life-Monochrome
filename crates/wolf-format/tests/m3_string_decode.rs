@@ -4,9 +4,10 @@
 //! while leaving engine/template text in CP932, so every string goes through
 //! the UTF-8 -> CP932/GBK heuristic in wolf_format::bytes::decode_wolf_str.
 //! This test parses every string-bearing container, asserts the decoder never
-//! emits U+FFFD, pins a few known-good Chinese strings, and documents the
-//! CE250 "first item name" data defect (a corrupt odd run of 0xA1 in the
-//! translation, not a decoder bug - see docs/milestones/M3_STRING_DECODE.md).
+//! emits U+FFFD, pins a few known-good Chinese strings, and locks the
+//! high-specificity repair of the translation's odd-0xA1 and truncated-byte
+//! defects (see docs/milestones/M3_STRING_DECODE.md and
+//! docs/reviews/plan2_text_cleanup_and_encoding_remediation_report.md).
 
 use std::path::{Path, PathBuf};
 
@@ -258,26 +259,13 @@ fn every_container_parses_without_replacement_characters() {
         println!("  HALFWIDTH+CJK {} {} {:?}", s.file, s.field, s.text);
     }
 
-    // Known data defects that legitimately decode to a replacement character:
-    // CE257's red-tea item repeats CE250's odd 0xA1 run (see the CE250 test
-    // below). Anything else with U+FFFD is an unexplained decoder failure.
-    let unexplained: Vec<&Source> = replacement
-        .iter()
-        .copied()
-        .filter(|s| !(s.file == "CE 257" && s.field == "command_string" && s.text.contains("红茶")))
-        .collect();
     assert!(
-        unexplained.is_empty(),
-        "unexplained U+FFFD in {} string(s): {:?}",
-        unexplained.len(),
-        unexplained
+        replacement.is_empty(),
+        "unexpected U+FFFD in {} string(s): {:?}",
+        replacement.len(),
+        replacement
             .first()
             .map(|s| (s.file.clone(), s.field.clone(), s.text.clone()))
-    );
-    assert_eq!(
-        replacement.len(),
-        1,
-        "expected exactly the one known CE257 red-tea data defect"
     );
 }
 
@@ -322,17 +310,13 @@ fn known_chinese_strings_decode_stably() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. CE250 first-item-name defect: source data corruption, not the decoder.
+// 3. Known GBK byte defects are repaired by the high-specificity fallback.
 // ---------------------------------------------------------------------------
 // The fan translation wrote GBK "哑铃" (d1c6 c1e5) followed by SEVEN 0xA1 bytes.
 // GBK pairs them into three fullwidth spaces plus one lone 0xA1, whose trail is
-// the next 0x20 - an illegal GBK trail. Strict GBK decoding therefore fails
-// (gb_bad), and decode_wolf_str falls back to CP932 where 0xA1..=0xDF are
-// halfwidth katakana, producing the mojibake. CE259 holds the same item with
-// EIGHT 0xA1 (even) and decodes correctly to "哑铃", proving the byte run is the
-// cause. The decoder must NOT be bent to prefer GBK here: m3-fixer measured 138
-// gb_bad&&!cp_bad strings of which 136+ are legitimate Japanese UI labels that
-// would break if the fallback changed.
+// the next 0x20 - an illegal GBK trail. Strict GBK decoding therefore fails;
+// the repair drops only that terminal A1 after confirming the CP932 reading
+// contains U+FF61 and the corrected GBK score clears the normal margin.
 
 /// The exact CE250 first-item bytes (from CommonEvent.dat, slot op=102).
 const CE250_ITEM: &[u8] =
@@ -346,7 +330,7 @@ const CE257_TEA: &[u8] =
 
 #[test]
 #[allow(invalid_from_utf8)]
-fn ce250_first_item_name_is_a_data_defect() {
+fn ce250_first_item_name_repairs_to_dumbbell() {
     assert!(std::str::from_utf8(CE250_ITEM).is_err());
     let a1_run = CE250_ITEM
         .iter()
@@ -361,11 +345,10 @@ fn ce250_first_item_name_is_a_data_defect() {
     assert!(gb_bad, "strict GBK should reject the odd 0xA1 run");
     let _ = gb;
     let decoded = wolf_format::bytes::decode_wolf_str(CE250_ITEM);
-    assert!(
-        decoded.chars().any(is_halfwidth_katakana),
-        "expected halfwidth-katakana fallback, got {decoded:?}"
-    );
-    assert!(!decoded.contains("哑铃"));
+    assert!(decoded.contains("哑铃"), "got {decoded:?}");
+    assert!(decoded.contains("20000円"), "got {decoded:?}");
+    assert!(!decoded.chars().any(is_halfwidth_katakana));
+    assert!(!decoded.contains('\u{FFFD}'));
 
     let (gb_ok, gb_ok_bad) = wolf_format::gbk::decode(CE259_ITEM);
     assert!(!gb_ok_bad);
@@ -382,10 +365,8 @@ fn ce250_first_item_name_is_a_data_defect() {
     assert!(tea_bad, "strict GBK should reject CE257's odd 0xA1 run");
     let tea = wolf_format::bytes::decode_wolf_str(CE257_TEA);
     assert!(tea.contains("红茶"), "got {tea:?}");
-    assert!(
-        tea.contains('\u{FFFD}'),
-        "expected a replacement character in CE257 red-tea, got {tea:?}"
-    );
+    assert!(tea.contains("2000円"), "got {tea:?}");
+    assert!(!tea.contains('\u{FFFD}'), "got {tea:?}");
     println!("CE257 red-tea decode_wolf_str = {tea:?}");
 
     println!("CE250 item raw = {}", hex(CE250_ITEM));
@@ -396,15 +377,37 @@ fn ce250_first_item_name_is_a_data_defect() {
     );
 }
 
-/// Aspirational regression: if the translation data is ever fixed (odd 0xA1 run
-/// removed), the first item name should read "哑铃". Ignored until then.
 #[test]
-#[ignore = "source data defect: CE250 first item has an odd 0xA1 run; not a decoder bug"]
 fn ce250_first_item_name_ideally_reads_dumbbell() {
     let fixed: &[u8] =
         b"\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x32\x30\x30\x30\x30\x83\xd2\x20";
     let decoded = wolf_format::bytes::decode_wolf_str(fixed);
     assert!(decoded.contains("哑铃"), "got {decoded:?}");
+}
+
+#[test]
+fn remaining_retail_gbk_defects_decode_as_chinese() {
+    let cases: &[(&[u8], &str)] = &[
+        (
+            b"\xb1\xdc\xd4\xd0\xd2\xa9\xa1\xa1\xa1\xa1\xa1      10000\x83\xd2 ",
+            "避孕药",
+        ),
+        (
+            b"\\E\xb0\xa1\xa3\xac\xd4\xe7\xc9\xcf\xba\xc3\xa1\xaa\xa1\xaa\xb8\xe7\xb8",
+            "\\E啊，早上好——哥",
+        ),
+        (
+            b"\\E\xd2\xbb\xc6\xf0\xbf\xb4\xc1\xcb\xc9\xee\xd2\xb9\xb6\xaf\xbb\xad\xa1\xa3\n\xca\xc7\xb8\xf6\xb7\xe0\xd7",
+            "\\E一起看了深夜动画。\n是个粪",
+        ),
+    ];
+    for (raw, expected) in cases {
+        let decoded = wolf_format::bytes::decode_wolf_str(raw);
+        assert!(decoded.starts_with(expected), "got {decoded:?}");
+        assert!(!decoded.contains('\u{FFFD}'), "got {decoded:?}");
+        assert!(!decoded.chars().any(is_halfwidth_katakana));
+        assert!(wolf_format::bytes::repair_wolf_str(raw).is_some());
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

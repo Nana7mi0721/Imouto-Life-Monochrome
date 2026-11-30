@@ -167,6 +167,12 @@ impl<'a> Reader<'a> {
     /// A length of 0 is a valid empty string (the editor also writes length 1
     /// containing a single NUL for empty slots; both collapse to `&`).
     pub fn t_str_bytes(&mut self) -> Result<&'a [u8]> {
+        Ok(self.t_str_with_span()?.0)
+    }
+
+    /// Read a `t_str` and return the payload together with its length-word
+    /// offset and whole on-disk chunk length (`4 + declared_length`).
+    pub fn t_str_with_span(&mut self) -> Result<(&'a [u8], usize, usize)> {
         let start = self.pos;
         let n = self.u32()? as usize;
         if n > self.remaining() {
@@ -179,7 +185,7 @@ impl<'a> Reader<'a> {
         let raw = self.take(n)?;
         // WOLF stores a NUL-terminated string; truncate at the first NUL.
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        Ok(&raw[..end])
+        Ok((&raw[..end], start, 4 + n))
     }
 
     /// Read a `t_str` as a `String`.
@@ -295,6 +301,11 @@ fn cp932_gbk_reading(raw: &[u8]) -> (String, i32) {
     let cp_bad = cp.contains('\u{FFFD}');
     let cp_total = score_cp932_bytes(raw) + score_chars(&cp);
     let gb_total = score_gbk_bytes(raw) + score_chars(&gb);
+    if gb_bad {
+        if let Some((repaired, repaired_total, _)) = repaired_gbk_reading(raw, &cp, cp_total) {
+            return (repaired, repaired_total);
+        }
+    }
     if gb_bad && !cp_bad {
         return (cp, cp_total);
     }
@@ -336,6 +347,129 @@ fn cp932_gbk_reading(raw: &[u8]) -> (String, i32) {
     } else {
         (cp, cp_total)
     }
+}
+
+/// Which high-specificity byte defect was removed from a corrupted GBK payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WolfTextRepair {
+    /// One 0xA1 was removed from an odd run of fullwidth-space bytes.
+    OddA1Run,
+    /// One trailing GBK lead byte was removed after a truncated character.
+    TrailingGbkLead,
+}
+
+/// Repairs the two known display-layer GBK corruptions without weakening the
+/// normal CP932/GBK tie-break.
+///
+/// The returned text is UTF-8 and is safe to write back during packaging.
+/// Adoption is deliberately narrow: the source must fail strict GBK decoding,
+/// the original CP932 reading must contain U+FF61 (`｡`), and the repaired GBK
+/// reading must beat CP932 by more than the usual two-point margin.
+#[must_use]
+pub fn repair_wolf_str(raw: &[u8]) -> Option<(String, WolfTextRepair)> {
+    let (_, gb_bad) = crate::gbk::decode(raw);
+    if !gb_bad {
+        return None;
+    }
+    let cp = crate::dxarchive::decode_cp932(raw);
+    let cp_total = score_cp932_bytes(raw) + score_chars(&cp);
+    repaired_gbk_reading(raw, &cp, cp_total).map(|(text, _, kind)| (text, kind))
+}
+
+fn repaired_gbk_reading(
+    raw: &[u8],
+    cp: &str,
+    cp_total: i32,
+) -> Option<(String, i32, WolfTextRepair)> {
+    // U+FF61 is the CP932 reading of GBK's A1 lead. The shipped Japanese engine
+    // labels do not contain it, while all targeted mojibake does.
+    if !cp.contains('\u{FF61}') {
+        return None;
+    }
+
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(fixed) = strip_odd_a1_before_ascii(raw) {
+        candidates.push((fixed, WolfTextRepair::OddA1Run));
+    }
+    if let Some(fixed) = strip_trailing_orphan_gbk_lead(raw) {
+        candidates.push((fixed, WolfTextRepair::TrailingGbkLead));
+    }
+
+    let mut best = None;
+    for (fixed, kind) in candidates {
+        let (text, bad) = crate::gbk::decode(&fixed);
+        if bad
+            || text.contains('\u{FFFD}')
+            || text
+                .chars()
+                .any(|ch| ch < ' ' && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            continue;
+        }
+        let total = score_gbk_bytes(&fixed) + score_chars(&text);
+        if total <= cp_total + 2 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_total, _)| total > *best_total)
+        {
+            best = Some((text, total, kind));
+        }
+    }
+    best
+}
+
+/// Removes the final stray 0xA1 from an odd run before an ASCII byte.
+///
+/// Runs are found only at GBK character boundaries, so an 0xA1 that is the
+/// trail byte of a legitimate character is never touched.
+fn strip_odd_a1_before_ascii(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < raw.len() {
+        let byte = raw[i];
+        if byte == 0xA1 {
+            let start = i;
+            while i < raw.len() && raw[i] == 0xA1 {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 3 && run % 2 == 1 && i < raw.len() && raw[i] < 0x80 {
+                out.extend_from_slice(&raw[start..i - 1]);
+                changed = true;
+            } else {
+                out.extend_from_slice(&raw[start..i]);
+            }
+            continue;
+        }
+        if byte >= 0x81 && i + 1 < raw.len() && is_gbk_trail(raw[i + 1]) {
+            out.extend_from_slice(&raw[i..i + 2]);
+            i += 2;
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Removes one trailing GBK lead byte left by a truncated final character.
+fn strip_trailing_orphan_gbk_lead(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let last = *raw.last()?;
+    if !(0x81..=0xFE).contains(&last) {
+        return None;
+    }
+    Some(raw[..raw.len() - 1].to_vec())
+}
+
+/// GBK trail bytes are 0x40..=0x7E or 0x80..=0xFE.
+fn is_gbk_trail(byte: u8) -> bool {
+    (0x40..=0x7E).contains(&byte) || (0x80..=0xFE).contains(&byte)
 }
 
 /// Count CP932 kanji/kana double-byte pairs: lead 0x81..=0x9F or 0xE0..=0xEA

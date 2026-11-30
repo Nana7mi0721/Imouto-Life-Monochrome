@@ -7,6 +7,13 @@
 ## [未发布]
 
 ### 修复（Fixed）
+- **显示层乱码与残留文本双轨修复**：`decode_wolf_str` 新增高特异性 GBK 坏字节
+  归一化，修复奇数 `0xA1` 与末尾截断 lead；全语料 `U+FFFD` 归零，修复集合严格
+  限于 5 个已审计 payload，`op250` 标签 0 变化。新增 `wolf-cli clean-data`，
+  在 Windows/Android/iOS staging 中按 SHA-256 规则写回 UTF-8，并强制重解析、
+  比对非目标字符串与 `op250` 标签；Android 额外支持 `.blob` 并重算 manifest。
+  `CE280`、`CE247/CE259/CE301/CE303` 与 `DataBase 25:1:9` 已纳入规则，
+  三端打包脚本与 TUI 支持 `--no-clean-text` 对照开关。
 - **外部存档导入 OOM（P0）**：`VariableType::parse` 不再允许
   `numeric == 0` 绕过剩余字节检查。空字段配置限制为 65,536 行，非空配置按
   每字段至少 4 字节校验，并限制行向量预分配；恶意 `.sav` 不再能借

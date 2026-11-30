@@ -128,6 +128,25 @@ pub struct Command {
     pub tail: Tail,
 }
 
+/// One command string together with its exact on-disk location.
+///
+/// `len_offset` points at the `u32` length word. `total_len` covers that word,
+/// the declared payload, and any trailing NUL/padding bytes, so a caller can
+/// replace the whole chunk without reparsing the surrounding stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandStringSpan {
+    /// Opcode of the command that owns this string.
+    pub opcode: u32,
+    /// Index within [`Command::strings`].
+    pub string_index: usize,
+    /// Byte offset of the `t_str` length word.
+    pub len_offset: usize,
+    /// Whole on-disk `t_str` chunk length (`4 + declared_length`).
+    pub total_len: usize,
+    /// Decoded string value.
+    pub text: String,
+}
+
 impl Command {
     /// Parameter payload length in bytes.
     #[must_use]
@@ -201,6 +220,20 @@ impl Slot {
 
     /// Read one slot from the stream.
     pub fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Self::read_impl(r, None)
+    }
+
+    /// Read one slot and record every inline string's exact byte span.
+    pub fn read_with_spans(r: &mut Reader<'_>) -> Result<(Self, Vec<CommandStringSpan>)> {
+        let mut spans = Vec::new();
+        let slot = Self::read_impl(r, Some(&mut spans))?;
+        Ok((slot, spans))
+    }
+
+    fn read_impl(
+        r: &mut Reader<'_>,
+        mut spans: Option<&mut Vec<CommandStringSpan>>,
+    ) -> Result<Self> {
         let param_count = r.u8()?;
         if param_count == 0 {
             // Empty slots still carry a branch depth, an (empty) string table
@@ -216,8 +249,19 @@ impl Slot {
         let branch_depth = r.u8()?;
         let string_count = r.u8()? as usize;
         let mut strings = Vec::with_capacity(string_count.min(16));
-        for _ in 0..string_count {
-            strings.push(r.t_str()?);
+        for string_index in 0..string_count {
+            let (raw, len_offset, total_len) = r.t_str_with_span()?;
+            let text = crate::bytes::decode_wolf_str(raw);
+            if let Some(out) = spans.as_deref_mut() {
+                out.push(CommandStringSpan {
+                    opcode,
+                    string_index,
+                    len_offset,
+                    total_len,
+                    text: text.clone(),
+                });
+            }
+            strings.push(text);
         }
         let tail = match r.u8()? {
             0 => Tail::None,

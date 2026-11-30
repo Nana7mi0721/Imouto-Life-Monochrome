@@ -60,6 +60,9 @@ KS_PASS_OPT=""
 SKIP_BUILD=0
 FORCE=0
 DRY_RUN=0
+CLEAN_TEXT=1
+TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
+CLEAN_CLI="${WOLF_CLI_BIN:-}"
 MEDIA_PREFIXES=(
     "Picture/"
     "cg/"
@@ -96,6 +99,7 @@ Usage: tools/package-android.sh [options]
   --template FILE      custom Android release template APK (default:
                        GODOT_TEMPLATE_ANDROID; empty uses the official one)
   --preset NAME        export preset (default: "Android")
+  --no-clean-text      keep the staged display strings byte-for-byte
   --ndk PATH           Android NDK path (forwarded to tools/build-android.sh)
   --api LEVEL          Android API level for NDK build (default: 24)
   --debug              export with Godot --export-debug and debug keystore
@@ -126,6 +130,47 @@ need_arg() {
         echo "option requires a value: $1" >&2
         exit 2
     fi
+}
+
+ensure_clean_cli() {
+    [ "$CLEAN_TEXT" -eq 1 ] || return 0
+    [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
+    if [ -z "$CLEAN_CLI" ]; then
+        for candidate in \
+            "$REPO/target/release/wolf-cli.exe" \
+            "$REPO/target/release/wolf-cli"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$CLEAN_CLI" ]; then
+        echo "==> building wolf-cli for display-text cleanup"
+        ( cd "$REPO" && cargo build -q --release -p wolf-cli )
+        for candidate in \
+            "$REPO/target/release/wolf-cli.exe" \
+            "$REPO/target/release/wolf-cli"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+}
+
+clean_staged_text() {
+    local staged="$1"
+    if [ "$CLEAN_TEXT" -eq 0 ]; then
+        echo "==> display-text cleanup skipped (--no-clean-text)"
+        return 0
+    fi
+    ensure_clean_cli
+    echo "==> cleaning display text in $staged"
+    "$CLEAN_CLI" clean-data --in "$staged" --map "$TEXT_MAP" --blob-suffix .blob
 }
 
 find_python() {
@@ -210,6 +255,7 @@ while [ "$#" -gt 0 ]; do
         --godot)       need_arg "$@"; GODOT="$2"; shift 2 ;;
         --template)    need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
         --preset)      need_arg "$@"; PRESET_NAME="$2"; shift 2 ;;
+        --no-clean-text) CLEAN_TEXT=0; shift ;;
         --ndk)         need_arg "$@"; NDK_OPT="$2"; shift 2 ;;
         --api)         need_arg "$@"; API_LEVEL="$2"; shift 2 ;;
         --debug)       BUILD_MODE="debug"; shift ;;
@@ -888,6 +934,8 @@ echo "==> staging Android data into $STAGE_DATA_DIR"
     --version "$VERSION" \
     --dest "$STAGE_DATA_DIR" \
     "${STAGE_EXCLUDES[@]}"
+clean_staged_text "$STAGE_DATA_DIR"
+"$PYTHON_BIN" "$ANDROID_DATA_TOOL" refresh-manifest --dest "$STAGE_DATA_DIR"
 
 # 3b. Stage temporary Android launcher icons into godot/bin/~icon_android*.png (auto-cleaned on EXIT).
 ANDROID_ICON_SRC=""

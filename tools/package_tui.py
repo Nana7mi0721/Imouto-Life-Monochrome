@@ -171,6 +171,7 @@ class Options:
     ios_ipa: str = ""
     ios_out: str = ""
     ios_font: str = ""
+    no_clean_text: bool = False
 
 
 @dataclass
@@ -539,6 +540,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         template = find_custom_template("windows")
         if template is not None:
             args.extend(["--template", shell_path(template)])
+        if opts.no_clean_text:
+            args.append("--no-clean-text")
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -558,6 +561,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         template = find_custom_template("android")
         if template is not None:
             args.extend(["--template", shell_path(template)])
+        if opts.no_clean_text:
+            args.append("--no-clean-text")
         args.extend(["--debug", "--out-dir", debug_out])
         if opts.dry_run:
             args.append("--dry-run")
@@ -569,6 +574,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         template = find_custom_template("ios")
         if template is not None:
             args.extend(["--template", shell_path(template)])
+        if opts.no_clean_text:
+            args.append("--no-clean-text")
         commands.append(Command("ios", profile.title, args, native_dry_run=False))
     elif profile_name == "ios-inject":
         if not opts.ios_ipa:
@@ -584,6 +591,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         ]
         if opts.ios_font:
             args.extend(["--font", shell_path(opts.ios_font)])
+        if opts.no_clean_text:
+            args.append("--no-clean-text")
         if opts.force:
             args.append("--force")
         commands.append(Command("ios-inject", profile.title, args, native_dry_run=False))
@@ -616,6 +625,12 @@ def preflight(
             errors.append(f"数据根缺少 BasicData: {data}")
         else:
             print(f"数据根: {data} [OK]")
+        if not opts.no_clean_text:
+            text_map = REPO_ROOT / "tools/package/text_cleanup_map.toml"
+            if not text_map.is_file():
+                errors.append(f"显示文本清洗映射缺失: {text_map}")
+            else:
+                print(f"Text cleanup: {text_map.name} [OK]")
 
     if any(profile.name in {"godot", "godot-slim", "android", "android-slim"} for profile in profiles):
         godot = find_godot()
@@ -1131,6 +1146,10 @@ def interactive_options(profile_name: str, base: Options, config: dict[str, obje
         opts.ios_font = prompt("可选 CJK 字体路径（留空跳过）", opts.ios_font)
     if profile_name not in ("verify", "ios-inject"):
         opts.force = prompt_yes("覆盖已存在的输出目录（--force）？", False)
+    if profile_name in {"godot", "godot-slim", "android", "android-slim", "ios", "ios-inject"}:
+        opts.no_clean_text = prompt_yes(
+            "跳过显示文本清洗（--no-clean-text）？", False
+        )
     opts.dry_run = prompt_yes("只做预检 / dry-run？", base.dry_run)
     return opts
 
@@ -1253,6 +1272,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ios-ipa", default="", help="ios-inject 的 engine-only IPA")
     parser.add_argument("--ios-out", default="", help="ios-inject 的输出 IPA")
     parser.add_argument("--ios-font", default="", help="ios-inject 可选 CJK 字体")
+    parser.add_argument(
+        "--no-clean-text",
+        action="store_true",
+        help="跳过打包前的显示文本清洗（仅用于对照排查）",
+    )
     return parser.parse_args(argv)
 
 
@@ -1272,6 +1296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ios_ipa=str(args.ios_ipa),
         ios_out=str(args.ios_out),
         ios_font=str(args.ios_font),
+        no_clean_text=bool(args.no_clean_text),
     )
 
     if args.list:

@@ -57,7 +57,10 @@ MAKE_SETUP=1
 SKIP_BUILD=0
 FORCE=0
 DRY_RUN=0
+CLEAN_TEXT=1
 MANIFEST="tools/package/release-data.manifest"
+TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
+CLEAN_CLI="${WOLF_CLI_BIN:-}"
 MAKENSIS_OPT=""
 MEDIA_PREFIXES=(
     "Picture/"
@@ -91,6 +94,7 @@ Usage: tools/package-godot.sh [options]
   --template FILE      custom Windows release template (default:
                        GODOT_TEMPLATE_WINDOWS; empty uses the official one)
   --preset NAME        export preset (default: "Windows Desktop")
+  --no-clean-text      keep the staged display strings byte-for-byte
   --no-zip             do not create the zip archive
   --no-setup           do not create the NSIS installer
   --makensis PATH      NSIS command-line compiler (makensis.exe)
@@ -114,6 +118,47 @@ need_arg() {
         echo "option requires a value: $1" >&2
         exit 2
     fi
+}
+
+ensure_clean_cli() {
+    [ "$CLEAN_TEXT" -eq 1 ] || return 0
+    [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
+    if [ -z "$CLEAN_CLI" ]; then
+        for candidate in \
+            "$REPO/target/release/wolf-cli.exe" \
+            "$REPO/target/release/wolf-cli"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$CLEAN_CLI" ]; then
+        echo "==> building wolf-cli for display-text cleanup"
+        ( cd "$REPO" && cargo build -q --release -p wolf-cli )
+        for candidate in \
+            "$REPO/target/release/wolf-cli.exe" \
+            "$REPO/target/release/wolf-cli"
+        do
+            if [ -x "$candidate" ]; then
+                CLEAN_CLI="$candidate"
+                break
+            fi
+        done
+    fi
+    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+}
+
+clean_staged_text() {
+    local staged="$1"
+    if [ "$CLEAN_TEXT" -eq 0 ]; then
+        echo "==> display-text cleanup skipped (--no-clean-text)"
+        return 0
+    fi
+    ensure_clean_cli
+    echo "==> cleaning display text in $staged"
+    "$CLEAN_CLI" clean-data --in "$staged" --map "$TEXT_MAP"
 }
 
 find_python() {
@@ -190,6 +235,7 @@ while [ "$#" -gt 0 ]; do
         --godot)       need_arg "$@"; GODOT="$2"; shift 2 ;;
         --template)    need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
         --preset)      need_arg "$@"; PRESET_NAME="$2"; shift 2 ;;
+        --no-clean-text) CLEAN_TEXT=0; shift ;;
         --no-zip)      MAKE_ZIP=0; shift ;;
         --no-setup)    MAKE_SETUP=0; shift ;;
         --makensis)    need_arg "$@"; MAKENSIS_OPT="$2"; shift 2 ;;
@@ -772,6 +818,7 @@ for prefix in "${MEDIA_PREFIXES[@]}"; do
     PACK_ARGS+=(--include-prefix "$prefix")
 done
 "$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${STAGE_ARGS[@]}"
+clean_staged_text "$OUT_DIR/Data"
 SAVE_EXTRA="$(find "$OUT_DIR/Data/Save" -maxdepth 1 -type f ! -iname 'System.sav' -print -quit)"
 [ -z "$SAVE_EXTRA" ] || die "release Data/Save must contain only System.sav: $SAVE_EXTRA"
 [ ! -e "$MEDIA_PAK" ] || die "media.pak already exists before packing: $MEDIA_PAK"

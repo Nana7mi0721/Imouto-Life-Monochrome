@@ -229,6 +229,24 @@ manifest 的媒体和模板资源），其中包含：
 “过滤后的清单 + `Save/System.sav` + `media.pak`”；任何散落的媒体文件都会作为
 unexpected 失败，7 个媒体前缀目录还会被脚本显式检查必须不存在。
 
+### 8.1.1 打包期显示文本清洗
+
+Windows/Android/iOS 三个入口在 staging 完成后、封装 APK/IPA/ZIP 前调用：
+
+```bash
+wolf-cli clean-data --in <staging-Data> --map tools/package/text_cleanup_map.toml
+```
+
+Android 使用 `.blob` 物理文件后缀，因此追加 `--blob-suffix .blob`；清洗后再用
+`android_data.py refresh-manifest` 重算 `total_bytes` 与 staging digest。
+`clean-data` 只扫描 `101`/`102`/`122` 与 `150` 文本图，按精确位置和 SHA-256
+应用显式规则，并自动修复奇数 `0xA1`、截断 GBK lead 两类坏字节。写回后强制
+重解析并比对非目标字符串、指令统计和全部 `op250` 标签；原始 `work/Data` 不会被
+修改。
+
+三个脚本及 TUI 均提供 `--no-clean-text` 仅用于对照排查。映射表缺失、规则位置/
+哈希不符或结构校验失败时打包直接中止，不生成半清洗产物。
+
 ### 8.2 Godot 导出预设
 
 `godot/export_presets.cfg` 的 `Windows Desktop` 预设：

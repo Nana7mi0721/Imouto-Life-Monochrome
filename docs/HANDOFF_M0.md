@@ -263,6 +263,25 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-11-30）
 
+* **2026-11-30 方案二显示文本清洗落地（未重打包）**：
+  运行时 `decode_wolf_str` 已加入高特异性 GBK 坏字节修复，全语料
+  82,485 条字符串 `U+FFFD=0`，仅命中 5 个已审计 payload，`op250` 与
+  合法日文标签 0 变化。新增 `wolf-cli clean-data`、精确命令字符串 span
+  扫描与 `tools/package/text_cleanup_map.toml`，按位置 + SHA-256 将
+  CE247/CE259/CE301/CE303/CE280 与 `DataBase 25:1:9` 写回 UTF-8，并
+  自动修复奇数 `0xA1` / 截断 lead；写回后强制重解析并校验非目标字符串、
+  指令统计与全部 `op250` 标签。Windows/Android/iOS/TUI 已默认接入，
+  Android 额外支持 `.blob` 并重算 manifest，三端均保留
+  `--no-clean-text` 对照开关，iOS 只在临时副本清洗。
+  定向验证全绿（wolf-format lib 46 passed；带本作数据 `m3_string_decode`
+  5 passed、`display_text_spans` 3 passed；CLI 4 passed；Windows 16 文件
+  staging verify、Android 15 个 `.blob` / 3,506,381 B manifest、iOS 注入
+  测试 IPA 32,610,811 B 均通过）；清洗前后 `work/Data` 源文件 SHA-256
+  不变。完整 workspace 仍有 24 个既有 `wolf-game`/`wolf-save` 夹具失败
+  （`SaveData01` 状态漂移，本轮未改这些 crate），且测试运行改写了
+  `work/Data/Save` 时间戳（未提交）。当前 0.1.3 三端候选包早于本清洗
+  链路，尚未重建；仍无 `v0.1.3` tag/Release，等待用户验收。
+
 * **2026-11-30 0.1.3 三端最终本地候选（未发布；三端均已重打）**：
   Windows/Android/iOS 均已使用定制 Godot 4.7.2 aggressive 模板与同一份
   manifest 剪枝 `standard-delta` 媒体包（733 个文件、342 个 patch、

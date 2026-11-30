@@ -591,6 +591,68 @@ def stage_android_icons(src: Path, dest_dir: Path) -> None:
     print(f"staged Android launcher icons from {resolved_src.name} -> {resolved_dest}")
 
 
+def refresh_android_manifest(dest: Path) -> None:
+    """Recompute size and staging digest after package-time data edits."""
+    safe_dest = ensure_safe_dest(dest)
+    manifest_path = safe_dest / MANIFEST_FILENAME
+    try:
+        document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {manifest_path}: {error}")
+
+    files = document.get("files")
+    if not isinstance(files, list) or not files or not all(
+        isinstance(item, str) for item in files
+    ):
+        fail(f"{manifest_path} has an invalid files list")
+    if files != sorted(set(files)):
+        fail(f"{manifest_path} files list is not sorted and unique")
+    if document.get("file_count") != len(files):
+        fail(f"{manifest_path} file_count does not match its files list")
+    media_blob = document.get("media_pak_blob")
+    if not isinstance(media_blob, str) or not media_blob:
+        fail(f"{manifest_path} has an invalid media_pak_blob")
+
+    total_bytes = 0
+    digest = hashlib.sha256()
+
+    def add(label: str, path: Path) -> None:
+        try:
+            source = path.open("rb")
+        except OSError as error:
+            fail(f"cannot read staged Android payload {path}: {error}")
+        digest.update(label.encode("utf-8"))
+        digest.update(b"\0")
+        with source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest.update(b"\0")
+
+    for rel in files:
+        physical = safe_dest.joinpath(*release_data.path_parts(rel + BLOB_SUFFIX))
+        try:
+            total_bytes += physical.stat().st_size
+        except OSError as error:
+            fail(f"cannot stat staged Android payload {physical}: {error}")
+        add(rel, physical)
+    add(MEDIA_PAK_REL, safe_dest.joinpath(*release_data.path_parts(media_blob)))
+
+    old_version = str(document.get("version", ""))
+    base_version = old_version.split("+", 1)[0]
+    if not base_version:
+        fail(f"{manifest_path} has an empty version")
+    document["version"] = f"{base_version}+{digest.hexdigest()[:16]}"
+    document["total_bytes"] = total_bytes
+    atomic_write_text(
+        manifest_path,
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+    )
+    print(
+        f"refreshed Android manifest: {len(files)} payload files / "
+        f"{total_bytes} bytes ({document['version']})"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -620,6 +682,11 @@ def main() -> None:
     )
     verify_parser.add_argument("--apk", required=True, type=Path)
     verify_parser.add_argument("--require-so", action="store_true")
+    refresh_parser = sub.add_parser(
+        "refresh-manifest",
+        help="recompute Android manifest total_bytes and staging digest after data edits",
+    )
+    refresh_parser.add_argument("--dest", required=True, type=Path)
 
     args = parser.parse_args()
     if args.command == "stage":
@@ -637,6 +704,8 @@ def main() -> None:
         stage_android_icons(src=args.src, dest_dir=args.dest_dir)
     elif args.command == "verify-apk":
         verify_apk(apk_path=args.apk, require_so=args.require_so)
+    elif args.command == "refresh-manifest":
+        refresh_android_manifest(dest=args.dest)
 
 
 if __name__ == "__main__":

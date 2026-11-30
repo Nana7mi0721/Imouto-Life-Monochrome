@@ -1,0 +1,1448 @@
+//! Packaging-time display-text cleanup.
+//!
+//! This command operates on an explicit staging data root. It never locates or
+//! edits `work/Data` by default. Command strings are repaired through exact
+//! byte spans, then the whole container is reparsed and compared so an offset
+//! or length mistake cannot silently corrupt the script stream.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use wolf_format::bytes::repair_wolf_str;
+use wolf_format::command::SlotStats;
+use wolf_format::commonevent::CommonEventData;
+use wolf_format::database::{ColumnRef, Database, FieldKind};
+use wolf_format::display_text::{
+    scan_common_event_strings, scan_map_strings, CommandTextSpan, TextContainer,
+};
+use wolf_format::mps::Map;
+
+type CleanResult<T> = std::result::Result<T, String>;
+
+const COMMON_EVENT: &str = "BasicData/CommonEvent.dat";
+const DATABASE: &str = "BasicData/DataBase.dat";
+
+pub fn run(args: &[String]) -> ExitCode {
+    match run_inner(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("clean-data: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_inner(args: &[String]) -> CleanResult<()> {
+    let options = Options::parse(args)?;
+    if options.help {
+        print_help();
+        return Ok(());
+    }
+    let input = options
+        .input
+        .as_deref()
+        .ok_or("missing --in <DIR> (staging data root)")?;
+    let input = absolute_path(input)?;
+    validate_data_root(&input, &options.blob_suffix)?;
+
+    let rules = match options.map.as_deref() {
+        Some(path) => parse_rule_file(path)?,
+        None => Vec::new(),
+    };
+    let by_file = group_rules(&rules)?;
+
+    let mut report = CleanReport::new(&input, options.dry_run);
+    report.rules_loaded = rules.len();
+
+    let mut files: BTreeSet<String> = BTreeSet::from([COMMON_EVENT.to_owned()]);
+    files.extend(map_paths(&input, &options.blob_suffix)?);
+    files.extend(by_file.keys().cloned());
+    for file in files {
+        let rule_indices = by_file.get(&file).map(Vec::as_slice).unwrap_or(&[]);
+        if file == DATABASE {
+            clean_database(
+                &input,
+                &file,
+                &rules,
+                rule_indices,
+                options.dry_run,
+                &mut report,
+                &options.blob_suffix,
+            )?;
+        } else {
+            clean_command_file(
+                &input,
+                &file,
+                &rules,
+                rule_indices,
+                options.dry_run,
+                &mut report,
+                &options.blob_suffix,
+            )?;
+        }
+    }
+
+    report.print_summary();
+
+    if let Some(path) = options.report {
+        let path = absolute_path(&path)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        fs::write(&path, report.to_markdown())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        println!("clean-data report: {}", path.display());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Options {
+    input: Option<PathBuf>,
+    map: Option<PathBuf>,
+    report: Option<PathBuf>,
+    blob_suffix: String,
+    dry_run: bool,
+    help: bool,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> CleanResult<Self> {
+        let mut options = Self::default();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--in" | "--input" => {
+                    options.input = Some(PathBuf::from(
+                        iter.next().ok_or("option --in requires a value")?,
+                    ));
+                }
+                "--map" => {
+                    options.map = Some(PathBuf::from(
+                        iter.next().ok_or("option --map requires a value")?,
+                    ));
+                }
+                "--report" => {
+                    options.report = Some(PathBuf::from(
+                        iter.next().ok_or("option --report requires a value")?,
+                    ));
+                }
+                "--blob-suffix" => {
+                    options.blob_suffix = iter
+                        .next()
+                        .ok_or("option --blob-suffix requires a value")?
+                        .clone();
+                }
+                "--dry-run" => options.dry_run = true,
+                "--help" | "-h" => options.help = true,
+                other => return Err(format!("unknown option: {other}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn print_help() {
+    println!("wolf-cli clean-data — repair display strings in a staging Data tree");
+    println!();
+    println!("USAGE:");
+    println!(
+        "    wolf-cli clean-data --in <DIR> [--map <FILE>] [--blob-suffix S] [--dry-run] [--report <FILE>]"
+    );
+    println!();
+    println!("OPTIONS:");
+    println!("    --in <DIR>       Staging data root containing BasicData/ and MapData/.");
+    println!("    --map <FILE>     Explicit replacement rules (TOML subset).");
+    println!("    --dry-run        Scan and validate without changing any data file.");
+    println!("    --report <FILE>  Write a Markdown audit report.");
+    println!("    --blob-suffix S  Physical data files end in S (Android uses .blob).");
+}
+
+fn validate_data_root(root: &Path, blob_suffix: &str) -> CleanResult<()> {
+    validate_blob_suffix(blob_suffix)?;
+    if !physical_path(root, COMMON_EVENT, blob_suffix).is_file() {
+        return Err(format!(
+            "{} has no BasicData/CommonEvent.dat",
+            root.display()
+        ));
+    }
+    if !root.join("MapData").is_dir() {
+        return Err(format!("{} has no MapData/", root.display()));
+    }
+    Ok(())
+}
+
+fn validate_blob_suffix(suffix: &str) -> CleanResult<()> {
+    if suffix.is_empty() || (suffix.starts_with('.') && !suffix.contains(['/', '\\'])) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--blob-suffix must be empty or start with '.' and contain no slash: {suffix:?}"
+        ))
+    }
+}
+
+fn physical_path(root: &Path, logical: &str, blob_suffix: &str) -> PathBuf {
+    root.join(format!("{logical}{blob_suffix}"))
+}
+
+fn absolute_path(path: &Path) -> CleanResult<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RuleTarget {
+    Command {
+        file: String,
+        event_id: u32,
+        page: Option<usize>,
+        pc: usize,
+        string_index: usize,
+    },
+    Database {
+        file: String,
+        db_type: usize,
+        row: usize,
+        column: usize,
+    },
+}
+
+impl RuleTarget {
+    fn file(&self) -> &str {
+        match self {
+            Self::Command { file, .. } | Self::Database { file, .. } => file,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Rule {
+    target: RuleTarget,
+    expected_sha256: [u8; 32],
+    expected_text: Option<String>,
+    replacement: String,
+}
+
+fn group_rules(rules: &[Rule]) -> CleanResult<BTreeMap<String, Vec<usize>>> {
+    let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (index, rule) in rules.iter().enumerate() {
+        if !targets.insert(rule.target.clone()) {
+            return Err(format!("duplicate rule target: {:?}", rule.target));
+        }
+        grouped
+            .entry(rule.target.file().to_owned())
+            .or_default()
+            .push(index);
+    }
+    Ok(grouped)
+}
+
+#[derive(Default)]
+struct RuleBuilder {
+    kind: Option<String>,
+    file: Option<String>,
+    event_id: Option<u32>,
+    page: Option<usize>,
+    pc: Option<usize>,
+    string_index: Option<usize>,
+    db_type: Option<usize>,
+    row: Option<usize>,
+    column: Option<usize>,
+    expected_sha256: Option<[u8; 32]>,
+    expected_text: Option<String>,
+    replacement: Option<String>,
+}
+
+impl RuleBuilder {
+    fn finish(self, line: usize) -> CleanResult<Rule> {
+        let file = normalise_rule_file(
+            self.file
+                .ok_or_else(|| format!("rule ending near line {line} has no file"))?,
+        )?;
+        let expected_sha256 = self
+            .expected_sha256
+            .ok_or_else(|| format!("rule {file} has no expected_sha256"))?;
+        let replacement = self
+            .replacement
+            .ok_or_else(|| format!("rule {file} has no replacement"))?;
+        if replacement.contains('\0') {
+            return Err(format!("rule {file} replacement contains NUL"));
+        }
+        if replacement.len() > 1 << 20 {
+            return Err(format!("rule {file} replacement is unreasonably large"));
+        }
+
+        let kind = self.kind.as_deref().unwrap_or(if self.db_type.is_some() {
+            "database"
+        } else {
+            "command"
+        });
+        let target = match kind {
+            "command" => {
+                if self.db_type.is_some() || self.row.is_some() || self.column.is_some() {
+                    return Err(format!("command rule {file} has database fields"));
+                }
+                RuleTarget::Command {
+                    file,
+                    event_id: self.event_id.ok_or("command rule is missing event_id")?,
+                    page: self.page,
+                    pc: self.pc.ok_or("command rule is missing pc")?,
+                    string_index: self
+                        .string_index
+                        .ok_or("command rule is missing str_index")?,
+                }
+            }
+            "database" => {
+                if self.event_id.is_some()
+                    || self.page.is_some()
+                    || self.pc.is_some()
+                    || self.string_index.is_some()
+                {
+                    return Err(format!("database rule {file} has command fields"));
+                }
+                RuleTarget::Database {
+                    file,
+                    db_type: self.db_type.ok_or("database rule is missing db_type")?,
+                    row: self.row.ok_or("database rule is missing row")?,
+                    column: self.column.ok_or("database rule is missing column")?,
+                }
+            }
+            other => return Err(format!("unknown rule kind '{other}'")),
+        };
+        Ok(Rule {
+            target,
+            expected_sha256,
+            expected_text: self.expected_text,
+            replacement,
+        })
+    }
+}
+
+fn normalise_rule_file(file: String) -> CleanResult<String> {
+    let file = file.replace('\\', "/");
+    let path = Path::new(&file);
+    if file.starts_with('/')
+        || file.starts_with("//")
+        || path.is_absolute()
+        || file.contains(':')
+        || file.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return Err(format!(
+            "rule file must be relative and inside Data: {file}"
+        ));
+    }
+    Ok(file)
+}
+
+fn parse_rule_file(path: &Path) -> CleanResult<Vec<Rule>> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut rules = Vec::new();
+    let mut builder: Option<RuleBuilder> = None;
+    for (line_number, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[rules]]" {
+            if let Some(previous) = builder.take() {
+                rules.push(previous.finish(line_number)?);
+            }
+            builder = Some(RuleBuilder::default());
+            continue;
+        }
+        let builder = builder.as_mut().ok_or_else(|| {
+            format!(
+                "{}:{}: key outside [[rules]]",
+                path.display(),
+                line_number + 1
+            )
+        })?;
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            format!(
+                "{}:{}: expected key = value",
+                path.display(),
+                line_number + 1
+            )
+        })?;
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "kind" => builder.kind = Some(parse_toml_string(value)?),
+            "file" => builder.file = Some(parse_toml_string(value)?),
+            "event_id" => builder.event_id = Some(parse_toml_u32(value)?),
+            "page" => builder.page = Some(parse_toml_usize(value)?),
+            "pc" => builder.pc = Some(parse_toml_usize(value)?),
+            "str_index" => builder.string_index = Some(parse_toml_usize(value)?),
+            "db_type" => builder.db_type = Some(parse_toml_usize(value)?),
+            "row" => builder.row = Some(parse_toml_usize(value)?),
+            "column" => builder.column = Some(parse_toml_usize(value)?),
+            "expected_sha256" => {
+                builder.expected_sha256 = Some(parse_sha256(&parse_toml_string(value)?)?);
+            }
+            "expected" => builder.expected_text = Some(parse_toml_string(value)?),
+            "replacement" => builder.replacement = Some(parse_toml_string(value)?),
+            other => {
+                return Err(format!(
+                    "{}:{}: unknown key '{other}'",
+                    path.display(),
+                    line_number + 1
+                ))
+            }
+        }
+    }
+    if let Some(builder) = builder {
+        rules.push(builder.finish(text.lines().count())?);
+    }
+    Ok(rules)
+}
+
+fn parse_toml_usize(value: &str) -> CleanResult<usize> {
+    value
+        .parse()
+        .map_err(|error| format!("expected non-negative integer, got {value:?}: {error}"))
+}
+
+fn parse_toml_u32(value: &str) -> CleanResult<u32> {
+    value
+        .parse()
+        .map_err(|error| format!("expected u32 integer, got {value:?}: {error}"))
+}
+
+fn parse_toml_string(value: &str) -> CleanResult<String> {
+    let mut chars = value.chars();
+    if chars.next() != Some('"') {
+        return Err(format!("expected a double-quoted string, got {value:?}"));
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if chars.next().is_some() {
+                    return Err(format!("trailing characters after string: {value:?}"));
+                }
+                return Ok(out);
+            }
+            '\\' => {
+                let escaped = chars
+                    .next()
+                    .ok_or_else(|| "unterminated string escape".to_owned())?;
+                match escaped {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => out.push(parse_unicode_escape(&mut chars, 4)?),
+                    'U' => out.push(parse_unicode_escape(&mut chars, 8)?),
+                    other => return Err(format!("unsupported string escape \\{other}")),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Err("unterminated string".to_owned())
+}
+
+fn parse_unicode_escape(
+    chars: &mut impl Iterator<Item = char>,
+    digits: usize,
+) -> CleanResult<char> {
+    let mut value = 0u32;
+    for _ in 0..digits {
+        let digit = chars
+            .next()
+            .and_then(|ch| ch.to_digit(16))
+            .ok_or_else(|| "invalid unicode escape".to_owned())?;
+        value = value * 16 + digit;
+    }
+    char::from_u32(value).ok_or_else(|| format!("invalid Unicode scalar U+{value:04X}"))
+}
+
+fn parse_sha256(value: &str) -> CleanResult<[u8; 32]> {
+    if value.len() != 64 {
+        return Err(format!(
+            "SHA-256 must be 64 hex digits, got {}",
+            value.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_digit(pair[0])?;
+        let lo = hex_digit(pair[1])?;
+        out[index] = hi * 16 + lo;
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> CleanResult<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        other => Err(format!("invalid hex digit '{}'", other as char)),
+    }
+}
+
+fn clean_command_file(
+    root: &Path,
+    file: &str,
+    rules: &[Rule],
+    rule_indices: &[usize],
+    dry_run: bool,
+    report: &mut CleanReport,
+    blob_suffix: &str,
+) -> CleanResult<()> {
+    let path = physical_path(root, file, blob_suffix);
+    let data =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let container = command_container(file)?;
+    let spans = scan_command_file(&data, container, file)?;
+    let mut replacements = BTreeMap::<usize, Replacement>::new();
+    let mut explicit = BTreeSet::new();
+
+    for &rule_index in rule_indices {
+        let rule = &rules[rule_index];
+        let matched: Vec<&CommandTextSpan> = spans
+            .iter()
+            .filter(|span| rule_matches_span(rule, span))
+            .collect();
+        if matched.len() != 1 {
+            return Err(format!(
+                "rule {} matched {} spans in {file}",
+                describe_rule(&rule.target),
+                matched.len()
+            ));
+        }
+        let span = matched[0];
+        if !span.display {
+            return Err(format!(
+                "rule {} targets a non-display string (opcode {})",
+                describe_rule(&rule.target),
+                span.opcode
+            ));
+        }
+        let raw = span_payload(&data, span)?;
+        let actual = sha256(raw);
+        if actual != rule.expected_sha256 {
+            if span.text == rule.replacement && actual == sha256(rule.replacement.as_bytes()) {
+                report.already_clean += 1;
+                continue;
+            }
+            return Err(format!(
+                "rule {} hash mismatch: expected {}, got {}",
+                describe_rule(&rule.target),
+                hex(&rule.expected_sha256),
+                hex(&actual)
+            ));
+        }
+        if let Some(expected) = &rule.expected_text {
+            if &span.text != expected {
+                return Err(format!(
+                    "rule {} expected text {:?}, got {:?}",
+                    describe_rule(&rule.target),
+                    expected,
+                    span.text
+                ));
+            }
+        }
+        if !explicit.insert(span.len_offset) {
+            return Err(format!(
+                "multiple rules target {} in {file}",
+                describe_rule(&rule.target)
+            ));
+        }
+        replacements.insert(
+            span.len_offset,
+            Replacement {
+                start: span.len_offset,
+                total_len: span.total_len,
+                text: rule.replacement.clone(),
+                kind: RepairKind::Mapped,
+                location: span_location(span),
+                old: span.text.clone(),
+            },
+        );
+    }
+
+    for span in &spans {
+        if !span.display || replacements.contains_key(&span.len_offset) {
+            continue;
+        }
+        let raw = span_payload(&data, span)?;
+        if let Some((text, kind)) = repair_wolf_str(raw) {
+            replacements.insert(
+                span.len_offset,
+                Replacement {
+                    start: span.len_offset,
+                    total_len: span.total_len,
+                    text,
+                    kind: match kind {
+                        wolf_format::bytes::WolfTextRepair::OddA1Run => RepairKind::AutoOddA1,
+                        wolf_format::bytes::WolfTextRepair::TrailingGbkLead => {
+                            RepairKind::AutoTrailingLead
+                        }
+                    },
+                    location: span_location(span),
+                    old: span.text.clone(),
+                },
+            );
+        }
+    }
+
+    for span in &spans {
+        if span.display
+            && !replacements.contains_key(&span.len_offset)
+            && has_fullwidth_kana(&span.text)
+        {
+            report.japanese_candidates.push(JapaneseCandidate {
+                file: file.to_owned(),
+                location: span_location(span),
+                text: span.text.clone(),
+            });
+        }
+    }
+
+    let replacements: Vec<Replacement> = replacements.into_values().collect();
+    report.op250_strings_checked += spans.iter().filter(|span| span.opcode == 250).count();
+    if replacements.is_empty() {
+        report.scanned_files.push(file.to_owned());
+        report.command_strings_scanned += spans.len();
+        return Ok(());
+    }
+
+    let output = splice_t_strs(&data, &replacements)?;
+    verify_command_rewrite(&data, &output, container, &replacements)?;
+    if !dry_run {
+        write_atomic(&path, &output)?;
+    }
+    report.scanned_files.push(file.to_owned());
+    report.command_strings_scanned += spans.len();
+    for replacement in replacements {
+        report.command_repairs.push(CommandRepairReport {
+            file: file.to_owned(),
+            location: replacement.location,
+            kind: replacement.kind,
+            old: replacement.old,
+            new: replacement.text,
+        });
+    }
+    Ok(())
+}
+
+fn has_fullwidth_kana(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ('\u{3040}'..='\u{30FF}').contains(&ch))
+}
+
+fn command_container(file: &str) -> CleanResult<TextContainer> {
+    if file == COMMON_EVENT {
+        Ok(TextContainer::CommonEvent)
+    } else if file.starts_with("MapData/") && file.to_ascii_lowercase().ends_with(".mps") {
+        Ok(TextContainer::Map)
+    } else {
+        Err(format!("unsupported command file: {file}"))
+    }
+}
+
+fn scan_command_file(
+    data: &[u8],
+    container: TextContainer,
+    file: &str,
+) -> CleanResult<Vec<CommandTextSpan>> {
+    match container {
+        TextContainer::CommonEvent => {
+            scan_common_event_strings(data).map_err(|error| format!("{file}: {error}"))
+        }
+        TextContainer::Map => scan_map_strings(data).map_err(|error| format!("{file}: {error}")),
+    }
+}
+
+fn map_paths(root: &Path, blob_suffix: &str) -> CleanResult<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root.join("MapData"))
+        .map_err(|error| format!("cannot list {}/MapData: {error}", root.display()))?
+    {
+        let entry = entry.map_err(|error| format!("cannot list MapData entry: {error}"))?;
+        let path = entry.path();
+        if path.is_file() {
+            let name = path
+                .file_name()
+                .ok_or("MapData entry has no file name")?
+                .to_string_lossy();
+            let logical = name.strip_suffix(blob_suffix).unwrap_or(&name);
+            if logical
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mps"))
+            {
+                out.push(format!("MapData/{logical}"));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn rule_matches_span(rule: &Rule, span: &CommandTextSpan) -> bool {
+    let RuleTarget::Command {
+        event_id,
+        page,
+        pc,
+        string_index,
+        ..
+    } = &rule.target
+    else {
+        return false;
+    };
+    span.event_id == *event_id
+        && span.page == *page
+        && span.pc == *pc
+        && span.string_index == *string_index
+}
+
+fn span_payload<'a>(data: &'a [u8], span: &CommandTextSpan) -> CleanResult<&'a [u8]> {
+    let end = span
+        .len_offset
+        .checked_add(4)
+        .ok_or("span offset overflow")?;
+    let length_bytes = data
+        .get(span.len_offset..end)
+        .ok_or("span length word is out of bounds")?;
+    let length = u32::from_le_bytes([
+        length_bytes[0],
+        length_bytes[1],
+        length_bytes[2],
+        length_bytes[3],
+    ]) as usize;
+    let payload = data
+        .get(end..end + length)
+        .ok_or("span payload is out of bounds")?;
+    let end = payload
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(payload.len());
+    Ok(&payload[..end])
+}
+
+fn span_location(span: &CommandTextSpan) -> String {
+    match span.page {
+        Some(page) => format!(
+            "event {} page {} pc {} s[{}] op {}",
+            span.event_id, page, span.pc, span.string_index, span.opcode
+        ),
+        None => format!(
+            "event {} pc {} s[{}] op {}",
+            span.event_id, span.pc, span.string_index, span.opcode
+        ),
+    }
+}
+
+fn describe_rule(target: &RuleTarget) -> String {
+    match target {
+        RuleTarget::Command {
+            file,
+            event_id,
+            page,
+            pc,
+            string_index,
+        } => format!("{file}: event {event_id} page {page:?} pc {pc} s[{string_index}]"),
+        RuleTarget::Database {
+            file,
+            db_type,
+            row,
+            column,
+        } => format!("{file}: type {db_type} row {row} column {column}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairKind {
+    Mapped,
+    AutoOddA1,
+    AutoTrailingLead,
+}
+
+impl RepairKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::AutoOddA1 => "auto odd-A1",
+            Self::AutoTrailingLead => "auto trailing-lead",
+        }
+    }
+}
+
+struct Replacement {
+    start: usize,
+    total_len: usize,
+    text: String,
+    kind: RepairKind,
+    location: String,
+    old: String,
+}
+
+fn splice_t_strs(data: &[u8], replacements: &[Replacement]) -> CleanResult<Vec<u8>> {
+    let mut replacements = replacements.to_vec();
+    replacements.sort_by_key(|replacement| replacement.start);
+    let mut out = Vec::with_capacity(data.len());
+    let mut cursor = 0usize;
+    for replacement in replacements {
+        let end = replacement
+            .start
+            .checked_add(replacement.total_len)
+            .ok_or("replacement range overflow")?;
+        if replacement.start < cursor || end > data.len() {
+            return Err("replacement ranges overlap or exceed the file".to_owned());
+        }
+        out.extend_from_slice(&data[cursor..replacement.start]);
+        let text = replacement.text.as_bytes();
+        let length = u32::try_from(text.len() + 1)
+            .map_err(|_| "replacement UTF-8 is too long for t_str".to_owned())?;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(text);
+        out.push(0);
+        cursor = end;
+    }
+    out.extend_from_slice(&data[cursor..]);
+    Ok(out)
+}
+
+impl Clone for Replacement {
+    fn clone(&self) -> Self {
+        Self {
+            start: self.start,
+            total_len: self.total_len,
+            text: self.text.clone(),
+            kind: self.kind,
+            location: self.location.clone(),
+            old: self.old.clone(),
+        }
+    }
+}
+
+fn verify_command_rewrite(
+    before: &[u8],
+    after: &[u8],
+    container: TextContainer,
+    replacements: &[Replacement],
+) -> CleanResult<()> {
+    let before_spans = scan_command_file(before, container, "before rewrite")?;
+    let after_spans = scan_command_file(after, container, "after rewrite")?;
+    if before_spans.len() != after_spans.len() {
+        return Err(format!(
+            "rewrite changed command-string count: {} -> {}",
+            before_spans.len(),
+            after_spans.len()
+        ));
+    }
+    let targets: BTreeMap<usize, &Replacement> = replacements
+        .iter()
+        .map(|replacement| (replacement.start, replacement))
+        .collect();
+    for (old_span, new_span) in before_spans.iter().zip(&after_spans) {
+        if (
+            old_span.container,
+            old_span.event_id,
+            old_span.page,
+            old_span.pc,
+            old_span.string_index,
+            old_span.opcode,
+        ) != (
+            new_span.container,
+            new_span.event_id,
+            new_span.page,
+            new_span.pc,
+            new_span.string_index,
+            new_span.opcode,
+        ) {
+            return Err("rewrite changed command-string ownership".to_owned());
+        }
+        if let Some(replacement) = targets.get(&old_span.len_offset) {
+            if new_span.text != replacement.text {
+                return Err(format!(
+                    "rewrite verification failed at {}",
+                    replacement.location
+                ));
+            }
+        } else if old_span.text != new_span.text {
+            return Err(format!(
+                "rewrite changed non-target string at {}",
+                span_location(old_span)
+            ));
+        }
+    }
+
+    let before_op250: Vec<&str> = before_spans
+        .iter()
+        .filter(|span| span.opcode == 250)
+        .map(|span| span.text.as_str())
+        .collect();
+    let after_op250: Vec<&str> = after_spans
+        .iter()
+        .filter(|span| span.opcode == 250)
+        .map(|span| span.text.as_str())
+        .collect();
+    if before_op250 != after_op250 {
+        return Err("rewrite changed an op250 label".to_owned());
+    }
+    if after_spans
+        .iter()
+        .any(|span| span.display && span.text.contains('\u{FFFD}'))
+    {
+        return Err("rewrite left U+FFFD in display text".to_owned());
+    }
+
+    match container {
+        TextContainer::CommonEvent => {
+            let before = CommonEventData::parse(before)
+                .map_err(|error| format!("before rewrite CommonEvent parse: {error}"))?;
+            let after = CommonEventData::parse(after)
+                .map_err(|error| format!("after rewrite CommonEvent parse: {error}"))?;
+            if before.events.len() != after.events.len() {
+                return Err("rewrite changed common-event count".to_owned());
+            }
+            compare_stats("common events", &before.stats(), &after.stats())?;
+        }
+        TextContainer::Map => {
+            let before =
+                Map::parse(before).map_err(|error| format!("before rewrite map parse: {error}"))?;
+            let after =
+                Map::parse(after).map_err(|error| format!("after rewrite map parse: {error}"))?;
+            if before.events.len() != after.events.len() {
+                return Err("rewrite changed map-event count".to_owned());
+            }
+            compare_stats("map", &before.stats(), &after.stats())?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_stats(what: &str, before: &SlotStats, after: &SlotStats) -> CleanResult<()> {
+    if before.slots != after.slots
+        || before.param_count_zero != after.param_count_zero
+        || before.opcodes != after.opcodes
+        || before.max_branch_depth != after.max_branch_depth
+        || before.move_route_tails != after.move_route_tails
+        || before.param_layout_mismatches != after.param_layout_mismatches
+    {
+        return Err(format!("rewrite changed {what} instruction statistics"));
+    }
+    Ok(())
+}
+
+fn clean_database(
+    root: &Path,
+    file: &str,
+    rules: &[Rule],
+    rule_indices: &[usize],
+    dry_run: bool,
+    report: &mut CleanReport,
+    blob_suffix: &str,
+) -> CleanResult<()> {
+    let path = physical_path(root, file, blob_suffix);
+    let before =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut database = Database::parse(&before).map_err(|error| format!("{file}: {error}"))?;
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for &rule_index in rule_indices {
+        let rule = &rules[rule_index];
+        let RuleTarget::Database {
+            db_type,
+            row,
+            column,
+            ..
+        } = &rule.target
+        else {
+            return Err(format!("{file} has a non-database rule"));
+        };
+        if !seen.insert((*db_type, *row, *column)) {
+            return Err(format!(
+                "multiple rules target {file} type {db_type} row {row} column {column}"
+            ));
+        }
+        let table = database
+            .types
+            .get(*db_type)
+            .ok_or_else(|| format!("{file} has no database type {db_type}"))?;
+        let field = table
+            .fields
+            .get(*column)
+            .ok_or_else(|| format!("{file} type {db_type} has no column {column}"))?;
+        let FieldKind::Str(string_slot) = field else {
+            return Err(format!(
+                "{file} type {db_type} column {column} is not a text column"
+            ));
+        };
+        let row_data = table
+            .rows
+            .get(*row)
+            .ok_or_else(|| format!("{file} type {db_type} has no row {row}"))?;
+        let old = row_data
+            .strings
+            .get(*string_slot)
+            .ok_or_else(|| format!("{file} type {db_type} row {row} has no text cell"))?
+            .clone();
+        let actual = sha256(old.as_bytes());
+        if actual != rule.expected_sha256 {
+            if old == rule.replacement {
+                report.already_clean += 1;
+                continue;
+            }
+            return Err(format!(
+                "rule {} hash mismatch: expected {}, got {}",
+                describe_rule(&rule.target),
+                hex(&rule.expected_sha256),
+                hex(&actual)
+            ));
+        }
+        if let Some(expected) = &rule.expected_text {
+            if &old != expected {
+                return Err(format!(
+                    "rule {} expected {:?}, got {:?}",
+                    describe_rule(&rule.target),
+                    expected,
+                    old
+                ));
+            }
+        }
+        database
+            .set_text(*db_type, *row, ColumnRef::Index(*column), &rule.replacement)
+            .map_err(|error| format!("cannot patch {}: {error}", describe_rule(&rule.target)))?;
+        targets.push((*db_type, *row, *column));
+        report.database_repairs.push(DatabaseRepairReport {
+            file: file.to_owned(),
+            location: format!("type {db_type} row {row} column {column}"),
+            old,
+            new: rule.replacement.clone(),
+        });
+    }
+
+    if targets.is_empty() {
+        report.scanned_files.push(file.to_owned());
+        return Ok(());
+    }
+    let after = database.to_bytes();
+    verify_database_rewrite(&before, &after, &targets)?;
+    if !dry_run {
+        write_atomic(&path, &after)?;
+    }
+    report.scanned_files.push(file.to_owned());
+    Ok(())
+}
+
+fn verify_database_rewrite(
+    before: &[u8],
+    after: &[u8],
+    targets: &[(usize, usize, usize)],
+) -> CleanResult<()> {
+    let before =
+        Database::parse(before).map_err(|error| format!("before database parse: {error}"))?;
+    let after = Database::parse(after).map_err(|error| format!("after database parse: {error}"))?;
+    if before.types.len() != after.types.len() {
+        return Err("database rewrite changed type count".to_owned());
+    }
+    for (type_index, (old_type, new_type)) in before.types.iter().zip(&after.types).enumerate() {
+        if old_type.data_id_method != new_type.data_id_method
+            || old_type.fields != new_type.fields
+            || old_type.rows.len() != new_type.rows.len()
+        {
+            return Err(format!(
+                "database rewrite changed type {type_index} metadata"
+            ));
+        }
+        for (row_index, (old_row, new_row)) in old_type.rows.iter().zip(&new_type.rows).enumerate()
+        {
+            if old_row.numbers != new_row.numbers {
+                return Err(format!(
+                    "database rewrite changed numeric data at type {type_index} row {row_index}"
+                ));
+            }
+            for (column, field) in old_type.fields.iter().enumerate() {
+                let FieldKind::Str(slot) = field else {
+                    continue;
+                };
+                let old_text = old_row.strings.get(*slot);
+                let new_text = new_row.strings.get(*slot);
+                if old_text != new_text && !targets.contains(&(type_index, row_index, column)) {
+                    return Err(format!(
+                        "database rewrite changed non-target text at type {type_index} row {row_index} column {column}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> CleanResult<()> {
+    let temp = path.with_extension(format!(
+        "{}.clean-data.tmp",
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("tmp")
+    ));
+    fs::write(&temp, bytes).map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+struct CleanReport {
+    input: PathBuf,
+    dry_run: bool,
+    rules_loaded: usize,
+    command_strings_scanned: usize,
+    scanned_files: Vec<String>,
+    command_repairs: Vec<CommandRepairReport>,
+    database_repairs: Vec<DatabaseRepairReport>,
+    japanese_candidates: Vec<JapaneseCandidate>,
+    op250_strings_checked: usize,
+    already_clean: usize,
+}
+
+struct CommandRepairReport {
+    file: String,
+    location: String,
+    kind: RepairKind,
+    old: String,
+    new: String,
+}
+
+struct DatabaseRepairReport {
+    file: String,
+    location: String,
+    old: String,
+    new: String,
+}
+
+struct JapaneseCandidate {
+    file: String,
+    location: String,
+    text: String,
+}
+
+impl CleanReport {
+    fn new(input: &Path, dry_run: bool) -> Self {
+        Self {
+            input: input.to_path_buf(),
+            dry_run,
+            rules_loaded: 0,
+            command_strings_scanned: 0,
+            scanned_files: Vec::new(),
+            command_repairs: Vec::new(),
+            database_repairs: Vec::new(),
+            japanese_candidates: Vec::new(),
+            op250_strings_checked: 0,
+            already_clean: 0,
+        }
+    }
+
+    fn print_summary(&self) {
+        let auto = self
+            .command_repairs
+            .iter()
+            .filter(|repair| repair.kind != RepairKind::Mapped)
+            .count();
+        let mapped = self.command_repairs.len() - auto;
+        println!("clean-data {}", if self.dry_run { "(dry run)" } else { "" });
+        println!("  data root       : {}", self.input.display());
+        println!("  rules           : {}", self.rules_loaded);
+        println!("  command strings : {}", self.command_strings_scanned);
+        println!("  mapped repairs  : {mapped}");
+        println!("  auto repairs    : {auto}");
+        println!("  database repairs: {}", self.database_repairs.len());
+        println!(
+            "  op250 labels    : {} (unchanged)",
+            self.op250_strings_checked
+        );
+        println!("  already clean   : {}", self.already_clean);
+        if !self.japanese_candidates.is_empty() {
+            println!(
+                "  Japanese candidates: {} (not changed automatically)",
+                self.japanese_candidates.len()
+            );
+        }
+    }
+
+    fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Display-text cleanup audit\n\n");
+        out.push_str(&format!("- Data root: `{}`\n", self.input.display()));
+        out.push_str(&format!("- Dry run: `{}`\n", self.dry_run));
+        out.push_str(&format!("- Rules loaded: {}\n", self.rules_loaded));
+        out.push_str(&format!(
+            "- Command strings scanned: {}\n",
+            self.command_strings_scanned
+        ));
+        out.push_str(&format!(
+            "- Command repairs: {}\n",
+            self.command_repairs.len()
+        ));
+        out.push_str(&format!(
+            "- Database repairs: {}\n\n",
+            self.database_repairs.len()
+        ));
+        out.push_str(&format!(
+            "- op250 labels checked unchanged: {}\n\n",
+            self.op250_strings_checked
+        ));
+        out.push_str(&format!(
+            "- Already-clean rule hits: {}\n\n",
+            self.already_clean
+        ));
+
+        out.push_str("| File | Location | Kind | Before | After |\n");
+        out.push_str("|---|---|---|---|---|\n");
+        for repair in &self.command_repairs {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | `{:?}` | `{:?}` |\n",
+                repair.file,
+                repair.location,
+                repair.kind.label(),
+                repair.old,
+                repair.new
+            ));
+        }
+        for repair in &self.database_repairs {
+            out.push_str(&format!(
+                "| `{}` | {} | mapped database | `{:?}` | `{:?}` |\n",
+                repair.file, repair.location, repair.old, repair.new
+            ));
+        }
+        if !self.japanese_candidates.is_empty() {
+            out.push_str("\n## Japanese display-text candidates\n\n");
+            out.push_str(
+                "These are reported for human review and were not changed automatically.\n\n",
+            );
+            for candidate in &self.japanese_candidates {
+                out.push_str(&format!(
+                    "- `{}` {}: `{:?}`\n",
+                    candidate.file, candidate.location, candidate.text
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in message.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (index, word) in chunk.chunks_exact(4).enumerate() {
+            words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..64 {
+            let s0 = words[index - 15].rotate_right(7)
+                ^ words[index - 15].rotate_right(18)
+                ^ (words[index - 15] >> 3);
+            let s1 = words[index - 2].rotate_right(17)
+                ^ words[index - 2].rotate_right(19)
+                ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(s1);
+        }
+        let mut work = state;
+        for index in 0..64 {
+            let s1 = work[4].rotate_right(6) ^ work[4].rotate_right(11) ^ work[4].rotate_right(25);
+            let ch = (work[4] & work[5]) ^ (!work[4] & work[6]);
+            let temp1 = work[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[index])
+                .wrapping_add(words[index]);
+            let s0 = work[0].rotate_right(2) ^ work[0].rotate_right(13) ^ work[0].rotate_right(22);
+            let maj = (work[0] & work[1]) ^ (work[0] & work[2]) ^ (work[1] & work[2]);
+            let temp2 = s0.wrapping_add(maj);
+            work[7] = work[6];
+            work[6] = work[5];
+            work[5] = work[4];
+            work[4] = work[3].wrapping_add(temp1);
+            work[3] = work[2];
+            work[2] = work[1];
+            work[1] = work[0];
+            work[0] = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in state.iter_mut().zip(work) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+const K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn parses_rule_strings_with_wolf_escapes() {
+        assert_eq!(
+            parse_toml_string(r#""\\E一起看了。\n是个粪作""#).expect("parse"),
+            "\\E一起看了。\n是个粪作"
+        );
+    }
+
+    #[test]
+    fn rejects_rule_paths_outside_the_data_root() {
+        for path in [
+            "/etc/passwd",
+            "../DataBase.dat",
+            "BasicData/../../escape.dat",
+            "C:/Windows/System32/config",
+            "BasicData//DataBase.dat",
+        ] {
+            assert!(
+                normalise_rule_file(path.to_owned()).is_err(),
+                "accepted {path:?}"
+            );
+        }
+        assert_eq!(
+            normalise_rule_file("BasicData\\CommonEvent.dat".to_owned()).expect("valid"),
+            "BasicData/CommonEvent.dat"
+        );
+    }
+
+    #[test]
+    fn splice_replaces_only_the_recorded_t_str_chunk() {
+        let data = b"head\x03\0\0\0ab\0tail";
+        let replacement = Replacement {
+            start: 4,
+            total_len: 7,
+            text: "longer 中文".to_owned(),
+            kind: RepairKind::Mapped,
+            location: "test".to_owned(),
+            old: "ab".to_owned(),
+        };
+        let output = splice_t_strs(data, &[replacement]).expect("splice");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"head");
+        expected.extend_from_slice(&(("longer 中文".len() + 1) as u32).to_le_bytes());
+        expected.extend_from_slice("longer 中文".as_bytes());
+        expected.push(0);
+        expected.extend_from_slice(b"tail");
+        assert_eq!(output, expected);
+    }
+}

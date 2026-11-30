@@ -1,0 +1,75 @@
+# Packaging-time display-text replacements.
+#
+# Command rules hash the original UTF-8/CP932/GBK payload after trimming at the
+# first NUL. Database rules hash the decoded text cell. Every location and hash
+# is checked before a single byte is written.
+#
+# The odd-0xA1 and truncated-GBK-lead cases (CE250/CE257 and the first half of
+# CE247/CE259) are repaired automatically by wolf-cli from their byte shape and
+# therefore have no entries here. The "leftover Japanese" strings audited in
+# M3_STRING_DECODE are op103 authoring comments, not display instructions, and
+# are intentionally out of scope for this display-text map.
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 247
+pc = 373
+str_index = 0
+expected_sha256 = "8a0f0b543e17bc4b01e3db6182c8f043f580bb179401617d50e062a0a9ac46e8"
+replacement = "\\E一起看了深夜动画。\n是个粪作"
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 259
+pc = 2542
+str_index = 0
+expected_sha256 = "6d17e3f1e5a63b8bd2b188c1319f51d40dc8161805dd7ce096157fd4c1fd098e"
+replacement = "\\E啊，早上好——哥哥"
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 301
+pc = 241
+str_index = 0
+expected_sha256 = "57d2898725610d0cc59ddb6773dc9123078f0a68cca16ff271a718dbbe8810a8"
+replacement = "\\E欸…"
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 303
+pc = 531
+str_index = 0
+expected_sha256 = "57d2898725610d0cc59ddb6773dc9123078f0a68cca16ff271a718dbbe8810a8"
+replacement = "\\E欸…"
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 280
+pc = 11
+str_index = 0
+expected_sha256 = "329fb14c78bbc850a4afd7d8c8b9db64a21502fb6b3d02ee2e25d70d4b139909"
+replacement = "\\f[16]\\E自慰中…"
+
+[[rules]]
+kind = "command"
+file = "BasicData/CommonEvent.dat"
+event_id = 280
+pc = 15
+str_index = 0
+expected_sha256 = "329fb14c78bbc850a4afd7d8c8b9db64a21502fb6b3d02ee2e25d70d4b139909"
+replacement = "\\f[16]\\E自慰中…"
+
+[[rules]]
+kind = "database"
+file = "BasicData/DataBase.dat"
+db_type = 25
+row = 1
+column = 9
+expected = "³ç "
+expected_sha256 = "552ff9084d3f1bee3177ed7bcd111b875389b286ee388de6eaacae5a00c3390a"
+replacement = "帅哥 "
