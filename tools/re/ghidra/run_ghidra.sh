@@ -32,7 +32,7 @@
 #
 # The output directory is always injected as the FIRST script argument.
 #
-# Environment overrides: GHIDRA_HOME, GHIDRA_JAVA_HOME (Windows path),
+# Environment overrides: GHIDRA_HOME (or GHIDRA_INSTALL_DIR), GHIDRA_JAVA_HOME,
 #   PROJECT_DIR, PROJECT_NAME, PROGRAM_NAME, OUTDIR.
 #
 # Notes:
@@ -46,8 +46,8 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
 
-GHIDRA_HOME=${GHIDRA_HOME:-/d/Program/ghidra_12.2_PUBLIC}
-GHIDRA_JAVA_HOME=${GHIDRA_JAVA_HOME:-'D:\Program\Java\jdk-25.0.5+8'}
+GHIDRA_HOME=${GHIDRA_HOME:-${GHIDRA_INSTALL_DIR:-}}
+GHIDRA_JAVA_HOME=${GHIDRA_JAVA_HOME:-${JAVA_HOME:-}}
 PROJECT_DIR=${PROJECT_DIR:-$REPO_ROOT/work/out/ghidra/proj}
 PROJECT_NAME=${PROJECT_NAME:-ImoutoLife}
 PROGRAM_NAME=${PROGRAM_NAME:-Game.exe}
@@ -100,6 +100,10 @@ esac
 
 # ---- validate inputs -------------------------------------------------------
 command -v cygpath >/dev/null 2>&1 || die "cygpath not found; this wrapper must run in Git-Bash/MSYS"
+[ -n "$GHIDRA_HOME" ] || die "GHIDRA_HOME (or GHIDRA_INSTALL_DIR) is not set"
+[ -n "$GHIDRA_JAVA_HOME" ] || die "GHIDRA_JAVA_HOME (or JAVA_HOME) is not set"
+GHIDRA_HOME=$(cygpath -u "$GHIDRA_HOME")
+GHIDRA_JAVA_HOME=$(cygpath -w "$GHIDRA_JAVA_HOME")
 [ -d "$GHIDRA_HOME" ] || die "GHIDRA_HOME not found: $GHIDRA_HOME"
 [ -f "$GHIDRA_HOME/support/analyzeHeadless.bat" ] || die "analyzeHeadless.bat not found under $GHIDRA_HOME"
 [ -d "$PROJECT_DIR" ] || die "project directory not found: $PROJECT_DIR"

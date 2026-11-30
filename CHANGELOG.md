@@ -20,7 +20,9 @@
   匹配时回退 `SampleMapA`，避免有画面但没有活动地图事件。
 - **版本与隐私回归（P1）**：Godot 的 `APP_VERSION_FALLBACK` 升至 0.1.3，
   smoke 校验其与 Cargo 版本一致；`package_tui.py` 删除本机私人 Godot
-  路径，并在 Cargo 版本无法解析时明确失败。
+  路径，并在 Cargo 版本无法解析时明确失败。`setpath.ps1` 改用
+  `$PSScriptRoot`；Android JDK/NDK、Godot 与 Ghidra 工具链改由环境变量、
+  `PATH` 和通用目录探测，删除脚本与说明中的本机私人盘符。
 - **防御边界与音频对称性（P2）**：差分路径大小写比较统一为 ASCII 小写；
   `blit_rect` 增加跨行、偏移和加法溢出检查；重复的 BGS 同曲指令会即时
   更新当前音轨音量且不重启播放。

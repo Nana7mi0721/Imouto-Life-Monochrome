@@ -14,12 +14,27 @@
 | AUD-02 | 完成 | `APP_VERSION_FALLBACK="0.1.3"`；Godot smoke 校验 Cargo workspace 版本；TUI 版本解析失败直接报错 |
 | AUD-03 | 完成（无格式变更） | `Assets` 记录 `AssetSource`；pack delta 的 base 被 overlay、散文件或 byte patch 覆盖时返回 `Delta` 错误 |
 | AUD-04 | 完成 | GDExtension `load_save()` 改调 `resume_loaded_map_with_fallback()` |
-| AUD-05 | 完成 | 删除 TUI 中两处本机私人 Godot 路径，仅保留通用相对/PATH 探测 |
+| AUD-05 | 完成（含补充清理） | 删除 TUI 中两处本机私人 Godot 路径；另清除 `setpath.ps1`、Android JDK/NDK 探测、parity Godot 路径、Ghidra 脚本、`env.sh` 与 Ghidra README 的私人盘符，改用脚本根、环境变量和通用探测 |
 | AUD-06 | 完成（按 F-05） | 注释改为“结构有效”；坏 checksum 仍允许导入并告警，不改变既有契约 |
 | AUD-07 | 完成 | `delta_names` 与来源映射统一使用 ASCII 小写 key |
 | AUD-08 | 完成 | `blit_rect` 增加跨行、行宽、目标长度与加法溢出检查 |
 | AUD-09 | 完成 | `set_bgs_voice_volume()` + Engine 同曲早退更新当前 BGS 音量且不重启 |
 | AUD-10 | 部分完成 | 删除 delta 分组阶段多余 `opened.load()`；三端 standard-delta profile 对齐暂缓 |
+
+### AUD-05 补充清理
+
+复扫在 TUI 之外发现以下残留，均已在同一轮清除：
+
+- `tools/setpath.ps1` 改用 `$PSScriptRoot`，无法解析脚本目录时明确失败；
+- `tools/package-android.sh` 删除固定 JDK 路径与私人盘符 glob，改为
+  `JAVA_HOME` / `JAVA21_HOME`、标准 JDK 安装根目录和 `PATH` 探测；
+- `tools/build-android.sh` 与 `tools/package-android.sh` 删除固定 NDK
+  路径，保留 `ANDROID_NDK_HOME`、SDK、`LOCALAPPDATA` 与仓库内探测；
+- `tools/parity-godot.sh` 删除固定 Godot 路径，改为 `GODOT_BIN` 或 `PATH`；
+- `tools/re/ghidra/run_ghidra.sh` 与 `tools/env.sh` 改由
+  `GHIDRA_HOME` / `GHIDRA_INSTALL_DIR`、`GHIDRA_JAVA_HOME` / `JAVA_HOME`
+  提供工具链路径，缺失时明确报错；
+- `tools/re/ghidra/README.md` 改为通用环境变量示例与仓库根目录命令。
 
 ## 关键设计
 
@@ -92,6 +107,9 @@ GODOT_BIN=... bash tools/smoke-godot.sh
 - Android TUI dry-run 正确显示 `0.1.3` 与 delta 之外的现有打包计划；
 - 完整 Godot headless smoke 通过，包含
   `app_version_fallback=0.1.3`、save transfer 与全部既有交互断言。
+- 所有跟踪的 shell 脚本通过 `bash -n`；`python -m compileall -q tools`
+  通过；`tools/setpath.ps1` 通过 PowerShell 语法解析；`tools/` 私有盘符
+  扫描为 0；Android JDK 探测用临时 `ProgramW6432` 夹具验证通过。
 
 ## 发布状态
 

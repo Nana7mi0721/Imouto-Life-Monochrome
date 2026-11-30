@@ -2889,3 +2889,20 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `docs/release/PACKAGING.md` 与审计报告统一改为：0.1.3 仅为本地候选，
     尚未验收；误创建 Release `463134201` 后已删除，tag 已删除，撤下前
     共有 3 次资产下载；当前最新公开版本仍为 0.1.2。
+
+* **2026-11-30 AUD-05 补充隐私路径清理**：
+  * `tools/setpath.ps1` 删除固定仓库路径，改用 `$PSScriptRoot`；无法解析
+    脚本目录时明确抛错。
+  * `tools/package-android.sh` 删除固定 JDK 路径和 `/d/Program` glob，改为
+    `JAVA_HOME` / `JAVA21_HOME`、标准 JDK 安装根目录与 `PATH` 探测。
+  * `tools/build-android.sh`、`tools/package-android.sh` 删除固定 NDK 路径；
+    `tools/parity-godot.sh` 删除固定 Godot 路径，改由 `GODOT_BIN` / `PATH`
+    提供。
+  * `tools/re/ghidra/run_ghidra.sh`、`tools/env.sh` 与 Ghidra README
+    删除固定私人路径；工具链改由 `GHIDRA_HOME` /
+    `GHIDRA_INSTALL_DIR`、`GHIDRA_JAVA_HOME` / `JAVA_HOME` 配置，缺失时
+    明确报错。
+  * 验证：跟踪的 shell 脚本全部通过 `bash -n`；
+    `python -m compileall -q tools` 通过；`setpath.ps1` 通过 PowerShell
+    语法解析；`tools/` 私有盘符扫描为 0；Android JDK 探测用临时
+    `ProgramW6432` 夹具验证通过。

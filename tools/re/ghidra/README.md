@@ -8,8 +8,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| Ghidra | `D:\Program\ghidra_12.2_PUBLIC` |
-| JDK | `D:\Program\Java\jdk-25.0.5+8`（Ghidra 12.2 需要 JDK 21+，这里固定 25） |
+| Ghidra | `GHIDRA_HOME`（或 `GHIDRA_INSTALL_DIR`）；`tools/env.sh` 默认 `$HOME/ghidra_12.2_PUBLIC` |
+| JDK | `GHIDRA_JAVA_HOME` 或 `JAVA_HOME`（本仓以 JDK 25 验证） |
 | 项目目录 | `work/out/ghidra/proj` |
 | 项目名 | `ImoutoLife` |
 | Program 名 | `Game.exe`（import 自 `work/out/ghidra/input/Game.exe`） |
@@ -40,7 +40,7 @@
 ## 用法
 
 ```bash
-cd '/e/Study/github program/Imouto Life'
+cd "$(git rev-parse --show-toplevel)"
 source tools/env.sh >/dev/null 2>&1
 
 # 1) 按字符串锚点定位（最常用）

@@ -169,14 +169,6 @@ find_ndk() {
         fi
     done
 
-    local user_name="${USER:-${USERNAME:-}}"
-    if [ -n "$user_name" ]; then
-        if found="$(pick_latest_ndk_glob "/c/Users/$user_name/AppData/Local/Android/Sdk/ndk/*")"; then
-            printf '%s\n' "$found"
-            return 0
-        fi
-    fi
-
     if [ -n "${LOCALAPPDATA:-}" ]; then
         local local_app
         local_app="$(to_posix_path "$LOCALAPPDATA")"
@@ -184,16 +176,6 @@ find_ndk() {
             printf '%s\n' "$found"
             return 0
         fi
-    fi
-
-    if found="$(pick_latest_ndk_glob "/d/Program/Android/ndk/*")"; then
-        printf '%s\n' "$found"
-        return 0
-    fi
-
-    if found="$(pick_latest_ndk_glob "/d/ProgramData/android-ndk*")"; then
-        printf '%s\n' "$found"
-        return 0
     fi
 
     if found="$(pick_latest_ndk_glob "$REPO/work/out/tools/android-ndk*")"; then
@@ -213,21 +195,20 @@ Searched in order:
   1. --ndk <PATH>
   2. \$ANDROID_NDK_HOME / \$ANDROID_NDK_ROOT
   3. \$ANDROID_HOME/ndk/* / \$ANDROID_SDK_ROOT/ndk/*
-  4. /c/Users/${USER:-<USER>}/AppData/Local/Android/Sdk/ndk/*
-  5. /d/Program/Android/ndk/*
-  6. work/out/tools/android-ndk*
+  4. \$LOCALAPPDATA/Android/Sdk/ndk/*
+  5. work/out/tools/android-ndk*
 
 How to install and configure:
   1. Download Android NDK (r27c or newer, Windows x86_64) from:
        https://developer.android.com/ndk/downloads
      (or install "NDK (Side by side)" via Android Studio SDK Manager).
-  2. Extract it to e.g. D:\\Program\\Android\\ndk\\27.2.12479018
+  2. Extract it anywhere, e.g. /path/to/android-ndk-r27c
      (so toolchains/llvm/prebuilt/windows-x86_64/bin exists underneath).
   3. Set ANDROID_NDK_HOME or pass --ndk:
-       export ANDROID_NDK_HOME="D:\\Program\\Android\\ndk\\27.2.12479018"
+       export ANDROID_NDK_HOME="/path/to/android-ndk-r27c"
        bash tools/build-android.sh --release
      or:
-       bash tools/build-android.sh --ndk /d/Program/Android/ndk/27.2.12479018
+       bash tools/build-android.sh --ndk /path/to/android-ndk-r27c
 
 Tip: to type-check Android compilation right now without NDK, run:
   bash tools/build-android.sh --check-only

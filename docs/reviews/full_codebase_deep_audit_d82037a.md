@@ -133,6 +133,12 @@
   ]
   ```
 
+> **补充清理（2026-11-30）**：整改后复扫又发现 `setpath.ps1` 固定仓库路径、
+> Android 打包脚本固定 JDK/NDK 路径、parity 脚本固定 Godot 路径、Ghidra
+> 脚本固定安装路径及对应 README 示例。已统一改为 `$PSScriptRoot`、
+> `JAVA_HOME` / `JAVA21_HOME`、Android SDK/NDK 环境、`GODOT_BIN`、
+> `GHIDRA_HOME` / `GHIDRA_INSTALL_DIR` 与通用安装目录探测。
+
 ---
 
 ### [AUD-06 ~ AUD-10 / P2] 其余 5 项精确修改指导

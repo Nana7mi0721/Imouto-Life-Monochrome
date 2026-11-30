@@ -417,16 +417,29 @@ check_android_templates() {
 JDK_DIR=""
 KEYTOOL_BIN=""
 find_jdk() {
-    local raw candidate java_bin kt_bin d
+    local raw candidate kt_bin d root
     local search_list=(
         "${JAVA_HOME:-}"
         "${JAVA21_HOME:-}"
-        'D:\Program\Java\jdk-21.0.13+9'
     )
+    local search_roots=()
+
+    for root in "${ProgramW6432:-}" "${ProgramFiles:-}"; do
+        [ -n "$root" ] || continue
+        search_roots+=("$(to_posix_path "$root")")
+    done
+    if [ -n "${LOCALAPPDATA:-}" ]; then
+        search_roots+=("$(to_posix_path "$LOCALAPPDATA")/Programs/Eclipse Adoptium")
+    fi
+    if [ -n "${USERPROFILE:-}" ]; then
+        search_roots+=("$(to_posix_path "$USERPROFILE")/.jdks")
+    fi
 
     shopt -s nullglob
-    for d in /d/Program/Java/jdk-21* /d/Program/Java/jdk-*; do
-        search_list+=("$d")
+    for root in "${search_roots[@]}"; do
+        for d in "$root"/Java/jdk-* "$root"/Eclipse\ Adoptium/jdk-* "$root"/jdk-*; do
+            search_list+=("$d")
+        done
     done
     shopt -u nullglob
 
@@ -506,14 +519,6 @@ find_ndk() {
         fi
     done
 
-    local user_name="${USER:-${USERNAME:-}}"
-    if [ -n "$user_name" ]; then
-        if found="$(pick_latest_ndk_glob "/c/Users/$user_name/AppData/Local/Android/Sdk/ndk/*")"; then
-            NDK_DIR="$found"
-            return 0
-        fi
-    fi
-
     if [ -n "${LOCALAPPDATA:-}" ]; then
         local local_app
         local_app="$(to_posix_path "$LOCALAPPDATA")"
@@ -521,16 +526,6 @@ find_ndk() {
             NDK_DIR="$found"
             return 0
         fi
-    fi
-
-    if found="$(pick_latest_ndk_glob "/d/Program/Android/ndk/*")"; then
-        NDK_DIR="$found"
-        return 0
-    fi
-
-    if found="$(pick_latest_ndk_glob "/d/ProgramData/android-ndk*")"; then
-        NDK_DIR="$found"
-        return 0
     fi
 
     if found="$(pick_latest_ndk_glob "$REPO/work/out/tools/android-ndk*")"; then

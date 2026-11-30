@@ -1,7 +1,10 @@
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $ScriptDir -or -not (Test-Path $ScriptDir)) {
-  $ScriptDir = 'E:\Study\github program\Imouto Life Monochrome\tools'
+$ScriptDir = $PSScriptRoot
+if (-not $ScriptDir) {
+  $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+if (-not $ScriptDir -or -not (Test-Path -LiteralPath $ScriptDir -PathType Container)) {
+  throw 'setpath.ps1: cannot resolve the tools directory'
 }
 
 $dirs = @(

@@ -269,6 +269,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `load_save()` 未走 `resume_loaded_map_with_fallback()` 的软锁路径，以及
   Godot 版本回退常量、TUI 私人路径、存档导入注释契约、差分大小写、
   `blit_rect` 溢出边界、BGS 同曲音量更新和 delta 分组重复解码等问题。
+  补充复扫还清除了 `tools/setpath.ps1`、Android JDK/NDK 探测、parity Godot
+  路径、Ghidra 脚本与 `env.sh`/README 中的私人盘符，改为脚本根、环境变量、
+  `PATH` 与通用探测。
   验证：fmt、整仓 Clippy、无数据 workspace 测试、实包 733 图 delta sweep
   （PNG 逐字节一致，JPEG 仍为已知最大通道差 2）、`wolf-cli verify`
   （PASS 64 / 1 pending）和完整 Godot headless smoke 全通过。审计与整改

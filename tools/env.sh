@@ -19,11 +19,12 @@ if [ -z "${GODOT_BIN:-}" ]; then
         export GODOT_BIN
     fi
 fi
-# Static RE toolchain for the original Game.exe (installed 2026-11-02, D:\Program per user policy).
-# Ghidra 12.2 requires JDK 25+; JDK 21 is kept alongside for javac/other tools.
+# Optional static RE toolchain for the original Game.exe. Override GHIDRA_HOME and
+# GHIDRA_JAVA_HOME when the tools are installed outside the default locations.
 # Always drive Ghidra through tools/re/ghidra/run_ghidra.sh (it calls analyzeHeadless.bat via
 # cmd.exe): the msys support/analyzeHeadless cannot probe JAVA_HOME correctly under Git-Bash.
-export GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR:-$HOME/ghidra_12.2_PUBLIC}"
+export GHIDRA_HOME="${GHIDRA_HOME:-${GHIDRA_INSTALL_DIR:-$HOME/ghidra_12.2_PUBLIC}}"
+export GHIDRA_INSTALL_DIR="$GHIDRA_HOME"
 export GHIDRA_JAVA_HOME="${GHIDRA_JAVA_HOME:-${JAVA_HOME:-}}"
 export JAVA21_HOME="${JAVA21_HOME:-${JAVA_HOME:-}}"
 echo "[env] rustc $(rustc --version 2>/dev/null | cut -d' ' -f2) | rg $(rg --version 2>/dev/null | head -1 | cut -d' ' -f2)"
