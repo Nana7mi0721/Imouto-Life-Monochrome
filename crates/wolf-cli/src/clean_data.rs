@@ -1384,6 +1384,159 @@ const K: [u32; 64] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SCRATCH_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let serial = SCRATCH_SERIAL.fetch_add(1, Ordering::Relaxed);
+            let path = repo_root()
+                .join("target/test-scratch/clean_data_e2e")
+                .join(format!("{label}-{}-{serial}", std::process::id()));
+            if path.exists() {
+                fs::remove_dir_all(&path).expect("remove stale clean_data scratch");
+            }
+            fs::create_dir_all(&path).expect("create clean_data scratch");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "clean_data test scratch cleanup failed at {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/wolf-cli must live two levels below the repository root")
+            .to_path_buf()
+    }
+
+    fn data_root() -> PathBuf {
+        match std::env::var_os("WOLF_DATA_ROOT") {
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                if path.is_absolute() {
+                    path
+                } else {
+                    repo_root().join(path)
+                }
+            }
+            _ => repo_root().join("work/Data"),
+        }
+    }
+
+    fn stage_data(scratch: &ScratchDir, blob_suffix: &str) -> Option<PathBuf> {
+        let root = scratch.path().join("Data");
+        fs::create_dir_all(root.join("BasicData")).expect("create staged BasicData");
+        fs::create_dir_all(root.join("MapData")).expect("create staged MapData");
+        for logical in [COMMON_EVENT, DATABASE] {
+            let source = data_root().join(logical);
+            let bytes = match fs::read(&source) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!(
+                        "skipping clean_data e2e: cannot read {}: {error}",
+                        source.display()
+                    );
+                    return None;
+                }
+            };
+            let destination = root.join(format!("{logical}{blob_suffix}"));
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).expect("create staged file parent");
+            }
+            fs::write(&destination, bytes).expect("write staged data file");
+        }
+        Some(root)
+    }
+
+    fn common_event_spans(data: &[u8]) -> Vec<CommandTextSpan> {
+        scan_command_file(data, TextContainer::CommonEvent, COMMON_EVENT)
+            .expect("scan staged CommonEvent.dat")
+    }
+
+    fn clean_choice_span(spans: &[CommandTextSpan]) -> &CommandTextSpan {
+        spans
+            .iter()
+            .find(|span| {
+                span.event_id == 250
+                    && span.page.is_none()
+                    && span.pc == 287
+                    && span.opcode == 102
+                    && span.string_index == 0
+                    && span.display
+                    && !span.text.is_empty()
+            })
+            .expect("CE250 pc=287 op102 s[0] must be a display string")
+    }
+
+    fn text_payload<'a>(data: &'a [u8], span: &CommandTextSpan) -> &'a [u8] {
+        span_payload(data, span).expect("read command string payload")
+    }
+
+    fn command_rule(span: &CommandTextSpan, expected_sha256: [u8; 32], replacement: &str) -> Rule {
+        Rule {
+            target: RuleTarget::Command {
+                file: COMMON_EVENT.to_owned(),
+                event_id: span.event_id,
+                page: span.page,
+                pc: span.pc,
+                string_index: span.string_index,
+            },
+            expected_sha256,
+            expected_text: None,
+            replacement: replacement.to_owned(),
+        }
+    }
+
+    fn rewritten_span_text(data: &[u8], target: &CommandTextSpan) -> String {
+        common_event_spans(data)
+            .into_iter()
+            .find(|span| {
+                span.event_id == target.event_id
+                    && span.page == target.page
+                    && span.pc == target.pc
+                    && span.opcode == target.opcode
+                    && span.string_index == target.string_index
+            })
+            .expect("target span after rewrite")
+            .text
+    }
+
+    fn command_rule_toml(
+        span: &CommandTextSpan,
+        expected_sha256: &[u8; 32],
+        replacement: &str,
+    ) -> String {
+        assert!(span.page.is_none(), "common-event rules need no page field");
+        format!(
+            "[[rules]]\nkind = \"command\"\nfile = \"{COMMON_EVENT}\"\nevent_id = {}\npc = {}\nstr_index = {}\nexpected_sha256 = \"{}\"\nreplacement = \"{replacement}\"\n",
+            span.event_id,
+            span.pc,
+            span.string_index,
+            hex(expected_sha256),
+        )
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {
@@ -1444,5 +1597,278 @@ mod tests {
         expected.push(0);
         expected.extend_from_slice(b"tail");
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn clean_command_file_is_idempotent_and_counts_already_clean() {
+        let scratch = ScratchDir::new("command-idempotent");
+        let Some(root) = stage_data(&scratch, "") else {
+            return;
+        };
+        let path = physical_path(&root, COMMON_EVENT, "");
+        let original = fs::read(&path).expect("read staged CommonEvent.dat");
+        let spans = common_event_spans(&original);
+        let target = clean_choice_span(&spans);
+        let replacement = "e2e idempotent choice";
+        assert_ne!(target.text, replacement);
+        let rule = command_rule(target, sha256(text_payload(&original, target)), replacement);
+
+        let mut first = CleanReport::new(&root, false);
+        clean_command_file(
+            &root,
+            COMMON_EVENT,
+            std::slice::from_ref(&rule),
+            &[0],
+            false,
+            &mut first,
+            "",
+        )
+        .expect("first clean-data pass");
+        assert_eq!(first.already_clean, 0);
+        assert!(
+            first.command_repairs.iter().any(|repair| {
+                repair.location == span_location(target) && repair.new == replacement
+            }),
+            "first pass must record the mapped repair"
+        );
+
+        let after_first = fs::read(&path).expect("read after first clean-data pass");
+        assert_ne!(
+            after_first, original,
+            "first pass must rewrite the staged file"
+        );
+        assert_eq!(rewritten_span_text(&after_first, target), replacement);
+
+        let mut second = CleanReport::new(&root, false);
+        clean_command_file(
+            &root,
+            COMMON_EVENT,
+            std::slice::from_ref(&rule),
+            &[0],
+            false,
+            &mut second,
+            "",
+        )
+        .expect("second clean-data pass");
+        assert_eq!(second.already_clean, 1);
+        assert!(
+            second.command_repairs.is_empty(),
+            "second pass must not rewrite anything"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after second clean-data pass"),
+            after_first
+        );
+    }
+
+    #[test]
+    fn blob_suffix_reads_and_writes_physical_files() {
+        let scratch = ScratchDir::new("blob-suffix");
+        let Some(root) = stage_data(&scratch, ".blob") else {
+            return;
+        };
+        let blob_path = physical_path(&root, COMMON_EVENT, ".blob");
+        let plain_path = physical_path(&root, COMMON_EVENT, "");
+        assert!(
+            !plain_path.exists(),
+            "staging must only hold the .blob image"
+        );
+        let original = fs::read(&blob_path).expect("read staged CommonEvent.dat.blob");
+        let spans = common_event_spans(&original);
+        let target = clean_choice_span(&spans);
+        let replacement = "e2e blob choice";
+        assert_ne!(target.text, replacement);
+        let expected = sha256(text_payload(&original, target));
+        let rule_map = scratch.path().join("text_cleanup.toml");
+        fs::write(&rule_map, command_rule_toml(target, &expected, replacement))
+            .expect("write rule map");
+
+        run_inner(&[
+            "--in".to_owned(),
+            root.display().to_string(),
+            "--map".to_owned(),
+            rule_map.display().to_string(),
+            "--blob-suffix".to_owned(),
+            ".blob".to_owned(),
+        ])
+        .expect("clean-data with --blob-suffix .blob");
+
+        let after = fs::read(&blob_path).expect("read rewritten CommonEvent.dat.blob");
+        assert_ne!(after, original, "the .blob image must be rewritten");
+        assert_eq!(rewritten_span_text(&after, target), replacement);
+        assert!(!plain_path.exists(), "the .dat image must not be created");
+        assert!(
+            !root
+                .join("BasicData/CommonEvent.dat.blob.clean-data.tmp")
+                .exists(),
+            "atomic write must not leave a temporary file behind"
+        );
+    }
+
+    #[test]
+    fn rules_cannot_target_non_display_strings() {
+        let scratch = ScratchDir::new("non-display");
+        let Some(root) = stage_data(&scratch, "") else {
+            return;
+        };
+        let path = physical_path(&root, COMMON_EVENT, "");
+        let original = fs::read(&path).expect("read staged CommonEvent.dat");
+        let spans = common_event_spans(&original);
+
+        for opcode in [250_u32, 103_u32] {
+            let target = spans
+                .iter()
+                .find(|span| !span.display && span.opcode == opcode && !span.text.is_empty())
+                .unwrap_or_else(|| panic!("CommonEvent.dat has no non-display op{opcode} string"));
+            let rule = command_rule(
+                target,
+                sha256(text_payload(&original, target)),
+                "e2e must not be written",
+            );
+            let mut report = CleanReport::new(&root, false);
+            let error = clean_command_file(
+                &root,
+                COMMON_EVENT,
+                std::slice::from_ref(&rule),
+                &[0],
+                false,
+                &mut report,
+                "",
+            )
+            .expect_err("non-display target must be rejected");
+            assert!(
+                error.contains("non-display string"),
+                "unexpected rejection: {error}"
+            );
+            assert!(
+                error.contains(&format!("opcode {opcode}")),
+                "unexpected rejection: {error}"
+            );
+            assert_eq!(
+                fs::read(&path).expect("read after rejected rule"),
+                original,
+                "a rejected rule must not modify the file"
+            );
+        }
+    }
+
+    #[test]
+    fn command_rule_hash_mismatch_aborts_without_writing() {
+        let scratch = ScratchDir::new("command-hash-mismatch");
+        let Some(root) = stage_data(&scratch, "") else {
+            return;
+        };
+        let path = physical_path(&root, COMMON_EVENT, "");
+        let original = fs::read(&path).expect("read staged CommonEvent.dat");
+        let spans = common_event_spans(&original);
+        let target = clean_choice_span(&spans);
+        let replacement = "e2e hash mismatch replacement";
+        assert_ne!(target.text, replacement);
+        let rule = command_rule(target, [0_u8; 32], replacement);
+
+        let mut report = CleanReport::new(&root, false);
+        let error = clean_command_file(
+            &root,
+            COMMON_EVENT,
+            std::slice::from_ref(&rule),
+            &[0],
+            false,
+            &mut report,
+            "",
+        )
+        .expect_err("hash mismatch must be rejected");
+        assert!(error.contains("hash mismatch"), "unexpected error: {error}");
+        assert_eq!(
+            fs::read(&path).expect("read after hash mismatch"),
+            original,
+            "a rejected rule must not modify the file"
+        );
+    }
+
+    #[test]
+    fn clean_database_is_idempotent_on_real_database_copy() {
+        let scratch = ScratchDir::new("database-idempotent");
+        let Some(root) = stage_data(&scratch, "") else {
+            return;
+        };
+        let path = physical_path(&root, DATABASE, "");
+        let original = fs::read(&path).expect("read staged DataBase.dat");
+        let database = Database::parse(&original).expect("parse staged DataBase.dat");
+        let mut found = None;
+        'types: for (db_type, table) in database.types.iter().enumerate() {
+            for (column, field) in table.fields.iter().enumerate() {
+                let FieldKind::Str(slot) = field else {
+                    continue;
+                };
+                for (row, row_data) in table.rows.iter().enumerate() {
+                    if let Some(old) = row_data.strings.get(*slot).filter(|text| !text.is_empty()) {
+                        found = Some((db_type, row, column, old.clone()));
+                        break 'types;
+                    }
+                }
+            }
+        }
+        let (db_type, row, column, old) = found.expect("DataBase.dat has a non-empty text cell");
+        let mut replacement = "e2e database cell".to_owned();
+        if replacement == old {
+            replacement.push_str(" updated");
+        }
+        let rule = Rule {
+            target: RuleTarget::Database {
+                file: DATABASE.to_owned(),
+                db_type,
+                row,
+                column,
+            },
+            expected_sha256: sha256(old.as_bytes()),
+            expected_text: None,
+            replacement: replacement.clone(),
+        };
+
+        let mut first = CleanReport::new(&root, false);
+        clean_database(
+            &root,
+            DATABASE,
+            std::slice::from_ref(&rule),
+            &[0],
+            false,
+            &mut first,
+            "",
+        )
+        .expect("first database clean-data pass");
+        assert_eq!(first.already_clean, 0);
+        assert_eq!(first.database_repairs.len(), 1);
+
+        let after_first = fs::read(&path).expect("read after first database pass");
+        assert_ne!(after_first, original);
+        let rewritten = Database::parse(&after_first).expect("parse rewritten DataBase.dat");
+        let FieldKind::Str(slot) = rewritten.types[db_type].fields[column] else {
+            panic!("database target column stopped being text");
+        };
+        assert_eq!(
+            rewritten.types[db_type].rows[row].strings[slot],
+            replacement
+        );
+
+        let mut second = CleanReport::new(&root, false);
+        clean_database(
+            &root,
+            DATABASE,
+            std::slice::from_ref(&rule),
+            &[0],
+            false,
+            &mut second,
+            "",
+        )
+        .expect("second database clean-data pass");
+        assert_eq!(second.already_clean, 1);
+        assert!(
+            second.database_repairs.is_empty(),
+            "second database pass must not rewrite anything"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after second database pass"),
+            after_first
+        );
     }
 }

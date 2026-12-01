@@ -112,7 +112,8 @@ Usage: tools/package-android.sh [options]
   --ks-user NAME       keystore alias (debug default: androiddebugkey)
   --ks-pass PASS       keystore password (debug default: android)
   --skip-build         reuse godot/bin/android/arm64-v8a/libwolf_gdext.so
-                       (media-pack.exe is still built if missing)
+                       and target/release/wolf-cli(.exe) (media-pack.exe is
+                       still built if missing)
   --force              replace an existing --out-dir
   --dry-run            preflight and data-plan only: report manifest totals,
                        template/JDK/NDK/SO status without modifying any files
@@ -135,31 +136,43 @@ need_arg() {
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
-    if [ -z "$CLEAN_CLI" ]; then
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
+
+    if [ -n "$CLEAN_CLI" ]; then
+        [ -x "$CLEAN_CLI" ] || \
+            die "WOLF_CLI_BIN is not executable: $CLEAN_CLI"
+        "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || \
+            die "WOLF_CLI_BIN does not provide a working 'clean-data --help': $CLEAN_CLI"
+        return 0
     fi
-    if [ -z "$CLEAN_CLI" ]; then
+
+    if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "==> building wolf-cli for display-text cleanup"
         ( cd "$REPO" && cargo build -q --release -p wolf-cli )
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
     fi
-    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+
+    for candidate in \
+        "$REPO/target/release/wolf-cli.exe" \
+        "$REPO/target/release/wolf-cli"
+    do
+        if [ -x "$candidate" ]; then
+            CLEAN_CLI="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$CLEAN_CLI" ]; then
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli was not found in target/release; remove --skip-build to build it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli executable is missing after build"
+    fi
+
+    "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || {
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli at $CLEAN_CLI is stale or unusable; remove --skip-build to rebuild it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli at $CLEAN_CLI failed 'clean-data --help' after build"
+    }
 }
 
 clean_staged_text() {
@@ -935,7 +948,9 @@ echo "==> staging Android data into $STAGE_DATA_DIR"
     --dest "$STAGE_DATA_DIR" \
     "${STAGE_EXCLUDES[@]}"
 clean_staged_text "$STAGE_DATA_DIR"
-"$PYTHON_BIN" "$ANDROID_DATA_TOOL" refresh-manifest --dest "$STAGE_DATA_DIR"
+if [ "$CLEAN_TEXT" -eq 1 ]; then
+    "$PYTHON_BIN" "$ANDROID_DATA_TOOL" refresh-manifest --dest "$STAGE_DATA_DIR"
+fi
 
 # 3b. Stage temporary Android launcher icons into godot/bin/~icon_android*.png (auto-cleaned on EXIT).
 ANDROID_ICON_SRC=""

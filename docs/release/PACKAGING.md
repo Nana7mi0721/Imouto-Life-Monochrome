@@ -247,6 +247,14 @@ Android 使用 `.blob` 物理文件后缀，因此追加 `--blob-suffix .blob`�
 三个脚本及 TUI 均提供 `--no-clean-text` 仅用于对照排查。映射表缺失、规则位置/
 哈希不符或结构校验失败时打包直接中止，不生成半清洗产物。
 
+未设置 `WOLF_CLI_BIN` 时，Windows/Android/iOS 与 `inject-ios-data.sh` 每次
+staging 前都会执行增量 `cargo build -q --release -p wolf-cli`，避免复用拉取
+新提交后遗留的旧二进制。`--skip-build` 会跳过该构建，但必须能在
+`target/release` 找到可用的 `wolf-cli`，并通过 `clean-data --help` 快速校验；
+缺失或陈旧时打包直接中止并提示去掉 `--skip-build` 或设置 `WOLF_CLI_BIN`。
+Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 staging
+阶段生成的 manifest。
+
 ### 8.2 Godot 导出预设
 
 `godot/export_presets.cfg` 的 `Windows Desktop` 预设：

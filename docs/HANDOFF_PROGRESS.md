@@ -3101,3 +3101,34 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * 本轮未重建 0.1.3 Windows/Android/iOS 最终候选；现有候选包早于本
     清洗链路。未创建/推送 `v0.1.3` tag，未创建/编辑 Release，GitHub
     latest 仍为 `v0.1.2`，等待用户验收。
+
+* **2026-12-01 `fb7cab87` 验收报告 REV-01..REV-04 收口（未重打包）**：
+  * REV-01：修复 `strip_odd_a1_before_ascii` 在 `。`/`…` 等 GBK 标点后
+    只输出首个 `0xA1`、不消费 trail 导致后续字符边界错位的问题。新增
+    `bytes.rs` 单元测试与 `m3_string_decode` 真实字节回归；修复前
+    `。…哑铃` 整句退化为半角片假名，修复后正确显示
+    `。…哑铃　　　 20000円`。带本作数据全量测试仍为 82,485 条字符串
+    `U+FFFD=0`、自动修复 5 个 payload、`op250` 0 变化。
+  * REV-02：四个打包入口的 `ensure_clean_cli` 统一为默认增量
+    `cargo build -q --release -p wolf-cli`；显式 `WOLF_CLI_BIN` 或
+    `--skip-build` 时复用现有二进制，但必须通过 `clean-data --help`
+    校验。`inject-ios-data.sh` 新增 wrapper 专用 `--skip-build`，不会
+    传给 `ios_inject_data.py`。真实 release 二进制在已清洗 staging 二次
+    dry-run 为 `already_clean=7`、修复数 0。
+  * REV-03：`tools/smoke-godot.sh` 改为 `GODOT_BIN` / PATH / 仓库相邻
+    目录探测并删除本机路径；Android `refresh-manifest` 仅在
+    `CLEAN_TEXT=1` 时执行，`--no-clean-text` 不再重复扫盘。
+  * REV-04：`clean_data.rs` 新增 5 条数据门控端到端测试，覆盖命令改写
+    幂等、`.blob` 物理后缀、`op250`/`op103` 非显示目标拒绝、
+    `expected_sha256` 不符中止、数据库幂等；临时文件只写
+    `target/test-scratch`，`Drop` 清理，`work/Data` 只读。
+  * 验证：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format`
+    全绿（lib 47 passed；`m3_string_decode` 6 passed；
+    `display_text_spans` 3 passed）；`clean_data::tests` 9 passed；
+    `bash tools/smoke-godot.sh` 全 13 项通过（`pictures=4 sprites=4`、
+    `load_save pictures=55`、`save_unchanged=ok`）；
+    `cargo fmt --check`、`git diff --check`、四个打包脚本与
+    `smoke-godot.sh` 的 `bash -n` 通过。
+  * 未重建 0.1.3 三端候选，未创建/推送 tag 或 Release；Android 继续
+    使用用户已确认的新 0.1.3 证书，不找回 0.1.2 keystore。完整
+    workspace 仍有既有 `SaveData01` 夹具漂移，本轮未重跑全量。

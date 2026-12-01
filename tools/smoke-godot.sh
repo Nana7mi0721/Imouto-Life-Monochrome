@@ -18,7 +18,28 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh >/dev/null 2>&1
 
-GODOT="${GODOT_BIN:-/e/Study/github program/Godot_v4.7.2-stable/Godot_v4.7.2-stable_win64.exe}"
+REPO="$PWD"
+GODOT="${GODOT_BIN:-}"
+if [ -z "$GODOT" ] || [ ! -x "$GODOT" ]; then
+    GODOT="$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)"
+fi
+if [ -z "$GODOT" ] || [ ! -x "$GODOT" ]; then
+    for candidate in \
+        "$REPO/../Godot_v4.7.2-stable/Godot_v4.7.2-stable_win64.exe" \
+        "$REPO/../../tools/Godot_v4.7.2-stable/Godot_v4.7.2-stable_win64.exe" \
+        "$REPO/../../Godot_v4.7.2-stable/Godot_v4.7.2-stable_win64.exe"
+    do
+        if [ -x "$candidate" ]; then
+            GODOT="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$GODOT" ] || [ ! -x "$GODOT" ]; then
+    echo "error: Godot 4.7.2 was not found." >&2
+    echo "       Set GODOT_BIN or add the editor executable to PATH." >&2
+    exit 2
+fi
 DATA_ROOT="${WOLF_DATA_ROOT:-$PWD/work/Data}"
 
 bash tools/build-godot.sh

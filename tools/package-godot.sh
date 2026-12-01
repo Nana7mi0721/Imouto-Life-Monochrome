@@ -98,8 +98,9 @@ Usage: tools/package-godot.sh [options]
   --no-zip             do not create the zip archive
   --no-setup           do not create the NSIS installer
   --makensis PATH      NSIS command-line compiler (makensis.exe)
-  --skip-build         reuse godot/bin/wolf_gdext.dll (the media packer is
-                       still built if target/release-dist/media-pack.exe is missing)
+  --skip-build         reuse godot/bin/wolf_gdext.dll and target/release/
+                       wolf-cli(.exe) (the media packer is still built if
+                       target/release-dist/media-pack.exe is missing)
   --force              replace an existing --out-dir
   --dry-run            data-plan only: print media pack plan, plaintext
                        staging totals, and template status without building,
@@ -123,31 +124,43 @@ need_arg() {
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
-    if [ -z "$CLEAN_CLI" ]; then
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
+
+    if [ -n "$CLEAN_CLI" ]; then
+        [ -x "$CLEAN_CLI" ] || \
+            die "WOLF_CLI_BIN is not executable: $CLEAN_CLI"
+        "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || \
+            die "WOLF_CLI_BIN does not provide a working 'clean-data --help': $CLEAN_CLI"
+        return 0
     fi
-    if [ -z "$CLEAN_CLI" ]; then
+
+    if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "==> building wolf-cli for display-text cleanup"
         ( cd "$REPO" && cargo build -q --release -p wolf-cli )
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
     fi
-    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+
+    for candidate in \
+        "$REPO/target/release/wolf-cli.exe" \
+        "$REPO/target/release/wolf-cli"
+    do
+        if [ -x "$candidate" ]; then
+            CLEAN_CLI="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$CLEAN_CLI" ]; then
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli was not found in target/release; remove --skip-build to build it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli executable is missing after build"
+    fi
+
+    "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || {
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli at $CLEAN_CLI is stale or unusable; remove --skip-build to rebuild it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli at $CLEAN_CLI failed 'clean-data --help' after build"
+    }
 }
 
 clean_staged_text() {

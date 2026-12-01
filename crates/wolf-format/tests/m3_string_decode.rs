@@ -410,6 +410,19 @@ fn remaining_retail_gbk_defects_decode_as_chinese() {
     }
 }
 
+#[test]
+fn odd_a1_repair_keeps_leading_gbk_punctuation() {
+    let raw = b"\xa1\xa3\xa1\xad\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1\xa1 20000\x83\xd2";
+    let decoded = wolf_format::bytes::decode_wolf_str(raw);
+    assert!(decoded.starts_with("。…哑铃"), "got {decoded:?}");
+    assert!(decoded.contains("20000円"), "got {decoded:?}");
+    assert!(
+        !decoded.chars().any(is_halfwidth_katakana),
+        "got {decoded:?}"
+    );
+    assert!(wolf_format::bytes::repair_wolf_str(raw).is_some());
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

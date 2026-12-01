@@ -7,6 +7,13 @@
 ## [未发布]
 
 ### 修复（Fixed）
+- **`fb7cab87` 验收报告收口**：修复奇数 `0xA1` 扫描在 `。`/`…` 等 GBK
+  标点后未消费尾字节、导致后续字符边界错位的问题，并补充标点前缀回归。
+  四个打包入口默认增量重建 `wolf-cli`，`--skip-build` 复用
+  `target/release` 时校验 `clean-data --help`；`inject-ios-data.sh`
+  新增同语义开关。Android `--no-clean-text` 不再多余重算 manifest。
+  `clean-data` 新增 5 条端到端测试，覆盖幂等、`.blob`、非显示目标拒绝、
+  哈希不符中止与数据库幂等。
 - **显示层乱码与残留文本双轨修复**：`decode_wolf_str` 新增高特异性 GBK 坏字节
   归一化，修复奇数 `0xA1` 与末尾截断 lead；全语料 `U+FFFD` 归零，修复集合严格
   限于 5 个已审计 payload，`op250` 标签 0 变化。新增 `wolf-cli clean-data`，

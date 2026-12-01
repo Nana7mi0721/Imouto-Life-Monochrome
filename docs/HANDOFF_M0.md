@@ -261,7 +261,29 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-11-30）
+### 11.1 当前状态（2026-12-01）
+
+* **2026-12-01 `fb7cab87` 验收报告 REV-01..REV-04 收口（未重打包）**：
+  修复 `strip_odd_a1_before_ascii` 在 `。`/`…` 等 GBK 标点后未消费
+  trail 字节造成的字符边界错位；新增标点前缀 + 奇数 `0xA1` 的 lib 与
+  真实字节回归。四个打包入口在未设置 `WOLF_CLI_BIN` 时默认增量重建
+  `wolf-cli`，`--skip-build` 复用 `target/release` 时强制
+  `clean-data --help` 校验；`inject-ios-data.sh` 新增 `--skip-build`。
+  Android `--no-clean-text` 不再执行 `refresh-manifest`；
+  `smoke-godot.sh` 改为 `GODOT_BIN` / PATH / 仓库相邻目录探测。
+  `clean-data` 新增 5 条端到端测试（幂等、`.blob`、非显示目标拒绝、
+  哈希不符中止、数据库幂等），测试只复制到 `target/test-scratch`。
+  验证：`WOLF_DATA_ROOT` 绝对路径下 `cargo test -q -p wolf-format`
+  全绿（lib 47 passed；`m3_string_decode` 6 passed；
+  `display_text_spans` 3 passed），`clean_data::tests` 9 passed；
+  真实 staging 二次 dry-run 为 `already_clean=7`、diff 为 0；
+  `bash tools/smoke-godot.sh` 全 13 项通过（`pictures=4 sprites=4`、
+  `save_unchanged=ok`）；
+  `cargo fmt --check`、`git diff --check`、`bash -n` 通过。
+  完整 workspace 仍有既有 `SaveData01` 夹具漂移失败，本轮未重跑全量
+  以免继续改写本机夹具。0.1.3 三端候选包尚未用本轮修复重建；无
+  `v0.1.3` tag/Release。Android 继续使用用户已确认的新 0.1.3 证书，
+  不采纳报告里找回 0.1.2 keystore 的建议。
 
 * **2026-11-30 方案二显示文本清洗落地（未重打包）**：
   运行时 `decode_wolf_str` 已加入高特异性 GBK 坏字节修复，全语料

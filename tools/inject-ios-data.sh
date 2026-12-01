@@ -6,7 +6,7 @@
 #
 # Usage:
 #   tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE]
-#                                  [--force] [--no-clean-text]
+#                                  [--force] [--no-clean-text] [--skip-build]
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,8 +31,25 @@ die() {
     exit 1
 }
 
+usage() {
+    cat <<'USAGE'
+Usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [options]
+
+  --font FILE        copy FILE to Data/NotoSansCJKsc-Bold.otf
+  --out FILE         output IPA (default: <input>-full.ipa)
+  --force            replace an existing output
+  --no-clean-text    keep the staged display strings byte-for-byte
+  --skip-build       reuse target/release/wolf-cli(.exe) instead of building it
+                     (wrapper-only; not passed to ios_inject_data.py)
+  -h, --help         show this help
+USAGE
+}
+
 CLEAN_TEXT=1
+SKIP_BUILD=0
 CLEAN_DATA_STAGE=""
+CLEAN_CLI="${WOLF_CLI_BIN:-}"
+TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
 POSITIONALS=()
 PASSTHROUGH=()
 while [ "$#" -gt 0 ]; do
@@ -50,8 +67,13 @@ while [ "$#" -gt 0 ]; do
             PASSTHROUGH+=("$1")
             shift
             ;;
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
         -h|--help)
-            exec "$PYTHON" "$REPO/tools/package/ios_inject_data.py" "$@"
+            usage
+            exit 0
             ;;
         -*)
             die "unknown option: $1"
@@ -63,7 +85,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ "${#POSITIONALS[@]}" -eq 2 ] || {
-    echo "usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE] [--force] [--no-clean-text]" >&2
+    echo "usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE] [--force] [--no-clean-text] [--skip-build]" >&2
     exit 2
 }
 
@@ -72,35 +94,50 @@ INJECT_DATA="${POSITIONALS[1]}"
 [ -d "$INJECT_DATA/BasicData" ] || die "data directory has no BasicData: $INJECT_DATA"
 [ -f "$IPA" ] || die "iOS input IPA does not exist: $IPA"
 
-if [ "$CLEAN_TEXT" -eq 1 ]; then
-    TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
+ensure_clean_cli() {
+    [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
-    CLEAN_CLI="${WOLF_CLI_BIN:-}"
-    if [ -z "$CLEAN_CLI" ]; then
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
+
+    if [ -n "$CLEAN_CLI" ]; then
+        [ -x "$CLEAN_CLI" ] || \
+            die "WOLF_CLI_BIN is not executable: $CLEAN_CLI"
+        "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || \
+            die "WOLF_CLI_BIN does not provide a working 'clean-data --help': $CLEAN_CLI"
+        return 0
     fi
-    if [ -z "$CLEAN_CLI" ]; then
+
+    if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "==> building wolf-cli for display-text cleanup"
         ( cd "$REPO" && cargo build -q --release -p wolf-cli )
-        for candidate in \
-            "$REPO/target/release/wolf-cli.exe" \
-            "$REPO/target/release/wolf-cli"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
     fi
-    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+
+    for candidate in \
+        "$REPO/target/release/wolf-cli.exe" \
+        "$REPO/target/release/wolf-cli"
+    do
+        if [ -x "$candidate" ]; then
+            CLEAN_CLI="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$CLEAN_CLI" ]; then
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli was not found in target/release; remove --skip-build to build it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli executable is missing after build"
+    fi
+
+    "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || {
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli at $CLEAN_CLI is stale or unusable; remove --skip-build to rebuild it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli at $CLEAN_CLI failed 'clean-data --help' after build"
+    }
+}
+
+if [ "$CLEAN_TEXT" -eq 1 ]; then
+    ensure_clean_cli
 
     mkdir -p "$REPO/work/out"
     CLEAN_DATA_STAGE="$REPO/work/out/ios-inject-clean.$$"

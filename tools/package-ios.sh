@@ -56,7 +56,8 @@ Usage: tools/package-ios.sh [options]
   --data-dir DIR     copy an unpacked Data directory into the .app before
                      zipping (private local full build; CI must omit this)
   --godot PATH       Godot editor executable (default: GODOT_BIN or PATH)
-  --skip-build       reuse godot/bin/ios/libwolf_gdext.a
+  --skip-build       reuse godot/bin/ios/libwolf_gdext.a and
+                     target/release/wolf-cli(.exe)
   --template FILE    custom iOS release template zip (default:
                      GODOT_TEMPLATE_IOS; empty uses the official ios.zip)
   --no-clean-text    keep the staged display strings byte-for-byte
@@ -109,31 +110,43 @@ trap cleanup_temp EXIT
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
-    if [ -z "$CLEAN_CLI" ]; then
-        for candidate in \
-            "$REPO/target/release/wolf-cli" \
-            "$REPO/target/release/wolf-cli.exe"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
+
+    if [ -n "$CLEAN_CLI" ]; then
+        [ -x "$CLEAN_CLI" ] || \
+            die "WOLF_CLI_BIN is not executable: $CLEAN_CLI"
+        "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || \
+            die "WOLF_CLI_BIN does not provide a working 'clean-data --help': $CLEAN_CLI"
+        return 0
     fi
-    if [ -z "$CLEAN_CLI" ]; then
+
+    if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "==> building wolf-cli for display-text cleanup"
         ( cd "$REPO" && cargo build -q --release -p wolf-cli )
-        for candidate in \
-            "$REPO/target/release/wolf-cli" \
-            "$REPO/target/release/wolf-cli.exe"
-        do
-            if [ -x "$candidate" ]; then
-                CLEAN_CLI="$candidate"
-                break
-            fi
-        done
     fi
-    [ -x "$CLEAN_CLI" ] || die "wolf-cli executable is missing after build"
+
+    for candidate in \
+        "$REPO/target/release/wolf-cli.exe" \
+        "$REPO/target/release/wolf-cli"
+    do
+        if [ -x "$candidate" ]; then
+            CLEAN_CLI="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$CLEAN_CLI" ]; then
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli was not found in target/release; remove --skip-build to build it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli executable is missing after build"
+    fi
+
+    "$CLEAN_CLI" clean-data --help >/dev/null 2>&1 || {
+        if [ "$SKIP_BUILD" -eq 1 ]; then
+            die "wolf-cli at $CLEAN_CLI is stale or unusable; remove --skip-build to rebuild it or set WOLF_CLI_BIN"
+        fi
+        die "wolf-cli at $CLEAN_CLI failed 'clean-data --help' after build"
+    }
 }
 
 clean_data_for_injection() {
