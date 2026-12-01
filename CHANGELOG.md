@@ -7,6 +7,10 @@
 ## [未发布]
 
 ### 修复（Fixed）
+- **屏幕方向配置入库**：移除 `godot/project.godot` 中固定的
+  `window/stretch/aspect="keep"` 与 `window/handheld/orientation=0`，
+  由运行时/设备默认值处理显示方向；提交 `8f162ec`。Windows/Android
+  包已包含该配置，iOS 随后在 run `46681273441` 重构建。
 - **`bee519fe` 静态审查收口**：清除 `savegame.rs` 测试注释中的
   `U+000C` 控制字符（原报告误记为尾随空格）；Android 包版本号升至
   `versionCode=7`，iOS build 升至 `6`，版本名仍为 `0.1.3`。修复报告见
@@ -96,16 +100,16 @@
   headless 180 帧返回 0，引擎为 `v4.7.2.stable.custom_build`，日志含
   `[build v0.1.3]`。
   首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
-- **iOS 0.1.3 定制模板与 full IPA**：GitHub Actions run `46672119511`
-  （提交 `ecad6f8`）在 macOS 上重出 aggressive 定制模板、GDExtension、
-  Godot 导出与无签名 `xcodebuild`。新 `ios.zip` 为 245,851,014 B /
-  SHA-256
-  `e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1`。
+- **iOS 0.1.3 定制模板与 full IPA**：GitHub Actions run `46681273441`
+  （提交 `8f162ec`）在 macOS 上重出 aggressive 定制模板、GDExtension、
+  Godot 导出与无签名 `xcodebuild`，包含屏幕方向配置。新 `ios.zip`
+  245,850,781 B / SHA-256
+  `a50a094d4a039657ca793419ab8081b44f02336f22517eaeb765366a1b1267ea`。
   engine-only IPA 随后在 Windows 注入同一份 `standard-delta` Data 与
-  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,556,708 B / SHA-256
-  `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa`，
-  full IPA 129,732,648 B / SHA-256
-  `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802`。
+  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,556,707 B / SHA-256
+  `64171c9e7ed0d1b38028f2c8fb0d84362f6f7108c551a540754d979dfebd239b`，
+  full IPA 129,732,647 B / SHA-256
+  `36200dbe40c7a0221ce42e2316eb711a28f4c492570a0e415d66675990303a82`。
   `Info.plist` 为 0.1.3 / build 6，`Data/Save` 仅 `System.sav`，媒体、
   字体、arm64 可执行权限与 ZIP CRC 校验通过。尚无 tag/Release，也未做
   iOS 真机或模拟器启动验收。

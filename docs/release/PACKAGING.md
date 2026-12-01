@@ -1202,6 +1202,8 @@ iOS 包内：
 
 本节取代 §8.15/§8.16 作为当前 0.1.3 本地验收基线。代码提交为
 `ecad6f8`（`fix(release): close bee519fe review and bump package builds`）；
+屏幕方向配置移除固定覆盖的提交为 `8f162ec`。Windows/Android 包从含该
+配置的工作树构建，iOS 在 `8f162ec` 上重跑 CI；
 Android `versionCode=7`、iOS build `6`，版本名均为 `0.1.3`。
 
 三端均使用 aggressive 定制模板与同一份 manifest 剪枝
@@ -1214,13 +1216,13 @@ Android `versionCode=7`、iOS build `6`，版本名均为 `0.1.3`。
 |---|---|---:|---|
 | Windows | `godot_windows_template_release_x86_64.exe` | 52,120,576 | `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e` |
 | Android | `android_release.apk` | 21,775,866 | `82120c5bb24031510476b873b76fb105f96c6f6cb6e2a5bd884831cde322566d` |
-| iOS | `ios.zip`（CI run `46672119511`） | 245,851,014 | `e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1` |
+| iOS | `ios.zip`（CI run `46681273441`） | 245,850,781 | `a50a094d4a039657ca793419ab8081b44f02336f22517eaeb765366a1b1267ea` |
 
 Android 模板内引擎为
 `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`；
 导出 APK 内 `lib/arm64-v8a/libgodot_android.so` 与该哈希逐字节一致。
 iOS CI artifact ZIP 的 SHA-256 为
-`6cbf181d5e1f97b76b692e6afd0b2b5412a2f10b09f190d52f10e4f1b8b09856`，
+`6f7d4bc43d58f0423924c6140662a858be7a4c466c47a7c3cdfc025cbb328b58`，
 已解压并把新 `ios.zip` 放回本地模板目录。
 
 **最终产物**
@@ -1232,8 +1234,8 @@ iOS CI artifact ZIP 的 SHA-256 为
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,513,450 | `471684a7adb12d7069cca3debcb36340b3cc789d9e895df31b6d441fe5bf9c03` |
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,309,094 | `47d354aee96e75940a9124fe55e383757b9ea2d2e58b069cbe9a69d7f60c9254` |
 | `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `2294a922af5de2d8d59db5e5fdf6401c4b3ef5e8e1c578d0f3ea7e5c4917d862` |
-| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,708 | `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa` |
-| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,648 | `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,707 | `64171c9e7ed0d1b38028f2c8fb0d84362f6f7108c551a540754d979dfebd239b` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,647 | `36200dbe40c7a0221ce42e2316eb711a28f4c492570a0e415d66675990303a82` |
 
 Android 包内 `assets/android_data/media.pak.blob.cfb` 为
 82,949,312 B / `8761e605...`；`libwolf_gdext.so` 为 2,271,696 B /

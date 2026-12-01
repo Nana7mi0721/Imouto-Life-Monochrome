@@ -3175,7 +3175,8 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   核实报告唯一 P3 后，发现 `crates/wolf-game/src/savegame.rs` 旧第 823 行
   并非尾随空格，而是注释中混入 `U+000C` form-feed；已将注释拆为三行并
   删除该控制字符，生产逻辑未改。Android `versionCode` 6→7、iOS build
-  5→6，版本名保持 0.1.3；代码提交 `ecad6f8` 已推送。验证：
+  5→6，版本名保持 0.1.3；代码提交 `ecad6f8`、屏幕方向配置提交
+  `8f162ec` 均已推送。验证：
   `cargo fmt --all -- --check` 与
   `cargo clippy --workspace --all-targets -- -D warnings` 通过；
   `cargo test -q --workspace --no-fail-fast` 有 23 个既有
@@ -3191,15 +3192,16 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `2294a922...`，`versionCode=7`、arm64-v8a、v2/v3、新证书
   `568b54bb...`、zipalign、媒体 `8761e605...` 均通过；GDExtension
   2,271,696 B / `4c4ee6a3...`，定制引擎 `12f6a51e...`。
-  iOS 在 macOS CI run `46672119511` 重出模板与 build 6 engine-only
-  IPA；新 `ios.zip` 245,851,014 B / `e6759c07...`，engine-only
-  26,556,708 B / `c8cf4703...`，full IPA 129,732,648 B /
-  `b6e73f03...`；`Info.plist` 0.1.3 / build 6，`Data/Save` 仅
+  iOS 在 macOS CI run `46681273441`（`8f162ec`）重出模板与 build 6
+  engine-only IPA；新 `ios.zip` 245,850,781 B / `a50a094d...`，
+  engine-only 26,556,707 B / `64171c9e...`，full IPA 129,732,647 B /
+  `36200dbe...`；`Info.plist` 0.1.3 / build 6，`Data/Save` 仅
   `System.sav`。TUI `--profile verify` 为 `checked=22 missing=14
   failed=0 hashed=29`（missing 均为未构建的 slim/CLI/playable）。
   未创建/推送 `v*` tag 或 Release，等待用户实机验收。
   临时下载清理：删除 `work/out/ios-actions`、`work/out/android-engine-check`
-  与 `work/out/apkcheck-media.pak` 共约 1.38 GB，保留三端成品与
+  与 `work/out/apkcheck-media.pak` 共约 1.38 GB；iOS 屏幕方向重跑后的
+  `work/out/ios-download` 另清理 809,248,648 B。保留三端成品与
   `work/out/godot-template/.../ios/ios.zip`。清理后 `du -sh .` 为 14G
   （work 1.8G / work/Data 183M / work/out 1.6G / target 12G）；未执行
   里程碑级 target 清理，以保留本轮构建缓存供实机复测。

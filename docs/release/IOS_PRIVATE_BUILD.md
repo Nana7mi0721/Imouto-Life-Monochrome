@@ -322,20 +322,21 @@ media 哈希与 Windows/Android 一致。两个 IPA 的 `SHA256SUMS.txt` 均通�
 ## 13. 0.1.3 build 6 构建产物（2026-12-01，未上传）
 
 本节取代 §12 作为当前 iOS 0.1.3 本地验收基线。GitHub Actions
-`iOS Unsigned IPA` run `46672119511`（提交 `ecad6f8`）在 macOS 上
+`iOS Unsigned IPA` run `46681273441`（提交 `8f162ec`）在 macOS 上
 成功完成 aggressive 定制模板、GDExtension、Godot 导出与无签名
-`xcodebuild`。新模板 `ios.zip` 为 245,851,014 B / SHA-256
-`e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1`；
+`xcodebuild`，并包含移除固定 stretch/orientation 覆盖的屏幕方向配置。
+新模板 `ios.zip` 为 245,850,781 B / SHA-256
+`a50a094d4a039657ca793419ab8081b44f02336f22517eaeb765366a1b1267ea`；
 artifact ZIP 的 SHA-256 为
-`6cbf181d5e1f97b76b692e6afd0b2b5412a2f10b09f190d52f10e4f1b8b09856`。
+`6f7d4bc43d58f0423924c6140662a858be7a4c466c47a7c3cdfc025cbb328b58`。
 
 | 产物 | 大小 | SHA-256 |
 | --- | ---: | --- |
-| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,708 B | `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa` |
-| `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,648 B | `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,707 B | `64171c9e7ed0d1b38028f2c8fb0d84362f6f7108c551a540754d979dfebd239b` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,647 B | `36200dbe40c7a0221ce42e2316eb711a28f4c492570a0e415d66675990303a82` |
 
 engine-only artifact ZIP 的 SHA-256 为
-`ec4a37134b8330c7cd98ac2c2abdce2676fdf37885095352e41f8b4cba561ad1`。
+`9a2e7a29762fc46f71f7f4270f68a70b2907f361049113af459d667ca9338d60`。
 本地注入使用 Windows 标准包的同一份 `standard-delta` Data 与
 `NotoSansCJKsc-Bold.otf`；clean-data 二次检查为 `already_clean=7`、
 修复数 0。

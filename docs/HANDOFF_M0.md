@@ -266,7 +266,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 * **2026-12-01 `bee519fe` 静态审查收口与三端标准发布包（本地待验收）**：
   原报告唯一 P3 实际是 `savegame.rs` 测试注释中的 `U+000C` 控制字符，
   已拆注释并删除，生产逻辑未改。Android `versionCode=7`、iOS build 6，
-  版本名 0.1.3。`cargo fmt --check`、全工作区 Clippy 通过；
+  版本名 0.1.3；屏幕方向配置移除固定 `stretch/aspect` 与
+  `handheld/orientation` 覆盖，提交 `8f162ec`。`cargo fmt --check`、
+  全工作区 Clippy 通过；
   `cargo test -q --workspace --no-fail-fast` 的 23 个失败均为既有
   `SaveData01` 夹具漂移。修复报告见
   `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`。
@@ -281,9 +283,10 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `2294a922...`，`libwolf_gdext.so` 2,271,696 B / `4c4ee6a3...`，
   `libgodot_android.so` 与模板 `12f6a51e...` 一致；v2/v3、新证书
   `568b54bb...`、zipalign 与 APK 内 `media.pak` `8761e605...` 均通过。
-  iOS 在 macOS CI run `46672119511`（`ecad6f8`）重出模板与 engine-only
-  IPA；模板 245,851,014 B / `e6759c07...`，engine-only 26,556,708 B /
-  `c8cf4703...`，注入后 full IPA 129,732,648 B / `b6e73f03...`，
+  iOS 在 macOS CI run `46681273441`（`8f162ec`）重出模板与 engine-only
+  IPA；模板 245,850,781 B / `a50a094d...`，engine-only
+  26,556,707 B / `64171c9e...`，注入后 full IPA 129,732,647 B /
+  `36200dbe...`，
   `Info.plist` 为 0.1.3 / build 6，`Data/Save` 仅 `System.sav`。
   三端产物均在 `work/out/dist/`，TUI `--profile verify` 为
   `failed=0`；详细清单见 `docs/release/PACKAGING.md` §8.17。无
