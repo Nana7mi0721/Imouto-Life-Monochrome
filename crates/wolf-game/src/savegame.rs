@@ -819,8 +819,9 @@ mod tests {
             }
             let text = decode_picture_text(&record.md1);
             let reencoded = encode_picture_text(&text);
-            // Escape 04 is a font-plus-letter-spacing variant; it decodes to the same
-            // [n] text and re-encodes as the plain 05 font, so compare decoded text.
+            // Escape 04 is a font-plus-letter-spacing variant; it includes a
+            // form-feed control prefix and re-encodes as the plain 05 font, so
+            // compare decoded text.
             assert_eq!(
                 decode_picture_text(&reencoded),
                 text,

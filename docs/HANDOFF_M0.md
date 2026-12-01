@@ -263,6 +263,16 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-01）
 
+* **2026-12-01 `bee519fe` 静态审查收口与三端发布构建（进行中）**：
+  原报告唯一 P3 实际是 `savegame.rs` 测试注释中的 `U+000C` 控制字符，
+  已拆注释并删除，生产逻辑未改。Android `versionCode=7`、iOS build 6，
+  版本名 0.1.3。`cargo fmt --check`、全工作区 Clippy 通过；
+  `cargo test -q --workspace --no-fail-fast` 的 23 个失败均为既有
+  `SaveData01` 夹具漂移。修复报告见
+  `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`。
+  三端使用 aggressive 定制模板与 `standard-delta` 媒体源构建，最终哈希
+  在完成后补记；无 `v*` tag/Release。
+
 * **2026-12-01 `c87462a2` RNG 验收 CI 收口（未重打包）**：
   `bytes.rs` 测试模块已移到文件末尾，修复
   `items-after-test-module`；删除根 `Cargo.toml` 未使用的 `authors`；

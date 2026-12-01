@@ -3171,3 +3171,16 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   通过。修复报告见
   `docs/reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md`。
   未重打包，未创建/推送 tag 或 Release。
+* **2026-12-01 `bee519fe` 静态审查收口与三端发布构建（进行中）**：
+  核实报告唯一 P3 后，发现 `crates/wolf-game/src/savegame.rs` 旧第 823 行
+  并非尾随空格，而是注释中混入 `U+000C` form-feed；已将注释拆为三行并
+  删除该控制字符，生产逻辑未改。Android `versionCode` 6→7、iOS build
+  5→6，版本名保持 0.1.3。验证：
+  `cargo fmt --all -- --check` 与
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -q --workspace --no-fail-fast` 有 23 个既有
+  `SaveData01` 夹具漂移 target 失败，其余已执行套件通过，与本轮纯注释
+  改动无关。修复报告见
+  `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`。
+  三端标准包使用 aggressive 定制模板与 `standard-delta` 媒体源重打，
+  最终产物哈希在构建完成后补记；不创建/推送 `v*` tag 或 Release。

@@ -7,6 +7,10 @@
 ## [未发布]
 
 ### 修复（Fixed）
+- **`bee519fe` 静态审查收口**：清除 `savegame.rs` 测试注释中的
+  `U+000C` 控制字符（原报告误记为尾随空格）；Android 包版本号升至
+  `versionCode=7`，iOS build 升至 `6`，版本名仍为 `0.1.3`。修复报告见
+  `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`。
 - **`c87462a2` RNG 验收 CI 收口**：把 `bytes.rs` 测试模块移到生产辅助函数之后，
   删除根 workspace 未使用的 `authors`，并将 5 处确定性 RNG 测试改用
   `from_game_with_live(..., false)`，避免 `WOLF_LIVE_RNG=1` 环境偶发失败。
