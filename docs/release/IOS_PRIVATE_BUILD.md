@@ -318,3 +318,41 @@ media 哈希与 Windows/Android 一致。两个 IPA 的 `SHA256SUMS.txt` 均通�
 
 本轮没有创建或推送 `v0.1.3` tag，没有创建/编辑 GitHub Release，也没有
 上传任何发布资产。
+
+## 13. 0.1.3 build 6 构建产物（2026-12-01，未上传）
+
+本节取代 §12 作为当前 iOS 0.1.3 本地验收基线。GitHub Actions
+`iOS Unsigned IPA` run `46672119511`（提交 `ecad6f8`）在 macOS 上
+成功完成 aggressive 定制模板、GDExtension、Godot 导出与无签名
+`xcodebuild`。新模板 `ios.zip` 为 245,851,014 B / SHA-256
+`e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1`；
+artifact ZIP 的 SHA-256 为
+`6cbf181d5e1f97b76b692e6afd0b2b5412a2f10b09f190d52f10e4f1b8b09856`。
+
+| 产物 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,708 B | `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,648 B | `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802` |
+
+engine-only artifact ZIP 的 SHA-256 为
+`ec4a37134b8330c7cd98ac2c2abdce2676fdf37885095352e41f8b4cba561ad1`。
+本地注入使用 Windows 标准包的同一份 `standard-delta` Data 与
+`NotoSansCJKsc-Bold.otf`；clean-data 二次检查为 `already_clean=7`、
+修复数 0。
+
+验证：
+
+- `Info.plist` 为 `CFBundleShortVersionString=0.1.3`、
+  `CFBundleVersion=6`，Bundle ID `com.inusuku.imoutolife`，最低
+  iOS 15.0；
+- `Data/Save` 仅 `System.sav`，Noto 字体存在；
+- `Data/media.pak` 为 82,949,312 B / SHA-256
+  `8761e6059ba25e1119386913e829829b7a518b8e268d9cc9d89ede4cd8587e57`；
+- 主可执行文件为 arm64 Mach-O、权限 `0755`；IPA 38 个 ZIP entry，
+  CRC 通过；
+- 两个 IPA 的 `SHA256SUMS.txt` 均通过 SHA-256 复核；TUI
+  `--profile verify` 为 `failed=0`。
+
+本轮仅下载 Actions artifact 并在本地注入，未创建或推送 `v0.1.3`
+tag，未创建/编辑 GitHub Release，未上传任何发布资产。IPA 仍为无签名
+包，需要用户自行重签后真机验证。

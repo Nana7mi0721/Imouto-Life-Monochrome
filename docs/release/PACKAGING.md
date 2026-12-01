@@ -1198,3 +1198,72 @@ iOS 包内：
 发布状态：未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传
 任何发布资产；GitHub latest 仍为 `v0.1.2`。
 
+### 8.17 `bee519fe` 收口后的 0.1.3 三端标准包（2026-12-01，未发布）
+
+本节取代 §8.15/§8.16 作为当前 0.1.3 本地验收基线。代码提交为
+`ecad6f8`（`fix(release): close bee519fe review and bump package builds`）；
+Android `versionCode=7`、iOS build `6`，版本名均为 `0.1.3`。
+
+三端均使用 aggressive 定制模板与同一份 manifest 剪枝
+`standard-delta` 媒体源（733 个文件、88,739,542 B staging、342 个
+`WOLFDLT1` mode-1 patch、60 个 base）。最终 `media.pak` 均为
+82,949,312 B / SHA-256
+`8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`。
+
+| 平台 | 定制模板 | 字节数 | SHA-256 |
+|---|---|---:|---|
+| Windows | `godot_windows_template_release_x86_64.exe` | 52,120,576 | `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e` |
+| Android | `android_release.apk` | 21,775,866 | `82120c5bb24031510476b873b76fb105f96c6f6cb6e2a5bd884831cde322566d` |
+| iOS | `ios.zip`（CI run `46672119511`） | 245,851,014 | `e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1` |
+
+Android 模板内引擎为
+`12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`；
+导出 APK 内 `lib/arm64-v8a/libgodot_android.so` 与该哈希逐字节一致。
+iOS CI artifact ZIP 的 SHA-256 为
+`6cbf181d5e1f97b76b692e6afd0b2b5412a2f10b09f190d52f10e4f1b8b09856`，
+已解压并把新 `ios.zip` 放回本地模板目录。
+
+**最终产物**
+
+| 文件 | 字节数 | SHA-256 |
+|---|---:|---|
+| `work/out/dist/godot/0.1.3/Imouto Life.exe` | 52,488,464 | `275530b4b7d3cde65f6e0699330acab3e74b0d57967aeb7cba625ab4539e3cd0` |
+| `work/out/dist/godot/0.1.3/bin/wolf_gdext.dll` | 2,448,384 | `955eff78696ca9dd25466fd771e6b2bcf756ab36cc72309a0fc12db5d36d358c` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,513,450 | `471684a7adb12d7069cca3debcb36340b3cc789d9e895df31b6d441fe5bf9c03` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,309,094 | `47d354aee96e75940a9124fe55e383757b9ea2d2e58b069cbe9a69d7f60c9254` |
+| `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `2294a922af5de2d8d59db5e5fdf6401c4b3ef5e8e1c578d0f3ea7e5c4917d862` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,708 | `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,648 | `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802` |
+
+Android 包内 `assets/android_data/media.pak.blob.cfb` 为
+82,949,312 B / `8761e605...`；`libwolf_gdext.so` 为 2,271,696 B /
+`4c4ee6a3a11cc4e4e3a1f4567da7ff9c570ae92b648e51d99b759884a3dfd40a`。
+
+**验证**
+
+- Windows 成品 `--headless --quit-after 180` 返回 0，日志为
+  `Godot Engine v4.7.2.stable.custom_build`、`[build v0.1.3]`；
+  `FileVersion/ProductVersion=0.1.3.0`；ZIP 28 个 entry / 22 个文件，
+  `zipfile.testzip()` 与内层 `checksums.txt` 通过；NSIS 为 25 个文件 /
+  150,573,085 B 解压后内容，`7z t` 报告 Everything is Ok。
+- Android `aapt2 dump badging` 为
+  `versionCode=7` / `versionName=0.1.3` / arm64-v8a；`apksigner` v2/v3
+  通过，证书 SHA-256
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`；
+  `zipalign -c -P 16 -v 4` 与 `verify-apk --require-so` 通过。
+- iOS full IPA 的 `Info.plist` 为 0.1.3 / build 6，Bundle ID
+  `com.inusuku.imoutolife`，最低 iOS 15.0；`Data/Save` 仅
+  `System.sav`，Noto 字体存在，`Data/media.pak` 哈希与 Windows/Android
+  一致；主可执行文件为 arm64（Mach-O `cffaedfe`）、权限 `0755`，
+  38 个 ZIP entry，CRC 通过；更新后的 `SHA256SUMS.txt` 两行均校验通过。
+- `tools/package_tui.py --profile verify` 为
+  `checked=22 missing=14 failed=0 hashed=29`；missing 均来自本轮未构建的
+  CLI/playable/slim 产物。
+- `cargo fmt --all -- --check`、Clippy、`git diff --check` 与
+  Godot smoke 通过；workspace 测试仅剩 23 个既有 `SaveData01` 夹具漂移
+  target。
+
+**发布状态**：仅构建本地包与 Actions artifact；未创建或推送 `v0.1.3`
+tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，
+需要用户自行重签后真机验证。
+

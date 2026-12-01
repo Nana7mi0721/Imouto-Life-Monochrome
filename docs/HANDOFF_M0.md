@@ -263,15 +263,31 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-01）
 
-* **2026-12-01 `bee519fe` 静态审查收口与三端发布构建（进行中）**：
+* **2026-12-01 `bee519fe` 静态审查收口与三端标准发布包（本地待验收）**：
   原报告唯一 P3 实际是 `savegame.rs` 测试注释中的 `U+000C` 控制字符，
   已拆注释并删除，生产逻辑未改。Android `versionCode=7`、iOS build 6，
   版本名 0.1.3。`cargo fmt --check`、全工作区 Clippy 通过；
   `cargo test -q --workspace --no-fail-fast` 的 23 个失败均为既有
   `SaveData01` 夹具漂移。修复报告见
   `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`。
-  三端使用 aggressive 定制模板与 `standard-delta` 媒体源构建，最终哈希
-  在完成后补记；无 `v*` tag/Release。
+  `bash tools/smoke-godot.sh` 全绿（`pictures=4 sprites=4`、
+  `load_save pictures=55`、`save_unchanged=ok`）。
+
+  Windows 标准包使用 52,120,576 B aggressive 模板与同一份
+  `standard-delta` Data；便携 ZIP 111,513,450 B / `471684a7...`，NSIS
+  安装包 104,309,094 B / `47d354ae...`，`wolf_gdext.dll` 2,448,384 B /
+  `955eff78...`；headless 180 帧为 `v4.7.2.stable.custom_build` /
+  `[build v0.1.3]` 且 exit 0。Android release APK 107,981,129 B /
+  `2294a922...`，`libwolf_gdext.so` 2,271,696 B / `4c4ee6a3...`，
+  `libgodot_android.so` 与模板 `12f6a51e...` 一致；v2/v3、新证书
+  `568b54bb...`、zipalign 与 APK 内 `media.pak` `8761e605...` 均通过。
+  iOS 在 macOS CI run `46672119511`（`ecad6f8`）重出模板与 engine-only
+  IPA；模板 245,851,014 B / `e6759c07...`，engine-only 26,556,708 B /
+  `c8cf4703...`，注入后 full IPA 129,732,648 B / `b6e73f03...`，
+  `Info.plist` 为 0.1.3 / build 6，`Data/Save` 仅 `System.sav`。
+  三端产物均在 `work/out/dist/`，TUI `--profile verify` 为
+  `failed=0`；详细清单见 `docs/release/PACKAGING.md` §8.17。无
+  `v*` tag/Release，等待用户真机/实机验收。
 
 * **2026-12-01 `c87462a2` RNG 验收 CI 收口（未重打包）**：
   `bytes.rs` 测试模块已移到文件末尾，修复

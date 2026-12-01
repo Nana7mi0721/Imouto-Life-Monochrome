@@ -71,45 +71,44 @@
   本机升级到 Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 /
   rustup 1.29.3 / NSIS 3.13，Android `versionCode` 升至 6。
 
-## [0.1.3] - 待验收（本地构建 2026-11-30）
+## [0.1.3] - 待验收（本地构建 2026-12-01）
 
 ### 本地候选（未发布）
 - **Android 0.1.3**：从当前审计整改后的 master 重打 arm64-v8a 本地候选
-  APK，`versionName=0.1.3`、`versionCode=6`。候选 APK 为 107,981,129 B，
+  APK，`versionName=0.1.3`、`versionCode=7`。候选 APK 为 107,981,129 B，
   SHA-256
-  `a8080f3940aec12000b4ac154cbe9aaabb23404bbc7586adb3d162506dd14e05`；
+  `2294a922af5de2d8d59db5e5fdf6401c4b3ef5e8e1c578d0f3ea7e5c4917d862`；
   使用 Godot 4.7.2 aggressive 定制模板（引擎
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）
-  与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,270,872 B /
-  `068d317d1def10970db0997a2e2d797418bf9114d9f8fef1bd680a769947ae10`。
+  与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,271,696 B /
+  `4c4ee6a3a11cc4e4e3a1f4567da7ff9c570ae92b648e51d99b759884a3dfd40a`。
   本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
-  旧 `versionCode=4/5` 候选已作废，不再作为最终交付文件。
+  新证书 SHA-256 为 `568b54bb...`，v2/v3、zipalign 与
+  `verify-apk --require-so` 通过。旧 `versionCode=4/5/6` 候选已作废。
 - **Windows 0.1.3**：从当前审计整改后的工作树重打，使用
   `standard-delta` 与 52,120,576 B 的 Godot 4.7.2 aggressive Windows
-  定制模板。便携 ZIP 111,511,918 B / SHA-256
-  `6d5f353a230ae8877a0979c849adde0288750d60a649f53721ccbe3418d706c2`，
-  NSIS 安装包 104,317,100 B / SHA-256
-  `54c13a2b9c6f828a4a89039b3c152cc0e48be30438d345648560f72c984053f6`。
-  `bin/wolf_gdext.dll` 2,446,848 B /
-  `718987cb571a804353e53d938a4e4d5db6ddd5a82cf96b3050c1313db41c4b5d`。
+  定制模板。便携 ZIP 111,513,450 B / SHA-256
+  `471684a7adb12d7069cca3debcb36340b3cc789d9e895df31b6d441fe5bf9c03`，
+  NSIS 安装包 104,309,094 B / SHA-256
+  `47d354aee96e75940a9124fe55e383757b9ea2d2e58b069cbe9a69d7f60c9254`。
+  `bin/wolf_gdext.dll` 2,448,384 B /
+  `955eff78696ca9dd25466fd771e6b2bcf756ab36cc72309a0fc12db5d36d358c`。
+  headless 180 帧返回 0，引擎为 `v4.7.2.stable.custom_build`，日志含
+  `[build v0.1.3]`。
   首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
-- **iOS 0.1.3 定制模板与 full IPA**：`build-godot-template.sh` 新增 macOS
-  `--ios`，以官方 `ios.zip` 为骨架替换自建 aggressive release arm64
-  引擎库，保留 MoltenVK；`package-ios.sh` 支持 `--template` 并校验导出
-  后引擎库哈希。修复 `GameView.gd` 在 iOS 静态 GDExtension 导出阶段引用
-  `WolfGame` 静态类型导致脚本编译失败的问题，改为运行时
-  `ClassDB.instantiate()`。GitHub Actions run `46439058346` 已在 macOS
-  上重出定制模板、GDExtension、Godot 导出与无签名 `xcodebuild`；
-  新模板 `ios.zip` SHA-256
-  `2e1d91f6dc50820a5ab5c71de3f644d592fe1cebcfb84446a791d59b52b9ba3d`，
-  CI 日志无 GDScript 解析错误。
+- **iOS 0.1.3 定制模板与 full IPA**：GitHub Actions run `46672119511`
+  （提交 `ecad6f8`）在 macOS 上重出 aggressive 定制模板、GDExtension、
+  Godot 导出与无签名 `xcodebuild`。新 `ios.zip` 为 245,851,014 B /
+  SHA-256
+  `e6759c07fb523106b4cd852d15edef5d782723510d9c52338b57b917d0b8f1c1`。
   engine-only IPA 随后在 Windows 注入同一份 `standard-delta` Data 与
-  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,559,925 B / SHA-256
-  `3a6962068089b0457ab583aa649e00bd2297da4d2c23ec66050726a03085c27e`，
-  full IPA 130,474,407 B / SHA-256
-  `24701eaffc4aaa604e19e85d37547ec409805fd9e2ae596b0991b31dd7955df4`；
-  `Info.plist` 为 0.1.3 / build 5。尚无 tag/Release，也未做 iOS 真机或
-  模拟器启动验收。
+  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,556,708 B / SHA-256
+  `c8cf470326603c2f791e6aa821a17108b6804ed84dedd9aff5309a57202cc6aa`，
+  full IPA 129,732,648 B / SHA-256
+  `b6e73f036af549bea443a44ecabb1559a38cdbd27d3436ac40a598b4f0c3a802`。
+  `Info.plist` 为 0.1.3 / build 6，`Data/Save` 仅 `System.sav`，媒体、
+  字体、arm64 可执行权限与 ZIP CRC 校验通过。尚无 tag/Release，也未做
+  iOS 真机或模拟器启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。
