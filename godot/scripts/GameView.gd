@@ -3266,10 +3266,10 @@ func _titlebar_icon_base() -> Image:
 	return _titlebar_icon_image
 
 
-## The retail cursor is deterministic; a real windowed session opts into the
-## existing jitter so a new game or save load can roll a different question and
-## job/title draw. Headless smoke, captures and `--auto-new-game` stay
-## deterministic; `WOLF_LIVE_RNG=0` also keeps a live debug run deterministic.
+## The port's headless/capture stream is deterministic; a real windowed session
+## opts into fresh seeding so a new game or save load can roll a different
+## question and job/title draw. Headless smoke, captures and `--auto-new-game`
+## stay deterministic; `WOLF_LIVE_RNG=0` also keeps a live debug run deterministic.
 func _enable_live_rng_for_play() -> void:
 	if DisplayServer.get_name() == "headless" or not capture_path.is_empty() or auto_new_game:
 		return

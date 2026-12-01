@@ -24,11 +24,11 @@ pub struct GameDat {
     pub recorded_size: u32,
     /// The 22 "u16 settings", in file order.
     pub u16_settings: Vec<u16>,
-    /// First static random seed.
+    /// First leading static-random word (editor generator output, not a runtime seed).
     pub random_a: u32,
-    /// Second static random seed.
+    /// Second leading static-random word (editor generator output, not a runtime seed).
     pub random_b: u32,
-    /// Static random lookup table (values 0..=127 in this game).
+    /// Static-random block (normally 0..=127; this patched build has values up to 251).
     pub static_randoms: Vec<u8>,
     /// Container footer byte (`0xC3`).
     pub footer: u8,

@@ -1147,11 +1147,11 @@ pub struct Game {
     pub pending_sounds: Vec<SoundCmd>,
     frame_wheel_delta: i32,
     retail_rng_seed: Option<(u32, u32, Vec<u8>)>,
-    /// Whether this session shifts the static-random cursor.
+    /// Whether this session mixes fresh entropy into the RNG seed.
     ///
-    /// The retail stream is deterministic; the Godot live entry enables this
-    /// after `open` so new games and loads vary. CLI runs and tests keep the
-    /// environment default.
+    /// The port's deterministic mode replays a fixed local seed; the Godot live
+    /// entry enables fresh seeding after `open` so new games and loads vary.
+    /// CLI runs and tests keep the environment default.
     live_rng: bool,
     screen_size_cached: (u32, u32),
     /// Mouse position on the previous frame, so a hover only follows the cursor when the
@@ -1295,11 +1295,10 @@ impl Game {
         // coordinate scale, which is one 32nd of the screen width and one 24th of
         // its height (docs/OPCODE_101.md section 3.1); Game.dat owns the screen
         // size, so that value is what the database layer needs.
-        // Game.dat carries the screen size and the retail random table. The table is
-        // what the original runtime draws from (docs/research/M7_PRNG.md): the two
-        // leading u32 words are generator outputs, not seeds, so a live LCG seeded
-        // from them cannot reproduce the stream. Keep the whole parsed file so both
-        // consumers see the same bytes.
+        // Game.dat carries the screen size and the editor's static-random block.
+        // The retail runtime draws from Park–Miller (docs/research/M7_PRNG.md);
+        // the block is source metadata, not the live stream. Keep the parsed file
+        // so screen geometry and metadata share one read.
         let game_dat = layered_read(&root, &basic, &overlays, "Game.dat")
             .and_then(|bytes| GameDat::parse(&bytes).ok());
         let screen = game_dat.as_ref().map_or(crate::db::DEFAULT_SCREEN, |dat| {
@@ -1422,10 +1421,8 @@ impl Game {
             overlays,
             mods,
         };
-        // The retail random source is the pre-generated table in Game.dat, read
-        // verbatim (bytes masked to the editor's 7-bit output). A bare Vm keeps the
-        // synthesised editor-style table, which is only a fallback for data that has
-        // no Game.dat; every real game must use the shipped stream.
+        // Install the Park–Miller source. `random_a` is a stable local seed for
+        // deterministic runs; live mode mixes fresh entropy into it.
         if let Some(dat) = &game_dat {
             game.vm.rng = WolfRng::from_game_with_live(
                 dat.random_a,
@@ -1883,11 +1880,11 @@ impl Game {
         self.playtime_frames = frames;
     }
 
-    /// Enables or disables the live RNG cursor jitter for this session.
+    /// Enables or disables live RNG reseeding for this session.
     ///
     /// The Godot windowed entry calls this after `open` and before `boot`, so a
-    /// new game and a reloaded save draw from a different table position. The
-    /// CLI and the headless smoke keep the deterministic default.
+    /// new game and a reloaded save draw from a fresh seed. The CLI and the
+    /// headless smoke keep the deterministic default.
     pub fn set_live_rng(&mut self, enabled: bool) {
         if self.live_rng == enabled {
             return;
@@ -1899,7 +1896,7 @@ impl Game {
         }
     }
 
-    /// Whether this session currently uses a jittered RNG cursor.
+    /// Whether this session currently uses fresh RNG seeding.
     #[must_use]
     pub(crate) fn live_rng_enabled(&self) -> bool {
         self.live_rng

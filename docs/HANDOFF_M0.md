@@ -83,7 +83,7 @@
 
 ### 3.3 Game.dat（29,172 B，版本 2.00）
 
-`version_header 0x00`；`u8_len 22`，`u8_settings [16,8,8,1,60,0,1,3,0,0,0,6,14,0,0,4,9,4,0,1,1,1]`；9 个字符串：`Imouto! Life ~Monochrome~ zh-CN Ver.` / `0000-0000` / 第 3 个是敏感字段（占位遮蔽，勿复述、勿猜测） / `Microsoft Yahei UI Bold` / 5 个空串 / `Ver2.03`；recorded_size 29,171 = filesize-1 ✓；`unknown_size 11`（续作为 0，**新字段，解析要容忍**）；`u16_len 19`，`u16_settings [38218,2,1,4,2,8,4,16,8,32,16,64,32,128,64,10000,1024,576,222]`（续作前 15 项相同，第 16 项 325、后段 `(1024,576,0,0,0,21569)`）；随机种子 **22507 / 23301**；static random 28,942 B，最大值 **251**（续作 28,936 / 127）；footer **0xC2**。分辨率同为 1024x576、tile 16、60 fps。
+`version_header 0x00`；`u8_len 22`，`u8_settings [16,8,8,1,60,0,1,3,0,0,0,6,14,0,0,4,9,4,0,1,1,1]`；9 个字符串：`Imouto! Life ~Monochrome~ zh-CN Ver.` / `0000-0000` / 第 3 个是敏感字段（占位遮蔽，勿复述、勿猜测） / `Microsoft Yahei UI Bold` / 5 个空串 / `Ver2.03`；recorded_size 29,171 = filesize-1 ✓；`unknown_size 11`（续作为 0，**新字段，解析要容忍**）；`u16_len 19`，`u16_settings [38218,2,1,4,2,8,4,16,8,32,16,64,32,128,64,10000,1024,576,222]`（续作前 15 项相同，第 16 项 325、后段 `(1024,576,0,0,0,21569)`）；static-random 前导字 **22507 / 23301**（编辑器生成器输出，非运行时 seed）；static random 28,942 B，最大值 **251**（续作 28,936 / 127）；footer **0xC2**。分辨率同为 1024x576、tile 16、60 fps。
 
 ### 3.4 CommonEvent.dat（2,227,358 B，**格式与续作完全一致，只有版本/脚注不同**）
 
@@ -165,7 +165,7 @@ Sys 变量（type 6，135 行）中 row 104 = `Ｘスクロール値`、row 105 
 3. **数据已就位**：`work/Data` 已含 1,361 文件 / 179,877,496 B（无需再复制；需要重建时从合法安装副本导入）。`work/` 要进 `.gitignore`。`wolf-cli` 的 `WOLF_DATA_ROOT` 默认指向 `./work/full`（`crates/wolf-cli/src/main.rs:580`，默认值在 `:517`），本作要改成 `./work/Data`。
 4. **WolfGeneration**：按上表加两代常量表 + 用 `version_header`/`version` 选表；`gamedat`/`commonevent`/`database`/`tileset` 的解析都改成「读表拿常量」。
 5. **.project CP932**：`name_at` 加 CP932 回退，然后确认 `SysDatabase.project` 能出 28 个类名、`DataBase.project` 40 个、`CDataBase.project` 30 个。
-6. **本作基线**：写 `docs/BASELINE.json`（**不要照抄上一作**），先落这些键：`game_dat`（25 个游戏参数、种子 22507/23301、分辨率 1024x576）、`common_events`（350 / 63,506 / 9,890 / 53,616 / 46 opcodes）、`map_events`（56 / 102 / 12,266 / 10,078 / 35 opcodes）、`precompile`、`tileset_data`（版本 209）、`file_versions`（各 .dat 的 version+footer）、`wolf_archives`（1,361 条目 / 179,877,496 B；若实现 VER6 解包，再加 `dxarchive_ver6` 键：key、1,339 未压缩 + 22 压缩、逐字节校验计数）。
+6. **本作基线**：写 `docs/BASELINE.json`（**不要照抄上一作**），先落这些键：`game_dat`（25 个游戏参数、static-random 前导字 22507/23301、分辨率 1024x576）、`common_events`（350 / 63,506 / 9,890 / 53,616 / 46 opcodes）、`map_events`（56 / 102 / 12,266 / 10,078 / 35 opcodes）、`precompile`、`tileset_data`（版本 209）、`file_versions`（各 .dat 的 version+footer）、`wolf_archives`（1,361 条目 / 179,877,496 B；若实现 VER6 解包，再加 `dxarchive_ver6` 键：key、1,339 未压缩 + 22 压缩、逐字节校验计数）。
 7. **wolf-cli 子命令**：`verify / precompile / list / capture / play / run` 沿用；`capture` 的 `--map` / `--map-run` / `--boot` 要改成本作注册地图名（TitleMap / SampleMapA / Map003 / Map024 / Map031）。
 8. **（可选但推荐先做）VER6 解包分支**：把 `work/_dw8.py` 的逻辑移植到 `crates/wolf-format/src/dxarchive/ver6.rs`，让 `wolf-cli verify --wolf` 直接读 `Data.wolf` 并与磁盘树逐字节比对 —— **验收标准就是 1,361/1,361 全等**，这是整条数据链的自证。
 9. 跑 `cargo test -q --workspace` + `verify` 全绿后提交（`git -c user.name=... -c user.email=... commit -F work/_commit.txt`）。
@@ -262,6 +262,21 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
 ### 11.1 当前状态（2026-12-01）
+
+* **2026-12-01 零售 PRNG 对齐（未重打包）**：
+  `crates/wolf-vm/src/rng.rs` 已改为 Park–Miller MINSTD
+  （`seed * 16807 % 2_147_483_647`，`> 2_000_000_000` 拒绝重抽），
+  `op121 bin=6` 使用闭区间取模、反向交换与零宽推进；`Game.dat` 的
+  static-randoms 块降为编辑器元数据，不再驱动运行时。确定/live 播种与
+  S/L 重随策略保留；本作未使用的 `Sys110` / 魔数随机 / 浮点随机仍未接入。
+  验证：`cargo test -q -p wolf-vm` lib 139 + integration 5/3/12；
+  `m25_live_rng` 11、`m27_opening_choice_cancel` 5、
+  `m3_newgame_persistence` 2 全绿。其余带数据 `wolf-game` 失败已在
+  `017a1cb` 基线复现，属既有 `SaveData01` 夹具漂移。
+  `bash tools/smoke-godot.sh` 13 项全过；不存在数据根时
+  `cargo test -q --workspace` 全绿。未重打包；
+  无 `v*` tag/Release。详见
+  `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`。
 
 * **2026-12-01 `fb7cab87` 验收报告 REV-01..REV-04 收口（未重打包）**：
   修复 `strip_odd_a1_before_ascii` 在 `。`/`…` 等 GBK 标点后未消费
@@ -897,9 +912,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   宿主同时消费输入边沿。修复前会跳过 `SampleMapA ev0 pc32-92` 的职业 flag、金钱
   与 AP，并改变问题 2 的随机消费。真实数据回归
   `m27_choice_cancel` 3/3、`m27_opening_choice_cancel` 5/5；Esc 与正常选择的问题 2、
-  职业 roll 完全一致。初始可见余额 `10000` 经查明是固定随机表抽到「熊头」扣 10000，
-  CE242 将负余额 clamp 到 0，再由 pc300 伙食费 `+10000`，不是漏执行；四职业 job roll
-  实际不同（3539/8718）。另将 Windows 运行时图标拆为两层：
+  职业 roll 完全一致。初始可见余额的“固定随机表抽到熊头”因果已作废；现行
+  Park–Miller 下仍由 CE242 将负余额 clamp 到 0、pc300 伙食费 `+10000`，具体 job
+  roll 需按新 PRNG 重测。另将 Windows 运行时图标拆为两层：
   `godot/window_icon.ico` 的大帧为 `icon_windows.png` 任务栏/Alt-Tab 图标，
   Godot GUI 启动后由 GDExtension 用 `icon_titlebar.png`（`inusuku.png` 的
   256×256 头部裁切，已收紧到脸/发/领口）设置高分辨率 `ICON_SMALL` 标题栏
@@ -907,10 +922,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   已确认两个图标资源进入 PCK（16 个运行文件）。
 
 * **2026-11-18 开场第二问随机化**：`SampleMapA ev0` 固定两个选择点（职业问 +
-  四场景抽一）；此前文档把 `问题2..问题5` 误写成连续五问。默认静态随机游标从 0
-  开始，因此第二问恒为温泉；Godot 窗口入口现在在 `open()` 后、`boot()` 前调用
+  四场景抽一）；此前文档把 `问题2..问题5` 误写成连续五问。旧“静态随机游标从 0
+  开始、因此第二问恒为温泉”的因果已作废，现行由本地 Park–Miller seed 决定；
+  Godot 窗口入口现在在 `open()` 后、`boot()` 前调用
   `WolfGame.set_live_rng(true)`，CLI/headless/capture 仍保持确定性，
-  `WOLF_LIVE_RNG=0` 可关闭。真实数据回归 `m25_live_rng` 16/16、
+  `WOLF_LIVE_RNG=0` 可关闭。真实数据回归 `m25_live_rng` 11/11、
   `m27_opening_choice_cancel` 5/5，Godot smoke 全过。
 
 * **2026-11-17 安装版准备（历史，已被 NSIS 方案取代）**：`export_presets.cfg` 已补全
@@ -1077,8 +1093,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
     落在独立的单槽"屏幕" `Game::pointer`，**不进游戏图集**（脚本图片计数与存档不受影响）；
     脚本画了 2999 时引擎指针让位；前端 `GameView.gd` 在 2998/2999 在屏时隐藏系统箭头。
     回归 `m25_cursor_follow` **10 条**；`m14_visual_regression` 两个地图场景重录基线。
-  - **§一 RNG（opt-in）**：`WOLF_LIVE_RNG=1` 时新档/读档的随机游标加时间基扰动；
-    环境变量没设时**逐位等价**（回归基线不受影响）。回归 `m25_live_rng` 15 条。
+  - **§一 RNG（opt-in）**：`WOLF_LIVE_RNG=1` 时新档/读档的 Park–Miller seed
+    混入时间/计数器熵；环境变量没设时确定性重放（旧表数值序列已重标定）。
+    回归 `m25_live_rng` 11 条。
   - **§三 站立立绘/睡姿热区（2026-11-16 订正）**：`CE240` 的 `900..903` 只是对话/
     统计页显示层，原版不作为点击目标；统计页置 `v176=1`，妹妹事件 1/2/3/4/12/25 都带
     `v176==0` 门控，对话则由消息/选项消费输入。宿主现在只要看到任一可见
@@ -1165,7 +1182,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
     T18 的稳定 `hover` 让 CE238/CE239 hide 页不再每帧重画，停靠侧栏从零售 0.2 alpha
     变成 1.0，已在 `game.rs` 用 `SIDE_PANEL_PARKED_ALPHA=0.2`（`x ≤ -300` 且无过渡）
     复原。细节见 `docs/archive/HANDOFF_T12_PATCH_AND_LEDGER.md` §4.1。
-* **审计修复轮（2026-11-13 晚，当前状态）**：`docs/archive/reviews/imouto_life_rebuild_fixes_and_full_audit.md` 的 §一 6 项截图与 §二 P1/P2 已落地。选项 `(0,0)` 回退居中 + 控制码剥离；失活 `choices` 由 `frame`/`install_map` 自动回收（`m3_mouse_menu` 14 passed）；行动力条在黑屏开场不再误出，宿主条改 100×12 深灰槽 + 亮边（`HUD_ACTION_VALUE_X=716`）；`36002` 底边钳到 576，`m17_ui_regressions` 21 passed；`message` 名牌按原版实机图保留，连续同人翻页瞬态仍待原版逐帧证据。RNG 读档按 `playtime_frames` 定位表游标（`.sav` 无字段，同存档重放仍同）；Godot `audio_cache` 上限 64、`key_config_revision` 缓存、`WolfText` 段落缓存。m14 仍 **5 passed**（533187/554890），workspace 只余既有 `m3_manual_rules::late_night_bedtime...`；Godot 9 个 headless 脚本全绿。两轮报告见 `docs/reviews/AUDIT_REBUILD_FIX_REPORT.md`；代码提交 `b2b6998` 已 push `origin/master`。
+* **审计修复轮（2026-11-13 晚，当前状态）**：`docs/archive/reviews/imouto_life_rebuild_fixes_and_full_audit.md` 的 §一 6 项截图与 §二 P1/P2 已落地。选项 `(0,0)` 回退居中 + 控制码剥离；失活 `choices` 由 `frame`/`install_map` 自动回收（`m3_mouse_menu` 14 passed）；行动力条在黑屏开场不再误出，宿主条改 100×12 深灰槽 + 亮边（`HUD_ACTION_VALUE_X=716`）；`36002` 底边钳到 576，`m17_ui_regressions` 21 passed；`message` 名牌按原版实机图保留，连续同人翻页瞬态仍待原版逐帧证据。当时 RNG 读档按 `playtime_frames` 定位表游标；2026-12-01 起改为按 playtime 派生本地 seed（零售 seed 在 `SavePart3` word1，端口刻意不采用）。Godot `audio_cache` 上限 64、`key_config_revision` 缓存、`WolfText` 段落缓存。m14 仍 **5 passed**（533187/554890），workspace 只余既有 `m3_manual_rules::late_night_bedtime...`；Godot 9 个 headless 脚本全绿。两轮报告见 `docs/reviews/AUDIT_REBUILD_FIX_REPORT.md`；代码提交 `b2b6998` 已 push `origin/master`。
 * **Gemini 全量审查 `1c76dcc` 处理（2026-11-14，当前状态）**：`docs/archive/reviews/CODE_REVIEW_1c76dcc_superseded.md` 新 P1 成立并已修——`Game::text_quads` 现将 `balloon_frame_growth()` 提前计入 `TextQuadKey`，`36014` 人名牌在多行流式换行时随 `36008..=36012` 同步上移；新增 `a_streaming_balloon_lifts_the_nameplate_through_the_text_cache`（1 passed）。P3 行动力条按报告方案 2 右对齐：`HUD_ACTION_LABEL_X 560→545`、`HUD_ACTION_BAR [608,18,100,12]→[593,18,100,12]`、`HUD_ACTION_VALUE_X 716→750`，`GameView.gd` fallback 同步；新增三位数回归（1 passed），`m14_visual_regression` 仍 **5 passed**（533187/554890）。报告两条“待核对 `1a9fafe`”均已在当前代码闭环：`121` 不再对 `SelfVar` 强制 `batch_count=0`（`op121_self_range_updates_every_slot_in_the_range`），瞬时 `Move` 已清 `transition` 且 `move_cancels_an_erase_fade` 断言 `opacity==255`；`spawn_child` 也已继承 `is_parallel`。`125` 单协程同帧多次 `123` 只消费一次仍保留为已知边界项。额外发现 `m3_status_panel::ce238_relative_panel_lands_at_the_left_edge` 失败（面板停在 -305），本轮未触碰相对绘制路径，待单独排查。详见 `docs/reviews/GEMINI_REVIEW_1c76dcc_FIX_REPORT.md`。
 * **实机截图四轮复核与 5 项视觉/交互缺陷闭环（2026-11-15，当前状态）**：
   1. **名牌右半边残留彻底消除**：`exec.rs` 为 `PictureAction::Move` 解码 `head & 0x0100_0000` 标志位的 `span`；`picture.rs` 实现范围批量移动（`lo..=hi`），CE270 执行 `150 Move 36008..36012` 时所有名牌组件同步淡出至 0 透明度，右半圆角（36010）残留彻底消失。

@@ -1,21 +1,8 @@
-//! Live-play RNG: the opt-in `WOLF_LIVE_RNG` cursor jitter.
+//! Park–Miller seed policy for deterministic and live sessions.
 //!
-//! The retail engine draws from a pre-generated table in `Game.dat`, and the
-//! cursor into that table is data-defined: a new game starts at slot 0 and a
-//! load starts at the position the save's playtime implies. A player who
-//! wants a different roll every time is asking for a product decision, not a
-//! fidelity fix, so it lives behind an environment variable that is off by
-//! default. With it off, every path in this repository is byte-for-byte what
-//! it was before, which is what the visual baselines and the shop/night-event
-//! expectations depend on.
-//!
-//! The environment is process-wide, and Rust 2021 makes `set_var` a data
-//! race, so these tests never touch it. The engine exposes the same
-//! behaviour through injectable forms (`from_game_with_live`,
-//! `set_cursor_with_live`, `set_cursor_with_jitter`) and the tests drive
-//! those instead. The one place the real environment is read is the
-//! `from_game` entry point, and the test for that compares it against
-//! `live_rng_enabled()` instead of assuming an answer.
+//! The live switch is process-wide, so these tests drive the injectable
+//! entry points instead of mutating `WOLF_LIVE_RNG`. Retail-data checks skip
+//! cleanly when `work/Data` is unavailable.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -23,50 +10,67 @@ use std::path::PathBuf;
 use wolf_format::gamedat::GameDat;
 use wolf_game::savegame;
 use wolf_game::Game;
-use wolf_vm::rng::{live_jitter, live_rng_enabled, WolfRng, LIVE_RNG_ENV};
+use wolf_vm::rng::{live_jitter, live_rng_enabled, WolfRng, LIVE_RNG_ENV, SYNTHETIC_TABLE_LEN};
 
-/// The static-random table of this build, as shipped in `Game.dat`.
+const MODULUS: u64 = 2_147_483_647;
 const RETAIL_TABLE_LEN: usize = 28_942;
 
-/// A synthetic table with a prime length, so a random offset lands on the
-/// same slot as the deterministic one only by accident.
+fn normalize_seed(raw: u32) -> u32 {
+    let seed = u64::from(raw) % MODULUS;
+    if seed == 0 {
+        1
+    } else {
+        seed as u32
+    }
+}
+
+fn cursor_seed(base: usize) -> u32 {
+    normalize_seed((base as u32).wrapping_add(1))
+}
+
 fn table() -> Vec<u8> {
     (0..4093u32).map(|index| (index % 128) as u8).collect()
 }
 
-/// Where the unpacked game data lives, or `None` when it is not shipped.
 fn data_root() -> Option<PathBuf> {
     let raw = std::env::var("WOLF_DATA_ROOT").unwrap_or_else(|_| "work/Data".to_owned());
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
-        return Some(path);
-    }
-    let mut base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    base.pop();
-    base.pop();
-    Some(base.join(path))
-}
-
-/// The retail table, or `None` when the data is not shipped.
-fn retail_table() -> Option<(u32, u32, Vec<u8>)> {
-    let root = data_root()?;
-    let path = root.join("BasicData").join("Game.dat");
-    if !path.is_file() {
-        eprintln!("skipping: no Game.dat at {path:?}");
+    let path = if path.is_absolute() {
+        path
+    } else {
+        let mut base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        base.pop();
+        base.pop();
+        base.join(path)
+    };
+    if !path.is_dir() {
+        eprintln!("skipping: no data root at {path:?}");
         return None;
     }
+    Some(path)
+}
+
+fn game_root() -> Option<PathBuf> {
+    let root = data_root()?;
+    let game_dat = root.join("BasicData").join("Game.dat");
+    if !game_dat.is_file() {
+        eprintln!("skipping: no Game.dat at {game_dat:?}");
+        return None;
+    }
+    Some(root)
+}
+
+fn retail_game_dat() -> Option<(PathBuf, GameDat)> {
+    let root = game_root()?;
+    let path = root.join("BasicData").join("Game.dat");
     let bytes = std::fs::read(&path).expect("read Game.dat");
     let dat = GameDat::parse(&bytes).expect("parse Game.dat");
-    Some((dat.random_a, dat.random_b, dat.static_randoms))
+    Some((root, dat))
 }
 
 #[test]
-fn the_switch_is_named_wolf_live_rng() {
+fn live_switch_name_and_environment_semantics_are_unchanged() {
     assert_eq!(LIVE_RNG_ENV, "WOLF_LIVE_RNG");
-}
-
-#[test]
-fn the_switch_follows_the_environment() {
     let expected = std::env::var_os(LIVE_RNG_ENV).is_some_and(|value| {
         let value = value.to_string_lossy();
         let value = value.trim();
@@ -80,135 +84,102 @@ fn the_switch_follows_the_environment() {
 }
 
 #[test]
-fn the_default_new_game_starts_at_the_first_slot() {
-    let rng = WolfRng::from_game_with_live(1, 2, table(), false);
-    assert_eq!(rng.table_len(), 4093);
-    assert_eq!(rng.state(), 0);
-    assert_eq!(rng.draws(), 0);
-}
-
-#[test]
-fn the_default_cursor_move_is_untouched_by_the_live_path() {
-    let mut live = WolfRng::from_game_with_live(1, 2, table(), false);
-    let mut plain = WolfRng::from_game_with_live(1, 2, table(), false);
-    live.set_cursor_with_live(17, false);
-    plain.set_cursor(17);
-    assert_eq!(live.state(), plain.state());
-    assert_eq!(live.state(), 17);
-}
-
-#[test]
-fn a_live_new_game_starts_somewhere_else() {
-    // A single sample could land back on slot 0 by accident, so take a few
-    // and require that the live path really moved the cursor.
-    let cursors: BTreeSet<u32> = (0..8)
-        .map(|_| WolfRng::from_game_with_live(1, 2, table(), true).state())
-        .collect();
-    assert!(
-        cursors.iter().any(|cursor| *cursor != 0),
-        "the live jitter never left slot 0: {cursors:?}"
-    );
-}
-
-#[test]
-fn two_live_new_games_roll_differently() {
-    let first = WolfRng::from_game_with_live(1, 2, table(), true).state();
-    let second = WolfRng::from_game_with_live(1, 2, table(), true).state();
-    assert_ne!(first, second, "two live games started on the same slot");
-}
-
-#[test]
-fn a_live_load_shifts_the_saved_position() {
-    let mut plain = WolfRng::from_game_with_live(1, 2, table(), false);
-    plain.set_cursor(17);
-    let live: BTreeSet<u32> = (0..8)
-        .map(|_| {
-            let mut rng = WolfRng::from_game_with_live(1, 2, table(), true);
-            rng.set_cursor_with_live(17, true);
-            rng.state()
-        })
-        .collect();
-    assert!(
-        live.iter().any(|cursor| *cursor != plain.state()),
-        "the live load never moved the cursor off {plain:?}: {live:?}"
-    );
-}
-
-#[test]
-fn a_zero_jitter_leaves_the_cursor_where_the_base_put_it() {
-    let mut rng = WolfRng::from_game_with_live(1, 2, table(), false);
-    rng.set_cursor_with_jitter(17, 0);
-    assert_eq!(rng.state(), 17);
-}
-
-#[test]
-fn jitter_requests_are_never_repeated() {
-    let first = live_jitter();
-    let second = live_jitter();
-    assert_ne!(first, second);
-}
-
-#[test]
-fn an_empty_table_stays_deterministic_even_in_a_live_session() {
-    // A store without Game.dat has no table to jitter into, so the fallback
-    // seed generator is used and the stream stays reproducible.
-    let first = WolfRng::from_game_with_live(22_507, 0, Vec::new(), true);
-    let second = WolfRng::from_game_with_live(22_507, 0, Vec::new(), true);
-    assert_eq!(first.table_len(), 4096);
-    assert_eq!(first.state(), 0);
-    assert_eq!(first.state(), second.state());
-}
-
-#[test]
-fn from_game_follows_the_environment() {
-    let cursors: BTreeSet<u32> = (0..8)
-        .map(|_| WolfRng::from_game(1, 2, table()).state())
-        .collect();
-    if live_rng_enabled() {
-        assert!(
-            cursors.iter().any(|cursor| *cursor != 0),
-            "the environment asked for a live session but every game started on slot 0"
-        );
-    } else {
-        assert_eq!(
-            cursors.len(),
-            1,
-            "the default session was not deterministic"
-        );
-        assert_eq!(*cursors.iter().next().expect("one cursor"), 0);
+fn deterministic_game_seed_uses_normalized_seed_a() {
+    let table = table();
+    for seed_a in [
+        0,
+        1,
+        17,
+        22_507,
+        MODULUS as u32,
+        MODULUS as u32 + 1,
+        u32::MAX,
+    ] {
+        let rng = WolfRng::from_game_with_live(seed_a, 0, table.clone(), false);
+        assert_eq!(rng.state(), normalize_seed(seed_a), "seed_a={seed_a}");
+        assert_eq!(rng.table_len(), table.len());
+        assert_eq!(rng.draws(), 0);
     }
 }
 
 #[test]
-fn the_retail_table_starts_at_zero_and_jitters_in_a_live_session() {
-    let Some((random_a, random_b, static_randoms)) = retail_table() else {
-        return;
-    };
-    assert_eq!(static_randoms.len(), RETAIL_TABLE_LEN);
-
-    let plain = WolfRng::from_game_with_live(random_a, random_b, static_randoms.clone(), false);
-    assert_eq!(plain.table_len(), RETAIL_TABLE_LEN);
-    assert_eq!(plain.state(), 0);
-
-    let live: BTreeSet<u32> = (0..8)
-        .map(|_| {
-            WolfRng::from_game_with_live(random_a, random_b, static_randoms.clone(), true).state()
-        })
-        .collect();
-    assert!(
-        live.iter().any(|cursor| *cursor != 0),
-        "the live jitter never left slot 0: {live:?}"
-    );
-    assert!(
-        live.iter()
-            .all(|cursor| (*cursor as usize) < RETAIL_TABLE_LEN),
-        "the live cursor left the table: {live:?}"
-    );
+fn deterministic_game_seed_ignores_seed_b_and_table_entries() {
+    let first = WolfRng::from_game_with_live(9, 1, vec![0; 3], false);
+    let second = WolfRng::from_game_with_live(9, 0xDEAD_BEEF, vec![127; 31], false);
+    assert_eq!(first.state(), normalize_seed(9));
+    assert_eq!(second.state(), first.state());
+    assert_eq!(first.table_len(), 3);
+    assert_eq!(second.table_len(), 31);
 }
 
 #[test]
-fn loading_a_save_starts_at_its_playtime_position() {
-    let Some(root) = data_root() else {
+fn table_length_reports_input_and_empty_fallback() {
+    let rng = WolfRng::from_game_with_live(1, 2, table(), false);
+    assert_eq!(rng.table_len(), 4093);
+
+    let empty = WolfRng::from_game_with_live(1, 2, Vec::new(), false);
+    assert_eq!(empty.table_len(), SYNTHETIC_TABLE_LEN);
+    assert_eq!(empty.state(), 1);
+}
+
+#[test]
+fn live_new_game_mixes_seed_a_with_fresh_entropy() {
+    let first = WolfRng::from_game_with_live(1, 2, table(), true);
+    let second = WolfRng::from_game_with_live(1, 2, table(), true);
+    assert_eq!(first.table_len(), 4093);
+    assert_eq!(second.table_len(), 4093);
+    assert_ne!(first.state(), second.state());
+
+    let empty_first = WolfRng::from_game_with_live(1, 2, Vec::new(), true);
+    let empty_second = WolfRng::from_game_with_live(1, 2, Vec::new(), true);
+    assert_eq!(empty_first.table_len(), SYNTHETIC_TABLE_LEN);
+    assert_eq!(empty_second.table_len(), SYNTHETIC_TABLE_LEN);
+    assert_ne!(empty_first.state(), empty_second.state());
+}
+
+#[test]
+fn cursor_positions_map_to_normalized_position_plus_one() {
+    let mut rng = WolfRng::from_game_with_live(1, 2, table(), false);
+    rng.set_cursor(17);
+    assert_eq!(rng.state(), 18);
+    rng.set_cursor(0);
+    assert_eq!(rng.state(), 1);
+
+    let mut injected = WolfRng::from_game_with_live(1, 2, table(), false);
+    injected.set_cursor_with_live(17, false);
+    assert_eq!(injected.state(), 18);
+    injected.set_cursor_with_live(0, false);
+    assert_eq!(injected.state(), 1);
+
+    let mut jittered = WolfRng::from_game_with_live(1, 2, table(), false);
+    jittered.set_cursor_with_jitter(17, 0);
+    assert_eq!(jittered.state(), 18);
+    jittered.set_cursor_with_jitter(0, 0);
+    assert_eq!(jittered.state(), 1);
+}
+
+#[test]
+fn live_cursor_calls_reseed_while_plain_calls_repeat() {
+    let mut rng = WolfRng::from_game_with_live(1, 2, table(), false);
+    rng.set_cursor_with_live(17, false);
+    let plain = rng.state();
+    assert_eq!(plain, 18);
+    rng.set_cursor_with_live(17, false);
+    assert_eq!(rng.state(), plain);
+
+    rng.set_cursor_with_live(17, true);
+    let first_live = rng.state();
+    rng.set_cursor_with_live(17, true);
+    let second_live = rng.state();
+    assert_ne!(first_live, second_live);
+
+    rng.set_cursor_with_live(17, false);
+    assert_eq!(rng.state(), plain);
+}
+
+#[test]
+fn retail_save_loads_are_repeatable_offline_and_forked_live() {
+    let Some(root) = game_root() else {
         return;
     };
     let save_path = root.join("Save").join("SaveData01.sav");
@@ -216,120 +187,75 @@ fn loading_a_save_starts_at_its_playtime_position() {
         eprintln!("skipping: no SaveData01.sav at {save_path:?}");
         return;
     }
+    let Ok(mut game) = Game::new(&root) else {
+        eprintln!("skipping: cannot open the game");
+        return;
+    };
+
+    game.set_live_rng(false);
+    let first_load = savegame::load_into(&mut game, &save_path).expect("load SaveData01");
+    let expected = cursor_seed(first_load.playtime_frames as usize);
+    let first_seed = game.vm.rng.state();
+    assert_eq!(first_seed, expected);
+
+    let second_load = savegame::load_into(&mut game, &save_path).expect("load SaveData01 again");
+    assert_eq!(second_load.playtime_frames, first_load.playtime_frames);
+    assert_eq!(game.vm.rng.state(), first_seed);
+
+    game.set_live_rng(true);
+    let first_live_load = savegame::load_into(&mut game, &save_path).expect("live load SaveData01");
+    let first_live_seed = game.vm.rng.state();
+    let second_live_load =
+        savegame::load_into(&mut game, &save_path).expect("live load SaveData01 again");
+    let second_live_seed = game.vm.rng.state();
+    assert_eq!(first_live_load.playtime_frames, first_load.playtime_frames);
+    assert_eq!(second_live_load.playtime_frames, first_load.playtime_frames);
+    assert_ne!(first_live_seed, second_live_seed);
+}
+
+#[test]
+fn game_session_reseeds_live_and_repins_deterministic() {
+    let Some((root, dat)) = retail_game_dat() else {
+        return;
+    };
+    let expected = normalize_seed(dat.random_a);
     let Ok(mut game) = Game::new(&root) else {
         eprintln!("skipping: cannot open the game");
         return;
     };
     assert_eq!(game.vm.rng.table_len(), RETAIL_TABLE_LEN);
 
-    let loaded = savegame::load_into(&mut game, &save_path).expect("load SaveData01");
-    let expected = (loaded.playtime_frames as usize) % RETAIL_TABLE_LEN;
-    if live_rng_enabled() {
-        // A live session shifts the starting point; two loads of one save then
-        // land on different slots.
-        let first = game.vm.rng.state();
-        savegame::load_into(&mut game, &save_path).expect("load SaveData01 again");
-        assert_ne!(
-            first,
-            game.vm.rng.state(),
-            "two live loads of one save landed on the same slot"
-        );
-    } else {
-        assert_eq!(game.vm.rng.state() as usize, expected);
-        // The default path is reproducible: the same save reloads onto the
-        // same slot.
-        savegame::load_into(&mut game, &save_path).expect("load SaveData01 again");
-        assert_eq!(game.vm.rng.state() as usize, expected);
-    }
-}
-
-#[test]
-fn two_real_games_start_on_different_slots_in_a_live_session() {
-    // The real entry point: `Game::new` installs the retail table and starts
-    // the cursor, so this is the "a new game rolls differently" case a
-    // player sees.
-    let Some(root) = data_root() else {
-        return;
-    };
-    if !root.join("BasicData").join("Game.dat").is_file() {
-        eprintln!("skipping: no Game.dat under {root:?}");
-        return;
-    }
-    let (Ok(first), Ok(second)) = (Game::new(&root), Game::new(&root)) else {
-        eprintln!("skipping: cannot open the game");
-        return;
-    };
-    assert_eq!(first.vm.rng.table_len(), RETAIL_TABLE_LEN);
-    if live_rng_enabled() {
-        assert_ne!(
-            first.vm.rng.state(),
-            second.vm.rng.state(),
-            "two new games started on the same slot"
-        );
-    } else {
-        assert_eq!(first.vm.rng.state(), 0);
-        assert_eq!(second.vm.rng.state(), 0);
-    }
-}
-
-#[test]
-fn a_game_session_can_enable_live_rng_without_the_environment() {
-    let Some(root) = data_root() else {
-        return;
-    };
-    if !root.join("BasicData").join("Game.dat").is_file() {
-        eprintln!("skipping: no Game.dat under {root:?}");
-        return;
-    }
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
-        return;
-    };
     game.set_live_rng(false);
-    assert_eq!(game.vm.rng.state(), 0);
+    assert_eq!(game.vm.rng.state(), expected);
+
     game.set_live_rng(true);
-    let first_live_cursor = game.vm.rng.state();
-    assert_ne!(
-        first_live_cursor, 0,
-        "the session-level live RNG flag did not reseed the initial cursor"
-    );
-    let mut cursors = BTreeSet::new();
-    for _ in 0..8 {
+    let mut previous = game.vm.rng.state();
+    assert_ne!(previous, expected);
+    for _ in 0..3 {
         game.reset_to_title();
-        cursors.insert(game.vm.rng.state());
+        let next = game.vm.rng.state();
+        assert_ne!(next, previous);
+        previous = next;
     }
-    assert!(
-        cursors.iter().any(|cursor| *cursor != 0),
-        "the session-level live RNG flag never moved the cursor: {cursors:?}"
-    );
+
+    game.set_live_rng(false);
+    assert_eq!(game.vm.rng.state(), expected);
 }
 
 #[test]
-fn a_live_save_load_can_be_reproduced_without_the_environment() {
-    // The same check the live path performs, driven through the injectable
-    // form: two loads of one save land on different slots.
-    let Some(root) = data_root() else {
-        return;
-    };
-    let save_path = root.join("Save").join("SaveData01.sav");
-    if !save_path.is_file() {
-        eprintln!("skipping: no SaveData01.sav at {save_path:?}");
-        return;
-    }
-    let save = savegame::read_save(&save_path).expect("read SaveData01");
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
-        return;
-    };
-    let loaded = savegame::apply(&mut game, &save);
-    let base = (loaded.playtime_frames as usize) % RETAIL_TABLE_LEN;
+fn live_jitter_requests_do_not_repeat() {
+    let jitters: BTreeSet<usize> = (0..8).map(|_| live_jitter()).collect();
+    assert_eq!(jitters.len(), 8, "{jitters:?}");
+}
 
-    game.vm.rng.set_cursor_with_live(base, true);
-    let live_first = game.vm.rng.state();
-    game.vm.rng.set_cursor_with_live(base, true);
-    let live_second = game.vm.rng.state();
-    assert_ne!(
-        live_first, live_second,
-        "two live loads of one save landed on the same slot"
-    );
+#[test]
+fn retail_game_dat_table_length_is_metadata_only() {
+    let Some((_, dat)) = retail_game_dat() else {
+        return;
+    };
+    assert_eq!(dat.static_randoms.len(), RETAIL_TABLE_LEN);
+    let expected = normalize_seed(dat.random_a);
+    let rng = WolfRng::from_game_with_live(dat.random_a, dat.random_b, dat.static_randoms, false);
+    assert_eq!(rng.table_len(), RETAIL_TABLE_LEN);
+    assert_eq!(rng.state(), expected);
 }

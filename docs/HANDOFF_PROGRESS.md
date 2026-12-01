@@ -3132,3 +3132,27 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * 未重建 0.1.3 三端候选，未创建/推送 tag 或 Release；Android 继续
     使用用户已确认的新 0.1.3 证书，不找回 0.1.2 keystore。完整
     workspace 仍有既有 `SaveData01` 夹具漂移，本轮未重跑全量。
+
+* **2026-12-01 RNG 审计整改（Park–Miller，未重打包）**：
+  核实 `rng_and_random_events_fidelity_audit_report.md` 后，将
+  `crates/wolf-vm/src/rng.rs` 从 `Game.dat` 7-bit static-randoms 表 + cursor
+  改为零售 `Game.exe 0x4174a0` 的 Park–Miller MINSTD
+  （`seed = seed * 16807 % 2_147_483_647`，`> 2_000_000_000` 拒绝重抽）。
+  `range()` 改为 `min + raw % (span + 1)`，反向边界先交换，零宽也推进一次；
+  静态块仅保留为编辑器元数据/取证 API，不参与抽取。
+  播种保持确定/live 双模式：CLI 与测试用 `random_a` 作稳定本地 seed，窗口
+  游玩混入纳秒+计数器熵，读档按 playtime 派生；本作按产品目标保留 S/L
+  重随，故意不读取零售 `SavePart3` 首字 seed。
+  测试：`cargo test -q -p wolf-vm` lib 139 + integration 5/3/12 全绿；
+  带本作数据 `m25_live_rng` 11、`m27_opening_choice_cancel` 5、
+  `m3_newgame_persistence` 2 全绿。带数据运行其余 `wolf-game` 失败在
+  detached `017a1cb` 工作树逐条复现（12 failed / 12 passed），均为既有
+  `SaveData01` 约 21:00 / 周二 / 58,532 円 / 同居 2 日状态漂移与旧 UI/时间
+  期望，不是本轮 RNG 回归。
+  同步更新 `M7_PRNG.md`、研究索引、M25、数据定稿 01/04/05/08/09/10/11、
+  口径/攻略正文与源码注释；`bash tools/smoke-godot.sh` 13 项全过
+  （`pictures=4 sprites=4`）。另以不存在的数据根跑
+  `cargo test -q --workspace` 全绿（数据用例按约定 skip）；
+  `cargo fmt --check`、`git diff --check` 通过。修复报告见
+  `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`。
+  未重打包，未创建/推送 tag 或 Release。

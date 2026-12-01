@@ -14,7 +14,7 @@
 
 | 编号 | 方案断言 | 核实结论 | 处置 |
 | :--- | :--- | :--- | :--- |
-| **§一** | 新开局 / 同档反复 S/L 的随机游标固定 | **成立**：随机游标是数据定义的，零售重放同一串抽取 | Godot 实机窗口默认开启扰动；CLI/测试保持确定性，`WOLF_LIVE_RNG=0` 可关闭 |
+| **§一** | 新开局 / 同档反复 S/L 的随机游标固定 | **已更正（2026-12-01）**：零售为 Park–Miller；端口确定性/live 重随见 §1.1 | Godot 实机窗口默认开启 fresh seeding；CLI/测试保持确定性，`WOLF_LIVE_RNG=0` 可关闭 |
 | **§二** | 非恶作剧界面没有跟随手指的图标 | **部分成立**：白天的手型光标**不是** Picture 2999，而是零售的**系统指针**（`Sys74` 控制）；2999 只管深夜悪作剧 | **引擎自己画系统指针**（`crates/wolf-game/src/pointer.rs`），前端只负责藏箭头（见 §2） |
 | **§三** | 睡姿（`pose == 5`）的妹妹点不到 | **成立**，但报告给的因果是错的；站立立绘本身也不是点击目标 | 普通卧室按实机全身矩形命中；`CE240` 的 `900..903` 只作显示层（见 §3.5） |
 | **§四** | 需要游戏内便利读档 / 每日自动存档 | **成立**（外加一个报告没提的真问题：单击即覆盖存档） | 返回标题入口 + 存单弹窗 + 槽 1 自动存档 |
@@ -24,13 +24,14 @@
 
 ---
 
-## 1. §一 RNG：opt-in 游标扰动
+## 1. §一 RNG：opt-in 重随
 
 ### 1.1 前提核实
 
-`crates/wolf-vm/src/rng.rs` 的游标是**数据定义**的：`Game.dat` 里那张 7-bit 静态
-随机表由一个游标顺序读出，`from_game()` 固定从 0 起，所以"新开局"和"反复读同一个档"
-抽到的序列完全一样——这是零售行为，本仓的视觉基线与商店/夜事件期望值都钉死了这条抽取顺序。
+**2026-12-01 更正**：本节最初基于“`Game.dat` 的 7-bit 静态随机表由游标顺序读出”
+这一误判。后续反汇编确认零售 `Game.exe 0x4174a0` 使用 Park–Miller MINSTD，
+`op121 bin=6` 为闭区间取模；该 static-random 块仅是编辑器元数据。现行实现与证据
+见 `docs/research/M7_PRNG.md` 与 `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`。
 
 所以"每次不同"是**产品决定**，不是保真修复，必须挂在开关后面。
 
@@ -42,13 +43,13 @@
     `set_cursor_with_live` / `set_cursor_with_jitter`。
   * `live_jitter()` = 纳秒 × `0x9E3779B97F4A7C15` 旋转 23 位 ⊕ 原子计数器 ×
     `0xBF58476D1CE4E5B9`，再折一次高位，保证同一秒内两次请求也不同。
-* `crates/wolf-game/src/savegame.rs:168`：读档入口改用 `set_cursor_live`（原来用
-  `set_cursor(playtime_frames)`）。**playtime 定位保留**，live 只是再平移。
+* `crates/wolf-game/src/savegame.rs`：读档入口改用 `set_cursor_live`（原来用
+  `set_cursor(playtime_frames)`）。**playtime 定位保留**，live 再混入新鲜熵。
 * `Game::set_live_rng(bool)` 保存会话级开关；`GameView.gd` 在真实窗口入口
   `wolf.open()` 后、`boot()/prime_engine()` 前调用 `wolf.set_live_rng(true)`。
   GDExtension 只转发这个会话开关，不修改进程环境。
-* **默认路径逐位等价**：环境变量没设时，`from_game()` 与 `set_cursor_live()` 的结果与
-  改动前完全相同——回归基线不受影响。
+* **默认路径确定性**：环境变量没设时仍可重放，但底层流已从旧表替换为 Park–Miller，
+  旧表相关的数值期望必须重新标定。
 
 ### 1.3 用法与坑
 
@@ -60,7 +61,7 @@
 * **它是进程级环境变量**：全局导出它会连零售对照测试（种子夹具、视觉基线）一起带偏，
   跑回归前要撤掉。
 * 回归测试**不碰环境变量**（Rust 的 `set_var` 与并行测试有 data race），走可注入 API。
-* 回归：`crates/wolf-game/tests/m25_live_rng.rs` **16 条**。
+* 回归：`crates/wolf-game/tests/m25_live_rng.rs` **11 条**（2026-12-01 更新）。
 
 ---
 

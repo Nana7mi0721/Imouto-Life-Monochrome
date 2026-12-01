@@ -354,11 +354,11 @@ impl WolfGame {
         self.game.as_mut().is_some_and(Game::close_side_panels)
     }
 
-    /// Enables live RNG cursor jitter for this session.
+    /// Enables fresh RNG seeding for this session.
     ///
     /// `GameView.gd` calls this only for a real windowed session, after
     /// `open` and before `boot`/`prime_engine`. Headless runs and captures
-    /// leave the deterministic retail stream untouched.
+    /// leave the deterministic stream untouched.
     #[func]
     fn set_live_rng(&mut self, enabled: bool) {
         if let Some(game) = self.game.as_mut() {

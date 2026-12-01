@@ -215,12 +215,10 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
     // Playtime is the first word of SavePart2's variable tail.
     loaded.playtime_frames = save.part2.vars3_21.first().copied().unwrap_or(0);
     game.set_playtime_frames(loaded.playtime_frames);
-    // The static-random cursor has no field in the shipped .sav. Restarting it at
-    // entry 0 on every load made every replay of a save draw the same sequence
-    // (report II.1); derive the position from playtime instead, which is stable
-    // for one save and different across saves without changing the save layout.
-    // A live session (`WOLF_LIVE_RNG`) shifts that starting point, so reloading
-    // one save twice draws a different sequence; the default path is unchanged.
+    // The retail seed lives in SavePart3 word 1, but this port deliberately
+    // derives a local seed from playtime instead so repeated S/L can reroll.
+    // This keeps one save deterministic in the default path; a live session
+    // (`WOLF_LIVE_RNG`) mixes fresh entropy and draws differently each load.
     game.vm
         .rng
         .set_cursor_with_live(loaded.playtime_frames as usize, game.live_rng_enabled());

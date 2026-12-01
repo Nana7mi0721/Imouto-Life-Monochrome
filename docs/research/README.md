@@ -2,7 +2,7 @@
 
 这里放**一手/二手调研资料**，不是当前实现的事实源。
 
-- [M7_PRNG.md](M7_PRNG.md) — PRNG 实证：Game.dat 的 static-random 块是预生成表，`random_a/b` 是生成器输出 K1/K2 而非种子；姊妹作 28,936/28,936 字节全等，本作前 1,055 字节全等、之后为汉化补丁改写/损坏，按原字节消费。结论已在 M3 落地。
+- [M7_PRNG.md](M7_PRNG.md) — PRNG 实证：零售 `Game.exe 0x4174a0` 是 Park–Miller MINSTD（含 `> 2_000_000_000` 拒绝采样），`op121 bin=6` 用闭区间取模；`Game.dat` 的 static-random 块只是编辑器生成的 MSVC CRT 元数据，不参与运行时抽取。现行实现、播种策略与测试见文内。
 - [media_delta_compression_standard_feasibility.md](media_delta_compression_standard_feasibility.md) — `WOLFDLT1` 标准包实测：严格无损档把 `media.pak` 从 100.77 MB 降到 82.95 MB（-17.69%，像素 0 差异）；含 JPEG Q90 档 79.11 MB（-21.50%，有非零误差）。运行时/打包/ mod 风险与 opt-in 路径见文内。
 - 6 份 GPT 深度调研报告与前置问题组在 [gpt-reports/](gpt-reports)，其中若干条已被本作数据实测推翻，**采信/推翻清单见 [../HANDOFF_M0.md](../HANDOFF_M0.md) §7**。
 

@@ -375,8 +375,8 @@ fn title_new_game_reaches_sample_map_a_and_records_initial_state() {
 
     // 初始节奏（与 m3_map_events / m6 实测一致）：第 1 天 周一 19:30。
     // 初始金钱与妹妹位置（v14）都含随机抽样（事件脚本用 121 的 0x6000）。
-    // 本作固定随机表让首称号抽到「熊头」并扣 10000；低薪职业余额被 CE242 clamp 到
-    // 0 后，pc300 再加 10000 伙食费，所以可见余额落在 10000。职业 roll 本身由
+    // 固定本地种子下首称号会抽到当前分支；低薪职业余额可能被 CE242 clamp 到
+    // 0，再由 pc300 追加 10000 伙食费。职业 roll 本身由
     // m27_opening_choice_cancel 单独验证，不能只看 HUD 余额。
     assert_eq!(var(&game, 99), 1, "初始同居天数 v99=1");
     assert_eq!(var(&game, 6), 0, "初始星期 v6=0 (周一)");

@@ -1999,14 +1999,13 @@ fn run_list(root: &Path, filter: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Installs the shipped `Game.dat` random table into a bare VM.
+/// Installs the retail Park–Miller source into a bare VM.
 ///
 /// `Game::new` does this for capture/play (see docs/research/M7_PRNG.md); `run` and
 /// `run --map` build a `Vm` directly, and without this they would draw from the
-/// synthetic editor-style table instead of the retail stream. The two leading u32
-/// words are generator outputs, not seeds, so only the table itself reproduces the
-/// game's draws. Missing or malformed `Game.dat` leaves the VM's deterministic
-/// fallback in place.
+/// default seed instead of the game's stable seed. `random_a` is used only as a
+/// deterministic local seed; the trailing static-random block is edit-time
+/// metadata. Missing or malformed `Game.dat` leaves the VM's fallback in place.
 fn install_retail_rng(vm: &mut Vm, root: &Path, basic: &Path) {
     let parsed = read(&basic.join("Game.dat"))
         .or_else(|| read(&root.join("Game.dat")))
