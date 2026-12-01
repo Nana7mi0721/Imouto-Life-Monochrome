@@ -3198,3 +3198,8 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `System.sav`。TUI `--profile verify` 为 `checked=22 missing=14
   failed=0 hashed=29`（missing 均为未构建的 slim/CLI/playable）。
   未创建/推送 `v*` tag 或 Release，等待用户实机验收。
+  临时下载清理：删除 `work/out/ios-actions`、`work/out/android-engine-check`
+  与 `work/out/apkcheck-media.pak` 共约 1.38 GB，保留三端成品与
+  `work/out/godot-template/.../ios/ios.zip`。清理后 `du -sh .` 为 14G
+  （work 1.8G / work/Data 183M / work/out 1.6G / target 12G）；未执行
+  里程碑级 target 清理，以保留本轮构建缓存供实机复测。
