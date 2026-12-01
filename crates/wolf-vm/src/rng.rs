@@ -350,16 +350,16 @@ mod tests {
     fn extreme_bounds_do_not_overflow() {
         let mut rng = WolfRng::new();
         for _ in 0..100 {
-            let value = rng.range(i32::MIN, i32::MAX);
-            assert!(value >= i32::MIN && value <= i32::MAX);
+            let _ = rng.range(i32::MIN, i32::MAX);
         }
+        assert_eq!(rng.draws(), 100);
         assert_eq!(rng.range(i32::MIN, i32::MIN), i32::MIN);
         assert_eq!(rng.range(i32::MAX, i32::MAX), i32::MAX);
     }
 
     #[test]
     fn from_game_uses_seed_a_not_table_entries() {
-        let mut rng = WolfRng::from_game(1, 2, vec![0, 64, 127]);
+        let mut rng = WolfRng::from_game_with_live(1, 2, vec![0, 64, 127], false);
         assert_eq!(rng.table_len(), 3);
         assert_eq!(rng.state(), 1);
         assert_eq!(rng.next_raw(), 16_807);
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn an_empty_game_table_falls_back_to_seed_a() {
-        let mut rng = WolfRng::from_game(22_507, 0, Vec::new());
+        let mut rng = WolfRng::from_game_with_live(22_507, 0, Vec::new(), false);
         assert_eq!(rng.table_len(), super::SYNTHETIC_TABLE_LEN);
         assert_eq!(rng.state(), 22_507);
         assert_eq!(rng.next_raw(), 378_275_149);

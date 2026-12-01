@@ -3156,3 +3156,18 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `cargo fmt --check`、`git diff --check` 通过。修复报告见
   `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`。
   未重打包，未创建/推送 tag 或 Release。
+
+* **2026-12-01 `c87462a2` RNG 验收报告 CI 收口**：
+  核实报告 P0/P1/P2 全部成立：`bytes.rs` 的 `#[cfg(test)] mod tests` 位于生产
+  辅助函数之前导致 `items-after-test-module`；根 `Cargo.toml` 的
+  `workspace.package authors` 无继承；4 个确定性 RNG 测试有 5 处直接调用
+  `from_game`，在 `WOLF_LIVE_RNG=1` 下失败。已将测试模块移到 `bytes.rs` 末尾，
+  删除 `authors`，并把 5 处测试调用改为 `from_game_with_live(..., false)`。
+  另修复 Clippy 发现的 `extreme_bounds_do_not_overflow` 恒真范围断言。
+  验证：`cargo clippy --workspace --all-targets -- -D warnings` exit 0；
+  `WOLF_LIVE_RNG=1 cargo test -q -p wolf-vm` 与默认环境均为
+  lib 139 + integration 5/3/12 全绿；不存在数据根时
+  `cargo test -q --workspace` 全绿；`cargo fmt --check`、`git diff --check`
+  通过。修复报告见
+  `docs/reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md`。
+  未重打包，未创建/推送 tag 或 Release。

@@ -7,6 +7,11 @@
 ## [未发布]
 
 ### 修复（Fixed）
+- **`c87462a2` RNG 验收 CI 收口**：把 `bytes.rs` 测试模块移到生产辅助函数之后，
+  删除根 workspace 未使用的 `authors`，并将 5 处确定性 RNG 测试改用
+  `from_game_with_live(..., false)`，避免 `WOLF_LIVE_RNG=1` 环境偶发失败。
+  同时修复测试中的恒真范围断言；`cargo clippy --workspace --all-targets
+  -- -D warnings` 已通过。
 - **零售 PRNG 对齐（RNG 审计）**：`WolfRng` 由 `Game.dat` 的 7-bit
   static-randoms 表改为 Park–Miller MINSTD + `2_000_000_000` 拒绝采样，
   `op121 bin=6` 使用闭区间取模且零宽也推进。补黄金序列、拒绝采样、大跨度

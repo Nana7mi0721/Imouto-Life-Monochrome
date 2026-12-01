@@ -212,7 +212,7 @@ fn full_i32_range_is_exact_and_does_not_overflow() {
 #[test]
 fn from_game_uses_seed_a_and_keeps_only_table_metadata() {
     let table = vec![0, 64, 127, 255];
-    let mut game = WolfRng::from_game(GOLDEN_SEED, 999, table.clone());
+    let mut game = WolfRng::from_game_with_live(GOLDEN_SEED, 999, table.clone(), false);
     let mut direct = WolfRng::from_seed(GOLDEN_SEED);
     assert_eq!(game.state(), direct.state());
     assert_eq!(game.table_len(), table.len());
@@ -222,7 +222,7 @@ fn from_game_uses_seed_a_and_keeps_only_table_metadata() {
 
     // Neither seed_b nor the table contents may enter the deterministic stream.
     let mut same_seed_other_table =
-        WolfRng::from_game(GOLDEN_SEED, 123_456, vec![255, 254, 253, 252]);
+        WolfRng::from_game_with_live(GOLDEN_SEED, 123_456, vec![255, 254, 253, 252], false);
     let mut expected = WolfRng::from_seed(GOLDEN_SEED);
     for _ in 0..64 {
         assert_eq!(same_seed_other_table.next_raw(), expected.next_raw());
@@ -232,7 +232,7 @@ fn from_game_uses_seed_a_and_keeps_only_table_metadata() {
 
 #[test]
 fn from_game_empty_table_falls_back_to_synthetic_metadata() {
-    let mut empty = WolfRng::from_game(22_507, 0, Vec::new());
+    let mut empty = WolfRng::from_game_with_live(22_507, 0, Vec::new(), false);
     let mut direct = WolfRng::from_seed(22_507);
     assert_eq!(empty.table_len(), SYNTHETIC_TABLE_LEN);
     assert_eq!(empty.state(), direct.state());

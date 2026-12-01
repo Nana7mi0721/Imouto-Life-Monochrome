@@ -478,25 +478,6 @@ fn is_gbk_trail(byte: u8) -> bool {
     (0x40..=0x7E).contains(&byte) || (0x80..=0xFE).contains(&byte)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_odd_a1_before_ascii_preserves_gbk_punctuation_boundaries() {
-        let raw = b"\xa1\xa3\xa1\xad\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1\xa1 20000\x83\xd2";
-        let fixed = strip_odd_a1_before_ascii(raw).expect("odd A1 run should be repaired");
-        assert_eq!(
-            fixed,
-            b"\xa1\xa3\xa1\xad\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1 20000\x83\xd2"
-        );
-        let (text, bad) = crate::gbk::decode(&fixed);
-        assert!(!bad, "repaired payload must be strict GBK");
-        assert!(text.starts_with("。…哑铃"), "got {text:?}");
-        assert!(text.contains("20000円"), "got {text:?}");
-    }
-}
-
 /// Count CP932 kanji/kana double-byte pairs: lead 0x81..=0x9F or 0xE0..=0xEA
 /// with a valid CP932 trail. Genuine Japanese text has these; GBK Chinese uses
 /// the B0..=0xF7 leads instead, so a positive count is a CP932 fingerprint.
@@ -665,4 +646,23 @@ fn score_chars(text: &str) -> i32 {
         }
     }
     score
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_odd_a1_before_ascii_preserves_gbk_punctuation_boundaries() {
+        let raw = b"\xa1\xa3\xa1\xad\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1\xa1 20000\x83\xd2";
+        let fixed = strip_odd_a1_before_ascii(raw).expect("odd A1 run should be repaired");
+        assert_eq!(
+            fixed,
+            b"\xa1\xa3\xa1\xad\xd1\xc6\xc1\xe5\xa1\xa1\xa1\xa1\xa1\xa1 20000\x83\xd2"
+        );
+        let (text, bad) = crate::gbk::decode(&fixed);
+        assert!(!bad, "repaired payload must be strict GBK");
+        assert!(text.starts_with("。…哑铃"), "got {text:?}");
+        assert!(text.contains("20000円"), "got {text:?}");
+    }
 }

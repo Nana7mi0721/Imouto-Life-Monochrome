@@ -263,6 +263,19 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-01）
 
+* **2026-12-01 `c87462a2` RNG 验收 CI 收口（未重打包）**：
+  `bytes.rs` 测试模块已移到文件末尾，修复
+  `items-after-test-module`；删除根 `Cargo.toml` 未使用的 `authors`；
+  5 处确定性 RNG 测试改为 `from_game_with_live(..., false)`，不再受
+  `WOLF_LIVE_RNG=1` 影响。另修复 `extreme_bounds_do_not_overflow` 的
+  恒真范围断言。验证：
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `WOLF_LIVE_RNG=1` 与默认环境 `cargo test -q -p wolf-vm` 均为
+  lib 139 + integration 5/3/12；不存在数据根时 workspace 全绿；
+  `cargo fmt --check`、`git diff --check` 通过。未重打包；
+  无 `v*` tag/Release。详见
+  `docs/reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md`。
+
 * **2026-12-01 零售 PRNG 对齐（未重打包）**：
   `crates/wolf-vm/src/rng.rs` 已改为 Park–Miller MINSTD
   （`seed * 16807 % 2_147_483_647`，`> 2_000_000_000` 拒绝重抽），
