@@ -263,7 +263,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-02）
 
-* **2026-12-02 横屏传感器整改与 0.1.3 三端重打（本地待验收）**：
+* **2026-12-02 横屏传感器整改与 0.1.3 pre-release（已发布，待真机验收）**：
   工单基线 `bee519fe` 已过时；`8f162ec` 早已移除固定的
   `stretch/aspect` 与 `handheld/orientation=0`，真正缺口是没有显式设置
   `orientation=4`。提交 `d122fb5` 在 `godot/project.godot:31` 启用
@@ -282,8 +282,10 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   iOS 工作流已改为按模板脚本哈希缓存 aggressive 定制模板；缓存未命中时
   会校验并复用上一轮成功 artifact。
   `cargo fmt`、Clippy、Godot smoke 与 TUI `failed=0` 通过；完整
-  workspace 测试仍有已知 `SaveData01` 夹具漂移 target。无 `v*`
-  tag/Release，等待用户真机验收。详见
+  workspace 测试仍有已知 `SaveData01` 夹具漂移 target。pre-release
+  `v0.1.3`（Release ID `466378645`，6 个资产）已发布，
+  tag 指向 `c6335b8`；`v0.1.2` 仍为 latest 正式版。等待用户真机验收。
+  详见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`
   与 `docs/release/PACKAGING.md` §8.18。
 

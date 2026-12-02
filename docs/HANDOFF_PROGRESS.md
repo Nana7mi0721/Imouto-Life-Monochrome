@@ -3206,7 +3206,7 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   （work 1.8G / work/Data 183M / work/out 1.6G / target 12G）；未执行
   里程碑级 target 清理，以保留本轮构建缓存供实机复测。
 
-* **2026-12-02 横屏传感器整改与 0.1.3 三端重打（本地待验收）**：
+* **2026-12-02 横屏传感器整改与 0.1.3 pre-release（已发布，待真机验收）**：
   核实 `sensor_landscape_investigation_and_workorder_report.md` 后确认工单
   基线 `bee519fe` 已过时：`8f162ec` 已删除固定 `stretch/aspect` 与
   `handheld/orientation=0`，实际缺口是未显式设置传感器横屏。提交
@@ -3232,7 +3232,10 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   SHA-256 缓存模板；缓存未命中时校验并复用上一轮成功 artifact，命中后
   写入缓存，跳过重编。当前这次运行仍是无缓存的全量构建。
   TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`。
-  未创建/推送 `v*` tag 或 Release。详见
+  已发布 GitHub pre-release `v0.1.3`（Release ID `466378645`，tag
+  `c6335b8`，6 个资产），远端大小与 SHA-256 全部复核，
+  `SHA256SUMS.txt` 公共下载内容一致；`v0.1.2` 仍为 latest 正式版。
+  详见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。
   清理 `work/out/ios-download`、`work/out/godot-src-check` 与
   `work/out/windows-smoke` 共约 777 MB；清理后 `du -sh .` 为 14G

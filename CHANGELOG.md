@@ -83,9 +83,19 @@
   本机升级到 Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 /
   rustup 1.29.3 / NSIS 3.13，Android `versionCode` 升至 6。
 
-## [0.1.3] - 待验收（本地构建 2026-12-02）
+## [0.1.3] - 2026-12-02（Pre-release，待真机验收）
 
-### 本地候选（未发布）
+### 发布（Pre-release）
+- **GitHub pre-release `v0.1.3`**：Release ID `466378645`，tag 指向
+  `c6335b8`，共 6 个资产（Windows 标准 ZIP/NSIS、Android arm64 APK、
+  iOS engine-only/full 无签名 IPA、`SHA256SUMS.txt`）。
+  发布地址：
+  https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3 。
+  远端各资产大小与 SHA-256 已逐项复核；公共
+  `SHA256SUMS.txt` 下载内容与本地一致。因标记为 pre-release，
+  `v0.1.2` 仍为 latest 正式版。
+
+### 发布包（Pre-release）
 - **Android 0.1.3**：从当前审计整改后的 master 重打 arm64-v8a 本地候选
   APK，`versionName=0.1.3`、`versionCode=8`。候选 APK 为 107,981,129 B，
   SHA-256
@@ -94,7 +104,8 @@
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）
   与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,271,696 B /
   `4c4ee6a3a11cc4e4e3a1f4567da7ff9c570ae92b648e51d99b759884a3dfd40a`。
-  本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
+  本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，APK 已随
+  `v0.1.3` pre-release 上传。
   APK 的 `screenOrientation=11`（Godot 传感器横屏的 Android
   `userLandscape` 映射）。
   新证书 SHA-256 为 `568b54bb...`，v2/v3、zipalign 与
@@ -122,7 +133,8 @@
   `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c`。
   `Info.plist` 为 0.1.3 / build 7，iPhone/iPad 均含左右横屏且无竖屏，
   `Data/Save` 仅 `System.sav`，媒体、字体、arm64 可执行权限与 ZIP CRC
-  校验通过。尚无 tag/Release，也未做 iOS 真机或模拟器启动验收。
+  校验通过。已随 `v0.1.3` pre-release 上传，尚未做 iOS 真机或模拟器
+  启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。

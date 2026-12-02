@@ -1269,7 +1269,7 @@ Android 包内 `assets/android_data/media.pak.blob.cfb` 为
 tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，
 需要用户自行重签后真机验证。
 
-### 8.18 横屏传感器整改后的 0.1.3 三端标准包（2026-12-02，未发布）
+### 8.18 横屏传感器整改后的 0.1.3 三端标准包（2026-12-02，pre-release 已发布）
 
 本节取代 §8.17 作为当前 0.1.3 本地验收基线。代码提交 `d122fb5`
 （`fix(godot): enable sensor landscape on mobile`）；Android
@@ -1338,7 +1338,11 @@ Actions cache；缓存未命中时先校验并复用上一轮成功 artifact，�
 命中时跳过 aggressive 模板编译，仅重建 GDExtension 与游戏导出。当前 run
 `46850229447` 发生在缓存合入前，仍为全量构建。
 
-**发布状态**：仅构建本地包与 Actions artifact；未创建或推送 `v0.1.3`
-tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，
-需要用户自行重签后真机验证。
+**发布状态**：已发布 GitHub pre-release `v0.1.3`，Release ID
+`466378645`，tag 指向 `c6335b8`，共 6 个资产（五个标准包 +
+`SHA256SUMS.txt`）。发布地址：
+https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3 。
+每个资产的远端大小与 SHA-256 已逐项匹配本地结果，公共
+`SHA256SUMS.txt` 下载内容一致。因标记为 pre-release，`v0.1.2` 仍为
+latest 正式版。iOS 仍为无签名 IPA，需要用户自行重签后真机验证。
 

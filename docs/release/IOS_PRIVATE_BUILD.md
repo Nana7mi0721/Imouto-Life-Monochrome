@@ -358,7 +358,7 @@ engine-only artifact ZIP 的 SHA-256 为
 tag，未创建/编辑 GitHub Release，未上传任何发布资产。IPA 仍为无签名
 包，需要用户自行重签后真机验证。
 
-## 14. 0.1.3 build 7 与横屏传感器配置（2026-12-02，未上传）
+## 14. 0.1.3 build 7 与横屏传感器配置（2026-12-02，pre-release 已发布）
 
 本节取代 §13 作为当前 iOS 0.1.3 本地验收基线。GitHub Actions
 `iOS Unsigned IPA` run `46850229447`（提交 `d122fb5`）完成 aggressive
@@ -386,6 +386,6 @@ Actions cache 复用 `ios.zip`；缓存未命中时先校验并复用上一轮�
 artifact，再写入缓存。仅因 workflow 文件变更触发的自动构建已移除。
 本轮 run 发生在该改动之前，因此仍执行了一次全量模板构建。
 
-本轮未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传任何
-发布资产。IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与
-触控命中。
+engine-only 与 full IPA 已随 GitHub pre-release `v0.1.3`
+（Release ID `466378645`，tag `c6335b8`）上传，远端 SHA-256 与本地一致。
+IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与触控命中。

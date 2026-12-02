@@ -89,4 +89,6 @@ TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`，
 标题菜单、主界面按钮与存档槽的触控命中与画面一致。系统“方向锁定”需关闭，
 否则 Android 的 `userLandscape` 会遵循用户锁定。
 
-未创建或推送 `v*` tag，未创建/编辑 GitHub Release，未上传发布资产。
+已发布 GitHub pre-release `v0.1.3`（Release ID `466378645`，tag
+`c6335b8`，6 个资产）；远端大小与 SHA-256 已逐项复核，公共
+`SHA256SUMS.txt` 与本地一致。`v0.1.2` 仍为 latest 正式版。
