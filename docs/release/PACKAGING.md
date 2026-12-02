@@ -1269,3 +1269,75 @@ Android 包内 `assets/android_data/media.pak.blob.cfb` 为
 tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，
 需要用户自行重签后真机验证。
 
+### 8.18 横屏传感器整改后的 0.1.3 三端标准包（2026-12-02，未发布）
+
+本节取代 §8.17 作为当前 0.1.3 本地验收基线。代码提交 `d122fb5`
+（`fix(godot): enable sensor landscape on mobile`）；Android
+`versionCode=8`、iOS build `7`，版本名均为 `0.1.3`。
+
+`godot/project.godot` 现显式设置
+`window/handheld/orientation=4`；Android/iOS 打包预检要求该行逐字存在，
+Godot smoke 同步校验 ProjectSettings。三端继续使用 aggressive 定制模板
+与同一份 manifest 剪枝 `standard-delta` 媒体源，最终 `media.pak` 为
+82,949,312 B / SHA-256
+`8761e6059ba25e1119386913e809829b7a518b8e268d9cc9d89ede4cd8587e57`。
+
+| 平台 | 定制模板 | 字节数 | SHA-256 |
+|---|---|---:|---|
+| Windows | `godot_windows_template_release_x86_64.exe` | 52,120,576 | `1aaad3f70f4e65b1017ef8ed9d1801209c6a09168a53dcae9761cd097793731e` |
+| Android | `android_release.apk` | 21,775,866 | `82120c5bb24031510476b873b76fb105f96c6f6cb6e2a5bd884831cde322566d` |
+| iOS | `ios.zip`（CI run `46850229447`） | 245,850,988 | `12f993260944174118e49cd3866429ac73b8e2dc684392b508ddbc68ed47b8b6` |
+
+iOS custom-template artifact ZIP 为 241,947,258 B /
+`0e439a79e2657cbcca7a1def735b14d58f2d021049657cd757bc2d46bf95dfa1`；
+engine-only artifact ZIP 为 26,470,781 B /
+`babc60110e68a63483899e57e2b1cbe7f6c118d721d41a75334ce723a7151947`。
+
+**最终产物**
+
+| 文件 | 字节数 | SHA-256 |
+|---|---:|---|
+| `work/out/dist/godot/0.1.3/Imouto Life.exe` | 52,488,704 | `9c01d8a42bb19cbd0a45fdeb92bbd4c21c8a2043095a825688f56a5f99226640` |
+| `work/out/dist/godot/0.1.3/bin/wolf_gdext.dll` | 2,448,384 | `955eff78696ca9dd25466fd771e6b2bcf756ab36cc72309a0fc12db5d36d358c` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,513,534 | `a0b64eaa19f0537da17d4680eaf7d7f0bb0850d75a3c2cb1fdf2c17a79642409` |
+| `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,319,622 | `b1ec92fa9b222331e99970ed9e4aa31c9d4584946cce0f5d5a036940d2ba397f` |
+| `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `46890eddfe4a219c12e93853e539dee56944d69e98ea1ecceab67c084d153d5c` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,844 | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,784 | `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c` |
+
+**验证**
+
+- Windows 成品 `--headless --quit-after 180` 返回 0，日志为
+  `Godot Engine v4.7.2.stable.custom_build`、`[build v0.1.3]`；
+  ZIP CRC 通过，便携 ZIP 28 个 entry。
+- Android `aapt2 dump badging` 为
+  `versionCode=8` / `versionName=0.1.3` / arm64-v8a；
+  `aapt2 dump xmltree` 的 `screenOrientation=11`。Godot 4.7 的
+  `DisplayServer.SCREEN_SENSOR_LANDSCAPE` 在 Android 端映射为
+  `ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE`（11），不是旧式
+  单向 `landscape`（0）；自动旋转开启时支持左右横屏。`apksigner`
+  v2/v3、证书 SHA-256
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`、
+  `zipalign -c -P 16 -v 4`、`verify-apk --require-so` 均通过；
+  APK 内 `media.pak.blob.cfb` 哈希与三端一致。
+- iOS full IPA 的 `Info.plist` 为 0.1.3 / build 7，Bundle ID
+  `com.inusuku.imoutolife`，最低 iOS 15.0；iPhone 与 iPad 的
+  `UISupportedInterfaceOrientations` 均为
+  `LandscapeLeft` + `LandscapeRight`，无 portrait；`Data/Save` 仅
+  `System.sav`，Noto 字体存在，`Data/media.pak` 哈希一致；主可执行文件
+  为 arm64 Mach-O、权限 `0755`，IPA ZIP CRC 通过；两行
+  `SHA256SUMS.txt` 均已复核。
+- `tools/package_tui.py --profile verify` 为
+  `checked=22 missing=14 failed=0 hashed=29`；missing 均来自未构建的
+  CLI/playable/slim 产物。
+- `cargo fmt --all -- --check`、Clippy、`git diff --check`、脚本语法与
+  Godot smoke 通过；完整 workspace 测试仍有既有存档/UI 夹具漂移。
+
+iOS workflow 已按 `tools/build-godot-template.sh` 的 SHA-256 引入
+Actions cache；缓存命中时跳过 aggressive 模板编译，仅重建 GDExtension
+与游戏导出。当前 run `46850229447` 发生在缓存合入前，仍为全量构建。
+
+**发布状态**：仅构建本地包与 Actions artifact；未创建或推送 `v0.1.3`
+tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，
+需要用户自行重签后真机验证。
+

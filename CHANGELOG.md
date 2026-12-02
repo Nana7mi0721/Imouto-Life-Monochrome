@@ -7,10 +7,17 @@
 ## [未发布]
 
 ### 修复（Fixed）
-- **屏幕方向配置入库**：移除 `godot/project.godot` 中固定的
-  `window/stretch/aspect="keep"` 与 `window/handheld/orientation=0`，
-  由运行时/设备默认值处理显示方向；提交 `8f162ec`。Windows/Android
-  包已包含该配置，iOS 随后在 run `46681273441` 重构建。
+- **横屏传感器跟随（0.1.3 三端重打）**：`godot/project.godot` 显式设置
+  `window/handheld/orientation=4`，`GameView._ready()` 在非 headless
+  移动端再调用 `DisplayServer.screen_set_orientation(SCREEN_SENSOR_LANDSCAPE)`；
+  Android/iOS 打包预检与 Godot smoke 增加精确配置闸门。Android
+  `versionCode=8`、iOS build `7`，三端均使用 aggressive 定制模板与
+  `standard-delta` 媒体包重打。iOS 工作流增加按模板输入哈希的
+  Actions cache，命中时不再重编定制模板。提交 `d122fb5`；验证与哈希见
+  `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。
+- **屏幕方向配置调整**：提交 `8f162ec` 移除 `godot/project.godot` 中固定的
+  `window/stretch/aspect="keep"` 与 `window/handheld/orientation=0`；
+  `d122fb5` 随后按横屏工单显式启用传感器横屏，详见上一条。
 - **`bee519fe` 静态审查收口**：清除 `savegame.rs` 测试注释中的
   `U+000C` 控制字符（原报告误记为尾随空格）；Android 包版本号升至
   `versionCode=7`，iOS build 升至 `6`，版本名仍为 `0.1.3`。修复报告见
@@ -75,44 +82,46 @@
   本机升级到 Python 3.15.2 / Pillow 13.0.0 / Rust 1.100.1 /
   rustup 1.29.3 / NSIS 3.13，Android `versionCode` 升至 6。
 
-## [0.1.3] - 待验收（本地构建 2026-12-01）
+## [0.1.3] - 待验收（本地构建 2026-12-02）
 
 ### 本地候选（未发布）
 - **Android 0.1.3**：从当前审计整改后的 master 重打 arm64-v8a 本地候选
-  APK，`versionName=0.1.3`、`versionCode=7`。候选 APK 为 107,981,129 B，
+  APK，`versionName=0.1.3`、`versionCode=8`。候选 APK 为 107,981,129 B，
   SHA-256
-  `2294a922af5de2d8d59db5e5fdf6401c4b3ef5e8e1c578d0f3ea7e5c4917d862`；
+  `46890eddfe4a219c12e93853e539dee56944d69e98ea1ecceab67c084d153d5c`；
   使用 Godot 4.7.2 aggressive 定制模板（引擎
   `12f6a51ec8bf6f99184531d9bee7f5306d20204b526bfab41cb62d741803fe9d`）
   与 `standard-delta` 媒体包构建。当前 `libwolf_gdext.so` 为 2,271,696 B /
   `4c4ee6a3a11cc4e4e3a1f4567da7ff9c570ae92b648e51d99b759884a3dfd40a`。
   本地输出同时包含 `README_ANDROID.txt` 和 `SHA256SUMS.txt`，尚未上传发布。
+  APK 的 `screenOrientation=11`（Godot 传感器横屏的 Android
+  `userLandscape` 映射）。
   新证书 SHA-256 为 `568b54bb...`，v2/v3、zipalign 与
-  `verify-apk --require-so` 通过。旧 `versionCode=4/5/6` 候选已作废。
+  `verify-apk --require-so` 通过。旧 `versionCode=4/5/6/7` 候选已作废。
 - **Windows 0.1.3**：从当前审计整改后的工作树重打，使用
   `standard-delta` 与 52,120,576 B 的 Godot 4.7.2 aggressive Windows
-  定制模板。便携 ZIP 111,513,450 B / SHA-256
-  `471684a7adb12d7069cca3debcb36340b3cc789d9e895df31b6d441fe5bf9c03`，
-  NSIS 安装包 104,309,094 B / SHA-256
-  `47d354aee96e75940a9124fe55e383757b9ea2d2e58b069cbe9a69d7f60c9254`。
+  定制模板。便携 ZIP 111,513,534 B / SHA-256
+  `a0b64eaa19f0537da17d4680eaf7d7f0bb0850d75a3c2cb1fdf2c17a79642409`，
+  NSIS 安装包 104,319,622 B / SHA-256
+  `b1ec92fa9b222331e99970ed9e4aa31c9d4584946cce0f5d5a036940d2ba397f`。
   `bin/wolf_gdext.dll` 2,448,384 B /
   `955eff78696ca9dd25466fd771e6b2bcf756ab36cc72309a0fc12db5d36d358c`。
   headless 180 帧返回 0，引擎为 `v4.7.2.stable.custom_build`，日志含
   `[build v0.1.3]`。
   首次误用官方模板与未剪枝媒体的整包已作废，不在交付目录保留。
-- **iOS 0.1.3 定制模板与 full IPA**：GitHub Actions run `46681273441`
-  （提交 `8f162ec`）在 macOS 上重出 aggressive 定制模板、GDExtension、
-  Godot 导出与无签名 `xcodebuild`，包含屏幕方向配置。新 `ios.zip`
-  245,850,781 B / SHA-256
-  `a50a094d4a039657ca793419ab8081b44f02336f22517eaeb765366a1b1267ea`。
+- **iOS 0.1.3 定制模板与 full IPA**：GitHub Actions run `46850229447`
+  （提交 `d122fb5`）在 macOS 上重出 aggressive 定制模板、GDExtension、
+  Godot 导出与无签名 `xcodebuild`，包含左右横屏传感器配置。新 `ios.zip`
+  245,850,988 B / SHA-256
+  `12f993260944174118e49cd3866429ac73b8e2dc684392b508ddbc68ed47b8b6`。
   engine-only IPA 随后在 Windows 注入同一份 `standard-delta` Data 与
-  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,556,707 B / SHA-256
-  `64171c9e7ed0d1b38028f2c8fb0d84362f6f7108c551a540754d979dfebd239b`，
-  full IPA 129,732,647 B / SHA-256
-  `36200dbe40c7a0221ce42e2316eb711a28f4c492570a0e415d66675990303a82`。
-  `Info.plist` 为 0.1.3 / build 6，`Data/Save` 仅 `System.sav`，媒体、
-  字体、arm64 可执行权限与 ZIP CRC 校验通过。尚无 tag/Release，也未做
-  iOS 真机或模拟器启动验收。
+  `NotoSansCJKsc-Bold.otf`：engine-only IPA 26,556,844 B / SHA-256
+  `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116`，
+  full IPA 129,732,784 B / SHA-256
+  `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c`。
+  `Info.plist` 为 0.1.3 / build 7，iPhone/iPad 均含左右横屏且无竖屏，
+  `Data/Save` 仅 `System.sav`，媒体、字体、arm64 可执行权限与 ZIP CRC
+  校验通过。尚无 tag/Release，也未做 iOS 真机或模拟器启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。

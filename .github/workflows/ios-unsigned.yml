@@ -2,9 +2,6 @@ name: iOS Unsigned IPA
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/ios-unsigned.yml
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,6 +25,22 @@ jobs:
           VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           test -n "$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Compute iOS template cache key
+        id: ios_template
+        run: |
+          set -euo pipefail
+          TEMPLATE_HASH="$(shasum -a 256 tools/build-godot-template.sh | awk '{print $1}')"
+          echo "key=godot-ios-template-${GODOT_VERSION}-aggressive-${TEMPLATE_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore iOS custom template
+        id: ios_template_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
+          key: ${{ steps.ios_template.outputs.key }}
 
       - name: Install Rust iOS target
         run: |
@@ -74,8 +87,20 @@ jobs:
       - name: Build aggressive iOS export template
         run: |
           set -euo pipefail
-          bash tools/build-godot-template.sh --aggressive --ios
           TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
+          if [ -s "$TEMPLATE_ZIP" ] && [ -f "$TEMPLATE_ZIP.sha256" ]; then
+            EXPECTED="$(awk '{print $1}' "$TEMPLATE_ZIP.sha256")"
+            ACTUAL="$(shasum -a 256 "$TEMPLATE_ZIP" | awk '{print $1}')"
+            if [ "$EXPECTED" = "$ACTUAL" ]; then
+              echo "reusing cached iOS custom template"
+              shasum -a 256 "$TEMPLATE_ZIP"
+              rm -rf work/out/godot-template/src work/out/godot-template/pyenv
+              exit 0
+            fi
+            echo "cached iOS custom template failed its digest; rebuilding"
+            rm -f "$TEMPLATE_ZIP" "$TEMPLATE_ZIP.sha256"
+          fi
+          bash tools/build-godot-template.sh --aggressive --ios
           test -s "$TEMPLATE_ZIP"
           echo "custom iOS template: $TEMPLATE_ZIP"
           shasum -a 256 "$TEMPLATE_ZIP"

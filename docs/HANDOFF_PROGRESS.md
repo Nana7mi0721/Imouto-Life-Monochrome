@@ -3205,3 +3205,35 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `work/out/godot-template/.../ios/ios.zip`。清理后 `du -sh .` 为 14G
   （work 1.8G / work/Data 183M / work/out 1.6G / target 12G）；未执行
   里程碑级 target 清理，以保留本轮构建缓存供实机复测。
+
+* **2026-12-02 横屏传感器整改与 0.1.3 三端重打（本地待验收）**：
+  核实 `sensor_landscape_investigation_and_workorder_report.md` 后确认工单
+  基线 `bee519fe` 已过时：`8f162ec` 已删除固定 `stretch/aspect` 与
+  `handheld/orientation=0`，实际缺口是未显式设置传感器横屏。提交
+  `d122fb5` 在 `godot/project.godot:31` 增加 `orientation=4`，
+  `GameView.gd:687,4038` 增加非 headless 移动端运行时兜底，
+  `package-android.sh:366`、`package-ios.sh:260` 精确校验该行，
+  `smoke.gd:69` 校验 ProjectSettings；Android `versionCode=8`、iOS
+  build `7`。验证：`cargo fmt --check`、Clippy、`git diff --check`、
+  `bash -n tools/*.sh`、`compileall` 与 `smoke-godot.sh` 通过；
+  `cargo test --workspace --no-fail-fast` 仍有 24 个既有存档/UI 夹具
+  漂移 target（本轮未改 Rust）。Windows 使用 52,120,576 B aggressive
+  模板与 `standard-delta`：便携 ZIP 111,513,534 B / `a0b64eaa...`，
+  NSIS 104,319,622 B / `b1ec92fa...`，headless 180 帧 exit 0。
+  Android APK 107,981,129 B / `46890edd...`，`versionCode=8`、
+  `screenOrientation=11`（Godot `SCREEN_SENSOR_LANDSCAPE` →
+  Android `userLandscape`）、新证书 `568b54bb...`、v2/v3、zipalign、
+  `verify-apk --require-so` 与媒体 `8761e605...` 均通过。iOS CI run
+  `46850229447`（`d122fb5`）新模板 `ios.zip` 245,850,988 B /
+  `12f99326...`，engine-only 26,556,844 B / `255784d6...`，full IPA
+  129,732,784 B / `5f5867df...`；build 7，iPhone/iPad 均同时包含
+  `LandscapeLeft`/`LandscapeRight` 且无 portrait，`Data/Save` 仅
+  `System.sav`。iOS workflow 已改为按 `build-godot-template.sh`
+  SHA-256 缓存模板，命中时跳过重编；当前这次运行仍是无缓存的全量构建。
+  TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`。
+  未创建/推送 `v*` tag 或 Release。详见
+  `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。
+  清理 `work/out/ios-download`、`work/out/godot-src-check` 与
+  `work/out/windows-smoke` 共约 777 MB；清理后 `du -sh .` 为 14G
+  （work 1.8G / work/Data 183M / work/out 1.6G / target 12G），
+  保留三端成品与本地 iOS 模板。

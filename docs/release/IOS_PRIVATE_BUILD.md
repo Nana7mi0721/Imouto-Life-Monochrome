@@ -357,3 +357,35 @@ engine-only artifact ZIP 的 SHA-256 为
 本轮仅下载 Actions artifact 并在本地注入，未创建或推送 `v0.1.3`
 tag，未创建/编辑 GitHub Release，未上传任何发布资产。IPA 仍为无签名
 包，需要用户自行重签后真机验证。
+
+## 14. 0.1.3 build 7 与横屏传感器配置（2026-12-02，未上传）
+
+本节取代 §13 作为当前 iOS 0.1.3 本地验收基线。GitHub Actions
+`iOS Unsigned IPA` run `46850229447`（提交 `d122fb5`）完成 aggressive
+定制模板、GDExtension、Godot 导出与无签名 `xcodebuild`。
+
+| 产物 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `ios.zip` | 245,850,988 B | `12f993260944174118e49cd3866429ac73b8e2dc684392b508ddbc68ed47b8b6` |
+| template artifact ZIP | 241,947,258 B | `0e439a79e2657cbcca7a1def735b14d58f2d021049657cd757bc2d46bf95dfa1` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,844 B | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
+| engine artifact ZIP | 26,470,781 B | `babc60110e68a63483899e57e2b1cbe7f6c118d721d41a75334ce723a7151947` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,784 B | `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c` |
+
+`Info.plist` 为 0.1.3 / build 7，Bundle ID
+`com.inusuku.imoutolife`，最低 iOS 15.0；iPhone 与 iPad 的方向列表均为
+`UIInterfaceOrientationLandscapeLeft` +
+`UIInterfaceOrientationLandscapeRight`，不含 portrait。注入使用 Windows
+标准包同一份 `standard-delta` Data 与 `NotoSansCJKsc-Bold.otf`；
+`Data/media.pak` 为 82,949,312 B / `8761e605...`，`Data/Save` 仅
+`System.sav`，主可执行文件为 arm64、权限 `0755`，IPA CRC 与两行
+`SHA256SUMS.txt` 通过。
+
+工作流已改为按 `tools/build-godot-template.sh` 的 SHA-256 使用
+Actions cache 复用 `ios.zip`，并移除仅因 workflow 文件变更触发的自动
+构建；缓存命中时不再重复编译定制模板。本轮 run 发生在该改动之前，
+因此仍执行了一次全量模板构建。
+
+本轮未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传任何
+发布资产。IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与
+触控命中。

@@ -261,7 +261,30 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-01）
+### 11.1 当前状态（2026-12-02）
+
+* **2026-12-02 横屏传感器整改与 0.1.3 三端重打（本地待验收）**：
+  工单基线 `bee519fe` 已过时；`8f162ec` 早已移除固定的
+  `stretch/aspect` 与 `handheld/orientation=0`，真正缺口是没有显式设置
+  `orientation=4`。提交 `d122fb5` 在 `godot/project.godot:31` 启用
+  `SCREEN_SENSOR_LANDSCAPE`，`GameView.gd:687,4038` 在非 headless 移动端
+  补运行时设置，`package-android.sh` / `package-ios.sh` 与
+  `godot/tests/smoke.gd` 增加配置闸门。Android `versionCode=8`、iOS
+  build `7`，三端均用 aggressive 定制模板与同一份
+  `standard-delta` 媒体包重打；媒体仍为 82,949,312 B /
+  `8761e605...`。Windows 便携 ZIP 111,513,534 B / `a0b64eaa...`，
+  NSIS 104,319,622 B / `b1ec92fa...`；Android APK 107,981,129 B /
+  `46890edd...`，`screenOrientation=11`（Godot 对
+  `SCREEN_SENSOR_LANDSCAPE` 的 Android `userLandscape` 映射），
+  新证书 `568b54bb...`、v2/v3 与 zipalign 通过；iOS CI run
+  `46850229447` 产出 build 7 full IPA 129,732,784 B /
+  `5f5867df...`，iPhone/iPad 均同时含左右横屏、无竖屏项。
+  iOS 工作流已改为按模板脚本哈希缓存 aggressive 定制模板。
+  `cargo fmt`、Clippy、Godot smoke 与 TUI `failed=0` 通过；完整
+  workspace 测试仍有已知 `SaveData01` 夹具漂移 target。无 `v*`
+  tag/Release，等待用户真机验收。详见
+  `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`
+  与 `docs/release/PACKAGING.md` §8.18。
 
 * **2026-12-01 `bee519fe` 静态审查收口与三端标准发布包（本地待验收）**：
   原报告唯一 P3 实际是 `savegame.rs` 测试注释中的 `U+000C` 控制字符，
