@@ -368,7 +368,7 @@ tag，未创建/编辑 GitHub Release，未上传任何发布资产。IPA 仍为
 | --- | ---: | --- |
 | `ios.zip` | 245,850,988 B | `12f993260944174118e49cd3866429ac73b8e2dc684392b508ddbc68ed47b8b6` |
 | template artifact ZIP | 241,947,258 B | `0e439a79e2657cbcca7a1def735b14d58f2d021049657cd757bc2d46bf95dfa1` |
-| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,844 B | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
+| `ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa`（仅本地/CI artifact） | 26,556,844 B | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
 | engine artifact ZIP | 26,470,781 B | `babc60110e68a63483899e57e2b1cbe7f6c118d721d41a75334ce723a7151947` |
 | `ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,784 B | `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c` |
 
@@ -386,6 +386,7 @@ Actions cache 复用 `ios.zip`；缓存未命中时先校验并复用上一轮�
 artifact，再写入缓存。仅因 workflow 文件变更触发的自动构建已移除。
 本轮 run 发生在该改动之前，因此仍执行了一次全量模板构建。
 
-engine-only 与 full IPA 已随 GitHub pre-release `v0.1.3`
-（Release ID `466378645`，tag `c6335b8`）上传，远端 SHA-256 与本地一致。
+full IPA 已随 GitHub pre-release `v0.1.3`（Release ID `466378645`，
+tag `c6335b8`）上传，远端 SHA-256 与本地一致。engine-only IPA 已从
+Release 撤下，后续仅作为本地/CI 注入中间产物，不再上传为发布资产。
 IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与触控命中。

@@ -87,8 +87,8 @@
 
 ### 发布（Pre-release）
 - **GitHub pre-release `v0.1.3`**：Release ID `466378645`，tag 指向
-  `c6335b8`，共 6 个资产（Windows 标准 ZIP/NSIS、Android arm64 APK、
-  iOS engine-only/full 无签名 IPA、`SHA256SUMS.txt`）。
+  `c6335b8`，共 5 个资产（Windows 标准 ZIP/NSIS、Android arm64 APK、
+  iOS full 无签名 IPA、`SHA256SUMS.txt`）。
   发布地址：
   https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3 。
   远端各资产大小与 SHA-256 已逐项复核；公共
@@ -133,8 +133,8 @@
   `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c`。
   `Info.plist` 为 0.1.3 / build 7，iPhone/iPad 均含左右横屏且无竖屏，
   `Data/Save` 仅 `System.sav`，媒体、字体、arm64 可执行权限与 ZIP CRC
-  校验通过。已随 `v0.1.3` pre-release 上传，尚未做 iOS 真机或模拟器
-  启动验收。
+  校验通过。full IPA 已随 `v0.1.3` pre-release 上传；engine-only IPA
+  仅保留本地，不作为发布资产。尚未做 iOS 真机或模拟器启动验收。
 - **Android 签名迁移**：0.1.2 及更早版本的 release keystore 已丢失，0.1.3
   起启用新证书。证书 DN 不变，SHA-256 为
   `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`。

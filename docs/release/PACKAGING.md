@@ -1302,7 +1302,7 @@ engine-only artifact ZIP 为 26,470,781 B /
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64.zip` | 111,513,534 | `a0b64eaa19f0537da17d4680eaf7d7f0bb0850d75a3c2cb1fdf2c17a79642409` |
 | `work/out/dist/godot/ImoutoLife-0.1.3-windows-amd64-setup.exe` | 104,319,622 | `b1ec92fa9b222331e99970ed9e4aa31c9d4584946cce0f5d5a036940d2ba397f` |
 | `work/out/dist/android/0.1.3/ImoutoLife-0.1.3-android-arm64.apk` | 107,981,129 | `46890eddfe4a219c12e93853e539dee56944d69e98ea1ecceab67c084d153d5c` |
-| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa` | 26,556,844 | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
+| `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa`（仅本地） | 26,556,844 | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
 | `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa` | 129,732,784 | `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c` |
 
 **验证**
@@ -1339,10 +1339,13 @@ Actions cache；缓存未命中时先校验并复用上一轮成功 artifact，�
 `46850229447` 发生在缓存合入前，仍为全量构建。
 
 **发布状态**：已发布 GitHub pre-release `v0.1.3`，Release ID
-`466378645`，tag 指向 `c6335b8`，共 6 个资产（五个标准包 +
-`SHA256SUMS.txt`）。发布地址：
+`466378645`，tag 指向 `c6335b8`，共 5 个资产（四个平台包 +
+`SHA256SUMS.txt`）。iOS engine-only IPA 已从 Release 撤下，后续也不再
+作为发布资产上传；Actions artifact 仍仅用于本地注入 Data。发布地址：
 https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3 。
 每个资产的远端大小与 SHA-256 已逐项匹配本地结果，公共
-`SHA256SUMS.txt` 下载内容一致。因标记为 pre-release，`v0.1.2` 仍为
-latest 正式版。iOS 仍为无签名 IPA，需要用户自行重签后真机验证。
+`SHA256SUMS.txt`（415 B / SHA-256
+`b60f0e1068b8203c426a1678e31e86c47009692648266d48790a96cd38d0dfd8`）
+下载内容一致。因标记为 pre-release，`v0.1.2` 仍为 latest 正式版。
+iOS 仍为无签名 IPA，需要用户自行重签后真机验证。
 

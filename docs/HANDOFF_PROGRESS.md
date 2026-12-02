@@ -3233,7 +3233,8 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   写入缓存，跳过重编。当前这次运行仍是无缓存的全量构建。
   TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`。
   已发布 GitHub pre-release `v0.1.3`（Release ID `466378645`，tag
-  `c6335b8`，6 个资产），远端大小与 SHA-256 全部复核，
+  `c6335b8`，5 个资产；engine-only IPA 已撤下且不再发布），
+  远端大小与 SHA-256 全部复核，
   `SHA256SUMS.txt` 公共下载内容一致；`v0.1.2` 仍为 latest 正式版。
   详见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。

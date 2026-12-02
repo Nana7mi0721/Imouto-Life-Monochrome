@@ -74,7 +74,7 @@ DisplayServer.SCREEN_SENSOR_LANDSCAPE
 | Windows 便携 ZIP | 111,513,534 | `a0b64eaa19f0537da17d4680eaf7d7f0bb0850d75a3c2cb1fdf2c17a79642409` |
 | Windows NSIS | 104,319,622 | `b1ec92fa9b222331e99970ed9e4aa31c9d4584946cce0f5d5a036940d2ba397f` |
 | Android APK | 107,981,129 | `46890eddfe4a219c12e93853e539dee56944d69e98ea1ecceab67c084d153d5c` |
-| iOS engine-only IPA | 26,556,844 | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
+| iOS engine-only IPA（仅本地） | 26,556,844 | `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116` |
 | iOS full IPA | 129,732,784 | `5f5867dfbbd2dd877be4438d2ffa3e6f3976b95d289437ccf8d8e49be1bb2d6c` |
 
 三端均使用 aggressive 定制模板；Windows/Android 在本地生成，iOS 在
@@ -90,5 +90,6 @@ TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`，
 否则 Android 的 `userLandscape` 会遵循用户锁定。
 
 已发布 GitHub pre-release `v0.1.3`（Release ID `466378645`，tag
-`c6335b8`，6 个资产）；远端大小与 SHA-256 已逐项复核，公共
-`SHA256SUMS.txt` 与本地一致。`v0.1.2` 仍为 latest 正式版。
+`c6335b8`，5 个资产）；engine-only IPA 已撤下且后续不再作为发布资产。
+远端大小与 SHA-256 已逐项复核，公共 `SHA256SUMS.txt` 与本地一致。
+`v0.1.2` 仍为 latest 正式版。

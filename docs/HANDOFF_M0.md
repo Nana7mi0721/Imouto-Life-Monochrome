@@ -283,7 +283,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   会校验并复用上一轮成功 artifact。
   `cargo fmt`、Clippy、Godot smoke 与 TUI `failed=0` 通过；完整
   workspace 测试仍有已知 `SaveData01` 夹具漂移 target。pre-release
-  `v0.1.3`（Release ID `466378645`，6 个资产）已发布，
+  `v0.1.3`（Release ID `466378645`，5 个资产；不上传 engine-only IPA）已发布，
   tag 指向 `c6335b8`；`v0.1.2` 仍为 latest 正式版。等待用户真机验收。
   详见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`
