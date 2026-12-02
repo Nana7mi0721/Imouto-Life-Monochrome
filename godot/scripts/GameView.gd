@@ -684,6 +684,7 @@ func _ready() -> void:
 	# Parse first: the entry point and log switches are needed before the first frame.
 	_parse_args()
 	_apply_fps_mode()
+	_apply_mobile_orientation()
 	if not _is_mobile_touch():
 		_apply_window_title()
 	# Create the front-end layer before fonts, the data root or the runtime can
@@ -4032,6 +4033,13 @@ func _is_mobile_touch() -> bool:
 		or OS.has_feature("ios")
 		or OS.has_feature("mobile")
 	)
+
+
+func _apply_mobile_orientation() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if _is_mobile_touch():
+		DisplayServer.screen_set_orientation(DisplayServer.SCREEN_SENSOR_LANDSCAPE)
 
 
 func _is_android_runtime() -> bool:

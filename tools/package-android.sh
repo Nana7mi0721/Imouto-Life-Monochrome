@@ -363,6 +363,8 @@ fi
 [ -x "$GODOT" ] || die "Godot executable not found: $GODOT"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
+grep -Fxq 'window/handheld/orientation=4' "$GODOT_PROJECT/project.godot" || \
+    die "godot/project.godot must set window/handheld/orientation=4 (sensorLandscape)"
 
 DELTA_SRC=""
 if [ -n "$DELTA_SRC_OPT" ]; then

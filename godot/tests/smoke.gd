@@ -18,6 +18,9 @@ class _FrozenSnapshotProbe extends "res://scripts/GameView.gd":
 
 
 func _init() -> void:
+	if _check_sensor_landscape() != 0:
+		quit(1)
+		return
 	if _check_version_fallback() != 0:
 		quit(1)
 		return
@@ -61,6 +64,20 @@ func _init() -> void:
 		quit(1)
 		return
 	quit(0)
+
+
+func _check_sensor_landscape() -> int:
+	var orientation := int(ProjectSettings.get_setting(
+		"display/window/handheld/orientation", -1
+	))
+	if orientation != DisplayServer.SCREEN_SENSOR_LANDSCAPE:
+		push_error(
+			"smoke: display/window/handheld/orientation=%d, expected %d"
+			% [orientation, DisplayServer.SCREEN_SENSOR_LANDSCAPE]
+		)
+		return 1
+	print("smoke: handheld_orientation=sensor_landscape")
+	return 0
 
 
 func _check_version_fallback() -> int:

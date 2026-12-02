@@ -257,6 +257,8 @@ IOS_LIB="$REPO/godot/bin/ios/libwolf_gdext.a"
 BUILD_SCRIPT="$REPO/tools/build-ios.sh"
 IOS_ICON="$REPO/godot/icon_android.png"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
+grep -Fxq 'window/handheld/orientation=4' "$REPO/godot/project.godot" || \
+    die "godot/project.godot must set window/handheld/orientation=4 (sensorLandscape)"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
 [ -f "$IOS_ICON" ] || die "missing iOS app icon: $IOS_ICON"
