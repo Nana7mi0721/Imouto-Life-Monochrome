@@ -263,6 +263,18 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-02）
 
+* **2026-12-02 本机 Cargo 接入 `huacnlee/cargo`（开发环境，未改 CI）**：
+  当前 Windows 用户的 `cargo` 已替换为
+  `huacnlee/cargo 0.103.0-2`（内置 Cargo 1.102.0），原官方 Cargo 保存为
+  `~/.cargo/bin/cargo.rustup.exe`；`~/.cargo/config.toml` 中新增
+  `[build.gc]`，保留 USTC 镜像与 `[http] proxy=""`，并设置
+  `CARGO_FORK_AUTO_UPDATE=0`。`cargo fmt`、全工作区 Clippy、离线
+  workspace 测试、release 产物路径、两个打包 dry-run、Android
+  `--release`/`--dist` 交叉编译均通过。C: 可用空间从 155.58 GiB
+  降至 147.09 GiB，共享缓存 `~/.cargo/targets` 为 7.8 GiB。
+  未修改任何 CI 工作流，未提交本机 Cargo 配置。详见
+  `docs/reviews/huacnlee_cargo_adoption_FIX_REPORT.md`。
+
 * **2026-12-02 横屏传感器整改与 0.1.3 pre-release（已发布，待真机验收）**：
   工单基线 `bee519fe` 已过时；`8f162ec` 早已移除固定的
   `stretch/aspect` 与 `handheld/orientation=0`，真正缺口是没有显式设置

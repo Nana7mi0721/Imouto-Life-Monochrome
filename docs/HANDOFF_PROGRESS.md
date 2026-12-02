@@ -3242,3 +3242,20 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `work/out/windows-smoke` 共约 777 MB；清理后 `du -sh .` 为 14G
   （work 1.8G / work/Data 183M / work/out 1.6G / target 12G），
   保留三端成品与本地 iOS 模板。
+
+* **2026-12-02 本机 Cargo 接入 `huacnlee/cargo`（未改 CI）**：
+  将当前 Windows 用户 Cargo 替换为 `huacnlee/cargo 0.103.0-2`
+  （内置 Cargo 1.102.0），原官方 Cargo 保存为
+  `~/.cargo/bin/cargo.rustup.exe`，配置备份为
+  `~/.cargo/config.toml.bak`。保留 USTC sparse 镜像与
+  `[http] proxy=""`，追加 `[build.gc]`（1 小时检查、shared/projects
+  各 50 GiB、1/7 天过期），并设置用户变量
+  `CARGO_FORK_AUTO_UPDATE=0`、rustup 自动自更新关闭。
+  验证：`cargo fmt --check`、全工作区 Clippy、离线 workspace 测试、
+  `cargo build --release -p wolf-cli -p wolf-gdext`（产物仍在
+  `target/release/`）、`package-godot.sh --dry-run`、
+  `package-android.sh --dry-run`、`build-android.sh --release` 与
+  `--dist` 全部通过。首次 Clippy 触发 GC，清理 13 个单元并释放
+  11.7 GiB；C: 可用空间 155.58 → 147.09 GiB，
+  `~/.cargo/targets` 为 7.8 GiB。未修改 CI，未向仓库提交 Cargo 配置。
+  报告见 `docs/reviews/huacnlee_cargo_adoption_FIX_REPORT.md`。
