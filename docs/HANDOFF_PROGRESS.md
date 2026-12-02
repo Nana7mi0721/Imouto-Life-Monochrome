@@ -3229,7 +3229,8 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   129,732,784 B / `5f5867df...`；build 7，iPhone/iPad 均同时包含
   `LandscapeLeft`/`LandscapeRight` 且无 portrait，`Data/Save` 仅
   `System.sav`。iOS workflow 已改为按 `build-godot-template.sh`
-  SHA-256 缓存模板，命中时跳过重编；当前这次运行仍是无缓存的全量构建。
+  SHA-256 缓存模板；缓存未命中时校验并复用上一轮成功 artifact，命中后
+  写入缓存，跳过重编。当前这次运行仍是无缓存的全量构建。
   TUI `--profile verify` 为 `checked=22 missing=14 failed=0 hashed=29`。
   未创建/推送 `v*` tag 或 Release。详见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。

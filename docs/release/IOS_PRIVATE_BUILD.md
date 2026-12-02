@@ -382,9 +382,9 @@ tag，未创建/编辑 GitHub Release，未上传任何发布资产。IPA 仍为
 `SHA256SUMS.txt` 通过。
 
 工作流已改为按 `tools/build-godot-template.sh` 的 SHA-256 使用
-Actions cache 复用 `ios.zip`，并移除仅因 workflow 文件变更触发的自动
-构建；缓存命中时不再重复编译定制模板。本轮 run 发生在该改动之前，
-因此仍执行了一次全量模板构建。
+Actions cache 复用 `ios.zip`；缓存未命中时先校验并复用上一轮成功
+artifact，再写入缓存。仅因 workflow 文件变更触发的自动构建已移除。
+本轮 run 发生在该改动之前，因此仍执行了一次全量模板构建。
 
 本轮未创建或推送 `v0.1.3` tag，未创建/编辑 GitHub Release，未上传任何
 发布资产。IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与

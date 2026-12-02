@@ -1334,8 +1334,9 @@ engine-only artifact ZIP 为 26,470,781 B /
   Godot smoke 通过；完整 workspace 测试仍有既有存档/UI 夹具漂移。
 
 iOS workflow 已按 `tools/build-godot-template.sh` 的 SHA-256 引入
-Actions cache；缓存命中时跳过 aggressive 模板编译，仅重建 GDExtension
-与游戏导出。当前 run `46850229447` 发生在缓存合入前，仍为全量构建。
+Actions cache；缓存未命中时先校验并复用上一轮成功 artifact，再写入缓存。
+命中时跳过 aggressive 模板编译，仅重建 GDExtension 与游戏导出。当前 run
+`46850229447` 发生在缓存合入前，仍为全量构建。
 
 **发布状态**：仅构建本地包与 Actions artifact；未创建或推送 `v0.1.3`
 tag，未创建/编辑 GitHub Release，未上传任何发布资产。iOS 仍为无签名 IPA，

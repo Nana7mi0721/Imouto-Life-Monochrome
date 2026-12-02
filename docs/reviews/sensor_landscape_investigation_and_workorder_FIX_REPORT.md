@@ -28,7 +28,7 @@
 | `tools/package-ios.sh:260` | 同上 |
 | `godot/tests/smoke.gd:69` | 校验 ProjectSettings 中方向值为 `SCREEN_SENSOR_LANDSCAPE` |
 | `godot/export_presets.cfg:91,150` | Android `versionCode=8`、iOS build `7` |
-| `.github/workflows/ios-unsigned.yml:29,36,87` | 按模板脚本 SHA-256 缓存 aggressive iOS 模板；移除 workflow 文件变更触发的自动重建 |
+| `.github/workflows/ios-unsigned.yml:33,40,49,154` | 按模板脚本 SHA-256 缓存 aggressive iOS 模板；缓存未命中时复用上一轮成功 artifact；移除 workflow 文件变更触发的自动重建 |
 
 ## 3. 方向枚举说明
 

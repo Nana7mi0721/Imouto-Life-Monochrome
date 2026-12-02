@@ -13,7 +13,8 @@
   Android/iOS 打包预检与 Godot smoke 增加精确配置闸门。Android
   `versionCode=8`、iOS build `7`，三端均使用 aggressive 定制模板与
   `standard-delta` 媒体包重打。iOS 工作流增加按模板输入哈希的
-  Actions cache，命中时不再重编定制模板。提交 `d122fb5`；验证与哈希见
+  Actions cache；缓存未命中时校验并复用上一轮成功 artifact，命中后写入
+  缓存，不再重编定制模板。提交 `d122fb5`；验证与哈希见
   `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`。
 - **屏幕方向配置调整**：提交 `8f162ec` 移除 `godot/project.godot` 中固定的
   `window/stretch/aspect="keep"` 与 `window/handheld/orientation=0`；

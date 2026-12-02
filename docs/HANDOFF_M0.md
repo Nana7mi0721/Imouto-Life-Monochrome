@@ -279,7 +279,8 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   新证书 `568b54bb...`、v2/v3 与 zipalign 通过；iOS CI run
   `46850229447` 产出 build 7 full IPA 129,732,784 B /
   `5f5867df...`，iPhone/iPad 均同时含左右横屏、无竖屏项。
-  iOS 工作流已改为按模板脚本哈希缓存 aggressive 定制模板。
+  iOS 工作流已改为按模板脚本哈希缓存 aggressive 定制模板；缓存未命中时
+  会校验并复用上一轮成功 artifact。
   `cargo fmt`、Clippy、Godot smoke 与 TUI `failed=0` 通过；完整
   workspace 测试仍有已知 `SaveData01` 夹具漂移 target。无 `v*`
   tag/Release，等待用户真机验收。详见

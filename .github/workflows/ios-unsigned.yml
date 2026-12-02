@@ -3,6 +3,10 @@ name: iOS Unsigned IPA
 on:
   workflow_dispatch:
 
+permissions:
+  actions: read
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   GODOT_VERSION: "4.7.2"
@@ -42,6 +46,63 @@ jobs:
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
           key: ${{ steps.ios_template.outputs.key }}
 
+      - name: Reuse previous iOS custom template artifact
+        if: steps.ios_template_cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ImoutoLife-${{ steps.version.outputs.version }}-ios-custom-template
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          ARTIFACTS_JSON="$RUNNER_TEMP/ios-template-artifacts.json"
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$API/actions/artifacts?name=${ARTIFACT_NAME}&per_page=20" \
+            -o "$ARTIFACTS_JSON"
+
+          CUTOFF="$(git log -1 --format=%ct -- tools/build-godot-template.sh tools/env.sh)"
+          REUSE="$(jq -r --argjson cutoff "$CUTOFF" '
+            [.artifacts[]
+              | select(.expired == false)
+              | select((.created_at | fromdateiso8601) >= $cutoff)]
+            | sort_by(.created_at)
+            | last
+            | if . == null then empty
+              else [.archive_download_url, .digest] | @tsv
+              end
+          ' "$ARTIFACTS_JSON")"
+          if [ -z "$REUSE" ]; then
+            echo "no reusable iOS template artifact; a full template build is required"
+            exit 0
+          fi
+
+          URL="$(printf '%s' "$REUSE" | cut -f1)"
+          DIGEST="$(printf '%s' "$REUSE" | cut -f2)"
+          if [ -z "$URL" ] || [[ "$DIGEST" != sha256:* ]]; then
+            echo "artifact has no downloadable SHA-256 digest; rebuilding"
+            exit 0
+          fi
+          TMP="$RUNNER_TEMP/ios-template-reuse"
+          mkdir -p "$TMP"
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -o "$TMP/artifact.zip" "$URL"
+          EXPECTED="${DIGEST#sha256:}"
+          ACTUAL="$(shasum -a 256 "$TMP/artifact.zip" | awk '{print $1}')"
+          test "$EXPECTED" = "$ACTUAL"
+          unzip -qo "$TMP/artifact.zip" -d "$TMP/unpacked"
+          EXPECTED_ZIP="$(awk '{print $1}' "$TMP/unpacked/ios.zip.sha256")"
+          ACTUAL_ZIP="$(shasum -a 256 "$TMP/unpacked/ios.zip" | awk '{print $1}')"
+          test "$EXPECTED_ZIP" = "$ACTUAL_ZIP"
+
+          DEST="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios"
+          mkdir -p "$DEST"
+          cp -f "$TMP/unpacked/ios.zip" "$DEST/ios.zip"
+          cp -f "$TMP/unpacked/ios.zip.sha256" "$DEST/ios.zip.sha256"
+          echo "reused iOS custom template artifact $ARTIFACT_NAME"
+
       - name: Install Rust iOS target
         run: |
           set -euo pipefail
@@ -55,7 +116,6 @@ jobs:
           mkdir -p "$TOOLS_DIR"
 
           EDITOR_ZIP="$TOOLS_DIR/godot-editor.zip"
-          TEMPLATES_TPZ="$TOOLS_DIR/godot-export-templates.tpz"
           BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}"
 
           echo "==> download Godot ${GODOT_VERSION} macOS editor"
@@ -71,6 +131,13 @@ jobs:
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
           echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
+          TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
+          if [ -s "$TEMPLATE_ZIP" ]; then
+            echo "custom iOS template already available; skipping base template download"
+            exit 0
+          fi
+
+          TEMPLATES_TPZ="$TOOLS_DIR/godot-export-templates.tpz"
           echo "==> download Godot ${GODOT_VERSION} export templates"
           curl -L --fail --retry 3 \
             -o "$TEMPLATES_TPZ" \
