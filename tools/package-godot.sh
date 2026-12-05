@@ -2,9 +2,8 @@
 # tools/package-godot.sh - build and package the Godot front-end release.
 #
 # Profiles:
-#   standard       -> work/out/dist/godot/<version>/
+#   standard       -> work/out/dist/godot/<version>/ (lossless media staging)
 #   standard-delta -> work/out/dist/godot/<version>/ (pruned manifest + WOLFDLT1 media)
-#   slim           -> work/out/dist/godot-slim/<version>/
 #
 # Produces:
 #   <profile output>/<version>/
@@ -17,8 +16,6 @@
 #   work/out/dist/godot/
 #     ImoutoLife-<version>-windows-amd64.zip
 #     ImoutoLife-<version>-windows-amd64-setup.exe
-#     ImoutoLife-<version>-windows-amd64-slim.zip
-#     ImoutoLife-<version>-windows-amd64-setup-slim.exe
 #     SHA256SUMS.txt         checksums for all current-version artifacts
 #
 # The Windows Desktop export preset excludes addons/godot_ai/*, tests/*,
@@ -43,7 +40,6 @@ VERSION=""
 DATA_ROOT="work/Data"
 OUT_DIR=""
 ZIP_DIR="work/out/dist/godot"
-SLIM=0
 DELTA=0
 DELTA_SRC_OPT=""
 RELEASE_PROFILE="standard"
@@ -80,13 +76,11 @@ Usage: tools/package-godot.sh [options]
   --data-root DIR      unpacked game data (default: work/Data)
   --manifest FILE      release Data allowlist
                        (default: tools/package/release-data.manifest)
-  --slim               build the slim media profile (WebP stage before media.pak)
   --delta              build standard-delta: pruned manifest plus exact WOLFDLT1
-                       mode-1 media, then normal media.pak compression
+                       mode-1 lossless media, then normal media.pak compression
   --delta-src DIR      reuse an existing delta staging tree named media-src
-                       (implies --delta; cannot be combined with --slim)
-  --out-dir DIR        release folder (default: work/out/dist/godot/<version>,
-                       or work/out/dist/godot-slim/<version> with --slim)
+                       (implies --delta)
+  --out-dir DIR        release folder (default: work/out/dist/godot/<version>)
   --zip-dir DIR        release archive folder (default: work/out/dist/godot)
   --system-save FILE   clean System.sav to ship (default: retail template,
                        then <data-root>/Save/System.sav)
@@ -239,7 +233,6 @@ while [ "$#" -gt 0 ]; do
         --version)     need_arg "$@"; VERSION="$2"; shift 2 ;;
         --data-root)   need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
         --manifest)    need_arg "$@"; MANIFEST="$2"; shift 2 ;;
-        --slim)        SLIM=1; shift ;;
         --delta)       DELTA=1; shift ;;
         --delta-src)   need_arg "$@"; DELTA=1; DELTA_SRC_OPT="$2"; shift 2 ;;
         --out-dir)     need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
@@ -260,29 +253,20 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$SLIM" -eq 1 ] && [ "$DELTA" -eq 1 ]; then
-    die "--slim and --delta are mutually exclusive"
-fi
-
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
         | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
-if [ "$SLIM" -eq 1 ]; then
-    RELEASE_PROFILE="slim"
-    PROFILE_LABEL="slim（精简版）"
-    PROFILE_NOTE="slim：media.pak 由 WebP 重编码后的媒体源生成。"
-    DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot-slim"
-elif [ "$DELTA" -eq 1 ]; then
+if [ "$DELTA" -eq 1 ]; then
     RELEASE_PROFILE="standard-delta"
     PROFILE_LABEL="standard-delta（标准版·精确差分）"
     PROFILE_NOTE="standard-delta：media.pak 由 manifest 剪枝后的 WOLFDLT1 mode-1 无损差分媒体源生成。"
     DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
 else
-    PROFILE_LABEL="standard（标准版）"
-    PROFILE_NOTE="standard：media.pak 直接使用原版媒体文件。"
+    PROFILE_LABEL="standard（无损媒体）"
+    PROFILE_NOTE="standard：media.pak 使用 PNG 无损 WebP、JPEG/音频原字节的无损媒体源。"
     DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
 fi
 VERSION4="$VERSION"
@@ -305,18 +289,11 @@ OUT_DIR="$(abs_path "$OUT_DIR")"
 ZIP_DIR="$(abs_path "$ZIP_DIR")"
 GAME_FOLDER_NAME="妹！生活 ～单色～ Godot"
 WINDOWS_ARTIFACT_STEM="ImoutoLife-${VERSION}-windows-amd64"
-if [ "$SLIM" -eq 1 ]; then
-    ZIP_NAME="${WINDOWS_ARTIFACT_STEM}-slim.zip"
-    SETUP_NAME="${WINDOWS_ARTIFACT_STEM}-setup-slim.exe"
-else
-    ZIP_NAME="${WINDOWS_ARTIFACT_STEM}.zip"
-    SETUP_NAME="${WINDOWS_ARTIFACT_STEM}-setup.exe"
-fi
+ZIP_NAME="${WINDOWS_ARTIFACT_STEM}.zip"
+SETUP_NAME="${WINDOWS_ARTIFACT_STEM}-setup.exe"
 WINDOWS_ARTIFACT_NAMES=(
     "${WINDOWS_ARTIFACT_STEM}-setup.exe"
     "${WINDOWS_ARTIFACT_STEM}.zip"
-    "${WINDOWS_ARTIFACT_STEM}-setup-slim.exe"
-    "${WINDOWS_ARTIFACT_STEM}-slim.zip"
 )
 ZIP_PATH="$ZIP_DIR/$ZIP_NAME"
 SETUP_PATH="$ZIP_DIR/$SETUP_NAME"
@@ -337,18 +314,17 @@ GDEXT_FILE="$GODOT_PROJECT/bin/wolf_gdext.gdextension"
 DLL_FILE="$GODOT_PROJECT/bin/wolf_gdext.dll"
 EXPORT_EXE="$OUT_DIR/Imouto Life.exe"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
-SLIM_MEDIA_TOOL="$REPO/tools/package/slim_media.py"
+LOSSLESS_MEDIA_TOOL="$REPO/tools/package/lossless_media.py"
 DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
 [ -f "$RELEASE_DATA_TOOL" ] || die "release Data helper missing: $RELEASE_DATA_TOOL"
-if [ "$SLIM" -eq 1 ] && [ ! -f "$SLIM_MEDIA_TOOL" ]; then
-    die "slim media helper missing: $SLIM_MEDIA_TOOL"
-fi
+[ -f "$LOSSLESS_MEDIA_TOOL" ] || \
+    die "lossless media helper missing: $LOSSLESS_MEDIA_TOOL"
 if [ "$DELTA" -eq 1 ] && [ ! -f "$DELTA_MEDIA_TOOL" ]; then
     die "delta media helper missing: $DELTA_MEDIA_TOOL"
 fi
 MEDIA_PACK_BIN="$REPO/target/release-dist/media-pack.exe"
 MEDIA_PAK="$OUT_DIR/Data/media.pak"
-SLIM_MEDIA_ROOT="$REPO/work/out/slim/$VERSION/media-src"
+LOSSLESS_MEDIA_ROOT="$REPO/work/out/lossless/$VERSION/media-src"
 DELTA_MEDIA_ROOT="$REPO/work/out/delta/$VERSION/media-src"
 DELTA_REPORT="$REPO/work/out/delta/$VERSION/delta-report.json"
 PACK_SOURCE_ROOT="$DATA_ROOT"
@@ -591,21 +567,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         PACK_PREFIX_SUMMARY="${PACK_PREFIX_SUMMARY}${PACK_PREFIX_SUMMARY:+, }$prefix"
         RELEASE_PLAN_ARGS+=(--exclude-prefix "$prefix")
     done
-    if [ "$SLIM" -eq 1 ]; then
-        SLIM_ARGS=(
-            --root "$DATA_ROOT"
-            --manifest "$MANIFEST"
-            --dest "$SLIM_MEDIA_ROOT"
-            --dry-run
-        )
-        for prefix in "${MEDIA_PREFIXES[@]}"; do
-            SLIM_ARGS+=(--exclude-prefix "$prefix")
-        done
-        echo "==> slim media staging: $SLIM_MEDIA_ROOT"
-        "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
-        PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
-        echo "    would pack media from the staged slim tree, manifest remains: $MANIFEST"
-    elif [ "$DELTA" -eq 1 ]; then
+    if [ "$DELTA" -eq 1 ]; then
         DELTA_ARGS=(
             --root "$DATA_ROOT"
             --manifest "$MANIFEST"
@@ -626,12 +588,24 @@ if [ "$DRY_RUN" -eq 1 ]; then
         PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
         echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
     else
-        echo "==> standard media staging: use original data root"
+        LOSSLESS_ARGS=(
+            --root "$DATA_ROOT"
+            --manifest "$MANIFEST"
+            --dest "$LOSSLESS_MEDIA_ROOT"
+            --dry-run
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            LOSSLESS_ARGS+=(--exclude-prefix "$prefix")
+        done
+        echo "==> lossless media staging: $LOSSLESS_MEDIA_ROOT"
+        "$PYTHON_BIN" "$LOSSLESS_MEDIA_TOOL" "${LOSSLESS_ARGS[@]}"
+        PACK_SOURCE_ROOT="$LOSSLESS_MEDIA_ROOT"
+        echo "    would pack media from the lossless staged tree, manifest remains: $MANIFEST"
     fi
     echo "==> media pack: Data/media.pak ($RELEASE_PROFILE profile)"
     echo "    include prefixes: $PACK_PREFIX_SUMMARY"
     echo "    compression: auto (per-entry zstd level 9 when smaller)"
-    echo "    expected payload: 733 files / 113,002,637 bytes (current manifest; plan recomputes)"
+    echo "    expected source media: 733 files / 113,002,637 bytes (lossless stage may shrink)"
     "$PYTHON_BIN" "$RELEASE_DATA_TOOL" "${RELEASE_PLAN_ARGS[@]}"
     echo "    would create: $MEDIA_PAK"
     if [ -x "$MEDIA_PACK_BIN" ]; then
@@ -707,20 +681,7 @@ if [ ! -f "$GODOT_PROJECT/.godot/extension_list.cfg" ]; then
     "$GODOT" --headless --path "$GODOT_PROJECT" --import
 fi
 
-if [ "$SLIM" -eq 1 ]; then
-    SLIM_ARGS=(
-        --root "$DATA_ROOT"
-        --manifest "$MANIFEST"
-        --dest "$SLIM_MEDIA_ROOT"
-    )
-    for prefix in "${MEDIA_PREFIXES[@]}"; do
-        SLIM_ARGS+=(--exclude-prefix "$prefix")
-    done
-    echo "==> staging slim media source: $SLIM_MEDIA_ROOT"
-    "$PYTHON_BIN" "$SLIM_MEDIA_TOOL" "${SLIM_ARGS[@]}"
-    [ -d "$SLIM_MEDIA_ROOT" ] || die "slim media staging tree missing: $SLIM_MEDIA_ROOT"
-    PACK_SOURCE_ROOT="$SLIM_MEDIA_ROOT"
-elif [ "$DELTA" -eq 1 ]; then
+if [ "$DELTA" -eq 1 ]; then
     DELTA_ARGS=(
         --root "$DATA_ROOT"
         --manifest "$MANIFEST"
@@ -742,6 +703,20 @@ elif [ "$DELTA" -eq 1 ]; then
     "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
     PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
     [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
+else
+    LOSSLESS_ARGS=(
+        --root "$DATA_ROOT"
+        --manifest "$MANIFEST"
+        --dest "$LOSSLESS_MEDIA_ROOT"
+    )
+    for prefix in "${MEDIA_PREFIXES[@]}"; do
+        LOSSLESS_ARGS+=(--exclude-prefix "$prefix")
+    done
+    echo "==> staging lossless media source: $LOSSLESS_MEDIA_ROOT"
+    "$PYTHON_BIN" "$LOSSLESS_MEDIA_TOOL" "${LOSSLESS_ARGS[@]}"
+    [ -d "$LOSSLESS_MEDIA_ROOT" ] || \
+        die "lossless media staging tree missing: $LOSSLESS_MEDIA_ROOT"
+    PACK_SOURCE_ROOT="$LOSSLESS_MEDIA_ROOT"
 fi
 
 if [ -e "$OUT_DIR" ]; then

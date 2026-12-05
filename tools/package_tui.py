@@ -103,28 +103,12 @@ PROFILES: dict[str, Profile] = {
         needs_data=True,
         native_dry_run=True,
     ),
-    "godot-slim": Profile(
-        "godot-slim",
-        "Godot Windows 精简包",
-        "同标准包，媒体在打包前转为 WebP",
-        "tools/package-godot.sh --slim",
-        needs_data=True,
-        native_dry_run=True,
-    ),
     "android": Profile(
         "android",
         "Android arm64 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
         "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot Android 导出，"
         "默认 debug 签名并隔离到 android-debug",
         "tools/package-android.sh --delta",
-        needs_data=True,
-        native_dry_run=True,
-    ),
-    "android-slim": Profile(
-        "android-slim",
-        "Android arm64 精简 APK",
-        "同标准 APK，媒体使用 WebP 精简源；debug 产物隔离到 android-slim-debug",
-        "tools/package-android.sh --slim",
         needs_data=True,
         native_dry_run=True,
     ),
@@ -145,14 +129,12 @@ PROFILES: dict[str, Profile] = {
 }
 
 MACROS: dict[str, tuple[str, ...]] = {
-    "windows-all": ("playable", "godot", "godot-slim"),
+    "windows-all": ("playable", "godot"),
     "all": (
         "cli",
         "playable",
         "godot",
-        "godot-slim",
         "android",
-        "android-slim",
     ),
 }
 
@@ -358,10 +340,9 @@ def resolve_data_root(raw: str) -> Path:
 
 
 def packaged_data_root(version: str) -> Path | None:
-    for channel in ("godot", "godot-slim"):
-        data = REPO_ROOT / "work/out/dist" / channel / version / "Data"
-        if (data / "BasicData").is_dir() and (data / "media.pak").is_file():
-            return data
+    data = REPO_ROOT / "work/out/dist" / "godot" / version / "Data"
+    if (data / "BasicData").is_dir() and (data / "media.pak").is_file():
+        return data
     return None
 
 
@@ -416,9 +397,9 @@ def print_profile_table() -> None:
         print(f"  {'':<13} 脚本: {profile.script}")
         print()
     print("宏与检查：")
-    print("  windows-all   playable + godot + godot-slim")
+    print("  windows-all   playable + godot")
     on_macos = platform.system() == "Darwin"
-    all_items = "cli + Windows 全套 + Android 标准/精简"
+    all_items = "cli + Windows 全套 + Android"
     if on_macos:
         all_items += " + iOS 引擎壳"
     print(f"  all           {all_items}")
@@ -465,9 +446,7 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         "cli": "tools/package.sh",
         "playable": "tools/package-playable.sh",
         "godot": "tools/package-godot.sh",
-        "godot-slim": "tools/package-godot.sh",
         "android": "tools/package-android.sh",
-        "android-slim": "tools/package-android.sh",
         "ios": "tools/package-ios.sh",
         "ios-inject": "tools/inject-ios-data.sh",
     }[profile_name]
@@ -484,18 +463,14 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             "cli",
             "playable",
             "godot",
-            "godot-slim",
             "android",
-            "android-slim",
             "ios",
         }:
             args.append("--skip-build")
         if opts.force and profile_name in {
             "playable",
             "godot",
-            "godot-slim",
             "android",
-            "android-slim",
             "ios",
             "ios-inject",
         }:
@@ -528,15 +503,12 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
                 native_dry_run=profile.native_dry_run,
             )
         )
-    elif profile_name in ("godot", "godot-slim"):
+    elif profile_name == "godot":
         args = [bash, script_path, *common()]
-        if profile_name == "godot-slim":
-            args.append("--slim")
-        else:
-            args.append("--delta")
-            delta_source = find_delta_source(version)
-            if delta_source is not None:
-                args.extend(["--delta-src", shell_path(delta_source)])
+        args.append("--delta")
+        delta_source = find_delta_source(version)
+        if delta_source is not None:
+            args.extend(["--delta-src", shell_path(delta_source)])
         template = find_custom_template("windows")
         if template is not None:
             args.extend(["--template", shell_path(template)])
@@ -547,17 +519,13 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         commands.append(
             Command(profile_name, profile.title, args, native_dry_run=profile.native_dry_run)
         )
-    elif profile_name in ("android", "android-slim"):
+    elif profile_name == "android":
         args = [bash, script_path, *common()]
-        if profile_name == "android-slim":
-            args.append("--slim")
-            debug_out = f"work/out/dist/android-slim-debug/{version}"
-        else:
-            args.append("--delta")
-            delta_source = find_delta_source(version)
-            if delta_source is not None:
-                args.extend(["--delta-src", shell_path(delta_source)])
-            debug_out = f"work/out/dist/android-debug/{version}"
+        args.append("--delta")
+        delta_source = find_delta_source(version)
+        if delta_source is not None:
+            args.extend(["--delta-src", shell_path(delta_source)])
+        debug_out = f"work/out/dist/android-debug/{version}"
         template = find_custom_template("android")
         if template is not None:
             args.extend(["--template", shell_path(template)])
@@ -632,7 +600,7 @@ def preflight(
             else:
                 print(f"Text cleanup: {text_map.name} [OK]")
 
-    if any(profile.name in {"godot", "godot-slim", "android", "android-slim"} for profile in profiles):
+    if any(profile.name in {"godot", "android"} for profile in profiles):
         godot = find_godot()
         if godot:
             print(f"Godot: {godot}")
@@ -677,10 +645,10 @@ def preflight(
             for binary in ("wolf-cli.exe", "imouto-life.exe"):
                 if not (REPO_ROOT / "target/release" / binary).is_file():
                     errors.append(f"--skip-build 但 target/release/{binary} 不存在。")
-        if any(name in profile_names for name in ("godot", "godot-slim")):
+        if "godot" in profile_names:
             if not (REPO_ROOT / "godot/bin/wolf_gdext.dll").is_file():
                 errors.append("--skip-build 但 godot/bin/wolf_gdext.dll 不存在。")
-        if any(name in profile_names for name in ("android", "android-slim")):
+        if "android" in profile_names:
             if not (REPO_ROOT / "godot/bin/android/arm64-v8a/libwolf_gdext.so").is_file():
                 errors.append(
                     "--skip-build 但 godot/bin/android/arm64-v8a/libwolf_gdext.so 不存在。"
@@ -689,9 +657,7 @@ def preflight(
             if not (REPO_ROOT / "godot/bin/ios/libwolf_gdext.a").is_file():
                 errors.append("--skip-build 但 godot/bin/ios/libwolf_gdext.a 不存在。")
 
-    if "playable" in profile_names or any(
-        name in profile_names for name in ("godot", "godot-slim")
-    ):
+    if "playable" in profile_names or "godot" in profile_names:
         if not (REPO_ROOT / "work/out/retail_saves/System.sav").is_file() and not (
             resolve_data_root(opts.data_root) / "Save/System.sav"
         ).is_file():
@@ -873,11 +839,9 @@ def archive_specs(profile_name: str, version: str) -> list[Artifact]:
                 ),
             ]
         )
-    elif profile_name in ("godot", "godot-slim"):
-        folder = "godot" if profile_name == "godot" else "godot-slim"
-        base = dist / folder / version
+    elif profile_name == "godot":
+        base = dist / "godot" / version
         stem = f"ImoutoLife-{version}-windows-amd64"
-        suffix = "" if profile_name == "godot" else "-slim"
         specs.extend(
             [
                 Artifact(base / "Imouto Life.exe", "pe"),
@@ -886,22 +850,17 @@ def archive_specs(profile_name: str, version: str) -> list[Artifact]:
                 Artifact(base / "README.txt", "text"),
                 Artifact(base / "checksums.txt", "checksums"),
                 Artifact(dist / "godot" / "SHA256SUMS.txt", "checksums"),
-                Artifact(dist / "godot" / f"{stem}{suffix}.zip", "zip", required=False),
+                Artifact(dist / "godot" / f"{stem}.zip", "zip", required=False),
                 Artifact(
-                    dist / "godot" / f"{stem}-setup{suffix}.exe",
+                    dist / "godot" / f"{stem}-setup.exe",
                     "pe",
                     required=False,
                 ),
             ]
         )
-    elif profile_name in ("android", "android-slim"):
-        suffix = "" if profile_name == "android" else "-slim"
-        folders = (
-            ["android-debug", "android"]
-            if profile_name == "android"
-            else ["android-slim-debug", "android-slim"]
-        )
-        apk_name = f"ImoutoLife-{version}-android-arm64{suffix}.apk"
+    elif profile_name == "android":
+        folders = ["android-debug", "android"]
+        apk_name = f"ImoutoLife-{version}-android-arm64.apk"
         present = [
             folder
             for folder in folders
@@ -1146,7 +1105,7 @@ def interactive_options(profile_name: str, base: Options, config: dict[str, obje
         opts.ios_font = prompt("可选 CJK 字体路径（留空跳过）", opts.ios_font)
     if profile_name not in ("verify", "ios-inject"):
         opts.force = prompt_yes("覆盖已存在的输出目录（--force）？", False)
-    if profile_name in {"godot", "godot-slim", "android", "android-slim", "ios", "ios-inject"}:
+    if profile_name in {"godot", "android", "ios", "ios-inject"}:
         opts.no_clean_text = prompt_yes(
             "跳过显示文本清洗（--no-clean-text）？", False
         )
@@ -1166,12 +1125,10 @@ def print_menu(opts: Options) -> None:
     print("  1) cli           诊断 CLI 包（不含 Data）")
     print("  2) playable      Windows 可双击完整包（含 Data）")
     print("  3) godot         Godot Windows 标准版（精确差分/剪枝 + WOLFDLT1 + zstd 9）")
-    print("  4) godot-slim    Godot Windows 精简包")
-    print("  5) android       Android arm64 标准版（精确差分/剪枝 + WOLFDLT1 + zstd 9）")
-    print("  6) android-slim  Android arm64 精简 APK")
-    print("  7) ios           iOS engine-only IPA（仅 macOS）")
-    print("  8) ios-inject    向 iOS IPA 注入 Data")
-    print("  9) windows-all   playable + godot + godot-slim")
+    print("  4) android       Android arm64 标准版（精确差分/剪枝 + WOLFDLT1 + zstd 9）")
+    print("  5) ios           iOS engine-only IPA（仅 macOS）")
+    print("  6) ios-inject    向 iOS IPA 注入 Data")
+    print("  7) windows-all   playable + godot")
     print("  a) all           全部 Windows/Android（macOS 追加 iOS）")
     print("  v) verify        校验已构建产物")
     print("  l) list          查看 profile 详情")
@@ -1185,12 +1142,10 @@ def interactive_loop(base: Options) -> int:
         "1": "cli",
         "2": "playable",
         "3": "godot",
-        "4": "godot-slim",
-        "5": "android",
-        "6": "android-slim",
-        "7": "ios",
-        "8": "ios-inject",
-        "9": "windows-all",
+        "4": "android",
+        "5": "ios",
+        "6": "ios-inject",
+        "7": "windows-all",
         "a": "all",
         "v": "verify",
     }
@@ -1212,7 +1167,7 @@ def interactive_loop(base: Options) -> int:
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-9、a、v、l 或 q。")
+            print("无效选择，请输入 1-7、a、v、l 或 q。")
             continue
         if profile_name == "verify":
             code = run_verify_all(opts)

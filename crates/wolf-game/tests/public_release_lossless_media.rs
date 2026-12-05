@@ -1,6 +1,6 @@
-//! Slim release media keeps the original logical asset names while the packed
-//! body may use WebP. The decoder must therefore sniff the body, not trust the
-//! filename extension.
+//! Lossless release media keeps the original logical asset names while the
+//! packed body may use WebP. The decoder must therefore sniff the body, not
+//! trust the filename extension.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,10 @@ const WEBP_2X2: &[u8] = &[
 fn scratch_dir(tag: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/test-scratch")
-        .join(format!("public-release-slim-{tag}-{}", std::process::id()));
+        .join(format!(
+            "public-release-lossless-{tag}-{}",
+            std::process::id()
+        ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("scratch dir");
     path
@@ -57,12 +60,12 @@ fn zstd_bodies_survive_pack_round_trip() {
 }
 
 #[test]
-fn real_slim_pack_decodes_every_reencoded_image_when_supplied() {
-    let Some(path) = std::env::var_os("WOLF_SLIM_MEDIA_PAK") else {
-        eprintln!("skipping slim-pack image sweep: WOLF_SLIM_MEDIA_PAK is not set");
+fn real_lossless_pack_decodes_every_reencoded_image_when_supplied() {
+    let Some(path) = std::env::var_os("WOLF_LOSSLESS_MEDIA_PAK") else {
+        eprintln!("skipping lossless-pack image sweep: WOLF_LOSSLESS_MEDIA_PAK is not set");
         return;
     };
-    let reader = MediaPack::open(&path).expect("open slim media pack");
+    let reader = MediaPack::open(&path).expect("open lossless media pack");
     let mut images = 0;
     for relative in reader.paths() {
         let extension = Path::new(relative)
@@ -78,12 +81,12 @@ fn real_slim_pack_decodes_every_reencoded_image_when_supplied() {
             .expect("read packed image")
             .expect("indexed image");
         let image = image::load_from_memory(&body)
-            .unwrap_or_else(|error| panic!("cannot decode slim image {relative}: {error}"));
+            .unwrap_or_else(|error| panic!("cannot decode lossless image {relative}: {error}"));
         assert!(
             image.width() > 0 && image.height() > 0,
             "{relative} decoded to an empty image"
         );
         images += 1;
     }
-    assert!(images > 500, "slim pack only contained {images} images");
+    assert!(images > 500, "lossless pack only contained {images} images");
 }

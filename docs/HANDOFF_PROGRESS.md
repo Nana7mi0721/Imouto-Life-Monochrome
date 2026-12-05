@@ -3259,3 +3259,33 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   11.7 GiB；C: 可用空间 155.58 → 147.09 GiB，
   `~/.cargo/targets` 为 7.8 GiB。未修改 CI，未向仓库提交 Cargo 配置。
   报告见 `docs/reviews/huacnlee_cargo_adoption_FIX_REPORT.md`。
+
+* **2026-12-06 姊妹作可迁移特性第一批**：
+  按 `docs/reviews/lwsmf_to_monochrome_transferable_features_analysis.md`
+  落地 P0 + P1.2 + P1.3。
+  P0：`tools/package/slim_media.py` → `lossless_media.py`；PNG 只保留
+  更小的像素级无损 WebP，JPEG/OGG/MP3/WAV 原字节直拷；删除
+  `tools/package-godot.sh`、`tools/package-android.sh`、`tools/package_tui.py`
+  的 `--slim` / `godot-slim` / `android-slim` 分支与 `-slim` 产物名；
+  标准 profile 固定先跑无损 stage，`--delta` 仍复用 WOLFDLT1。
+  `public_release_slim_media.rs` 重命名为
+  `public_release_lossless_media.rs`，环境变量改为
+  `WOLF_LOSSLESS_MEDIA_PAK`；新增
+  `tools/package/test_lossless_media.py`（4/4）。
+  真实数据 stage：733 文件 / 113,002,637 B → 96,848,117 B
+  （reencoded=476 copied=257）；复核 476 个 WebP PNG 像素一致、
+  195 个 JPEG 与 62 个音频字节一致；`media-pack` 产出
+  92,226,816 B，Rust 解码 sweep 3/3。
+  P1.2：`wolf-gdext` 同时发送 `ICON_SMALL` / `ICON_SMALL2` /
+  `ICON_BIG`，并写 `GCLP_HICON` / `GCLP_HICONSM`；大图标继续取自
+  Godot，标题栏仍用高 DPI 小图。P1.3：`godot/project.godot` 增加
+  1024×576 纯黑 boot splash、`allow_hidpi=true`、`run/max_fps=60`。
+  验证：`cargo fmt --all -- --check`、`git diff --check`、Python
+  compileall/unittest、两个打包脚本 `--dry-run`、`wolf-cli verify`
+  PASS 64 / 1 SKIP、`bash tools/smoke-godot.sh` exit 0
+  （`pictures=4 sprites=4`）。全工作区默认测试仍命中既有
+  `wolf-audio` scratch 竞态与 `SaveData01` 夹具漂移
+  （`m17_ui_regressions` 22/23），与本轮无关；串行重跑
+  `wolf-audio` 3/3 通过。
+  临时 `work/out/lossless/0.1.3`（约 190 MB）已在记录后清理；
+  未创建 tag、Release 或上传发布资产。

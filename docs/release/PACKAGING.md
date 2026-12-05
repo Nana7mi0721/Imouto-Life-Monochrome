@@ -190,7 +190,9 @@ work/out/dist/godot/SHA256SUMS.txt
 Picture/  cg/  BGM/  SE/  CharaChip/  SystemFile/  BalloonBase_CafeLatte/
 ```
 
-这 7 个前缀当前共 **733 个文件 / 113,002,637 B**，是媒体包的 payload。
+这 7 个前缀当前共 **733 个文件 / 113,002,637 B** 原始媒体。标准 profile 经
+`lossless_media.py` 后为 **733 个文件 / 96,848,117 B**（476 个 PNG 转无损 WebP，
+257 个 JPEG/音频等原字节直拷），再交给 `media-pack` 做逐条 zstd。
 其余 **15 个文件 / 14,925,873 B** 保持明文：9 个 `BasicData/` 文件、
 5 个已注册 `MapData/` 地图和 `◆GenJyuuGothicX-P-Bold.ttf`。最终 Data 结构为：
 
@@ -205,8 +207,9 @@ Data\
 ```
 
 即 **17 个文件** = 15 个明文清单文件 + `Save/System.sav` + `media.pak`。
-`media.pak` 的 payload 是 113,002,637 B；容器本身还有头部/索引等开销，
-实际大小以构建输出和 `checksums.txt` 为准，不在文档里写死。
+当前清单经无损 staging 后的 payload 是 96,848,117 B，逐条 zstd 后
+`media.pak` 实测 92,226,816 B；容器大小会随 Pillow/zstd 版本轻微变化，
+以构建输出和 `checksums.txt` 为准。
 
 相对完整 `work/Data` 当前排除 **619 个文件 / 55,910,216 B**（含未列入
 manifest 的媒体和模板资源），其中包含：
@@ -324,7 +327,8 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
 3. 检查 `bin\wolf_gdext.dll` 与构建 DLL 的 SHA-256 相同；
 4. 以 `--exclude-prefix` 和 `--defer-verify` staging 15 个明文清单文件 +
    `Data/Save/System.sav`，并复核 `Data/Save/` 只能有 `System.sav`；
-5. 构建并调用 `target/release-dist/media-pack.exe`，从源 `--data-root` 和同一个
+5. 标准 profile 先用 `tools/package/lossless_media.py` 生成逻辑路径不变的无损
+   媒体树，再构建并调用 `target/release-dist/media-pack.exe`，从该树和同一个
    manifest 生成 `Data/media.pak`；
 6. 调用 `release_data.py verify --exclude-prefix ... --extra media.pak`，要求最终
    文件集合精确为 17 个文件，并额外检查 7 个媒体前缀目录/文件都不存在；
@@ -333,8 +337,8 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
    `按键功能指引.txt`，并同样进入校验和；
 8. 校验便携 zip 可读、顶层目录正确，并生成 zip 外部 `.sha256`；
 9. 如生成安装版，调用 NSIS 编译
-   `ImoutoLife-<version>-windows-amd64-setup.exe`（slim 为 `...-setup-slim.exe`），
-   并汇总到同目录 `SHA256SUMS.txt`。
+   `ImoutoLife-<version>-windows-amd64-setup.exe`，并汇总到同目录
+   `SHA256SUMS.txt`。
 
 媒体打包器由 `tools/package-godot.sh` 构建：
 `cargo build -q --profile release-dist -p wolf-format --bin media-pack`，产物固定为
@@ -392,7 +396,7 @@ bash tools/package/normalize_windows_integrity.sh \
 继承该目录的 Medium 标签；不要用 `robocopy /COPYALL` 或 `cp -a` 从 Low
 工作区直接搬运可执行文件。
 
-`--dry-run` 只报告模板是否存在，并打印媒体包前缀、pack payload、明文 staging
+`--dry-run` 只报告模板是否存在，并打印媒体包前缀、源媒体总量、明文 staging
 文件数/字节与最终 Data 文件数；它不构建、不导出、不打包、不复制数据。packer
 尚未构建时 dry-run 会明确提示，并跳过实际打包。真实 release 导出仍会因模板
 缺失而失败。
@@ -400,16 +404,17 @@ bash tools/package/normalize_windows_integrity.sh \
 当前输出预期（体积会随构建变化，不在文档中写死最终 Setup 大小或哈希）：
 
 - `Data/` 17 个文件：15 个明文清单文件 + `Save/System.sav` + `media.pak`；
-- `media.pak` 的 payload 为 733 个文件 / 113,002,637 B，容器大小另含头部/索引；
+- `media.pak` 当前为 733 个文件（无损 staging 96,848,117 B），容器大小另含
+  头部/索引，实测约 92.2 MB；
 - `Imouto Life.exe`、`bin\wolf_gdext.dll`、便携 ZIP 与 NSIS Setup 的体积
   以实际构建输出为准；
 - 包内 `checksums.txt` 和各外部 `.sha256` 是最终校验依据。
 
-精简 Data 验证：`smoke.gd` 输出 `pictures=4 sprites=4`；
+发行 Data 验证：`smoke.gd` 输出 `pictures=4 sprites=4`；
 `save_roundtrip.gd` 新游戏自动走到卧室并保存/重载均为 38 张图片，
 `System.sav` 哈希前后不变。
 
-其它选项：`--slim`、`--no-zip`、`--no-setup`、`--makensis PATH`、`--skip-build`、
+其它选项：`--no-zip`、`--no-setup`、`--makensis PATH`、`--skip-build`、
 `--force`、`--out-dir`、`--zip-dir`、`--manifest`、`--system-save`、`--preset`。
 
 GDExtension 与 media packer 默认使用 `[profile.release-dist]`：fat LTO、
@@ -454,35 +459,31 @@ GDExtension 与 media packer 默认使用 `[profile.release-dist]`：fat LTO、
   `GameView.gd` 再按实际 DPI 选择标题栏尺寸，避免把 256×256 图交给
   Windows 标题栏现场缩小。
 
-### 8.6 标准版与 slim 版命名
+### 8.6 单一无损媒体包命名
 
 公开发布的资产名固定为 `ImoutoLife-<version>-<platform>-<arch>-<kind>.exe|zip|apk`。
-`slim` 作为额外性质后缀，放在文件名末尾：
+每个平台只发布一个媒体包，不再生成标准/slim 双轨或额外后缀：
 
 ```text
 ImoutoLife-<version>-windows-amd64-setup.exe
 ImoutoLife-<version>-windows-amd64.zip
-ImoutoLife-<version>-windows-amd64-setup-slim.exe
-ImoutoLife-<version>-windows-amd64-slim.zip
 ImoutoLife-<version>-android-arm64.apk
-ImoutoLife-<version>-android-arm64-slim.apk
 SHA256SUMS.txt
 ```
 
-标准版直接打包原版媒体；slim 版先由
-`python tools/package/slim_media.py` 在 `work/out/slim/<version>/media-src/`
-生成逻辑路径不变的媒体树：PNG 转无损 WebP，JPEG 转 Q90 WebP，只有体积确实
-更小时才采用。随后标准版与 slim 版都经同一个 v2 `media-pack` 做逐条 zstd。
-`work/Data` 不会被修改。
+标准 profile 先由 `python tools/package/lossless_media.py` 在
+`work/out/lossless/<version>/media-src/` 生成逻辑路径不变的媒体树：PNG 转
+像素级无损 WebP，只有体积确实更小时才采用；JPEG 与 OGG/MP3/WAV 等已压缩音频
+保持原字节直拷，不再做二次有损编码。随后媒体树经同一个 v2 `media-pack` 做
+逐条 zstd。`work/Data` 不会被修改。`--delta` 仍可复用精确 WOLFDLT1 无损差分源，
+但输出文件名与发布契约不变。
 
 ```bash
-bash tools/package-godot.sh --slim
-bash tools/package-android.sh --slim --release --keystore ... --ks-user ... --ks-pass ...
+bash tools/package-godot.sh
+bash tools/package-android.sh --release --keystore ... --ks-user ... --ks-pass ...
 ```
 
-slim 默认输出到 `work/out/dist/godot-slim/<version>/` 与
-`work/out/dist/android-slim/<version>/`，避免覆盖标准版。GameView 对直接读缓冲
-的图片/音频按文件头识别 WebP/OGG，不依赖原文件扩展名。
+GameView 对直接读缓冲的图片/音频按文件头识别 WebP/OGG，不依赖原文件扩展名。
 
 ### 8.7 0.1.0 最终发布与清理记录（2026-11-19）
 
@@ -1098,7 +1099,7 @@ iOS 模板内设备 release 引擎库为
 | 组件 | 整改前 | 整改后 | 备注 |
 |---|---|---|---|
 | Python | PATH 默认 3.10.11 | 3.15.2 | `package_tui.bat` 优先 `PYTHON_BIN`，否则 `py -3` |
-| Pillow | 3.10 下 12.3.0、3.14 下 12.2.0 | 13.0.0 | 标准差分与 slim 都需要，不再只写“WebP 工具” |
+| Pillow | 3.10 下 12.3.0、3.14 下 12.2.0 | 13.0.0 | 标准差分与无损媒体都需要，不再只写“WebP 工具” |
 | Rust | 1.99.1 | 1.100.1 | `rust-toolchain.toml` 仍指向 stable；本机 stable = 1.100.1 |
 | rustup | 1.29.2 | 1.29.3 | 补装 `aarch64-linux-android` target |
 | NSIS | 3.11 | 3.13 | 项目内 `work/out/tools/nsis-3.13/nsis-3.13/makensis.exe`，`-VERSION` 输出 `v3.13` |
@@ -1116,8 +1117,8 @@ iOS 模板内设备 release 引擎库为
   调用统一改为 `"$PYTHON_BIN"`，不再依赖 PATH 中恰好是旧 Python。
 - TUI 环境行新增 Python 与 Pillow 版本；Godot/Android 预检在 Pillow
   缺失时直接失败并给出安装命令。
-- Android TUI 默认 debug 产物隔离到 `work/out/dist/android-debug/<version>`
-  与 `android-slim-debug/<version>`，并显式传 `--debug --out-dir`；
+- Android TUI 默认 debug 产物隔离到 `work/out/dist/android-debug/<version>`，
+  并显式传 `--debug --out-dir`；
   `dist/android/<version>` 只保留正式 release APK，避免 debug 包覆盖
   release 包。
 - `find_makensis()` 自动选择 `work/out/tools/nsis-*/nsis-*/makensis.exe`
@@ -1260,7 +1261,7 @@ Android 包内 `assets/android_data/media.pak.blob.cfb` 为
   38 个 ZIP entry，CRC 通过；更新后的 `SHA256SUMS.txt` 两行均校验通过。
 - `tools/package_tui.py --profile verify` 为
   `checked=22 missing=14 failed=0 hashed=29`；missing 均来自本轮未构建的
-  CLI/playable/slim 产物。
+  CLI/playable 产物。
 - `cargo fmt --all -- --check`、Clippy、`git diff --check` 与
   Godot smoke 通过；workspace 测试仅剩 23 个既有 `SaveData01` 夹具漂移
   target。
@@ -1329,7 +1330,7 @@ engine-only artifact ZIP 为 26,470,781 B /
   `SHA256SUMS.txt` 均已复核。
 - `tools/package_tui.py --profile verify` 为
   `checked=22 missing=14 failed=0 hashed=29`；missing 均来自未构建的
-  CLI/playable/slim 产物。
+  CLI/playable 产物。
 - `cargo fmt --all -- --check`、Clippy、`git diff --check`、脚本语法与
   Godot smoke 通过；完整 workspace 测试仍有既有存档/UI 夹具漂移。
 

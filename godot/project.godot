@@ -13,9 +13,17 @@ config_version=5
 config/name="妹！生活 ～单色～"
 config/description="Godot front-end for the WOLF RPG Editor runtime."
 run/main_scene="res://main.tscn"
+run/max_fps=60
 config/quit_on_go_back=false
 config/features=PackedStringArray("4.7")
 config/windows_native_icon="res://window_icon.ico"
+boot_splash/bg_color=Color(0, 0, 0, 1)
+boot_splash/image="res://assets/boot/splash_static.png"
+boot_splash/fullsize=false
+boot_splash/stretch_mode=1
+boot_splash/use_filter=true
+boot_splash/show_image=true
+boot_splash/minimum_display_time=0
 
 [autoload]
 
@@ -29,6 +37,7 @@ window/size/window_width_override=1024
 window/size/window_height_override=576
 window/stretch/mode="canvas_items"
 window/handheld/orientation=4
+window/dpi/allow_hidpi=true
 
 [dotnet]
 

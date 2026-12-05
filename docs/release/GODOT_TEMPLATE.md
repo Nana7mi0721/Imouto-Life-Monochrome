@@ -194,8 +194,8 @@ export GODOT_TEMPLATE_ANDROID="$PWD/work/out/godot-template/out/4.7.2-aggressive
 export GODOT_TEMPLATE_IOS="$PWD/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
 ```
 
-导出前把对应 preset 的 `custom_template/release` 指向该路径即可。标准版与 slim 版
-共用同一份模板；slim 只改变 `media.pak` 的媒体源。
+导出前把对应 preset 的 `custom_template/release` 指向该路径即可。所有平台共用
+同一份模板，只有 `media.pak` 的无损媒体源随平台容器调整。
 
 ## 清理
 

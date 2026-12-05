@@ -32,7 +32,7 @@ pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 /// Refuse absurd dimensions early: a corrupt header must not ask for a 4 GiB buffer.
 pub const MAX_DIMENSION: u32 = 16_384;
 
-/// The self-describing delta body used by the optional slim media pipeline.
+/// The self-describing delta body used by the exact media pipeline.
 const DELTA_MAGIC: &[u8; 8] = b"WOLFDLT1";
 const DELTA_HEADER_LEN: usize = 24;
 const DELTA_MODE_RECT_PATCH: u8 = 1;

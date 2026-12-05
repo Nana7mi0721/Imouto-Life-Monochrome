@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Stage a smaller media tree for the optional `-slim` release packages.
+"""Stage the lossless media tree used by every release package.
 
-The output keeps every manifest-relative path. PNG files become lossless WebP,
-JPEG files use high-quality WebP, and a converted body is only kept when it is
-meaningfully smaller than the original. Already-compressed audio is copied
-verbatim because changing its container requires an external encoder.
+The output keeps every manifest-relative path. PNG files become pixel-identical
+lossless WebP only when the converted body is smaller. JPEG and already
+compressed audio are copied byte-for-byte, so no release path applies a second
+lossy encode.
 
 The resulting tree is input to the normal `media-pack` binary, which still
 applies per-entry zstd compression and the release manifest allowlist.
@@ -15,14 +15,12 @@ from __future__ import annotations
 import argparse
 import io
 import shutil
-import sys
 from collections import Counter
 from pathlib import Path
 
 import release_data
 
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 PNG_MODES_UNSUPPORTED = {"I", "I;16", "I;16B", "I;16L", "F"}
 
 
@@ -61,7 +59,7 @@ def png_to_webp(source: Path) -> bytes | None:
     try:
         from PIL import Image
     except ImportError as error:
-        fail(f"Pillow is required for --slim media staging: {error}")
+        fail(f"Pillow is required for lossless media staging: {error}")
     with Image.open(source) as image:
         if image.format != "PNG" or image.mode in PNG_MODES_UNSUPPORTED:
             return None
@@ -79,38 +77,17 @@ def png_to_webp(source: Path) -> bytes | None:
         return output.getvalue()
 
 
-def jpeg_to_webp(source: Path, quality: int) -> bytes | None:
-    try:
-        from PIL import Image
-    except ImportError as error:
-        fail(f"Pillow is required for --slim media staging: {error}")
-    with Image.open(source) as image:
-        if image.format != "JPEG":
-            return None
-        image.load()
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        output = io.BytesIO()
-        image.save(output, format="WEBP", quality=quality, method=6)
-        return output.getvalue()
-
-
 def stage_one(
     source: Path,
     target: Path,
-    *,
-    jpeg_quality: int,
-    minimum_saving: float,
 ) -> tuple[str, int, int]:
     original_size = source.stat().st_size
     converted: bytes | None = None
     suffix = source.suffix.lower()
     if suffix == ".png":
         converted = png_to_webp(source)
-    elif suffix in {".jpg", ".jpeg"}:
-        converted = jpeg_to_webp(source, jpeg_quality)
 
-    if converted is not None and len(converted) <= int(original_size * minimum_saving):
+    if converted is not None and len(converted) < original_size:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(converted)
         return ("reencoded", original_size, len(converted))
@@ -126,20 +103,8 @@ def main() -> None:
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--dest", required=True, type=Path)
     parser.add_argument("--exclude-prefix", action="append", default=[])
-    parser.add_argument("--jpeg-quality", type=int, default=90)
-    parser.add_argument(
-        "--minimum-saving",
-        type=float,
-        default=0.95,
-        help="keep a re-encoded body only when it is at most this fraction of the source",
-    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-
-    if not 1 <= args.jpeg_quality <= 100:
-        fail("--jpeg-quality must be between 1 and 100")
-    if not 0.1 <= args.minimum_saving <= 1.0:
-        fail("--minimum-saving must be between 0.1 and 1.0")
 
     root = args.root.resolve(strict=True)
     if not root.is_dir():
@@ -171,12 +136,7 @@ def main() -> None:
     staged_bytes = 0
     for relative, source in sources.items():
         target = dest.joinpath(*release_data.path_parts(relative))
-        kind, before, after = stage_one(
-            source,
-            target,
-            jpeg_quality=args.jpeg_quality,
-            minimum_saving=args.minimum_saving,
-        )
+        kind, before, after = stage_one(source, target)
         kinds[kind] += 1
         source_bytes += before
         staged_bytes += after
@@ -187,7 +147,7 @@ def main() -> None:
         missing = sorted(expected - actual)
         extra = sorted(actual - expected)
         fail(
-            "slim media tree does not match the manifest:\n"
+            "lossless media tree does not match the manifest:\n"
             + "\n".join(
                 [f"  missing {rel}" for rel in missing]
                 + [f"  extra {rel}" for rel in extra]
@@ -195,7 +155,7 @@ def main() -> None:
         )
     savings = 0.0 if source_bytes == 0 else 100.0 * (1.0 - staged_bytes / source_bytes)
     print(
-        f"slim media: {len(sources)} files / {source_bytes} bytes -> "
+        f"lossless media: {len(sources)} files / {source_bytes} bytes -> "
         f"{staged_bytes} bytes ({savings:.1f}% smaller), "
         f"reencoded={kinds['reencoded']} copied={kinds['copied']}"
     )

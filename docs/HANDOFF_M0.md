@@ -261,7 +261,28 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-02）
+### 11.1 当前状态（2026-12-06）
+
+* **2026-12-06 姊妹作可迁移特性第一批（未发布）**：
+  媒体发版改为单一无损包：`tools/package/slim_media.py` 重命名为
+  `tools/package/lossless_media.py`，PNG 只在像素级无损 WebP 更小时采用，
+  JPEG/OGG/MP3/WAV 原字节直拷；`--slim`、`godot-slim` / `android-slim`
+  双轨与 `-slim` 文件名已从打包脚本、TUI 和现行文档移除。标准 profile
+  现在会先 stage 无损媒体树，`--delta` 仍保留为精确 WOLFDLT1 路径。
+  本作真实数据实测：733 个媒体文件 / 113,002,637 B →
+  96,848,117 B（476 个 PNG 转无损 WebP，257 个复制）；逐项复核
+  476 个 WebP PNG 像素一致、195 个 JPEG 与 62 个音频字节一致；打包后
+  `media.pak` 为 92,226,816 B，Rust 图片解码 sweep 3/3 通过。
+  Windows 侧补齐 `ICON_SMALL2` / `ICON_BIG` 与
+  `GCLP_HICON` / `GCLP_HICONSM` 回退，保留 Godot 大图标；
+  `godot/project.godot` 新增纯黑 boot splash、`allow_hidpi=true` 与
+  `run/max_fps=60`。验证：`cargo fmt --check`、`cargo check -p wolf-gdext`、
+  `cargo clippy -p wolf-gdext --all-targets -- -D warnings`、
+  Godot smoke（`pictures=4 sprites=4`）、
+  `wolf-cli verify` PASS 64 / 1 SKIP；全工作区测试仍有已知
+  `SaveData01` / `m17_ui_regressions` 夹具漂移与 `wolf-audio`
+  并行 scratch 竞态，均与本轮改动无关。详见
+  `docs/HANDOFF_PROGRESS.md` 2026-12-06 条目。
 
 * **2026-12-02 本机 Cargo 接入 `huacnlee/cargo`（开发环境，未改 CI）**：
   当前 Windows 用户的 `cargo` 已替换为

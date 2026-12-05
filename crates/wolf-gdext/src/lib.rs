@@ -222,13 +222,13 @@ impl WolfGame {
         }
     }
 
-    /// Replaces only the Windows caption icon with a high-resolution HICON.
+    /// Updates the Windows small window icons and mirrors them into the class.
     ///
     /// Godot's native-icon path picks an exact 16x16 frame for `ICON_SMALL`,
     /// which looks coarse when Windows scales the caption for high DPI. This
-    /// bridge sends a DPI-sized HICON as `WM_SETICON ICON_SMALL`; the taskbar
-    /// and Alt-Tab keep Godot's large `ICON_BIG`. It is a no-op off Windows and
-    /// in headless mode.
+    /// bridge installs a DPI-sized HICON as `ICON_SMALL`, `ICON_SMALL2` and
+    /// `GCLP_HICONSM`, while keeping Godot's existing large icon for `ICON_BIG`,
+    /// `GCLP_HICON` and Alt-Tab. It is a no-op off Windows and in headless mode.
     #[func]
     fn set_titlebar_icon(&self, image: Gd<Image>) -> bool {
         #[cfg(windows)]
@@ -1310,8 +1310,13 @@ mod windows_titlebar_icon {
     use godot::obj::Singleton;
     use godot::prelude::Gd;
 
+    const WM_GETICON: u32 = 0x007F;
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const ICON_SMALL2: usize = 2;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
     const SM_CXSMICON: i32 = 49;
     const BI_RGB: u32 = 0;
     const ICON_RESOURCE_VERSION: u32 = 0x0003_0000;
@@ -1322,6 +1327,14 @@ mod windows_titlebar_icon {
         fn GetDpiForWindow(window: isize) -> u32;
         fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
+        #[cfg(target_pointer_width = "64")]
+        fn GetClassLongPtrW(window: isize, index: i32) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetClassLongPtrW(window: isize, index: i32, value: isize) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn GetClassLongW(window: isize, index: i32) -> u32;
+        #[cfg(target_pointer_width = "32")]
+        fn SetClassLongW(window: isize, index: i32, value: u32) -> u32;
         fn CreateIconFromResourceEx(
             resource: *const u8,
             size: u32,
@@ -1374,10 +1387,50 @@ mod windows_titlebar_icon {
             icon
         };
 
+        let large = unsafe { large_icon(window) };
         unsafe {
             SendMessageW(window, WM_SETICON, ICON_SMALL, icon);
+            SendMessageW(window, WM_SETICON, ICON_SMALL2, icon);
+            if large != 0 {
+                SendMessageW(window, WM_SETICON, ICON_BIG, large);
+            }
+            set_class_icon(window, GCLP_HICONSM, icon);
+            if large != 0 {
+                set_class_icon(window, GCLP_HICON, large);
+            }
         }
         true
+    }
+
+    unsafe fn large_icon(window: isize) -> isize {
+        let icon = SendMessageW(window, WM_GETICON, ICON_BIG, 0);
+        if icon != 0 {
+            icon
+        } else {
+            class_icon(window, GCLP_HICON)
+        }
+    }
+
+    unsafe fn class_icon(window: isize, index: i32) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            GetClassLongPtrW(window, index)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            GetClassLongW(window, index) as isize
+        }
+    }
+
+    unsafe fn set_class_icon(window: isize, index: i32, icon: isize) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            SetClassLongPtrW(window, index, icon);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            SetClassLongW(window, index, icon as u32);
+        }
     }
 
     fn window_handle() -> Option<isize> {

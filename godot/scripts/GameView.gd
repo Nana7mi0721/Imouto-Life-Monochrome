@@ -20,8 +20,8 @@ const TITLEBAR_ICON_SMALL_SIZES := [16, 20, 24, 32, 40, 48]
 const FPS_MODE_CAPS := [60, 30, 15]
 const FPS_MODE_SPECS := ["High Spec/Smooth", "Med Spec/Normal", "Low Spec/Rough"]
 ## Windows' native-icon path uses the ICO's exact 16x16 frame for the caption.
-## A high-resolution HICON for ICON_SMALL keeps that title-bar icon crisp at
-## high DPI; the taskbar keeps the ICO's large icon_windows frame.
+## A high-resolution HICON for ICON_SMALL/ICON_SMALL2 keeps the caption and
+## taskbar fallback crisp at high DPI; the large icon_windows frame is kept.
 const TITLEBAR_ICON_PATH := "res://icon_titlebar.png"
 ## The save-page notice sits above every game picture/text but below the pointer.
 const SAVE_NOTICE_Z := 99990
@@ -3211,11 +3211,12 @@ func _center_window(size: Vector2i) -> void:
 	DisplayServer.window_set_position(position)
 
 
-## Replaces only the Windows title-bar icon with the high-resolution inusuku head crop.
+## Updates the Windows caption/taskbar small icons with the high-resolution
+## inusuku head crop and mirrors them into the window class.
 ##
-## The runtime ICO still supplies the taskbar/Alt-Tab icon. This bridge is a no-op
-## in headless/capture runs and on non-Windows hosts, and it is skipped when an older
-## GDExtension without the method is loaded.
+## The runtime ICO still supplies the large taskbar/Alt-Tab icon. This bridge is a
+## no-op in headless/capture runs and on non-Windows hosts, and it is skipped when
+## an older GDExtension without the method is loaded.
 func _apply_window_titlebar_icon() -> void:
 	if DisplayServer.get_name() == "headless" or OS.get_name() != "Windows":
 		return

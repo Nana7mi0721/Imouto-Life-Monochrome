@@ -149,19 +149,15 @@ work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned-engine.ipa
 work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
 ```
 
-标准与 slim 同时私有构建时，使用同一份 engine-only IPA，分别注入对应 Data：
+私有构建只有一个无损 Data 包，直接注入同一份 engine-only IPA：
 
 ```text
 ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
   源 Data: work/out/dist/godot/0.1.1/Data
-
-ImoutoLife-0.1.1-ios-arm64-unsigned-slim.ipa
-  源 Data: work/out/dist/godot-slim/0.1.1/Data
 ```
 
-slim 后缀保持在文件名末尾，符合
-`名字-版本-平台-指令集-额外性质说明[-slim]` 的命名规则。两个 IPA 的 Bundle ID、
-版本、签名流程与存档位置相同，同一设备只安装其中一个变体即可。
+Windows、Android、iOS 三端复用同一份 `media.pak` 媒体契约；文件名不再带
+`-slim` 后缀，Bundle ID、版本、签名流程与存档位置保持一致。
 
 也可以直接使用位置参数，省略显式 `--out`：
 

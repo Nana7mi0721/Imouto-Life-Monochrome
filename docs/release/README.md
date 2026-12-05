@@ -15,14 +15,12 @@
 ## 产物与交付路径
 
 - **Windows 发行包**：`work/out/dist/godot/<version>/` 与命名规范的
-  `ImoutoLife-<version>-windows-amd64-setup.exe` / `.zip`（可选 `-slim` 媒体精简版）
-- **Android 安装包**：`work/out/dist/android/<version>/` 与
-  `work/out/dist/android-slim/<version>/`，文件名为
-  `ImoutoLife-<version>-android-arm64.apk` / `-slim.apk`。
+  `ImoutoLife-<version>-windows-amd64-setup.exe` / `.zip`。
+- **Android 安装包**：`work/out/dist/android/<version>/`，文件名为
+  `ImoutoLife-<version>-android-arm64.apk`。
   `media.pak` 以未压缩的 `.blob.cfb` 留在 APK 内并由运行时直接随机读取，
   首次启动不再复制第二份到应用数据目录。
 - **iOS IPA**：`work/out/dist/ios/<version>/`。CI 产出 engine-only
   `ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`；注入数据后的 Release
-  附件为标准 `ImoutoLife-<version>-ios-arm64-unsigned.ipa` 与 slim
-  `ImoutoLife-<version>-ios-arm64-unsigned-slim.ipa`。engine-only IPA
+  附件为 `ImoutoLife-<version>-ios-arm64-unsigned.ipa`。engine-only IPA
   保留在 CI artifact/本地；IPA 与注入后的 Data 均不提交仓库。
