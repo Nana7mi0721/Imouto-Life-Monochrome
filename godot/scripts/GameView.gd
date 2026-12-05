@@ -2931,6 +2931,22 @@ func _without_runtime_cursor(sprites: Array) -> Array:
 	return kept
 
 
+## Releases rebuildable caches before a mobile host can reclaim the process.
+##
+## Live VM/map/message state stays in Rust. The next frame re-decodes images and
+## rebuilds the atlas; the active BGM/BGS streams keep their own player references.
+func _trim_memory_caches_for_background() -> void:
+	if wolf != null and wolf.has_method("trim_memory_caches"):
+		wolf.trim_memory_caches()
+	atlas_texture = null
+	atlas_len = -1
+	atlas_pixel_size = Vector2i.ZERO
+	audio_cache.clear()
+	audio_cache_sizes.clear()
+	audio_cache_order.clear()
+	save_return_texture = null
+
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_IN or what == NOTIFICATION_APPLICATION_FOCUS_IN:
 		# The OS may report a button as already held on the frame the window comes
@@ -2950,6 +2966,7 @@ func _notification(what: int) -> void:
 		_pause_audio_for_background()
 		_save_settings_on_exit()
 		_clear_held_input()
+		_trim_memory_caches_for_background()
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
 		_resume_audio_after_background()
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:

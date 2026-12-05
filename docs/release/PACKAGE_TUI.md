@@ -126,6 +126,11 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 
 校验只读文件，不启动游戏窗口、不模拟按键、不抢前台。
 
+底层 Godot 导入/导出经 `tools/run_godot_headless.py` 包装，三端打包完成后
+还会自动运行 `tools/release_audit.py`。因此成功的 Windows/Android/iOS
+日志末尾应出现 `RELEASE_AUDIT_OK files=... bytes=... archives=... hashed=...`；
+出现 `RELEASE_AUDIT_FAIL` 时即使文件已生成也不得发布。
+
 ## 5. 与底层脚本的关系
 
 | profile | 底层命令 |

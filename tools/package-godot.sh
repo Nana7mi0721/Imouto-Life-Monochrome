@@ -316,9 +316,15 @@ EXPORT_EXE="$OUT_DIR/Imouto Life.exe"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 LOSSLESS_MEDIA_TOOL="$REPO/tools/package/lossless_media.py"
 DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
+GODOT_HEADLESS_TOOL="$REPO/tools/run_godot_headless.py"
+RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 [ -f "$RELEASE_DATA_TOOL" ] || die "release Data helper missing: $RELEASE_DATA_TOOL"
 [ -f "$LOSSLESS_MEDIA_TOOL" ] || \
     die "lossless media helper missing: $LOSSLESS_MEDIA_TOOL"
+[ -f "$GODOT_HEADLESS_TOOL" ] || \
+    die "Godot headless wrapper missing: $GODOT_HEADLESS_TOOL"
+[ -f "$RELEASE_AUDIT_TOOL" ] || \
+    die "release audit helper missing: $RELEASE_AUDIT_TOOL"
 if [ "$DELTA" -eq 1 ] && [ ! -f "$DELTA_MEDIA_TOOL" ]; then
     die "delta media helper missing: $DELTA_MEDIA_TOOL"
 fi
@@ -678,7 +684,11 @@ fi
 
 if [ ! -f "$GODOT_PROJECT/.godot/extension_list.cfg" ]; then
     echo "==> importing Godot project"
-    "$GODOT" --headless --path "$GODOT_PROJECT" --import
+    "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+        --godot "$(cygpath -w "$GODOT")" \
+        --project "$(cygpath -w "$GODOT_PROJECT")" \
+        --mode import \
+        --expect-file "$(cygpath -w "$GODOT_PROJECT/.godot/extension_list.cfg")"
 fi
 
 if [ "$DELTA" -eq 1 ]; then
@@ -740,8 +750,14 @@ EXPORT_EXE_WIN="$(cygpath -w "$EXPORT_EXE")"
 GODOT_PROJECT_WIN="$(cygpath -w "$GODOT_PROJECT")"
 apply_custom_template
 echo "==> exporting Godot release"
-"$GODOT" --headless --path "$GODOT_PROJECT_WIN" \
-    --export-release "$PRESET_NAME" "$EXPORT_EXE_WIN"
+"$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+    --godot "$(cygpath -w "$GODOT")" \
+    --project "$GODOT_PROJECT_WIN" \
+    --mode export \
+    --timeout 600 \
+    --shutdown-grace 20 \
+    --expect-file "$(cygpath -w "$EXPORT_EXE")" \
+    -- --export-release "$PRESET_NAME" "$EXPORT_EXE_WIN"
 
 [ -f "$EXPORT_EXE" ] || die "Godot export did not create: $EXPORT_EXE"
 echo "==> setting Windows version-resource language to zh-CN"
@@ -995,6 +1011,16 @@ if [ "$MAKE_SETUP" -eq 1 ]; then
 fi
 
 publish_sha256sums "$ZIP_DIR" "${WINDOWS_ARTIFACT_NAMES[@]}"
+
+echo "==> auditing Windows release payload"
+"$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" --dist "$OUT_DIR" --platform windows
+AUDIT_ARTIFACTS=(--platform windows-archive)
+for artifact in "$ZIP_PATH" "$SETUP_PATH" "$ZIP_DIR/SHA256SUMS.txt"; do
+    [ -e "$artifact" ] && AUDIT_ARTIFACTS+=(--dist "$artifact")
+done
+if [ "${#AUDIT_ARTIFACTS[@]}" -gt 1 ]; then
+    "$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" "${AUDIT_ARTIFACTS[@]}"
+fi
 
 echo "==> package contents"
 find "$OUT_DIR" -maxdepth 2 -type f -printf '%12s  %P\n' | sort -k2 | sed -n '1,80p'

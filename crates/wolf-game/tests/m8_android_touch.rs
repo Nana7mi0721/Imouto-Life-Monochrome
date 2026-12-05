@@ -226,6 +226,35 @@ fn asset_cache_byte_limit_evicts_lru_without_game_data() {
 }
 
 #[test]
+fn background_trim_drops_rebuildable_caches_but_keeps_runtime_state() {
+    let Some(mut game) = open_bedroom() else {
+        return;
+    };
+    game.set_playtime_frames(12_345);
+    let _ = game
+        .assets
+        .load("SystemGraphic/TitleGraphic.png")
+        .expect("load title graphic");
+    assert!(!game.assets.is_empty());
+    let _ = game.text_quads();
+
+    game.trim_memory_caches();
+
+    assert!(game.assets.is_empty(), "decoded images must be dropped");
+    assert_eq!(game.assets.cache_bytes(), 0);
+    assert_eq!(
+        game.text_cache_stats().pictures,
+        0,
+        "text-layout quads must be dropped"
+    );
+    assert_eq!(
+        game.playtime_frames(),
+        12_345,
+        "live runtime state must survive the cache trim"
+    );
+}
+
+#[test]
 fn save_dir_isolation_and_system_sav_template_fallback() {
     let Some(root) = require_data_root() else {
         return;

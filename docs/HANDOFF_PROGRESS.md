@@ -3289,3 +3289,39 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `wolf-audio` 3/3 通过。
   临时 `work/out/lossless/0.1.3`（约 190 MB）已在记录后清理；
   未创建 tag、Release 或上传发布资产。
+
+* **2026-12-06 姊妹作可迁移特性第二批**：
+  继续按 `docs/reviews/lwsmf_to_monochrome_transferable_features_analysis.md`
+  落地 P1.1 + P1.4 + P2.1 + P2.2。
+  P1.1：新增 `Game::trim_memory_caches()`，只回收解码资产、文本布局
+  quads 和存档摘要缓存，VM、地图、消息、音频与当前存档保持不变；
+  `WolfGame::trim_memory_caches()` 同步重置 CPU atlas。Godot 在
+  `NOTIFICATION_APPLICATION_PAUSED` 清 atlas、音频缓存和存档返回纹理，
+  保留 `frozen_texture`。新增真实数据回归
+  `background_trim_drops_rebuildable_caches_but_keeps_runtime_state`
+  （`m8_android_touch` 7/7），smoke 校验新 API 并打印
+  `smoke: memory_trim_api=ok`。
+  P1.4：核对 `android_data.py` 已使用 312/432（72%）前景安全区与
+  浅色角点背景；新增 `tools/test_android_icons.py` 固化 312×312 bbox
+  和 `(220,220,220)` 背景，无需改实现。
+  P2.1：新增 `tools/run_godot_headless.py`，使用隔离 EditorSettings
+  禁用网络/更新与 Android ADB shutdown，链接或复制
+  `export_templates` / `keystores`，检测 import/export 目标产物，
+  对超时和 Godot teardown 挂起做进程树回收。已接入
+  `package-godot.sh`、`package-android.sh`、`package-ios.sh` 与
+  `smoke-godot.sh` 的 import 路径；真实 import 与临时 Windows 导出
+  均成功。
+  P2.2：新增 `tools/release_audit.py`，拒绝 slim/test/debug/开发插件/
+  engine-only IPA 命名和归档内容，扫描 ZIP/APK/IPA 成员、发布文本中的
+  绝对路径与联系方式泄露，校验 `checksums.txt` / `SHA256SUMS.txt`；
+  三端打包末尾自动执行，`--repo-scan` 检查仓库文本。官方游戏联系地址
+  作为唯一白名单。用现有 0.1.3 包复核：Windows files=22 /
+  bytes=152,973,711 / hashed=21，Android files=5 /
+  bytes=108,842,415 / archives=1 / hashed=4，iOS files=2 /
+  bytes=129,733,003 / archives=1 / hashed=2；仓库扫描 `leaks=0`。
+  验证：`cargo fmt --all -- --check`、`git diff --check`、
+  Python 12/12、`m8_android_touch` 7/7、`bash tools/smoke-godot.sh`
+  exit 0（`pictures=4 sprites=4`）、`wolf-cli verify` PASS 64 / 1 SKIP。
+  清理 `work/out/godot-headless-export`（109 MB）与 import/export 日志；
+  当前 `du -sh .` 为 2.3 GB（work 1.8 GB：Data 183 MB、out 1.6 GB；
+  target 418 MB）。未创建 tag、Release 或上传发布资产。

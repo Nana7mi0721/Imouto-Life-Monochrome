@@ -49,6 +49,12 @@ func _init() -> void:
 		push_error("smoke: start_title failed")
 		quit(1)
 		return
+	if not wolf.has_method("trim_memory_caches"):
+		push_error("smoke: WolfGame.trim_memory_caches is missing")
+		quit(1)
+		return
+	wolf.call("trim_memory_caches")
+	print("smoke: memory_trim_api=ok")
 
 	var max_pictures := 0
 	var max_sprites := 0

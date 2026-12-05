@@ -1482,6 +1482,17 @@ impl Game {
         self.assets.set_cache_byte_limit(limit);
     }
 
+    /// Drops caches that can be rebuilt from disk or live runtime state.
+    ///
+    /// Mobile hosts call this when the app is backgrounded. The VM, map, messages,
+    /// history, audio state and current save are deliberately left untouched; the
+    /// next frame re-decodes images and re-lays text as needed.
+    pub fn trim_memory_caches(&mut self) {
+        self.assets.clear();
+        self.text_cache.borrow_mut().pictures.clear();
+        self.save_summary_cache.borrow_mut().clear();
+    }
+
     /// Enables or disables touch-mode input and UI adaptations.
     pub fn set_touch_mode(&mut self, enabled: bool) {
         self.touch_mode = enabled;

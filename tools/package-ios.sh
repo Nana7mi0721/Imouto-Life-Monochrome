@@ -257,10 +257,16 @@ IOS_LIB="$REPO/godot/bin/ios/libwolf_gdext.a"
 BUILD_SCRIPT="$REPO/tools/build-ios.sh"
 IOS_ICON="$REPO/godot/icon_android.png"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
+GODOT_HEADLESS_TOOL="$REPO/tools/run_godot_headless.py"
+RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 grep -Fxq 'window/handheld/orientation=4' "$REPO/godot/project.godot" || \
     die "godot/project.godot must set window/handheld/orientation=4 (sensorLandscape)"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
+[ -f "$GODOT_HEADLESS_TOOL" ] || \
+    die "Godot headless wrapper missing: $GODOT_HEADLESS_TOOL"
+[ -f "$RELEASE_AUDIT_TOOL" ] || \
+    die "release audit helper missing: $RELEASE_AUDIT_TOOL"
 [ -f "$IOS_ICON" ] || die "missing iOS app icon: $IOS_ICON"
 grep -Fq 'name="iOS"' "$PRESET_FILE" || die "missing iOS export preset in: $PRESET_FILE"
 grep -Fq 'platform="iOS"' "$PRESET_FILE" || die "iOS export preset has no iOS platform"
@@ -289,13 +295,24 @@ fi
 
 if [ ! -f "$REPO/godot/.godot/extension_list.cfg" ]; then
     echo "==> importing Godot project"
-    "$GODOT" --headless --path "$REPO/godot" --import
+    "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+        --godot "$GODOT" \
+        --project "$REPO/godot" \
+        --mode import \
+        --expect-file "$REPO/godot/.godot/extension_list.cfg"
 fi
 
 EXPORT_TARGET="$OUT_DIR/ImoutoLife.xcodeproj"
 echo "==> exporting Godot iOS project only: $EXPORT_TARGET"
 apply_custom_template
-"$GODOT" --headless --path "$REPO/godot" --export-release "iOS" "$EXPORT_TARGET"
+"$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+    --godot "$GODOT" \
+    --project "$REPO/godot" \
+    --mode export \
+    --timeout 600 \
+    --shutdown-grace 20 \
+    --expect-file "$EXPORT_TARGET" \
+    -- --export-release "iOS" "$EXPORT_TARGET"
 
 find_xcodeproj() {
     local candidate
@@ -425,6 +442,12 @@ rm -rf -- "$STAGE_DIR" "$DERIVED_DATA"
     cd "$OUT_DIR"
     shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt
 )
+
+echo "==> auditing iOS release payload"
+"$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" \
+    --dist "$IPA_PATH" \
+    --dist "$OUT_DIR/SHA256SUMS.txt" \
+    --platform ios
 
 echo "==> unsigned iOS IPA ready"
 echo "    IPA: $IPA_PATH"

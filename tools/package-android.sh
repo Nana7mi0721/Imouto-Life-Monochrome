@@ -320,6 +320,8 @@ DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
 ANDROID_DATA_TOOL="$REPO/tools/package/android_data.py"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
 BUILD_ANDROID_SCRIPT="$REPO/tools/build-android.sh"
+GODOT_HEADLESS_TOOL="$REPO/tools/run_godot_headless.py"
+RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 LOSSLESS_MEDIA_ROOT="$REPO/work/out/lossless/$VERSION/media-src"
 DELTA_MEDIA_ROOT="$REPO/work/out/delta/$VERSION/media-src"
 DELTA_REPORT="$REPO/work/out/delta/$VERSION/delta-report.json"
@@ -339,6 +341,10 @@ fi
 [ -f "$ANDROID_DATA_TOOL" ] || die "Android Data helper missing: $ANDROID_DATA_TOOL"
 [ -f "$PRESET_TEMPLATE_TOOL" ] || die "export-template helper missing: $PRESET_TEMPLATE_TOOL"
 [ -f "$BUILD_ANDROID_SCRIPT" ] || die "Android build script missing: $BUILD_ANDROID_SCRIPT"
+[ -f "$GODOT_HEADLESS_TOOL" ] || \
+    die "Godot headless wrapper missing: $GODOT_HEADLESS_TOOL"
+[ -f "$RELEASE_AUDIT_TOOL" ] || \
+    die "release audit helper missing: $RELEASE_AUDIT_TOOL"
 [ -x "$GODOT" ] || die "Godot executable not found: $GODOT"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
 [ -f "$GDEXT_FILE" ] || die "missing GDExtension manifest: $GDEXT_FILE"
@@ -990,7 +996,11 @@ fi
 # 5. Ensure Godot project is imported (also refreshes resource registry for android_data/).
 if [ ! -f "$GODOT_PROJECT/.godot/extension_list.cfg" ]; then
     echo "==> importing Godot project"
-    "$GODOT" --headless --path "$(to_win_path "$GODOT_PROJECT")" --import
+    "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+        --godot "$(to_win_path "$GODOT")" \
+        --project "$(to_win_path "$GODOT_PROJECT")" \
+        --mode import \
+        --expect-file "$(to_win_path "$GODOT_PROJECT/.godot/extension_list.cfg")"
 fi
 
 # 6. Prepare output directory safely.
@@ -1009,8 +1019,14 @@ GODOT_PROJECT_WIN="$(to_win_path "$GODOT_PROJECT")"
 APK_PATH_WIN="$(to_win_path "$APK_PATH")"
 apply_custom_template
 echo "==> exporting Android APK ($BUILD_MODE): $APK_PATH"
-"$GODOT" --headless --path "$GODOT_PROJECT_WIN" \
-    "$EXPORT_FLAG" "$PRESET_NAME" "$APK_PATH_WIN"
+"$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
+    --godot "$(to_win_path "$GODOT")" \
+    --project "$GODOT_PROJECT_WIN" \
+    --mode export \
+    --timeout 600 \
+    --shutdown-grace 20 \
+    --expect-file "$APK_PATH_WIN" \
+    -- "$EXPORT_FLAG" "$PRESET_NAME" "$APK_PATH_WIN"
 [ -s "$APK_PATH" ] || die "Godot export did not produce APK: $APK_PATH"
 
 # 8. Verify APK contents.
@@ -1078,6 +1094,9 @@ echo "==> writing checksums.txt"
 )
 
 publish_sha256sums "$OUT_DIR" "${ANDROID_ARTIFACT_NAMES[@]}"
+
+echo "==> auditing Android release payload"
+"$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" --dist "$OUT_DIR" --platform android
 
 echo "==> Android package contents"
 ls -lh "$OUT_DIR"

@@ -263,6 +263,29 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-06）
 
+* **2026-12-06 姊妹作可迁移特性第二批（未发布）**：
+  P1.1 后台缓存回收：`Game::trim_memory_caches()` 清理解码资产、
+  文本布局 quads 与存档摘要缓存，保留 VM、地图、消息、音频和当前存档；
+  `WolfGame.trim_memory_caches()` 额外重置 CPU atlas。Godot 在
+  `NOTIFICATION_APPLICATION_PAUSED` 清 atlas、音频缓存和存档返回纹理，
+  不动冻结帧纹理。新增数据回归 `m8_android_touch` 7/7，smoke 输出
+  `memory_trim_api=ok`。
+  P1.4：Android adaptive icon 现行 312/432 前景安全区与浅色背景由
+  `tools/test_android_icons.py` 固化（312×312 bbox、`(220,220,220)`）。
+  P2.1：新增 `tools/run_godot_headless.py`，隔离编辑器设置、链接或复制
+  导出模板与 keystore，检测目标产物、超时及 Godot 退出挂起，已接入
+  Windows/Android/iOS 打包与 smoke import。
+  P2.2：新增 `tools/release_audit.py`，拦截 slim/test/debug/开发插件/
+  engine-only IPA 命名与归档内容，扫描绝对路径和联系方式泄露，校验
+  checksums，并支持 `--repo-scan`；三端打包末尾自动执行。
+  验证：Python 12/12、`cargo fmt --all -- --check`、`git diff --check`、
+  `m8_android_touch` 7/7、`bash tools/smoke-godot.sh`
+  （`pictures=4 sprites=4`）、`wolf-cli verify` PASS 64 / 1 SKIP、
+  `release_audit.py --repo-scan` 输出 `leaks=0`。清理 headless scratch
+  约 109 MB 与两份日志；当前 `du -sh .` 为 2.3 GB（work 1.8 GB，
+  其中 Data 183 MB、out 1.6 GB；target 418 MB）。未创建 tag、Release
+  或上传资产。
+
 * **2026-12-06 姊妹作可迁移特性第一批（未发布）**：
   媒体发版改为单一无损包：`tools/package/slim_media.py` 重命名为
   `tools/package/lossless_media.py`，PNG 只在像素级无损 WebP 更小时采用，

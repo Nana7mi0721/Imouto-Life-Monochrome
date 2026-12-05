@@ -32,6 +32,8 @@
 | `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一调用下方各打包脚本、写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
 | `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认对 PNG 做像素级无损 WebP，JPEG/音频原字节直拷，`GODOT_TEMPLATE_WINDOWS` 可指定定制 2D 模板 |
 | `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，`GODOT_TEMPLATE_ANDROID` 可指定定制模板 |
+| `run_godot_headless.py` | Godot headless 运行包装 | 隔离编辑器设置，链接或复制模板与 keystore，检测 import/export 产物，超时或 teardown 挂起时回收进程树；三端打包与 smoke 自动调用 |
+| `release_audit.py` | 发布包与仓库审计 | 拒绝 slim/test/debug/开发插件/engine-only IPA，扫描归档成员、发布文本、路径/联系方式泄露并校验 checksums；打包末尾自动执行，`--repo-scan` 检查仓库文本 |
 | `build-godot-template.sh` | 定制 Godot 导出模板 | 拉取匹配源码并用 SCons 构建精简 Windows/Android 模板，产物在 `work/out/godot-template/out/<version>/` |
 | `package/normalize_windows_integrity.sh` | 修复 Windows 可执行文件的 Low 完整性标签 | 在 Low 工作区生成的 NSIS Setup 会被 Windows 以低完整性启动，无法写 `%TEMP%`；脚本在不提权的前提下把文件改回 Medium，内容与哈希不变 |
 | `package-playable.sh` | 快速便携测试包 | 供内部测试用的轻量级打包 |

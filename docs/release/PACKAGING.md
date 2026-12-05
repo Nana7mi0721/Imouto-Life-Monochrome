@@ -348,6 +348,19 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
 `media-pack --root DIR --manifest FILE --include-prefix PREFIX ... --output FILE`，
 其中 `--include-prefix` 固定重复 7 次，`--output` 为 `Data/media.pak`。
 
+Godot headless import/export 统一经 `tools/run_godot_headless.py` 调用。包装器
+使用隔离的 EditorSettings，关闭网络/更新与 Android ADB shutdown，链接或复制
+用户的 `export_templates/` 与 `keystores/`，等待目标文件出现并稳定；超时或
+Godot 在导出完成后的 teardown 挂起时只回收该进程树。`package-godot.sh`、
+`package-android.sh`、`package-ios.sh` 与 `smoke-godot.sh` 均复用此路径，不再
+直连用户编辑器配置。
+
+三端产物在写 checksums 后还会执行 `tools/release_audit.py`：拒绝 slim/test/
+debug 资产、开发插件和 engine-only IPA，检查 ZIP/APK/IPA 成员与可读文本中的
+绝对路径/联系方式泄露，并复核校验和清单。Windows 还会单独审计便携 ZIP 与
+NSIS 安装包。发布前可额外运行 `python tools/release_audit.py --repo-scan`
+检查仓库文本；只有官方游戏联系地址在白名单内。
+
 ### 8.4 NSIS 安装版
 
 安装脚本模板是 `tools/package/ImoutoLife.nsi.in`，由

@@ -41,10 +41,30 @@ if [ -z "$GODOT" ] || [ ! -x "$GODOT" ]; then
     exit 2
 fi
 DATA_ROOT="${WOLF_DATA_ROOT:-$PWD/work/Data}"
+PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-}}"
+if [ -z "$PYTHON_BIN" ]; then
+    PYTHON_BIN="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+fi
+[ -n "$PYTHON_BIN" ] || {
+    echo "error: Python 3 was not found; set PYTHON_BIN." >&2
+    exit 2
+}
+
+to_win_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 
 bash tools/build-godot.sh
 if [ ! -f godot/.godot/extension_list.cfg ]; then
-    "$GODOT" --headless --path godot --import
+    "$PYTHON_BIN" tools/run_godot_headless.py \
+        --godot "$(to_win_path "$GODOT")" \
+        --project "$(to_win_path "$REPO/godot")" \
+        --mode import \
+        --expect-file "$(to_win_path "$REPO/godot/.godot/extension_list.cfg")"
 fi
 
 "$GODOT" --headless --path godot --script res://tests/smoke.gd -- \

@@ -313,6 +313,18 @@ impl WolfGame {
         }
     }
 
+    /// Releases rebuildable CPU-side image, text-layout and save-summary caches.
+    ///
+    /// Mobile hosts call this when the app moves to the background. The live game
+    /// state is preserved and the next frame rebuilds only what it needs.
+    #[func]
+    fn trim_memory_caches(&mut self) {
+        if let Some(game) = self.game.as_mut() {
+            game.trim_memory_caches();
+        }
+        self.atlas = Atlas::new();
+    }
+
     /// Enables or disables touch-mode input and UI adaptations.
     #[func]
     fn set_touch_mode(&mut self, enabled: bool) {
