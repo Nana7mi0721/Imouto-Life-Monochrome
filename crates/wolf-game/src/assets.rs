@@ -37,6 +37,8 @@ const DELTA_MAGIC: &[u8; 8] = b"WOLFDLT1";
 const DELTA_HEADER_LEN: usize = 24;
 const DELTA_MODE_RECT_PATCH: u8 = 1;
 const DELTA_MODE_SPARSE_CROP: u8 = 2;
+const DELTA_MODE_MASKED_PATCH: u8 = 3;
+const MAX_DELTA_DEPTH: u8 = 3;
 const MAX_DELTA_BASE_PATH: usize = 512;
 
 /// Upper bound for a reconstructed `WOLFDLT1` canvas.
@@ -318,9 +320,9 @@ pub struct Assets {
     /// `clear()` drops the decoded images it was derived from. Two levels rather
     /// than one flat key so a hit borrows the name instead of allocating it.
     alpha_bounds_cache: AlphaBoundsCache,
-    /// Names whose bodies are `WOLFDLT1` deltas. The set survives LRU eviction so
-    /// a cached base cannot silently turn a nested delta into a valid dependency.
-    delta_names: HashSet<String>,
+    /// Dependency depth of `WOLFDLT1` bodies, in delta nodes. The map survives
+    /// LRU eviction so a cached nested base still enforces `MAX_DELTA_DEPTH`.
+    delta_depths: HashMap<String, u8>,
     /// Last source observed for each normalized asset name. Kept across LRU
     /// eviction so a cached delta base still carries its provenance.
     asset_sources: HashMap<String, AssetSource>,
@@ -383,7 +385,7 @@ impl Assets {
             fallbacks: Vec::new(),
             patches,
             alpha_bounds_cache: HashMap::new(),
-            delta_names: HashSet::new(),
+            delta_depths: HashMap::new(),
             asset_sources: HashMap::new(),
         }
     }
@@ -454,7 +456,7 @@ impl Assets {
         self.cache_bytes = 0;
         self.cache_clock = 0;
         self.alpha_bounds_cache.clear();
-        self.delta_names.clear();
+        self.delta_depths.clear();
         self.asset_sources.clear();
     }
 
@@ -639,32 +641,38 @@ impl Assets {
     /// `Io`/`Decode` for unreadable or corrupt files, `BadSize` for zero or absurd
     /// dimensions.
     pub fn load(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
-        self.load_inner(name, 0)
+        self.load_inner(name, 1, &mut Vec::new())
     }
 
-    /// Decodes an image, following at most one `WOLFDLT1` base dependency.
+    /// Decodes an image, following up to `MAX_DELTA_DEPTH` chained bases.
     ///
-    /// `depth == 0` is a normal caller. A base is loaded at depth 1; a delta at
-    /// that depth is rejected even when its composed image is already cached.
-    fn load_inner(&mut self, name: &str, depth: u8) -> Result<Arc<ImageData>, AssetError> {
-        let normalized = normalize(name);
-        if depth > 0 {
-            if let Some(key) = normalized.as_deref().map(str::to_ascii_lowercase) {
-                if self.delta_names.contains(&key) {
-                    return Err(delta_error(name, "nested WOLFDLT1 base is forbidden"));
-                }
-            }
-        }
-        if let Some(hit) = self.cached(name) {
-            self.touch_cache(name);
-            return Ok(hit);
-        }
-        let Some(normalized) = normalized else {
+    /// `depth` counts delta nodes in the active chain, so a caller-visible delta
+    /// starts at depth 1. `chain` holds the canonical names of those delta nodes.
+    fn load_inner(
+        &mut self,
+        name: &str,
+        depth: u8,
+        chain: &mut Vec<String>,
+    ) -> Result<Arc<ImageData>, AssetError> {
+        let Some(normalized) = normalize(name) else {
             return Err(AssetError::BadName {
                 name: name.to_owned(),
             });
         };
         let normalized_key = normalized.to_ascii_lowercase();
+        if chain.iter().any(|active| active == &normalized_key) {
+            return Err(delta_error(
+                name,
+                format!(
+                    "delta dependency cycle: {} -> {normalized_key}",
+                    chain.join(" -> ")
+                ),
+            ));
+        }
+        if let Some(hit) = self.cached(name) {
+            self.touch_cache(name);
+            return Ok(hit);
+        }
         let (bytes, alias, source) = self.read_bytes(name)?;
         self.asset_sources.insert(normalized_key.clone(), source);
         if let Some(alias) = &alias {
@@ -678,14 +686,38 @@ impl Assets {
         }
 
         if let Some(delta) = parse_delta(name, &bytes)? {
-            if depth > 0 {
-                return Err(delta_error(name, "nested WOLFDLT1 base is forbidden"));
+            if depth > MAX_DELTA_DEPTH {
+                return Err(delta_error(
+                    name,
+                    format!("delta depth {depth} exceeds MAX_DELTA_DEPTH ({MAX_DELTA_DEPTH})"),
+                ));
             }
-            // Record the name before loading the base. A self-reference is then
-            // caught by the depth-1 entry check, and a later delta that tries to
-            // use this already cached delta as its base is rejected as well.
-            self.delta_names.insert(normalized_key);
-            let composed = self.compose_delta(name, depth, &delta, source)?;
+            let mut identity_keys = vec![normalized_key];
+            if let Some(alias_key) = alias
+                .as_deref()
+                .and_then(normalize)
+                .map(|value| value.to_ascii_lowercase())
+            {
+                if !identity_keys.contains(&alias_key) {
+                    identity_keys.push(alias_key);
+                }
+            }
+            for key in &identity_keys {
+                if chain.iter().any(|active| active == key) {
+                    return Err(delta_error(
+                        name,
+                        format!("delta dependency cycle: {} -> {key}", chain.join(" -> ")),
+                    ));
+                }
+            }
+            let chain_len = chain.len();
+            chain.extend(identity_keys.iter().cloned());
+            let composed = self.compose_delta(name, depth, &delta, source, chain);
+            chain.truncate(chain_len);
+            let (composed, delta_depth) = composed?;
+            for key in identity_keys {
+                self.delta_depths.insert(key, delta_depth);
+            }
             return Ok(self.cache_decoded(name, composed));
         }
 
@@ -717,7 +749,8 @@ impl Assets {
         depth: u8,
         delta: &DeltaHeader<'_>,
         delta_source: AssetSource,
-    ) -> Result<ImageData, AssetError> {
+        chain: &mut Vec<String>,
+    ) -> Result<(ImageData, u8), AssetError> {
         let patch = image::load_from_memory(delta.payload)
             .map_err(|source| delta_error(name, format!("cannot decode patch: {source}")))?;
         let (patch_w, patch_h) = (patch.width(), patch.height());
@@ -741,13 +774,14 @@ impl Assets {
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| delta_error(name, "canvas byte length overflows usize"))?;
 
-        let mut rgba = match delta.mode {
-            DELTA_MODE_RECT_PATCH => {
+        let (mut rgba, delta_depth) = match delta.mode {
+            DELTA_MODE_RECT_PATCH | DELTA_MODE_MASKED_PATCH => {
                 let base = self.load_inner(
                     delta.base_path,
                     depth
                         .checked_add(1)
                         .ok_or_else(|| delta_error(name, "delta depth overflow"))?,
+                    chain,
                 )?;
                 let base_key = normalize(delta.base_path)
                     .map(|value| value.to_ascii_lowercase())
@@ -776,7 +810,20 @@ impl Assets {
                 if base.rgba.len() != canvas_len {
                     return Err(delta_error(name, "base RGBA length disagrees with canvas"));
                 }
-                base.rgba.clone()
+                let base_depth = self.delta_depths.get(&base_key).copied().unwrap_or(0);
+                let delta_depth = base_depth
+                    .checked_add(1)
+                    .ok_or_else(|| delta_error(name, "delta depth overflow"))?;
+                if delta_depth > MAX_DELTA_DEPTH {
+                    return Err(delta_error(
+                        name,
+                        format!(
+                            "delta chain depth {delta_depth} exceeds MAX_DELTA_DEPTH \
+                             ({MAX_DELTA_DEPTH})"
+                        ),
+                    ));
+                }
+                (base.rgba.clone(), delta_depth)
             }
             DELTA_MODE_SPARSE_CROP => {
                 let mut pixels = Vec::new();
@@ -784,24 +831,39 @@ impl Assets {
                     .try_reserve_exact(canvas_len)
                     .map_err(|_| delta_error(name, "cannot allocate delta canvas"))?;
                 pixels.resize(canvas_len, 0);
-                pixels
+                (pixels, 1)
             }
             _ => return Err(delta_error(name, "unsupported delta mode")),
         };
 
-        if !blit_rect(
-            &mut rgba,
-            delta.canvas_w,
-            &patch_rgba,
-            delta.x,
-            delta.y,
-            delta.w,
-            delta.h,
-        ) {
-            return Err(delta_error(name, "patch rectangle is outside the canvas"));
+        match delta.mode {
+            DELTA_MODE_RECT_PATCH | DELTA_MODE_SPARSE_CROP => {
+                if !blit_rect(
+                    &mut rgba,
+                    delta.canvas_w,
+                    &patch_rgba,
+                    delta.x,
+                    delta.y,
+                    delta.w,
+                    delta.h,
+                ) {
+                    return Err(delta_error(name, "patch rectangle is outside the canvas"));
+                }
+            }
+            DELTA_MODE_MASKED_PATCH => {
+                blit_masked_rect(
+                    name,
+                    &mut rgba,
+                    delta.canvas_w,
+                    &patch_rgba,
+                    [delta.x, delta.y, delta.w, delta.h],
+                )?;
+            }
+            _ => return Err(delta_error(name, "unsupported delta mode")),
         }
-        ImageData::new(delta.canvas_w, delta.canvas_h, rgba)
-            .ok_or_else(|| delta_error(name, "reconstructed RGBA length disagrees with canvas"))
+        let image = ImageData::new(delta.canvas_w, delta.canvas_h, rgba)
+            .ok_or_else(|| delta_error(name, "reconstructed RGBA length disagrees with canvas"))?;
+        Ok((image, delta_depth))
     }
 
     /// Inserts one fully decoded image into the existing LRU accounting.
@@ -1043,7 +1105,7 @@ fn parse_delta<'a>(name: &str, bytes: &'a [u8]) -> Result<Option<DeltaHeader<'a>
     let base_path = std::str::from_utf8(&bytes[DELTA_HEADER_LEN..payload_start])
         .map_err(|_| delta_error(name, "base path is not UTF-8"))?;
     match mode {
-        DELTA_MODE_RECT_PATCH => {
+        DELTA_MODE_RECT_PATCH | DELTA_MODE_MASKED_PATCH => {
             if !valid_delta_base_path(base_path) {
                 return Err(delta_error(name, "base path is not a safe relative path"));
             }
@@ -1143,6 +1205,88 @@ fn blit_rect(dst: &mut [u8], dst_w: u32, src: &[u8], x: u32, y: u32, w: u32, h: 
             .copy_from_slice(&src[src_start..src_start + row_bytes]);
     }
     true
+}
+
+/// Applies a Mode 3 mask: `255` replaces a pixel, `0` leaves the base untouched.
+fn blit_masked_rect(
+    name: &str,
+    dst: &mut [u8],
+    dst_w: u32,
+    src: &[u8],
+    rect: [u32; 4],
+) -> Result<(), AssetError> {
+    let [x, y, w, h] = rect;
+    let dst_stride = usize::try_from(dst_w)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .ok_or_else(|| delta_error(name, "masked patch destination stride overflows usize"))?;
+    let width =
+        usize::try_from(w).map_err(|_| delta_error(name, "masked patch width overflows usize"))?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| delta_error(name, "masked patch row length overflows usize"))?;
+    let rows =
+        usize::try_from(h).map_err(|_| delta_error(name, "masked patch height overflows usize"))?;
+    let x_offset = usize::try_from(x)
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| delta_error(name, "masked patch x offset overflows usize"))?;
+    let y_offset = usize::try_from(y)
+        .map_err(|_| delta_error(name, "masked patch y offset overflows usize"))?;
+    if x_offset
+        .checked_add(row_bytes)
+        .is_none_or(|end| end > dst_stride)
+    {
+        return Err(delta_error(
+            name,
+            "masked patch rectangle crosses the canvas stride",
+        ));
+    }
+    let end_row = rows
+        .checked_add(y_offset)
+        .ok_or_else(|| delta_error(name, "masked patch y range overflows usize"))?;
+    let src_len = row_bytes
+        .checked_mul(rows)
+        .ok_or_else(|| delta_error(name, "masked patch source length overflows usize"))?;
+    let dst_len = dst_stride
+        .checked_mul(end_row)
+        .ok_or_else(|| delta_error(name, "masked patch destination length overflows usize"))?;
+    if src.len() < src_len || dst.len() < dst_len {
+        return Err(delta_error(
+            name,
+            "masked patch buffers disagree with their dimensions",
+        ));
+    }
+
+    for row in 0..rows {
+        for column in 0..width {
+            let alpha = src[row * row_bytes + column * 4 + 3];
+            if alpha != 0 && alpha != 255 {
+                return Err(delta_error(
+                    name,
+                    format!(
+                        "masked patch alpha must be 0 or 255, got {alpha} at canvas \
+                         ({}, {})",
+                        x as usize + column,
+                        y as usize + row
+                    ),
+                ));
+            }
+        }
+    }
+
+    for row in 0..rows {
+        let src_start = row * row_bytes;
+        let dst_start = (y_offset + row) * dst_stride + x_offset;
+        for column in 0..width {
+            let src_pixel = src_start + column * 4;
+            if src[src_pixel + 3] == 255 {
+                let dst_pixel = dst_start + column * 4;
+                dst[dst_pixel..dst_pixel + 4].copy_from_slice(&src[src_pixel..src_pixel + 4]);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

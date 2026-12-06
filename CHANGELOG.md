@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+### 构建（Changed）
+- **真无损媒体包 v2**：`WOLFDLT1` 新增 Mode 3 稀疏透明掩码与深度 ≤3
+  有界差分树；新增 `media-raw`，以运行时同款 Rust 解码器输出 RGBA，消除
+  Pillow/Rust JPEG IDCT 差异。JPG 纳入 VP8L 与 APP1/APP13/COM 剥离，
+  三端统一走 `standard-lossless`。本作真实媒体 `113,002,637 B` 经 staging
+  降至 `70,907,383 B`，`media.pak` 由旧 `82,949,312 B` 降至
+  `69,887,520 B`（`-15.75%`）；671 张图像严格 `max_channel_diff == 0`，
+  音频原字节直拷。详见
+  `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`。
+
 ### 修复（Fixed）
 - **横屏传感器跟随（0.1.3 三端重打）**：`godot/project.godot` 显式设置
   `window/handheld/orientation=4`，`GameView._ready()` 在非 headless

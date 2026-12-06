@@ -2,9 +2,9 @@
 
 `tools/package_tui.py` 是现有打包脚本的统一入口，仿照姊妹作的
 `release_tui.py`。控制台本身只用 Python 3.9+ 标准库；真正的导出、媒体
-打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android 的标准
-差分与无损媒体都会调用 Pillow，因此这两个 profile 要求当前 Python
-解释器已安装 Pillow。
+打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android 的统一
+无损媒体流程（VP8L + WOLFDLT1）会调用 Pillow，因此这两个 profile 要求
+当前 Python 解释器已安装 Pillow。
 
 本机基准工具链（2026-11-30）：Python 3.15.2、Pillow 13.0.0、
 Rust 1.100.1、NSIS 3.13、Godot 4.7.2。`package_tui.bat` 优先使用
@@ -37,8 +37,8 @@ Godot 状态。显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
 | --- | --- | --- |
 | `cli` | `work/out/dist/<version>/` 诊断 CLI 包 | Rust 工具链 |
 | `playable` | `work/out/dist/<version>-playable/` 可双击完整包 | `work/Data`、Rust |
-| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-delta） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
-| `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-delta，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
+| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-lossless） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
+| `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-lossless，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
 | `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode + aggressive iOS 模板 |
 | `ios-inject` | 指定输出 IPA | engine-only IPA、`work/Data` |
 | `windows-all` | 依次执行 playable、godot | 同各 profile |
@@ -131,14 +131,20 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 日志末尾应出现 `RELEASE_AUDIT_OK files=... bytes=... archives=... hashed=...`；
 出现 `RELEASE_AUDIT_FAIL` 时即使文件已生成也不得发布。
 
+Windows/Android 实际构建还会生成 `target/debug/media-raw.exe` 并以运行时
+同款解码器输出 RGBA 像素；媒体 stage 的严格 T=0 校验以此为准。
+TUI 只复用 `work/out/delta/<version>/delta-report.json` 中
+`schema=wolf-lossless-media-v2` 对应的 `media-src`；旧 Mode 1 staging
+缺少该 schema，会被忽略并重新生成。
+
 ## 5. 与底层脚本的关系
 
 | profile | 底层命令 |
 | --- | --- |
 | `cli` | `bash tools/package.sh --version V ...` |
 | `playable` | `bash tools/package-playable.sh --version V --data-root DIR ...` |
-| `godot` | `bash tools/package-godot.sh --version V --data-root DIR --delta [--delta-src ...] [--template ...] ...` |
-| `android` | `bash tools/package-android.sh --version V --data-root DIR --delta [--delta-src ...] [--template ...] ...` |
+| `godot` | `bash tools/package-godot.sh --version V --data-root DIR [--delta-src ...] [--template ...] ...` |
+| `android` | `bash tools/package-android.sh --version V --data-root DIR [--delta-src ...] [--template ...] ...` |
 | `ios` | `bash tools/package-ios.sh --unsigned [--template ...] ...` |
 | `ios-inject` | `bash tools/inject-ios-data.sh <ipa> <Data> --out ...` |
 

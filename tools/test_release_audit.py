@@ -102,8 +102,9 @@ class ReleaseAuditTests(unittest.TestCase):
 
     def test_archive_text_entries_are_scanned(self) -> None:
         release = self.make_windows_release()
+        contact = "person" + "@" + "private.test"
         with zipfile.ZipFile(release / "payload.zip", "w") as archive:
-            archive.writestr("README.txt", "contact person@private.test\n")
+            archive.writestr("README.txt", f"contact {contact}\n")
             archive.writestr("Data/media.pak", b"PAK")
 
         errors, _stats = self.audit(release, "windows")

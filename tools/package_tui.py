@@ -45,6 +45,7 @@ CONFIG_PATH = WORK_OUT / "package_tui_config.json"
 DEFAULT_DATA_ROOT = "work/Data"
 MB = 1024.0 * 1024.0
 CHECKSUM_RE = re.compile(r"^([0-9a-fA-F]{64}) (?: |\*)(.+)$")
+DELTA_REPORT_SCHEMA = "wolf-lossless-media-v2"
 
 
 def _reconfigure_stdout() -> None:
@@ -97,18 +98,18 @@ PROFILES: dict[str, Profile] = {
     ),
     "godot": Profile(
         "godot",
-        "Godot Windows 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
-        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot release 导出 + GDExtension",
-        "tools/package-godot.sh --delta",
+        "Godot Windows 统一无损媒体版",
+        "完整 VP8L + JPG 元数据剥离 + WOLFDLT1 Modes 1-3 有界差分：Godot release 导出 + GDExtension",
+        "tools/package-godot.sh",
         needs_data=True,
         native_dry_run=True,
     ),
     "android": Profile(
         "android",
-        "Android arm64 标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9",
-        "标准版·精确差分/剪枝 + WOLFDLT1 + zstd 9：Godot Android 导出，"
+        "Android arm64 统一无损媒体版",
+        "完整 VP8L + JPG 元数据剥离 + WOLFDLT1 Modes 1-3 有界差分：Godot Android 导出，"
         "默认 debug 签名并隔离到 android-debug",
-        "tools/package-android.sh --delta",
+        "tools/package-android.sh",
         needs_data=True,
         native_dry_run=True,
     ),
@@ -297,8 +298,18 @@ def find_custom_template(kind: str) -> Path | None:
 
 
 def find_delta_source(version: str) -> Path | None:
-    candidate = REPO_ROOT / "work/out/delta" / version / "media-src"
-    return candidate if candidate.is_dir() else None
+    root = REPO_ROOT / "work/out/delta" / version
+    candidate = root / "media-src"
+    report = root / "delta-report.json"
+    if not candidate.is_dir() or not report.is_file():
+        return None
+    try:
+        payload = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != DELTA_REPORT_SCHEMA:
+        return None
+    return candidate
 
 
 def find_godot() -> str | None:
@@ -505,7 +516,6 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
     elif profile_name == "godot":
         args = [bash, script_path, *common()]
-        args.append("--delta")
         delta_source = find_delta_source(version)
         if delta_source is not None:
             args.extend(["--delta-src", shell_path(delta_source)])
@@ -521,7 +531,6 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
     elif profile_name == "android":
         args = [bash, script_path, *common()]
-        args.append("--delta")
         delta_source = find_delta_source(version)
         if delta_source is not None:
             args.extend(["--delta-src", shell_path(delta_source)])

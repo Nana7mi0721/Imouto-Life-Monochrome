@@ -62,7 +62,7 @@ Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrom
 and choose the package for your platform. The Windows, Android and iOS 0.1.3
 candidates are still in local acceptance testing and have not been published;
 the latest available release is `v0.1.2`. All three platforms use custom Godot
-export templates and the same manifest-pruned `standard-delta` media pack. The
+export templates and the same manifest-pruned `standard-lossless` media pack. The
 iOS custom template and engine-only IPA were built successfully in macOS CI,
 and the full IPA has been assembled locally with game Data, but device or
 simulator acceptance is still pending.

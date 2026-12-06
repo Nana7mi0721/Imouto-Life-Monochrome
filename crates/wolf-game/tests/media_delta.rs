@@ -19,6 +19,29 @@ const WEBP_2X2: &[u8] = &[
     0x0A, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x00, 0x88, 0xFE, 0x47, 0xFF, 0x03,
 ];
 
+const WEBP_MASKED_2X2: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x2C, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+    0x20, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x10, 0x10, 0x08, 0x90, 0x29, 0x0B, 0x4A, 0xEC,
+    0x10, 0x08, 0x10, 0x4E, 0xC4, 0xA9, 0x75, 0x25, 0x10, 0x20, 0x53, 0x46, 0xA4, 0x48, 0x30, 0xFF,
+    0xE1, 0xBE, 0x01, 0xB2,
+];
+
+const WEBP_SEMITRANSPARENT_2X2: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x28, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+    0x1B, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x10, 0x85, 0xE2, 0xB6, 0x4D, 0xE0, 0x54, 0x4F,
+    0xE0, 0xCB, 0x71, 0xFF, 0x97, 0x41, 0x40, 0x50, 0x98, 0xEE, 0x79, 0xF1, 0xAE, 0x34, 0x57, 0x00,
+];
+
+const WEBP_GREEN_2X2: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+    0x0B, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x00, 0x28, 0x72, 0x94, 0xA2, 0xFF, 0x01, 0x00,
+];
+
+const WEBP_BLUE_2X2: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+    0x0B, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x00, 0x28, 0x45, 0x14, 0xB9, 0xFF, 0x01, 0x00,
+];
+
 fn scratch_dir(tag: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/test-scratch")
@@ -80,7 +103,11 @@ fn delta_bytes_raw(
 }
 
 fn decode_2x2() -> image::RgbaImage {
-    let patch = image::load_from_memory(WEBP_2X2).expect("fixture WebP");
+    decode_webp_2x2(WEBP_2X2)
+}
+
+fn decode_webp_2x2(fixture: &[u8]) -> image::RgbaImage {
+    let patch = image::load_from_memory(fixture).expect("fixture WebP");
     assert_eq!((patch.width(), patch.height()), (2, 2));
     patch.to_rgba8()
 }
@@ -126,6 +153,84 @@ fn mode1_reconstructs_the_exact_rectangle_and_reports_the_canvas_size() {
 }
 
 #[test]
+fn mode3_replaces_only_opaque_mask_pixels() {
+    let root = scratch_dir("mode3");
+    let base = base_3x3();
+    image::save_buffer(
+        root.join("Picture/base.png"),
+        &base,
+        3,
+        3,
+        image::ColorType::Rgba8,
+    )
+    .expect("base png");
+    write_file(
+        &root,
+        "Picture/masked.png",
+        &delta_bytes(3, (3, 3), (1, 1, 2, 2), "Picture/base.png", WEBP_MASKED_2X2),
+    );
+
+    let mask = decode_webp_2x2(WEBP_MASKED_2X2);
+    assert_eq!(
+        mask.as_raw(),
+        &[201, 17, 29, 255, 99, 88, 77, 0, 0, 0, 0, 0, 31, 47, 61, 255]
+    );
+
+    let mut assets = Assets::new(&root);
+    assert_eq!(assets.texture_size("Picture/masked.png"), Some((3, 3)));
+    let image = assets
+        .load("Picture/masked.png")
+        .expect("masked delta loads");
+    let mut expected = base;
+    expected[4 * 4..4 * 4 + 4].copy_from_slice(&mask.as_raw()[0..4]);
+    expected[8 * 4..8 * 4 + 4].copy_from_slice(&mask.as_raw()[12..16]);
+    assert_eq!(image.rgba, expected);
+    assert_eq!(image.pixel(2, 1), Some([50, 51, 52, 255]));
+    assert_eq!(image.pixel(1, 2), Some([70, 71, 72, 255]));
+    assert!(assets.cached("Picture/masked.png").is_some());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn mode3_rejects_partially_transparent_mask_pixels() {
+    let root = scratch_dir("mode3-alpha");
+    image::save_buffer(
+        root.join("Picture/base.png"),
+        &base_3x3(),
+        3,
+        3,
+        image::ColorType::Rgba8,
+    )
+    .expect("base png");
+    write_file(
+        &root,
+        "Picture/masked.png",
+        &delta_bytes(
+            3,
+            (3, 3),
+            (0, 0, 2, 2),
+            "Picture/base.png",
+            WEBP_SEMITRANSPARENT_2X2,
+        ),
+    );
+
+    let mut assets = Assets::new(&root);
+    let error = assets
+        .load("Picture/masked.png")
+        .expect_err("semi-transparent mask must fail");
+    assert!(
+        matches!(
+            &error,
+            AssetError::Delta { detail, .. }
+                if detail.contains("alpha") && detail.contains("128")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(assets.cached("Picture/masked.png").is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
     let root = scratch_dir("pack-override");
     let pack_source = root.join("pack-source");
@@ -138,6 +243,12 @@ fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
         delta_bytes(1, (3, 3), (1, 1, 2, 2), "Picture/base.png", WEBP_2X2),
     )
     .expect("delta body");
+    let nested_path = pack_source.join("nested.png");
+    fs::write(
+        &nested_path,
+        delta_bytes(1, (3, 3), (1, 1, 2, 2), "Picture/delta.png", WEBP_2X2),
+    )
+    .expect("nested delta body");
 
     let mut writer = MediaPackWriter::new();
     writer
@@ -146,6 +257,9 @@ fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
     writer
         .add_file("Picture/delta.png", &delta_path)
         .expect("pack delta");
+    writer
+        .add_file("Picture/nested.png", &nested_path)
+        .expect("pack nested delta");
     writer.write(root.join("media.pak")).expect("write pack");
 
     let mut packed = Assets::new(&root);
@@ -153,6 +267,10 @@ fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
         .load("Picture/delta.png")
         .expect("pack-internal base loads");
     assert_eq!(image.rgba, expected_mode1());
+    let nested = packed
+        .load("Picture/nested.png")
+        .expect("pack-internal delta chain loads");
+    assert_eq!(nested.rgba, expected_mode1());
 
     let overlay = root.join("overlay");
     fs::create_dir_all(overlay.join("Picture")).expect("overlay dir");
@@ -171,6 +289,16 @@ fn packed_delta_rejects_a_base_overridden_by_an_external_layer() {
     let error = overridden
         .load("Picture/delta.png")
         .expect_err("pack delta must not accept an external base");
+    assert!(
+        matches!(
+            &error,
+            AssetError::Delta { detail, .. } if detail.contains("external")
+        ),
+        "unexpected error: {error:?}"
+    );
+    let error = overridden
+        .load("Picture/nested.png")
+        .expect_err("a nested pack delta must not accept an external base");
     assert!(
         matches!(
             &error,
@@ -248,6 +376,10 @@ fn malformed_delta_headers_are_delta_errors() {
             "sparse base",
             delta_bytes(2, (4, 4), (0, 0, 1, 1), "Picture/base.png", WEBP_2X2),
         ),
+        (
+            "masked base",
+            delta_bytes(3, (4, 4), (0, 0, 1, 1), "", WEBP_2X2),
+        ),
     ];
     for (tag, body) in cases {
         let name = format!("Picture/{tag}.png");
@@ -304,41 +436,113 @@ fn base_dimensions_and_payload_dimensions_are_checked() {
 }
 
 #[test]
-fn nested_and_self_referential_bases_are_rejected() {
-    let root = scratch_dir("cycles");
-    let base_delta = delta_bytes(2, (2, 2), (0, 0, 2, 2), "", WEBP_2X2);
-    write_file(&root, "Picture/base-delta.png", &base_delta);
+fn delta_chains_allow_three_layers_and_reject_a_fourth() {
+    let root = scratch_dir("depth");
+    image::save_buffer(
+        root.join("Picture/base.png"),
+        &[0u8; 16],
+        2,
+        2,
+        image::ColorType::Rgba8,
+    )
+    .expect("base png");
     write_file(
         &root,
-        "Picture/nested.png",
-        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/base-delta.png", WEBP_2X2),
+        "Picture/d1.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/base.png", WEBP_GREEN_2X2),
     );
+    write_file(
+        &root,
+        "Picture/d2.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/d1.png", WEBP_BLUE_2X2),
+    );
+    write_file(
+        &root,
+        "Picture/d3.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/d2.png", WEBP_2X2),
+    );
+    write_file(
+        &root,
+        "Picture/d4.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/d3.png", WEBP_2X2),
+    );
+
+    let mut assets = Assets::new(&root);
+    let depth_two = assets.load("Picture/d2.png").expect("two delta layers");
+    assert_eq!(depth_two.rgba, decode_webp_2x2(WEBP_BLUE_2X2).into_raw());
+    assert_eq!(
+        assets
+            .cached("Picture/d1.png")
+            .expect("first layer cached")
+            .rgba,
+        decode_webp_2x2(WEBP_GREEN_2X2).into_raw()
+    );
+
+    let depth_three = assets.load("Picture/d3.png").expect("three delta layers");
+    assert_eq!(depth_three.rgba, decode_2x2().into_raw());
+    assert_eq!(
+        assets
+            .cached("Picture/d2.png")
+            .expect("second layer cached")
+            .rgba,
+        decode_webp_2x2(WEBP_BLUE_2X2).into_raw()
+    );
+
+    let error = assets
+        .load("Picture/d4.png")
+        .expect_err("four delta layers must fail even with the third cached");
+    assert!(
+        matches!(
+            &error,
+            AssetError::Delta { detail, .. } if detail.contains("MAX_DELTA_DEPTH")
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    let mut fresh = Assets::new(&root);
+    let error = fresh
+        .load("Picture/d4.png")
+        .expect_err("four delta layers must fail during recursion");
+    assert!(
+        matches!(
+            &error,
+            AssetError::Delta { detail, .. } if detail.contains("MAX_DELTA_DEPTH")
+        ),
+        "unexpected error: {error:?}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn self_referential_and_multi_node_cycles_are_rejected() {
+    let root = scratch_dir("cycles");
     write_file(
         &root,
         "Picture/self.png",
         &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/self.png", WEBP_2X2),
     );
+    write_file(
+        &root,
+        "Picture/a.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/b.png", WEBP_2X2),
+    );
+    write_file(
+        &root,
+        "Picture/b.png",
+        &delta_bytes(1, (2, 2), (0, 0, 2, 2), "Picture/a.png", WEBP_2X2),
+    );
 
     let mut assets = Assets::new(&root);
-    assert!(matches!(
-        assets.load("Picture/nested.png"),
-        Err(AssetError::Delta { .. })
-    ));
-    assert!(matches!(
-        assets.load("Picture/self.png"),
-        Err(AssetError::Delta { .. })
-    ));
-
-    // A delta that was already composed at top level must not become a valid
-    // base just because its image is sitting in the cache.
-    assets
-        .load("Picture/base-delta.png")
-        .expect("top-level delta loads");
-    assert!(assets.cached("Picture/base-delta.png").is_some());
-    assert!(matches!(
-        assets.load("Picture/nested.png"),
-        Err(AssetError::Delta { .. })
-    ));
+    for name in ["Picture/self.png", "Picture/a.png"] {
+        let error = assets.load(name).expect_err("cycle must fail");
+        assert!(
+            matches!(
+                &error,
+                AssetError::Delta { detail, .. } if detail.contains("cycle")
+            ),
+            "unexpected error for {name}: {error:?}"
+        );
+    }
     let _ = fs::remove_dir_all(root);
 }
 
@@ -440,10 +644,6 @@ fn real_delta_pack_reconstructs_every_image_when_supplied() {
     let mut assets =
         Assets::with_overlays_and_media_pack(&root, Vec::new(), Arc::clone(&delta_pack));
     let mut patches = 0;
-    let mut jpeg_images = 0;
-    let mut jpeg_pixels = 0;
-    let mut max_jpeg_delta = 0;
-    let mut worst_jpeg = None;
     for (relative, base_path) in &entries {
         let body = baseline_pack
             .read(relative)
@@ -478,27 +678,6 @@ fn real_delta_pack_reconstructs_every_image_when_supplied() {
                 delta_pack.read(base).expect("read delta base")
                     == baseline_pack.read(base).expect("read baseline base")
             });
-            let mut max_delta = 0;
-            for (actual, expected) in actual.rgba.iter().zip(&expected_rgba) {
-                max_delta = max_delta.max(actual.abs_diff(*expected));
-            }
-            let is_jpeg = matches!(
-                Path::new(relative)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("jpg" | "jpeg")
-            );
-            if is_jpeg {
-                jpeg_images += 1;
-                jpeg_pixels += differing_pixels;
-                if max_delta > max_jpeg_delta {
-                    max_jpeg_delta = max_delta;
-                    worst_jpeg = Some((relative.clone(), first_diff, differing_pixels));
-                }
-                continue;
-            }
             panic!(
                 "pixel mismatch for {relative}: base={base_path:?} \
                  delta_base_matches_baseline={base_same} first_byte={first_diff} \
@@ -518,15 +697,8 @@ fn real_delta_pack_reconstructs_every_image_when_supplied() {
     );
     assert!(patches > 0, "delta pack contained no WOLFDLT1 bodies");
     eprintln!(
-        "JPEG decoder variance: images={jpeg_images} differing_pixels={jpeg_pixels} \
-         max_channel_delta={max_jpeg_delta} worst={worst_jpeg:?}"
-    );
-    // The packer builds JPEG patches from Pillow's decoded pixels, while the
-    // runtime uses the Rust image decoder. Their IDCT rounding differs by at
-    // most two channel values on this pack; PNG patches remain byte-exact.
-    assert!(
-        max_jpeg_delta <= 2,
-        "unexpected JPEG delta {max_jpeg_delta}"
+        "strict pixel sweep: images={} patches={patches} max_channel_diff=0",
+        entries.len()
     );
     let _ = fs::remove_dir_all(root);
 }

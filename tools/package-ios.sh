@@ -234,6 +234,12 @@ OUT_DIR="$(cd "$(dirname "$OUT_DIR")" && pwd -P)/$(basename "$OUT_DIR")"
 if [ -n "$DATA_DIR" ]; then
     DATA_DIR="$(abs_path "$DATA_DIR")"
     [ -d "$DATA_DIR/BasicData" ] || die "data directory has no BasicData: $DATA_DIR"
+    [ -f "$DATA_DIR/media.pak" ] || \
+        die "data directory has no unified media.pak: $DATA_DIR"
+    for media in Picture cg BGM SE CharaChip SystemFile BalloonBase_CafeLatte; do
+        [ ! -e "$DATA_DIR/$media" ] || \
+            die "data directory contains loose media (build with package-godot.sh or package-android.sh): $DATA_DIR/$media"
+    done
     DATA_DIR="$(cd "$DATA_DIR" && pwd -P)"
 fi
 

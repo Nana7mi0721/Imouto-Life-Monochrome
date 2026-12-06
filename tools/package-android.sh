@@ -2,8 +2,7 @@
 # tools/package-android.sh - build and package the Android arm64-v8a APK.
 #
 # Profiles:
-#   standard       -> work/out/dist/android/<version>/ (lossless media staging)
-#   standard-delta -> work/out/dist/android/<version>/ (exact WOLFDLT1 mode-1 media)
+#   standard-lossless -> work/out/dist/android/<version>/ (VP8L + WOLFDLT1 media)
 #
 # Produces:
 #   <profile output>/<version>/
@@ -40,9 +39,8 @@ VERSION=""
 DATA_ROOT="work/Data"
 MANIFEST="tools/package/release-data.manifest"
 OUT_DIR=""
-DELTA=0
 DELTA_SRC_OPT=""
-RELEASE_PROFILE="standard"
+RELEASE_PROFILE="standard-lossless"
 SYSTEM_SAVE_OPT=""
 GODOT="${GODOT_BIN:-$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)}"
 TEMPLATE_OPT="${GODOT_TEMPLATE_ANDROID:-}"
@@ -82,12 +80,9 @@ Usage: tools/package-android.sh [options]
   --data-root DIR      unpacked game data (default: work/Data)
   --manifest FILE      release Data allowlist
                        (default: tools/package/release-data.manifest)
-  --delta              build the exact standard media profile with WOLFDLT1
-                       mode-1 rect patches (lossless WebP payloads)
-  --delta-src DIR      reuse an existing delta staging tree named media-src
-                       (implies --delta)
+  --delta-src DIR      reuse an existing lossless staging tree named media-src
   --out-dir DIR        output folder (default: work/out/dist/android/<version>;
-                       --delta keeps the standard output root and APK name)
+                       the standard output root and APK name are unchanged)
   --system-save FILE   clean System.sav to ship (default: retail template,
                        then <data-root>/Save/System.sav)
   --godot PATH         Godot editor executable (default: GODOT_BIN or PATH)
@@ -255,8 +250,7 @@ while [ "$#" -gt 0 ]; do
         --version)     need_arg "$@"; VERSION="$2"; shift 2 ;;
         --data-root)   need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
         --manifest)    need_arg "$@"; MANIFEST="$2"; shift 2 ;;
-        --delta)       DELTA=1; shift ;;
-        --delta-src)   need_arg "$@"; DELTA=1; DELTA_SRC_OPT="$2"; shift 2 ;;
+        --delta-src)   need_arg "$@"; DELTA_SRC_OPT="$2"; shift 2 ;;
         --out-dir)     need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --system-save) need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
         --godot)       need_arg "$@"; GODOT="$2"; shift 2 ;;
@@ -284,16 +278,9 @@ if [ -z "$VERSION" ]; then
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
-if [ "$DELTA" -eq 1 ]; then
-    RELEASE_PROFILE="standard-delta"
-    PROFILE_LABEL="standard-delta（标准版·精确差分）"
-    PROFILE_NOTE="standard-delta：media.pak 由 WOLFDLT1 mode-1 无损差分媒体源生成。"
-    DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
-else
-    PROFILE_LABEL="standard（无损媒体）"
-    PROFILE_NOTE="standard：media.pak 使用 PNG 无损 WebP、JPEG/音频原字节的无损媒体源。"
-    DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
-fi
+PROFILE_LABEL="standard-lossless（统一无损媒体）"
+PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
+DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
 
 DATA_ROOT="$(abs_path "$DATA_ROOT")"
 [ -d "$DATA_ROOT/BasicData" ] || die "data root has no BasicData: $DATA_ROOT"
@@ -314,6 +301,7 @@ ANDROID_WORK_DIR="$REPO/work/out/android"
 MEDIA_PAK="$ANDROID_WORK_DIR/media.pak"
 DEFAULT_DEBUG_KEYSTORE="$ANDROID_WORK_DIR/debug.keystore"
 MEDIA_PACK_BIN="$REPO/target/release-dist/media-pack.exe"
+MEDIA_RAW_BIN="$REPO/target/debug/media-raw.exe"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 LOSSLESS_MEDIA_TOOL="$REPO/tools/package/lossless_media.py"
 DELTA_MEDIA_TOOL="$REPO/tools/package/delta_media.py"
@@ -322,7 +310,6 @@ PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
 BUILD_ANDROID_SCRIPT="$REPO/tools/build-android.sh"
 GODOT_HEADLESS_TOOL="$REPO/tools/run_godot_headless.py"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
-LOSSLESS_MEDIA_ROOT="$REPO/work/out/lossless/$VERSION/media-src"
 DELTA_MEDIA_ROOT="$REPO/work/out/delta/$VERSION/media-src"
 DELTA_REPORT="$REPO/work/out/delta/$VERSION/delta-report.json"
 PACK_SOURCE_ROOT="$DATA_ROOT"
@@ -335,9 +322,8 @@ APK_PATH="$OUT_DIR/$APK_NAME"
 [ -f "$RELEASE_DATA_TOOL" ] || die "release Data helper missing: $RELEASE_DATA_TOOL"
 [ -f "$LOSSLESS_MEDIA_TOOL" ] || \
     die "lossless media helper missing: $LOSSLESS_MEDIA_TOOL"
-if [ "$DELTA" -eq 1 ] && [ ! -f "$DELTA_MEDIA_TOOL" ]; then
+[ -f "$DELTA_MEDIA_TOOL" ] || \
     die "delta media helper missing: $DELTA_MEDIA_TOOL"
-fi
 [ -f "$ANDROID_DATA_TOOL" ] || die "Android Data helper missing: $ANDROID_DATA_TOOL"
 [ -f "$PRESET_TEMPLATE_TOOL" ] || die "export-template helper missing: $PRESET_TEMPLATE_TOOL"
 [ -f "$BUILD_ANDROID_SCRIPT" ] || die "Android build script missing: $BUILD_ANDROID_SCRIPT"
@@ -687,44 +673,25 @@ if [ "$DRY_RUN" -eq 1 ]; then
             RELEASE_PLAN_ARGS+=(--exclude-file "$font")
         fi
     done
-    if [ "$DELTA" -eq 1 ]; then
-        DELTA_ARGS=(
-            --root "$DATA_ROOT"
-            --manifest "$MANIFEST"
-            --dest "${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
-            --dry-run
-        )
-        for prefix in "${MEDIA_PREFIXES[@]}"; do
-            DELTA_ARGS+=(--include-prefix "$prefix")
-        done
-        if [ -n "$DELTA_SRC" ]; then
-            echo "==> delta media staging: reuse $DELTA_SRC"
-            DELTA_ARGS+=(--verify-only)
-        else
-            echo "==> delta media staging: $DELTA_MEDIA_ROOT"
-            echo "    would write report: $DELTA_REPORT"
-        fi
-        for prefix in "${MEDIA_PREFIXES[@]}"; do
-            echo "      $prefix"
-        done
-        "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
-        PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
-        echo "    would pack exact WOLFDLT1 mode-1 media from the staged tree"
+    DELTA_ARGS=(
+        --root "$DATA_ROOT"
+        --manifest "$MANIFEST"
+        --dest "${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+        --dry-run
+    )
+    for prefix in "${MEDIA_PREFIXES[@]}"; do
+        DELTA_ARGS+=(--include-prefix "$prefix")
+        echo "      $prefix"
+    done
+    if [ -n "$DELTA_SRC" ]; then
+        echo "==> lossless media staging: would reuse $DELTA_SRC"
     else
-        LOSSLESS_ARGS=(
-            --root "$DATA_ROOT"
-            --manifest "$MANIFEST"
-            --dest "$LOSSLESS_MEDIA_ROOT"
-            --dry-run
-        )
-        for prefix in "${MEDIA_PREFIXES[@]}"; do
-            LOSSLESS_ARGS+=(--exclude-prefix "$prefix")
-        done
-        echo "==> lossless media staging: $LOSSLESS_MEDIA_ROOT"
-        "$PYTHON_BIN" "$LOSSLESS_MEDIA_TOOL" "${LOSSLESS_ARGS[@]}"
-        PACK_SOURCE_ROOT="$LOSSLESS_MEDIA_ROOT"
-        echo "    would pack media from the lossless staged tree, manifest remains: $MANIFEST"
+        echo "==> lossless media staging: $DELTA_MEDIA_ROOT"
+        echo "    would write report: $DELTA_REPORT"
     fi
+    "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+    PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+    echo "    would pack exact VP8L + WOLFDLT1 Modes 1-3 media from the staged tree"
     echo "==> media pack: android_data/media.pak ($RELEASE_PROFILE profile)"
     echo "    include prefixes: $PACK_PREFIX_SUMMARY"
     echo "    compression: auto (per-entry zstd level 9 when smaller)"
@@ -854,54 +821,47 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     bash "$BUILD_ANDROID_SCRIPT" "${BUILD_ARGS[@]}"
     echo "==> building media packer"
     cargo build -q --profile release-dist -p wolf-format --bin media-pack
+    echo "==> building canonical RGBA decoder"
+    cargo build -q -p wolf-game --bin media-raw
 else
     echo "==> skipping Android GDExtension build (--skip-build)"
     if [ ! -x "$MEDIA_PACK_BIN" ]; then
         echo "==> media-pack missing; building it despite --skip-build"
         cargo build -q --profile release-dist -p wolf-format --bin media-pack
     fi
+    if [ ! -x "$MEDIA_RAW_BIN" ]; then
+        echo "==> media-raw missing; building it despite --skip-build"
+        cargo build -q -p wolf-game --bin media-raw
+    fi
 fi
 
 [ -s "$SO_FILE" ] || die "Android arm64 GDExtension missing or empty: $SO_FILE"
 [ -x "$MEDIA_PACK_BIN" ] || die "media packer missing after build: $MEDIA_PACK_BIN"
+[ -x "$MEDIA_RAW_BIN" ] || die "canonical RGBA decoder missing after build: $MEDIA_RAW_BIN"
 
-if [ "$DELTA" -eq 1 ]; then
-    DELTA_ARGS=(
-        --root "$DATA_ROOT"
-        --manifest "$MANIFEST"
-    )
-    for prefix in "${MEDIA_PREFIXES[@]}"; do
-        DELTA_ARGS+=(--include-prefix "$prefix")
-    done
-    if [ -n "$DELTA_SRC" ]; then
-        echo "==> verifying existing delta media staging: $DELTA_SRC"
-        DELTA_ARGS+=(--dest "$DELTA_SRC" --verify-only)
-    else
-        mkdir -p "$(dirname "$DELTA_REPORT")"
-        echo "==> staging exact WOLFDLT1 mode-1 media source: $DELTA_MEDIA_ROOT"
-        DELTA_ARGS+=(
-            --dest "$DELTA_MEDIA_ROOT"
-            --report-json "$DELTA_REPORT"
-        )
-    fi
-    "$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
-    PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
-    [ -d "$PACK_SOURCE_ROOT" ] || die "delta media staging tree missing: $PACK_SOURCE_ROOT"
+DELTA_ARGS=(
+    --root "$DATA_ROOT"
+    --manifest "$MANIFEST"
+)
+for prefix in "${MEDIA_PREFIXES[@]}"; do
+    DELTA_ARGS+=(--include-prefix "$prefix")
+done
+DELTA_ARGS+=(--raw-decoder "$(to_win_path "$MEDIA_RAW_BIN")")
+if [ -n "$DELTA_SRC" ]; then
+    echo "==> verifying existing lossless media staging: $DELTA_SRC"
+    DELTA_ARGS+=(--dest "$DELTA_SRC" --verify-only)
 else
-    LOSSLESS_ARGS=(
-        --root "$DATA_ROOT"
-        --manifest "$MANIFEST"
-        --dest "$LOSSLESS_MEDIA_ROOT"
+    mkdir -p "$(dirname "$DELTA_REPORT")"
+    echo "==> staging exact VP8L + WOLFDLT1 Modes 1-3 media: $DELTA_MEDIA_ROOT"
+    DELTA_ARGS+=(
+        --dest "$DELTA_MEDIA_ROOT"
+        --report-json "$DELTA_REPORT"
     )
-    for prefix in "${MEDIA_PREFIXES[@]}"; do
-        LOSSLESS_ARGS+=(--exclude-prefix "$prefix")
-    done
-    echo "==> staging lossless media source: $LOSSLESS_MEDIA_ROOT"
-    "$PYTHON_BIN" "$LOSSLESS_MEDIA_TOOL" "${LOSSLESS_ARGS[@]}"
-    [ -d "$LOSSLESS_MEDIA_ROOT" ] || \
-        die "lossless media staging tree missing: $LOSSLESS_MEDIA_ROOT"
-    PACK_SOURCE_ROOT="$LOSSLESS_MEDIA_ROOT"
 fi
+"$PYTHON_BIN" "$DELTA_MEDIA_TOOL" "${DELTA_ARGS[@]}"
+PACK_SOURCE_ROOT="${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
+[ -d "$PACK_SOURCE_ROOT" ] || \
+    die "lossless media staging tree missing: $PACK_SOURCE_ROOT"
 
 # 2. Pack media into work/out/android/media.pak.
 mkdir -p "$ANDROID_WORK_DIR"

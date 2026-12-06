@@ -92,6 +92,12 @@ done
 IPA="${POSITIONALS[0]}"
 INJECT_DATA="${POSITIONALS[1]}"
 [ -d "$INJECT_DATA/BasicData" ] || die "data directory has no BasicData: $INJECT_DATA"
+[ -f "$INJECT_DATA/media.pak" ] || \
+    die "data directory has no unified media.pak: $INJECT_DATA"
+for media in Picture cg BGM SE CharaChip SystemFile BalloonBase_CafeLatte; do
+    [ ! -e "$INJECT_DATA/$media" ] || \
+        die "data directory contains loose media (build with package-godot.sh or package-android.sh): $INJECT_DATA/$media"
+done
 [ -f "$IPA" ] || die "iOS input IPA does not exist: $IPA"
 
 ensure_clean_cli() {

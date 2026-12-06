@@ -45,6 +45,18 @@ fn webp_body_under_original_png_name_decodes() {
 }
 
 #[test]
+fn webp_body_under_original_jpeg_name_decodes() {
+    let root = scratch_dir("webp-jpeg");
+    pack_one(&root, "cg/photo.jpg", WEBP_2X2);
+    let mut assets = Assets::new(&root);
+    let image = assets
+        .load("cg/photo.jpg")
+        .expect("WebP body should decode through the JPEG-named key");
+    assert_eq!(image.size(), (2, 2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn zstd_bodies_survive_pack_round_trip() {
     let root = scratch_dir("zstd");
     let body = vec![b'Z'; 8192];

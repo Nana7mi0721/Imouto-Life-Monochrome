@@ -1,45 +1,62 @@
 #!/usr/bin/env python3
-"""Build exact WOLFDLT1 mode-1 staging for the standard Android media pack.
+"""Build exact WOLFDLT1 staging for the unified lossless media pack.
 
-The input is the path-only release manifest.  Every selected media path is
-present in the output tree:
+Every selected manifest path stays present in the output tree. Non-image media
+is copied byte-for-byte. Images are emitted as either a pixel-identical full
+body or a WOLFDLT1 body with a bounded base dependency.
 
-* non-image media is copied byte-for-byte;
-* an image that is not a useful patch is copied byte-for-byte;
-* a patched image is replaced by a WOLFDLT1 mode-1 body whose payload is
-  lossless WebP and whose base is another full image from the same selection.
+The packer chooses between:
 
-The staging tree is consumed by the normal ``media-pack`` binary and keeps the
-manifest-relative logical path, so ``media.pak`` remains v2 and its reader does
-not need to know about WOLFDLT1.
+* a full lossless WebP body (or smaller metadata-stripped JPEG);
+* mode 1, a dense RGBA rectangle over a same-size base;
+* mode 2, a self-contained crop on a transparent canvas;
+* mode 3, a sparse transparent-mask patch over an opaque base.
+
+The resulting tree is consumed by ``media-pack`` without changing media.pak v2.
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
+import concurrent.futures
 import io
 import json
+import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
-from collections import Counter, defaultdict
+import tempfile
+import threading
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
 from PIL import Image, ImageChops
 
+import lossless_media
 import release_data
 
 
 DELTA_MAGIC = b"WOLFDLT1"
+DELTA_HEADER_LEN = 24
 MODE_RECT_PATCH = 1
-PAD_PX = 4
-MIN_SAVE_BYTES = 2048
-MAX_PATCH_AREA_RATIO = 0.72
-MAX_PATCH_SIZE_RATIO = 0.88
-JPEG_DIFF_THRESHOLD = 0
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+MODE_SPARSE_CROP = 2
+MODE_MASKED_PATCH = 3
+MAX_DELTA_DEPTH = 3
+MAX_BASE_PATH = 512
+JPEG_EXTENSIONS = {".jpg", ".jpeg"}
+IMAGE_EXTENSIONS = {".png"} | JPEG_EXTENSIONS
+THUMBNAIL_SIZE = (9, 8)
+CANDIDATE_BASES = 12
+CANDIDATE_EDGES = 4
+ENCODE_BASES = 4
+IMAGE_CACHE_BYTES = 512 * 1024 * 1024
+RAW_MAGIC = b"WOLFRAW1"
+RAW_HEADER_LEN = 16
 
 
 def fail(message: str) -> NoReturn:
@@ -68,25 +85,94 @@ def family_name(path: str) -> str:
     return re.sub(r"[_-]?[A-Za-z]*\d+$", "", Path(path).stem)
 
 
-def has_alpha(image: Image.Image) -> bool:
-    return "A" in image.getbands() or "transparency" in image.info
-
-
-def as_rgba(image: Image.Image) -> Image.Image:
-    return image.convert("RGBA")
-
-
-def as_rgb(image: Image.Image) -> Image.Image:
-    return image.convert("RGB")
-
-
 def webp_lossless(image: Image.Image) -> bytes:
     output = io.BytesIO()
-    image.save(output, format="WEBP", lossless=True, quality=100, method=6, exact=True)
+    image.save(
+        output,
+        format="WEBP",
+        lossless=True,
+        quality=100,
+        method=6,
+        exact=True,
+    )
     return output.getvalue()
 
 
+def full_body(source: Path, image: Image.Image | None = None) -> tuple[bytes, str]:
+    helper = getattr(lossless_media, "best_image_body", None)
+    if helper is not None:
+        return helper(source, image)
+    if image is None:
+        with Image.open(source) as opened:
+            opened.load()
+            image = opened.copy()
+    body = webp_lossless(
+        image.convert("RGBA") if "A" in image.getbands() else image.convert("RGB")
+    )
+    original = source.read_bytes()
+    if len(body) < len(original):
+        return body, "webp"
+    return original, "copy"
+
+
+def load_rgba(source: Path) -> Image.Image:
+    with Image.open(source) as opened:
+        opened.load()
+        return opened.convert("RGBA")
+
+
+def load_raw_rgba(path: Path) -> Image.Image:
+    body = path.read_bytes()
+    if len(body) < RAW_HEADER_LEN or body[:8] != RAW_MAGIC:
+        fail(f"invalid raw decoder output: {path}")
+    width, height = struct.unpack("<II", body[8:16])
+    expected = width * height * 4
+    if width == 0 or height == 0 or len(body) != RAW_HEADER_LEN + expected:
+        fail(f"raw decoder output size mismatch: {path}")
+    return Image.frombytes("RGBA", (width, height), body[RAW_HEADER_LEN:])
+
+
+def load_entry_image(entry: "ImageEntry") -> Image.Image:
+    if entry.pixels is not None:
+        return load_raw_rgba(entry.pixels)
+    return load_rgba(entry.source)
+
+
+def is_opaque(image: Image.Image) -> bool:
+    return image.getchannel("A").getextrema() == (255, 255)
+
+
+def diff_mask(target: Image.Image, base: Image.Image) -> Image.Image:
+    diff = ImageChops.difference(target, base)
+    red, green, blue, alpha = diff.split()
+    return ImageChops.lighter(
+        ImageChops.lighter(ImageChops.lighter(red, green), blue), alpha
+    )
+
+
+def mask_rect(mask: Image.Image) -> tuple[int, int, int, int]:
+    bbox = mask.getbbox()
+    if bbox is None:
+        return (0, 0, 1, 1)
+    x0, y0, x1, y1 = bbox
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def alpha_rect(image: Image.Image) -> tuple[int, int, int, int]:
+    bbox = image.getchannel("A").getbbox()
+    if bbox is None:
+        return (0, 0, 1, 1)
+    x0, y0, x1, y1 = bbox
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def crop(image: Image.Image, rect: tuple[int, int, int, int]) -> Image.Image:
+    x, y, width, height = rect
+    return image.crop((x, y, x + width, y + height))
+
+
 def pack_delta(
+    mode: int,
     canvas: tuple[int, int],
     rect: tuple[int, int, int, int],
     base_path: str,
@@ -98,7 +184,7 @@ def pack_delta(
     header = struct.pack(
         "<8sBBHHHHHHH",
         DELTA_MAGIC,
-        MODE_RECT_PATCH,
+        mode,
         0,
         canvas_w,
         canvas_h,
@@ -111,56 +197,754 @@ def pack_delta(
     return header + base + payload
 
 
+@dataclass(frozen=True)
+class DeltaHeader:
+    mode: int
+    canvas: tuple[int, int]
+    rect: tuple[int, int, int, int]
+    base_path: str
+    payload: bytes
+
+
 def valid_base_path(path: str) -> bool:
     return (
         bool(path)
+        and len(path.encode("utf-8")) <= MAX_BASE_PATH
         and not path.startswith("/")
         and "\\" not in path
         and ":" not in path
         and "\0" not in path
-        and all(
-            segment not in ("", ".", "..")
-            for segment in path.split("/")
-        )
+        and all(segment not in ("", ".", "..") for segment in path.split("/"))
     )
 
 
-def inspect_delta(path: Path, rel: str) -> str | None:
-    """Return a mode-1 base path, or ``None`` for a non-delta body."""
-    with path.open("rb") as source:
-        header = source.read(24)
-        if len(header) < len(DELTA_MAGIC) or not header.startswith(DELTA_MAGIC):
-            return None
-        if len(header) < 24:
-            fail(f"staged delta has a truncated header: {rel}")
-        mode = header[8]
-        flags = header[9]
-        if mode != MODE_RECT_PATCH:
-            fail(f"staged delta is not mode 1: {rel}")
-        if flags != 0:
-            fail(f"staged delta has unsupported flags 0x{flags:02X}: {rel}")
-        fields = struct.unpack("<HHHHHH", header[10:22])
-        canvas_w, canvas_h, x, y, width, height = fields
-        base_len = struct.unpack("<H", header[22:24])[0]
-        if canvas_w == 0 or canvas_h == 0 or width == 0 or height == 0:
-            fail(f"staged delta has a zero dimension: {rel}")
-        if x + width > canvas_w or y + height > canvas_h:
-            fail(f"staged delta rectangle is outside the canvas: {rel}")
-        base_bytes = source.read(base_len)
-        if len(base_bytes) != base_len:
-            fail(f"staged delta has a truncated base path: {rel}")
-        if source.read(1) == b"":
-            fail(f"staged delta has an empty payload: {rel}")
+def parse_delta(rel: str, body: bytes) -> DeltaHeader | None:
+    if not body.startswith(DELTA_MAGIC):
+        return None
+    if len(body) < DELTA_HEADER_LEN:
+        fail(f"staged delta has a truncated header: {rel}")
+    mode = body[8]
+    flags = body[9]
+    if flags != 0:
+        fail(f"staged delta has unsupported flags 0x{flags:02X}: {rel}")
+    canvas_w, canvas_h, x, y, width, height, base_len = struct.unpack(
+        "<HHHHHHH", body[10:24]
+    )
+    if mode not in (MODE_RECT_PATCH, MODE_SPARSE_CROP, MODE_MASKED_PATCH):
+        fail(f"staged delta has unsupported mode {mode}: {rel}")
+    if canvas_w == 0 or canvas_h == 0 or width == 0 or height == 0:
+        fail(f"staged delta has a zero dimension: {rel}")
+    if x + width > canvas_w or y + height > canvas_h:
+        fail(f"staged delta rectangle is outside the canvas: {rel}")
+    if base_len > MAX_BASE_PATH:
+        fail(f"staged delta base path is too long: {rel}")
+    payload_start = DELTA_HEADER_LEN + base_len
+    if payload_start > len(body):
+        fail(f"staged delta base path is truncated: {rel}")
     try:
-        base = base_bytes.decode("utf-8")
+        base_path = body[DELTA_HEADER_LEN:payload_start].decode("utf-8")
     except UnicodeDecodeError:
         fail(f"staged delta base path is not UTF-8: {rel}")
-    if not valid_base_path(base):
-        fail(f"staged delta base path is unsafe: {rel}")
-    return base
+    if mode in (MODE_RECT_PATCH, MODE_MASKED_PATCH):
+        if not valid_base_path(base_path):
+            fail(f"staged delta base path is unsafe: {rel}")
+    elif base_path:
+        fail(f"staged sparse crop must not carry a base path: {rel}")
+    payload = body[payload_start:]
+    if not payload:
+        fail(f"staged delta has an empty WebP payload: {rel}")
+    return DeltaHeader(
+        mode=mode,
+        canvas=(canvas_w, canvas_h),
+        rect=(x, y, width, height),
+        base_path=base_path,
+        payload=payload,
+    )
 
 
-def verify_stage(dest: Path, selected: list[str], sources: dict[str, Path]) -> None:
+@dataclass(frozen=True)
+class Candidate:
+    mode: int
+    body: bytes
+    base: str | None
+    rect: tuple[int, int, int, int]
+
+
+@dataclass
+class ImageEntry:
+    rel: str
+    source: Path
+    width: int
+    height: int
+    source_bytes: int
+    opaque: bool
+    thumbnail_hash: int
+    pixels: Path | None = None
+    full_body: bytes = b""
+    full_kind: str = ""
+    candidates: list[Candidate] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class BaseProbe:
+    base: ImageEntry
+    mask: Image.Image
+    rect: tuple[int, int, int, int]
+    changed_pixels: int
+    rect_area: int
+
+
+class ImageCache:
+    def __init__(self, byte_limit: int) -> None:
+        self.byte_limit = byte_limit
+        self.bytes = 0
+        self.items: OrderedDict[str, Image.Image] = OrderedDict()
+        self.lock = threading.Lock()
+
+    def get(self, entry: ImageEntry) -> Image.Image:
+        with self.lock:
+            hit = self.items.pop(entry.rel, None)
+            if hit is not None:
+                self.items[entry.rel] = hit
+                return hit
+            image = load_entry_image(entry)
+            self.items[entry.rel] = image
+            self.bytes += image.width * image.height * 4
+            while self.bytes > self.byte_limit and len(self.items) > 1:
+                _, evicted = self.items.popitem(last=False)
+                self.bytes -= evicted.width * evicted.height * 4
+            return image
+
+
+def dhash(image: Image.Image) -> int:
+    gray = image.convert("L").resize(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
+    pixels = gray.tobytes()
+    value = 0
+    for row in range(8):
+        offset = row * 9
+        for column in range(8):
+            value = (value << 1) | (
+                pixels[offset + column] > pixels[offset + column + 1]
+            )
+    return value
+
+
+def hamming(left: int, right: int) -> int:
+    return (left ^ right).bit_count()
+
+
+def candidate_base_paths(target: ImageEntry, group: list[ImageEntry]) -> list[str]:
+    ordered = sorted(group, key=lambda entry: entry.rel)
+    index = ordered.index(target)
+    picked: list[str] = []
+
+    def add(path: str) -> None:
+        if path != target.rel and path not in picked:
+            picked.append(path)
+
+    family = family_name(target.rel)
+    for step in (-4, -3, -2, -1, 1, 2, 3, 4):
+        candidate_index = index + step
+        if 0 <= candidate_index < len(ordered):
+            candidate = ordered[candidate_index]
+            if family_name(candidate.rel) == family:
+                add(candidate.rel)
+
+    nearest = sorted(
+        (entry for entry in group if entry.rel != target.rel),
+        key=lambda entry: (
+            hamming(target.thumbnail_hash, entry.thumbnail_hash),
+            abs(target.source_bytes - entry.source_bytes),
+            entry.rel,
+        ),
+    )
+    for entry in nearest[: max(0, CANDIDATE_BASES - len(picked))]:
+        add(entry.rel)
+    return picked[:CANDIDATE_BASES]
+
+
+def candidate_bodies(
+    target: ImageEntry,
+    target_image: Image.Image,
+    bases: list[ImageEntry],
+    cache: ImageCache,
+) -> list[Candidate]:
+    candidates: list[Candidate] = []
+    full_size = len(target.full_body)
+    canvas_area = target.width * target.height
+
+    if not target.opaque:
+        rect = alpha_rect(target_image)
+        reconstructed = Image.new("RGBA", target_image.size, (0, 0, 0, 0))
+        reconstructed.paste(crop(target_image, rect), (rect[0], rect[1]))
+        if reconstructed.tobytes() == target_image.tobytes():
+            payload = webp_lossless(crop(target_image, rect))
+            body = pack_delta(
+                MODE_SPARSE_CROP, (target.width, target.height), rect, "", payload
+            )
+            if len(body) < full_size:
+                candidates.append(Candidate(MODE_SPARSE_CROP, body, None, rect))
+
+    probes: list[BaseProbe] = []
+    for base in bases:
+        base_image = cache.get(base)
+        mask = diff_mask(target_image, base_image)
+        rect = mask_rect(mask)
+        changed_pixels = sum(mask.histogram()[1:])
+        probes.append(
+            BaseProbe(
+                base=base,
+                mask=mask,
+                rect=rect,
+                changed_pixels=changed_pixels,
+                rect_area=rect[2] * rect[3],
+            )
+        )
+
+    selected: list[BaseProbe] = []
+    for probe in sorted(
+        probes, key=lambda item: (item.rect_area, item.changed_pixels, item.base.rel)
+    )[:2]:
+        if probe not in selected:
+            selected.append(probe)
+    for probe in sorted(
+        (
+            item
+            for item in probes
+            if target.opaque and item.base.opaque
+        ),
+        key=lambda item: (item.changed_pixels, item.rect_area, item.base.rel),
+    )[:2]:
+        if probe not in selected:
+            selected.append(probe)
+    selected = selected[:ENCODE_BASES]
+
+    best_by_base: list[Candidate] = []
+    for probe in selected:
+        base = probe.base
+        rect = probe.rect
+        mask = probe.mask
+
+        best: Candidate | None = None
+        if probe.rect_area < canvas_area:
+            dense_body = pack_delta(
+                MODE_RECT_PATCH,
+                (target.width, target.height),
+                rect,
+                base.rel,
+                webp_lossless(crop(target_image, rect)),
+            )
+            best = Candidate(MODE_RECT_PATCH, dense_body, base.rel, rect)
+
+        if (
+            target.opaque
+            and base.opaque
+            and probe.changed_pixels < canvas_area
+        ):
+            x, y, width, height = rect
+            patch = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            clipped_mask = crop(mask, rect).point(
+                lambda value: 255 if value else 0
+            )
+            patch = Image.composite(crop(target_image, rect), patch, clipped_mask)
+            masked_body = pack_delta(
+                MODE_MASKED_PATCH,
+                (target.width, target.height),
+                rect,
+                base.rel,
+                webp_lossless(patch),
+            )
+            if best is None or len(masked_body) < len(best.body):
+                best = Candidate(MODE_MASKED_PATCH, masked_body, base.rel, rect)
+
+        if best is not None and len(best.body) < full_size:
+            best_by_base.append(best)
+
+    best_by_base.sort(
+        key=lambda candidate: (
+            len(candidate.body),
+            candidate.mode,
+            candidate.base or "",
+        )
+    )
+    candidates.extend(best_by_base[:CANDIDATE_EDGES])
+    candidates.sort(
+        key=lambda candidate: (
+            len(candidate.body),
+            candidate.mode,
+            candidate.base or "",
+        )
+    )
+    return candidates[:CANDIDATE_EDGES]
+
+
+def chain_depth(
+    parent: dict[str, str],
+    local_delta: set[str],
+    rel: str,
+    limit: int = 64,
+) -> int:
+    """Count delta nodes from ``rel`` down to its full-image or sparse root."""
+    seen: set[str] = set()
+    depth = 0
+    current = rel
+    while current in parent:
+        if current in seen or depth >= limit:
+            fail(f"delta dependency cycle detected at {rel}")
+        seen.add(current)
+        current = parent[current]
+        depth += 1
+    if current in local_delta:
+        depth += 1
+    return depth
+
+
+def would_cycle(parent: dict[str, str], target: str, base: str) -> bool:
+    current = base
+    while current in parent:
+        if current == target:
+            return True
+        current = parent[current]
+    return current == target
+
+
+def max_depth(
+    entries: dict[str, ImageEntry],
+    parent: dict[str, str],
+    local_delta: set[str],
+) -> int:
+    maximum = 0
+    for rel in entries:
+        if rel in parent or rel in local_delta:
+            maximum = max(maximum, chain_depth(parent, local_delta, rel))
+    return maximum
+
+
+def assign_representations(
+    entries: dict[str, ImageEntry],
+    candidates_by_rel: dict[str, list[Candidate]],
+) -> tuple[dict[str, str], dict[str, Candidate], set[str]]:
+    parent: dict[str, str] = {}
+    chosen: dict[str, Candidate] = {}
+    local_delta: set[str] = set()
+
+    order = sorted(
+        entries,
+        key=lambda rel: (
+            len(entries[rel].full_body)
+            - (
+                len(candidates_by_rel[rel][0].body)
+                if candidates_by_rel[rel]
+                else len(entries[rel].full_body)
+            ),
+            rel,
+        ),
+        reverse=True,
+    )
+    for target in order:
+        for candidate in candidates_by_rel[target]:
+            if candidate.base is not None and would_cycle(
+                parent, target, candidate.base
+            ):
+                continue
+            previous_parent = parent.get(target)
+            previous_choice = chosen.get(target)
+            previous_local = target in local_delta
+            if candidate.base is None:
+                local_delta.add(target)
+            else:
+                parent[target] = candidate.base
+                local_delta.discard(target)
+            chosen[target] = candidate
+            if max_depth(entries, parent, local_delta) <= MAX_DELTA_DEPTH:
+                break
+            if previous_parent is None:
+                parent.pop(target, None)
+            else:
+                parent[target] = previous_parent
+            if previous_choice is None:
+                chosen.pop(target, None)
+            else:
+                chosen[target] = previous_choice
+            if previous_local:
+                local_delta.add(target)
+            else:
+                local_delta.discard(target)
+
+    if max_depth(entries, parent, local_delta) > MAX_DELTA_DEPTH:
+        fail("internal error: delta depth bound was not enforced")
+    return parent, chosen, local_delta
+
+
+def build_entries(
+    selected: list[str],
+    sources: dict[str, Path],
+    canonical: dict[str, Path],
+    jobs: int,
+) -> tuple[dict[str, ImageEntry], list[str]]:
+    entries: dict[str, ImageEntry] = {}
+    non_images: list[str] = []
+    for rel in selected:
+        if Path(rel).suffix.lower() not in IMAGE_EXTENSIONS:
+            non_images.append(rel)
+    image_rels = [
+        rel for rel in selected if Path(rel).suffix.lower() in IMAGE_EXTENSIONS
+    ]
+
+    def build_one(rel: str) -> ImageEntry:
+        source = sources[rel]
+        try:
+            if rel in canonical:
+                rgba = load_raw_rgba(canonical[rel])
+            else:
+                rgba = load_rgba(source)
+        except OSError as error:
+            fail(f"cannot read image {rel}: {error}")
+        width, height = rgba.size
+        opaque = is_opaque(rgba)
+        thumbnail = dhash(rgba)
+        body, kind = full_body(source, rgba)
+        return ImageEntry(
+            rel=rel,
+            source=source,
+            width=width,
+            height=height,
+            source_bytes=source.stat().st_size,
+            opaque=opaque,
+            thumbnail_hash=thumbnail,
+            pixels=canonical.get(rel),
+            full_body=body,
+            full_kind=kind,
+        )
+
+    total = len(image_rels)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(build_one, rel): rel for rel in image_rels}
+        for index, future in enumerate(
+            concurrent.futures.as_completed(futures), 1
+        ):
+            entry = future.result()
+            entries[entry.rel] = entry
+            if index % 50 == 0 or index == total:
+                print(
+                    f"  full bodies: {index}/{total}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return entries, non_images
+
+
+def evaluate_candidates(
+    entries: dict[str, ImageEntry],
+    jobs: int,
+) -> dict[str, list[Candidate]]:
+    groups: defaultdict[tuple[int, int], list[ImageEntry]] = defaultdict(list)
+    for entry in entries.values():
+        groups[(entry.width, entry.height)].append(entry)
+
+    candidates: dict[str, list[Candidate]] = {}
+    cache = ImageCache(IMAGE_CACHE_BYTES)
+    total = len(entries)
+
+    def evaluate_one(target: ImageEntry) -> tuple[str, list[Candidate]]:
+        group = groups[(target.width, target.height)]
+        bases = [
+            entries[base_rel]
+            for base_rel in candidate_base_paths(target, group)
+            if base_rel in entries
+        ]
+        target_image = cache.get(target)
+        return target.rel, candidate_bodies(
+            target, target_image, bases, cache
+        )
+
+    targets = sorted(entries.values(), key=lambda item: item.rel)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(jobs, 8)
+    ) as pool:
+        futures = {
+            pool.submit(evaluate_one, target): target.rel for target in targets
+        }
+        for index, future in enumerate(
+            concurrent.futures.as_completed(futures), 1
+        ):
+            rel, values = future.result()
+            candidates[rel] = values
+            if index % 25 == 0 or index == total:
+                print(
+                    f"  candidates: {index}/{total}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return candidates
+
+
+def prepare_canonical_pixels(
+    root: Path,
+    selected: list[str],
+    raw_decoder: Path | None,
+    raw_dir: Path,
+) -> dict[str, Path]:
+    image_entries = [
+        rel for rel in selected if Path(rel).suffix.lower() in IMAGE_EXTENSIONS
+    ]
+    if raw_decoder is None:
+        jpegs = [
+            rel
+            for rel in image_entries
+            if Path(rel).suffix.lower() in JPEG_EXTENSIONS
+        ]
+        if jpegs:
+            fail(
+                "--raw-decoder is required when the media set contains JPEG: "
+                "runtime T=0 cannot be guaranteed with Pillow's JPEG IDCT"
+            )
+        print(
+            "WARN: --raw-decoder not supplied; PNG pixel verification uses Pillow decoders",
+            file=sys.stderr,
+        )
+        return {}
+    decoder = raw_decoder.resolve(strict=True)
+    if not decoder.is_file():
+        fail(f"raw decoder is not a file: {decoder}")
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    listing = raw_dir / "inputs.txt"
+    listing.write_text("\n".join(image_entries) + "\n", encoding="utf-8")
+    command = [
+        str(decoder),
+        "--root",
+        str(root),
+        "--list",
+        str(listing),
+        "--out-dir",
+        str(raw_dir / "rgba"),
+    ]
+    result = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        fail(
+            "raw decoder failed:\n"
+            + (result.stderr.strip() or result.stdout.strip() or f"exit={result.returncode}")
+        )
+    mapping = {
+        rel: raw_dir / "rgba" / (rel + ".rgba")
+        for rel in image_entries
+    }
+    missing = [rel for rel, path in mapping.items() if not path.is_file()]
+    if missing:
+        fail("raw decoder output missing: " + ", ".join(missing[:8]))
+    print(f"==> canonical RGBA: {len(mapping)} images via {decoder.name}", file=sys.stderr)
+    return mapping
+
+
+def final_bodies(
+    entries: dict[str, ImageEntry],
+    parent: dict[str, str],
+    local_delta: set[str],
+    chosen: dict[str, Candidate],
+    non_images: list[str],
+    sources: dict[str, Path],
+) -> tuple[dict[str, bytes], Counter[str], dict[str, int]]:
+    bodies: dict[str, bytes] = {}
+    modes: Counter[str] = Counter()
+    depths: dict[str, int] = {}
+    for rel in non_images:
+        bodies[rel] = sources[rel].read_bytes()
+        modes["non_image"] += 1
+        depths[rel] = 0
+    for rel, entry in entries.items():
+        if rel in chosen:
+            candidate = chosen[rel]
+            bodies[rel] = candidate.body
+            modes[
+                {
+                    MODE_RECT_PATCH: "mode1",
+                    MODE_SPARSE_CROP: "mode2",
+                    MODE_MASKED_PATCH: "mode3",
+                }[candidate.mode]
+            ] += 1
+            depths[rel] = chain_depth(parent, local_delta, rel)
+        else:
+            bodies[rel] = entry.full_body
+            modes["full"] += 1
+            depths[rel] = 0
+    return bodies, modes, depths
+
+
+def render_body(
+    rel: str,
+    bodies: dict[str, bytes],
+    *,
+    depth: int = 0,
+    visiting: set[str] | None = None,
+    cache: OrderedDict[str, Image.Image] | None = None,
+) -> Image.Image:
+    visiting = set() if visiting is None else visiting
+    cache = OrderedDict() if cache is None else cache
+    if rel in visiting:
+        fail(f"staged delta dependency cycle detected at {rel}")
+    if rel in cache:
+        image = cache.pop(rel)
+        cache[rel] = image
+        return image
+    if depth > MAX_DELTA_DEPTH:
+        fail(f"staged delta depth exceeds {MAX_DELTA_DEPTH}: {rel}")
+    body = bodies.get(rel)
+    if body is None:
+        fail(f"staged body is missing: {rel}")
+    header = parse_delta(rel, body)
+    if header is None:
+        try:
+            with Image.open(io.BytesIO(body)) as opened:
+                opened.load()
+                image = opened.convert("RGBA")
+        except OSError as error:
+            fail(f"cannot decode staged image {rel}: {error}")
+    else:
+        if depth >= MAX_DELTA_DEPTH:
+            fail(f"staged delta depth exceeds {MAX_DELTA_DEPTH}: {rel}")
+        visiting.add(rel)
+        try:
+            with Image.open(io.BytesIO(header.payload)) as opened:
+                opened.load()
+                patch = opened.convert("RGBA")
+            x, y, width, height = header.rect
+            if patch.size != (width, height):
+                fail(
+                    f"staged delta patch for {rel} is {patch.size[0]}x{patch.size[1]}, "
+                    f"expected {width}x{height}"
+                )
+            canvas = header.canvas
+            if header.mode == MODE_SPARSE_CROP:
+                image = Image.new("RGBA", canvas, (0, 0, 0, 0))
+                image.paste(patch, (x, y))
+            else:
+                base = render_body(
+                    header.base_path,
+                    bodies,
+                    depth=depth + 1,
+                    visiting=visiting,
+                    cache=cache,
+                )
+                if base.size != canvas:
+                    fail(
+                        f"staged delta base for {rel} is "
+                        f"{base.size[0]}x{base.size[1]}, expected "
+                        f"{canvas[0]}x{canvas[1]}"
+                    )
+                image = base.copy()
+                if header.mode == MODE_RECT_PATCH:
+                    image.paste(patch, (x, y))
+                else:
+                    alpha = patch.getchannel("A")
+                    histogram = alpha.histogram()
+                    if any(histogram[1:255]):
+                        fail(f"mode 3 patch for {rel} contains partial alpha")
+                    image.paste(patch, (x, y), alpha)
+        finally:
+            visiting.discard(rel)
+    cache[rel] = image
+    while len(cache) > 32:
+        cache.popitem(last=False)
+    return image
+
+
+def delta_parent_map(
+    selected: list[str],
+    bodies: dict[str, bytes],
+) -> dict[str, str]:
+    parents: dict[str, str] = {}
+    for rel in selected:
+        if Path(rel).suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        header = parse_delta(rel, bodies[rel])
+        if header is not None and header.base_path:
+            parents[rel] = header.base_path
+    return parents
+
+
+def verify_bodies(
+    bodies: dict[str, bytes],
+    selected: list[str],
+    sources: dict[str, Path],
+    canonical: dict[str, Path],
+) -> tuple[Counter[str], dict[str, int]]:
+    parent_map = delta_parent_map(selected, bodies)
+    local_delta = {
+        rel
+        for rel in selected
+        if Path(rel).suffix.lower() in IMAGE_EXTENSIONS
+        and (header := parse_delta(rel, bodies[rel])) is not None
+        and header.mode == MODE_SPARSE_CROP
+    }
+    cache: OrderedDict[str, Image.Image] = OrderedDict()
+    modes: Counter[str] = Counter()
+    depths: dict[str, int] = {}
+    for rel in selected:
+        if Path(rel).suffix.lower() not in IMAGE_EXTENSIONS:
+            modes["non_image"] += 1
+            depths[rel] = 0
+            continue
+        header = parse_delta(rel, bodies[rel])
+        representation = "full"
+        if header is None:
+            modes["full"] += 1
+            depths[rel] = 0
+        else:
+            representation = {
+                MODE_RECT_PATCH: "mode1",
+                MODE_SPARSE_CROP: "mode2",
+                MODE_MASKED_PATCH: "mode3",
+            }[header.mode]
+            modes[
+                representation
+            ] += 1
+            if header.base_path:
+                representation += f" base={header.base_path}"
+            depths[rel] = chain_depth(parent_map, local_delta, rel)
+            if depths[rel] > MAX_DELTA_DEPTH:
+                fail(
+                    f"staged delta depth for {rel} is {depths[rel]}, "
+                    f"maximum is {MAX_DELTA_DEPTH}"
+                )
+        actual = render_body(rel, bodies, cache=cache)
+        expected = (
+            load_raw_rgba(canonical[rel])
+            if rel in canonical
+            else load_rgba(sources[rel])
+        )
+        if actual.size != expected.size:
+            fail(f"size mismatch for {rel}: {actual.size} != {expected.size}")
+        if actual.tobytes() != expected.tobytes():
+            difference = ImageChops.difference(actual, expected)
+            maximum = max(channel[1] for channel in difference.getextrema())
+            actual_bytes = actual.tobytes()
+            expected_bytes = expected.tobytes()
+            differing_pixels = sum(
+                1
+                for offset in range(0, len(actual_bytes), 4)
+                if actual_bytes[offset : offset + 4]
+                != expected_bytes[offset : offset + 4]
+            )
+            fail(
+                f"pixel mismatch for {rel} ({representation}): "
+                f"max_channel_diff={maximum} differing_pixels={differing_pixels} "
+                f"(strict T=0 requires 0)"
+            )
+    return modes, depths
+
+
+def verify_stage(
+    dest: Path,
+    selected: list[str],
+    sources: dict[str, Path],
+    canonical: dict[str, Path],
+) -> None:
     actual = release_data.actual_stage_files(dest)
     expected = set(selected)
     if actual != expected:
@@ -173,88 +957,19 @@ def verify_stage(dest: Path, selected: list[str], sources: dict[str, Path]) -> N
                 + [f"  extra {rel}" for rel in extra]
             )
         )
-
-    deltas: dict[str, str] = {}
-    for rel in selected:
-        base = inspect_delta(dest.joinpath(*release_data.path_parts(rel)), rel)
-        if base is not None:
-            deltas[rel] = base
-
-    selected_set = set(selected)
-    missing_bases = sorted(
-        {base for base in deltas.values() if base not in selected_set}
-    )
-    if missing_bases:
-        fail("delta base is outside the selected media set: " + ", ".join(missing_bases))
-    bad_bases = sorted(
-        {
-            base
-            for base in deltas.values()
-            if Path(base).suffix.lower() not in IMAGE_EXTENSIONS
-        }
-    )
-    if bad_bases:
-        fail("delta base is not a supported image: " + ", ".join(bad_bases))
-    nested = sorted(set(deltas.values()) & set(deltas))
-    if nested:
-        fail("delta base must be a full image: " + ", ".join(nested))
-
-    staged_total = sum(
-        dest.joinpath(*release_data.path_parts(rel)).stat().st_size
+    bodies = {
+        rel: dest.joinpath(*release_data.path_parts(rel)).read_bytes()
         for rel in selected
-    )
-    source_total = sum(sources[rel].stat().st_size for rel in selected)
-    savings = 0.0 if source_total == 0 else 100.0 * (1.0 - staged_total / source_total)
+    }
+    modes, depths = verify_bodies(bodies, selected, sources, canonical)
+    staged_bytes = sum(len(body) for body in bodies.values())
     print(
-        f"delta media verified: {len(selected)} files / {staged_total} staged bytes "
-        f"({savings:.2f}% smaller raw), patches={len(deltas)}, "
-        f"bases={len(set(deltas.values()))}"
+        f"delta media verified: {len(selected)} files / {staged_bytes} staged bytes "
+        f"(strict T=0), full={modes['full']} mode1={modes['mode1']} "
+        f"mode2={modes['mode2']} mode3={modes['mode3']} "
+        f"max_depth={max(depths.values(), default=0)}"
     )
     print(f"  staging destination: {dest}")
-
-
-def diff_rect(
-    image: Image.Image,
-    base: Image.Image,
-    *,
-    jpeg: bool,
-    threshold: int,
-) -> tuple[int, int, int, int]:
-    if jpeg:
-        diff = ImageChops.difference(as_rgb(image), as_rgb(base))
-        red, green, blue = diff.split()
-        max_channel = ImageChops.lighter(ImageChops.lighter(red, green), blue)
-        if threshold:
-            max_channel = max_channel.point(lambda value: 255 if value > threshold else 0)
-        bbox = max_channel.getbbox()
-    else:
-        diff = ImageChops.difference(as_rgba(image), as_rgba(base))
-        red, green, blue, alpha = diff.split()
-        max_channel = ImageChops.lighter(
-            ImageChops.lighter(ImageChops.lighter(red, green), blue), alpha
-        )
-        if threshold:
-            max_channel = max_channel.point(lambda value: 255 if value > threshold else 0)
-        bbox = max_channel.getbbox()
-    if bbox is None:
-        return (0, 0, 1, 1)
-    x0, y0, x1, y1 = bbox
-    canvas_w, canvas_h = image.size
-    if jpeg:
-        x0 = max(0, (x0 - PAD_PX) & ~7)
-        y0 = max(0, (y0 - PAD_PX) & ~7)
-        x1 = min(canvas_w, (x1 + PAD_PX + 7) & ~7)
-        y1 = min(canvas_h, (y1 + PAD_PX + 7) & ~7)
-    return (x0, y0, x1 - x0, y1 - y0)
-
-
-def rect_area(rect: tuple[int, int, int, int]) -> int:
-    return rect[2] * rect[3]
-
-
-def encode_patch(image: Image.Image, rect: tuple[int, int, int, int]) -> bytes:
-    x, y, width, height = rect
-    return webp_lossless(as_rgba(image.crop((x, y, x + width, y + height))))
 
 
 def write_report(path: Path | None, report: dict[str, object]) -> None:
@@ -277,13 +992,22 @@ def main() -> None:
     parser.add_argument("--dest", required=True, type=Path)
     parser.add_argument("--report-json", type=Path)
     parser.add_argument("--include-prefix", action="append", default=[])
+    parser.add_argument("--raw-decoder", type=Path)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(16, max(1, os.cpu_count() or 1)),
+        help="parallel full-body encoders (default: up to 16)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="verify an existing staging tree without reading source pixels or writing files",
+        help="verify an existing staging tree against the original source pixels",
     )
     args = parser.parse_args()
+    if args.jobs < 1:
+        fail("--jobs must be at least 1")
 
     root = args.root.resolve(strict=True)
     if not root.is_dir():
@@ -296,117 +1020,115 @@ def main() -> None:
     sources = {rel: release_data.resolve_source(root, rel) for rel in selected}
 
     dest = ensure_safe_dest(args.dest, replacing=not args.verify_only)
+    if args.dry_run:
+        total = sum(path.stat().st_size for path in sources.values())
+        print(f"dry-run: {len(selected)} media files ({total} bytes)")
+        print(f"  staging destination: {dest}")
+        return
+    work_out = Path(__file__).resolve().parents[2] / "work" / "out"
+    work_out.mkdir(parents=True, exist_ok=True)
+    raw_temporary = tempfile.TemporaryDirectory(prefix="media-raw-", dir=work_out)
+    atexit.register(raw_temporary.cleanup)
+    canonical = prepare_canonical_pixels(
+        root, selected, args.raw_decoder, Path(raw_temporary.name)
+    )
     if args.verify_only:
         if args.report_json is not None:
             fail("--report-json cannot be combined with --verify-only")
         if not dest.is_dir():
             fail(f"delta media staging tree missing: {dest}")
-        verify_stage(dest, selected, sources)
+        verify_stage(dest, selected, sources, canonical)
         return
 
-    image_entries = [
-        rel for rel in selected if Path(rel).suffix.lower() in IMAGE_EXTENSIONS
-    ]
-    image_entry_set = set(image_entries)
-    non_images = [rel for rel in selected if rel not in image_entry_set]
-
-    delta_blobs: dict[str, bytes] = {}
-    patches: list[dict[str, object]] = []
-    kinds: Counter[str] = Counter()
-    kind_bytes: defaultdict[str, int] = defaultdict(int)
-    by_dir: defaultdict[str, Counter[str]] = defaultdict(Counter)
-    groups: defaultdict[tuple[str, str, int, int, bool, bool], list[str]] = defaultdict(list)
-
-    for rel in image_entries:
-        source = sources[rel]
-        try:
-            with Image.open(source) as opened:
-                groups[
-                    (
-                        str(Path(rel).parent),
-                        family_name(rel),
-                        opened.width,
-                        opened.height,
-                        has_alpha(opened),
-                        Path(rel).suffix.lower() in {".jpg", ".jpeg"},
-                    )
-                ].append(rel)
-        except OSError as error:
-            fail(f"cannot read image {rel}: {error}")
-
-    for group_key, group_entries in sorted(groups.items(), key=lambda item: item[0]):
-        group_entries.sort()
-        bases: list[tuple[str, Image.Image]] = []
-        jpeg = group_key[5]
-        for rel in group_entries:
-            source = sources[rel]
-            source_size = source.stat().st_size
-            try:
-                with Image.open(source) as opened:
-                    opened.load()
-                    if not bases:
-                        bases.append((rel, opened.copy()))
-                        kinds["full"] += 1
-                        kind_bytes["full"] += source_size
-                        continue
-
-                    best: tuple[float, tuple[int, int, int, int], str] | None = None
-                    for base_rel, base_image in bases:
-                        rect = diff_rect(
-                            opened,
-                            base_image,
-                            jpeg=jpeg,
-                            threshold=JPEG_DIFF_THRESHOLD,
-                        )
-                        ratio = rect_area(rect) / (opened.width * opened.height)
-                        if ratio > MAX_PATCH_AREA_RATIO:
-                            continue
-                        if best is None or ratio < best[0]:
-                            best = (ratio, rect, base_rel)
-
-                    if best is not None:
-                        _, rect, base_rel = best
-                        payload = encode_patch(opened, rect)
-                        blob = pack_delta(opened.size, rect, base_rel, payload)
-                        if (
-                            len(blob) <= int(source_size * MAX_PATCH_SIZE_RATIO)
-                            and source_size - len(blob) >= MIN_SAVE_BYTES
-                        ):
-                            delta_blobs[rel] = blob
-                            kinds["rect_patch"] += 1
-                            kind_bytes["rect_patch"] += source_size
-                            patches.append(
-                                {
-                                    "path": rel,
-                                    "mode": MODE_RECT_PATCH,
-                                    "base": base_rel,
-                                    "rect": list(rect),
-                                    "source_bytes": source_size,
-                                    "delta_bytes": len(blob),
-                                }
-                            )
-                            continue
-
-                    bases.append((rel, opened.copy()))
-                    kinds["full"] += 1
-                    kind_bytes["full"] += source_size
-            except OSError as error:
-                fail(f"cannot read image {rel}: {error}")
-
-    delta_paths = set(delta_blobs)
-    base_paths = {str(patch["base"]) for patch in patches}
-    missing_bases = sorted(base_paths - set(selected))
-    delta_bases = sorted(base_paths & delta_paths)
-    if missing_bases:
-        fail("delta base is outside the selected media set: " + ", ".join(missing_bases))
-    if delta_bases:
-        fail("delta base must not itself be a delta: " + ", ".join(delta_bases))
+    print(
+        f"==> indexing {len(selected)} media entries",
+        file=sys.stderr,
+        flush=True,
+    )
+    image_entries, non_images = build_entries(
+        selected, sources, canonical, args.jobs
+    )
+    candidates_by_rel = evaluate_candidates(image_entries, args.jobs)
+    parent, chosen, local_delta = assign_representations(
+        image_entries, candidates_by_rel
+    )
+    bodies, modes, depths = final_bodies(
+        image_entries,
+        parent,
+        local_delta,
+        chosen,
+        non_images,
+        sources,
+    )
+    verify_modes, verify_depths = verify_bodies(
+        bodies, selected, sources, canonical
+    )
+    if modes != verify_modes:
+        fail(
+            f"internal mode accounting mismatch: built={modes} verified={verify_modes}"
+        )
+    if depths != verify_depths:
+        fail("internal depth accounting mismatch")
 
     source_total = sum(sources[rel].stat().st_size for rel in selected)
-    staged_total = sum(
-        len(delta_blobs[rel]) if rel in delta_blobs else sources[rel].stat().st_size
-        for rel in selected
-    )
+    staged_total = sum(len(body) for body in bodies.values())
+    full_bytes = sum(len(entry.full_body) for entry in image_entries.values())
+    delta_bytes = sum(len(candidate.body) for candidate in chosen.values())
+    full_kinds = Counter(entry.full_kind for entry in image_entries.values())
+    mode_counts = Counter()
+    depth_counts = Counter(depths.values())
+    patch_rows: list[dict[str, object]] = []
+    cross_directory = 0
+    for rel, candidate in sorted(chosen.items()):
+        mode_name = {
+            MODE_RECT_PATCH: "mode1",
+            MODE_SPARSE_CROP: "mode2",
+            MODE_MASKED_PATCH: "mode3",
+        }[candidate.mode]
+        mode_counts[mode_name] += 1
+        if (
+            candidate.base is not None
+            and Path(candidate.base).parent != Path(rel).parent
+        ):
+            cross_directory += 1
+        patch_rows.append(
+            {
+                "path": rel,
+                "mode": candidate.mode,
+                "mode_name": mode_name,
+                "base": candidate.base,
+                "rect": list(candidate.rect),
+                "depth": depths[rel],
+                "source_bytes": image_entries[rel].source_bytes,
+                "full_bytes": len(image_entries[rel].full_body),
+                "body_bytes": len(candidate.body),
+            }
+        )
+
+    mode_summary = {
+        "full": modes["full"],
+        "mode1": mode_counts["mode1"],
+        "mode2": mode_counts["mode2"],
+        "mode3": mode_counts["mode3"],
+    }
+    report = {
+        "schema": "wolf-lossless-media-v2",
+        "entries": len(selected),
+        "images": len(image_entries),
+        "non_images": len(non_images),
+        "source_bytes": source_total,
+        "staged_bytes": staged_total,
+        "full_bytes": full_bytes,
+        "delta_bytes": delta_bytes,
+        "modes": mode_summary,
+        "full_kinds": dict(sorted(full_kinds.items())),
+        "depths": {str(depth): count for depth, count in sorted(depth_counts.items())},
+        "cross_directory_patches": cross_directory,
+        "max_depth": max(depths.values(), default=0),
+        "patches": patch_rows,
+    }
+    write_report(args.report_json, report)
+
     if not args.dry_run:
         if dest.exists():
             shutil.rmtree(dest)
@@ -414,57 +1136,8 @@ def main() -> None:
         for rel in selected:
             target = dest.joinpath(*release_data.path_parts(rel))
             target.parent.mkdir(parents=True, exist_ok=True)
-            if rel in delta_blobs:
-                target.write_bytes(delta_blobs[rel])
-            else:
-                shutil.copy2(sources[rel], target)
-        actual = release_data.actual_stage_files(dest)
-        expected = set(selected)
-        if actual != expected:
-            missing = sorted(expected - actual)
-            extra = sorted(actual - expected)
-            fail(
-                "delta media tree does not match the manifest selection:\n"
-                + "\n".join(
-                    [f"  missing {rel}" for rel in missing]
-                    + [f"  extra {rel}" for rel in extra]
-                )
-            )
-        staged_total = sum(
-            dest.joinpath(*release_data.path_parts(rel)).stat().st_size
-            for rel in selected
-        )
-
-    for rel in selected:
-        top = rel.split("/", 1)[0]
-        by_dir[top][
-            "rect_patch" if rel in delta_paths else "full"
-        ] += 1
-
-    dependency_check = {
-        "ok": True,
-        "base_count": len(base_paths),
-        "bases": sorted(base_paths),
-        "missing_bases": missing_bases,
-        "delta_bases": delta_bases,
-        "max_depth": 1 if base_paths else 0,
-    }
-    report = {
-        "entries": len(selected),
-        "images": len(image_entries),
-        "non_images": len(non_images),
-        "full": kinds["full"],
-        "patch": kinds["rect_patch"],
-        "source_bytes": source_total,
-        "staged_bytes": staged_total,
-        "delta_bytes": sum(len(blob) for blob in delta_blobs.values()),
-        "kinds": dict(kinds),
-        "kind_source_bytes": dict(kind_bytes),
-        "by_dir": {key: dict(value) for key, value in sorted(by_dir.items())},
-        "patches": patches,
-        "dependency_check": dependency_check,
-    }
-    write_report(args.report_json, report)
+            target.write_bytes(bodies[rel])
+        verify_stage(dest, selected, sources, canonical)
 
     savings = 0.0 if source_total == 0 else 100.0 * (1.0 - staged_total / source_total)
     prefix = "dry-run: " if args.dry_run else ""
@@ -473,8 +1146,10 @@ def main() -> None:
         f"{staged_total} bytes ({savings:.2f}% smaller raw)"
     )
     print(
-        f"  images={len(image_entries)} full={kinds['full']} "
-        f"rect_patch={kinds['rect_patch']} non_images={len(non_images)}"
+        f"  images={len(image_entries)} full={modes['full']} "
+        f"mode1={mode_counts['mode1']} mode2={mode_counts['mode2']} "
+        f"mode3={mode_counts['mode3']} max_depth={report['max_depth']} "
+        f"cross_dir={cross_directory}"
     )
     print(f"  {prefix}staging destination: {dest}")
     if args.report_json is not None:

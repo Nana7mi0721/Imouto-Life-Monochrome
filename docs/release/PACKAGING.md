@@ -191,8 +191,9 @@ Picture/  cg/  BGM/  SE/  CharaChip/  SystemFile/  BalloonBase_CafeLatte/
 ```
 
 这 7 个前缀当前共 **733 个文件 / 113,002,637 B** 原始媒体。标准 profile 经
-`lossless_media.py` 后为 **733 个文件 / 96,848,117 B**（476 个 PNG 转无损 WebP，
-257 个 JPEG/音频等原字节直拷），再交给 `media-pack` 做逐条 zstd。
+`delta_media.py` 后为 **733 个文件 / 70,907,383 B**（671 张 PNG/JPG 全部转为
+完整 VP8L 或 WOLFDLT1 差分，62 条音频原字节直拷），再交给 `media-pack`
+做逐条 zstd。
 其余 **15 个文件 / 14,925,873 B** 保持明文：9 个 `BasicData/` 文件、
 5 个已注册 `MapData/` 地图和 `◆GenJyuuGothicX-P-Bold.ttf`。最终 Data 结构为：
 
@@ -207,8 +208,8 @@ Data\
 ```
 
 即 **17 个文件** = 15 个明文清单文件 + `Save/System.sav` + `media.pak`。
-当前清单经无损 staging 后的 payload 是 96,848,117 B，逐条 zstd 后
-`media.pak` 实测 92,226,816 B；容器大小会随 Pillow/zstd 版本轻微变化，
+当前清单经无损 staging 后的 payload 是 70,907,383 B，逐条 zstd 后
+`media.pak` 实测 69,887,520 B；容器大小会随 Pillow/zstd 版本轻微变化，
 以构建输出和 `checksums.txt` 为准。
 
 相对完整 `work/Data` 当前排除 **619 个文件 / 55,910,216 B**（含未列入
@@ -355,6 +356,12 @@ Godot 在导出完成后的 teardown 挂起时只回收该进程树。`package-g
 `package-android.sh`、`package-ios.sh` 与 `smoke-godot.sh` 均复用此路径，不再
 直连用户编辑器配置。
 
+统一媒体 stage 还会构建 `target/debug/media-raw.exe`，用运行时同款
+`image::load_from_memory(...).to_rgba8()` 批量导出 `WOLFRAW1` RGBA。Python
+打包器以这份像素为唯一基准做 JPG 无损 WebP、差分和最终 T=0 校验，避免
+Pillow 与 Rust JPEG IDCT 的 0/1 通道差进入发布包。该工具只用于打包，不进入
+发布产物。
+
 三端产物在写 checksums 后还会执行 `tools/release_audit.py`：拒绝 slim/test/
 debug 资产、开发插件和 engine-only IPA，检查 ZIP/APK/IPA 成员与可读文本中的
 绝对路径/联系方式泄露，并复核校验和清单。Windows 还会单独审计便携 ZIP 与
@@ -484,12 +491,14 @@ ImoutoLife-<version>-android-arm64.apk
 SHA256SUMS.txt
 ```
 
-标准 profile 先由 `python tools/package/lossless_media.py` 在
-`work/out/lossless/<version>/media-src/` 生成逻辑路径不变的媒体树：PNG 转
-像素级无损 WebP，只有体积确实更小时才采用；JPEG 与 OGG/MP3/WAV 等已压缩音频
-保持原字节直拷，不再做二次有损编码。随后媒体树经同一个 v2 `media-pack` 做
-逐条 zstd。`work/Data` 不会被修改。`--delta` 仍可复用精确 WOLFDLT1 无损差分源，
-但输出文件名与发布契约不变。
+标准 profile 统一由 `python tools/package/delta_media.py` 在
+`work/out/delta/<version>/media-src/` 生成逻辑路径不变的媒体树。PNG/JPG 先按
+严格像素零误差转为完整 VP8L；JPG 同时比较原字节与纯元数据剥离体。随后在同尺寸
+桶内自动择优完整 VP8L、WOLFDLT1 Mode 1/2/3，并限制差分依赖深度不超过 3。
+staging 完成后会递归还原全部 671 张图像并与源图逐像素比较，要求
+`max_channel_diff == 0`。OGG/MP3/WAV 保持原字节直拷；媒体树最后由 v2
+`media-pack` 逐条 zstd。`work/Data` 不会被修改。`--delta-src` 仍可复用已存在的
+`media-src` 并重新执行严格 T=0 校验，输出文件名与发布契约不变。
 
 ```bash
 bash tools/package-godot.sh

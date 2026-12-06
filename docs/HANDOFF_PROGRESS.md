@@ -3325,3 +3325,38 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   清理 `work/out/godot-headless-export`（109 MB）与 import/export 日志；
   当前 `du -sh .` 为 2.3 GB（work 1.8 GB：Data 183 MB、out 1.6 GB；
   target 418 MB）。未创建 tag、Release 或上传发布资产。
+
+* **2026-12-06 真无损媒体包 v2**：
+  按 `docs/reviews/lossless_delta_v2_media_compression_workorder.md`
+  落地 Mode 3 稀疏透明掩码、深度 ≤3 有界差分树、JPG 完整 VP8L 与
+  APP1/APP13/COM 剥离，并把 Windows/Android/iOS 统一到
+  `standard-lossless`。新增 `media-raw`，用运行时同款 Rust 解码器
+  输出 RGBA，避免 Pillow/Rust JPEG IDCT 的 0/1 通道差。
+  真实数据：733 文件 / 113,002,637 B → 70,907,383 B
+  （full=261、mode1=287、mode2=10、mode3=113；depth 0/1/2/3 =
+  323/191/141/78；跨目录 2）；`media.pak` 由 82,949,312 B 降至
+  69,887,520 B（-15.75%），相对原始媒体直接打包 100,773,072 B
+  少 30,885,552 B。Mode 1/2/3 的 patch 体积分别为
+  3,912,191 / 86,912 / 1,634,292 B，较完整 VP8L 合计省
+  10,952,027 B。671 张图像递归还原 `max_channel_diff == 0`；
+  62 条音频原字节直拷。
+  额外探索：zstd 19 仅省 112,048 B、zstd 22 再省 96 B；
+  灰度 JPG 的 L/RGBA VP8L 字节数完全相同；`cwebp` 不可用且不新增
+  依赖；透明 RGB 清零违反 T=0；像素重复仅 100 B 上限。均低于
+  1 MiB 门槛或违反红线，未采用。
+  验证：`cargo fmt --all -- --check`、全工作区 Clippy、Python 23/23、
+  `media_delta` 11/11（真实包 671 图严格 sweep）、`media_raw_cli`
+  6/6、`public_release_lossless_media` 4/4、Godot smoke
+  （`pictures=4 sprites=4`）、`package-godot.sh --dry-run`、
+  `package-android.sh --dry-run`、`wolf-cli verify` PASS 64 / 1 SKIP、
+  `release_audit --repo-scan` `leaks=0`。完整 workspace 在真实数据下
+  仍命中既有 `m17` 1 条、`m18` 1 条、`m25` 若干条夹具失败；并行时
+  另有 `wolf-audio` scratch 竞态，均与本轮无关。顺手把
+  `tools/test_release_audit.py` 的假邮箱夹具改为运行时拼接，消除
+  基线 repo-scan 误报。
+  清理 `work/out/media-v2` staging/四个 pack、`media-v2-smoke`、
+  `delta-smoke*`、`probe-webp`、`media-raw-*`、空数据目录与
+  `target/release` 后，`du -sh .` 为 2.3 GB（work 1.8 GB，
+  其中 Data 183 MB；target 389 MB）。未创建 tag、Release 或上传
+  发布资产。报告见
+  `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`。

@@ -263,6 +263,28 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-06）
 
+* **2026-12-06 真无损媒体包 v2（未发布）**：
+  工单基线 `67426597`。`WOLFDLT1` 新增 Mode 3 稀疏透明掩码与深度 ≤3
+  有界差分树；新增 `crates/wolf-game/src/bin/media-raw.rs`，以运行时同款
+  Rust 解码器输出 RGBA，消除 Pillow/Rust JPEG IDCT 差异；JPG 纳入
+  完整 VP8L 与 APP1/APP13/COM 剥离，三端统一 `standard-lossless`。
+  本作真实媒体 733 文件 / 113,002,637 B → staging 70,907,383 B
+  （full=261、mode1=287、mode2=10、mode3=113，depth 0/1/2/3 =
+  323/191/141/78，跨目录 2）；`media.pak` 由 82,949,312 B 降至
+  69,887,520 B（-15.75%）。671 张图像递归还原严格
+  `max_channel_diff == 0`，62 条音频原字节直拷。Python 23/23、
+  `media_delta` 11/11、`media_raw_cli` 6/6、
+  `public_release_lossless_media` 4/4、fmt、Clippy、Godot smoke
+  （`pictures=4 sprites=4`）、两个打包 dry-run、
+  `release_audit --repo-scan`（`leaks=0`）与 `wolf-cli verify`
+  PASS 64 / 1 SKIP 通过。完整 workspace 在真实数据下仍命中既有
+  `m17` / `m18` / `m25` 夹具失败（详见 FIX_REPORT）；未修这些无关用例。
+  TUI 只复用带 `schema=wolf-lossless-media-v2` 的 staging 报告。
+  清理临时 staging/四个 pack/探针后 `du -sh .` 为 2.3 GB
+  （work 1.8 GB，其中 Data 183 MB；target 389 MB）。未创建 tag、
+  Release 或上传资产。详见
+  `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`。
+
 * **2026-12-06 姊妹作可迁移特性第二批（未发布）**：
   P1.1 后台缓存回收：`Game::trim_memory_caches()` 清理解码资产、
   文本布局 quads 与存档摘要缓存，保留 VM、地图、消息、音频和当前存档；

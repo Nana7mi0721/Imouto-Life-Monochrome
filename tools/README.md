@@ -16,6 +16,7 @@
 |---|---|---|
 | `build-godot.sh` | Windows (x86_64) | 编译 `wolf-gdext` 为 `godot/bin/wolf_gdext.dll`（用于 Godot 前端） |
 | `build-android.sh` | Android (aarch64) | 交叉编译 `wolf-gdext` 为 Android 动态库 |
+| `media-raw`（`wolf-game` bin） | 任意宿主 | 用运行时同款 `image` 解码器批量输出 `WOLFRAW1` RGBA，供媒体打包器消除跨语言 JPEG IDCT 差异 |
 
 ## 3. 测试与验证
 
@@ -30,8 +31,10 @@
 | 脚本 | 产出物 | 说明 |
 |---|---|---|
 | `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一调用下方各打包脚本、写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
-| `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认对 PNG 做像素级无损 WebP，JPEG/音频原字节直拷，`GODOT_TEMPLATE_WINDOWS` 可指定定制 2D 模板 |
+| `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认执行 VP8L + WOLFDLT1 Modes 1–3 统一无损媒体 stage，`GODOT_TEMPLATE_WINDOWS` 可指定定制 2D 模板 |
 | `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，`GODOT_TEMPLATE_ANDROID` 可指定定制模板 |
+| `package/delta_media.py` | `WOLFDLT1` 统一无损媒体 staging 树 | 完整 VP8L、JPG 元数据剥离、Modes 1–3 有界深度差分自动择优，并递归验证全部图像 T=0；三端打包默认调用 |
+| `package/lossless_media.py` | 单图像无损编码/择优库 | 提供 PNG/JPG 的 VP8L 与 JPG 纯元数据剥离候选，供 delta staging、测试与诊断复用 |
 | `run_godot_headless.py` | Godot headless 运行包装 | 隔离编辑器设置，链接或复制模板与 keystore，检测 import/export 产物，超时或 teardown 挂起时回收进程树；三端打包与 smoke 自动调用 |
 | `release_audit.py` | 发布包与仓库审计 | 拒绝 slim/test/debug/开发插件/engine-only IPA，扫描归档成员、发布文本、路径/联系方式泄露并校验 checksums；打包末尾自动执行，`--repo-scan` 检查仓库文本 |
 | `build-godot-template.sh` | 定制 Godot 导出模板 | 拉取匹配源码并用 SCons 构建精简 Windows/Android 模板，产物在 `work/out/godot-template/out/<version>/` |

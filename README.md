@@ -60,7 +60,7 @@
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
 按平台下载发行包。0.1.3 的 Windows、Android 与 iOS 包仍处于本地验收
 阶段，尚未发布；当前 Releases 最新可用包为 `v0.1.2`。三端均使用定制
-Godot 导出模板和同一份 manifest 剪枝后的 `standard-delta` 媒体包。iOS
+Godot 导出模板和同一份 manifest 剪枝后的 `standard-lossless` 媒体包。iOS
 定制模板与 engine-only IPA 已由 macOS CI 构建成功，full IPA 已在本地注入
 Data，但仍需真机或模拟器验收后再决定是否发布。
 
