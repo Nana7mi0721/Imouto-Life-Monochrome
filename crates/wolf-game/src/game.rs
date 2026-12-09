@@ -1166,6 +1166,12 @@ pub struct Game {
     engine_events_started: bool,
     /// `220` loads queued by the interpreter; applied after the VM step that asked.
     save_requests: Vec<crate::savegame::SaveRequest>,
+    /// The slot whose last load failed, for the host's recovery prompt.
+    ///
+    /// The VM queues `220` loads, so the front-end cannot see the parse error at
+    /// the call site. The frame reports this once and the host may offer the
+    /// `.prev` sibling before the player loses the scene.
+    last_load_failure: Option<PathBuf>,
     /// The slot the daily auto-save writes to, when the host enabled one.
     ///
     /// The auto-save overwrites a slot the player may have written by hand, so it
@@ -1410,6 +1416,7 @@ impl Game {
             engine_always: None,
             engine_events_started: false,
             save_requests: Vec::new(),
+            last_load_failure: None,
             auto_save_slot: None,
             ce258_running: false,
             auto_saved_frames: 0,
@@ -2701,6 +2708,7 @@ impl Game {
         self.replies.clear();
         self.reserved_events.clear();
         self.save_requests.clear();
+        self.last_load_failure = None;
         self.map_requests.clear();
         self.boot_map_active = false;
         self.load_grid_open = false;
@@ -3038,6 +3046,14 @@ impl Game {
     #[must_use]
     pub fn take_freeze_request(&mut self) -> bool {
         self.screen_transition.take_freeze_request()
+    }
+
+    /// Takes the save slot whose last queued load failed, if any.
+    ///
+    /// The host calls this once per frame after [`Self::frame`] and may offer to
+    /// restore [`crate::savegame::previous_save_path`].
+    pub fn take_load_failure(&mut self) -> Option<PathBuf> {
+        self.last_load_failure.take()
     }
 
     /// Folds any asset-name fallbacks taken while building this frame into diagnostics.
@@ -3959,7 +3975,13 @@ impl Game {
     /// save-menu coroutine, which keeps running after the load and is what restarts the
     /// map; a bare capture only needs the screen and the variables.
     pub fn load_save(&mut self, path: &Path) -> Result<crate::savegame::LoadedSave, String> {
-        crate::savegame::load_into(self, path)
+        let result = crate::savegame::load_into(self, path);
+        if result.is_ok() {
+            self.last_load_failure = None;
+        } else {
+            self.last_load_failure = Some(path.to_path_buf());
+        }
+        result
     }
 
     /// Rebuilds the map runtime after Self::load_save on a bare load path.
@@ -5323,6 +5345,7 @@ impl Game {
                     match crate::savegame::load_into(self, &path) {
                         Ok(loaded) => {
                             loaded_save = true;
+                            self.last_load_failure = None;
                             // The load queues its BGM Play/Stop in `pending_sounds`, but
                             // the frame-start flush has already run. Drain it now so the
                             // very packet that reports this frame carries the new track.
@@ -5377,6 +5400,7 @@ impl Game {
                             crate::raid_cleanup::reset_raid_hud_state(self);
                         }
                         Err(err) => {
+                            self.last_load_failure = Some(path);
                             self.diagnostics
                                 .entry(format!("220 SaveLoad: {err}"))
                                 .or_insert(0);

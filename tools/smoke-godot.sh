@@ -85,6 +85,10 @@ fi
 
 "$GODOT" --headless --path godot --script res://tests/display_hotkeys.gd
 
+"$GODOT" --headless --path godot --script res://tests/frontend_ui.gd
+
+"$GODOT" --headless --path godot --script res://tests/backlog_overlay.gd
+
 "$GODOT" --headless --path godot --script res://tests/title_wheel.gd -- \
     --data-root="$DATA_ROOT"
 
@@ -104,6 +108,12 @@ if [ -f "$SAVE" ]; then
 
     "$GODOT" --headless --path godot --script res://tests/save_slot_modal.gd -- \
         --data-root="$DATA_ROOT"
+
+    "$GODOT" --headless --path godot --script res://tests/frontend_integration.gd -- \
+        --data-root="$DATA_ROOT" --load-save="$SAVE"
+
+    "$GODOT" --headless --path godot --script res://tests/frontend_touch_routing.gd -- \
+        --data-root="$DATA_ROOT" --load-save="$SAVE"
 else
     echo "skip: no $SAVE"
 fi

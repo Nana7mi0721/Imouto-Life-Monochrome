@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use wolf_format::media_pack::validate_path;
 use wolf_game::assets::MAX_DIMENSION;
@@ -52,15 +54,65 @@ fn run() -> Result<(), String> {
     fs::create_dir_all(&args.out_dir)
         .map_err(|error| format!("cannot create out-dir {}: {error}", args.out_dir.display()))?;
 
-    for relative in &entries {
-        decode_one(&root, &args.out_dir, relative)?;
-    }
+    decode_many(&root, &args.out_dir, &entries)?;
     println!(
         "media-raw: decoded {} image(s) into {}",
         entries.len(),
         args.out_dir.display()
     );
     Ok(())
+}
+
+/// Decode `entries` with a small fixed worker pool.
+///
+/// Each worker reserves one manifest index at a time, so the output files are
+/// still written exactly once. Results are stored by manifest index and the
+/// first failure in manifest order is reported, making the diagnostic stable
+/// even when later files finish first.
+fn decode_many(root: &Path, out_dir: &Path, entries: &[String]) -> Result<(), String> {
+    let workers = parallelism_for(entries.len());
+    if workers == 0 {
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<(), String>>>> =
+        Mutex::new((0..entries.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(relative) = entries.get(index) else {
+                    break;
+                };
+                let result = decode_one(root, out_dir, relative);
+                let mut slots = results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slots[index] = Some(result);
+            });
+        }
+    });
+    let slots = results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for result in slots.into_iter().flatten() {
+        result?;
+    }
+    Ok(())
+}
+
+/// Worker count for `entry_count`, capped so a cold pack does not oversubscribe
+/// memory bandwidth or the decoder's allocator.
+fn parallelism_for(entry_count: usize) -> usize {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    parallelism_with(entry_count, available)
+}
+
+fn parallelism_with(entry_count: usize, available: usize) -> usize {
+    const MAX_WORKERS: usize = 8;
+    entry_count.min(available.clamp(1, MAX_WORKERS))
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -247,5 +299,19 @@ fn is_within(root: &Path, candidate: &Path) -> bool {
     #[cfg(not(windows))]
     {
         candidate.starts_with(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parallelism_with;
+
+    #[test]
+    fn worker_count_is_bounded_by_entries_and_cpu_count() {
+        assert_eq!(parallelism_with(0, 16), 0);
+        assert_eq!(parallelism_with(1, 16), 1);
+        assert_eq!(parallelism_with(100, 4), 4);
+        assert_eq!(parallelism_with(100, 0), 1);
+        assert_eq!(parallelism_with(100, 64), 8);
     }
 }

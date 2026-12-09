@@ -82,6 +82,13 @@ const SYMBOL_FONT_NAMES: Array[String] = [
 ]
 const WolfTextScript := preload("res://scripts/WolfText.gd")
 const WolfKeysLib := preload("res://scripts/WolfKeys.gd")
+const FrontendConfigScript := preload("res://scripts/FrontendConfig.gd")
+const DisplayFilterLayerScript := preload("res://scripts/DisplayFilterLayer.gd")
+const BacklogOverlayScript := preload("res://scripts/BacklogOverlay.gd")
+const QuickDockScript := preload("res://scripts/QuickDock.gd")
+const QuickSettingsPanelScript := preload("res://scripts/QuickSettingsPanel.gd")
+const TouchFeedbackScript := preload("res://scripts/TouchFeedback.gd")
+const DISPLAY_FILTER_SHADER := "res://shaders/display_filter.gdshader"
 ## Mobile touch gesture thresholds (all in 1024x576 logical pixels).
 const TOUCH_EDGE_X := 60.0
 const TOUCH_EDGE_SPLIT_Y := 210.0
@@ -89,6 +96,8 @@ const TOUCH_SWIPE_MIN_PX := 56.0
 const TOUCH_WHEEL_STEP_PX := 48.0
 const TOUCH_TAP_MAX_MOVE := 24.0
 const TOUCH_TWO_FINGER_MAX_MOVE := 36.0
+const TOUCH_HOLD_SKIP_SECONDS := 0.38
+const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
@@ -565,6 +574,7 @@ var _touch_last_pos := Vector2i(-1, -1)
 ## polls `raw_keys.first()`, exactly like `wolf-cli play`'s `raw_held` vector.
 var held_keys: Dictionary = {}
 var held_order: Array[int] = []
+var _joypad_raw: Dictionary = {}
 ## `key_config()` crosses the GDExtension boundary with a fresh PackedInt32Array
 ## every call; the six words only move when CE132 writes Sys52..57, so keep the
 ## converted array and refresh it from `key_config_revision()`.
@@ -619,6 +629,30 @@ var _app_audio_paused := false
 ## The slot the daily auto-save writes to, 0 when it is off.
 var _auto_save_slot := 0
 var _modal_layer: _ModalLayer
+## Front-end-only display and assist state. It is independent of the WOLF save.
+var _frontend_config: RefCounted
+var _display_filter
+var _backlog
+var _quick_dock
+var _quick_settings
+var _touch_feedback
+var _frontend_layers_ready := false
+var _backlog_mirror: Array[String] = []
+var _backlog_last_count := 0
+var _backlog_last_line := ""
+var _backlog_was_open := false
+var _quick_settings_was_open := false
+var _auto_mode := false
+var _skip_mode := false
+var _hold_skip_active := false
+var _touch_hold_started_usec := 0
+var _touch_hold_fired := false
+var _hide_ui := false
+var _last_load_failure_prompt := ""
+var _safe_left := 12.0
+var _safe_top := 10.0
+var _safe_right := 12.0
+var _safe_bottom := 10.0
 ## A fatal startup failure keeps its reason/path here for diagnostics and for
 ## the visible dialog. It is deliberately independent of `wolf`.
 var _startup_failed := false
@@ -674,6 +708,8 @@ var _info_title_elapsed := 0.0
 
 func _ready() -> void:
 	_startup_started_usec = Time.get_ticks_usec()
+	_frontend_config = FrontendConfigScript.new()
+	_frontend_config.load_config()
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	_mat_add = CanvasItemMaterial.new()
 	_mat_add.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
@@ -685,6 +721,11 @@ func _ready() -> void:
 	_parse_args()
 	_apply_fps_mode()
 	_apply_mobile_orientation()
+	var viewport := get_viewport()
+	if viewport != null and not viewport.size_changed.is_connected(_update_safe_insets):
+		viewport.size_changed.connect(_update_safe_insets)
+	_update_safe_insets()
+	_restore_window_position()
 	if not _is_mobile_touch():
 		_apply_window_title()
 	# Create the front-end layer before fonts, the data root or the runtime can
@@ -721,6 +762,7 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	_attach_fallback(bold_font, _make_symbol_font(true))
 	_attach_fallback(regular_font, _make_symbol_font(false))
 	_assign_modal_fonts()
+	_ensure_frontend_layers()
 	print("startup: godot_fonts_ms=", "%.1f" % ((Time.get_ticks_usec() - fonts_started) / 1000.0))
 
 	if root.is_empty():
@@ -776,9 +818,16 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	# it: a capture run and a headless check must never touch the shipped save
 	# files.
 	if capture_path.is_empty() and not auto_new_game and DisplayServer.get_name() != "headless":
-		_auto_save_slot = 1
+		_auto_save_slot = (
+			clampi(_frontend_config.get_int("auto_save_slot", 1), 0, 20)
+			if _frontend_config != null
+			else 1
+		)
 		wolf.set_auto_save_slot(_auto_save_slot)
-		print("wolf: auto-save enabled for slot ", _auto_save_slot)
+		if _auto_save_slot > 0:
+			print("wolf: auto-save enabled for slot ", _auto_save_slot)
+		else:
+			print("wolf: auto-save disabled by front-end preference")
 	if auto_new_game:
 		# Mirrors `wolf-cli capture --answer 0`: advance messages and answer every
 		# choice with option 0 so a scripted capture reaches the daily loop.
@@ -791,7 +840,7 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 		wolf.prime_engine()
 		print("startup: prime_engine_ms=", "%.1f" % ((Time.get_ticks_usec() - prime_started) / 1000.0))
 		var load_started := Time.get_ticks_usec()
-		if not wolf.load_save(load_save_path):
+		if not _try_startup_load_with_recovery(load_save_path):
 			_fail_startup(
 				"无法读取指定存档（WolfGame.load_save 返回失败）。",
 				load_save_path
@@ -843,7 +892,7 @@ func _ensure_modal_layer() -> void:
 	_modal_layer.name = "ModalLayer"
 	# The blend batches the runtime spawns are ordinary children with
 	# `z_index` 0, so a high index keeps the modal on top of every picture.
-	_modal_layer.z_index = 100
+	_modal_layer.z_index = 1500
 	# Fonts are resolved after this layer so an error during font setup still
 	# has readable text instead of an empty panel.
 	_modal_layer.bold_font = _make_system_ui_font(true)
@@ -859,6 +908,529 @@ func _assign_modal_fonts() -> void:
 		_modal_layer.bold_font = bold_font
 	if regular_font != null:
 		_modal_layer.regular_font = regular_font
+
+
+## Creates the front-end overlay stack once the runtime fonts are known.
+func _ensure_frontend_layers() -> void:
+	if _frontend_layers_ready:
+		_assign_frontend_fonts()
+		return
+	_display_filter = DisplayFilterLayerScript.new()
+	_display_filter.call("setup", DISPLAY_FILTER_SHADER)
+	add_child(_display_filter)
+	_touch_feedback = TouchFeedbackScript.new()
+	_touch_feedback.call("setup", _is_mobile_touch())
+	add_child(_touch_feedback)
+	_quick_dock = QuickDockScript.new()
+	_quick_dock.call("setup", bold_font, regular_font, _is_mobile_touch())
+	add_child(_quick_dock)
+	_backlog = BacklogOverlayScript.new()
+	_backlog.call("setup", bold_font, regular_font)
+	_backlog.set("mobile", _is_mobile_touch())
+	add_child(_backlog)
+	_quick_settings = QuickSettingsPanelScript.new()
+	_quick_settings.call("setup", bold_font, regular_font, _is_mobile_touch())
+	add_child(_quick_settings)
+	_frontend_layers_ready = true
+	_assign_frontend_fonts()
+	_apply_frontend_config()
+	_update_safe_insets()
+
+
+func _assign_frontend_fonts() -> void:
+	if _backlog != null:
+		_backlog.set("bold_font", bold_font)
+		_backlog.set("regular_font", regular_font)
+	if _quick_dock != null:
+		_quick_dock.set("bold_font", bold_font)
+		_quick_dock.set("regular_font", regular_font)
+	if _quick_settings != null:
+		_quick_settings.set("bold_font", bold_font)
+		_quick_settings.set("regular_font", regular_font)
+	if _touch_feedback != null:
+		_touch_feedback.set("bold_font", bold_font)
+		_touch_feedback.set("regular_font", regular_font)
+
+
+func _apply_frontend_config() -> void:
+	if _frontend_config == null:
+		return
+	var filter_mode := clampi(_frontend_config.get_int("filter_mode", 0), 0, 2)
+	var scale_mode := clampi(_frontend_config.get_int("scale_mode", 0), 0, 1)
+	var auto_slot := clampi(_frontend_config.get_int("auto_save_slot", 1), 0, 20)
+	var dock_mode := clampi(_frontend_config.get_int("touch_dock", 0), 0, 1)
+	var remember := 1 if _frontend_config.get_bool("remember_window", true) else 0
+	if _display_filter != null:
+		_display_filter.call("set_filter_mode", filter_mode)
+	if _quick_dock != null:
+		_quick_dock.set("mode", dock_mode)
+	if _quick_settings != null:
+		_quick_settings.set("filter_mode", filter_mode)
+		_quick_settings.set("scale_mode", scale_mode)
+		_quick_settings.set("auto_save_slot", auto_slot)
+		_quick_settings.set("touch_dock", dock_mode)
+		_quick_settings.set("remember_window", remember)
+	_apply_scale_mode(scale_mode)
+
+
+func _apply_scale_mode(mode: int) -> void:
+	var filter := (
+		CanvasItem.TEXTURE_FILTER_NEAREST
+		if clampi(mode, 0, 1) == 0
+		else CanvasItem.TEXTURE_FILTER_LINEAR
+	)
+	texture_filter = filter
+	for batch in _batch_pool:
+		batch.texture_filter = filter
+
+
+## Maps the platform safe area into the 1024x576 logical canvas. Desktop and
+## headless runs keep the minimum margins; a phone notch only ever moves the
+## floating widgets inward.
+func _update_safe_insets() -> void:
+	var left := 12.0
+	var top := 10.0
+	var right := 12.0
+	var bottom := 10.0
+	if _is_mobile_touch() and DisplayServer.get_name() != "headless":
+		var window_size := DisplayServer.window_get_size()
+		if window_size.x > 0 and window_size.y > 0:
+			var window_rect := Rect2i(DisplayServer.window_get_position(), window_size)
+			var safe := DisplayServer.get_display_safe_area()
+			var overlap := safe.intersection(window_rect)
+			if overlap.size.x > 0 and overlap.size.y > 0:
+				var scale_x := LOGICAL_SIZE.x / float(window_size.x)
+				var scale_y := LOGICAL_SIZE.y / float(window_size.y)
+				left = maxf(12.0, float(overlap.position.x - window_rect.position.x) * scale_x + 8.0)
+				top = maxf(10.0, float(overlap.position.y - window_rect.position.y) * scale_y + 6.0)
+				right = maxf(
+					12.0,
+					float(window_rect.end.x - overlap.end.x) * scale_x + 8.0
+				)
+				bottom = maxf(
+					10.0,
+					float(window_rect.end.y - overlap.end.y) * scale_y + 6.0
+				)
+	_safe_left = clampf(left, 0.0, LOGICAL_SIZE.x * 0.2)
+	_safe_top = clampf(top, 0.0, LOGICAL_SIZE.y * 0.2)
+	_safe_right = clampf(right, 0.0, LOGICAL_SIZE.x * 0.2)
+	_safe_bottom = clampf(bottom, 0.0, LOGICAL_SIZE.y * 0.2)
+	if _quick_dock != null:
+		_quick_dock.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
+	if _touch_feedback != null:
+		_touch_feedback.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
+
+
+func _restore_window_position() -> void:
+	if _is_mobile_touch() or DisplayServer.get_name() == "headless":
+		return
+	if _frontend_config == null or not _frontend_config.get_bool("remember_window", true):
+		return
+	var stored: String = _frontend_config.get_string("window_position", "")
+	if stored.is_empty():
+		return
+	var parts: PackedStringArray = stored.split(",")
+	if parts.size() != 2:
+		return
+	var target := Vector2i(int(parts[0]), int(parts[1]))
+	var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+	if usable.size.x <= 0 or usable.size.y <= 0:
+		return
+	var window_size := DisplayServer.window_get_size()
+	if not usable.has_point(target):
+		return
+	target.x = clampi(target.x, usable.position.x, usable.end.x - window_size.x)
+	target.y = clampi(target.y, usable.position.y, usable.end.y - window_size.y)
+	DisplayServer.window_set_position(target)
+
+
+func _save_window_position() -> void:
+	if _is_mobile_touch() or DisplayServer.get_name() == "headless":
+		return
+	if _frontend_config == null or not _frontend_config.get_bool("remember_window", true):
+		return
+	var position := DisplayServer.window_get_position()
+	_frontend_config.set_value("window_position", "%d,%d" % [position.x, position.y])
+
+
+func _can_open_backlog() -> bool:
+	if wolf == null or not _modal_kind.is_empty() or _hide_ui:
+		return false
+	if _wolf_at_title() or _wolf_save_ui_active() or _wolf_in_submenu():
+		return false
+	if _wolf_choices_active():
+		return false
+	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+		return false
+	if not _wolf_message_active() and _backlog_mirror.is_empty():
+		return false
+	return true
+
+
+func _refresh_backlog_mirror() -> void:
+	if wolf == null or not wolf.has_method("transcript"):
+		return
+	var lines: Array = wolf.transcript()
+	if lines.is_empty():
+		return
+	var text_lines: Array[String] = []
+	for line in lines:
+		text_lines.append(str(line))
+	if _backlog_mirror.is_empty():
+		_backlog_mirror = text_lines
+	else:
+		var start := -1
+		for index in range(text_lines.size() - 1, -1, -1):
+			if text_lines[index] == _backlog_last_line:
+				start = index + 1
+				break
+		if start >= 0:
+			for index in range(start, text_lines.size()):
+				_backlog_mirror.append(text_lines[index])
+		elif text_lines.size() < _backlog_last_count:
+			# A load cleared the runtime transcript; keep the old scene in the
+			# mirror and start a new run of lines after it.
+			_backlog_mirror.append_array(text_lines)
+		else:
+			_backlog_mirror.append(text_lines[-1])
+	while _backlog_mirror.size() > 200:
+		_backlog_mirror.remove_at(0)
+	_backlog_last_count = text_lines.size()
+	_backlog_last_line = text_lines[-1]
+
+
+func _open_backlog() -> bool:
+	if _backlog == null or not _can_open_backlog():
+		return false
+	_refresh_backlog_mirror()
+	_backlog.call("open", _backlog_mirror.duplicate())
+	_backlog_was_open = true
+	if _quick_dock != null:
+		_quick_dock.call("collapse")
+	if _modal_layer != null:
+		_modal_layer.toast = ""
+		_modal_layer.queue_redraw()
+	_clear_held_input()
+	_modal_release_guard = true
+	queue_redraw()
+	print("ui: backlog opened with ", _backlog_mirror.size(), " line(s)")
+	return true
+
+
+func _open_quick_settings() -> void:
+	if wolf == null or _quick_settings == null or not _modal_kind.is_empty():
+		return
+	if _backlog != null and bool(_backlog.call("is_open")):
+		_backlog.call("close")
+	_quick_settings.call("open")
+	_quick_settings_was_open = true
+	if _quick_dock != null:
+		_quick_dock.call("collapse")
+	if _modal_layer != null:
+		_modal_layer.toast = ""
+		_modal_layer.queue_redraw()
+	_clear_held_input()
+	_modal_release_guard = true
+	queue_redraw()
+	print("ui: quick settings opened")
+
+
+func _apply_quick_settings_result(result: Dictionary) -> void:
+	var changed := str(result.get("changed", ""))
+	var value := int(result.get("value", 0))
+	if changed.is_empty():
+		return
+	match changed:
+		"filter":
+			_frontend_config.set_value("filter_mode", value)
+			_display_filter.call("set_filter_mode", value)
+		"scale":
+			_frontend_config.set_value("scale_mode", value)
+			_apply_scale_mode(value)
+		"auto_save":
+			_frontend_config.set_value("auto_save_slot", value)
+			_auto_save_slot = clampi(value, 0, 20)
+			if wolf != null and wolf.has_method("set_auto_save_slot"):
+				wolf.set_auto_save_slot(_auto_save_slot)
+			print("ui: auto-save slot set to ", _auto_save_slot)
+		"dock":
+			_frontend_config.set_value("touch_dock", value)
+			_quick_dock.set("mode", value)
+			if value == 1:
+				_quick_dock.call("collapse")
+		"window":
+			_frontend_config.set_value("remember_window", value != 0)
+			if value != 0:
+				_save_window_position()
+	queue_redraw()
+
+
+func _frontend_overlay_open() -> bool:
+	if _backlog != null and bool(_backlog.call("is_open")):
+		return true
+	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+		return true
+	return false
+
+
+func _enter_hide_ui() -> bool:
+	if _hide_ui or _modal_kind != "" or _frontend_overlay_open():
+		return false
+	if wolf == null or _wolf_at_title() or _wolf_save_ui_active() or _wolf_in_submenu():
+		return false
+	_hide_ui = true
+	if _quick_dock != null:
+		_quick_dock.call("collapse")
+		_quick_dock.call("set_runtime_available", false)
+	if _touch_feedback != null:
+		_touch_feedback.call("show_hide_hint")
+	_clear_held_input()
+	queue_redraw()
+	print("ui: hide-ui entered")
+	return true
+
+
+func _exit_hide_ui() -> void:
+	if not _hide_ui:
+		return
+	_hide_ui = false
+	if _quick_dock != null:
+		_quick_dock.call("set_runtime_available", true)
+	_clear_held_input()
+	queue_redraw()
+	print("ui: hide-ui exited")
+
+
+func _handle_dock_action(action: String) -> void:
+	match action:
+		"history":
+			if _open_backlog() and _quick_dock != null:
+				_quick_dock.call("collapse")
+		"auto":
+			_auto_mode = not _auto_mode
+			if wolf != null and wolf.has_method("set_auto_advance"):
+				wolf.set_auto_advance(_auto_mode)
+			if _quick_dock != null:
+				_quick_dock.call("set_modes", _auto_mode, _skip_mode)
+			print("ui: auto mode ", _auto_mode)
+		"skip":
+			_skip_mode = not _skip_mode
+			if _quick_dock != null:
+				_quick_dock.call("set_modes", _auto_mode, _skip_mode)
+			print("ui: skip mode ", _skip_mode)
+		"hide":
+			_enter_hide_ui()
+		"display":
+			_open_quick_settings()
+		_:
+			pass
+
+
+func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
+	var button := event.button_index
+	if event.pressed:
+		match button:
+			JOY_BUTTON_LEFT_SHOULDER, JOY_BUTTON_BACK:
+				if _open_backlog():
+					return true
+			JOY_BUTTON_Y:
+				if _hide_ui:
+					_exit_hide_ui()
+				else:
+					_enter_hide_ui()
+				return true
+			JOY_BUTTON_A:
+				_joypad_raw[128] = true
+				return true
+			JOY_BUTTON_B:
+				_joypad_raw[114] = true
+				return true
+			JOY_BUTTON_DPAD_UP:
+				_joypad_raw[172] = true
+				return true
+			JOY_BUTTON_DPAD_DOWN:
+				_joypad_raw[180] = true
+				return true
+			JOY_BUTTON_DPAD_LEFT:
+				_joypad_raw[175] = true
+				return true
+			JOY_BUTTON_DPAD_RIGHT:
+				_joypad_raw[177] = true
+				return true
+	else:
+		match button:
+			JOY_BUTTON_A:
+				_joypad_raw.erase(128)
+				return true
+			JOY_BUTTON_B:
+				_joypad_raw.erase(114)
+				return true
+			JOY_BUTTON_DPAD_UP:
+				_joypad_raw.erase(172)
+				return true
+			JOY_BUTTON_DPAD_DOWN:
+				_joypad_raw.erase(180)
+				return true
+			JOY_BUTTON_DPAD_LEFT:
+				_joypad_raw.erase(175)
+				return true
+			JOY_BUTTON_DPAD_RIGHT:
+				_joypad_raw.erase(177)
+				return true
+	return false
+
+
+func _update_hold_skip(_delta: float) -> void:
+	if not _is_mobile_touch() or wolf == null:
+		return
+	if _hold_skip_active:
+		if (
+			_touch_points.size() != 1
+			or _touch_max_move >= TOUCH_TAP_MAX_MOVE
+			or _frontend_overlay_open()
+			or _modal_kind != ""
+		):
+			_stop_hold_skip()
+		return
+	if _touch_hold_fired or _touch_hold_started_usec <= 0:
+		return
+	if _touch_points.size() != 1 or _touch_max_move >= TOUCH_TAP_MAX_MOVE:
+		return
+	if (
+		_frontend_overlay_open()
+		or _modal_kind != ""
+		or _wolf_at_title()
+		or _wolf_save_ui_active()
+		or _wolf_in_submenu()
+		or _wolf_choices_active()
+	):
+		return
+	if not _wolf_message_active():
+		return
+	var elapsed := float(Time.get_ticks_usec() - _touch_hold_started_usec) / 1000000.0
+	if elapsed < TOUCH_HOLD_SKIP_SECONDS:
+		return
+	_hold_skip_active = true
+	_touch_hold_fired = true
+	if _touch_feedback != null:
+		_touch_feedback.call("set_skip_badge", true)
+	print("ui: hold-to-skip engaged")
+
+
+func _stop_hold_skip() -> void:
+	_hold_skip_active = false
+	_touch_hold_fired = false
+	_touch_hold_started_usec = 0
+	if _touch_feedback != null:
+		_touch_feedback.call("set_skip_badge", false)
+
+
+func _event_local(event: InputEvent) -> Vector2:
+	if event is InputEventMouseButton:
+		return _screen_to_logical((event as InputEventMouseButton).position)
+	if event is InputEventMouseMotion:
+		return _screen_to_logical((event as InputEventMouseMotion).position)
+	if event is InputEventScreenTouch:
+		return _screen_to_logical((event as InputEventScreenTouch).position)
+	if event is InputEventScreenDrag:
+		return _screen_to_logical((event as InputEventScreenDrag).position)
+	return Vector2.ZERO
+
+
+func _is_press_event(event: InputEvent) -> bool:
+	if event is InputEventKey:
+		return (event as InputEventKey).pressed
+	if event is InputEventMouseButton:
+		return (event as InputEventMouseButton).pressed
+	if event is InputEventScreenTouch:
+		return (event as InputEventScreenTouch).pressed
+	if event is InputEventJoypadButton:
+		return (event as InputEventJoypadButton).pressed
+	return false
+
+
+func _update_frontend_transitions() -> void:
+	if _backlog != null:
+		var backlog_open := bool(_backlog.call("is_open"))
+		if _backlog_was_open and not backlog_open:
+			_clear_held_input()
+			_modal_release_guard = true
+			queue_redraw()
+		_backlog_was_open = backlog_open
+	if _quick_settings != null:
+		var settings_open := bool(_quick_settings.call("is_open"))
+		if _quick_settings_was_open and not settings_open:
+			_clear_held_input()
+			_modal_release_guard = true
+			queue_redraw()
+		_quick_settings_was_open = settings_open
+	if _modal_kind != "":
+		if _backlog != null and bool(_backlog.call("is_open")):
+			_backlog.call("close")
+		if _quick_settings != null and bool(_quick_settings.call("is_open")):
+			_quick_settings.call("close")
+
+
+func _filter_hidden_sprites(sprites: Array) -> Array:
+	var kept: Array = []
+	for sprite in sprites:
+		var number := int(sprite.get("number", 0))
+		var message_picture := (
+			(number >= 19500 and number <= 19503)
+			or (number >= 36000 and number <= 36015)
+		)
+		if number == -100000 or message_picture:
+			continue
+		kept.append(sprite)
+	return kept
+
+
+func _open_load_recovery_modal(path: String) -> void:
+	if path.is_empty() or wolf == null or not _modal_kind.is_empty():
+		return
+	var has_previous := (
+		wolf.has_method("previous_save_available")
+		and bool(wolf.previous_save_available(path))
+	)
+	_ensure_modal_layer()
+	_modal_kind = "save_recovery"
+	_modal_slot = {"path": path}
+	_modal_click = Vector2i(-1, -1)
+	_modal_layer.error_mode = false
+	_modal_layer.title = "存档读取失败"
+	if has_previous:
+		_modal_layer.body = (
+			"当前存档文件已损坏或写入不完整，但检测到上一次完好的自动备份。\n"
+			+ "是否从备份恢复并继续读取？"
+		)
+		_modal_layer.body_multiline = true
+		_modal_layer.labels = ["从备份恢复", "取消"]
+		_modal_actions = ["recover", "cancel"]
+		_modal_layer.focus_index = 1
+	else:
+		_modal_layer.body = "当前存档文件无法读取，且没有可用的上一次完好备份。"
+		_modal_layer.body_multiline = true
+		_modal_layer.labels = ["确定"]
+		_modal_actions = ["cancel"]
+		_modal_layer.focus_index = 0
+	_modal_layer.open = true
+	_modal_layer.queue_redraw()
+	_reset_modal_input()
+	print("ui: save recovery dialog for ", path, " (backup=", has_previous, ")")
+
+
+func _try_startup_load_with_recovery(path: String) -> bool:
+	if wolf.load_save(path):
+		return true
+	if (
+		wolf.has_method("previous_save_available")
+		and bool(wolf.previous_save_available(path))
+		and wolf.recover_previous_save(path)
+		and wolf.load_save(path)
+	):
+		print("wolf: recovered startup save from .prev: ", path)
+		return true
+	return false
 
 
 ## Handles one fatal startup failure.
@@ -963,6 +1535,13 @@ func _physics_process(_delta: float) -> void:
 			_update_mouse_cursor(packet.get("sprites", []))
 			queue_redraw()
 		return
+	if _frontend_overlay_open():
+		# The backlog and the display panel freeze the runtime so a click cannot
+		# advance the dialogue behind them. Their own `_process` keeps animating.
+		_stop_hold_skip()
+		mouse_latch = 0
+		wheel_notches = 0
+		return
 	# Consume the focus-in marker: only the first tick after a focus-in skips the
 	# level query; later ticks trust it again for genuinely held buttons.
 	var skip_level := focus_gained
@@ -1019,6 +1598,11 @@ func _physics_process(_delta: float) -> void:
 	_update_frozen_frame(packet)
 	_apply_sounds(packet.get("sounds", []))
 	_update_mouse_cursor(packet.get("sprites", []))
+	_refresh_backlog_mirror()
+	var load_failed := str(packet.get("load_failed", ""))
+	if not load_failed.is_empty() and load_failed != _last_load_failure_prompt:
+		_last_load_failure_prompt = load_failed
+		_open_load_recovery_modal(load_failed)
 	game_frames += 1
 	if not pause_on_msg.is_empty():
 		var msgs: Array = wolf.transcript()
@@ -1092,6 +1676,86 @@ func _input(event: InputEvent) -> void:
 		_handle_modal_event(event)
 		_mark_input_handled()
 		return
+	if _backlog != null and bool(_backlog.call("is_open")):
+		_backlog.call("handle_event", event, _event_local(event))
+		_mark_input_handled()
+		return
+	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+		var settings_result: Dictionary = _quick_settings.call(
+			"handle_event",
+			event,
+			_event_local(event)
+		)
+		_apply_quick_settings_result(settings_result)
+		_mark_input_handled()
+		return
+	if _hide_ui:
+		if _is_press_event(event):
+			_exit_hide_ui()
+		_mark_input_handled()
+		return
+	if event is InputEventJoypadButton:
+		if _handle_joypad_button(event as InputEventJoypadButton):
+			_mark_input_handled()
+		return
+	if event is InputEventKey:
+		var frontend_key := event as InputEventKey
+		if frontend_key.pressed and not frontend_key.echo:
+			var frontend_identity := frontend_key.physical_keycode
+			if frontend_identity == 0:
+				frontend_identity = frontend_key.keycode
+			if frontend_identity == KEY_F2:
+				_open_quick_settings()
+				_mark_input_handled()
+				return
+			if frontend_identity == KEY_L and _open_backlog():
+				_mark_input_handled()
+				return
+			if frontend_identity == KEY_H and _enter_hide_ui():
+				_mark_input_handled()
+				return
+	if event is InputEventMouseMotion:
+		if _quick_dock != null:
+			_quick_dock.call("handle_event", event, _event_local(event))
+		return
+	if event is InputEventMouseButton:
+		var frontend_mouse := event as InputEventMouseButton
+		if (
+			frontend_mouse.button_index == MOUSE_BUTTON_WHEEL_UP
+			and frontend_mouse.pressed
+			and _wolf_message_active()
+			and _open_backlog()
+		):
+			_mark_input_handled()
+			return
+		if (
+			frontend_mouse.button_index == MOUSE_BUTTON_MIDDLE
+			and frontend_mouse.pressed
+			and _enter_hide_ui()
+		):
+			_mark_input_handled()
+			return
+		if _quick_dock != null:
+			var mouse_dock_action: String = _quick_dock.call(
+				"handle_event",
+				event,
+				_event_local(event)
+			)
+			if not mouse_dock_action.is_empty():
+				_handle_dock_action(mouse_dock_action)
+				_mark_input_handled()
+				return
+	if event is InputEventScreenTouch or event is InputEventScreenDrag:
+		if _quick_dock != null:
+			var touch_dock_action: String = _quick_dock.call(
+				"handle_event",
+				event,
+				_event_local(event)
+			)
+			if not touch_dock_action.is_empty():
+				_handle_dock_action(touch_dock_action)
+				_mark_input_handled()
+				return
 	if event is InputEventScreenTouch:
 		_handle_screen_touch(event as InputEventScreenTouch)
 		return
@@ -1232,6 +1896,8 @@ func _reset_touch_gesture() -> void:
 	_touch_wheel_accum = 0.0
 	_touch_swipe_consumed = false
 	_touch_scroll_active = false
+	_touch_hold_started_usec = 0
+	_touch_hold_fired = false
 
 
 ## Pure touch gesture layer (never alters desktop mouse/key handling).
@@ -1246,11 +1912,13 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 			return
 		if _touch_points.is_empty():
 			_reset_touch_gesture()
+			_touch_hold_started_usec = Time.get_ticks_usec()
 		_touch_points[idx] = local
 		_touch_starts[idx] = local
 		_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
 		if _touch_max_fingers >= 2:
 			_touch_wheel_accum = 0.0
+			_touch_hold_started_usec = 0
 		return
 	if not _touch_points.has(idx):
 		return
@@ -1262,7 +1930,11 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 	var max_fingers := _touch_max_fingers
 	var max_move := _touch_max_move
 	var swipe_consumed := _touch_swipe_consumed
+	var hold_consumed := _hold_skip_active or _touch_hold_fired
 	_reset_touch_gesture()
+	if hold_consumed:
+		_stop_hold_skip()
+		return
 	if swipe_consumed:
 		return
 	if max_fingers == 1 and max_move < TOUCH_TAP_MAX_MOVE:
@@ -1287,6 +1959,8 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 			return
 		if _open_save_slot_modal_at(local_pos):
 			return
+		if _touch_feedback != null:
+			_touch_feedback.call("add_ripple", tap_point)
 		mouse_latch |= 1
 		mouse_latch_pos = local_pos
 		if log_input:
@@ -1306,6 +1980,10 @@ func _handle_screen_drag(event: InputEventScreenDrag) -> void:
 	_touch_points[idx] = local
 	var start: Vector2 = _touch_starts.get(idx, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
+	if _touch_max_move >= TOUCH_TAP_MAX_MOVE:
+		_touch_hold_started_usec = 0
+		if _hold_skip_active:
+			_stop_hold_skip()
 	if _touch_max_fingers != 1:
 		return
 	var delta := local - start
@@ -1654,6 +2332,16 @@ func _activate_modal_focus() -> void:
 				_quit_app()
 		"save_slot":
 			_activate_save_slot(action)
+		"save_recovery":
+			var path := str(_modal_slot.get("path", ""))
+			_close_modal()
+			if action == "recover" and not path.is_empty() and wolf != null:
+				_last_load_failure_prompt = ""
+				if wolf.recover_previous_save(path):
+					if not bool(wolf.request_load(path)):
+						push_warning("ui: could not queue the recovered save ", path)
+				else:
+					push_warning("ui: could not recover previous save for ", path)
 		"save_transfer_target":
 			_choose_sav_import_target(action)
 		"save_transfer_import_confirm":
@@ -1740,6 +2428,19 @@ func _handle_back_request() -> void:
 	if not _modal_kind.is_empty():
 		_close_modal()
 		return
+	if _hide_ui:
+		_exit_hide_ui()
+		return
+	if _backlog != null and bool(_backlog.call("is_open")):
+		_backlog.call("close")
+		_clear_held_input()
+		_modal_release_guard = true
+		return
+	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+		_quick_settings.call("close")
+		_clear_held_input()
+		_modal_release_guard = true
+		return
 	if _wolf_any_side_panel_open():
 		_wolf_close_side_panels()
 		return
@@ -1784,6 +2485,14 @@ func _wolf_choices_active() -> bool:
 		wolf != null
 		and wolf.has_method("choices_active")
 		and bool(wolf.choices_active())
+	)
+
+
+func _wolf_message_active() -> bool:
+	return (
+		wolf != null
+		and wolf.has_method("message_active")
+		and bool(wolf.message_active())
 	)
 
 
@@ -2957,6 +3666,7 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		# Without focus the key-up events never arrive; a stale held key would
 		# otherwise look pressed forever.
+		_stop_hold_skip()
 		_clear_held_input()
 		if not _is_mobile_touch():
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -2965,9 +3675,11 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_APPLICATION_PAUSED:
 		_pause_audio_for_background()
 		_save_settings_on_exit()
+		_stop_hold_skip()
 		_clear_held_input()
 		_trim_memory_caches_for_background()
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
+		_update_safe_insets()
 		_resume_audio_after_background()
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
 		if not _is_mobile_touch():
@@ -3008,6 +3720,9 @@ func _update_mouse_cursor(sprites: Array) -> void:
 func _save_settings_on_exit() -> void:
 	if wolf != null:
 		wolf.save_settings()
+	if _frontend_config != null:
+		_save_window_position()
+		_frontend_config.save_config()
 
 
 func _is_fullscreen_toggle_event(event: InputEvent) -> bool:
@@ -3312,6 +4027,27 @@ func _process(delta: float) -> void:
 	_poll_ios_file_picker()
 	if _poll_android_storage_staging():
 		return
+	_update_frontend_transitions()
+	if _quick_dock != null:
+		var available := (
+			wolf != null
+			and not _wolf_at_title()
+			and not _wolf_save_ui_active()
+			and not _wolf_in_submenu()
+			and _modal_kind.is_empty()
+			and not _hide_ui
+			and not _frontend_overlay_open()
+		)
+		_quick_dock.call("set_runtime_available", available)
+		_quick_dock.call("set_modes", _auto_mode, _skip_mode)
+		_quick_dock.call("tick", delta)
+	if _backlog != null:
+		_backlog.call("tick", delta)
+	if _quick_settings != null:
+		_quick_settings.call("tick", delta)
+	if _touch_feedback != null:
+		_touch_feedback.call("tick", delta)
+	_update_hold_skip(delta)
 	if _show_window_info:
 		_info_title_elapsed += delta
 		if _info_title_elapsed >= 0.25:
@@ -3390,6 +4126,9 @@ func _draw() -> void:
 	var sprites: Array = packet.get("sprites", [])
 	var texts: Array = packet.get("texts", [])
 	var overlays: Array = packet.get("overlays", [])
+	if _hide_ui:
+		sprites = _filter_hidden_sprites(sprites)
+		texts = []
 	var items: Array = []
 	var seq := 0
 	var has_blends := false
@@ -3402,10 +4141,10 @@ func _draw() -> void:
 		items.append({"text": text, "z": int(text.get("z", text.get("number", 0))), "seq": seq})
 		seq += 1
 	var ap: Dictionary = packet.get("ap", {})
-	if not ap.is_empty():
+	if not ap.is_empty() and not _hide_ui:
 		items.append({"ap": ap, "z": 230, "seq": seq})
 		seq += 1
-	if wolf != null and wolf.save_ui_active():
+	if wolf != null and wolf.save_ui_active() and not _hide_ui:
 		_ensure_save_return_texture()
 		items.append({"save_notice": true, "z": SAVE_NOTICE_Z, "seq": seq})
 		seq += 1
@@ -3476,6 +4215,7 @@ func _draw() -> void:
 	while _batch_pool.size() < batches.size():
 		var new_batch := _BlendBatch.new()
 		new_batch.name = "BatchLayer%d" % _batch_pool.size()
+		new_batch.texture_filter = texture_filter
 		add_child(new_batch)
 		_batch_pool.append(new_batch)
 
@@ -4716,6 +5456,12 @@ func _raw_key_codes() -> PackedInt32Array:
 		var code := WolfKeysLib.wolf_code(godot_keycode)
 		if code >= 0 and not codes.has(code):
 			codes.append(code)
+	for code in _joypad_raw.keys():
+		var wolf_code := int(code)
+		if wolf_code >= 0 and not codes.has(wolf_code):
+			codes.append(wolf_code)
+	if (_skip_mode or _hold_skip_active) and not codes.has(WOLF_KEY_CTRL):
+		codes.append(WOLF_KEY_CTRL)
 	return codes
 
 

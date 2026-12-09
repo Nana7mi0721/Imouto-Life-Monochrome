@@ -863,6 +863,12 @@ impl WolfGame {
         packet.set("idle", outcome.idle);
         // The daily auto-save finished; the front-end may show a short banner.
         packet.set("auto_saved", game.auto_saved_banner());
+        // A queued 220 load failed to parse. The front-end may offer the sibling
+        // `.prev` backup; an empty string means no failure this frame.
+        let load_failed = game.take_load_failure().map_or_else(GString::new, |path| {
+            GString::from(path.to_string_lossy().as_ref())
+        });
+        packet.set("load_failed", &load_failed);
         if let Some((current, maximum)) = game.hud_action_points() {
             let mut ap = VarDictionary::new();
             ap.set("current", current as i64);
@@ -1033,6 +1039,27 @@ impl WolfGame {
             }
             Err(err) => {
                 godot_error!("wolf-gdext: load failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// True when the slot has a sibling `.prev` that parses as a WOLF save.
+    #[func]
+    fn previous_save_available(&self, path: GString) -> bool {
+        wolf_game::savegame::has_valid_previous_save(Path::new(&path.to_string()))
+    }
+
+    /// Replaces a damaged slot with its validated `.prev` sibling.
+    #[func]
+    fn recover_previous_save(&self, path: GString) -> bool {
+        match wolf_game::savegame::recover_previous_save(Path::new(&path.to_string())) {
+            Ok(()) => {
+                godot_print!("wolf-gdext: restored previous save for {path}");
+                true
+            }
+            Err(err) => {
+                godot_error!("wolf-gdext: previous-save recovery failed: {err}");
                 false
             }
         }

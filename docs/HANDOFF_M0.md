@@ -261,7 +261,25 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-06）
+### 11.1 当前状态（2026-12-09）
+
+* **2026-12-09 新增前端 UI/UX（M8，未发布）**：
+  `BacklogOverlay`、`QuickDock`、`QuickSettingsPanel`、`FrontendConfig`、
+  `DisplayFilterLayer` + 乘法护眼 shader、`TouchFeedback` 已接入
+  `GameView`；支持安全区、输入互斥/释放保护、隐藏 UI、长按快进
+  （注入 WOLF Ctrl 117）、触控涟漪、基础手柄映射与
+  `user://frontend.cfg`。Backlog 在 `GameView` 内维护 200 条会话镜像，
+  因此读档清空 runtime transcript 后仍能回看旧场景。前端 z 层级为
+  1000/1100/1200/1300/1400/1500（Godot 上限 ±4096）。
+  存档新增 `.sav.prev` 滚动备份/校验/恢复与 `load_failed` 弹窗，
+  启动读档失败自动尝试备份；`media-raw` 改为 ≤8 worker 并行解码。
+  新增 4 个 headless Godot 测试并纳入 smoke；`smoke-godot` exit 0
+  （`pictures=4 sprites=4`），`wolf-cli verify` PASS 64 / 1 SKIP。
+  默认 workspace 仍命中既有 `m17` 首夜提示夹具失败与 `wolf-audio`
+  并行 scratch 竞态（单线程复跑 3/3 通过）。清理后 `du -sh .` 为
+  **2.3 GB**（work 1.8 GB / Data 183 MB / target 390 MB）。
+  未创建 tag、Release 或上传资产。详见
+  `docs/milestones/M8_FRONTEND_UX.md`。
 
 * **2026-12-06 真无损媒体包 v2（未发布）**：
   工单基线 `67426597`。`WOLFDLT1` 新增 Mode 3 稀疏透明掩码与深度 ≤3

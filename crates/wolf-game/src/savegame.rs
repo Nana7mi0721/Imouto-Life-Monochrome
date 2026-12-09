@@ -66,6 +66,11 @@ pub fn write_save(path: &Path, save: &SaveFile) -> Result<(), String> {
         }
     }
 
+    // Keep the last known-good save next to the slot before replacing it. A
+    // damaged file is not a useful backup, so an existing `.prev` survives
+    // until a valid save replaces the slot again.
+    let _ = backup_existing_save(path);
+
     let temp_path = temp_path(path)?;
     let result = (|| -> std::io::Result<()> {
         {
@@ -83,6 +88,93 @@ pub fn write_save(path: &Path, save: &SaveFile) -> Result<(), String> {
     if let Err(err) = result {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// The rolling backup next to a save slot.
+#[must_use]
+pub fn previous_save_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("save"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(".prev");
+    path.with_file_name(name)
+}
+
+/// Copies a valid existing slot to its `.prev` sibling.
+///
+/// The caller keeps writing the new save when this fails: losing the backup is
+/// less harmful than losing the save the player explicitly requested.
+fn backup_existing_save(path: &Path) -> Result<(), String> {
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if SaveFile::parse(&bytes).is_err() {
+        return Ok(());
+    }
+    let backup = previous_save_path(path);
+    let temp = temp_path(&backup)?;
+    let result = (|| -> std::io::Result<()> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temp, &backup)
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("cannot back up {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// True when the sibling `.prev` exists and parses as a WOLF save.
+#[must_use]
+pub fn has_valid_previous_save(path: &Path) -> bool {
+    let backup = previous_save_path(path);
+    std::fs::read(&backup)
+        .map(|bytes| SaveFile::parse(&bytes).is_ok())
+        .unwrap_or(false)
+}
+
+/// Restores the `.prev` sibling over `path` after validating it.
+///
+/// The damaged slot is not copied into `.prev`, so repeated recovery attempts
+/// keep working even when the new write fails.
+pub fn recover_previous_save(path: &Path) -> Result<(), String> {
+    let backup = previous_save_path(path);
+    let bytes = std::fs::read(&backup)
+        .map_err(|err| format!("cannot read backup {}: {err}", backup.display()))?;
+    SaveFile::parse(&bytes)
+        .map_err(|err| format!("cannot parse backup {}: {err}", backup.display()))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        }
+    }
+    let temp = temp_path(path)?;
+    let result = (|| -> std::io::Result<()> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("cannot restore {}: {err}", path.display()));
     }
     Ok(())
 }
@@ -745,6 +837,79 @@ fn empty_page_table() -> SavePart1_1_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retail_save() -> Option<SaveFile> {
+        let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.pop();
+        path.pop();
+        path.push("work");
+        path.push("Data");
+        path.push("Save");
+        path.push("SaveData01.sav");
+        read_save(&path).ok()
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "wolf-save-prev-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn writing_a_slot_keeps_the_previous_valid_save() {
+        let Some(save) = retail_save() else {
+            return;
+        };
+        let dir = scratch_dir("roll");
+        let path = dir.join("SaveData01.sav");
+        write_save(&path, &save).expect("first save");
+        assert!(!previous_save_path(&path).exists());
+        write_save(&path, &save).expect("second save");
+        assert!(has_valid_previous_save(&path));
+        assert!(read_save(&previous_save_path(&path)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_slot_recovers_from_the_previous_save() {
+        let Some(save) = retail_save() else {
+            return;
+        };
+        let dir = scratch_dir("recover");
+        let path = dir.join("SaveData01.sav");
+        write_save(&path, &save).expect("first save");
+        write_save(&path, &save).expect("second save");
+        std::fs::write(&path, b"not a save").expect("damage the slot");
+        assert!(read_save(&path).is_err());
+        assert!(has_valid_previous_save(&path));
+        recover_previous_save(&path).expect("recover");
+        assert!(read_save(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_slot_does_not_replace_a_good_backup() {
+        let Some(save) = retail_save() else {
+            return;
+        };
+        let dir = scratch_dir("keep-backup");
+        let path = dir.join("SaveData01.sav");
+        write_save(&path, &save).expect("first save");
+        write_save(&path, &save).expect("second save");
+        let backup = previous_save_path(&path);
+        let good_backup = std::fs::read(&backup).expect("backup bytes");
+        std::fs::write(&path, b"not a save").expect("damage the slot");
+        write_save(&path, &save).expect("overwrite the damaged slot");
+        assert_eq!(std::fs::read(&backup).expect("backup bytes"), good_backup);
+        assert!(read_save(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_text_picture_round_trips_through_its_save_record() {

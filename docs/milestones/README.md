@@ -1,6 +1,6 @@
 # 里程碑研发记录（docs/milestones）
 
-本目录归档项目从 M0 数据勘察至 M7 模块扩展历次里程碑的专题研发记录、设计草稿与阶段性验证报告。
+本目录归档项目从 M0 数据勘察至 M8 前端 UI/UX 历次里程碑的专题研发记录、设计草稿与阶段性验证报告。
 
 > **阅读说明**：本目录文档记录各里程碑攻坚时的一手推导过程与设计决策。如需查询当前实现的最新事实标准，请优先查阅根目录 [HANDOFF_M0.md](../HANDOFF_M0.md) 与 [engine/](../engine/README.md)。
 
@@ -36,3 +36,6 @@
 - [M7_I18N.md](M7_I18N.md) — 英语语言包构建（TSV 机制与双列转义）
 - [M7_PATCH.md](M7_PATCH.md) — 数据库记录级二进制补丁系统
 - [M7_HOTKEYS.md](M7_HOTKEYS.md) — 启动参数热键重绑定（`--hotkeys`）
+
+### M8：新增前端 UI/UX
+- [M8_FRONTEND_UX.md](M8_FRONTEND_UX.md) — Backlog、移动快捷栏、显示与辅助（护眼/缩放/自动存档槽）、隐藏 UI/长按快进/触控涟漪、存档 `.prev` 回退、`media-raw` 并行解码

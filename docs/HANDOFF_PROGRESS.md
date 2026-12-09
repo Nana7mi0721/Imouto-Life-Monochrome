@@ -3360,3 +3360,32 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   其中 Data 183 MB；target 389 MB）。未创建 tag、Release 或上传
   发布资产。报告见
   `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`。
+
+* **2026-12-09 新增前端 UI/UX（M8，未发布）**：
+  按 `docs/plans/new_features_ui_ux_design_spec.md` 落地五项前端：
+  `BacklogOverlay.gd`（200 条会话镜像、滚轮/拖拽/键鼠/触控关闭、打开时
+  冻结 runtime）、`QuickDock.gd`（移动端 52×32 耳片/5 按钮展开/3 秒
+  淡出/6 秒收起）、`QuickSettingsPanel.gd` + `FrontendConfig.gd`
+  （护眼三档、锐利/柔和、自动存档槽 0..20、触控栏/记住窗口，
+  `user://frontend.cfg`）、`DisplayFilterLayer.gd` +
+  `shaders/display_filter.gdshader`（纯乘法染色）、`TouchFeedback.gd`
+  （涟漪/快进角标/隐藏提示）。`GameView.gd` 接入安全区映射、输入互斥、
+  长按 0.38s 注入 WOLF Ctrl、H/中键/Y 隐藏 UI、LB/View/Y/A/B/方向键
+  基础手柄映射，并把模态层抬到 z=1500（Godot z 上限 ±4096，滤镜/反馈/
+  快捷栏/Backlog/设置依次 1000/1100/1200/1300/1400）。
+  存档侧新增 `.sav.prev` 滚动备份、`has_valid_previous_save` /
+  `recover_previous_save`、`load_failed` packet 与读档恢复弹窗；启动
+  `--load-save` 失败时自动尝试 `.prev`。`media-raw` 改为固定 worker 池
+  并行解码（≤8，错误按 manifest 顺序上报）。
+  验证：`cargo test -q -p wolf-game --lib` 389 passed、`-p wolf-gdext`
+  3 passed、Clippy `-D warnings` 通过；新增
+  `godot/tests/{frontend_ui,backlog_overlay,frontend_integration,frontend_touch_routing}.gd`
+  全部 failures=0；`bash tools/smoke-godot.sh` exit 0
+  （`pictures=4 sprites=4`）；真实数据 `wolf-cli verify` PASS 64 / 1 SKIP。
+  默认 `cargo test -q --workspace` 仍命中既有 `m17_ui_regressions`
+  首夜提示夹具失败与 `wolf-audio` 并行 scratch 竞态（单线程复跑
+  `bgs_and_retrigger` 3/3 通过），均与本轮改动无关。
+  清理本轮 `work/out` 日志、`target/debug/incremental` 后
+  `du -sh .` 为 **2.3 GB**（work 1.8 GB，其中 Data 183 MB、
+  out 1.6 GB；target 390 MB）。未创建 tag、Release 或上传发布资产。
+  说明与实机待确认项见 `docs/milestones/M8_FRONTEND_UX.md`。

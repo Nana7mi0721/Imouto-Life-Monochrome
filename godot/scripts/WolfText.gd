@@ -177,6 +177,36 @@ static func line_spacing(font: Font, size: float) -> float:
 	return line_pitch(size) - font.get_height(px)
 
 
+## Height of `text` when shaped exactly like `draw_text` would shape it.
+##
+## `BacklogOverlay` needs the wrapped height before it can lay out a scroll
+## list.  Keep the shaping parameters identical to `draw_text` so a measured
+## row and its painted row cannot disagree.
+static func measure_height(
+	text: String,
+	font: Font,
+	size: float,
+	width: float,
+	bold: bool,
+	can_wrap := true
+) -> float:
+	if text.is_empty() or font == null or width <= 0.0:
+		return 0.0
+	if size <= 0.0:
+		size = DEFAULT_FONT_PX
+	var px := maxi(1, int(round(size)))
+	var paragraph := _shape(
+		text,
+		font,
+		px,
+		width + WIDTH_SLACK_PX,
+		line_spacing(font, size),
+		bold,
+		can_wrap
+	)
+	return paragraph.get_size().y
+
+
 ## Shape one run, reusing the cached paragraph when the key is unchanged.
 ##
 ## The key assumes the caller's two faces are the ones GameView loads (bold for
