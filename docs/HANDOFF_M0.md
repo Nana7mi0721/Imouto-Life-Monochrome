@@ -261,7 +261,23 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-09）
+### 11.1 当前状态（2026-12-10）
+
+* **2026-12-10 M8 前端 UI/UX 首轮验收修补（未发布）**：
+  基于 `f6881207` 验收报告修复 4 项 P1 + 3 项 P2：设置分段激活态
+  改粗体无描边、关闭按钮 18px Bold 居中并悬停、右键/双指关闭；
+  桌面隐藏 UI 恢复提示恢复 1.2 秒计时与绘制；快捷栏隐藏模式热区
+  失效并在 `set_mode()` 时立即收起，展开态触控按下/拖动/抬手完整
+  消费；设置面板拒绝标题页/存档页/子菜单/隐藏 UI；Backlog 会话镜像
+  改用 transcript 后缀/前缀重叠增量，连续相同台词与 200 条滚动窗口
+  不漏行；退出隐藏 UI 补释放保护。`frontend_ui.gd` 新增上述全部
+  回归断言。验证：Rust `wolf-game --lib` 389 passed、Clippy/fmt/
+  diff-check 通过、4 套 Godot 前端测试 failures=0、
+  `smoke-godot` exit 0（`pictures=4 sprites=4`）、Python 5 套 22 tests
+  PASS、17 个 Shell `bash -n` PASS、`wolf-cli verify` PASS 64 / 1 SKIP。
+  清理后 `du -sh .` 为 **2.3 GB**（work 1.8 GB，其中 Data 183 MB、
+  out 1.6 GB；target 390 MB）。未创建 tag、Release 或上传资产。
+  详见 `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`。
 
 * **2026-12-09 新增前端 UI/UX（M8，未发布）**：
   `BacklogOverlay`、`QuickDock`、`QuickSettingsPanel`、`FrontendConfig`、

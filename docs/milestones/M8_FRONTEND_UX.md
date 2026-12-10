@@ -1,6 +1,6 @@
 # M8 — 新增前端 UI/UX（Backlog / 快捷栏 / 显示辅助 / 隐藏与长按 / 存档回退）
 
-- **完成日期**：2026-12-09
+- **完成日期**：2026-12-09（验收修补 2026-12-10）
 - **规格来源**：`docs/plans/new_features_ui_ux_design_spec.md`
 - **路线图来源**：`docs/plans/code_review_167841a8_and_creative_optimization_roadmap.md`
 - **基线提交**：`167841a8`
@@ -42,12 +42,23 @@
 - `cargo test -q -p wolf-game --lib`：389 passed（含 3 个 `.prev` 测试）。
 - `cargo test -q -p wolf-gdext`：3 passed。
 - `cargo clippy -q -p wolf-game -p wolf-gdext --all-targets -- -D warnings`：通过。
-- `godot/tests/frontend_ui.gd`：`failures=0`。
+- `godot/tests/frontend_ui.gd`：`failures=0`；新增验收修补断言（分段描边、关闭按钮悬停/右键/双指、桌面隐藏提示、快捷栏隐藏模式与抬手消费、会话镜像重复台词/200 条滚动窗口、隐藏 UI 释放保护、设置面板互斥）。
 - `godot/tests/backlog_overlay.gd`：`failures=0`。
 - `godot/tests/frontend_integration.gd`：`failures=0`。
 - `godot/tests/frontend_touch_routing.gd`：`failures=0`。
 - `bash tools/smoke-godot.sh`：exit 0，`pictures=4 sprites=4` 基线保持。
 - `WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify`：PASS 64 / 1 SKIP。
+
+### 3.1 2026-12-10 验收修补
+
+基于 `docs/reviews/code_review_f6881207_m8_ui_ux_acceptance_report.md` 完成 7 项定点修复：
+
+- `QuickSettingsPanel`：激活分段改粗体无描边；关闭按钮 18px Bold 居中并悬停高亮；补齐右键与双指轻点关闭。
+- `TouchFeedback`：桌面隐藏 UI 恢复提示恢复计时与绘制。
+- `QuickDock`：隐藏模式热区失效；`set_mode()` 切换隐藏时立即收起；展开态触控按下/拖动/抬手完整消费。
+- `GameView`：设置面板拒绝标题页/存档页/子菜单/隐藏 UI；Backlog 镜像改用 transcript 后缀/前缀重叠增量，连续相同台词与 200 条滚动不丢行；退出隐藏 UI 设置释放保护。
+
+完整验证与边界见 `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`。
 
 ## 4. 已知边界
 

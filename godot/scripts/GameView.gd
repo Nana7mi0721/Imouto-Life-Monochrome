@@ -639,7 +639,7 @@ var _touch_feedback
 var _frontend_layers_ready := false
 var _backlog_mirror: Array[String] = []
 var _backlog_last_count := 0
-var _backlog_last_line := ""
+var _backlog_last_transcript: Array[String] = []
 var _backlog_was_open := false
 var _quick_settings_was_open := false
 var _auto_mode := false
@@ -963,7 +963,7 @@ func _apply_frontend_config() -> void:
 	if _display_filter != null:
 		_display_filter.call("set_filter_mode", filter_mode)
 	if _quick_dock != null:
-		_quick_dock.set("mode", dock_mode)
+		_quick_dock.call("set_mode", dock_mode)
 	if _quick_settings != null:
 		_quick_settings.set("filter_mode", filter_mode)
 		_quick_settings.set("scale_mode", scale_mode)
@@ -1079,24 +1079,32 @@ func _refresh_backlog_mirror() -> void:
 	if _backlog_mirror.is_empty():
 		_backlog_mirror = text_lines
 	else:
-		var start := -1
-		for index in range(text_lines.size() - 1, -1, -1):
-			if text_lines[index] == _backlog_last_line:
-				start = index + 1
-				break
-		if start >= 0:
-			for index in range(start, text_lines.size()):
-				_backlog_mirror.append(text_lines[index])
-		elif text_lines.size() < _backlog_last_count:
+		if text_lines.size() < _backlog_last_count:
 			# A load cleared the runtime transcript; keep the old scene in the
 			# mirror and start a new run of lines after it.
 			_backlog_mirror.append_array(text_lines)
 		else:
-			_backlog_mirror.append(text_lines[-1])
+			var overlap := _backlog_transcript_overlap(_backlog_last_transcript, text_lines)
+			for index in range(overlap, text_lines.size()):
+				_backlog_mirror.append(text_lines[index])
 	while _backlog_mirror.size() > 200:
 		_backlog_mirror.remove_at(0)
 	_backlog_last_count = text_lines.size()
-	_backlog_last_line = text_lines[-1]
+	_backlog_last_transcript = text_lines.duplicate()
+
+
+func _backlog_transcript_overlap(previous: Array[String], current: Array[String]) -> int:
+	var limit := mini(previous.size(), current.size())
+	for count in range(limit, 0, -1):
+		var previous_start := previous.size() - count
+		var matches := true
+		for index in range(count):
+			if previous[previous_start + index] != current[index]:
+				matches = false
+				break
+		if matches:
+			return count
+	return 0
 
 
 func _open_backlog() -> bool:
@@ -1119,6 +1127,8 @@ func _open_backlog() -> bool:
 
 func _open_quick_settings() -> void:
 	if wolf == null or _quick_settings == null or not _modal_kind.is_empty():
+		return
+	if _hide_ui or _wolf_at_title() or _wolf_save_ui_active() or _wolf_in_submenu():
 		return
 	if _backlog != null and bool(_backlog.call("is_open")):
 		_backlog.call("close")
@@ -1155,9 +1165,8 @@ func _apply_quick_settings_result(result: Dictionary) -> void:
 			print("ui: auto-save slot set to ", _auto_save_slot)
 		"dock":
 			_frontend_config.set_value("touch_dock", value)
-			_quick_dock.set("mode", value)
-			if value == 1:
-				_quick_dock.call("collapse")
+			if _quick_dock != null:
+				_quick_dock.call("set_mode", value)
 		"window":
 			_frontend_config.set_value("remember_window", value != 0)
 			if value != 0:
@@ -1197,6 +1206,7 @@ func _exit_hide_ui() -> void:
 	if _quick_dock != null:
 		_quick_dock.call("set_runtime_available", true)
 	_clear_held_input()
+	_modal_release_guard = true
 	queue_redraw()
 	print("ui: hide-ui exited")
 

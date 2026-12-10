@@ -3389,3 +3389,27 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `du -sh .` 为 **2.3 GB**（work 1.8 GB，其中 Data 183 MB、
   out 1.6 GB；target 390 MB）。未创建 tag、Release 或上传发布资产。
   说明与实机待确认项见 `docs/milestones/M8_FRONTEND_UX.md`。
+
+* **2026-12-10 M8 前端 UI/UX 首轮验收修补（未发布）**：
+  按 `docs/reviews/code_review_f6881207_m8_ui_ux_acceptance_report.md`
+  修复 4 项 P1 + 3 项 P2。`QuickSettingsPanel`：分段激活态改为
+  `bold=true / outline=false`，非激活态细体描边；关闭按钮 18px Bold
+  居中并加悬停；补齐右键与双指轻点关闭。`TouchFeedback`：移除 PC
+  端整体提前返回，隐藏 UI 恢复提示恢复 1.2 秒计时与绘制；涟漪和
+  快进角标仍仅移动端。`QuickDock`：`mode==1` 时完全关闭事件命中，
+  新增 `set_mode()` 并在切隐藏时立即收起；展开态触控按下/拖动/抬手
+  全周期消费。`GameView`：设置面板拒绝标题页/存档页/原生子菜单/
+  隐藏 UI；Backlog 会话镜像改为 transcript 后缀/前缀最大重叠增量，
+  连续相同台词与 200 条滚动窗口均不漏行，transcript 变短时保留旧段；
+  退出隐藏 UI 设置 `_modal_release_guard`。`frontend_ui.gd` 新增 7 类
+  回归断言。验证：`cargo test -q -p wolf-game --lib` 389 passed；
+  `cargo clippy -q -p wolf-game -p wolf-gdext --all-targets -- -D warnings`
+  / `cargo fmt --all -- --check` / `git diff --check` 通过；4 套 Godot
+  前端测试 failures=0；`bash tools/smoke-godot.sh` exit 0
+  （`pictures=4 sprites=4`）；Python 5 套 22 tests PASS；17 个 Shell
+  `bash -n` PASS；真实数据 `wolf-cli verify` PASS 64 / 1 SKIP。
+  清理 `target/debug/incremental`、`target/release`、`target/ver6`、
+  `work/out/saveprobe` 与测试 roundtrip 存档后 `du -sh .` 为
+  **2.3 GB**（work 1.8 GB，其中 Data 183 MB、out 1.6 GB；target
+  390 MB）。未创建 tag、Release 或上传发布资产。报告见
+  `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`。

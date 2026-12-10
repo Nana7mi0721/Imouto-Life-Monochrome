@@ -201,7 +201,7 @@
 
 ---
 
-## 第四部分：2026-12-09 本轮落地状态
+## 第四部分：2026-12-09/10 本轮落地状态
 
 ### 4.1 已落地
 
@@ -215,6 +215,7 @@
 | `.prev` 回退（§7 P0） | `savegame::{write_save, previous_save_path, has_valid_previous_save, recover_previous_save}`；GDExt `previous_save_available/recover_previous_save`；`GameView._open_load_recovery_modal()` | Rust savegame 10 passed；`frontend_integration.gd` |
 | `media-raw` 多线程（§2 P1） | `crates/wolf-game/src/bin/media-raw.rs` `decode_many()` | `media_raw_cli` 6 passed；真实 5 图并行/串行哈希一致 |
 | 自动存档槽位（§9 P1 前半） | `FrontendConfig` `auto_save_slot`；设置面板步进器 | `frontend_ui.gd` |
+| M8 首轮验收修补（2026-12-10） | `QuickSettingsPanel`、`QuickDock`、`TouchFeedback`、`GameView` 会话镜像与互斥 | 4 套 Godot 前端测试、smoke、Rust 389、Python 22、verify 64/1 SKIP |
 
 ### 4.2 文档订正
 
@@ -222,6 +223,7 @@
 2. **后台图集释放已完成**：`_trim_memory_caches_for_background()` 已释放 `atlas_texture`，原 §5 P0 项不再重复立项。
 3. **Godot z_index 上限**：`CanvasItem.z_index` 为 `±4096`，前端层级实际映射为 `1000..1500`；原规格的 `999xx` 仅作逻辑编号。
 4. **“仅跳过已读”仍未实现**：没有读历史后端，显示与辅助面板不画该行；路线图该项保留待做。
+5. **首轮验收缺陷已收口**：激活分段描边/字重、关闭按钮对齐、桌面隐藏提示、快捷栏隐藏热区、设置关闭手势、重复台词镜像、隐藏 UI 释放保护均已修复并有回归断言；细节见 `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`。
 
 ### 4.3 未落地 / 后续
 

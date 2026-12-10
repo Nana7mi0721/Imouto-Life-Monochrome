@@ -85,6 +85,19 @@ func set_modes(auto_on: bool, skip_on: bool) -> void:
 	queue_redraw()
 
 
+func set_mode(next_mode: int) -> void:
+	var value := clampi(next_mode, 0, 1)
+	if mode == value:
+		if value == 1:
+			collapse()
+		return
+	mode = value
+	if mode == 1:
+		collapse()
+	_idle = 0.0
+	queue_redraw()
+
+
 func set_runtime_available(available: bool) -> void:
 	if _runtime_available == available:
 		return
@@ -138,7 +151,7 @@ func tick(delta: float) -> void:
 
 
 func handle_event(event: InputEvent, local: Vector2) -> String:
-	if not mobile or not _runtime_available:
+	if not mobile or not _runtime_available or mode == 1:
 		return ""
 	if event is InputEventMouseMotion:
 		var next_hover := _button_at(local) if _expanded else -1
@@ -185,6 +198,7 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 				queue_redraw()
 				return "consume"
 			return ""
+		_touch_active = true
 		_expanded_idle = 0.0
 		if _collapse_rect().has_point(local):
 			collapse()

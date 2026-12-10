@@ -26,6 +26,7 @@
 | [PUBLIC_RELEASE_FIX_REPORT.md](PUBLIC_RELEASE_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的修复落点、媒体/模板/Rust 瘦身数据与验证基线 |
 | [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `37955f8` 全量审计逐项核实：N1–N5、计时器组 N6、11 处注释、诊断/冻结帧性能与打包控制台 |
 | [full_codebase_deep_audit_d82037a_FIX_REPORT.md](full_codebase_deep_audit_d82037a_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的逐项整改、回归测试、实包 delta sweep 与发布状态说明 |
+| [code_review_f6881207_m8_ui_ux_FIX_REPORT.md](code_review_f6881207_m8_ui_ux_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `f6881207` M8 首轮验收：4 项 P1 + 3 项 P2 的描边/字重、关闭手势、桌面提示、快捷栏热区、会话镜像与释放保护修补 |
 
 ## 3. 云端只读审查轮次
 

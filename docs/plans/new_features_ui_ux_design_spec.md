@@ -1,7 +1,7 @@
 # 《妹！生活 ～単色～》新增功能 UI / UX 详细设计规范（本地 Agent 执行约束版）
 
 - **适用对象**：所有涉及前端可见界面与交互的新增功能（对话历史 Backlog、移动端极简快捷栏、显示与辅助快捷面板、纯净看图/长按快进/触控微反馈、损坏存档回退提示）。
-- **落地状态（2026-12-09）**：模块 A–E 已按本规格实现；实际 z 层级、transcript 语义与设置行数见文末“落地状态与验证”。实现以 `godot/scripts/GameView.gd`、`godot/scripts/{BacklogOverlay,QuickDock,QuickSettingsPanel,TouchFeedback,DisplayFilterLayer,FrontendConfig}.gd` 为准。
+- **落地状态（2026-12-09，验收修补 2026-12-10）**：模块 A–E 已按本规格实现；实际 z 层级、transcript 语义与设置行数见文末“落地状态与验证”。2026-12-10 已修复首轮验收发现的描边/字重、关闭按钮、桌面隐藏提示、快捷栏隐藏热区、设置面板关闭手势、会话镜像重复台词与隐藏 UI 释放保护。实现以 `godot/scripts/GameView.gd`、`godot/scripts/{BacklogOverlay,QuickDock,QuickSettingsPanel,TouchFeedback,DisplayFilterLayer,FrontendConfig}.gd` 为准。
 - **核心目标**：**杜绝“程序员默认控件风”与违和浮层**。所有新增界面必须与《妹！生活 ～単色～》的**黑白单色漫画质感**以及 `godot/scripts/GameView.gd` 现有的 `_ModalLayer` / `_SaveTransferUI` 视觉语言保持 100% 同源、克制、零割裂感。
 - **硬性边界（不可突破）**：
   1. **不扩充存档页**：绝不在 CE131 存档页新增任何额外按钮、标签页或导入导出扩展 UI（保持现有极简状态与 `use_gradle_build=false`）。
@@ -249,7 +249,7 @@ void fragment() {
 
 ---
 
-## 五、落地状态与验证（2026-12-09）
+## 五、落地状态与验证（2026-12-09，验收修补 2026-12-10）
 
 ### 5.1 已落地模块
 
@@ -275,7 +275,7 @@ void fragment() {
 - `cargo test -q -p wolf-game --lib`：389 passed（含 `.prev` 三项新测试）。
 - `cargo test -q -p wolf-gdext`：3 passed。
 - `cargo clippy -q -p wolf-game -p wolf-gdext --all-targets -- -D warnings`：通过。
-- `godot/tests/frontend_ui.gd`：`failures=0`（快捷栏、设置、涟漪、滤镜、隐藏过滤、Skip 键）。
+- `godot/tests/frontend_ui.gd`：`failures=0`（快捷栏、设置、涟漪、滤镜、隐藏过滤、Skip 键，以及 2026-12-10 验收修补的全部回归断言）。
 - `godot/tests/backlog_overlay.gd`：`failures=0`（打开到底、滚轮上下限、到底关闭、键鼠/触控关闭、测量）。
 - `godot/tests/frontend_integration.gd`：`failures=0`（Backlog/设置打开时 runtime 冻结、关闭释放保护、隐藏 UI 消费恢复按压）。
 - `godot/tests/frontend_touch_routing.gd`：`failures=0`（普通触控点击仍达 runtime，快捷栏点击不透传）。
@@ -287,3 +287,13 @@ void fragment() {
 - 纯白漫画场景与纯黑夜场景下耳片、快进角标、涟漪的可读性（需要真实屏幕截图）。
 - Shader 在 Android GLES3 / iOS Metal 上的实际色彩与性能。
 - 刘海屏/挖孔屏/底部 Home Bar 的安全区数值（当前按 `get_display_safe_area()` 映射，桌面无法替代真机）。
+
+### 5.5 验收修补（2026-12-10）
+
+1. 分段按钮激活态改为粗体、深墨字、无描边；非激活态细体描边。
+2. 设置面板关闭按钮改 18px Bold 居中并增加悬停；补齐右键与双指轻点关闭。
+3. 桌面隐藏 UI 恢复提示恢复 1.2 秒计时与绘制。
+4. 快捷栏隐藏模式完全关闭命中；切换隐藏立即收起；展开态触控全周期消费。
+5. 设置面板拒绝标题页、存档页、原生子菜单与隐藏 UI 呼出。
+6. Backlog 会话镜像使用 transcript 后缀/前缀重叠增量；连续相同台词与 200 条滚动窗口不漏行。
+7. 退出隐藏 UI 补释放保护，避免跨帧左键透传。

@@ -16,6 +16,11 @@ const CONTROL_X := 430.0
 const CONTROL_WIDTH := 340.0
 const CONTROL_HEIGHT := 32.0
 const ROW_COUNT := 4
+const TOUCH_TAP_MAX_MOVE := 12.0
+const TOUCH_TWO_FINGER_MAX_MOVE := 36.0
+const CLOSE_LABEL_SIZE := 18.0
+const CLOSE_LABEL_BOLD := true
+const CLOSE_LABEL_CENTRED := true
 
 const FILTER_LABELS := ["原色", "暖纸", "暗夜"]
 const SCALE_LABELS := ["锐利", "柔和"]
@@ -46,7 +51,12 @@ var _open := false
 var _focus := 0
 var _hover_row := -1
 var _hover_segment := -1
+var _hover_close := false
 var _touch_active := false
+var _touch_points: Dictionary = {}
+var _touch_starts: Dictionary = {}
+var _touch_max_fingers := 0
+var _touch_max_move := 0.0
 
 
 func setup(bold: Font, regular: Font, is_mobile: bool) -> void:
@@ -66,6 +76,8 @@ func open() -> void:
 	_focus = 0
 	_hover_row = -1
 	_hover_segment = -1
+	_hover_close = false
+	_reset_touch()
 	visible = true
 	queue_redraw()
 
@@ -73,7 +85,8 @@ func open() -> void:
 func close() -> void:
 	_open = false
 	visible = false
-	_touch_active = false
+	_hover_close = false
+	_reset_touch()
 	queue_redraw()
 
 
@@ -90,15 +103,22 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 	if not _open:
 		return result
 	if event is InputEventMouseMotion:
+		var close_hover := _close_rect().has_point(local)
 		var row := _row_at(local)
 		var segment := _segment_at(local) if row >= 0 else -1
-		if row != _hover_row or segment != _hover_segment:
+		if row != _hover_row or segment != _hover_segment or close_hover != _hover_close:
 			_hover_row = row
 			_hover_segment = segment
+			_hover_close = close_hover
 			queue_redraw()
 		return result
 	if event is InputEventMouseButton:
 		var mouse_event := event as InputEventMouseButton
+		if mouse_event.button_index == MOUSE_BUTTON_RIGHT:
+			result["consumed"] = true
+			if mouse_event.pressed:
+				close()
+			return result
 		if mouse_event.button_index != MOUSE_BUTTON_LEFT or not mouse_event.pressed:
 			return result
 		result["consumed"] = true
@@ -115,26 +135,18 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 		return result
 	if event is InputEventScreenTouch:
 		var touch_event := event as InputEventScreenTouch
-		if not touch_event.pressed:
-			if _touch_active:
-				_touch_active = false
-				result["consumed"] = true
-			return result
-		_touch_active = true
 		result["consumed"] = true
-		if _close_rect().has_point(local) or not PANEL.has_point(local):
-			close()
-			return result
-		var row := _row_at(local)
-		if row >= 0:
-			_focus = row
-			var changed := _activate_row(row, local)
-			result["changed"] = changed["changed"]
-			result["value"] = changed["value"]
-			queue_redraw()
+		var touch_result := _handle_touch(touch_event, local)
+		result["changed"] = touch_result.get("changed", "")
+		result["value"] = touch_result.get("value", 0)
 		return result
 	if event is InputEventScreenDrag:
 		result["consumed"] = _touch_active
+		var drag_event := event as InputEventScreenDrag
+		if _touch_points.has(drag_event.index):
+			_touch_points[drag_event.index] = local
+			var start: Vector2 = _touch_starts.get(drag_event.index, local)
+			_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 		return result
 	if event is InputEventKey:
 		var key_event := event as InputEventKey
@@ -170,6 +182,57 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 				queue_redraw()
 		return result
 	return result
+
+
+func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> Dictionary:
+	var result := {"changed": "", "value": 0}
+	var index := event.index
+	if event.pressed:
+		if _touch_points.is_empty():
+			_touch_max_fingers = 0
+			_touch_max_move = 0.0
+		_touch_points[index] = local
+		_touch_starts[index] = local
+		_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
+		_touch_active = true
+		return result
+	if not _touch_points.has(index):
+		return result
+	var start: Vector2 = _touch_starts.get(index, local)
+	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
+	_touch_points.erase(index)
+	_touch_starts.erase(index)
+	if not _touch_points.is_empty():
+		return result
+	var max_fingers := _touch_max_fingers
+	var max_move := _touch_max_move
+	_reset_touch()
+	if max_fingers >= 2:
+		if max_move < TOUCH_TWO_FINGER_MAX_MOVE:
+			close()
+		return result
+	if max_move >= TOUCH_TAP_MAX_MOVE:
+		return result
+	if _close_rect().has_point(start) or not PANEL.has_point(start):
+		close()
+		return result
+	var row := _row_at(start)
+	if row < 0:
+		return result
+	_focus = row
+	var activated := _activate_row(row, start)
+	result["changed"] = activated["changed"]
+	result["value"] = activated["value"]
+	queue_redraw()
+	return result
+
+
+func _reset_touch() -> void:
+	_touch_points.clear()
+	_touch_starts.clear()
+	_touch_max_fingers = 0
+	_touch_max_move = 0.0
+	_touch_active = false
 
 
 func _panel_rect() -> Rect2:
@@ -247,6 +310,10 @@ func _segment_labels(row: int) -> Array:
 	return []
 
 
+func _segment_label_outline(active: bool) -> bool:
+	return not active
+
+
 func _activate_row(row: int, local: Vector2) -> Dictionary:
 	var segment := _segment_at(local)
 	if segment >= 0:
@@ -317,9 +384,17 @@ func _draw() -> void:
 		false
 	)
 	var close_rect := _close_rect()
-	draw_rect(close_rect, INK_SURFACE_ALT, true)
+	var close_fill := INK_CTRL_FOCUS_BG if _hover_close else INK_SURFACE_ALT
+	draw_rect(close_rect, close_fill, true)
 	draw_rect(close_rect, INK_BORDER_SUB, false, 1.0)
-	_draw_label("关闭", close_rect, 16.0, false, INK_TEXT_PRIMARY, false)
+	_draw_label(
+		"关闭",
+		close_rect,
+		CLOSE_LABEL_SIZE,
+		CLOSE_LABEL_BOLD,
+		INK_TEXT_PRIMARY,
+		CLOSE_LABEL_CENTRED
+	)
 	draw_line(
 		Vector2(PANEL.position.x, PANEL.position.y + HEADER_HEIGHT),
 		Vector2(PANEL.position.x + PANEL.size.x, PANEL.position.y + HEADER_HEIGHT),
@@ -391,9 +466,10 @@ func _draw_row(row: int) -> void:
 			str(labels[index]),
 			segment_rect,
 			18.0,
-			not active,
+			active,
 			text_colour,
-			true
+			true,
+			_segment_label_outline(active)
 		)
 	if row == _focus:
 		draw_rect(rect, Color(0.95, 0.95, 0.98, 0.55), false, 1.0)
@@ -468,7 +544,8 @@ func _draw_label(
 	size: float,
 	bold: bool,
 	colour: Color,
-	centred: bool
+	centred: bool,
+	outline: bool = true
 ) -> void:
 	var font := bold_font if bold else regular_font
 	if font == null:
@@ -493,7 +570,7 @@ func _draw_label(
 			"weight": 700 if bold else 400,
 			"colour": colour,
 			"alpha": 1.0,
-			"outline": true,
+			"outline": outline,
 		},
 		bold_font,
 		regular_font

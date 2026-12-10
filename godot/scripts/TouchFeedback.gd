@@ -35,6 +35,9 @@ func setup(is_mobile: bool) -> void:
 	mobile = is_mobile
 	position = Vector2.ZERO
 	z_index = 1100
+	_skip_badge = false
+	_hide_hint_active = false
+	_hide_hint_age = 0.0
 	_ripples = []
 	for _index in range(RIPPLE_SLOTS):
 		_ripples.append({"active": false, "position": Vector2.ZERO, "age": 0.0})
@@ -80,60 +83,58 @@ func show_hide_hint() -> void:
 
 
 func tick(delta: float) -> void:
-	if not mobile:
-		return
 	var active := false
-	for index in range(_ripples.size()):
-		if not bool(_ripples[index]["active"]):
-			continue
-		var age := float(_ripples[index]["age"]) + delta
-		if age >= RIPPLE_SECONDS:
-			_ripples[index]["active"] = false
-		else:
-			_ripples[index]["age"] = age
-			active = true
+	if mobile:
+		for index in range(_ripples.size()):
+			if not bool(_ripples[index]["active"]):
+				continue
+			var age := float(_ripples[index]["age"]) + delta
+			if age >= RIPPLE_SECONDS:
+				_ripples[index]["active"] = false
+			else:
+				_ripples[index]["age"] = age
+				active = true
 	if _hide_hint_active:
 		_hide_hint_age += delta
 		if _hide_hint_age >= HIDE_HINT_SECONDS:
 			_hide_hint_active = false
-	if active or _hide_hint_active or _skip_badge:
+	if ((active or _skip_badge) and mobile) or _hide_hint_active:
 		queue_redraw()
 
 
 func _draw() -> void:
-	if not mobile:
-		return
-	for ripple in _ripples:
-		if not bool(ripple["active"]):
-			continue
-		var t := clampf(float(ripple["age"]) / RIPPLE_SECONDS, 0.0, 1.0)
-		var radius := lerpf(6.0, 22.0, t)
-		var alpha := 0.40 * (1.0 - t)
-		if alpha <= 0.0:
-			continue
-		var at: Vector2 = ripple["position"]
-		draw_arc(
-			at,
-			radius,
-			0.0,
-			TAU,
-			28,
-			Color(0.95, 0.95, 0.98, alpha),
-			1.5,
-			true
-		)
-		draw_arc(
-			at,
-			maxf(0.0, radius - 1.5),
-			0.0,
-			TAU,
-			28,
-			Color(0.08, 0.08, 0.10, alpha * 0.8),
-			1.0,
-			true
-		)
-	if _skip_badge:
-		_draw_skip_badge()
+	if mobile:
+		for ripple in _ripples:
+			if not bool(ripple["active"]):
+				continue
+			var t := clampf(float(ripple["age"]) / RIPPLE_SECONDS, 0.0, 1.0)
+			var radius := lerpf(6.0, 22.0, t)
+			var alpha := 0.40 * (1.0 - t)
+			if alpha <= 0.0:
+				continue
+			var at: Vector2 = ripple["position"]
+			draw_arc(
+				at,
+				radius,
+				0.0,
+				TAU,
+				28,
+				Color(0.95, 0.95, 0.98, alpha),
+				1.5,
+				true
+			)
+			draw_arc(
+				at,
+				maxf(0.0, radius - 1.5),
+				0.0,
+				TAU,
+				28,
+				Color(0.08, 0.08, 0.10, alpha * 0.8),
+				1.0,
+				true
+			)
+		if _skip_badge:
+			_draw_skip_badge()
 	if _hide_hint_active:
 		_draw_hide_hint()
 
