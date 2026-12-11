@@ -47,7 +47,7 @@ class PackageTuiTests(unittest.TestCase):
             )
             self.assertTrue(
                 package_tui._is_wsl_bash_shim(
-                    r"C:\Users\Demo\AppData\Local\Microsoft\WindowsApps\bash.exe"
+                    r"C:\Users\Default\AppData\Local\Microsoft\WindowsApps\bash.exe"
                 )
             )
             self.assertFalse(
@@ -215,6 +215,54 @@ class PackageTuiTests(unittest.TestCase):
             loaded = package_tui.load_config()
             self.assertEqual(loaded["version"], "0.1.4")
             self.assertTrue(loaded["skip_build"])
+
+    def test_interactive_loop_does_not_persist_transient_flags(self) -> None:
+        cfg_path = self.root / "work/out/package_tui_config.json"
+        seen_defaults: list[tuple[bool, bool]] = []
+
+        def fake_interactive_options(
+            profile_name: str, base: package_tui.Options, _cfg: dict[str, object]
+        ) -> package_tui.Options:
+            seen_defaults.append((base.dry_run, base.force))
+            return package_tui.Options(
+                version=base.version,
+                data_root=base.data_root,
+                skip_build=base.skip_build,
+                force=True,
+                dry_run=True,
+            )
+
+        inputs = iter(["1", "", "1", "", "q"])
+        with (
+            mock.patch.object(package_tui, "CONFIG_PATH", cfg_path),
+            mock.patch.object(package_tui, "collect_environment", return_value={
+                "git": {"branch": "m", "commit": "1", "dirty": 0},
+                "pillow": "12",
+                "bash": "bash",
+                "godot": "godot",
+                "makensis": "makensis",
+                "jdk": "jdk",
+                "ndk_dir": "ndk",
+                "ndk_rev": "30",
+                "templates": {"windows": None, "android": None, "ios": None},
+                "data_path": self.root,
+                "data_ok": True,
+                "retail_save_ok": True,
+                "delta": {"state": "missing"},
+                "media_raw": None,
+                "media_pack": None,
+                "pak": {"godot_exists": False, "android_exists": False, "godot_stale_vs_v2": False},
+                "ios_ipas": [],
+            }),
+            mock.patch.object(package_tui, "print_menu"),
+            mock.patch.object(package_tui, "interactive_options", side_effect=fake_interactive_options),
+            mock.patch.object(package_tui, "run_profile", return_value=0),
+            mock.patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+        ):
+            rc = package_tui.interactive_loop(package_tui.Options(version="0.1.3"))
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_defaults, [(False, False), (False, False)])
 
 
 if __name__ == "__main__":

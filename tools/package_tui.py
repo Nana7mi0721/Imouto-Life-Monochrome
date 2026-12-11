@@ -1498,6 +1498,7 @@ def run_profile(name: str, opts: Options) -> int:
         if not ran:
             print()
             print("dry-run 完成：未执行构建或复制。")
+        print("注意: 当前为 --dry-run 预检模式，未生成或修改任何文件；如需实际生成，请在“只做预检 / dry-run？”输入 n。")
         return 0
 
     if not opts.yes:
@@ -2149,7 +2150,15 @@ def interactive_loop(base: Options) -> int:
                 "skip_build": local.skip_build,
             }
             save_config(local)
-            opts = replace(local)
+            opts = replace(
+                base,
+                version=local.version,
+                data_root=local.data_root,
+                skip_build=local.skip_build,
+                ios_ipa=local.ios_ipa,
+                ios_out=local.ios_out,
+                ios_font=local.ios_font,
+            )
         else:
             print(f"失败，退出码 {code}。日志在 {rel(LOG_DIR)}。")
         try:
