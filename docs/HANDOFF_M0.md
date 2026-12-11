@@ -261,7 +261,25 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-10）
+### 11.1 当前状态（2026-12-11）
+
+* **2026-12-11 打包控制台与批处理链路升级（未发布）**：
+  仿照姊妹作 `release_packager.bat` / `release_tui.py` 链路升级
+  `tools/package_tui.bat`、`tools/package_tui.py` 与
+  `docs/release/PACKAGE_TUI.md`，并新增 `tools/test_package_tui.py`
+  （9 tests）。`.bat` 启动器改用实际 Python 执行校验（绕过
+  Microsoft Store stub、`DisableDelayedExpansion` 传参保护、
+  `PYTHON_BIN` `.bat/.cmd` `call` 支持、`py -3` → `python` → `python3`
+  并优先选择已装 Pillow 的解释器、交互退出不冗余 pause）。TUI
+  新增可选 `rich` 状态仪表盘（含 `WOLFDLT1` 媒体 v2 与 `media.pak`
+  新旧状态提示）、WSL `bash.exe` shim 过滤、NSIS/JDK/NDK 预检、
+  `windows-all`/`all` 跨步骤动态接力 `--delta-src`、新增
+  `media-stage` profile、`--verify` 联动 `tools/release_audit.py`
+  与 Windows Low-IL 检查、Ctrl+C 进程树清理与 iOS IPA 自动发现。
+  验证：Python 31/31 tests PASS、`release_audit --repo-scan`
+  `leaks=0`、`git diff --check` 通过、`package_tui.bat`
+  `--list`/`media-stage`/`godot`/`android`/`all` `--dry-run` 全部
+  exit 0。未创建 tag、Release 或上传资产。
 
 * **2026-12-10 M8 前端 UI/UX 首轮验收修补（未发布）**：
   基于 `f6881207` 验收报告修复 4 项 P1 + 3 项 P2：设置分段激活态

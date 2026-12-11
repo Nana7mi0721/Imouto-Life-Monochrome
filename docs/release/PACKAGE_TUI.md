@@ -1,15 +1,20 @@
 # 打包控制台（TUI / CLI）
 
 `tools/package_tui.py` 是现有打包脚本的统一入口，仿照姊妹作的
-`release_tui.py`。控制台本身只用 Python 3.9+ 标准库；真正的导出、媒体
-打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android 的统一
-无损媒体流程（VP8L + WOLFDLT1）会调用 Pillow，因此这两个 profile 要求
-当前 Python 解释器已安装 Pillow。
+`release_tui.py`。控制台核心只用 Python 3.9+ 标准库（若已安装
+`rich` 则自动启用彩色状态仪表盘，缺失时优雅降级为纯文本）；真正的导出、
+媒体打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android/
+`media-stage` 的统一无损媒体流程（VP8L + WOLFDLT1 v2）会调用 Pillow，
+因此这些 profile 要求当前 Python 解释器已安装 Pillow。
 
-本机基准工具链（2026-11-30）：Python 3.15.2、Pillow 13.0.0、
-Rust 1.100.1、NSIS 3.13、Godot 4.7.2。`package_tui.bat` 优先使用
-`PYTHON_BIN`，否则使用 `py -3`（本机最新 Python），最后才回退到
-`python`；TUI 会把同一个解释器通过 `PYTHON_BIN` / `PYTHON` 传给底层脚本。
+本机基准工具链（2026-12-11）：Python 3.14.7（`py -3`）/ 3.10.11
+（`python`）、Pillow 12.2.0+、Rust、NSIS 3.13、Godot 4.7.2。
+`package_tui.bat` 仿照姊妹作 `release_packager.bat` 的探测链路：
+优先校验用户显式指定的 `PYTHON_BIN`（支持带引号及 `.bat`/`.cmd` 封装器），
+随后按 `py -3` → `python` → `python3` 顺序**实际执行**版本与 `PIL`
+校验（绕过 Microsoft Store stub），优先选中 Python 3.9+ 且已安装
+Pillow 的解释器，缺失 Pillow 时再回退到任意 Python 3.9+；TUI 会把
+同一个解释器通过 `PYTHON_BIN` / `PYTHON` 传给底层脚本。
 
 ## 1. 启动
 
@@ -27,9 +32,12 @@ py -3 tools/package_tui.py
 py -3 tools/package_tui.py --list
 ```
 
-无参数进入交互菜单；菜单会显示版本、主机、Python/Pillow、数据根与
-Godot 状态。显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
-`package_tui.bat` 结束时会暂停，便于双击查看结果；加 `--no-pause` 关闭。
+无参数进入交互菜单；菜单会显示 Git 分支/状态、Python/Pillow、Bash、
+Godot、NSIS、Android JDK/NDK、定制模板、数据根、`WOLFDLT1` 媒体 v2
+staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
+显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
+`package_tui.bat` 在携带 CLI 参数或非 0 退出时暂停以便查看结果，
+交互菜单按 `q` 正常退出时直接关闭窗口；加 `--no-pause` 可始终关闭暂停。
 
 ## 2. Profile
 
@@ -40,10 +48,11 @@ Godot 状态。显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
 | `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-lossless） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
 | `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-lossless，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
 | `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode + aggressive iOS 模板 |
-| `ios-inject` | 指定输出 IPA | engine-only IPA、`work/Data` |
+| `ios-inject` | 指定输出 IPA | engine-only IPA（自动探测本地候选）、`work/Data` |
+| `media-stage` | `work/out/delta/<version>/media-src` + `delta-report.json` | `media-raw`、Pillow、`work/Data` |
 | `windows-all` | 依次执行 playable、godot | 同各 profile |
-| `all` | 全部 Windows/Android；macOS 追加 iOS | 同各 profile |
-| `verify` | 不构建，只校验已有产物 | Python 标准库 |
+| `all` | 全部 Windows/Android（`godot` 产出 v2 staging 后自动给 `android` 复用）；macOS 追加 iOS | 同各 profile |
+| `verify` | 不构建，校验已有产物（含 `release_audit.py`） | Python 标准库 |
 
 Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适合本地
 安装。为避免覆盖正式 release APK，TUI 会把 debug 产物隔离到
@@ -120,11 +129,14 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 - Android 会优先检查已存在的 `android-debug`
   产物，同时保留对正式 `android` release 目录的检查；
   两者都存在时都校验；
-- Windows `.exe` / `.dll` 是否有 `MZ` 头；
+- Windows `.exe` / `.dll` 是否有 `MZ` 头；Windows Setup 额外检查是否误带 Low Mandatory Level；
 - `.zip` / `.apk` / `.ipa` 是否是 ZIP 容器；
-- `checksums.txt` / `SHA256SUMS.txt` 能否解析、路径是否逃逸、SHA-256 是否一致。
+- `checksums.txt` / `SHA256SUMS.txt` 能否解析、路径是否逃逸、SHA-256 是否一致；
+- 对已存在的 Godot/Android/iOS 发布产物联动执行 `tools/release_audit.py` 载荷审计。
 
-校验只读文件，不启动游戏窗口、不模拟按键、不抢前台。
+校验只读文件，不启动游戏窗口、不模拟按键、不抢前台。交互菜单另提供
+`[m]`（预生成/核验 `media-stage`）、`[d]`（环境与 `release_audit --repo-scan`
+隐私审计）、`[n]`（Windows Low-IL 修复）与 `[c]`（默认配置编辑）。
 
 底层 Godot 导入/导出经 `tools/run_godot_headless.py` 包装，三端打包完成后
 还会自动运行 `tools/release_audit.py`。因此成功的 Windows/Android/iOS

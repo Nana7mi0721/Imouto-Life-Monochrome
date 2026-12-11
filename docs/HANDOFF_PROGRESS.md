@@ -3413,3 +3413,29 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   **2.3 GB**（work 1.8 GB，其中 Data 183 MB、out 1.6 GB；target
   390 MB）。未创建 tag、Release 或上传发布资产。报告见
   `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`。
+
+* **2026-12-11 打包控制台与批处理链路升级（未发布）**：
+  仿照姊妹作 `release_packager.bat` / `release_tui.py` 链路升级
+  `tools/package_tui.bat`、`tools/package_tui.py` 与
+  `docs/release/PACKAGE_TUI.md`，并新增 `tools/test_package_tui.py`。
+  1. **启动器 `tools/package_tui.bat`**：开头 `DisableDelayedExpansion`
+     保护含 `!` 参数，加 `PYTHONIOENCODING=utf-8`；支持带引号与
+     `.bat/.cmd` 形式 `PYTHON_BIN`；放弃易误中 Store stub 的 `where`，
+     改为按 `PYTHON_BIN` → `py -3` → `python` → `python3` 实际执行
+     Python 3.9+ 探测，且优先选择已安装 Pillow 的解释器；无参数交互
+     退出（`RC=0`）不再多余 pause，保留 `--no-pause` 与出错/CLI 暂停。
+  2. **控制台 `tools/package_tui.py`**：新增可选 `rich` 仪表盘（保留纯
+     文本优雅降级）；过滤 WSL `system32/windowsapps/bash.exe` shim；
+     接入 NSIS/JDK/NDK 预检与 `WOLFDLT1` 媒体 v2 / `media.pak` 状态
+     对比（显式标注旧 Mode 1 缓存与早于 v2 报告的 `media.pak`）；
+     `windows-all`/`all` 改为按步动态生成命令，使 `godot` 生成 v2
+     `media-src` 后后续 `android` 自动追加 `--delta-src` 复用；新增
+     `media-stage` profile/菜单、`verify` 联动 `release_audit.py` 与
+     Windows Setup Low-IL 检查、`diagnose`（`--repo-scan`）、`integrity`
+     （`normalize_windows_integrity.sh`）、iOS IPA 自动发现、`Ctrl+C`
+     进程树回收与原子化配置写入。
+  验证：`py -3 -m unittest discover -s tools -p "test_*.py"` 16/16 PASS、
+  `tools/package` 15/15 PASS（共 31/31）；`release_audit --repo-scan`
+  `REPO_AUDIT_OK leaks=0`；`git diff --check` 通过；`package_tui.bat`
+  `--list`、`--profile media-stage/godot/android/all --dry-run` 及交互
+  面板 `q` 退出全部 exit 0。未创建 tag、Release 或上传资产。
