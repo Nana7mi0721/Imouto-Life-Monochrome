@@ -269,11 +269,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   98,517,977 B 与 NSIS 安装包 91,123,558 B（`release_audit` OK，打包后
   headless 180 帧 exit 0 且日志 `[build v0.1.4]`）；Android 产出正式
   release 证书签名的 arm64 APK 95,010,458 B（证书 `568b54bb…` 与 0.1.3
-  相同，可覆盖升级，`versionCode=9`）。**iOS 0.1.4 未产出**：引擎包需
-  macOS + Xcode，本机 GitHub API 令牌无效（401）无法触发
-  `ios-unsigned.yml`；本地保留 0.1.3 engine-only IPA 作为注入输入。
-  清理 0.1.2/0.1.3 旧包体与打包缓存后 `du -sh .` 为 **1.8 GB**
-  （清理前 2.3 GB）。未创建 tag、Release，未上传发布资产。详见
+  相同，可覆盖升级，`versionCode=9`）；iOS 由 `ios-unsigned.yml`（run
+  `48770986141`）出 engine-only IPA，本地注入数据得到 full IPA
+  116,726,730 B（`0.1.4` / build 8，左右横屏，CRC 与 `release_audit`
+  均通过；engine-only artifact 不作发布资产）。清理 0.1.2/0.1.3 旧包体、
+  打包缓存与过期 iOS 模板后 `du -sh .` 为 **1.7 GB**（清理前 2.3 GB）。
+  未创建 tag、Release，未上传发布资产。详见
   `docs/milestones/M9_PACKAGE_0.1.4.md`。
 
 * **2026-12-11 打包控制台与批处理链路升级（未发布）**：

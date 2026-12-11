@@ -3475,3 +3475,24 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `bash tools/smoke-godot.sh` exit 0（`pictures=4 sprites=4`）、
   `wolf-cli verify` PASS 64 / 1 SKIP。**未创建 tag、Release，未上传任何
   发布资产**。说明见 `docs/milestones/M9_PACKAGE_0.1.4.md`。
+
+* **2026-12-11 0.1.4 iOS 包经 GitHub Actions 补齐（未发布）**：
+  用仓库 git 凭据派发 `.github/workflows/ios-unsigned.yml`（`workflow_dispatch`），
+  run `48770986141` 在 macos-latest 上以提交 `a9ebd7e` 跑通：定制 iOS 模板、
+  `aarch64-apple-ios` GDExtension 静态库、无签名 `xcodebuild`，产出内部 workflow
+  artifact `ImoutoLife-0.1.4-ios-arm64-unsigned`（26,525,363 B）与
+  `ImoutoLife-0.1.4-ios-custom-template`。按仓库规则，engine-only artifact 仅作
+  构建注入用途，**未挂到任何 Release**，也未上传任何资产。下载 engine-only IPA
+  26,612,582 B（SHA-256 `79094e02…`，`Info.plist` 0.1.4 / build 8，iPhone 与
+  iPad 均左右横屏，`ImoutoLife` 0755，内含 11,667,836 B 的 `ImoutoLife.pck`），
+  再用 `tools/inject-ios-data.sh` 以 `work/out/dist/godot/0.1.4/Data` 与
+  `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 在 Windows 注入数据，得到 full IPA
+  116,726,730 B（SHA-256 `338d5fca…`）：38 条目、CRC 全通过、`Data/BasicData`
+  9 文件、`MapData` 5 图、`Save/` 仅 `System.sav`、`media.pak` 69,887,520 B、
+  CJK 字体 17,002,248 B，`release_audit --platform ios` 输出
+  `RELEASE_AUDIT_OK files=2 bytes=116726836 archives=1 hashed=1`。engine-only IPA
+  仅留本地 `work/out/ios-actions/` 作后续注入输入。
+  追加清理：0.1.3 engine-only IPA、已被 CI 新模板取代的本地 iOS 定制模板
+  （234.5 MiB，Windows 上不可用）、GitHub API 探针输出与派发用凭据文件、
+  `target/release` 与 `target/debug/incremental`；`du -sh .` 为 **1.7 GB**。
+  三端 0.1.4 产物已齐备，等待真机验收；未创建 tag / Release，未上传资产。

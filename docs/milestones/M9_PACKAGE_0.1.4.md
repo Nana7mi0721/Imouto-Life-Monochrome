@@ -46,28 +46,48 @@ headless 180 帧退出码 0，日志含 `[build v0.1.4]`。
 - `verify-apk --require-so` 通过：zip 条目 140、assets 52、arm64 `.so` 存在、清单 15 文件。
 - 证书与口令位于 gitignore 的 `work/out/android/private/`。
 
-### 2.3 iOS（本机不可构建，状态待补）
+### 2.3 iOS（GitHub Actions 出引擎包 + Windows 注入数据）
 
-iOS 引擎包需要 macOS + Xcode 产出（`.github/workflows/ios-unsigned.yml` 在
-macOS runner 上跑 `xcodebuild`），本机为 Windows 且 GitHub API 令牌无效（HTTP 401），
-无法触发该工作流。因此 **0.1.4 iOS IPA 未产出**。
+iOS 引擎包必须由 macOS + Xcode 产出，仓库用 `.github/workflows/ios-unsigned.yml`
+（`workflow_dispatch`）在 macOS runner 上完成定制模板、GDExtension 静态库与无签名
+`xcodebuild`。本轮流程：
 
-已就绪的注入输入（引擎包到位后一条命令即可出包）：
-
-- 数据：`work/out/dist/godot/0.1.4/Data/`（含 `media.pak`、`Save/System.sav`、
-  `BasicData/`、`MapData/`）
-- 字体：`work/out/ios-fonts/NotoSansCJKsc-Bold.otf`
-- 引擎输入：本地仅存 0.1.3 engine-only IPA
-  `work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned-engine.ipa`
-  （26,556,844 B，SHA-256 `255784d6d6ea178f356f0261ddf1e2827804b68e8c4672298b74e176a9068116`）。
-  该 IPA 内嵌 0.1.3 时期的 `ImoutoLife.pck`，**不能**当作 0.1.4 代码包使用；
-  0.1.4 必须先在 macOS/CI 重新出引擎包，再在 Windows 注入数据。
-
-补齐命令（引擎包就位后）：
+1. 版本提升后推送 `a9ebd7e`，用仓库 git 凭据派发工作流，run `48770986141`
+   （`iOS Unsigned IPA`，macos-latest）→ 成功，产出两个**内部 workflow artifact**：
+   `ImoutoLife-0.1.4-ios-arm64-unsigned`（26,525,363 B）与
+   `ImoutoLife-0.1.4-ios-custom-template`。按仓库规则，engine-only artifact 只作
+   构建注入用途，**未挂到任何 Release**。
+2. 下载 engine-only IPA
+   `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（26,612,582 B，SHA-256
+   `79094e02ca1b781204593f945edd97cb59bea734f8bed4ac496167ea9e772d24`），
+   `Info.plist` 为 `0.1.4` / build `8`，iPhone 与 iPad 均为左右横屏，
+   `Payload/ImoutoLife.app/ImoutoLife` 保持 `0755`，内含 11,667,836 B 的
+   `ImoutoLife.pck`（含 0.1.4 的 GDScript 与 Rust GDExtension）。
+3. 在 Windows 本地注入数据：
 
 ```bash
-py -3 tools/package_tui.py --profile ios-inject --version 0.1.4   --ios-ipa <engine-only.ipa>   --ios-out work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa   --ios-font work/out/ios-fonts/NotoSansCJKsc-Bold.otf --yes
+bash tools/inject-ios-data.sh \
+  work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
+  work/out/dist/godot/0.1.4/Data \
+  --font work/out/ios-fonts/NotoSansCJKsc-Bold.otf \
+  --out work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
+  --force
 ```
+
+产物校验：
+
+| 项 | 结果 |
+| :--- | :--- |
+| full IPA | 116,726,730 B，SHA-256 `338d5fcac9d1c9555a3fa255b5cb6d915e22f99b877a6de1f5298f56fb8f6989` |
+| 条目 / CRC | 38 条目，`testzip()` 全通过 |
+| `Info.plist` | `CFBundleShortVersionString=0.1.4`、`CFBundleVersion=8` |
+| 横屏 | iPhone / iPad 均只有左右横屏，无竖屏 |
+| Data | `BasicData/` 9 文件、`MapData/` 5 图、`Save/` 仅 `System.sav`、`media.pak` 69,887,520 B、`NotoSansCJKsc-Bold.otf` 17,002,248 B |
+| 权限 | `ImoutoLife` 0755 |
+| `release_audit --platform ios` | `RELEASE_AUDIT_OK files=2 bytes=116726836 archives=1 hashed=1` |
+
+engine-only IPA 仅本地保留在 `work/out/ios-actions/`（作后续注入输入），未进
+`work/out/dist/`，也不会作为发布资产。
 
 ### 2.4 其他
 
@@ -90,14 +110,16 @@ py -3 tools/package_tui.py --profile ios-inject --version 0.1.4   --ios-ipa <eng
 产物、历史 GitHub API 探针输出、2026-11/12-01 的历史打包日志，以及
 `target/release`、`target/debug/incremental`、`target/ver6`、`target/test-scratch`。
 
+另删除 0.1.3 的 engine-only IPA、已被 CI 新模板取代的本地 iOS 定制模板（234.5 MiB，Windows 上不可用，CI artifact 保留 14 天）、GitHub API 探针输出与派发用凭据文件。
+
 保留项：`work/Data`（本作数据 183 MB）、`work/out/dist` 下的 0.1.4 产物、
 `work/out/android/private/`（发布证书）、`work/out/godot-template/`（定制模板，
 含本机不可重建的 iOS 模板）、`work/out/ios-fonts/`、`work/out/tools/`、
 `work/out/retail_saves/`、`target/debug`、`target/godot`、`target/release-dist`、
 `target/aarch64-linux-android`。
 
-清理后 `du -sh .` = **1.8 GB**（清理前 2.3 GB）：work 1.2 GB（其中 Data 183 MB、
-dist 797 MB、godot-template 359 MB）、target 389 MB。
+清理后 `du -sh .` = **1.7 GB**（清理前 2.3 GB）：work 1.3 GB（其中 Data 183 MB、
+dist 797 MB）、target 390 MB。
 
 ## 5. 验证
 
@@ -108,9 +130,11 @@ dist 797 MB、godot-template 359 MB）、target 389 MB。
 - 打包后 `Imouto Life.exe` headless 180 帧：exit 0，日志 `[build v0.1.4]`。
 - `release_audit`：Windows 载荷与 Android 载荷均 `RELEASE_AUDIT_OK`。
 - TUI `verify`：Windows checked=7、CLI checked=3、playable checked=4，missing=0、failed=0。
+- iOS full IPA：CRC 全通过、版本 0.1.4/8、横屏、媒体与字体齐备、`release_audit --platform ios` 通过。
 
 ## 6. 待办
 
-1. iOS 0.1.4：macOS 或 CI 出 engine-only IPA → Windows 注入数据 → 真机/模拟器启动验收。
-2. Windows/Android 真机验收（传感器横屏、护眼滤镜观感、安全区数值）。
-3. 用户确认验收后再谈 tag / Release / 资产上传（本轮一律未创建）。
+1. 三端 0.1.4 真机验收：Windows/Android 传感器横屏、护眼滤镜观感、安全区数值；
+   iOS 需真机或模拟器启动验收（引擎包与注入链路已通）。
+2. 用户确认验收后再谈 tag / Release / 资产上传（本轮一律未创建）；发布只提供
+   已注入 Data 的 full IPA，engine-only IPA 不得挂到 Release。

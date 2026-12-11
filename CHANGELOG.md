@@ -25,10 +25,12 @@
 - **Android 0.1.4**：正式 release 证书签名的 arm64-v8a APK 95,010,458 B，
   证书 SHA-256 `568b54bb…` 与 0.1.3 一致（可覆盖升级），`versionCode=9`、
   `versionName=0.1.4`，`verify-apk --require-so` 通过。
-- **iOS 0.1.4**：未产出。引擎包需 macOS + Xcode 产出，本机为 Windows 且
-  GitHub API 令牌无效（HTTP 401），无法触发 `ios-unsigned.yml`；不拿 0.1.3
-  的旧代码引擎包冒充 0.1.4。数据与字体输入已就绪，引擎包到位后一条
-  `ios-inject` 命令即可出包。
+- **iOS 0.1.4**：由 `ios-unsigned.yml`（workflow `48770986141`，macos-latest，
+  提交 `a9ebd7e`）产出 engine-only IPA 26,612,582 B，再在 Windows 用
+  `inject-ios-data.sh` 注入 0.1.4 数据与 CJK 字体，得到 full IPA
+  116,726,730 B，SHA-256 `338d5fca…`。`Info.plist` 为 0.1.4 / build 8，
+  iPhone 与 iPad 均左右横屏，CRC 全通过，`release_audit --platform ios` 通过。
+  engine-only artifact 仅作构建注入用途，未挂到 Release。
 - **空间清理**：删除 0.1.2/0.1.3 旧包体、打包暂存与一次性产物后，
   `du -sh .` 由 2.3 GB 降到 **1.8 GB**。未创建 tag / Release，未上传资产。
 
