@@ -6,6 +6,32 @@
 
 ## [未发布]
 
+### 版本（0.1.4 本地候选）
+
+- **版本号提升到 0.1.4**：`Cargo.toml` 的 `[workspace.package].version`、
+  `godot/export_presets.cfg`（Windows `file_version/product_version=
+  0.1.4.0`、Android `versionCode=9` / `versionName=0.1.4`、iOS
+  `short_version=0.1.4` / `CFBundleVersion=8`）与
+  `GameView.APP_VERSION_FALLBACK` 同步提升；Godot smoke 继续校验
+  `APP_VERSION_FALLBACK` 与 Cargo 版本一致。三端打包输出一律落到
+  `work/out/dist/**/0.1.4/`。
+
+### 发布包（0.1.4 本地候选，未上传）
+
+- **Windows 0.1.4**：Godot 4.7.2 aggressive 定制模板 + `standard-lossless`
+  重打，`work/out/dist/godot/0.1.4/`（22 文件 / 139,996,773 B）、便携 zip
+  98,517,977 B、NSIS 安装包 91,123,558 B；`release_audit` 通过，打包后
+  headless 180 帧 exit 0 且日志含 `[build v0.1.4]`。
+- **Android 0.1.4**：正式 release 证书签名的 arm64-v8a APK 95,010,458 B，
+  证书 SHA-256 `568b54bb…` 与 0.1.3 一致（可覆盖升级），`versionCode=9`、
+  `versionName=0.1.4`，`verify-apk --require-so` 通过。
+- **iOS 0.1.4**：未产出。引擎包需 macOS + Xcode 产出，本机为 Windows 且
+  GitHub API 令牌无效（HTTP 401），无法触发 `ios-unsigned.yml`；不拿 0.1.3
+  的旧代码引擎包冒充 0.1.4。数据与字体输入已就绪，引擎包到位后一条
+  `ios-inject` 命令即可出包。
+- **空间清理**：删除 0.1.2/0.1.3 旧包体、打包暂存与一次性产物后，
+  `du -sh .` 由 2.3 GB 降到 **1.8 GB**。未创建 tag / Release，未上传资产。
+
 ### 构建（Changed）
 - **真无损媒体包 v2**：`WOLFDLT1` 新增 Mode 3 稀疏透明掩码与深度 ≤3
   有界差分树；新增 `media-raw`，以运行时同款 Rust 解码器输出 RGBA，消除

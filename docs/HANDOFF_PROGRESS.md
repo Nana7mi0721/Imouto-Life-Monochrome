@@ -3439,3 +3439,39 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `REPO_AUDIT_OK leaks=0`；`git diff --check` 通过；`package_tui.bat`
   `--list`、`--profile media-stage/godot/android/all --dry-run` 及交互
   面板 `q` 退出全部 exit 0。未创建 tag、Release 或上传资产。
+
+* **2026-12-11 0.1.4 三端打包与空间清理（未发布）**：
+  版本统一提升到 0.1.4：`Cargo.toml` `[workspace.package].version`、
+  `Cargo.lock`（9 crate）、`godot/export_presets.cfg`
+  （Windows `file_version/product_version=0.1.4.0`、Android
+  `versionCode=9`/`versionName=0.1.4`、iOS `short_version=0.1.4`/
+  `CFBundleVersion=8`）与 `GameView.APP_VERSION_FALLBACK`；smoke 的版本
+  一致性闸门输出 `app_version_fallback=0.1.4`。`media-stage` 重新生成
+  `WOLFDLT1` v2 staging：733 文件 / 113,002,637 B → 70,907,383 B
+  （-37.25%，full=261 m1=287 m2=10 m3=113，深度 ≤3），`media.pak`
+  69,887,520 B。
+  Windows：`work/out/dist/godot/0.1.4/`（22 文件 / 139,996,773 B）+
+  便携 zip 98,517,977 B（`5c702630…`）+ NSIS 安装包 91,123,558 B
+  （`6fbc4241…`），`release_audit` OK；打包后 `Imouto Life.exe`
+  headless 180 帧 exit 0，日志 `[build v0.1.4]`。
+  Android：正式 release 证书签名的 arm64 APK 95,010,458 B
+  （`0ffb92ed…`），证书 SHA-256 `568b54bb…` 与 0.1.3 正式包一致（可覆盖
+  升级），`versionCode=9`/`versionName=0.1.4`，`verify-apk --require-so`
+  通过。另有 CLI drop（`dist/0.1.4/`）与 playable 包（`dist/0.1.4-playable/`
+  + 166,212,527 B zip）。
+  **iOS 0.1.4 未产出**：引擎包需 macOS + Xcode（`ios-unsigned.yml` 在
+  macOS runner 跑 xcodebuild），本机为 Windows 且 GitHub API 令牌无效
+  （HTTP 401）无法触发工作流；本地仅保留 0.1.3 engine-only IPA 作为注入
+  输入，其内嵌 0.1.3 代码，不能冒充 0.1.4。
+  清理：删除 0.1.2 包体、0.1.3 的 Windows/Android/iOS full 包体、
+  `portable/` 与 `delta/` 打包暂存、`android/media.pak` 暂存、文本审计与
+  一次性探针产物、历史 GitHub API 探针输出与旧打包日志，以及
+  `target/release`、`target/debug/incremental`、`target/ver6`、
+  `target/test-scratch`。保留 `work/Data`、`work/out/dist` 的 0.1.4 产物、
+  发布证书、定制模板、ios 字体与 target 的 debug/godot/release-dist/android
+  目标目录。清理后 `du -sh .` 为 **1.8 GB**（清理前 2.3 GB；work 1.2 GB，
+  其中 Data 183 MB、dist 797 MB、godot-template 359 MB；target 389 MB）。
+  验证：`cargo test -q -p wolf-game --lib` 389 passed、fmt/clippy 通过、
+  `bash tools/smoke-godot.sh` exit 0（`pictures=4 sprites=4`）、
+  `wolf-cli verify` PASS 64 / 1 SKIP。**未创建 tag、Release，未上传任何
+  发布资产**。说明见 `docs/milestones/M9_PACKAGE_0.1.4.md`。

@@ -39,3 +39,6 @@
 
 ### M8：新增前端 UI/UX
 - [M8_FRONTEND_UX.md](M8_FRONTEND_UX.md) — Backlog、移动快捷栏、显示与辅助（护眼/缩放/自动存档槽）、隐藏 UI/长按快进/触控涟漪、存档 `.prev` 回退、`media-raw` 并行解码
+
+### M9：0.1.4 打包与清理
+- [M9_PACKAGE_0.1.4.md](M9_PACKAGE_0.1.4.md) — 版本提升 0.1.4、Windows/Android 包体与指纹、iOS 引擎包阻塞说明、旧包体与缓存清理

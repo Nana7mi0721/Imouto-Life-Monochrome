@@ -263,6 +263,19 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-11）
 
+* **2026-12-11 0.1.4 三端打包与空间清理（未发布）**：
+  版本提升到 `0.1.4`（Cargo / export 预设 / `APP_VERSION_FALLBACK` 同步，
+  Android `versionCode=9`、iOS build `8`）。Windows 产出便携 zip
+  98,517,977 B 与 NSIS 安装包 91,123,558 B（`release_audit` OK，打包后
+  headless 180 帧 exit 0 且日志 `[build v0.1.4]`）；Android 产出正式
+  release 证书签名的 arm64 APK 95,010,458 B（证书 `568b54bb…` 与 0.1.3
+  相同，可覆盖升级，`versionCode=9`）。**iOS 0.1.4 未产出**：引擎包需
+  macOS + Xcode，本机 GitHub API 令牌无效（401）无法触发
+  `ios-unsigned.yml`；本地保留 0.1.3 engine-only IPA 作为注入输入。
+  清理 0.1.2/0.1.3 旧包体与打包缓存后 `du -sh .` 为 **1.8 GB**
+  （清理前 2.3 GB）。未创建 tag、Release，未上传发布资产。详见
+  `docs/milestones/M9_PACKAGE_0.1.4.md`。
+
 * **2026-12-11 打包控制台与批处理链路升级（未发布）**：
   仿照姊妹作 `release_packager.bat` / `release_tui.py` 链路升级
   `tools/package_tui.bat`、`tools/package_tui.py` 与
