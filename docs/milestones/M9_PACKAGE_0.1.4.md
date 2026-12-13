@@ -1,7 +1,7 @@
 # M9 — 0.1.4 三端打包与空间清理
 
-- **完成日期**：2026-12-11
-- **基线提交**：`fbee340`（打包 TUI 修复），本轮含版本提升提交
+- **完成日期**：2026-12-13（基于 `0492ede` 全平台适配 T1–T7 + P3 微调重打；初版构建于 2026-12-11）
+- **基线提交**：`0492ede`（含 `ae2a063` 全平台适配 P0/P1/P2 T1–T7 与 `0492ede` 淡出切后台/script `.uid` 微调）
 - **规格来源**：`docs/release/PACKAGING.md`、`docs/release/PACKAGE_TUI.md`
 - **发布状态**：**仅本地构建，未创建 tag / Release，未上传任何资产**（需用户验收后另行授权）
 
@@ -25,25 +25,25 @@
 
 | 文件 | 字节 | SHA-256 |
 | :--- | ---: | :--- |
-| `work/out/dist/godot/0.1.4/Imouto Life.exe` | 52,555,096 | 见 `checksums.txt` |
-| `work/out/dist/godot/0.1.4/bin/wolf_gdext.dll` | 2,466,816 | 同上 |
+| `work/out/dist/godot/0.1.4/Imouto Life.exe` | 52,584,520 | 见 `checksums.txt` |
+| `work/out/dist/godot/0.1.4/bin/wolf_gdext.dll` | 2,471,936 | 同上 |
 | `work/out/dist/godot/0.1.4/Data/media.pak` | 69,887,520 | 同上 |
-| `ImoutoLife-0.1.4-windows-amd64.zip` | 98,517,977 | `5c702630e0bf1a4323600dafc9da3be6c50bc3723233b17719c874cd920b4cda` |
-| `ImoutoLife-0.1.4-windows-amd64-setup.exe` | 91,123,558 | `6fbc424147a5599d0f01e9d3e79b516ece0f14c84b34f021dee3d5100f0ef7e4` |
+| `ImoutoLife-0.1.4-windows-amd64.zip` | 98,549,673 | `a1145b2c6e387b716ef5bed7ceff57c5e8028aa42429e11206697e050193c2b2` |
+| `ImoutoLife-0.1.4-windows-amd64-setup.exe` | 91,193,509 | `48a676a03d923123d1c12650f33e303f84c5162b35122acb97e05a754cf014d3` |
 
-包目录 22 文件 / 139,996,773 B，`release_audit` 载荷审计 OK。打包后的 `Imouto Life.exe`
-headless 180 帧退出码 0，日志含 `[build v0.1.4]`。
+包目录 22 文件 / 140,031,317 B，`release_audit` 载荷审计 OK（`windows` 与 `windows-archive` 均通过）。打包后的 `Imouto Life.exe`
+headless `--quit-after 180` 退出码 0，日志含 `v4.7.2.stable.custom_build` 与 `[build v0.1.4]`。
 
 ### 2.2 Android（arm64-v8a，正式 release 证书）
 
 | 文件 | 字节 | SHA-256 |
 | :--- | ---: | :--- |
-| `ImoutoLife-0.1.4-android-arm64.apk` | 95,010,458 | `0ffb92edd9667ff4aa0145cb50abddb851b0e17f5b8b6b8d91cc5653dfa59570` |
+| `ImoutoLife-0.1.4-android-arm64.apk` | 95,043,574 | `0efee425fc894f051511e1cb3a50edac3eb7f4e0ff3ee6c5d2cc57fbf32521e6` |
 
 - 签名证书 SHA-256 `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`，
   与 0.1.3 正式包**同一证书**，可直接覆盖升级。
-- `versionCode=9` / `versionName=0.1.4`，minSdk 24 / targetSdk 36。
-- `verify-apk --require-so` 通过：zip 条目 140、assets 52、arm64 `.so` 存在、清单 15 文件。
+- `versionCode=9` / `versionName=0.1.4`，minSdk 24 / targetSdk 36，`libwolf_gdext.so` 2,293,752 B。
+- `verify-apk --require-so` 通过：zip 条目 144、assets 56、arm64 `.so` 存在、清单 15 文件；`release_audit` OK（`files=5 bytes=95806605`）。
 - 证书与口令位于 gitignore 的 `work/out/android/private/`。
 
 ### 2.3 iOS（GitHub Actions 出引擎包 + Windows 注入数据）
@@ -52,17 +52,17 @@ iOS 引擎包必须由 macOS + Xcode 产出，仓库用 `.github/workflows/ios-u
 （`workflow_dispatch`）在 macOS runner 上完成定制模板、GDExtension 静态库与无签名
 `xcodebuild`。本轮流程：
 
-1. 版本提升后推送 `a9ebd7e`，用仓库 git 凭据派发工作流，run `48770986141`
-   （`iOS Unsigned IPA`，macos-latest）→ 成功，产出两个**内部 workflow artifact**：
-   `ImoutoLife-0.1.4-ios-arm64-unsigned`（26,525,363 B）与
+1. 推送 `0492ede` 后用仓库 git 凭据派发工作流，run `49086734592`
+   （`iOS Unsigned IPA`，macos-latest，命中定制 iOS 模板缓存）→ 成功，产出两个**内部 workflow artifact**：
+   `ImoutoLife-0.1.4-ios-arm64-unsigned`（`16664768527`，26,559,461 B，SHA-256 `93ebf917…`）与
    `ImoutoLife-0.1.4-ios-custom-template`。按仓库规则，engine-only artifact 只作
    构建注入用途，**未挂到任何 Release**。
 2. 下载 engine-only IPA
-   `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（26,612,582 B，SHA-256
-   `79094e02ca1b781204593f945edd97cb59bea734f8bed4ac496167ea9e772d24`），
+   `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（26,647,365 B，SHA-256
+   `869b7920d2b8bf54e7970da74d4af4de88725d78b38704dde1bcb1b9b6e1dff9`），
    `Info.plist` 为 `0.1.4` / build `8`，iPhone 与 iPad 均为左右横屏，
-   `Payload/ImoutoLife.app/ImoutoLife` 保持 `0755`，内含 11,667,836 B 的
-   `ImoutoLife.pck`（含 0.1.4 的 GDScript 与 Rust GDExtension）。
+   `Payload/ImoutoLife.app/ImoutoLife` 保持 `0755`，内含 11,703,512 B 的
+   `ImoutoLife.pck`（含 `0492ede` 的全部 GDScript 与 Rust GDExtension）。
 3. 在 Windows 本地注入数据：
 
 ```bash
@@ -78,13 +78,13 @@ bash tools/inject-ios-data.sh \
 
 | 项 | 结果 |
 | :--- | :--- |
-| full IPA | 116,726,730 B，SHA-256 `338d5fcac9d1c9555a3fa255b5cb6d915e22f99b877a6de1f5298f56fb8f6989` |
+| full IPA | 116,761,513 B，SHA-256 `2d25985a87adcb1989e8f0b4e235e2c31290b9cc04edd6fac674f263664af395` |
 | 条目 / CRC | 38 条目，`testzip()` 全通过 |
 | `Info.plist` | `CFBundleShortVersionString=0.1.4`、`CFBundleVersion=8` |
 | 横屏 | iPhone / iPad 均只有左右横屏，无竖屏 |
 | Data | `BasicData/` 9 文件、`MapData/` 5 图、`Save/` 仅 `System.sav`、`media.pak` 69,887,520 B、`NotoSansCJKsc-Bold.otf` 17,002,248 B |
 | 权限 | `ImoutoLife` 0755 |
-| `release_audit --platform ios` | `RELEASE_AUDIT_OK files=2 bytes=116726836 archives=1 hashed=1` |
+| `release_audit --platform ios` | `RELEASE_AUDIT_OK files=2 bytes=116761619 archives=1 hashed=1` |
 
 engine-only IPA 仅本地保留在 `work/out/ios-actions/`（作后续注入输入），未进
 `work/out/dist/`，也不会作为发布资产。

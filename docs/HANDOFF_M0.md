@@ -263,7 +263,29 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-13）
 
-* **2026-12-13 全平台适配 P0/P1/P2（T1–T7）落地（未重打包/未发布）**：
+* **2026-12-13 0.1.4 三端包体基于 `0492ede` 重建完成（未发布）**：
+  在 `ae2a063`（T1–T7 全平台适配，外部验收 ACCEPT）与 `0492ede`（两项 P3 补丁）
+  之上重新生成 `WOLFDLT1` v2 无损媒体 staging（733 文件 / 70,907,383 B，
+  `media.pak` 69,887,520 B）并完整重打三端 `0.1.4` 候选包：
+  - **Windows**：便携 zip `98,549,673 B`（`a1145b2c…`）、NSIS 安装包
+    `91,193,509 B`（`48a676a0…`）、`wolf_gdext.dll` `2,471,936 B`；
+    `Imouto Life.exe --headless --quit-after 180` exit 0（`[build v0.1.4]`，
+    T7 黑匣子实测生效）。
+  - **Android**：正式 release 证书签名 arm64 APK `95,043,574 B`（`0efee425…`，
+    证书 `568b54bb…` 与 0.1.3 相同，可覆盖升级，`versionCode=9` / `0.1.4`，
+    `verify-apk --require-so` 144 条目/56 assets 通过）。
+  - **iOS**：派发 `.github/workflows/ios-unsigned.yml` run `49086734592`
+    （`0492ede`，命中定制模板缓存）产出 engine-only IPA `26,647,365 B`
+    （`869b7920…`，仅留 `work/out/ios-actions/`），本地注入 Data +
+    `NotoSansCJKsc-Bold.otf` 得 full IPA `116,761,513 B`（`2d25985a…`，
+    38 条目 CRC 通过，`0.1.4` / build 8，左右横屏，0755）。
+  - **总校验与清理**：`package_tui.py --profile verify --version 0.1.4` 汇总
+    `checked=16 missing=0 failed=0 hashed=34 audit_failed=0`（三端
+    `release_audit` 全绿）；清理 `work/out/delta`、`work/out/android/media.pak`、
+    `target/debug/incremental`、`target/release` 后 `du -sh .` 为 **1.9 GB**。
+  未创建 tag、Release 或上传发布资产。详见 `docs/milestones/M9_PACKAGE_0.1.4.md`。
+
+* **2026-12-13 全平台适配 P0/P1/P2（T1–T7）落地（已验收、已重打包）**：
   按工单 `docs/plans/work_order_cross_platform_adaptations_p0_p1.md` 完成全部
   7 项改造，严格守住 `orientation=4`、`use_gradle_build=false`、
   `mouse_consumed_bits` 与桌面选项行高 `27.0 px` 红线：

@@ -3550,3 +3550,32 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `pictures=4 sprites=4`）；无头探针验证光标/黑匣子/窗口钳制 `failures=0`；
   `wolf-cli verify` PASS 64 / 1 SKIP；`release_audit --repo-scan` `leaks=0`；
   `git diff --check` 无告警。未创建 tag / Release 或上传资产。
+
+* **2026-12-13 P3 验收微调（`0492ede`）与 0.1.4 三端包体重建（未发布）**：
+  - **P3 微调（`0492ede`）**：`GameView.gd` `_pause_audio_for_background()` 在
+    `kill()` 淡出动画且 `bgm_file`/`bgs_file` 已为空时补 `stop()`，消除非 iOS 淡出
+    中途切后台残留尾音；通过 Godot 4.7.2 headless `--import` 生成并跟踪
+    `GamepadCursorOverlay.gd.uid` 与 `CrashFlightRecorder.gd.uid`。`smoke-godot.sh`
+    22 项检查全绿、`release_audit --repo-scan` `leaks=0`。
+  - **0.1.4 三端包体重建（基线 `0492ede`）**：
+    - `media-stage` 重建 `WOLFDLT1` v2 staging：733 文件 / 113,002,637 B →
+      70,907,383 B（-37.25%，严格 `T=0`，`media.pak` 69,887,520 B）。
+    - **Windows**：`work/out/dist/godot/0.1.4/`（22 文件 / 140,031,317 B，
+      `Imouto Life.exe` 52,584,520 B、`wolf_gdext.dll` 2,471,936 B）、便携 zip
+      `98,549,673 B`（`a1145b2c…`）、NSIS 安装包 `91,193,509 B`（`48a676a0…`）；
+      `Imouto Life.exe --headless --quit-after 180` exit 0（`[build v0.1.4]`，
+      `ready_ms=98.0`）。
+    - **Android**：正式 release 签名 arm64 APK `95,043,574 B`（`0efee425…`，
+      `libwolf_gdext.so` 2,293,752 B，证书 `568b54bb…` 与 0.1.3 相同，
+      `versionCode=9` / `0.1.4`，`verify-apk --require-so` 144 条目/56 assets 通过）。
+    - **iOS**：派发 `.github/workflows/ios-unsigned.yml` run `49086734592`
+      （`0492ede`，命中定制模板缓存）产出内部 artifact `16664768527`（26,559,461 B，
+      `93ebf917…`），解包 engine-only IPA `26,647,365 B`（`869b7920…`，仅留
+      `work/out/ios-actions/`），经 `tools/inject-ios-data.sh` 注入 Data +
+      `NotoSansCJKsc-Bold.otf` 得 full IPA `116,761,513 B`（`2d25985a…`，38 条目
+      CRC 全通过，`0.1.4` / build 8，iPhone/iPad 仅左右横屏，可执行权限 0755）。
+    - **验证与清理**：`package_tui.py --profile verify --version 0.1.4 --yes` 输出
+      `checked=16 missing=0 failed=0 hashed=34 audit_failed=0`（Windows/Android/iOS
+      四项 `release_audit` 全绿）；清理 `work/out/delta`、`work/out/android/media.pak`、
+      `target/debug/incremental`、`target/release` 后 `du -sh .` 为 **1.9 GB**。
+      同步更新 `docs/milestones/M9_PACKAGE_0.1.4.md`。未创建 tag、Release 或上传资产。
