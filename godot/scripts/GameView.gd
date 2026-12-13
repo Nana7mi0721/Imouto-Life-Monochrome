@@ -5007,11 +5007,15 @@ func _pause_audio_for_background() -> void:
 		bgm_tween = null
 		if not bgm_file.is_empty() and bgm_player != null:
 			bgm_player.volume_db = _gain_to_db(bgm_track_vol * master_bgm_vol)
+		elif bgm_player != null:
+			bgm_player.stop()
 	if bgs_tween != null and bgs_tween.is_valid():
 		bgs_tween.kill()
 		bgs_tween = null
 		if not bgs_file.is_empty() and bgs_player != null:
 			bgs_player.volume_db = _gain_to_db(bgs_track_vol * master_bgm_vol)
+		elif bgs_player != null:
+			bgs_player.stop()
 	if OS.has_feature("ios"):
 		_bg_released_bgm = _snapshot_and_release_player(bgm_player, bgm_file)
 		_bg_released_bgs = _snapshot_and_release_player(bgs_player, bgs_file)
