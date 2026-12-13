@@ -1,9 +1,9 @@
 # M9 — 0.1.4 三端打包与空间清理
 
 - **完成日期**：2026-12-13（基于 `0492ede` 全平台适配 T1–T7 + P3 微调重打；初版构建于 2026-12-11）
-- **基线提交**：`0492ede`（含 `ae2a063` 全平台适配 P0/P1/P2 T1–T7 与 `0492ede` 淡出切后台/script `.uid` 微调）
+- **基线提交**：`9486630`（运行二进制基于 `0492ede`，含 `ae2a063` 全平台适配 P0/P1/P2 T1–T7、`0492ede` 淡出切后台/script `.uid` 微调与 `9486630` `choice.rs` `cargo fmt` 修复；GitHub Actions CI run `49090063817` 全绿）
 - **规格来源**：`docs/release/PACKAGING.md`、`docs/release/PACKAGE_TUI.md`
-- **发布状态**：**仅本地构建，未创建 tag / Release，未上传任何资产**（需用户验收后另行授权）
+- **发布状态**：**已正式发布**（annotated tag `v0.1.4` 指向 `9486630`，GitHub Release `480244829`，仅包含 Windows Setup/ZIP、Android 正式签名 APK、iOS 完整注入 IPA 与 `SHA256SUMS.txt`）
 
 ## 1. 版本提升
 
@@ -132,9 +132,9 @@ dist 797 MB）、target 390 MB。
 - TUI `verify`：Windows checked=7、CLI checked=3、playable checked=4，missing=0、failed=0。
 - iOS full IPA：CRC 全通过、版本 0.1.4/8、横屏、媒体与字体齐备、`release_audit --platform ios` 通过。
 
-## 6. 待办
+## 6. 发布记录
 
-1. 三端 0.1.4 真机验收：Windows/Android 传感器横屏、护眼滤镜观感、安全区数值；
-   iOS 需真机或模拟器启动验收（引擎包与注入链路已通）。
-2. 用户确认验收后再谈 tag / Release / 资产上传（本轮一律未创建）；发布只提供
-   已注入 Data 的 full IPA，engine-only IPA 不得挂到 Release。
+1. `v0.1.4` 已于 2026-12-13 正式发版（tag `v0.1.4` → `9486630`，Release ID `480244829`，设为 Latest）：
+   - 上传资产共 5 项：`ImoutoLife-0.1.4-windows-amd64-setup.exe`（91,193,509 B）、`ImoutoLife-0.1.4-windows-amd64.zip`（98,549,673 B）、`ImoutoLife-0.1.4-android-arm64.apk`（95,043,574 B）、`ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（116,761,513 B，完整 Data 注入版）与 `SHA256SUMS.txt`（415 B）。
+   - engine-only IPA 未挂到 Release。
+2. 同步规范了既有标签（`v0.1.0`–`v0.1.3` 统一为带说明注解标签，保持原提交与日期不变）与既有 GitHub Release（`v0.1.0`、`v0.1.2`、`v0.1.3`）的标题、更新内容、SHA-256 资产表与安装升级说明格式。

@@ -263,7 +263,16 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-13）
 
-* **2026-12-13 0.1.4 三端包体基于 `0492ede` 重建完成（未发布）**：
+* **2026-12-13 `v0.1.4` 正式发版 + 既有 tag/Release 规范化（HEAD `9486630`）**：
+  - 修复 `crates/wolf-game/src/choice.rs` 两处测试 `cargo fmt` 格式差异（`9486630`），
+    GitHub Actions CI run `49090063817`（fmt / clippy / offline unit tests）全绿。
+  - 将既有 `v0.1.0`–`v0.1.3` 统一为带说明注解标签（保持原提交 SHA 与日期不变），
+    并统一 `v0.1.0`、`v0.1.2`、`v0.1.3` GitHub Release 标题、更新内容、SHA-256 资产表与升级说明。
+  - 经用户授权创建注解标签 `v0.1.4`（指向 `9486630`）并发布 GitHub Release `480244829`
+    （Latest），上传 5 项资产（Windows Setup/ZIP、Android 正式签名 APK、iOS 完整注入 IPA
+    与 `SHA256SUMS.txt`，未含 engine-only IPA）。详见 `docs/milestones/M9_PACKAGE_0.1.4.md`。
+
+* **2026-12-13 0.1.4 三端包体基于 `0492ede` 重建完成（已于 `v0.1.4` 发布）**：
   在 `ae2a063`（T1–T7 全平台适配，外部验收 ACCEPT）与 `0492ede`（两项 P3 补丁）
   之上重新生成 `WOLFDLT1` v2 无损媒体 staging（733 文件 / 70,907,383 B，
   `media.pak` 69,887,520 B）并完整重打三端 `0.1.4` 候选包：

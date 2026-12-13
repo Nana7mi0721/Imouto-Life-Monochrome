@@ -3579,3 +3579,18 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
       四项 `release_audit` 全绿）；清理 `work/out/delta`、`work/out/android/media.pak`、
       `target/debug/incremental`、`target/release` 后 `du -sh .` 为 **1.9 GB**。
       同步更新 `docs/milestones/M9_PACKAGE_0.1.4.md`。未创建 tag、Release 或上传资产。
+
+* **2026-12-13 CI `cargo fmt` 修复、既有 tag/Release 规范化与 `v0.1.4` 正式发版**：
+  - **格式化修复（`9486630`）**：运行 `cargo fmt --all` 修正 `crates/wolf-game/src/choice.rs`
+    测试代码两处格式差异；本地 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+    与 `cargo test -q -p wolf-game --lib`（395/395）全通过；GitHub Actions CI run `49090063817`
+    （fmt / clippy / offline unit tests）全绿。
+  - **既有 tag / Release 规范化**：将 `v0.1.0`–`v0.1.3` 统一为注解标签（保持原提交 SHA 与原始
+    日期不变），并统一 `v0.1.0`（`451437439`）、`v0.1.2`（`455119795`）、`v0.1.3`（`466378645`）
+    GitHub Release 标题格式、中性更新说明、完整 SHA-256 资产表与安装升级提示（保留全部历史资产）。
+  - **`v0.1.4` 正式发版**：经用户授权创建注解标签 `v0.1.4`（指向 `9486630`）并发布 GitHub Release
+    `480244829`（设为 Latest），上传 5 项经校验资产：`ImoutoLife-0.1.4-windows-amd64-setup.exe`
+    （91,193,509 B）、`ImoutoLife-0.1.4-windows-amd64.zip`（98,549,673 B）、
+    `ImoutoLife-0.1.4-android-arm64.apk`（95,043,574 B）、
+    `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（116,761,513 B，完整 Data 注入版）与
+    `SHA256SUMS.txt`（415 B）。engine-only IPA 未上传。`release_audit --repo-scan` `leaks=0`。
