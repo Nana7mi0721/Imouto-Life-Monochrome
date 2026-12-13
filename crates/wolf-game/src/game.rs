@@ -1037,6 +1037,13 @@ pub struct Game {
     pub history: Vec<Message>,
     /// Pending choice prompt.
     pub choices: Option<Choices>,
+    /// Touch layout latched when the active choice prompt opened so mid-session
+    /// mode switches cannot resize rows until the next prompt.
+    choice_touch_layout: bool,
+    /// True when the last frame's `151` screen-tint ramp moved RGB.
+    screen_tint_animating: bool,
+    /// True when CE270's balloon body picture changed on the last frame.
+    balloon_body_changed: bool,
     /// Counters.
     pub stats: GameStats,
     /// Deduplicated diagnostics, keyed by message, valued by hit count.
@@ -1367,6 +1374,9 @@ impl Game {
             messages: Vec::new(),
             history: Vec::new(),
             choices: None,
+            choice_touch_layout: false,
+            screen_tint_animating: false,
+            balloon_body_changed: false,
             stats: GameStats::default(),
             diagnostics: BTreeMap::new(),
             quit_requested: false,
@@ -1524,6 +1534,119 @@ impl Game {
     #[must_use]
     pub fn choices_active(&self) -> bool {
         self.choices.is_some()
+    }
+
+    /// True while a native `101` message window is visible.
+    #[must_use]
+    pub fn message_active(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
+    /// Touch layout latched when the current choice prompt opened.
+    #[must_use]
+    pub fn choice_touch_layout(&self) -> bool {
+        self.choice_touch_layout
+    }
+
+    /// Top Y of an active lower-half message window for touch choice bottom avoidance.
+    #[must_use]
+    pub fn choice_bottom_limit_y(&self) -> Option<f32> {
+        if !self.choice_touch_layout || !self.message_active() {
+            return None;
+        }
+        let half_h = SCREEN_H as f32 * 0.5;
+        let screen_h = SCREEN_H as f32;
+        if self.balloon_owns_message() {
+            self.balloon_frame_render_rect()
+                .or_else(|| {
+                    let frame = self.screen.get(BALLOON_FRAME_PICTURE)?;
+                    if frame.hidden || frame.opacity <= 0 {
+                        return None;
+                    }
+                    self.screen.picture_rect(BALLOON_FRAME_PICTURE, |file| {
+                        self.assets.cached(file).map(|img| img.size())
+                    })
+                })
+                .map(|rect| rect[1])
+                .filter(|y| *y >= half_h && *y < screen_h)
+        } else {
+            self.screen
+                .get(crate::message::FRAME_PICTURE)
+                .filter(|frame| !frame.hidden && frame.opacity > 0)
+                .and_then(|_| {
+                    self.screen
+                        .picture_rect(crate::message::FRAME_PICTURE, |file| {
+                            self.assets.cached(file).map(|img| img.size())
+                        })
+                })
+                .map(|rect| rect[1])
+                .or_else(|| {
+                    let y = self.message_vars().y;
+                    (y > 0.0).then_some(y)
+                })
+                .filter(|y| *y >= half_h && *y < screen_h)
+        }
+    }
+
+    /// Conservative predicate for host low-power idle throttling.
+    ///
+    /// Returns `true` only while parked on player input (an active choice prompt
+    /// or a fully revealed message waiting to advance) with no active tweens,
+    /// screen fades/flashes/shakes, auto-play/auto-advance, or sidebar slides.
+    #[must_use]
+    pub fn can_idle_throttle(&self) -> bool {
+        if self.auto_advance
+            || self.auto_choice
+            || !self.replies.is_empty()
+            || self.pending_return_to_title
+            || !self.save_requests.is_empty()
+            || !self.map_requests.is_empty()
+            || self.quit_requested
+        {
+            return false;
+        }
+        if self.screen_transition.is_active()
+            || self.screen_tint_animating
+            || self.screen_tint.flash_overlay().is_some()
+        {
+            return false;
+        }
+        if self.vm.instances().iter().any(|instance| {
+            instance.program.self_base == wolf_vm::program::COMMON_SELF_BASE
+                && matches!(instance.event, 238 | 239)
+        }) {
+            return false;
+        }
+        let active_picture_animation = self.screen.iter().any(|picture| {
+            if picture.transition.is_some() || picture.erase_after_slide {
+                return true;
+            }
+            if picture.hidden {
+                return false;
+            }
+            let alpha_fading = picture.fade > 0
+                && picture.opacity != picture.fade_from
+                && picture.age.saturating_sub(picture.fade_start) < picture.fade;
+            let zoom_active = picture
+                .zoom
+                .as_ref()
+                .is_some_and(|zoom| zoom.elapsed < zoom.duration);
+            let shake_active = picture.shake.as_ref().is_some_and(|shake| !shake.is_over());
+            let flash_active = picture.effects.iter().any(|effect| {
+                effect.kind == crate::picture::EFFECT_FLASH && effect.age < effect.duration
+            });
+            alpha_fading || zoom_active || shake_active || flash_active
+        });
+        if active_picture_animation {
+            return false;
+        }
+        if self.message_active() {
+            if self.balloon_owns_message() && self.balloon_body_changed {
+                return false;
+            }
+            return self.message_layout().is_some_and(|layout| !layout.typing);
+        }
+        self.choices_active()
     }
 
     /// True while either the status (320) or item (2300) side drawer is open.
@@ -2705,6 +2828,9 @@ impl Game {
         self.messages.clear();
         self.history.clear();
         self.choices = None;
+        self.choice_touch_layout = false;
+        self.screen_tint_animating = false;
+        self.balloon_body_changed = false;
         self.replies.clear();
         self.reserved_events.clear();
         self.save_requests.clear();
@@ -2837,6 +2963,7 @@ impl Game {
         // desired row before the map installs its first menu.
         if self.choices.take().is_some() {
             self.choice_cursor = 0;
+            self.choice_touch_layout = false;
         }
         self.tilemap = match &self.tilesets {
             Some(sets) => sets
@@ -3220,12 +3347,14 @@ impl Game {
     pub fn choice_row_at(&self, x: i32, y: i32) -> Option<usize> {
         let choices = self.choices.as_ref()?;
         let (anchor_x, anchor_y) = self.choice_anchor();
-        let layout = crate::choice::layout_at_sized(
+        let layout = crate::choice::layout_at_sized_touch(
             &choices.options,
             self.choice_cursor,
             anchor_x,
             anchor_y,
             self.font_px(),
+            self.choice_touch_layout,
+            self.choice_bottom_limit_y(),
         )?;
         let (px, py) = (x as f32, y as f32);
         layout.lines.iter().position(|line| {
@@ -3441,6 +3570,9 @@ impl Game {
     pub(crate) fn clear_transient_prompts(&mut self) {
         self.messages.clear();
         self.choices = None;
+        self.choice_touch_layout = false;
+        self.screen_tint_animating = false;
+        self.balloon_body_changed = false;
         self.choice_cursor = 0;
         self.frame_mouse_blocked = false;
         self.pending_mouse = 0;
@@ -5268,6 +5400,8 @@ impl Game {
         let default_font_px = self.font_px();
         let base_font_px = self.text_base_font_px;
         let story_locked = self.story_input_locked();
+        let prev_tint_rgb = self.screen_tint.rgb();
+        let prev_balloon_sig = balloon_text_signature(self.screen.get(BALLOON_BODY_TEXT_PICTURE));
         let mut report = self.vm.step_frame(&mut GameHost {
             screen: &mut self.screen,
             screen_tint: &mut self.screen_tint,
@@ -5280,6 +5414,7 @@ impl Game {
             messages: &mut self.messages,
             history: &mut self.history,
             choices: &mut self.choices,
+            choice_touch_layout: &mut self.choice_touch_layout,
             translator: &self.translator,
             replies: &mut self.replies,
             diagnostics: &mut self.diagnostics,
@@ -5331,6 +5466,7 @@ impl Game {
         crate::pointer::sync_pointer(self);
         if had_choice && self.choices.is_none() {
             self.choice_cursor = 0;
+            self.choice_touch_layout = false;
         }
         // Record BGM before applying queued saves: a load that arrives this frame must
         // win over a track the script started earlier in the same frame.
@@ -5464,6 +5600,7 @@ impl Game {
         {
             self.choices = None;
             self.choice_cursor = 0;
+            self.choice_touch_layout = false;
         }
         // The title menu is a one-shot op102 inside CE42. Cancelling CE131 unwinds
         // CE14 -> CE42 -> the TitleMap event 2 page, leaving a menu-less title
@@ -5551,6 +5688,9 @@ impl Game {
         // A `151 ChangeColor` ramp advances one frame at a time, alongside the picture
         // slides it shares the screen with.
         self.screen_tint.tick();
+        self.screen_tint_animating = self.screen_tint.rgb() != prev_tint_rgb;
+        self.balloon_body_changed =
+            balloon_text_signature(self.screen.get(BALLOON_BODY_TEXT_PICTURE)) != prev_balloon_sig;
         // A `162` transition dissolve advances one frame at a time on the same clock.
         self.screen_transition.tick();
         // Sys12 (文章の表示 実行中？) is the engine's flag, not a script variable: a
@@ -5948,6 +6088,7 @@ struct GameHost<'a> {
     messages: &'a mut Vec<Message>,
     history: &'a mut Vec<Message>,
     choices: &'a mut Option<Choices>,
+    choice_touch_layout: &'a mut bool,
     /// content catalog; the host applies it where text leaves the VM.
     translator: &'a Translator,
     replies: &'a mut std::collections::VecDeque<ChoiceReply>,
@@ -6114,6 +6255,50 @@ fn mouse_state(held: bool, held_before: bool) -> i32 {
     }
 }
 
+fn hover_picture_rect(dst: [f32; 4], number: i32, touch_mode: bool) -> [f32; 4] {
+    let pad = if touch_mode
+        && matches!(
+            number,
+            -7 | -5 | -4 | 1108 | 1109 | 1110 | 1117 | 12004 | 12005
+        ) {
+        10.0
+    } else {
+        0.0
+    };
+    let (mut left, mut top, mut right, mut bottom) = (
+        dst[0] - pad,
+        dst[1] - pad,
+        dst[0] + dst[2] + pad,
+        dst[1] + dst[3] + pad,
+    );
+    if touch_mode && matches!(number, 12004 | 12005) {
+        let cx = dst[0] + dst[2] * 0.5;
+        let cy = dst[1] + dst[3] * 0.5;
+        let half_w = ((right - left) * 0.5).max(22.0);
+        let half_h = ((bottom - top) * 0.5).max(32.0);
+        left = cx - half_w;
+        right = cx + half_w;
+        top = cy - half_h;
+        bottom = cy + half_h;
+    } else {
+        left = left.max(0.0);
+        top = top.max(0.0);
+        right = right.min(SCREEN_W as f32);
+        bottom = bottom.min(SCREEN_H as f32);
+    }
+    [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
+}
+
+fn balloon_text_signature(picture: Option<&crate::picture::Picture>) -> Option<(bool, usize, u64)> {
+    let picture = picture?;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in picture.text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((picture.hidden, picture.text.len(), hash))
+}
+
 /// 1 when the pointer is over the picture, 0 when not, -1 when there is no such
 /// picture (docs/OPCODE_124.md field 8).
 ///
@@ -6167,23 +6352,15 @@ fn hover_picture(
         };
         rect
     };
-    let pad = if touch_mode
-        && matches!(
-            number,
-            -7 | -5 | -4 | 1108 | 1109 | 1110 | 1117 | 12004 | 12005
-        ) {
-        10.0
-    } else {
-        0.0
-    };
-    let left = (dst[0] - pad).max(0.0);
-    let top = (dst[1] - pad).max(0.0);
-    let right = (dst[0] + dst[2] + pad).min(SCREEN_W as f32);
-    let bottom = (dst[1] + dst[3] + pad).min(SCREEN_H as f32);
+    let hit = hover_picture_rect(dst, number, touch_mode);
     let (px, py) = (mouse[0] as f32, mouse[1] as f32);
     let inside_screen =
         mouse[0] >= 0 && mouse[1] >= 0 && px < SCREEN_W as f32 && py < SCREEN_H as f32;
-    let over = inside_screen && px >= left && px < right && py >= top && py < bottom;
+    let over = inside_screen
+        && px >= hit[0]
+        && px < hit[0] + hit[2]
+        && py >= hit[1]
+        && py < hit[1] + hit[3];
     i32::from(over)
 }
 
@@ -6286,12 +6463,14 @@ impl Host for GameHost<'_> {
             sources,
             frames: 0,
         });
+        *self.choice_touch_layout = self.touch_mode;
         self.stats.choices += 1;
     }
 
     fn choice_made(&mut self) -> Option<ChoiceReply> {
         if let Some(reply) = self.replies.pop_front() {
             *self.choices = None;
+            *self.choice_touch_layout = false;
             return Some(reply);
         }
         // A delay of 0 clicks the instant the script asks. Any larger value lets the
@@ -6308,6 +6487,7 @@ impl Host for GameHost<'_> {
                 .and_then(|choices| choices.sources.get(self.cursor).copied())
                 .unwrap_or(self.cursor);
             *self.choices = None;
+            *self.choice_touch_layout = false;
             return Some(ChoiceReply::Index(source));
         }
         None
@@ -7970,6 +8150,7 @@ mod tests {
             messages: &mut game.messages,
             history: &mut game.history,
             choices: &mut game.choices,
+            choice_touch_layout: &mut game.choice_touch_layout,
             translator: &game.translator,
             replies: &mut game.replies,
             diagnostics: &mut game.diagnostics,
@@ -9040,5 +9221,141 @@ mod tests {
                 .any(|(slot, event, _)| *slot == 1117 && *event == 28),
             "pose icon 02 must still open event 28"
         );
+    }
+
+    #[test]
+    fn choice_touch_layout_locks_for_open_session_when_touch_mode_changes() {
+        let Some(root) = have_data() else { return };
+        let mut game = Game::new(&root).expect("game");
+        let options = vec!["one".to_owned(), "two".to_owned(), "three".to_owned()];
+
+        game.set_touch_mode(true);
+        {
+            let mut host = host(&mut game);
+            host.show_choices(&options);
+        }
+        assert!(game.choice_touch_layout());
+
+        // Switching touch_mode mid-choice must not alter the open layout or hit rows.
+        game.set_touch_mode(false);
+        assert!(game.choice_touch_layout());
+
+        let (ax, ay) = game.choice_anchor();
+        let touch_layout =
+            crate::choice::layout_at_sized_touch(&options, 0, ax, ay, game.font_px(), true, None)
+                .expect("touch layout");
+        let row2 = touch_layout.lines[2];
+        let hit_x = (row2[0] + row2[2] * 0.5) as i32;
+        let hit_y = (row2[1] + row2[3] - 2.0) as i32;
+        assert_eq!(game.choice_row_at(hit_x, hit_y), Some(2));
+
+        // Closing the prompt clears the latch; the next open picks up touch_mode=false (27px).
+        game.reply(ChoiceReply::Index(2));
+        {
+            let mut host = host(&mut game);
+            let _ = host.choice_made();
+        }
+        assert!(!game.choice_touch_layout());
+
+        {
+            let mut host = host(&mut game);
+            host.show_choices(&options);
+        }
+        assert!(!game.choice_touch_layout());
+        let desktop_layout =
+            crate::choice::layout_at_sized_touch(&options, 0, ax, ay, game.font_px(), false, None)
+                .expect("desktop layout");
+        let row1 = desktop_layout.lines[1];
+        assert_eq!(
+            game.choice_row_at((row1[0] + row1[2] * 0.5) as i32, (row1[1] + 5.0) as i32),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn can_idle_throttle_reflects_input_wait_and_active_animations() {
+        let Some(root) = have_data() else { return };
+        let mut game = Game::new(&root).expect("game");
+
+        // Neither choice nor message active -> cannot throttle.
+        assert!(!game.can_idle_throttle());
+
+        // Active choice without animations -> can throttle.
+        {
+            let mut host = host(&mut game);
+            host.show_choices(&["a".to_owned(), "b".to_owned()]);
+        }
+        assert!(game.can_idle_throttle());
+
+        // Auto-advance / auto-choice / screen transition / flash block throttle.
+        game.auto_advance = true;
+        assert!(!game.can_idle_throttle());
+        game.auto_advance = false;
+        game.auto_choice = true;
+        assert!(!game.can_idle_throttle());
+        game.auto_choice = false;
+        game.screen_transition.install(-1, 10);
+        game.screen_transition.execute();
+        assert!(!game.can_idle_throttle());
+        game.screen_transition.cancel();
+        game.screen_tint.set(0x01FF_FFFF, 10);
+        assert!(!game.can_idle_throttle());
+        game.screen_tint = ScreenTint::default();
+        assert!(game.can_idle_throttle());
+
+        // Active picture slide / tween blocks throttle.
+        let mut pic = crate::picture::Picture::new(10);
+        pic.transition = Some(crate::picture::Transition {
+            from: crate::picture::Pose {
+                x: 0,
+                y: 0,
+                scale: 100,
+                scale_y: 100,
+                opacity: 255,
+            },
+            to: crate::picture::Pose {
+                x: 100,
+                y: 0,
+                scale: 100,
+                scale_y: 100,
+                opacity: 255,
+            },
+            duration: 10,
+            age: 0,
+        });
+        game.screen.insert(pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+        assert!(game.can_idle_throttle());
+
+        // Active message: blocked while typing, allowed once full text is revealed.
+        game.choices = None;
+        game.vm.vars.set_sys(9, 60);
+        game.vm.vars.set_sys(10, 5);
+        {
+            let mut host = host(&mut game);
+            host.show_message("一二三四五六七八九十", None);
+        }
+        assert!(!game.can_idle_throttle());
+        game.messages[0].frames = 100;
+        assert!(game.can_idle_throttle());
+    }
+
+    #[test]
+    fn save_grid_arrows_expand_to_44x64_in_touch_mode_and_stay_unchanged_on_desktop() {
+        let arrow = [691.0, 280.0, 16.0, 16.0];
+        let desktop = hover_picture_rect(arrow, 12005, false);
+        assert_eq!(desktop, arrow);
+
+        let touch = hover_picture_rect(arrow, 12005, true);
+        assert!(touch[2] >= 44.0, "touch width {} < 44", touch[2]);
+        assert!(touch[3] >= 64.0, "touch height {} < 64", touch[3]);
+        assert!((touch[0] + touch[2] * 0.5 - (arrow[0] + arrow[2] * 0.5)).abs() < 0.01);
+        assert!((touch[1] + touch[3] * 0.5 - (arrow[1] + arrow[3] * 0.5)).abs() < 0.01);
+
+        let left_arrow = [8.0, 280.0, 16.0, 16.0];
+        let touch_left = hover_picture_rect(left_arrow, 12004, true);
+        assert!(touch_left[2] >= 44.0);
+        assert!(touch_left[3] >= 64.0);
     }
 }

@@ -65,6 +65,11 @@ pub const CURSOR_SKIN: &str = "SystemFile/CursorBase.png";
 /// Frame thickness of the cursor skin, in texels (12x12 skin, one third).
 pub const CURSOR_CORNER: u32 = 4;
 
+/// Minimum row pitch in logical pixels when touch mode is active.
+pub const TOUCH_LINE_PITCH: f32 = 36.0;
+/// Minimum vertical gap between the choice panel and a bottom message window.
+pub const BOTTOM_AVOID_MARGIN: f32 = 8.0;
+
 /// Vertical advance of one option row, in pixels.
 ///
 /// The shipped engine computes line pitch as the row's own font size plus
@@ -74,6 +79,16 @@ pub const CURSOR_CORNER: u32 = 4;
 pub fn line_pitch(font_px: f32) -> f32 {
     let extra = (CHOICE_LINE_SPACING * BASE_FONT_PX.min(32.0) / 32.0).trunc();
     font_px + extra
+}
+
+/// Vertical advance of one option row, raised to [`TOUCH_LINE_PITCH`] when `touch` is true.
+#[must_use]
+pub fn line_pitch_for(font_px: f32, touch: bool) -> f32 {
+    if touch {
+        line_pitch(font_px).max(TOUCH_LINE_PITCH)
+    } else {
+        line_pitch(font_px)
+    }
 }
 
 /// Where the panel and its option lines sit on the logical screen.
@@ -145,6 +160,10 @@ pub fn text_width_at(text: &str, font_px: f32) -> f32 {
 /// plus the cursor column and the frame padding. A flat per-character estimate is what
 /// broke CJK: a full-width glyph is one em, not half of one.
 fn size(options: &[String], font_px: f32) -> (f32, f32) {
+    size_for(options, font_px, false)
+}
+
+fn size_for(options: &[String], font_px: f32, touch: bool) -> (f32, f32) {
     // Measure the label that is actually drawn, not the raw option key: the title
     // menu passes `menu1`/`menu2`/`menu3` but paints the localised labels, so sizing
     // the raw keys clipped them. `option_label` is the identity for every other prompt.
@@ -162,15 +181,26 @@ fn size(options: &[String], font_px: f32) -> (f32, f32) {
     let rows = options.len().max(1) as f32;
     (
         width.round(),
-        (ROW_TOP + rows * line_pitch(font_px)).round(),
+        (ROW_TOP + rows * line_pitch_for(font_px, touch)).round(),
     )
 }
 
 /// Builds rows and cursor rectangle for a panel whose top-left corner is `(x, y)`.
 fn build(options: &[String], cursor: usize, x: f32, y: f32, font_px: f32) -> ChoiceLayout {
-    let (width, height) = size(options, font_px);
+    build_for(options, cursor, x, y, font_px, false)
+}
+
+fn build_for(
+    options: &[String],
+    cursor: usize,
+    x: f32,
+    y: f32,
+    font_px: f32,
+    touch: bool,
+) -> ChoiceLayout {
+    let (width, height) = size_for(options, font_px, touch);
     let rect = [x, y, width, height];
-    let pitch = line_pitch(font_px);
+    let pitch = line_pitch_for(font_px, touch);
     let mut lines = Vec::with_capacity(options.len());
     for (index, _) in options.iter().enumerate() {
         lines.push([
@@ -242,6 +272,20 @@ pub fn layout_at_sized(
     y: i32,
     font_px: f32,
 ) -> Option<ChoiceLayout> {
+    layout_at_sized_touch(options, cursor, x, y, font_px, false, None)
+}
+
+/// `layout_at_sized` with optional touch-mode row pitch and bottom-window avoidance.
+#[must_use]
+pub fn layout_at_sized_touch(
+    options: &[String],
+    cursor: usize,
+    x: i32,
+    y: i32,
+    font_px: f32,
+    touch: bool,
+    bottom_limit_y: Option<f32>,
+) -> Option<ChoiceLayout> {
     if options.is_empty() {
         return None;
     }
@@ -250,17 +294,22 @@ pub fn layout_at_sized(
     if is_title_image_menu(options) {
         return Some(title_image_layout(cursor, options.len()));
     }
-    // The script anchor (`Sys3`/`Sys4`) was tuned for the original fixed window,
-    // but it leaves short confirmations floating well above or below the visual
-    // centre and produces very different touch targets on a phone. Every ordinary
-    // prompt is now anchored to the logical screen centre on both axes. A save
-    // that restores Sys3/Sys4 as zero, the retail off-screen sentinel and a normal
-    // in-screen pair all resolve to the same predictable, thumb-reachable panel.
-    let (width, height) = size(options, font_px);
+    let (width, height) = size_for(options, font_px, touch);
     let _ = (x, y);
     let cx = ((SCREEN_W as f32) - width) / 2.0;
-    let cy = ((SCREEN_H as f32) - height) / 2.0;
-    Some(build(options, cursor, cx.round(), cy.round(), font_px))
+    let mut cy = ((SCREEN_H as f32) - height) / 2.0;
+    if let Some(limit) = bottom_limit_y {
+        let max_y = (limit - BOTTOM_AVOID_MARGIN - height).max(8.0);
+        cy = cy.min(max_y);
+    }
+    Some(build_for(
+        options,
+        cursor,
+        cx.round(),
+        cy.round(),
+        font_px,
+        touch,
+    ))
 }
 
 /// Whether `options` are the internal keys the shipped title event hands to opcode
@@ -351,6 +400,17 @@ fn draw(
     cursor: usize,
     layout: &ChoiceLayout,
 ) -> (Vec<SpriteQuad>, Vec<TextQuad>) {
+    draw_for(atlas, assets, options, cursor, layout, false)
+}
+
+fn draw_for(
+    atlas: &mut Atlas,
+    assets: &mut Assets,
+    options: &[String],
+    cursor: usize,
+    layout: &ChoiceLayout,
+    touch: bool,
+) -> (Vec<SpriteQuad>, Vec<TextQuad>) {
     let mut sprites = Vec::new();
     if let Some(skin) = atlas.add_asset(assets, window::SKIN) {
         for piece in skin_pieces(layout, skin.w, skin.h) {
@@ -382,10 +442,14 @@ fn draw(
     }
     let mut texts = Vec::with_capacity(options.len());
     for (index, option) in options.iter().enumerate() {
+        let mut rect = layout.lines[index];
+        if touch {
+            rect[1] += ((rect[3] - layout.font_px) / 2.0).max(0.0);
+        }
         texts.push(TextQuad {
             number: window::PANEL_PICTURE,
             text: option_label(option).into_owned(),
-            rect: layout.lines[index],
+            rect,
             alpha: 1.0,
             // The panel was measured at Sys8; paint the row at that same size.
             font_px: layout.font_px,
@@ -440,11 +504,27 @@ pub fn overlay_at_sized(
     y: i32,
     font_px: f32,
 ) -> Option<(Vec<SpriteQuad>, Vec<TextQuad>)> {
+    overlay_at_sized_touch(atlas, assets, options, cursor, x, y, font_px, false, None)
+}
+
+/// `overlay_at_sized` with optional touch-mode row pitch and bottom-window avoidance.
+#[allow(clippy::too_many_arguments)]
+pub fn overlay_at_sized_touch(
+    atlas: &mut Atlas,
+    assets: &mut Assets,
+    options: &[String],
+    cursor: usize,
+    x: i32,
+    y: i32,
+    font_px: f32,
+    touch: bool,
+    bottom_limit_y: Option<f32>,
+) -> Option<(Vec<SpriteQuad>, Vec<TextQuad>)> {
     if is_title_image_menu(options) {
         return Some((Vec::new(), Vec::new()));
     }
-    let panel = layout_at_sized(options, cursor, x, y, font_px)?;
-    Some(draw(atlas, assets, options, cursor, &panel))
+    let panel = layout_at_sized_touch(options, cursor, x, y, font_px, touch, bottom_limit_y)?;
+    Some(draw_for(atlas, assets, options, cursor, &panel, touch))
 }
 
 #[cfg(test)]
@@ -618,5 +698,73 @@ mod tests {
         let (_, texts) = overlay_at_sized(&mut atlas, &mut assets, &options(2), 0, 400, 200, 33.0)
             .expect("an on-screen anchor yields a panel");
         assert!(texts.iter().all(|text| text.font_px == 33.0));
+    }
+
+    #[test]
+    fn desktop_pitch_stays_27_touch_pitch_is_36() {
+        assert_eq!(line_pitch_for(TEXT_PX, false), 27.0);
+        assert_eq!(line_pitch_for(TEXT_PX, true), TOUCH_LINE_PITCH);
+
+        let opts4 = options(4);
+        let desktop4 = layout_at_sized_touch(&opts4, 0, 0, 0, TEXT_PX, false, None).unwrap();
+        let touch4 = layout_at_sized_touch(&opts4, 0, 0, 0, TEXT_PX, true, None).unwrap();
+        assert_eq!(desktop4.rect[3], ROW_TOP + 4.0 * 27.0);
+        assert_eq!(touch4.rect[3], ROW_TOP + 4.0 * 36.0);
+        assert_eq!(touch4.lines[1][1] - touch4.lines[0][1], 36.0);
+        assert_eq!(touch4.lines[0][3], 36.0);
+        assert_eq!(touch4.cursor[3], 37.0);
+
+        let opts5 = options(5);
+        let desktop5 = layout_at_sized_touch(&opts5, 0, 0, 0, TEXT_PX, false, None).unwrap();
+        let touch5 = layout_at_sized_touch(&opts5, 0, 0, 0, TEXT_PX, true, None).unwrap();
+        assert_eq!(desktop5.rect[3], ROW_TOP + 5.0 * 27.0);
+        assert_eq!(touch5.rect[3], ROW_TOP + 5.0 * 36.0);
+
+        let mut atlas = Atlas::new();
+        let mut assets = Assets::new("no-such-root");
+        let (_, texts) =
+            overlay_at_sized_touch(&mut atlas, &mut assets, &opts4, 0, 0, 0, TEXT_PX, true, None)
+                .expect("touch overlay");
+        assert_eq!(texts[0].rect[1], touch4.lines[0][1] + (36.0 - 20.0) / 2.0);
+    }
+
+    #[test]
+    fn touch_choice_clamps_above_bottom_message_window() {
+        let opts5 = options(5);
+        let panel = layout_at_sized_touch(&opts5, 0, 0, 0, TEXT_PX, true, Some(430.0))
+            .expect("clamped 5-option touch panel");
+        assert!(panel.rect[1] >= 8.0);
+        assert!(panel.rect[1] + panel.rect[3] <= 430.0 - BOTTOM_AVOID_MARGIN);
+
+        let opts8 = options(8);
+        let tight = layout_at_sized_touch(&opts8, 0, 0, 0, TEXT_PX, true, Some(430.0))
+            .expect("clamped 8-option touch panel");
+        assert!(tight.rect[1] >= 8.0);
+        assert!(tight.rect[1] + tight.rect[3] <= 422.0);
+
+        let extreme = layout_at_sized_touch(&opts8, 0, 0, 0, TEXT_PX, true, Some(100.0))
+            .expect("clamped extreme touch panel");
+        assert_eq!(extreme.rect[1], 8.0);
+    }
+
+    #[test]
+    fn title_image_menu_ignores_touch_pitch() {
+        let title = vec![
+            "menu1".to_owned(),
+            "menu2".to_owned(),
+            "menu3".to_owned(),
+        ];
+        let desktop = layout_at_sized_touch(&title, 1, 512, 1000, TEXT_PX, false, None).unwrap();
+        let touch =
+            layout_at_sized_touch(&title, 1, 512, 1000, TEXT_PX, true, Some(430.0)).unwrap();
+        assert_eq!(desktop, touch);
+        assert_eq!(
+            touch.lines,
+            [
+                [10.0, 400.0, 240.0, 52.0],
+                [10.0, 450.0, 240.0, 52.0],
+                [10.0, 500.0, 240.0, 52.0],
+            ]
+        );
     }
 }

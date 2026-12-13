@@ -3496,3 +3496,57 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   （234.5 MiB，Windows 上不可用）、GitHub API 探针输出与派发用凭据文件、
   `target/release` 与 `target/debug/incremental`；`du -sh .` 为 **1.7 GB**。
   三端 0.1.4 产物已齐备，等待真机验收；未创建 tag / Release，未上传资产。
+
+* **2026-12-13 全平台适配 P0/P1/P2（T1–T7，未重打包/未发布）**：
+  按工单 `docs/plans/work_order_cross_platform_adaptations_p0_p1.md`（借鉴 LWSMF `e58c6c6a`）
+  落地全部 7 项适配，保持 `window/handheld/orientation=4`、`use_gradle_build=false`、
+  `mouse_consumed_bits` 与桌面端选项 `27.0 px` 零回归：
+  1. **T1 [P0] 移动端选项行高增高 + 打开期锁定 + 底栏避让**：
+     `crates/wolf-game/src/choice.rs` 新增 `TOUCH_LINE_PITCH = 36.0`、
+     `BOTTOM_AVOID_MARGIN = 8.0`、`line_pitch_for`、`layout_at_sized_touch` 与
+     `overlay_at_sized_touch`（标题图片菜单保持原坐标不变）；`crates/wolf-game/src/game.rs`
+     新增 `choice_touch_layout` 在打开选项时锁存 `touch_mode` 并计算底部消息框避让顶边，
+     `crates/wolf-gdext/src/lib.rs` 接入 `overlay_at_sized_touch`。新增单测：
+     `desktop_pitch_stays_27_touch_pitch_is_36`、
+     `touch_choice_clamps_above_bottom_message_window`、
+     `title_image_menu_ignores_touch_pitch`、
+     `choice_touch_layout_locks_for_open_session_when_touch_mode_changes`。
+  2. **T2 [P0] iOS 后台音频彻底释放 + 静音防爆音 + 断点续播**：
+     `godot/scripts/GameView.gd` 改造 `_pause_audio_for_background()` /
+     `_resume_audio_after_background()`，切后台先静音 Master 防爆音并停止 fade tween，
+     iOS 侧记录 `file/pos/volume_db/pitch_scale` 后 `stop()` 并置 `stream = null`（含全部 SE），
+     回前台重新加载并按 `fposmod(saved_pos, len)`（近尾 `< len - 0.05` 回绕）续播；
+     非 iOS 维持 `stream_paused = true`。
+  3. **T3 [P0] 独立后台保活快照**：
+     `godot/scripts/GameView.gd` 在 `NOTIFICATION_APPLICATION_PAUSED` 游玩态原子写入
+     `<save_dir>/_bg_resume.sav`（`.tmp` -> `validate_save_bytes` -> `replace_file_atomic`，
+     不出现在游戏存档槽位），在正常退出/返回标题时清理；冷启动进标题验真后弹出极简单色
+     二键模态框（「继续上次进度」/「回到标题」），损坏自动清理。
+  4. **T4 [P1] 静止帧智能低功耗模式**：
+     `crates/wolf-game/src/game.rs` 新增保守 `Game::can_idle_throttle()`，
+     `crates/wolf-gdext/src/lib.rs` 在 `frame()` 暴露 `"can_idle_throttle"`；
+     `godot/scripts/GameView.gd` 连续 20 帧空闲且无活跃交互/弹窗/音频缓动时开启
+     `OS.low_processor_usage_mode`（`33000 usec`），输入零延迟唤醒并在 `_exit_tree()` 恢复。
+     新增单测：`can_idle_throttle_reflects_input_wait_and_active_animations`。
+  5. **T5 [P1] 手柄跨平台体验补完**：
+     新增 `godot/scripts/GamepadCursorOverlay.gd`（独立 `CanvasLayer` layer 10、黑白双描边
+     瞄准环、右摇杆 `0.18/0.95` 死区与 `85..620 px/s` 二次曲线、2.5s 自动隐身、鼠标 `>6px`
+     或触控立即隐藏、禁用 `Input.warp_mouse()`）；`godot/scripts/GameView.gd` 将模态层迁至
+     layer 20、接入右摇杆光标与 `mouse_latch |= 1`（遵守 `mouse_consumed_bits`），并实现安卓
+     B/返回 100ms 去重、蓝牙 L2/R2 扳机自适应滞回与 60s 手柄防息屏。
+  6. **T6 [P1/P2] 孤儿触点自愈 + 窄热区下限 + 桌面窗口钳制**：
+     `godot/scripts/GameView.gd` 新增 15s 孤儿触点超时重置与启动窗口 16:9 可用区钳制
+     （不放大用户缩小窗口、离屏复位主屏）；`crates/wolf-game/src/game.rs` 在触控模式下将
+     存读档翻页箭头 `12004`/`12005` 命中框对称外扩至 `>= 44×64`。新增单测：
+     `save_grid_arrows_expand_to_44x64_in_touch_mode_and_stay_unchanged_on_desktop`。
+  7. **T7 [P2] 8 KiB 路径脱敏崩溃黑匣子**：
+     新增 `godot/scripts/CrashFlightRecorder.gd`（32 条环形缓冲、`<= 8192 B`、无 `clean_exit`
+     时复制为 `user://last_crash_flight.log`、正则脱敏用户/沙盒路径），在 `GameView.gd` 接入
+     `boot`/`title`/`save`/`load`/`pause`/`resume`/`trim_cache`/`clean_exit` 埋点。
+  验证：`cargo clippy --workspace --all-targets -- -D warnings` exit 0；`wolf-game --lib` 395/395
+  通过（含新增 6 项单测；默认 `cargo test -q --workspace` 其余套件全通过，仅命中既有
+  `m17_ui_regressions::night_message_click_is_not_eaten_by_parallel_pollers` 夹具失败）；
+  `bash tools/build-godot.sh && bash tools/smoke-godot.sh` exit 0（22 项检查全通过，
+  `pictures=4 sprites=4`）；无头探针验证光标/黑匣子/窗口钳制 `failures=0`；
+  `wolf-cli verify` PASS 64 / 1 SKIP；`release_audit --repo-scan` `leaks=0`；
+  `git diff --check` 无告警。未创建 tag / Release 或上传资产。

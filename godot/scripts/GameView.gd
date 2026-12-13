@@ -88,7 +88,24 @@ const BacklogOverlayScript := preload("res://scripts/BacklogOverlay.gd")
 const QuickDockScript := preload("res://scripts/QuickDock.gd")
 const QuickSettingsPanelScript := preload("res://scripts/QuickSettingsPanel.gd")
 const TouchFeedbackScript := preload("res://scripts/TouchFeedback.gd")
+const GamepadCursorOverlayScript := preload("res://scripts/GamepadCursorOverlay.gd")
+const CrashFlightRecorderScript := preload("res://scripts/CrashFlightRecorder.gd")
 const DISPLAY_FILTER_SHADER := "res://shaders/display_filter.gdshader"
+const BG_RESUME_FILENAME := "_bg_resume.sav"
+const IDLE_THROTTLE_ENTER_FRAMES := 20
+const IDLE_THROTTLE_SLEEP_USEC := 33000
+const TOUCH_ORPHAN_TIMEOUT_MS := 15000
+const JOY_CANCEL_BACK_DEDUP_MS := 100
+const JOY_KEEP_SCREEN_ON_TIMEOUT_MS := 60000
+const JOY_TRIGGER_ON := 0.50
+const JOY_TRIGGER_OFF := 0.25
+const JOY_TRIGGER_ANDROID_PEAK := 0.90
+const JOY_TRIGGER_ANDROID_STUCK_MIN := 0.45
+const JOY_TRIGGER_ANDROID_STUCK_MAX := 0.55
+const JOY_TRIGGER_ANDROID_STUCK_MS := 150
+const JOY_TRIGGER_ANDROID_ON := 0.78
+const JOY_TRIGGER_ANDROID_OFF := 0.62
+const JOY_TRIGGER_ANDROID_RECOVER := 0.15
 ## Mobile touch gesture thresholds (all in 1024x576 logical pixels).
 const TOUCH_EDGE_X := 60.0
 const TOUCH_EDGE_SPLIT_Y := 210.0
@@ -562,6 +579,7 @@ var _startup_started_usec := 0
 ## Touch gesture state (pure touch layer; never modifies desktop mouse/key state).
 var _touch_points: Dictionary = {}
 var _touch_starts: Dictionary = {}
+var _touch_last_msec: Dictionary = {}
 var _touch_max_fingers := 0
 var _touch_max_move := 0.0
 var _touch_wheel_accum := 0.0
@@ -575,6 +593,15 @@ var _touch_last_pos := Vector2i(-1, -1)
 var held_keys: Dictionary = {}
 var held_order: Array[int] = []
 var _joypad_raw: Dictionary = {}
+var _joy_rt_skip_held := false
+var _joypad_right_axis := Vector2.ZERO
+var _last_joy_cancel_msec := -100000
+var _last_joy_activity_msec := -100000
+var _joy_keep_screen_on := false
+var _joy_triggers: Array[Dictionary] = [
+	{"pressed": false, "raw": 0.0, "saw_full_press": false, "stuck_since_ms": -1, "elevated": false},
+	{"pressed": false, "raw": 0.0, "saw_full_press": false, "stuck_since_ms": -1, "elevated": false},
+]
 ## `key_config()` crosses the GDExtension boundary with a fresh PackedInt32Array
 ## every call; the six words only move when CE132 writes Sys52..57, so keep the
 ## converted array and refresh it from `key_config_revision()`.
@@ -626,8 +653,16 @@ var _modal_cursor_hidden := false
 ## Set when the OS reports the application going to the background. The audio
 ## players are only resumed when this flag says we paused them.
 var _app_audio_paused := false
+var _bg_released_bgm: Dictionary = {}
+var _bg_released_bgs: Dictionary = {}
+var _bg_master_muted_by_pause := false
+var _bg_resume_checked := false
+var _pending_delete_bg_resume := false
+var _idle_throttle_frames := 0
+var _idle_throttle_active := false
 ## The slot the daily auto-save writes to, 0 when it is off.
 var _auto_save_slot := 0
+var _modal_canvas_layer: CanvasLayer
 var _modal_layer: _ModalLayer
 ## Front-end-only display and assist state. It is independent of the WOLF save.
 var _frontend_config: RefCounted
@@ -636,6 +671,8 @@ var _backlog
 var _quick_dock
 var _quick_settings
 var _touch_feedback
+var _gamepad_cursor
+var _flight_recorder
 var _frontend_layers_ready := false
 var _backlog_mirror: Array[String] = []
 var _backlog_last_count := 0
@@ -719,6 +756,10 @@ func _ready() -> void:
 	_mat_mul.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
 	# Parse first: the entry point and log switches are needed before the first frame.
 	_parse_args()
+	_flight_recorder = CrashFlightRecorderScript.new()
+	var had_unclean: bool = bool(_flight_recorder.call("boot", "entry=%s" % entry))
+	if had_unclean:
+		print("flight: previous session ended without clean_exit (saved user://last_crash_flight.log)")
 	_apply_fps_mode()
 	_apply_mobile_orientation()
 	var viewport := get_viewport()
@@ -836,6 +877,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 			wolf.set_auto_advance(false)
 		print("wolf: auto-play enabled (messages advance, choices answer 0)")
 	if not load_save_path.is_empty():
+		_bg_resume_checked = true
+		_record_flight("load", load_save_path)
 		var prime_started := Time.get_ticks_usec()
 		wolf.prime_engine()
 		print("startup: prime_engine_ms=", "%.1f" % ((Time.get_ticks_usec() - prime_started) / 1000.0))
@@ -863,9 +906,12 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 				root
 			)
 			return
+		_record_flight("title", "entry=menu")
 	elif not wolf.boot():
 		_fail_startup("游戏启动初始化失败（WolfGame.boot 返回失败）。", root)
 		return
+	else:
+		_record_flight("title", "entry=boot")
 
 	# Move first-use picture decoding and the initial atlas upload out of the
 	# first visible physics frame. `prewarm_draw` is render-only; it does not
@@ -886,19 +932,20 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 func _ensure_modal_layer() -> void:
 	if _modal_layer != null:
 		return
-	# The modal is a front-end layer of its own, so it is not part of the
-	# runtime's picture stack and can never be overwritten by a sprite.
+	# Keep the modal layer on CanvasLayer 20 so it always sits above GamepadCursorOverlay (layer 10).
+	_modal_canvas_layer = CanvasLayer.new()
+	_modal_canvas_layer.name = "ModalCanvasLayer"
+	_modal_canvas_layer.layer = 20
+	add_child(_modal_canvas_layer)
 	_modal_layer = _ModalLayer.new()
 	_modal_layer.name = "ModalLayer"
-	# The blend batches the runtime spawns are ordinary children with
-	# `z_index` 0, so a high index keeps the modal on top of every picture.
 	_modal_layer.z_index = 1500
 	# Fonts are resolved after this layer so an error during font setup still
 	# has readable text instead of an empty panel.
 	_modal_layer.bold_font = _make_system_ui_font(true)
 	_modal_layer.regular_font = _make_system_ui_font(false)
 	_assign_modal_fonts()
-	add_child(_modal_layer)
+	_modal_canvas_layer.add_child(_modal_layer)
 
 
 func _assign_modal_fonts() -> void:
@@ -931,6 +978,9 @@ func _ensure_frontend_layers() -> void:
 	_quick_settings = QuickSettingsPanelScript.new()
 	_quick_settings.call("setup", bold_font, regular_font, _is_mobile_touch())
 	add_child(_quick_settings)
+	_gamepad_cursor = GamepadCursorOverlayScript.new()
+	_gamepad_cursor.call("set_viewport_rect", Rect2(Vector2.ZERO, LOGICAL_SIZE))
+	add_child(_gamepad_cursor)
 	_frontend_layers_ready = true
 	_assign_frontend_fonts()
 	_apply_frontend_config()
@@ -1019,29 +1069,69 @@ func _update_safe_insets() -> void:
 		_quick_dock.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
 	if _touch_feedback != null:
 		_touch_feedback.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
+	if _gamepad_cursor != null and is_inside_tree():
+		var xform := get_global_transform_with_canvas()
+		var top_left := xform * Vector2.ZERO
+		var bot_right := xform * LOGICAL_SIZE
+		var gp_rect := Rect2(top_left, bot_right - top_left)
+		if gp_rect.size.x > 0.0 and gp_rect.size.y > 0.0:
+			_gamepad_cursor.call("set_viewport_rect", gp_rect)
+
+
+static func _compute_clamped_window_rect(
+	window_pos: Vector2i,
+	window_size: Vector2i,
+	screen_usable_rects: Array[Rect2i],
+	primary_usable: Rect2i
+) -> Rect2i:
+	var target_usable := primary_usable
+	var on_any_screen := false
+	for rect in screen_usable_rects:
+		if rect.size.x > 0 and rect.size.y > 0 and rect.has_point(window_pos):
+			target_usable = rect
+			on_any_screen = true
+			break
+	if target_usable.size.x <= 0 or target_usable.size.y <= 0:
+		return Rect2i(window_pos, window_size)
+	var size := window_size
+	if size.x <= 0 or size.y <= 0:
+		size = WINDOW_BASE_SIZE
+	var shrunk := false
+	if size.x > target_usable.size.x or size.y > target_usable.size.y:
+		var fit_w := mini(target_usable.size.x, int(floor(float(target_usable.size.y) * 16.0 / 9.0)))
+		var fit_h := int(floor(float(fit_w) * 9.0 / 16.0))
+		size = Vector2i(maxi(1, fit_w), maxi(1, fit_h))
+		shrunk = true
+	var pos := window_pos
+	if not on_any_screen or shrunk:
+		pos = target_usable.position + (target_usable.size - size) / 2
+	else:
+		pos.x = clampi(pos.x, target_usable.position.x, maxi(target_usable.position.x, target_usable.end.x - size.x))
+		pos.y = clampi(pos.y, target_usable.position.y, maxi(target_usable.position.y, target_usable.end.y - size.y))
+	return Rect2i(pos, size)
 
 
 func _restore_window_position() -> void:
 	if _is_mobile_touch() or DisplayServer.get_name() == "headless":
 		return
-	if _frontend_config == null or not _frontend_config.get_bool("remember_window", true):
-		return
-	var stored: String = _frontend_config.get_string("window_position", "")
-	if stored.is_empty():
-		return
-	var parts: PackedStringArray = stored.split(",")
-	if parts.size() != 2:
-		return
-	var target := Vector2i(int(parts[0]), int(parts[1]))
-	var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
-	if usable.size.x <= 0 or usable.size.y <= 0:
-		return
 	var window_size := DisplayServer.window_get_size()
-	if not usable.has_point(target):
-		return
-	target.x = clampi(target.x, usable.position.x, usable.end.x - window_size.x)
-	target.y = clampi(target.y, usable.position.y, usable.end.y - window_size.y)
-	DisplayServer.window_set_position(target)
+	var target := DisplayServer.window_get_position()
+	if _frontend_config != null and _frontend_config.get_bool("remember_window", true):
+		var stored: String = _frontend_config.get_string("window_position", "")
+		if not stored.is_empty():
+			var parts: PackedStringArray = stored.split(",")
+			if parts.size() == 2:
+				target = Vector2i(int(parts[0]), int(parts[1]))
+	var screen_usable_rects: Array[Rect2i] = []
+	var screen_count := DisplayServer.get_screen_count()
+	for screen_idx in range(screen_count):
+		screen_usable_rects.append(DisplayServer.screen_get_usable_rect(screen_idx))
+	var primary_usable := DisplayServer.screen_get_usable_rect(DisplayServer.get_primary_screen())
+	var clamped := _compute_clamped_window_rect(target, window_size, screen_usable_rects, primary_usable)
+	if clamped.size != window_size:
+		DisplayServer.window_set_size(clamped.size)
+		_window_scale = _window_scale_for_size(clamped.size)
+	DisplayServer.window_set_position(clamped.position)
 
 
 func _save_window_position() -> void:
@@ -1239,6 +1329,7 @@ func _handle_dock_action(action: String) -> void:
 func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 	var button := event.button_index
 	if event.pressed:
+		_mark_joypad_activity()
 		match button:
 			JOY_BUTTON_LEFT_SHOULDER, JOY_BUTTON_BACK:
 				if _open_backlog():
@@ -1250,9 +1341,17 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 					_enter_hide_ui()
 				return true
 			JOY_BUTTON_A:
-				_joypad_raw[128] = true
+				if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+					_trigger_gamepad_cursor_click(true)
+				else:
+					_joypad_raw[128] = true
 				return true
+			JOY_BUTTON_RIGHT_SHOULDER:
+				if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+					_trigger_gamepad_cursor_click(true)
+					return true
 			JOY_BUTTON_B:
+				_last_joy_cancel_msec = Time.get_ticks_msec()
 				_joypad_raw[114] = true
 				return true
 			JOY_BUTTON_DPAD_UP:
@@ -1271,6 +1370,12 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 		match button:
 			JOY_BUTTON_A:
 				_joypad_raw.erase(128)
+				if _gamepad_cursor != null:
+					_gamepad_cursor.call("set_pressed", false)
+				return true
+			JOY_BUTTON_RIGHT_SHOULDER:
+				if _gamepad_cursor != null:
+					_gamepad_cursor.call("set_pressed", false)
 				return true
 			JOY_BUTTON_B:
 				_joypad_raw.erase(114)
@@ -1288,6 +1393,160 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 				_joypad_raw.erase(177)
 				return true
 	return false
+
+
+func _trigger_gamepad_cursor_click(pressed: bool) -> void:
+	if _gamepad_cursor == null or not bool(_gamepad_cursor.call("is_cursor_visible")):
+		return
+	_gamepad_cursor.call("set_pressed", pressed)
+	if not pressed:
+		return
+	var gp_pos: Vector2 = _gamepad_cursor.call("get_cursor_position")
+	var local_pos := Vector2i(
+		clampi(int(round(gp_pos.x)), 0, int(LOGICAL_SIZE.x) - 1),
+		clampi(int(round(gp_pos.y)), 0, int(LOGICAL_SIZE.y) - 1)
+	)
+	var transfer_action := _save_transfer_button_at(Vector2(local_pos))
+	if not transfer_action.is_empty():
+		_modal_release_guard = true
+		_open_save_transfer_picker(transfer_action)
+		return
+	if _wolf_save_ui_active() and not _wolf_at_title() and SAVE_RETURN_RECT.has_point(Vector2(local_pos)):
+		_modal_release_guard = true
+		_open_return_modal(true)
+		return
+	if _open_save_slot_modal_at(local_pos):
+		return
+	mouse_latch |= 1
+	mouse_latch_pos = local_pos
+
+
+func _handle_joypad_motion(event: InputEventJoypadMotion) -> bool:
+	var axis := event.axis
+	var val := event.axis_value
+	match axis:
+		JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y:
+			if axis == JOY_AXIS_RIGHT_X:
+				_joypad_right_axis.x = val
+			else:
+				_joypad_right_axis.y = val
+			if _gamepad_cursor != null:
+				_gamepad_cursor.call("set_axis_component", axis, val)
+			if _joypad_right_axis.length() > 0.18:
+				_mark_joypad_activity()
+				return true
+			return false
+		JOY_AXIS_TRIGGER_LEFT:
+			return _update_joy_trigger(0, val)
+		JOY_AXIS_TRIGGER_RIGHT:
+			return _update_joy_trigger(1, val)
+	return false
+
+
+func _update_joy_trigger(trig_idx: int, raw_value: float) -> bool:
+	var val := clampf(raw_value, 0.0, 1.0)
+	var trig: Dictionary = _joy_triggers[trig_idx]
+	trig["raw"] = val
+	if bool(trig["elevated"]):
+		if val <= JOY_TRIGGER_ANDROID_RECOVER:
+			trig["elevated"] = false
+			trig["saw_full_press"] = false
+			trig["stuck_since_ms"] = -1
+	else:
+		if val >= JOY_TRIGGER_ANDROID_PEAK:
+			trig["saw_full_press"] = true
+			trig["stuck_since_ms"] = -1
+		elif bool(trig["saw_full_press"]) and val >= JOY_TRIGGER_ANDROID_STUCK_MIN and val <= JOY_TRIGGER_ANDROID_STUCK_MAX:
+			var now := Time.get_ticks_msec()
+			if int(trig["stuck_since_ms"]) < 0:
+				trig["stuck_since_ms"] = now
+			elif now - int(trig["stuck_since_ms"]) > JOY_TRIGGER_ANDROID_STUCK_MS:
+				trig["elevated"] = true
+				trig["saw_full_press"] = false
+				trig["stuck_since_ms"] = -1
+		else:
+			trig["stuck_since_ms"] = -1
+	var t_on := JOY_TRIGGER_ANDROID_ON if bool(trig["elevated"]) else JOY_TRIGGER_ON
+	var t_off := JOY_TRIGGER_ANDROID_OFF if bool(trig["elevated"]) else JOY_TRIGGER_OFF
+	var was_pressed := bool(trig["pressed"])
+	var next_pressed := was_pressed
+	if not was_pressed and val >= t_on:
+		next_pressed = true
+	elif was_pressed and val <= t_off:
+		next_pressed = false
+		if not bool(trig["elevated"]) and val < JOY_TRIGGER_ANDROID_STUCK_MIN:
+			trig["saw_full_press"] = false
+	if next_pressed != was_pressed:
+		trig["pressed"] = next_pressed
+		if next_pressed:
+			_mark_joypad_activity()
+		if trig_idx == 1:
+			_joy_rt_skip_held = next_pressed
+		elif trig_idx == 0 and next_pressed and _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+			mouse_latch |= 2
+		return true
+	return false
+
+
+func _step_joy_trigger_stuck() -> void:
+	var now := Time.get_ticks_msec()
+	for trig_idx in range(_joy_triggers.size()):
+		var trig: Dictionary = _joy_triggers[trig_idx]
+		if bool(trig["elevated"]) or not bool(trig["saw_full_press"]) or int(trig["stuck_since_ms"]) < 0:
+			continue
+		if now - int(trig["stuck_since_ms"]) > JOY_TRIGGER_ANDROID_STUCK_MS:
+			trig["elevated"] = true
+			trig["saw_full_press"] = false
+			trig["stuck_since_ms"] = -1
+			if bool(trig["pressed"]) and float(trig["raw"]) <= JOY_TRIGGER_ANDROID_OFF:
+				trig["pressed"] = false
+				if trig_idx == 1:
+					_joy_rt_skip_held = false
+
+
+func _any_joy_trigger_pressed() -> bool:
+	for trig in _joy_triggers:
+		if bool(trig.get("pressed", false)):
+			return true
+	return false
+
+
+func _mark_joypad_activity() -> void:
+	_last_joy_activity_msec = Time.get_ticks_msec()
+	if not _joy_keep_screen_on:
+		_joy_keep_screen_on = true
+		if DisplayServer.get_name() != "headless":
+			DisplayServer.screen_set_keep_on(true)
+
+
+func _clear_joy_keep_screen_on() -> void:
+	if _joy_keep_screen_on:
+		_joy_keep_screen_on = false
+		if DisplayServer.get_name() != "headless":
+			DisplayServer.screen_set_keep_on(false)
+
+
+func _update_joy_keep_screen_on() -> void:
+	if not _joy_keep_screen_on:
+		return
+	if _auto_mode or _skip_mode or _hold_skip_active or _joy_rt_skip_held:
+		return
+	if Time.get_ticks_msec() - _last_joy_activity_msec >= JOY_KEEP_SCREEN_ON_TIMEOUT_MS:
+		_clear_joy_keep_screen_on()
+
+
+func _reset_joy_motion_state() -> void:
+	_joypad_raw.clear()
+	_joy_rt_skip_held = false
+	_joypad_right_axis = Vector2.ZERO
+	for trig in _joy_triggers:
+		trig["pressed"] = false
+		trig["saw_full_press"] = false
+		trig["stuck_since_ms"] = -1
+		trig["elevated"] = false
+	if _gamepad_cursor != null:
+		_gamepad_cursor.call("set_stick_axis", Vector2.ZERO)
+		_gamepad_cursor.call("set_pressed", false)
 
 
 func _update_hold_skip(_delta: float) -> void:
@@ -1514,6 +1773,9 @@ func _quit_from_startup_error() -> void:
 
 func _physics_process(_delta: float) -> void:
 	_note_inner_frame()
+	_prune_orphan_touches()
+	_step_joy_trigger_stuck()
+	_update_joy_keep_screen_on()
 	if wolf == null:
 		return
 	var frame_started := Time.get_ticks_usec()
@@ -1521,6 +1783,12 @@ func _physics_process(_delta: float) -> void:
 	var mouse_pos := Vector2i(int(mouse.x), int(mouse.y))
 	if _is_mobile_touch() and _touch_last_pos.x >= 0 and _touch_last_pos.y >= 0:
 		mouse_pos = _touch_last_pos
+	if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+		var gp_pos: Vector2 = _gamepad_cursor.call("get_cursor_position")
+		mouse_pos = Vector2i(
+			clampi(int(round(gp_pos.x)), 0, int(LOGICAL_SIZE.x) - 1),
+			clampi(int(round(gp_pos.y)), 0, int(LOGICAL_SIZE.y) - 1)
+		)
 	# A fresh left press must hit the hotspot where it went down, even if the
 	# pointer moved before this physics tick.
 	if mouse_latch & 1 != 0 and mouse_latch_pos.x >= 0 and mouse_latch_pos.y >= 0:
@@ -1530,6 +1798,7 @@ func _physics_process(_delta: float) -> void:
 	# fall through onto a map hotspot behind the panel.
 	var modal_open := not _modal_kind.is_empty()
 	if modal_open:
+		_wake_idle_throttle()
 		# The dialog owns the screen: do not advance WOLF's clock or its
 		# animations behind it. Keep the last rendered packet, but hide the
 		# runtime-painted pointer so only the system arrow is visible. The
@@ -1546,6 +1815,7 @@ func _physics_process(_delta: float) -> void:
 			queue_redraw()
 		return
 	if _frontend_overlay_open():
+		_wake_idle_throttle()
 		# The backlog and the display panel freeze the runtime so a click cannot
 		# advance the dialogue behind them. Their own `_process` keeps animating.
 		_stop_hold_skip()
@@ -1587,11 +1857,15 @@ func _physics_process(_delta: float) -> void:
 	wolf.set_input(_key_bits(raw_keys), raw_keys, mouse_pos, buttons)
 	var wolf_started := Time.get_ticks_usec()
 	packet = wolf.frame()
+	if _pending_delete_bg_resume:
+		_pending_delete_bg_resume = false
+		_delete_bg_resume_snapshot()
 	# The daily auto-save finished; the banner rides on the modal layer so it
 	# never fights a picture of the game.
 	var toast := ""
 	if bool(packet.get("auto_saved", false)) and _auto_save_slot > 0:
 		toast = "已自动保存到存档槽 %d" % _auto_save_slot
+		_record_flight("save", "auto_slot=%d" % _auto_save_slot)
 	if toast != _modal_layer.toast:
 		_modal_layer.toast = toast
 		_modal_layer.queue_redraw()
@@ -1601,6 +1875,8 @@ func _physics_process(_delta: float) -> void:
 	_update_master_volumes()
 	if packet.get("quit", false):
 		# Opcode 175: the title's おわる option asked to exit.
+		_delete_bg_resume_snapshot()
+		_mark_flight_clean_exit("opcode175")
 		get_tree().quit()
 		return
 	if packet.get("freeze", false):
@@ -1655,6 +1931,9 @@ func _physics_process(_delta: float) -> void:
 			if rect.size.x * rect.size.y > 200000.0:
 				print("wolf:   large sprite #", sprite.get("number", 0), " rect=", rect, " src=", sprite["src"], " alpha=", sprite["alpha"], " tint=", sprite["tint"])
 	queue_redraw()
+	if not _bg_resume_checked and _wolf_at_title() and _modal_kind.is_empty():
+		_maybe_offer_bg_resume_on_title()
+	_update_idle_throttle(packet)
 	perf_frame_us_total += Time.get_ticks_usec() - frame_started
 	if log_perf and game_frames - perf_last_report_frame >= 60:
 		perf_last_report_frame = game_frames
@@ -1662,6 +1941,23 @@ func _physics_process(_delta: float) -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if (
+		event is InputEventKey
+		or event is InputEventMouseButton
+		or event is InputEventMouseMotion
+		or event is InputEventScreenTouch
+		or event is InputEventScreenDrag
+		or event is InputEventJoypadButton
+		or (event is InputEventJoypadMotion and absf((event as InputEventJoypadMotion).axis_value) >= 0.15)
+	):
+		_wake_idle_throttle()
+	if _gamepad_cursor != null:
+		if event is InputEventMouseMotion:
+			var gp_motion := event as InputEventMouseMotion
+			var rel_px := gp_motion.relative.length() if gp_motion.relative.length_squared() > 0.0 else -1.0
+			_gamepad_cursor.call("on_mouse_motion", _event_local(event), rel_px)
+		elif event is InputEventScreenTouch or event is InputEventScreenDrag:
+			_gamepad_cursor.call("on_touch_event")
 	# F11 is a window-level presentation hotkey. Handle it before the modal
 	# branch so a dialog cannot swallow it, and mark the event handled here so
 	# it is never processed a second time at the unhandled-input stage.
@@ -1706,6 +2002,10 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventJoypadButton:
 		if _handle_joypad_button(event as InputEventJoypadButton):
+			_mark_input_handled()
+		return
+	if event is InputEventJoypadMotion:
+		if _handle_joypad_motion(event as InputEventJoypadMotion):
 			_mark_input_handled()
 		return
 	if event is InputEventKey:
@@ -1901,6 +2201,7 @@ func _in_logical_bounds(local: Vector2) -> bool:
 func _reset_touch_gesture() -> void:
 	_touch_points.clear()
 	_touch_starts.clear()
+	_touch_last_msec.clear()
 	_touch_max_fingers = 0
 	_touch_max_move = 0.0
 	_touch_wheel_accum = 0.0
@@ -1908,6 +2209,22 @@ func _reset_touch_gesture() -> void:
 	_touch_scroll_active = false
 	_touch_hold_started_usec = 0
 	_touch_hold_fired = false
+
+
+func _prune_orphan_touches() -> void:
+	if _touch_points.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	for idx in _touch_points.keys():
+		var last_msec := int(_touch_last_msec.get(idx, 0))
+		if now - last_msec > TOUCH_ORPHAN_TIMEOUT_MS:
+			if _hold_skip_active:
+				_stop_hold_skip()
+			_touch_points.clear()
+			_touch_starts.clear()
+			_touch_last_msec.clear()
+			_reset_touch_gesture()
+			return
 
 
 ## Pure touch gesture layer (never alters desktop mouse/key handling).
@@ -1925,6 +2242,7 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 			_touch_hold_started_usec = Time.get_ticks_usec()
 		_touch_points[idx] = local
 		_touch_starts[idx] = local
+		_touch_last_msec[idx] = Time.get_ticks_msec()
 		_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
 		if _touch_max_fingers >= 2:
 			_touch_wheel_accum = 0.0
@@ -1935,6 +2253,7 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 	var start: Vector2 = _touch_starts.get(idx, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	_touch_points.erase(idx)
+	_touch_last_msec.erase(idx)
 	if not _touch_points.is_empty():
 		return
 	var max_fingers := _touch_max_fingers
@@ -1988,6 +2307,7 @@ func _handle_screen_drag(event: InputEventScreenDrag) -> void:
 	var prev: Vector2 = _touch_points[idx]
 	var local := _screen_to_logical(event.position)
 	_touch_points[idx] = local
+	_touch_last_msec[idx] = Time.get_ticks_msec()
 	var start: Vector2 = _touch_starts.get(idx, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	if _touch_max_move >= TOUCH_TAP_MAX_MOVE:
@@ -2081,6 +2401,29 @@ func _handle_modal_event(event: InputEvent) -> void:
 			KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
 				_activate_modal_focus()
 		return
+	if event is InputEventJoypadButton:
+		var joy_event := event as InputEventJoypadButton
+		if not joy_event.pressed:
+			return
+		_mark_joypad_activity()
+		if _modal_kind == "startup_error":
+			if joy_event.button_index == JOY_BUTTON_A or joy_event.button_index == JOY_BUTTON_B:
+				_quit_from_startup_error()
+			return
+		if _modal_kind == "android_staging":
+			return
+		var joy_count := maxi(1, _modal_layer.labels.size())
+		match joy_event.button_index:
+			JOY_BUTTON_B:
+				_last_joy_cancel_msec = Time.get_ticks_msec()
+				_close_modal()
+			JOY_BUTTON_DPAD_LEFT:
+				_set_modal_focus((_modal_layer.focus_index - 1 + joy_count) % joy_count)
+			JOY_BUTTON_DPAD_RIGHT:
+				_set_modal_focus((_modal_layer.focus_index + 1) % joy_count)
+			JOY_BUTTON_A:
+				_activate_modal_focus()
+		return
 	if event is InputEventMouseMotion:
 		var motion := event as InputEventMouseMotion
 		var motion_local := get_global_transform_with_canvas().affine_inverse() * motion.position
@@ -2120,6 +2463,7 @@ func _handle_modal_event(event: InputEvent) -> void:
 				_reset_touch_gesture()
 			_touch_points[idx] = local
 			_touch_starts[idx] = local
+			_touch_last_msec[idx] = Time.get_ticks_msec()
 			_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
 			if _touch_points.size() == 1:
 				var down_rects := _modal_layer.button_rects()
@@ -2133,6 +2477,7 @@ func _handle_modal_event(event: InputEvent) -> void:
 		var start: Vector2 = _touch_starts.get(idx, local)
 		_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 		_touch_points.erase(idx)
+		_touch_last_msec.erase(idx)
 		if not _touch_points.is_empty():
 			return
 		var max_fingers := _touch_max_fingers
@@ -2158,6 +2503,7 @@ func _handle_modal_event(event: InputEvent) -> void:
 		if _touch_points.has(drag_event.index):
 			var drag_local := _screen_to_logical(drag_event.position)
 			_touch_points[drag_event.index] = drag_local
+			_touch_last_msec[drag_event.index] = Time.get_ticks_msec()
 			var drag_start: Vector2 = _touch_starts.get(drag_event.index, drag_local)
 			_touch_max_move = maxf(_touch_max_move, drag_local.distance_to(drag_start))
 
@@ -2300,6 +2646,8 @@ func _close_modal() -> void:
 		_save_transfer_pending_remove_absent = true
 	elif _modal_kind == "save_transfer_result":
 		_save_transfer_result_can_restart = false
+	elif _modal_kind == "bg_resume" and not _pending_delete_bg_resume:
+		_delete_bg_resume_snapshot()
 	_modal_release_guard = true
 	_modal_kind = ""
 	_modal_actions = []
@@ -2334,8 +2682,24 @@ func _activate_modal_focus() -> void:
 		"return_title":
 			_close_modal()
 			if action == "title" and wolf != null:
-				wolf.return_to_title()
+				if bool(wolf.return_to_title()):
+					_delete_bg_resume_snapshot()
+					_record_flight("title", "return_to_title")
 				print("ui: return to title requested")
+		"bg_resume":
+			var bg_path := str(_modal_slot.get("path", ""))
+			if action == "resume" and not bg_path.is_empty() and wolf != null:
+				# Keep _bg_resume.sav on disk until the queued request_load runs in wolf.frame().
+				_pending_delete_bg_resume = true
+				_close_modal()
+				_record_flight("load", "bg_resume")
+				if not bool(wolf.request_load(bg_path)):
+					_pending_delete_bg_resume = false
+					_delete_bg_resume_snapshot()
+					push_warning("ui: could not queue background resume snapshot ", bg_path)
+			else:
+				_pending_delete_bg_resume = false
+				_close_modal()
 		"quit_app":
 			_close_modal()
 			if action == "quit":
@@ -2347,6 +2711,7 @@ func _activate_modal_focus() -> void:
 			_close_modal()
 			if action == "recover" and not path.is_empty() and wolf != null:
 				_last_load_failure_prompt = ""
+				_record_flight("load", "recover:" + path)
 				if wolf.recover_previous_save(path):
 					if not bool(wolf.request_load(path)):
 						push_warning("ui: could not queue the recovered save ", path)
@@ -2378,14 +2743,17 @@ func _activate_modal_focus() -> void:
 ## own save and updates System.sav's last-slot row. "load" queues a load the
 ## same way the game's `220` opcode does.
 func _activate_save_slot(action: String) -> void:
+	var slot_num := int(_modal_slot.get("slot", 0))
 	var path := str(_modal_slot.get("path", ""))
 	var click := _modal_click
 	_close_modal()
 	match action:
 		"save":
+			_record_flight("save", "slot=%d" % slot_num)
 			_pending_click = click
 		"load":
 			if wolf != null and not path.is_empty():
+				_record_flight("load", path)
 				if not bool(wolf.request_load(path)):
 					push_warning("ui: could not queue the load of ", path)
 			else:
@@ -2402,6 +2770,7 @@ func _reset_modal_input() -> void:
 	wheel_notches = 0
 	held_keys.clear()
 	held_order.clear()
+	_reset_joy_motion_state()
 	_reset_touch_gesture()
 
 
@@ -2414,11 +2783,16 @@ func _clear_held_input() -> void:
 	wheel_notches = 0
 	focus_gained = false
 	_modal_release_guard = false
+	_reset_joy_motion_state()
 	_reset_touch_gesture()
 
 
 func _quit_app() -> void:
+	_delete_bg_resume_snapshot()
+	_clear_joy_keep_screen_on()
+	_wake_idle_throttle()
 	_save_settings_on_exit()
+	_mark_flight_clean_exit("quit_app")
 	if not _is_mobile_touch():
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	var tree := get_tree()
@@ -2428,6 +2802,8 @@ func _quit_app() -> void:
 
 ## Layered Android back-button router.
 func _handle_back_request() -> void:
+	if Time.get_ticks_msec() - _last_joy_cancel_msec <= JOY_CANCEL_BACK_DEDUP_MS:
+		return
 	if _modal_kind == "startup_error":
 		_quit_from_startup_error()
 		return
@@ -3188,7 +3564,7 @@ func _export_save_archive(target_path: String) -> Dictionary:
 		}
 	var names: Array[String] = []
 	for file_name in dir.get_files():
-		if file_name.get_extension().to_lower() != "sav":
+		if file_name.begins_with("_") or file_name.get_extension().to_lower() != "sav":
 			continue
 		if dir.is_link(save_dir.path_join(file_name)):
 			continue
@@ -3590,7 +3966,7 @@ func _remove_other_save_files(save_dir: String, keep_names: Array[String]) -> vo
 	if dir == null:
 		return
 	for file_name in dir.get_files():
-		if file_name.get_extension().to_lower() != "sav":
+		if file_name == BG_RESUME_FILENAME or file_name.get_extension().to_lower() != "sav":
 			continue
 		if keep.has(file_name.to_lower()):
 			continue
@@ -3664,6 +4040,7 @@ func _trim_memory_caches_for_background() -> void:
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
 	save_return_texture = null
+	_record_flight("trim_cache", "background")
 
 
 func _notification(what: int) -> void:
@@ -3672,10 +4049,14 @@ func _notification(what: int) -> void:
 		# back; let the next physics tick ignore that level so it cannot become a
 		# synthetic edge press on a hotspot.
 		focus_gained = true
+		var was_paused := _app_audio_paused
 		_resume_audio_after_background()
+		if was_paused:
+			_record_flight("resume", "focus_in")
 	elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		# Without focus the key-up events never arrive; a stale held key would
 		# otherwise look pressed forever.
+		_wake_idle_throttle()
 		_stop_hold_skip()
 		_clear_held_input()
 		if not _is_mobile_touch():
@@ -3683,21 +4064,33 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_WM_GO_BACK_REQUEST:
 		_handle_back_request()
 	elif what == NOTIFICATION_APPLICATION_PAUSED:
+		_wake_idle_throttle()
+		_clear_joy_keep_screen_on()
+		_save_bg_resume_snapshot()
 		_pause_audio_for_background()
 		_save_settings_on_exit()
 		_stop_hold_skip()
 		_clear_held_input()
 		_trim_memory_caches_for_background()
+		_record_flight("pause", "app_paused")
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
 		_update_safe_insets()
 		_resume_audio_after_background()
+		_record_flight("resume", "app_resumed")
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_delete_bg_resume_snapshot()
+		_clear_joy_keep_screen_on()
+		_wake_idle_throttle()
 		if not _is_mobile_touch():
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		_save_settings_on_exit()
+		_mark_flight_clean_exit("wm_close")
 
 
 func _exit_tree() -> void:
+	_delete_bg_resume_snapshot()
+	_clear_joy_keep_screen_on()
+	_wake_idle_throttle()
 	_join_android_stage_thread()
 	_cleanup_ios_export_temp()
 	if _save_transfer_dialog != null and is_instance_valid(_save_transfer_dialog):
@@ -3706,6 +4099,160 @@ func _exit_tree() -> void:
 	if not _is_mobile_touch():
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	_save_settings_on_exit()
+	_mark_flight_clean_exit("exit_tree")
+
+
+func _globalize_os_path(path: String) -> String:
+	if path.begins_with("user://") or path.begins_with("res://"):
+		return ProjectSettings.globalize_path(path)
+	return path
+
+
+func _bg_resume_path() -> String:
+	var save_dir := _save_dir_path()
+	if save_dir.is_empty():
+		return ""
+	return _globalize_os_path(save_dir).path_join(BG_RESUME_FILENAME)
+
+
+func _can_save_bg_resume() -> bool:
+	if wolf == null or not _modal_kind.is_empty():
+		return false
+	if wolf.has_method("is_open") and not bool(wolf.is_open()):
+		return false
+	if _wolf_at_title() or _wolf_save_ui_active():
+		return false
+	return true
+
+
+func _save_bg_resume_snapshot() -> void:
+	if not _can_save_bg_resume():
+		return
+	var final_path := _bg_resume_path()
+	if final_path.is_empty():
+		return
+	var base_dir := final_path.get_base_dir()
+	var dir_err := DirAccess.make_dir_recursive_absolute(base_dir)
+	if dir_err != OK and not DirAccess.dir_exists_absolute(base_dir):
+		push_warning("bg_resume: cannot create save directory %s (error %d)" % [base_dir, dir_err])
+		return
+	var tmp_path := final_path + ".tmp"
+	if FileAccess.file_exists(tmp_path):
+		DirAccess.remove_absolute(tmp_path)
+	if not bool(wolf.save_to(tmp_path)):
+		if FileAccess.file_exists(tmp_path):
+			DirAccess.remove_absolute(tmp_path)
+		push_warning("bg_resume: save_to failed")
+		return
+	var bytes := FileAccess.get_file_as_bytes(tmp_path)
+	if bytes.is_empty() or not bool(wolf.validate_save_bytes(bytes)):
+		if FileAccess.file_exists(tmp_path):
+			DirAccess.remove_absolute(tmp_path)
+		push_warning("bg_resume: saved snapshot failed validation")
+		return
+	if _replace_file_atomic(tmp_path, final_path) != OK:
+		if FileAccess.file_exists(tmp_path):
+			DirAccess.remove_absolute(tmp_path)
+		push_warning("bg_resume: atomic replace failed")
+		return
+	_record_flight("save", "bg_resume")
+
+
+func _delete_bg_resume_snapshot() -> void:
+	var final_path := _bg_resume_path()
+	if final_path.is_empty():
+		return
+	var tmp_path := final_path + ".tmp"
+	if FileAccess.file_exists(tmp_path):
+		DirAccess.remove_absolute(tmp_path)
+	if FileAccess.file_exists(final_path):
+		DirAccess.remove_absolute(final_path)
+
+
+func _maybe_offer_bg_resume_on_title() -> void:
+	if _bg_resume_checked:
+		return
+	_bg_resume_checked = true
+	if wolf == null or not _modal_kind.is_empty():
+		return
+	var final_path := _bg_resume_path()
+	if final_path.is_empty() or not FileAccess.file_exists(final_path):
+		return
+	var bytes := FileAccess.get_file_as_bytes(final_path)
+	if bytes.is_empty() or not bool(wolf.validate_save_bytes(bytes)):
+		_delete_bg_resume_snapshot()
+		return
+	_ensure_modal_layer()
+	_modal_kind = "bg_resume"
+	_modal_actions = ["resume", "title"]
+	_modal_slot = {"path": final_path}
+	_modal_click = Vector2i(-1, -1)
+	_modal_layer.error_mode = false
+	_modal_layer.title = "恢复上次进度"
+	_modal_layer.body = "检测到上次在后台意外中断，是否从中断处继续？"
+	_modal_layer.body_multiline = true
+	_modal_layer.labels = ["继续上次进度", "回到标题"]
+	_modal_layer.focus_index = 0
+	_modal_layer.open = true
+	_modal_layer.queue_redraw()
+	_reset_modal_input()
+	print("ui: background resume modal opened")
+
+
+func _wake_idle_throttle() -> void:
+	_idle_throttle_frames = 0
+	_idle_throttle_active = false
+	if OS.low_processor_usage_mode:
+		OS.low_processor_usage_mode = false
+
+
+func _update_idle_throttle(frame_dict: Dictionary) -> void:
+	var bgm_tween_active := bgm_tween != null and bgm_tween.is_valid()
+	var bgs_tween_active := bgs_tween != null and bgs_tween.is_valid()
+	var right_stick_active := _joypad_right_axis.length() > 0.18
+	var can_throttle := (
+		capture_path.is_empty()
+		and not auto_new_game
+		and not _app_audio_paused
+		and bool(frame_dict.get("can_idle_throttle", false))
+		and held_keys.is_empty()
+		and _joypad_raw.is_empty()
+		and not _joy_rt_skip_held
+		and not _any_joy_trigger_pressed()
+		and not right_stick_active
+		and _touch_points.is_empty()
+		and mouse_down == 0
+		and mouse_latch == 0
+		and wheel_notches == 0
+		and _pending_click.x < 0
+		and _modal_kind.is_empty()
+		and not _frontend_overlay_open()
+		and not _auto_mode
+		and not _skip_mode
+		and not _hold_skip_active
+		and not bgm_tween_active
+		and not bgs_tween_active
+	)
+	if not can_throttle:
+		_wake_idle_throttle()
+		return
+	_idle_throttle_frames += 1
+	if _idle_throttle_frames >= IDLE_THROTTLE_ENTER_FRAMES:
+		_idle_throttle_active = true
+		if DisplayServer.get_name() != "headless":
+			OS.low_processor_usage_mode_sleep_usec = IDLE_THROTTLE_SLEEP_USEC
+			if not OS.low_processor_usage_mode:
+				OS.low_processor_usage_mode = true
+
+
+func _record_flight(event_name: String, detail := "") -> void:
+	if _flight_recorder != null:
+		_flight_recorder.call("record", event_name, detail, true)
+
+
+func _mark_flight_clean_exit(detail := "graceful") -> void:
+	if _flight_recorder != null:
+		_flight_recorder.call("mark_clean_exit", detail)
 
 
 func _update_mouse_cursor(sprites: Array) -> void:
@@ -4057,6 +4604,11 @@ func _process(delta: float) -> void:
 		_quick_settings.call("tick", delta)
 	if _touch_feedback != null:
 		_touch_feedback.call("tick", delta)
+	if _gamepad_cursor != null:
+		if not _modal_kind.is_empty() or _frontend_overlay_open() or _hide_ui:
+			_gamepad_cursor.call("hide_cursor")
+		else:
+			_gamepad_cursor.call("step", delta)
 	_update_hold_skip(delta)
 	if _show_window_info:
 		_info_title_elapsed += delta
@@ -4447,22 +4999,94 @@ func _pause_audio_for_background() -> void:
 	if _app_audio_paused:
 		return
 	_app_audio_paused = true
-	if bgm_player != null:
-		bgm_player.stream_paused = true
-	if bgs_player != null:
-		bgs_player.stream_paused = true
+	if AudioServer.get_bus_count() > 0 and not AudioServer.is_bus_mute(0):
+		AudioServer.set_bus_mute(0, true)
+		_bg_master_muted_by_pause = true
+	if bgm_tween != null and bgm_tween.is_valid():
+		bgm_tween.kill()
+		bgm_tween = null
+		if not bgm_file.is_empty() and bgm_player != null:
+			bgm_player.volume_db = _gain_to_db(bgm_track_vol * master_bgm_vol)
+	if bgs_tween != null and bgs_tween.is_valid():
+		bgs_tween.kill()
+		bgs_tween = null
+		if not bgs_file.is_empty() and bgs_player != null:
+			bgs_player.volume_db = _gain_to_db(bgs_track_vol * master_bgm_vol)
+	if OS.has_feature("ios"):
+		_bg_released_bgm = _snapshot_and_release_player(bgm_player, bgm_file)
+		_bg_released_bgs = _snapshot_and_release_player(bgs_player, bgs_file)
+		for se_player in se_players:
+			if se_player != null:
+				se_player.stop()
+				se_player.stream = null
+	else:
+		if bgm_player != null:
+			bgm_player.stream_paused = true
+		if bgs_player != null:
+			bgs_player.stream_paused = true
 
 
-## Resumes only a pause this front-end installed. `stream_paused` keeps the
-## playback position, so this never restarts a track from 0 s.
+func _snapshot_and_release_player(player: AudioStreamPlayer, file: String) -> Dictionary:
+	if player == null:
+		return {}
+	var snapshot: Dictionary = {}
+	if player.playing and player.stream != null and not file.is_empty():
+		snapshot = {
+			"file": file,
+			"pos": maxf(0.0, player.get_playback_position()),
+			"volume_db": player.volume_db,
+			"pitch_scale": player.pitch_scale,
+			"was_playing": true,
+		}
+	player.stream_paused = false
+	player.stop()
+	player.stream = null
+	return snapshot
+
+
+## Resumes only a pause this front-end installed, reloading iOS-released tracks.
 func _resume_audio_after_background() -> void:
 	if not _app_audio_paused:
 		return
 	_app_audio_paused = false
-	if bgm_player != null:
+	if not _bg_released_bgm.is_empty():
+		_restore_released_player(bgm_player, _bg_released_bgm)
+		_bg_released_bgm.clear()
+	elif bgm_player != null:
 		bgm_player.stream_paused = false
-	if bgs_player != null:
+	if not _bg_released_bgs.is_empty():
+		_restore_released_player(bgs_player, _bg_released_bgs)
+		_bg_released_bgs.clear()
+	elif bgs_player != null:
 		bgs_player.stream_paused = false
+	if _bg_master_muted_by_pause:
+		if AudioServer.get_bus_count() > 0:
+			AudioServer.set_bus_mute(0, false)
+		_bg_master_muted_by_pause = false
+
+
+func _restore_released_player(player: AudioStreamPlayer, snapshot: Dictionary) -> void:
+	if player == null or not bool(snapshot.get("was_playing", false)):
+		return
+	var file := str(snapshot.get("file", ""))
+	if file.is_empty():
+		return
+	var stream := _load_audio(file)
+	if stream == null:
+		return
+	_mark_bgm_loop(stream)
+	player.stream = stream
+	player.volume_db = float(snapshot.get("volume_db", 0.0))
+	player.pitch_scale = float(snapshot.get("pitch_scale", 1.0))
+	player.stream_paused = false
+	var saved_pos := maxf(0.0, float(snapshot.get("pos", 0.0)))
+	var length := stream.get_length()
+	var resume_pos := saved_pos
+	if length > 0.0:
+		resume_pos = fposmod(saved_pos, length)
+		if resume_pos >= length - 0.05:
+			resume_pos = 0.0
+	player.play(resume_pos)
 
 
 func _apply_sounds(sounds: Array) -> void:
@@ -5470,7 +6094,7 @@ func _raw_key_codes() -> PackedInt32Array:
 		var wolf_code := int(code)
 		if wolf_code >= 0 and not codes.has(wolf_code):
 			codes.append(wolf_code)
-	if (_skip_mode or _hold_skip_active) and not codes.has(WOLF_KEY_CTRL):
+	if (_skip_mode or _hold_skip_active or _joy_rt_skip_held) and not codes.has(WOLF_KEY_CTRL):
 		codes.append(WOLF_KEY_CTRL)
 	return codes
 

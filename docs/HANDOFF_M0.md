@@ -261,7 +261,39 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-11）
+### 11.1 当前状态（2026-12-13）
+
+* **2026-12-13 全平台适配 P0/P1/P2（T1–T7）落地（未重打包/未发布）**：
+  按工单 `docs/plans/work_order_cross_platform_adaptations_p0_p1.md` 完成全部
+  7 项改造，严格守住 `orientation=4`、`use_gradle_build=false`、
+  `mouse_consumed_bits` 与桌面选项行高 `27.0 px` 红线：
+  - **T1**：`choice.rs`/`game.rs`/`wolf-gdext` 新增触控选项行高 `36.0 px`、
+    打开期 `choice_touch_layout` 锁定与底部消息框避让（标题图片菜单不变）。
+  - **T2**：`GameView.gd` 后台音频切入静音防爆音，iOS 彻底 `stop()` 并置
+    `stream = null`（含 SE）、恢复时重载并 `fposmod` 断点续播；非 iOS 保持
+    `stream_paused`。
+  - **T3**：`GameView.gd` 后台写入原子保活快照 `<save_dir>/_bg_resume.sav`
+    （不进入存读档槽位），正常退出/回标题清理，冷启动验真并弹出极简单色
+    恢复确认框。
+  - **T4**：`Game::can_idle_throttle()` 经 `wolf-gdext` `frame()` 暴露，
+    `GameView.gd` 连续 20 帧静止进入 `low_processor_usage_mode`（33ms），
+    任意输入零延迟唤醒并在 `_exit_tree()` 复位。
+  - **T5**：新增 `godot/scripts/GamepadCursorOverlay.gd`（黑白双描边虚拟右摇杆
+    光标，不调用 `Input.warp_mouse()`，左键点击走 `mouse_latch |= 1`），并在
+    `GameView.gd` 补齐安卓 B/返回 100ms 去重、蓝牙扳机自适应滞回与 60s 手柄
+    防息屏。
+  - **T6**：`GameView.gd` 增加 15s 孤儿触点清理与桌面窗口 16:9 可用区钳制
+    （不放大用户缩小窗口、离屏复位主屏）；`game.rs` 触控下 `12004`/`12005`
+    翻页箭头热区对称外扩至 `>= 44×64`。
+  - **T7**：新增 `godot/scripts/CrashFlightRecorder.gd`（32 条 / `<= 8 KiB`
+    环形黑匣子、异常退出备份 `last_crash_flight.log`、路径隐私脱敏），并接入
+    `GameView.gd` 生命周期埋点。
+  验证：`cargo clippy --workspace --all-targets -- -D warnings` 0 warning；
+  `wolf-game --lib` 395/395 通过（含 T1/T4/T6 6 项新增单测）；`build-godot.sh`
+  与 `smoke-godot.sh` 全绿（22 项检查 + `pictures=4 sprites=4`）；无头探针验证
+  光标/黑匣子/窗口钳制 `failures=0`；`wolf-cli verify` PASS 64 / 1 SKIP；
+  `release_audit --repo-scan` `leaks=0`。0.1.4 三端旧包尚未重打；未创建 tag /
+  Release 或上传资产。
 
 * **2026-12-11 0.1.4 三端打包与空间清理（未发布）**：
   版本提升到 `0.1.4`（Cargo / export 预设 / `APP_VERSION_FALLBACK` 同步，

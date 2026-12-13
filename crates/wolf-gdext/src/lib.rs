@@ -701,15 +701,20 @@ impl WolfGame {
         // picture slots and `picture_quads` cannot reproduce them.
         // The option list is borrowed in place below; cloning it here only to pass it to
         // `overlay_at_sized` and again for the packet was two allocations per frame.
-        let choice_data = game
-            .choices
-            .as_ref()
-            .map(|_| (game.choice_cursor(), game.choice_anchor(), game.font_px()));
+        let choice_data = game.choices.as_ref().map(|_| {
+            (
+                game.choice_cursor(),
+                game.choice_anchor(),
+                game.font_px(),
+                game.choice_touch_layout(),
+                game.choice_bottom_limit_y(),
+            )
+        });
         let mut choice_texts: Vec<TextQuad> = Vec::new();
-        if let Some((cursor, (x, y), font_px)) = choice_data {
+        if let Some((cursor, (x, y), font_px, touch, bottom_limit_y)) = choice_data {
             let choices = game.choices.as_ref().expect("choice_data implies choices");
             let options = &choices.options;
-            if let Some((panel, rows)) = wolf_game::choice::overlay_at_sized(
+            if let Some((panel, rows)) = wolf_game::choice::overlay_at_sized_touch(
                 atlas,
                 &mut game.assets,
                 options,
@@ -717,6 +722,8 @@ impl WolfGame {
                 x,
                 y,
                 font_px,
+                touch,
+                bottom_limit_y,
             ) {
                 for quad in panel {
                     let mut sprite = sprite_dict(&quad, atlas.size());
@@ -861,6 +868,7 @@ impl WolfGame {
         packet.set("transition_active", game.screen_transition.is_active());
         packet.set("pictures", outcome.pictures as i64);
         packet.set("idle", outcome.idle);
+        packet.set("can_idle_throttle", game.can_idle_throttle());
         // The daily auto-save finished; the front-end may show a short banner.
         packet.set("auto_saved", game.auto_saved_banner());
         // A queued 220 load failed to parse. The front-end may offer the sibling
