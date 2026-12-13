@@ -722,9 +722,18 @@ mod tests {
 
         let mut atlas = Atlas::new();
         let mut assets = Assets::new("no-such-root");
-        let (_, texts) =
-            overlay_at_sized_touch(&mut atlas, &mut assets, &opts4, 0, 0, 0, TEXT_PX, true, None)
-                .expect("touch overlay");
+        let (_, texts) = overlay_at_sized_touch(
+            &mut atlas,
+            &mut assets,
+            &opts4,
+            0,
+            0,
+            0,
+            TEXT_PX,
+            true,
+            None,
+        )
+        .expect("touch overlay");
         assert_eq!(texts[0].rect[1], touch4.lines[0][1] + (36.0 - 20.0) / 2.0);
     }
 
@@ -749,11 +758,7 @@ mod tests {
 
     #[test]
     fn title_image_menu_ignores_touch_pitch() {
-        let title = vec![
-            "menu1".to_owned(),
-            "menu2".to_owned(),
-            "menu3".to_owned(),
-        ];
+        let title = vec!["menu1".to_owned(), "menu2".to_owned(), "menu3".to_owned()];
         let desktop = layout_at_sized_touch(&title, 1, 512, 1000, TEXT_PX, false, None).unwrap();
         let touch =
             layout_at_sized_touch(&title, 1, 512, 1000, TEXT_PX, true, Some(430.0)).unwrap();
