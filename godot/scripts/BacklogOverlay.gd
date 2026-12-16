@@ -131,14 +131,7 @@ func open(lines: Array) -> void:
 	_measure_entries()
 	_open = true
 	visible = true
-	_dragging = false
-	_velocity = 0.0
-	_bottom_notches = 0
-	_hover_close = false
-	_touch_points.clear()
-	_touch_starts.clear()
-	_touch_max_fingers = 0
-	_touch_max_move = 0.0
+	reset_input()
 	_scroll = max_scroll()
 	_scroll_target = _scroll
 	_sync_scroll()
@@ -150,13 +143,23 @@ func close() -> void:
 		return
 	_open = false
 	visible = false
+	reset_input()
+
+
+func reset_input() -> void:
 	_dragging = false
+	_drag_last_y = 0.0
+	_drag_last_usec = 0
 	_velocity = 0.0
 	_hover_close = false
+	_bottom_notches = 0
 	_touch_points.clear()
 	_touch_starts.clear()
 	_touch_max_fingers = 0
 	_touch_max_move = 0.0
+	_touch_last_usec = 0
+	if _open:
+		queue_redraw()
 
 
 func is_open() -> bool:

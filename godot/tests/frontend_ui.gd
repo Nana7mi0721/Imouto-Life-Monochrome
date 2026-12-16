@@ -18,6 +18,17 @@ const GamepadCursorScript := preload("res://scripts/GamepadCursorOverlay.gd")
 
 class TranscriptSource:
 	var lines: Array[String] = []
+	var rev := -1
+
+	func transcript() -> Array:
+		return lines.duplicate()
+
+	func transcript_revision() -> int:
+		return rev if rev >= 0 else 0
+
+
+class TranscriptLegacySource:
+	var lines: Array[String] = []
 
 	func transcript() -> Array:
 		return lines.duplicate()
@@ -108,6 +119,7 @@ func _init() -> void:
 	_check_hidden_sprite_filter()
 	_check_overlay_close_zero_bleed_and_modal_click()
 	_check_safe_insets_and_toast()
+	_check_overlay_reset_input()
 	print("frontend_ui: failures=", _failures)
 	quit(0 if _failures == 0 else 1)
 
@@ -284,7 +296,7 @@ func _check_touch_feedback() -> void:
 
 func _check_backlog_mirror() -> void:
 	var view: Control = GameViewScript.new()
-	var source := TranscriptSource.new()
+	var source := TranscriptLegacySource.new()
 	view.set("wolf", source)
 	source.lines = ["第一句", "……"]
 	view.call("_refresh_backlog_mirror")
@@ -305,7 +317,7 @@ func _check_backlog_mirror() -> void:
 	_expect(mirror.size() == 5, "the resumed transcript keeps appending")
 
 	var rolling: Control = GameViewScript.new()
-	var rolling_source := TranscriptSource.new()
+	var rolling_source := TranscriptLegacySource.new()
 	rolling.set("wolf", rolling_source)
 	for index in range(200):
 		rolling_source.lines.append("line %d" % index)
@@ -319,6 +331,23 @@ func _check_backlog_mirror() -> void:
 	_expect(str(rolling_mirror[0]) == "line 1", "rolling transcript drops only the oldest line")
 	rolling.free()
 	view.free()
+
+	# R2-15: ["……"] (rev 1) -> [] (rev 2) -> ["……"] (rev 3) must retain both lines.
+	var r2_view: Control = GameViewScript.new()
+	var rev_source := TranscriptSource.new()
+	r2_view.set("wolf", rev_source)
+	rev_source.lines = ["……"]
+	rev_source.rev = 1
+	r2_view.call("_refresh_backlog_mirror")
+	rev_source.lines = []
+	rev_source.rev = 2
+	r2_view.call("_refresh_backlog_mirror")
+	rev_source.lines = ["……"]
+	rev_source.rev = 3
+	r2_view.call("_refresh_backlog_mirror")
+	var r2_mirror: Array = r2_view.get("_backlog_mirror")
+	_expect(r2_mirror.size() == 2 and str(r2_mirror[0]) == "……" and str(r2_mirror[1]) == "……", "backlog mirror resets overlap baseline across empty transcript revision")
+	r2_view.free()
 
 
 func _check_hide_ui_release_guard() -> void:
@@ -517,6 +546,45 @@ func _check_safe_insets_and_toast() -> void:
 	var modal_canvas = view.get("_modal_canvas_layer")
 	if modal_canvas != null:
 		modal_canvas.free()
+	view.free()
+
+
+func _check_overlay_reset_input() -> void:
+	var view := HeadlessGameView.new()
+	var backlog = BacklogOverlayScript.new()
+	backlog.call("setup", null, null)
+	var panel = QuickSettingsScript.new()
+	panel.call("setup", null, null, true)
+	var dock = QuickDockScript.new()
+	dock.call("setup", null, null, true)
+	view.set("_backlog", backlog)
+	view.set("_quick_settings", panel)
+	view.set("_quick_dock", dock)
+
+	# Simulate Backlog LMB drag then FOCUS_OUT.
+	backlog.call("open", ["line 1", "line 2"])
+	var lmb_down := InputEventMouseButton.new()
+	lmb_down.button_index = MOUSE_BUTTON_LEFT
+	lmb_down.pressed = true
+	lmb_down.position = Vector2(400.0, 200.0)
+	backlog.call("handle_event", lmb_down, Vector2(400.0, 200.0))
+	view._notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	_expect(backlog.has_method("reset_input"), "BacklogOverlay implements reset_input()")
+	_expect(not bool(backlog.get("_dragging")), "FOCUS_OUT clears Backlog drag state via reset_input()")
+	_expect((backlog.get("_touch_points") as Dictionary).is_empty(), "FOCUS_OUT clears Backlog touch points")
+
+	# Simulate QuickSettings touch 0 then APPLICATION_PAUSED.
+	panel.call("open")
+	panel.call("handle_event", _touch(Vector2(420.0, 260.0), true, 0), Vector2(420.0, 260.0))
+	view._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_expect(panel.has_method("reset_input"), "QuickSettingsPanel implements reset_input()")
+	_expect((panel.get("_touch_points") as Dictionary).is_empty(), "APPLICATION_PAUSED clears QuickSettings touch points via reset_input()")
+	_expect(not bool(panel.get("_touch_active")), "APPLICATION_PAUSED clears QuickSettings _touch_active")
+	_expect(dock.has_method("reset_input"), "QuickDock implements reset_input()")
+
+	dock.free()
+	panel.free()
+	backlog.free()
 	view.free()
 
 

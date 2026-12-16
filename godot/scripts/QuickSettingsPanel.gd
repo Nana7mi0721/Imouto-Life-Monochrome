@@ -74,10 +74,7 @@ func setup(bold: Font, regular: Font, is_mobile: bool) -> void:
 func open() -> void:
 	_open = true
 	_focus = 0
-	_hover_row = -1
-	_hover_segment = -1
-	_hover_close = false
-	_reset_touch()
+	reset_input()
 	visible = true
 	queue_redraw()
 
@@ -85,9 +82,17 @@ func open() -> void:
 func close() -> void:
 	_open = false
 	visible = false
-	_hover_close = false
-	_reset_touch()
+	reset_input()
 	queue_redraw()
+
+
+func reset_input() -> void:
+	_reset_touch()
+	_hover_row = -1
+	_hover_segment = -1
+	_hover_close = false
+	if _open:
+		queue_redraw()
 
 
 func is_open() -> bool:

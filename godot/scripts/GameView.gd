@@ -114,6 +114,7 @@ const TOUCH_WHEEL_STEP_PX := 48.0
 const TOUCH_TAP_MAX_MOVE := 24.0
 const TOUCH_TWO_FINGER_MAX_MOVE := 36.0
 const TOUCH_HOLD_SKIP_SECONDS := 0.38
+const HOLD_SKIP_NO_MSG_GRACE_FRAMES := 45
 const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
@@ -587,6 +588,7 @@ var save_dir_override := ""
 ## touches files; the main thread polls it from `_process` so the window keeps
 ## painting the status panel and never blocks for the ~113 MB copy.
 var _android_stage_thread: Thread
+var _android_stage_cancel := false
 var _android_stage_started_usec := 0
 var _android_stage_last_update_usec := 0
 ## Startup timing survives the asynchronous Android branch so `ready_ms` still
@@ -702,6 +704,7 @@ var _quick_settings_was_open := false
 var _auto_mode := false
 var _skip_mode := false
 var _hold_skip_active := false
+var _hold_skip_no_msg_frames := 0
 var _touch_hold_started_usec := 0
 var _touch_hold_fired := false
 var _hide_ui := false
@@ -1262,6 +1265,8 @@ func _refresh_backlog_mirror(force: bool = false) -> void:
 	if has_revision:
 		_backlog_revision_cache = current_revision
 	if lines.is_empty():
+		_backlog_last_count = 0
+		_backlog_last_transcript.clear()
 		return
 	var text_lines: Array[String] = []
 	for line in lines:
@@ -1658,6 +1663,10 @@ func _update_hold_skip(_delta: float) -> void:
 	if not _is_mobile_touch() or wolf == null:
 		return
 	if _hold_skip_active:
+		if _wolf_message_active():
+			_hold_skip_no_msg_frames = 0
+		else:
+			_hold_skip_no_msg_frames += 1
 		if (
 			_touch_points.size() != 1
 			or _touch_max_move >= TOUCH_TAP_MAX_MOVE
@@ -1667,7 +1676,7 @@ func _update_hold_skip(_delta: float) -> void:
 			or _wolf_save_ui_active()
 			or _wolf_in_submenu()
 			or _wolf_choices_active()
-			or not _wolf_message_active()
+			or _hold_skip_no_msg_frames >= HOLD_SKIP_NO_MSG_GRACE_FRAMES
 		):
 			_stop_hold_skip()
 			return
@@ -1694,6 +1703,7 @@ func _update_hold_skip(_delta: float) -> void:
 	if elapsed < TOUCH_HOLD_SKIP_SECONDS:
 		return
 	_hold_skip_active = true
+	_hold_skip_no_msg_frames = 0
 	_touch_hold_fired = true
 	if _touch_feedback != null:
 		_touch_feedback.call("set_skip_badge", true)
@@ -1702,7 +1712,7 @@ func _update_hold_skip(_delta: float) -> void:
 
 func _stop_hold_skip() -> void:
 	_hold_skip_active = false
-	_touch_hold_fired = false
+	_hold_skip_no_msg_frames = 0
 	_touch_hold_started_usec = 0
 	if _touch_feedback != null:
 		_touch_feedback.call("set_skip_badge", false)
@@ -1885,6 +1895,10 @@ func _quit_from_startup_error() -> void:
 		tree.quit()
 
 
+func _pointer_mouse_pos() -> Vector2:
+	return get_local_mouse_position()
+
+
 func _physics_process(_delta: float) -> void:
 	_note_inner_frame()
 	_prune_orphan_touches()
@@ -1893,7 +1907,7 @@ func _physics_process(_delta: float) -> void:
 	if wolf == null:
 		return
 	var frame_started := Time.get_ticks_usec()
-	var mouse := get_local_mouse_position()
+	var mouse := _pointer_mouse_pos()
 	var mouse_pos := Vector2i(int(mouse.x), int(mouse.y))
 	if _is_mobile_touch() and _touch_last_pos.x >= 0 and _touch_last_pos.y >= 0:
 		mouse_pos = _touch_last_pos
@@ -2101,6 +2115,11 @@ func _input(event: InputEvent) -> void:
 		or (event is InputEventJoypadMotion and absf((event as InputEventJoypadMotion).axis_value) >= 0.15)
 	):
 		_wake_idle_throttle()
+	if (
+		(event is InputEventMouseMotion or event is InputEventMouseButton)
+		and event.device != InputEvent.DEVICE_ID_EMULATION
+	):
+		_touch_last_pos = Vector2i(-1, -1)
 	if _gamepad_cursor != null:
 		if event is InputEventMouseMotion:
 			var gp_motion := event as InputEventMouseMotion
@@ -2943,6 +2962,9 @@ func _reset_modal_input() -> void:
 	held_order.clear()
 	_reset_joy_motion_state()
 	_reset_touch_gesture()
+	for overlay in [_backlog, _quick_settings, _quick_dock]:
+		if overlay != null and overlay.has_method("reset_input"):
+			overlay.call("reset_input")
 
 
 func _clear_held_input() -> void:
@@ -2956,6 +2978,9 @@ func _clear_held_input() -> void:
 	_modal_release_guard = false
 	_reset_joy_motion_state()
 	_reset_touch_gesture()
+	for overlay in [_backlog, _quick_settings, _quick_dock]:
+		if overlay != null and overlay.has_method("reset_input"):
+			overlay.call("reset_input")
 
 
 func _quit_app() -> void:
@@ -4789,7 +4814,6 @@ func _leave_fullscreen() -> void:
 	var rect: Rect2i = restore["rect"]
 	DisplayServer.window_set_size(rect.size)
 	if bool(restore["has_position"]):
-		_window_scale = _window_scale_for_size(rect.size)
 		DisplayServer.window_set_position(rect.position)
 	else:
 		_center_window(rect.size)
@@ -5771,6 +5795,7 @@ func _explicit_data_root_arg() -> String:
 func _begin_android_storage_staging() -> void:
 	if _android_stage_thread != null:
 		return
+	_android_stage_cancel = false
 	_android_stage_started_usec = Time.get_ticks_usec()
 	_android_stage_last_update_usec = 0
 	_show_android_storage_status()
@@ -5884,6 +5909,7 @@ func _poll_android_storage_staging() -> bool:
 ## `Thread` objects must be joined before their script/object can be destroyed.
 ## A live worker cannot be safely killed, so exit waits for its current file.
 func _join_android_stage_thread() -> void:
+	_android_stage_cancel = true
 	if _android_stage_thread == null:
 		return
 	var thread := _android_stage_thread
@@ -6022,6 +6048,13 @@ func _prepare_android_storage(
 	var copied := 0
 	var blob_suffix := str(manifest.get("blob_suffix", ""))
 	for rel in manifest_rels:
+		if _android_stage_cancel:
+			return {
+				"ok": false,
+				"cancelled": true,
+				"reason": "已取消 Android 资源准备。",
+				"path": src_dir,
+			}
 		var src_path := src_dir.path_join(rel + blob_suffix)
 		var dst_path := data_dir.path_join(rel)
 		if rel.to_lower() == "save/system.sav":
@@ -6207,6 +6240,11 @@ func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
 		return ERR_FILE_CANT_WRITE
 	var total := src.get_length()
 	while src.get_position() < total:
+		if _android_stage_cancel:
+			src.close()
+			dst.close()
+			DirAccess.remove_absolute(tmp_path)
+			return ERR_SKIP
 		var remaining := total - src.get_position()
 		var chunk_len := mini(ANDROID_STAGING_CHUNK_BYTES, remaining)
 		var buf := src.get_buffer(chunk_len)

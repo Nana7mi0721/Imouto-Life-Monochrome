@@ -78,6 +78,7 @@ func _init() -> void:
 	_test_android_storage_staging()
 	_test_android_trigger_half_rest_and_reset_preserves_elevated()
 	_test_b_button_dedupe_from_backlog_and_hide_ui()
+	_test_real_mouse_clears_touch_last_pos()
 
 	print("android_touch: failures=", failures)
 	quit(0 if failures == 0 else 1)
@@ -502,6 +503,100 @@ func _test_b_button_dedupe_from_backlog_and_hide_ui() -> void:
 	_check(probe._modal_kind == "quit_app", "GO_BACK >100ms after B-press opens quit_app at title")
 
 	backlog.free()
+	probe.free()
+
+
+class _MousePosMockWolf:
+	var last_mouse_pos := Vector2i(-1, -1)
+
+	func set_wheel(_notches: int) -> void:
+		pass
+
+	func set_input(_key_bits: int, _raw_keys: PackedInt32Array, mouse_pos: Vector2i, _buttons: int) -> void:
+		last_mouse_pos = mouse_pos
+
+	func frame() -> Dictionary:
+		return {}
+
+	func atlas_len() -> int:
+		return 0
+
+	func atlas_size() -> Vector2i:
+		return Vector2i.ZERO
+
+	func key_config_revision() -> int:
+		return 0
+
+	func key_config() -> Array:
+		return []
+
+	func at_title() -> bool:
+		return false
+
+	func save_ui_active() -> bool:
+		return false
+
+	func in_submenu() -> bool:
+		return false
+
+	func choices_active() -> bool:
+		return false
+
+	func message_active() -> bool:
+		return false
+
+	func transcript() -> Array:
+		return []
+
+	func transcript_revision() -> int:
+		return 0
+
+
+class _MousePosProbe extends _TouchProbe:
+	var fake_local_mouse := Vector2(500.0, 350.0)
+
+	func _ready() -> void:
+		pass
+
+	func _pointer_mouse_pos() -> Vector2:
+		return fake_local_mouse
+
+
+func _test_real_mouse_clears_touch_last_pos() -> void:
+	var probe := _MousePosProbe.new()
+	probe.set_process(false)
+	probe.set_physics_process(false)
+	root.add_child(probe)
+	probe.force_touch_mode = true
+	var mock_wolf := _MousePosMockWolf.new()
+	probe.wolf = mock_wolf
+	probe.call("_ensure_modal_layer")
+
+	# Touch tap sets _touch_last_pos = (100, 100).
+	probe._input(_touch(0, true, Vector2(100.0, 100.0)))
+	probe._input(_touch(0, false, Vector2(100.0, 100.0)))
+	_check(probe._touch_last_pos == Vector2i(100, 100), "tap records _touch_last_pos (100, 100)")
+
+	# Emulated mouse motion from touch must NOT clear _touch_last_pos.
+	var emulated_motion := InputEventMouseMotion.new()
+	emulated_motion.device = InputEvent.DEVICE_ID_EMULATION
+	emulated_motion.position = Vector2(500.0, 350.0)
+	probe._input(emulated_motion)
+	_check(probe._touch_last_pos == Vector2i(100, 100), "emulated mouse motion preserves _touch_last_pos")
+
+	# Real mouse motion clears _touch_last_pos so physics tick uses actual cursor position.
+	var real_motion := InputEventMouseMotion.new()
+	real_motion.device = 0
+	real_motion.position = Vector2(500.0, 350.0)
+	probe._input(real_motion)
+	_check(probe._touch_last_pos == Vector2i(-1, -1), "real mouse motion clears _touch_last_pos")
+
+	# Physics tick now uses actual pointer pos (500, 350) instead of stale _touch_last_pos (100, 100).
+	probe.mouse_latch = 0
+	probe._physics_process(0.016)
+	_check(mock_wolf.last_mouse_pos == Vector2i(500, 350), "runtime receives real mouse pos (500, 350) after touch")
+
+	root.remove_child(probe)
 	probe.free()
 
 

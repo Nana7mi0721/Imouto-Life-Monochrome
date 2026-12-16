@@ -104,8 +104,7 @@ func set_runtime_available(available: bool) -> void:
 	_runtime_available = available
 	if not available:
 		_expanded = false
-		_hover = -1
-		_touch_index = -1
+		reset_input()
 	visible = mobile and (available or _expanded)
 	queue_redraw()
 
@@ -115,12 +114,18 @@ func is_expanded() -> bool:
 
 
 func collapse() -> void:
-	_touch_index = -1
+	reset_input()
 	if not _expanded:
 		return
 	_expanded = false
-	_hover = -1
 	queue_redraw()
+
+
+func reset_input() -> void:
+	_hover = -1
+	_touch_index = -1
+	if mobile and _expanded:
+		queue_redraw()
 
 
 func tick(delta: float) -> void:

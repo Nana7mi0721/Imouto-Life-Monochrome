@@ -152,17 +152,53 @@ func _test_hold_skip_long_hold_and_choice_stop() -> void:
 		probe.free()
 		return
 
-	# Choices appearing must immediately stop hold-skip.
+	# R2-06 + C-01 (c): 2-frame message gap during hold-skip keeps hold-skip active.
+	probe.fake_choices_active = false
+	probe.fake_message_active = false
+	probe._update_hold_skip(0.016)
+	probe._update_hold_skip(0.016)
+	if not probe._hold_skip_active:
+		_fail("hold-skip dropped out during brief 2-frame message gap")
+		probe.free()
+		return
+	probe.fake_message_active = true
+	probe._update_hold_skip(0.016)
+
+	# R2-06 (a): Choices appearing stops hold-skip, and lifting finger afterwards emits mouse_latch == 0.
 	probe.fake_choices_active = true
+	probe.mouse_latch = 0
 	probe._update_hold_skip(0.016)
 	if probe._hold_skip_active:
 		_fail("hold-skip did not auto-stop when choices became active")
 		probe.free()
 		return
+	probe._input(_touch_idx(0, center, false))
+	if probe.mouse_latch != 0:
+		_fail("lifting finger after choice-stopped hold-skip leaked mouse_latch=%d" % probe.mouse_latch)
+		probe.free()
+		return
+
+	# R2-06 (b): Hold-skip active + second finger down -> both lift -> mouse_latch == 0.
+	probe.fake_choices_active = false
+	probe.mouse_latch = 0
+	probe._input(_touch_idx(0, center, true))
+	probe._touch_hold_started_usec = Time.get_ticks_usec() - 500000
+	probe._update_hold_skip(0.016)
+	if not probe._hold_skip_active:
+		_fail("hold-skip did not re-engage before two-finger test")
+		probe.free()
+		return
+	probe._input(_touch_idx(1, Vector2(600.0, 288.0), true))
+	probe._update_hold_skip(0.016)
+	probe._input(_touch_idx(0, center, false))
+	probe._input(_touch_idx(1, Vector2(600.0, 288.0), false))
+	if probe.mouse_latch != 0:
+		_fail("two-finger release after hold-skip leaked mouse_latch=%d" % probe.mouse_latch)
+		probe.free()
+		return
 
 	# Selective orphan pruning: timed-out finger 1 is erased without dropping active finger 0.
 	probe.fake_choices_active = false
-	probe._input(_touch_idx(0, center, false))
 	probe._input(_touch_idx(0, center, true))
 	probe._input(_touch_idx(1, Vector2(600.0, 288.0), true))
 	probe._touch_last_msec[0] = Time.get_ticks_msec()

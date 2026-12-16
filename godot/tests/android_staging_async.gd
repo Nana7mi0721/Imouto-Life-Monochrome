@@ -24,6 +24,7 @@ func _init() -> void:
 	_test_sync_cleanup_and_path_validation()
 	_test_async_startup_defers_runtime_open()
 	_test_media_pack_stays_in_apk()
+	_test_staging_cancel_cleans_tmp_and_skips_version()
 	print("android_staging_async: failures=", failures)
 	quit(0 if failures == 0 else 1)
 
@@ -223,6 +224,65 @@ func _test_media_pack_stays_in_apk() -> void:
 
 	probe.free()
 	_remove_dir_recursive(sandbox)
+
+
+func _test_staging_cancel_cleans_tmp_and_skips_version() -> void:
+	var sandbox := _sandbox("android_staging_cancel")
+	var src := sandbox.path_join("src")
+	var dest := sandbox.path_join("dest")
+	var big_bytes := PackedByteArray()
+	big_bytes.resize(1500 * 1024)
+	big_bytes.fill(0x41)
+	DirAccess.make_dir_recursive_absolute(src.path_join("BasicData"))
+	DirAccess.make_dir_recursive_absolute(src.path_join("Save"))
+	var bf := FileAccess.open(src.path_join("media.pak"), FileAccess.WRITE)
+	if bf != null:
+		bf.store_buffer(big_bytes)
+		bf.close()
+	_write_text(src.path_join("BasicData/Game.dat"), "GAME_DAT_V1")
+	_write_text(src.path_join("Save/System.sav"), "DEFAULT_SYSTEM_SAV")
+	_write_manifest(src, "5.0.0", [
+		"BasicData/Game.dat",
+		"media.pak",
+		"Save/System.sav",
+	])
+
+	# 1. Setting _android_stage_cancel exits early before staging files or writing .staged_version.
+	var probe := _StagingProbe.new()
+	probe._android_stage_cancel = true
+	var cancelled: Dictionary = probe._prepare_android_storage(src, dest)
+	_check(not bool(cancelled.get("ok", true)), "cancelled staging returns ok=false")
+	_check(bool(cancelled.get("cancelled", false)), "cancelled staging reports cancelled=true")
+	var data_dir := dest.path_join("data")
+	_check(not FileAccess.file_exists(data_dir.path_join(".staged_version")), "cancelled staging does not write .staged_version")
+	_check(not _has_tmp_file_recursive(dest), "cancelled staging leaves zero .tmp files")
+
+	# 2. Cancelling active background staging via _join_android_stage_thread() cleans up and joins.
+	probe.android_data_src = src
+	probe.android_dest_root = dest
+	probe._begin_android_storage_staging()
+	probe._join_android_stage_thread()
+	_check(probe._android_stage_cancel, "_join_android_stage_thread sets _android_stage_cancel")
+	_check(not FileAccess.file_exists(data_dir.path_join(".staged_version")), "joined cancelled staging does not commit .staged_version")
+	_check(not _has_tmp_file_recursive(dest), "joined cancelled staging leaves zero .tmp files")
+
+	probe.free()
+	_remove_dir_recursive(sandbox)
+
+
+func _has_tmp_file_recursive(path: String) -> bool:
+	if not DirAccess.dir_exists_absolute(path):
+		return false
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return false
+	for f in dir.get_files():
+		if f.ends_with(".tmp"):
+			return true
+	for d in dir.get_directories():
+		if _has_tmp_file_recursive(path.path_join(d)):
+			return true
+	return false
 
 
 func _write_manifest(src: String, version: String, files: Array, extra := {}) -> void:
