@@ -3,51 +3,109 @@ use std::ffi::CStr;
 #[cfg(any(target_os = "ios", test))]
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 use std::time::{Duration, Instant};
 
 use godot::prelude::*;
 
 #[cfg(target_os = "ios")]
 extern "C" {
-    fn wolf_ios_present_import_picker();
-    fn wolf_ios_present_export_picker(source_path: *const c_char, suggested_name: *const c_char);
+    fn wolf_ios_present_import_picker(request_id: u64);
+    fn wolf_ios_present_export_picker(
+        source_path: *const c_char,
+        suggested_name: *const c_char,
+        request_id: u64,
+    );
+    fn wolf_ios_cancel_picker();
 }
 
 /// A picker that stays armed longer than this is treated as abandoned, so a
 /// missed callback cannot lock the feature for the rest of the session.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 const PICKER_STALE_AFTER: Duration = Duration::from_secs(600);
 
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+enum CallbackHandle {
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Godot(Callable),
+    #[cfg(test)]
+    Test(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl CallbackHandle {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Godot(callback) => callback.is_valid(),
+            #[cfg(test)]
+            Self::Test(_) => true,
+        }
+    }
+
+    fn call_deferred(&self, path: &str, status: i32) {
+        match self {
+            Self::Godot(callback) => {
+                callback.call_deferred(&[
+                    GString::from(path).to_variant(),
+                    (status as i64).to_variant(),
+                ]);
+            }
+            #[cfg(test)]
+            Self::Test(called) => {
+                let _ = (path, status);
+                called.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 struct Pending {
-    callback: Callable,
-    #[cfg(target_os = "ios")]
+    request_id: u64,
+    callback: CallbackHandle,
+    #[cfg(any(target_os = "ios", test))]
     armed_at: Instant,
 }
 
 // The Callable belongs to the Godot thread that called pick_import/export_file.
 // UIKit runs on its own thread, so the Objective-C++ side must never touch it;
-// it only publishes (path, status) into PICKER_RESULT.
+// it only publishes (request_id, path, status) into PICKER_RESULT.
 thread_local! {
     static PENDING_CALLBACK: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
-static PICKER_RESULT: OnceLock<Mutex<Option<(String, i32)>>> = OnceLock::new();
+static PICKER_RESULT: OnceLock<Mutex<Option<(u64, String, i32)>>> = OnceLock::new();
 
-fn result_slot() -> &'static Mutex<Option<(String, i32)>> {
+fn result_slot() -> &'static Mutex<Option<(u64, String, i32)>> {
     PICKER_RESULT.get_or_init(|| Mutex::new(None))
 }
 
-fn take_result() -> Option<(String, i32)> {
+fn take_result() -> Option<(u64, String, i32)> {
     result_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
 }
 
-#[cfg(target_os = "ios")]
-fn arm(callback: Callable) -> bool {
+fn cleanup_discarded_import_temp(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let candidate = Path::new(path);
+    let is_import_temp = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ImoutoLife-import-"));
+    if is_import_temp {
+        let _ = std::fs::remove_file(candidate);
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn arm_handle(callback: CallbackHandle) -> Option<u64> {
+    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let armed = PENDING_CALLBACK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(pending) = slot.as_ref() {
@@ -56,6 +114,7 @@ fn arm(callback: Callable) -> bool {
             }
         }
         *slot = Some(Pending {
+            request_id,
             callback,
             armed_at: Instant::now(),
         });
@@ -63,18 +122,27 @@ fn arm(callback: Callable) -> bool {
     });
     if armed {
         // Drop a result left over from an earlier, already-abandoned request.
-        let _ = take_result();
+        if let Some((_, path, _)) = take_result() {
+            cleanup_discarded_import_temp(&path);
+        }
+        Some(request_id)
+    } else {
+        None
     }
-    armed
+}
+
+#[cfg(target_os = "ios")]
+fn arm(callback: Callable) -> Option<u64> {
+    arm_handle(CallbackHandle::Godot(callback))
 }
 
 #[cfg(target_os = "ios")]
 pub fn pick_import(callback: Callable) -> bool {
-    if !arm(callback) {
+    let Some(request_id) = arm(callback) else {
         return false;
-    }
+    };
     unsafe {
-        wolf_ios_present_import_picker();
+        wolf_ios_present_import_picker(request_id);
     }
     true
 }
@@ -87,17 +155,21 @@ pub fn export_file(source_path: &str, suggested_name: &str, callback: Callable) 
     let Ok(name) = CString::new(suggested_name) else {
         return false;
     };
-    if !arm(callback) {
+    let Some(request_id) = arm(callback) else {
         return false;
-    }
+    };
     unsafe {
-        wolf_ios_present_export_picker(source.as_ptr(), name.as_ptr());
+        wolf_ios_present_export_picker(source.as_ptr(), name.as_ptr(), request_id);
     }
     true
 }
 
 #[no_mangle]
-pub extern "C" fn wolf_gdext_ios_picker_result(path: *const c_char, status: c_int) {
+pub extern "C" fn wolf_gdext_ios_picker_result(
+    request_id: u64,
+    path: *const c_char,
+    status: c_int,
+) {
     let path = if path.is_null() {
         String::new()
     } else {
@@ -105,25 +177,44 @@ pub extern "C" fn wolf_gdext_ios_picker_result(path: *const c_char, status: c_in
             .to_string_lossy()
             .into_owned()
     };
-    let mut slot = result_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // First result wins: a duplicate UIKit callback must not replace the
-    // answer that belongs to the current picker session.
-    if slot.is_none() {
-        *slot = Some((path, status));
+    let discarded = {
+        let mut slot = result_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Keep the first answer for a given request_id, while letting a newer
+        // session overwrite a stale leftover answer.
+        match slot.as_ref() {
+            None => {
+                *slot = Some((request_id, path, status));
+                None
+            }
+            Some((existing_id, _, _)) if request_id > *existing_id => slot
+                .replace((request_id, path, status))
+                .map(|(_, old_path, _)| old_path),
+            Some(_) => Some(path),
+        }
+    };
+    if let Some(old_path) = discarded {
+        cleanup_discarded_import_temp(&old_path);
     }
 }
 
-/// Clears any pending picker callback and discards any buffered picker result.
+/// Clears any pending picker callback, discards any buffered picker result,
+/// and dismisses any active UIKit picker on iOS.
 ///
 /// Called when the scene or extension shuts down so a late UIKit callback
-/// cannot invoke a destroyed GDScript receiver.
+/// cannot invoke a destroyed GDScript receiver or leak temp import files.
 pub fn cancel_pending() {
     PENDING_CALLBACK.with(|slot| {
         let _ = slot.borrow_mut().take();
     });
-    let _ = take_result();
+    if let Some((_, path, _)) = take_result() {
+        cleanup_discarded_import_temp(&path);
+    }
+    #[cfg(target_os = "ios")]
+    unsafe {
+        wolf_ios_cancel_picker();
+    }
 }
 
 /// Consumes a picker result on the Godot thread.
@@ -131,45 +222,98 @@ pub fn cancel_pending() {
 /// Must be called from the scene thread (the front-end polls it from
 /// `_process`); it turns the queued answer into the deferred GDScript callback.
 pub fn poll_result() -> bool {
-    let Some((path, status)) = take_result() else {
+    let Some((request_id, path, status)) = take_result() else {
         return false;
     };
-    let Some(pending) = PENDING_CALLBACK.with(|slot| slot.borrow_mut().take()) else {
+    let matching_callback = PENDING_CALLBACK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let pending = slot.as_ref()?;
+        if pending.request_id != request_id {
+            return None;
+        }
+        slot.take().map(|pending| pending.callback)
+    });
+    let Some(callback) = matching_callback else {
+        cleanup_discarded_import_temp(&path);
         return false;
     };
-    if !pending.callback.is_valid() {
+    if !callback.is_valid() {
+        cleanup_discarded_import_temp(&path);
         return false;
     }
-    pending.callback.call_deferred(&[
-        GString::from(path.as_str()).to_variant(),
-        (status as i64).to_variant(),
-    ]);
+    callback.call_deferred(path.as_str(), status);
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn result_slot_keeps_only_the_first_answer() {
-        let _ = take_result();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        cancel_pending();
+        let req = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let first = CString::new("first.sav").expect("CString");
         let second = CString::new("second.sav").expect("CString");
-        wolf_gdext_ios_picker_result(first.as_ptr(), 0);
-        wolf_gdext_ios_picker_result(second.as_ptr(), 2);
-        assert_eq!(take_result(), Some(("first.sav".to_owned(), 0)));
+        wolf_gdext_ios_picker_result(req, first.as_ptr(), 0);
+        wolf_gdext_ios_picker_result(req, second.as_ptr(), 2);
+        assert_eq!(take_result(), Some((req, "first.sav".to_owned(), 0)));
         assert_eq!(take_result(), None);
     }
 
     #[test]
-    fn cancel_pending_clears_buffered_result_and_pending_slot() {
-        let _ = take_result();
-        let path = CString::new("pending.sav").expect("CString");
-        wolf_gdext_ios_picker_result(path.as_ptr(), 0);
+    fn cancel_pending_clears_buffered_result_and_deletes_import_temp_file() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         cancel_pending();
+        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        dir.pop();
+        dir.pop();
+        dir.push("target");
+        dir.push("test-scratch");
+        dir.push(format!("ios-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let temp_file = dir.join("ImoutoLife-import-test.sav");
+        std::fs::write(&temp_file, b"temp-save-payload").expect("write temp import file");
+        assert!(temp_file.is_file());
+
+        let c_path = CString::new(temp_file.to_string_lossy().as_ref()).expect("CString");
+        let req = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        wolf_gdext_ios_picker_result(req, c_path.as_ptr(), 0);
+        cancel_pending();
+
         assert_eq!(take_result(), None);
         assert!(!poll_result());
+        assert!(!temp_file.exists());
+        PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_request_id_callback_does_not_consume_newly_armed_callback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        cancel_pending();
+        let stale_req = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let called = Arc::new(AtomicBool::new(false));
+        let new_req = arm_handle(CallbackHandle::Test(Arc::clone(&called))).expect("arm new");
+
+        let stale_path = CString::new("stale.sav").expect("CString");
+        wolf_gdext_ios_picker_result(stale_req, stale_path.as_ptr(), 0);
+        assert!(!poll_result());
+        assert!(!called.load(Ordering::SeqCst));
+        PENDING_CALLBACK.with(|slot| {
+            assert_eq!(slot.borrow().as_ref().map(|p| p.request_id), Some(new_req));
+        });
+
+        let fresh_path = CString::new("fresh.sav").expect("CString");
+        wolf_gdext_ios_picker_result(new_req, fresh_path.as_ptr(), 0);
+        assert!(poll_result());
+        assert!(called.load(Ordering::SeqCst));
         PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
     }
 }

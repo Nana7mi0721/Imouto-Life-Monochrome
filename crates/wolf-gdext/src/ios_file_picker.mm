@@ -1,7 +1,8 @@
 #include <Foundation/Foundation.h>
 #include <UIKit/UIKit.h>
+#include <stdint.h>
 
-extern "C" void wolf_gdext_ios_picker_result(const char *path, int status);
+extern "C" void wolf_gdext_ios_picker_result(uint64_t request_id, const char *path, int status);
 
 typedef NS_ENUM(NSInteger, WolfFilePickerMode) {
 	WolfFilePickerModeImport = 0,
@@ -15,7 +16,9 @@ typedef NS_ENUM(NSInteger, WolfFilePickerMode) {
 @interface WolfFilePickerDelegate : NSObject <UIDocumentPickerDelegate,
 		UIAdaptivePresentationControllerDelegate>
 @property(nonatomic, assign) WolfFilePickerMode mode;
+@property(nonatomic, assign) uint64_t requestId;
 @property(nonatomic, copy) NSString *exportTempDir;
+@property(nonatomic, weak) UIViewController *presentedPicker;
 - (void)finishWithStatus:(int)status path:(NSString *)path;
 @end
 
@@ -95,9 +98,31 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
 	return copied ? destination : nil;
 }
 
-static void WolfReportError(NSString *message) {
+static void WolfReportError(uint64_t request_id, NSString *message) {
 	const char *text = message.length ? message.UTF8String : "iOS 文件选择器不可用。";
-	wolf_gdext_ios_picker_result(text ? text : "", 2);
+	wolf_gdext_ios_picker_result(request_id, text ? text : "", 2);
+}
+
+static BOOL WolfCanPresentFromController(UIViewController *root) {
+	return root != nil
+		&& root.view.window != nil
+		&& !root.isBeingDismissed
+		&& root.presentedViewController == nil;
+}
+
+static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
+		UIViewController *root,
+		UIDocumentPickerViewController *picker) {
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+			dispatch_get_main_queue(), ^{
+		// Guard against UIKit silently ignoring or dropping the presentation
+		// without invoking the completion or dismissal delegate paths.
+		if (g_activePicker == delegate
+				&& picker.presentingViewController == nil
+				&& root.presentedViewController != picker) {
+			[delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
+		}
+	});
 }
 
 @implementation WolfFilePickerDelegate
@@ -107,12 +132,13 @@ static void WolfReportError(NSString *message) {
 		return;
 	}
 	g_activePicker = nil;
+	self.presentedPicker = nil;
 	if (self.exportTempDir.length) {
 		[[NSFileManager defaultManager] removeItemAtPath:self.exportTempDir error:nil];
 		self.exportTempDir = nil;
 	}
 	const char *text = path.length ? path.UTF8String : "";
-	wolf_gdext_ios_picker_result(text ? text : "", status);
+	wolf_gdext_ios_picker_result(self.requestId, text ? text : "", status);
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -151,20 +177,21 @@ static void WolfReportError(NSString *message) {
 
 @end
 
-extern "C" void wolf_ios_present_import_picker(void) {
+extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (g_activePicker) {
-			WolfReportError(@"文件选择器已经在打开。");
+			WolfReportError(request_id, @"文件选择器已经在打开。");
 			return;
 		}
 		UIViewController *root = WolfRootViewController();
-		if (!root) {
-			WolfReportError(@"无法获取当前 iOS 视图控制器。");
+		if (!WolfCanPresentFromController(root)) {
+			WolfReportError(request_id, @"无法获取可呈现的 iOS 视图控制器。");
 			return;
 		}
 
 		WolfFilePickerDelegate *delegate = [WolfFilePickerDelegate new];
 		delegate.mode = WolfFilePickerModeImport;
+		delegate.requestId = request_id;
 
 		UIDocumentPickerViewController *picker = nil;
 #pragma clang diagnostic push
@@ -179,36 +206,31 @@ extern "C" void wolf_ios_present_import_picker(void) {
 		// Set the dismissal delegate before present: if UIKit refuses the
 		// presentation, no later completion path will run.
 		picker.presentationController.delegate = delegate;
+		delegate.presentedPicker = picker;
 
 		g_activePicker = delegate;
 		[root presentViewController:picker animated:YES completion:^{
 			// `presentationController` can be nil before presentation, so set it
 			// again once UIKit has created it.
 			picker.presentationController.delegate = delegate;
-			dispatch_async(dispatch_get_main_queue(), ^{
-				// Guard against a transition that silently swallowed the
-				// presentation: without this the global picker slot would
-				// stay occupied for the rest of the session.
-				if (g_activePicker == delegate && root.presentedViewController != picker) {
-					[delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
-				}
-			});
 		}];
+		WolfSchedulePresentationWatchdog(delegate, root, picker);
 	});
 }
 
 extern "C" void wolf_ios_present_export_picker(const char *source_path,
-		const char *suggested_name) {
+		const char *suggested_name,
+		uint64_t request_id) {
 	NSString *source = source_path ? [NSString stringWithUTF8String:source_path] : nil;
 	NSString *name = suggested_name ? [NSString stringWithUTF8String:suggested_name] : nil;
 
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (g_activePicker) {
-			WolfReportError(@"文件选择器已经在打开。");
+			WolfReportError(request_id, @"文件选择器已经在打开。");
 			return;
 		}
 		if (!source.length || ![[NSFileManager defaultManager] fileExistsAtPath:source]) {
-			WolfReportError(@"找不到待导出的存档备份。");
+			WolfReportError(request_id, @"找不到待导出的存档备份。");
 			return;
 		}
 		NSString *fileName = name.lastPathComponent;
@@ -222,7 +244,7 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 				withIntermediateDirectories:YES
 				attributes:nil
 				error:&error]) {
-			WolfReportError(error.localizedDescription ?: @"无法创建导出临时目录。");
+			WolfReportError(request_id, error.localizedDescription ?: @"无法创建导出临时目录。");
 			return;
 		}
 		NSString *destination = [tempDir stringByAppendingPathComponent:fileName];
@@ -230,19 +252,20 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 				toPath:destination
 				error:&error]) {
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-			WolfReportError(error.localizedDescription ?: @"无法准备导出文件。");
+			WolfReportError(request_id, error.localizedDescription ?: @"无法准备导出文件。");
 			return;
 		}
 
 		UIViewController *root = WolfRootViewController();
-		if (!root) {
+		if (!WolfCanPresentFromController(root)) {
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-			WolfReportError(@"无法获取当前 iOS 视图控制器。");
+			WolfReportError(request_id, @"无法获取可呈现的 iOS 视图控制器。");
 			return;
 		}
 
 		WolfFilePickerDelegate *delegate = [WolfFilePickerDelegate new];
 		delegate.mode = WolfFilePickerModeExport;
+		delegate.requestId = request_id;
 		delegate.exportTempDir = tempDir;
 
 		UIDocumentPickerViewController *picker = nil;
@@ -255,15 +278,36 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 		picker.delegate = delegate;
 		picker.modalPresentationStyle = UIModalPresentationFormSheet;
 		picker.presentationController.delegate = delegate;
+		delegate.presentedPicker = picker;
 
 		g_activePicker = delegate;
 		[root presentViewController:picker animated:YES completion:^{
 			picker.presentationController.delegate = delegate;
-			dispatch_async(dispatch_get_main_queue(), ^{
-				if (g_activePicker == delegate && root.presentedViewController != picker) {
-					[delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
-				}
-			});
 		}];
+		WolfSchedulePresentationWatchdog(delegate, root, picker);
 	});
+}
+
+extern "C" void wolf_ios_cancel_picker(void) {
+	void (^cancelBlock)(void) = ^{
+		WolfFilePickerDelegate *delegate = g_activePicker;
+		if (!delegate) {
+			return;
+		}
+		g_activePicker = nil;
+		UIViewController *picker = delegate.presentedPicker;
+		delegate.presentedPicker = nil;
+		if (picker && picker.presentingViewController) {
+			[picker dismissViewControllerAnimated:NO completion:nil];
+		}
+		if (delegate.exportTempDir.length) {
+			[[NSFileManager defaultManager] removeItemAtPath:delegate.exportTempDir error:nil];
+			delegate.exportTempDir = nil;
+		}
+	};
+	if ([NSThread isMainThread]) {
+		cancelBlock();
+	} else {
+		dispatch_async(dispatch_get_main_queue(), cancelBlock);
+	}
 }
