@@ -44,6 +44,24 @@ class _BgResumeMockWolf:
 		pass
 
 
+class _PartialFailTransferProbe extends _TransferProbe:
+	var fail_import_file := ""
+	var fail_restore_file := ""
+
+	func _replace_file_atomic(tmp_path: String, dst_path: String) -> Error:
+		var file_name := dst_path.get_file()
+		if tmp_path.ends_with(".import-tmp") and not fail_import_file.is_empty() and file_name == fail_import_file:
+			return ERR_FILE_CANT_WRITE
+		if (
+			tmp_path.ends_with(".tmp")
+			and not dst_path.contains("Save-backup-")
+			and not fail_restore_file.is_empty()
+			and file_name == fail_restore_file
+		):
+			return ERR_FILE_CANT_WRITE
+		return super._replace_file_atomic(tmp_path, dst_path)
+
+
 const NOTICE_RECT := Rect2(716.0, 96.0, 276.0, 216.0)
 const IMPORT_RECT := Rect2(800.0, 330.0, 90.0, 70.0)
 const EXPORT_RECT := Rect2(898.0, 330.0, 90.0, 70.0)
@@ -76,6 +94,7 @@ func _init() -> void:
 		and _check_direct_sav(root, data_root)
 		and _check_security_hardening(root)
 		and _check_bg_resume_lifecycle_and_mtime(root)
+		and _check_rollback_and_case_canonicalization(root)
 	):
 		print("save_transfer: zip/sav export/import/button checks=ok")
 		quit(0)
@@ -556,6 +575,102 @@ func _check_bg_resume_lifecycle_and_mtime(root: String) -> bool:
 	_check(not FileAccess.file_exists(bg_path), "manual save deletes _bg_resume.sav")
 
 	probe.wolf = null
+	probe.free()
+	return failures == 0
+
+
+func _check_rollback_and_case_canonicalization(root: String) -> bool:
+	# 1. R2-18 + R2-22a: CON .foo.sav, 82 CJK chars (>240 UTF-8 bytes), and case canonicalization.
+	var probe := _PartialFailTransferProbe.new()
+	_check(
+		not bool(probe._normalise_save_archive_entry("CON .foo.sav").get("ok", false)),
+		"rejects CON .foo.sav with trailing space before dot"
+	)
+	var cjk_long := "测".repeat(82) + ".sav"
+	_check(cjk_long.length() == 86 and cjk_long.to_utf8_buffer().size() > 240, "test CJK string exceeds 240 UTF-8 bytes")
+	_check(
+		not bool(probe._normalise_save_archive_entry(cjk_long).get("ok", false)),
+		"rejects 82-CJK-char filename exceeding 240 UTF-8 bytes"
+	)
+	var sys_norm: Dictionary = probe._normalise_save_archive_entry("system.sav")
+	_check(bool(sys_norm.get("ok", false)) and str(sys_norm.get("name", "")) == "System.sav", "normalizes system.sav -> System.sav")
+	var slot_norm: Dictionary = probe._normalise_save_archive_entry("SAVEDATA04.SAV")
+	_check(bool(slot_norm.get("ok", false)) and str(slot_norm.get("name", "")) == "SaveData04.sav", "normalizes SAVEDATA04.SAV -> SaveData04.sav")
+
+	# 2. Pre-seed SaveData01.sav (A), import ZIP containing savedata01.sav (B) -> only SaveData01.sav with B remains.
+	var case_save_dir := root.path_join("case_canonical/Save")
+	DirAccess.make_dir_recursive_absolute(case_save_dir)
+	_write_file(case_save_dir.path_join("SaveData01.sav"), "content-A")
+	var case_zip := root.path_join("case_canonical/import.zip")
+	var packer := ZIPPacker.new()
+	_check(packer.open(case_zip) == OK, "create lowercase-entry ZIP")
+	packer.start_file("savedata01.sav")
+	packer.write_file("content-B".to_utf8_buffer())
+	packer.close_file()
+	packer.close()
+	probe.save_dir_override = case_save_dir
+	var case_res: Dictionary = probe._apply_save_import(case_zip, [])
+	_check(bool(case_res.get("ok", false)), "import with savedata01.sav succeeds")
+	var case_dir := DirAccess.open(case_save_dir)
+	var sav_files: Array[String] = []
+	if case_dir != null:
+		for f in case_dir.get_files():
+			if f.get_extension().to_lower() == "sav":
+				sav_files.append(f)
+	_check(sav_files == ["SaveData01.sav"], "only canonical SaveData01.sav remains after import: " + str(sav_files))
+	_check(_read_file(case_save_dir.path_join("SaveData01.sav")) == "content-B", "SaveData01.sav has imported content B")
+
+	# 3. R2-02: Multi-slot import failing mid-way on SaveData02.sav keeps System.sav & SaveData03.sav intact.
+	var rb_save_dir := root.path_join("rollback_ok/Save")
+	DirAccess.make_dir_recursive_absolute(rb_save_dir)
+	_write_file(rb_save_dir.path_join("System.sav"), "orig-system")
+	_write_file(rb_save_dir.path_join("SaveData02.sav"), "orig-slot2")
+	_write_file(rb_save_dir.path_join("SaveData03.sav"), "orig-slot3")
+	_write_file(rb_save_dir.path_join("_bg_resume.sav"), "keep-bg")
+	probe.save_dir_override = rb_save_dir
+	probe.fail_import_file = "SaveData02.sav"
+	probe.fail_restore_file = ""
+	var rb_res: Dictionary = probe._apply_save_import(
+		"",
+		[
+			{"name": "System.sav", "bytes": "new-system".to_utf8_buffer()},
+			{"name": "SaveData02.sav", "bytes": "new-slot2".to_utf8_buffer()},
+			{"name": "SaveData04.sav", "bytes": "new-slot4".to_utf8_buffer()},
+		]
+	)
+	_check(not bool(rb_res.get("ok", true)), "partial import failure returns ok=false")
+	_check(bool(rb_res.get("rollback_ok", false)), "rollback reports ok=true when all backups restore")
+	_check(_read_file(rb_save_dir.path_join("System.sav")) == "orig-system", "System.sav rolled back to orig-system")
+	_check(_read_file(rb_save_dir.path_join("SaveData02.sav")) == "orig-slot2", "SaveData02.sav preserved as orig-slot2")
+	_check(_read_file(rb_save_dir.path_join("SaveData03.sav")) == "orig-slot3", "SaveData03.sav preserved as orig-slot3")
+	_check(_read_file(rb_save_dir.path_join("_bg_resume.sav")) == "keep-bg", "_bg_resume.sav preserved during rollback")
+	_check(not FileAccess.file_exists(rb_save_dir.path_join("SaveData04.sav")), "SaveData04.sav not created after failure")
+
+	# 4. R2-02: Incomplete rollback continues restoring other slots and warns with backup_dir.
+	var rb_partial_dir := root.path_join("rollback_partial/Save")
+	DirAccess.make_dir_recursive_absolute(rb_partial_dir)
+	_write_file(rb_partial_dir.path_join("System.sav"), "orig-system")
+	_write_file(rb_partial_dir.path_join("SaveData02.sav"), "orig-slot2")
+	_write_file(rb_partial_dir.path_join("SaveData03.sav"), "orig-slot3")
+	probe.save_dir_override = rb_partial_dir
+	probe.fail_import_file = "SaveData02.sav"
+	probe.fail_restore_file = "SaveData02.sav"
+	var partial_res: Dictionary = probe._apply_save_import(
+		"",
+		[
+			{"name": "System.sav", "bytes": "new-system".to_utf8_buffer()},
+			{"name": "SaveData02.sav", "bytes": "new-slot2".to_utf8_buffer()},
+		]
+	)
+	_check(not bool(partial_res.get("ok", true)), "incomplete rollback import returns ok=false")
+	_check(not bool(partial_res.get("rollback_ok", true)), "incomplete rollback reports rollback_ok=false")
+	_check(
+		str(partial_res.get("message", "")).contains("Save-backup-"),
+		"incomplete rollback message tells user where backup directory is"
+	)
+	_check(_read_file(rb_partial_dir.path_join("System.sav")) == "orig-system", "best-effort rollback still restores System.sav")
+	_check(_read_file(rb_partial_dir.path_join("SaveData03.sav")) == "orig-slot3", "best-effort rollback preserves SaveData03.sav")
+
 	probe.free()
 	return failures == 0
 

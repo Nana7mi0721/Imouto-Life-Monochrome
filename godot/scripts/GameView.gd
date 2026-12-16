@@ -4001,7 +4001,7 @@ func _normalise_save_archive_entry(value: Variant) -> Dictionary:
 	if not (value is String):
 		return {"ok": false}
 	var raw := str(value)
-	if raw.is_empty() or raw.length() > 255:
+	if raw.is_empty() or raw.to_utf8_buffer().size() > 240:
 		return {"ok": false}
 	for index in range(raw.length()):
 		var code := raw.unicode_at(index)
@@ -4017,7 +4017,7 @@ func _normalise_save_archive_entry(value: Variant) -> Dictionary:
 		return {"ok": false}
 	if name.ends_with(" ") or name.ends_with("."):
 		return {"ok": false}
-	var first_seg := name.split(".")[0].to_lower()
+	var first_seg := name.split(".")[0].strip_edges(false, true).to_lower()
 	if RESERVED_DOS_FILENAMES.has(first_seg):
 		return {"ok": false}
 	var lower := name.to_lower()
@@ -4030,7 +4030,21 @@ func _normalise_save_archive_entry(value: Variant) -> Dictionary:
 		return {"ok": false}
 	if base.to_lower() != lower.trim_suffix(".sav"):
 		return {"ok": false}
-	return {"ok": true, "kind": "sav", "name": name}
+	var canonical_name := name
+	if lower == "system.sav":
+		canonical_name = "System.sav"
+	elif lower.begins_with("savedata"):
+		var digits := lower.substr(8, lower.length() - 12)
+		if not digits.is_empty():
+			var all_digits := true
+			for i in range(digits.length()):
+				var ch_code := digits.unicode_at(i)
+				if ch_code < 0x30 or ch_code > 0x39:
+					all_digits = false
+					break
+			if all_digits:
+				canonical_name = "SaveData%s.sav" % digits
+	return {"ok": true, "kind": "sav", "name": canonical_name}
 
 
 func _apply_save_import(
@@ -4096,14 +4110,18 @@ func _apply_save_import(
 		var replace_err := _replace_file_atomic(temp_paths[index], destination)
 		if replace_err != OK:
 			_cleanup_import_temps(temp_paths)
-			_restore_save_backup(save_dir, backup_dir)
+			var rollback := _restore_save_backup(save_dir, backup_dir)
+			var message := "替换存档文件失败（错误码 %d）：%s" % [
+				replace_err,
+				imported_names[index],
+			]
+			if not bool(rollback.get("ok", false)):
+				message += "\n部分原有存档未能自动恢复，请从备份目录手动恢复：%s" % backup_dir
 			return {
 				"ok": false,
-				"message": "替换存档文件失败（错误码 %d）：%s" % [
-					replace_err,
-					imported_names[index],
-				],
+				"message": message,
 				"backup": backup_dir,
+				"rollback_ok": bool(rollback.get("ok", false)),
 			}
 	imported_names.sort()
 	if remove_absent:
@@ -4124,14 +4142,14 @@ func _cleanup_import_temps(paths: Array[String]) -> void:
 func _remove_other_save_files(save_dir: String, keep_names: Array[String]) -> void:
 	var keep: Dictionary = {}
 	for name in keep_names:
-		keep[name.to_lower()] = true
+		keep[name] = true
 	var dir := DirAccess.open(save_dir)
 	if dir == null:
 		return
 	for file_name in dir.get_files():
 		if file_name == BG_RESUME_FILENAME or file_name.get_extension().to_lower() != "sav":
 			continue
-		if keep.has(file_name.to_lower()):
+		if keep.has(file_name):
 			continue
 		var path := save_dir.path_join(file_name)
 		if dir.is_link(path):
@@ -4139,13 +4157,38 @@ func _remove_other_save_files(save_dir: String, keep_names: Array[String]) -> vo
 		DirAccess.remove_absolute(path)
 
 
-func _restore_save_backup(save_dir: String, backup_dir: String) -> void:
-	var dir := DirAccess.open(save_dir)
-	if dir != null:
-		for file_name in dir.get_files():
-			if file_name.get_extension().to_lower() == "sav":
-				DirAccess.remove_absolute(save_dir.path_join(file_name))
-	_copy_dir_tree(backup_dir, save_dir)
+func _restore_save_backup(save_dir: String, backup_dir: String) -> Dictionary:
+	var errors: Array[String] = []
+	if not DirAccess.dir_exists_absolute(backup_dir):
+		errors.append("备份目录不存在：%s" % backup_dir)
+		return {"ok": false, "errors": errors}
+	var backup_access := DirAccess.open(backup_dir)
+	if backup_access == null:
+		errors.append("无法打开备份目录（错误码 %d）" % DirAccess.get_open_error())
+		return {"ok": false, "errors": errors}
+	var restored_names: Dictionary = {}
+	for file_name in backup_access.get_files():
+		var src_path := backup_dir.path_join(file_name)
+		if backup_access.is_link(src_path):
+			continue
+		restored_names[file_name] = true
+		var copy_err := _copy_file_chunked(src_path, save_dir.path_join(file_name))
+		if copy_err != OK:
+			errors.append("%s (err=%d)" % [file_name, copy_err])
+	var save_access := DirAccess.open(save_dir)
+	if save_access != null:
+		for file_name in save_access.get_files():
+			if file_name == BG_RESUME_FILENAME or file_name.get_extension().to_lower() != "sav":
+				continue
+			if restored_names.has(file_name):
+				continue
+			var dst_path := save_dir.path_join(file_name)
+			if save_access.is_link(dst_path):
+				continue
+			var rm_err := DirAccess.remove_absolute(dst_path)
+			if rm_err != OK:
+				errors.append("remove %s (err=%d)" % [file_name, rm_err])
+	return {"ok": errors.is_empty(), "errors": errors}
 
 
 func _copy_dir_tree(src_dir: String, dst_dir: String) -> Dictionary:

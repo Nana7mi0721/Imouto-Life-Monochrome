@@ -136,8 +136,9 @@ pub(crate) fn parse(r: &mut Reader<'_>) -> Result<VariableDatabase> {
     // A type costs at least 8 bytes: its first word and the row count.
     ensure_fits(r, type_count as usize, 8, "VariableDatabase types")?;
     let mut types = Vec::with_capacity(type_count as usize);
+    let mut total_empty_rows: usize = 0;
     for _ in 0..type_count {
-        types.push(VariableType::parse(r)?);
+        types.push(VariableType::parse(r, &mut total_empty_rows)?);
     }
     Ok(VariableDatabase {
         unknown,
@@ -147,7 +148,7 @@ pub(crate) fn parse(r: &mut Reader<'_>) -> Result<VariableDatabase> {
 }
 
 impl VariableType {
-    pub(crate) fn parse(r: &mut Reader<'_>) -> Result<VariableType> {
+    pub(crate) fn parse(r: &mut Reader<'_>, total_empty_rows: &mut usize) -> Result<VariableType> {
         let unknown = r.i32()?;
         let mut dis = 0;
         let mut field_count = 0;
@@ -183,13 +184,23 @@ impl VariableType {
         // that case explicitly instead of letting row_count drive allocation.
         const MAX_EMPTY_CONFIG_ROWS: u32 = 65_536;
         if config.is_empty() {
-            if row_count > MAX_EMPTY_CONFIG_ROWS {
+            let Some(next_total) = total_empty_rows.checked_add(row_count as usize) else {
                 return Err(wolf_format::error::Error::field(
-                    "VariableType rows",
+                    "VariableDatabase rows",
                     r.pos(),
-                    format!("{row_count} empty rows exceeds limit {MAX_EMPTY_CONFIG_ROWS}"),
+                    format!("cumulative empty-config rows overflow (got {row_count})"),
+                ));
+            };
+            if next_total > MAX_EMPTY_CONFIG_ROWS as usize {
+                return Err(wolf_format::error::Error::field(
+                    "VariableDatabase rows",
+                    r.pos(),
+                    format!(
+                        "cumulative empty-config rows {next_total} exceeds limit {MAX_EMPTY_CONFIG_ROWS}"
+                    ),
                 ));
             }
+            *total_empty_rows = next_total;
         } else {
             ensure_fits(
                 r,
@@ -629,5 +640,24 @@ mod tests {
     fn string_only_config_rejects_absurd_row_count() {
         let bytes = database_with_type(-2, Some(0), &[2000], u32::MAX);
         assert!(parse_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn cumulative_empty_config_rows_across_types_are_bounded() {
+        let mut bytes = Vec::with_capacity(805);
+        bytes.push(0u8); // database unknown byte
+        bytes.extend_from_slice(&100u32.to_le_bytes()); // type_count = 100
+        for _ in 0..100 {
+            bytes.extend_from_slice(&0i32.to_le_bytes()); // unknown = 0 (empty config)
+            bytes.extend_from_slice(&65_536u32.to_le_bytes()); // row_count = 65_536
+        }
+        assert_eq!(bytes.len(), 805);
+        assert!(matches!(
+            parse_bytes(&bytes),
+            Err(wolf_format::error::Error::Field {
+                what: "VariableDatabase rows",
+                ..
+            })
+        ));
     }
 }
