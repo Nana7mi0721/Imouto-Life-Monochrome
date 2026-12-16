@@ -18,18 +18,27 @@ from pathlib import Path, PurePosixPath
 
 
 TEXT_SUFFIXES = {
+    ".bat",
     ".cfg",
     ".checksums",
+    ".cmd",
     ".gd",
+    ".gdextension",
+    ".gdshader",
+    ".godot",
+    ".import",
     ".ini",
     ".json",
     ".md",
+    ".mm",
     ".ps1",
     ".py",
     ".rs",
     ".sha256",
     ".sh",
     ".toml",
+    ".tscn",
+    ".tsv",
     ".txt",
     ".yaml",
     ".yml",
@@ -58,9 +67,9 @@ RELEASE_PATH_PATTERNS = (
     (
         "personal email",
         re.compile(
-            r"\b(?!inusuku@)[A-Za-z0-9._%+-]+@"
+            r"\b(?!inusuku@)[A-Za-z0-9._%+-]{1,64}@"
             r"(?!example\.(?:com|org|net)\b|users\.noreply\.github\.com\b|github\.com\b)"
-            r"(?:[A-Za-z0-9-]+\.)+"
+            r"(?:[A-Za-z0-9-]{1,63}\.){1,10}"
             r"(?!png\b|jpg\b|jpeg\b|webp\b|gif\b|svg\b|tres\b|tscn\b|mps\b)[A-Za-z]{2,}\b",
             re.IGNORECASE,
         ),

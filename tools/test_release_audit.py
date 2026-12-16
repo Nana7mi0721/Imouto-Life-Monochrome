@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -162,6 +163,32 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertEqual(stats["hashed"], 0)
         self.assertEqual(len(errors), 3)
         self.assertTrue(all("invalid checksum path" in error for error in errors))
+
+    def test_tscn_and_bat_windows_paths_are_rejected(self) -> None:
+        release = self.make_windows_release()
+        (release / "scene.tscn").write_text(
+            '[ext_resource path="E:\\Study\\secret\\asset.png"]\n',
+            encoding="utf-8",
+        )
+        (release / "launch.bat").write_text(
+            "@echo off\nset SRC=C:\\Users\\alice\\Desktop\\data\n",
+            encoding="utf-8",
+        )
+
+        errors, _stats = self.audit(release, "windows")
+
+        self.assertTrue(any("scene.tscn:1: absolute Windows path" in e for e in errors))
+        self.assertTrue(any("launch.bat:2: absolute Windows path" in e for e in errors))
+
+    def test_adversarial_email_pattern_scans_in_linear_time(self) -> None:
+        adversarial = "a@" + ("a." * 25000) + "1"
+        errors: list[str] = []
+
+        start = time.perf_counter()
+        release_audit._scan_text(adversarial, "adversarial.txt", errors, repo=True)
+        elapsed = time.perf_counter() - start
+
+        self.assertLess(elapsed, 0.1)
 
 
 if __name__ == "__main__":

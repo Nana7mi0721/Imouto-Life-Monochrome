@@ -182,10 +182,14 @@ export PYTHON_BIN
 export PYTHON="$PYTHON_BIN"
 
 abs_path() {
+    local raw="$1"
     local path
-    case "$1" in
-        /*) path="$1" ;;
-        *) path="$REPO/$1" ;;
+    if command -v cygpath >/dev/null 2>&1; then
+        raw="$(cygpath -u "$raw")"
+    fi
+    case "$raw" in
+        /*) path="$raw" ;;
+        *) path="$REPO/$raw" ;;
     esac
     realpath -m -- "$path"
 }
@@ -256,7 +260,8 @@ fi
 PROFILE_LABEL="standard-lossless（统一无损媒体）"
 PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
 DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
-VERSION4="$VERSION"
+BASE_VERSION="${VERSION%%-*}"
+VERSION4="$BASE_VERSION"
 case "$VERSION4" in
     *.*.*.*) ;;
     *.*.*) VERSION4="$VERSION4.0" ;;

@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 def version4(version: str) -> str:
-    parts = version.split(".")
+    base = version.split("-", 1)[0]
+    parts = base.split(".")
     if len(parts) > 4 or not parts or any(not part.isdigit() for part in parts):
         raise SystemExit(f"error: version must contain 1-4 numeric components: {version!r}")
     return ".".join(parts + ["0"] * (4 - len(parts)))

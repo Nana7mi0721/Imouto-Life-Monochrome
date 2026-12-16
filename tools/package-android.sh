@@ -549,11 +549,13 @@ ndk_revision() {
 }
 
 pick_latest_ndk_glob() {
-    local pattern="$1"
+    local base_dir="$1"
+    local prefix="${2:-}"
     local candidates=()
     local d
+    [ -d "$base_dir" ] || return 1
     shopt -s nullglob
-    for d in $pattern; do
+    for d in "$base_dir"/${prefix}*; do
         if is_valid_ndk_dir "$d"; then
             candidates+=("$d")
         fi
@@ -590,7 +592,7 @@ find_ndk() {
     for raw in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
         [ -n "$raw" ] || continue
         sdk_dir="$(to_posix_path "$raw")"
-        if found="$(pick_latest_ndk_glob "$sdk_dir/ndk/*")"; then
+        if found="$(pick_latest_ndk_glob "$sdk_dir/ndk" "")"; then
             NDK_DIR="$found"
             return 0
         fi
@@ -598,13 +600,13 @@ find_ndk() {
 
     for raw in "${PROGRAMDATA:-}"; do
         [ -n "$raw" ] || continue
-        if found="$(pick_latest_ndk_glob "$(to_posix_path "$raw")/android-sdk/ndk/*")"; then
+        if found="$(pick_latest_ndk_glob "$(to_posix_path "$raw")/android-sdk/ndk" "")"; then
             NDK_DIR="$found"
             return 0
         fi
     done
     for raw in $(windows_drive_roots); do
-        if found="$(pick_latest_ndk_glob "$raw/ProgramData/android-sdk/ndk/*")"; then
+        if found="$(pick_latest_ndk_glob "$raw/ProgramData/android-sdk/ndk" "")"; then
             NDK_DIR="$found"
             return 0
         fi
@@ -613,13 +615,13 @@ find_ndk() {
     if [ -n "${LOCALAPPDATA:-}" ]; then
         local local_app
         local_app="$(to_posix_path "$LOCALAPPDATA")"
-        if found="$(pick_latest_ndk_glob "$local_app/Android/Sdk/ndk/*")"; then
+        if found="$(pick_latest_ndk_glob "$local_app/Android/Sdk/ndk" "")"; then
             NDK_DIR="$found"
             return 0
         fi
     fi
 
-    if found="$(pick_latest_ndk_glob "$REPO/work/out/tools/android-ndk*")"; then
+    if found="$(pick_latest_ndk_glob "$REPO/work/out/tools" "android-ndk")"; then
         NDK_DIR="$found"
         return 0
     fi

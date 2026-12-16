@@ -287,7 +287,7 @@ ensure_sdk_components() {
         die "Android SDK is missing platforms/android-36 or build-tools/36.1.0 and sdkmanager was not found"
     cat > "$WORK/install-sdk.bat" <<EOF
 @echo off
-call "$(to_win_path "$sdkmanager")" --sdk_root=$(to_win_path "$sdk") "platforms;android-36" "build-tools;36.1.0"
+call "$(to_win_path "$sdkmanager")" --sdk_root="$(to_win_path "$sdk")" "platforms;android-36" "build-tools;36.1.0"
 EOF
     (cd "$WORK" && cmd //c install-sdk.bat)
 }

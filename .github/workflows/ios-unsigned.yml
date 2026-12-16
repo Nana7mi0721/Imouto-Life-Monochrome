@@ -36,7 +36,9 @@ jobs:
         id: ios_template
         run: |
           set -euo pipefail
-          TEMPLATE_HASH="$(shasum -a 256 tools/build-godot-template.sh | awk '{print $1}')"
+          TEMPLATE_HASH="$(shasum -a 256 tools/build-godot-template.sh tools/env.sh | shasum -a 256 | awk '{print $1}')"
+          SHORT_HASH="${TEMPLATE_HASH:0:16}"
+          echo "hash=$SHORT_HASH" >> "$GITHUB_OUTPUT"
           echo "key=godot-ios-template-${GODOT_VERSION}-aggressive-${TEMPLATE_HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Restore iOS custom template
@@ -50,9 +52,10 @@ jobs:
 
       - name: Reuse previous iOS custom template artifact
         if: steps.ios_template_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: ImoutoLife-${{ steps.version.outputs.version }}-ios-custom-template
+          ARTIFACT_NAME: ImoutoLife-${{ steps.version.outputs.version }}-ios-template-${{ steps.ios_template.outputs.hash }}
         run: |
           set -euo pipefail
           API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
@@ -64,9 +67,11 @@ jobs:
             -o "$ARTIFACTS_JSON"
 
           CUTOFF="$(git log -1 --format=%ct -- tools/build-godot-template.sh tools/env.sh)"
-          REUSE="$(jq -r --argjson cutoff "$CUTOFF" '
+          REUSE="$(jq -r --argjson cutoff "$CUTOFF" --arg branch "${GITHUB_REF_NAME}" --arg name "$ARTIFACT_NAME" '
             [.artifacts[]
               | select(.expired == false)
+              | select(.name == $name)
+              | select((.workflow_run.head_branch // "") == $branch)
               | select((.created_at | fromdateiso8601) >= $cutoff)]
             | sort_by(.created_at)
             | last
@@ -134,9 +139,18 @@ jobs:
           echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
           TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
-          if [ -s "$TEMPLATE_ZIP" ]; then
-            echo "custom iOS template already available; skipping base template download"
-            exit 0
+          if [ -s "$TEMPLATE_ZIP" ] && [ -f "$TEMPLATE_ZIP.sha256" ]; then
+            EXPECTED="$(awk '{print $1}' "$TEMPLATE_ZIP.sha256")"
+            ACTUAL="$(shasum -a 256 "$TEMPLATE_ZIP" | awk '{print $1}')"
+            if [ "$EXPECTED" = "$ACTUAL" ]; then
+              echo "custom iOS template already available and verified; skipping base template download"
+              exit 0
+            fi
+            echo "cached iOS custom template failed its digest; deleting so base template can be downloaded"
+            rm -f "$TEMPLATE_ZIP" "$TEMPLATE_ZIP.sha256"
+          elif [ -e "$TEMPLATE_ZIP" ] || [ -e "$TEMPLATE_ZIP.sha256" ]; then
+            echo "incomplete iOS custom template cache; deleting so base template can be downloaded"
+            rm -f "$TEMPLATE_ZIP" "$TEMPLATE_ZIP.sha256"
           fi
 
           TEMPLATES_TPZ="$TOOLS_DIR/godot-export-templates.tpz"
@@ -189,7 +203,7 @@ jobs:
       - name: Upload custom iOS export template
         uses: actions/upload-artifact@v4
         with:
-          name: ImoutoLife-${{ steps.version.outputs.version }}-ios-custom-template
+          name: ImoutoLife-${{ steps.version.outputs.version }}-ios-template-${{ steps.ios_template.outputs.hash }}
           path: |
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256

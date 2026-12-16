@@ -79,10 +79,30 @@ rm -rf "$DIST"
 mkdir -p "$DIST"
 cp "$EXE" "$DIST/wolf-cli.exe"
 
+PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-}}"
+if [ -z "$PYTHON_BIN" ]; then
+    for candidate in python3 python; do
+        resolved="$(command -v "$candidate" 2>/dev/null || true)"
+        if [ -n "$resolved" ] && "$resolved" -c "import sys" >/dev/null 2>&1; then
+            PYTHON_BIN="$resolved"
+            break
+        fi
+    done
+fi
+[ -n "$PYTHON_BIN" ] || { echo "Python 3 was not found; set PYTHON_BIN." >&2; exit 2; }
+
 BUILT="$(date -u +%Y-%m-%d)"
 render() {
-    # msys sed drops CR from CRLF input, so re-append CR to keep Windows CRLF
-    sed -e "s/{{VERSION}}/$VERSION/g" -e "s/{{BUILT}}/$BUILT/g" "$1" | sed 's/$/\r/' > "$2"
+    "$PYTHON_BIN" - "$1" "$2" "$VERSION" "$BUILT" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst, version, built = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+text = Path(src).read_text(encoding="utf-8")
+text = text.replace("{{VERSION}}", version).replace("{{BUILT}}", built)
+normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+Path(dst).write_bytes(normalized.replace("\n", "\r\n").encode("utf-8"))
+PY
 }
 render tools/package/README.txt  "$DIST/README.txt"
 render tools/package/launcher.cmd "$DIST/Play-ImoutoLife.cmd"

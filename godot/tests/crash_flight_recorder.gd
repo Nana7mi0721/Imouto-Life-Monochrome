@@ -90,6 +90,21 @@ func _check_windows_and_unix_home_sanitization() -> void:
 		"MSYS spaced /c/Users path is sanitized: " + msys_home
 	)
 
+	var win_two_paths: String = RecorderScript.sanitize_text(
+		"from C:\\Users\\Alice to C:\\Users\\Bob\\save.sav"
+	)
+	_expect(
+		not win_two_paths.contains("Alice") and not win_two_paths.contains("Bob")
+		and win_two_paths.ends_with("\\save.sav"),
+		"two Windows paths on one line are both sanitized: " + win_two_paths
+	)
+
+	var mac_upper: String = RecorderScript.sanitize_text("/USERS/alice/save.sav")
+	_expect(
+		not mac_upper.to_lower().contains("alice") and mac_upper == "<HOME>/save.sav",
+		"uppercase /USERS/ path is sanitized case-insensitively: " + mac_upper
+	)
+
 
 func _check_ios_and_android_sandbox_sanitization() -> void:
 	var ios_data: String = RecorderScript.sanitize_text(
@@ -174,6 +189,13 @@ func _check_env_var_sanitization() -> void:
 	_expect(
 		not env_quoted.contains("John") and env_quoted == "<ENV>",
 		"quoted username env var is sanitized: " + env_quoted
+	)
+
+	var env_spaced_kv: String = RecorderScript.sanitize_text("USERNAME=John Doe ok=1")
+	_expect(
+		not env_spaced_kv.contains("John") and not env_spaced_kv.contains("Doe")
+		and env_spaced_kv.contains("ok=1") and env_spaced_kv == "<ENV> ok=1",
+		"unquoted USERNAME with spaces stops before next key=value: " + env_spaced_kv
 	)
 
 
