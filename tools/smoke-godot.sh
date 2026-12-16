@@ -89,6 +89,14 @@ fi
 
 "$GODOT" --headless --path godot --script res://tests/backlog_overlay.gd
 
+"$GODOT" --headless --path godot --script res://tests/android_staging_async.gd
+
+"$GODOT" --headless --path godot --script res://tests/android_touch.gd
+
+"$GODOT" --headless --path godot --script res://tests/startup_error_and_f11.gd
+
+"$GODOT" --headless --path godot --script res://tests/crash_flight_recorder.gd
+
 "$GODOT" --headless --path godot --script res://tests/title_wheel.gd -- \
     --data-root="$DATA_ROOT"
 

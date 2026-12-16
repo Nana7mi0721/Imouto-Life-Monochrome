@@ -750,6 +750,7 @@ var _titlebar_icon_images: Dictionary = {}
 var _window_scale := 1
 var _windowed_size_before_fullscreen := WINDOW_BASE_SIZE
 var _windowed_position_before_fullscreen := Vector2i(-1, -1)
+var _has_windowed_position_before_fullscreen := false
 var _fullscreen_active := false
 ## F8 toggles the title-bar information line. F5 (or W while the line is
 ## visible) cycles the 60/30/15 render caps.
@@ -1130,18 +1131,32 @@ static func _compute_clamped_window_rect(
 	screen_usable_rects: Array[Rect2i],
 	primary_usable: Rect2i
 ) -> Rect2i:
-	var target_usable := primary_usable
-	var on_any_screen := false
-	for rect in screen_usable_rects:
-		if rect.size.x > 0 and rect.size.y > 0 and rect.has_point(window_pos):
-			target_usable = rect
-			on_any_screen = true
-			break
-	if target_usable.size.x <= 0 or target_usable.size.y <= 0:
-		return Rect2i(window_pos, window_size)
 	var size := window_size
 	if size.x <= 0 or size.y <= 0:
 		size = WINDOW_BASE_SIZE
+	var candidate := Rect2i(window_pos, size)
+	var center := window_pos + size / 2
+	var target_usable := primary_usable
+	var on_any_screen := false
+	for rect in screen_usable_rects:
+		if rect.size.x > 0 and rect.size.y > 0 and rect.has_point(center):
+			target_usable = rect
+			on_any_screen = true
+			break
+	if not on_any_screen:
+		var best_area := 0
+		for rect in screen_usable_rects:
+			if rect.size.x <= 0 or rect.size.y <= 0:
+				continue
+			var overlap := rect.intersection(candidate)
+			if overlap.size.x > 0 and overlap.size.y > 0:
+				var area := overlap.size.x * overlap.size.y
+				if area > best_area:
+					best_area = area
+					target_usable = rect
+					on_any_screen = true
+	if target_usable.size.x <= 0 or target_usable.size.y <= 0:
+		return Rect2i(window_pos, size)
 	var shrunk := false
 	if size.x > target_usable.size.x or size.y > target_usable.size.y:
 		var fit_w := mini(target_usable.size.x, int(floor(float(target_usable.size.y) * 16.0 / 9.0)))
@@ -1157,6 +1172,14 @@ static func _compute_clamped_window_rect(
 	return Rect2i(pos, size)
 
 
+func _collect_screen_usable_rects() -> Array[Rect2i]:
+	var screen_usable_rects: Array[Rect2i] = []
+	var screen_count := DisplayServer.get_screen_count()
+	for screen_idx in range(screen_count):
+		screen_usable_rects.append(DisplayServer.screen_get_usable_rect(screen_idx))
+	return screen_usable_rects
+
+
 func _restore_window_position() -> void:
 	if _is_mobile_touch() or DisplayServer.get_name() == "headless":
 		return
@@ -1168,10 +1191,7 @@ func _restore_window_position() -> void:
 			var parts: PackedStringArray = stored.split(",")
 			if parts.size() == 2:
 				target = Vector2i(int(parts[0]), int(parts[1]))
-	var screen_usable_rects: Array[Rect2i] = []
-	var screen_count := DisplayServer.get_screen_count()
-	for screen_idx in range(screen_count):
-		screen_usable_rects.append(DisplayServer.screen_get_usable_rect(screen_idx))
+	var screen_usable_rects := _collect_screen_usable_rects()
 	var primary_usable := DisplayServer.screen_get_usable_rect(DisplayServer.get_primary_screen())
 	var clamped := _compute_clamped_window_rect(target, window_size, screen_usable_rects, primary_usable)
 	if clamped.size != window_size:
@@ -1180,13 +1200,36 @@ func _restore_window_position() -> void:
 	DisplayServer.window_set_position(clamped.position)
 
 
+func _resolve_window_position_for_save(window_mode: int, current_pos: Vector2i) -> Dictionary:
+	if (
+		window_mode == DisplayServer.WINDOW_MODE_MINIMIZED
+		or window_mode == DisplayServer.WINDOW_MODE_MAXIMIZED
+	):
+		return {"save": false, "position": Vector2i.ZERO}
+	if (
+		_fullscreen_active
+		or window_mode == DisplayServer.WINDOW_MODE_FULLSCREEN
+		or window_mode == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+	):
+		if _has_windowed_position_before_fullscreen:
+			return {"save": true, "position": _windowed_position_before_fullscreen}
+		return {"save": false, "position": Vector2i.ZERO}
+	return {"save": true, "position": current_pos}
+
+
 func _save_window_position() -> void:
 	if _is_mobile_touch() or DisplayServer.get_name() == "headless":
 		return
 	if _frontend_config == null or not _frontend_config.get_bool("remember_window", true):
 		return
-	var position := DisplayServer.window_get_position()
-	_frontend_config.set_value("window_position", "%d,%d" % [position.x, position.y])
+	var resolved := _resolve_window_position_for_save(
+		DisplayServer.window_get_mode(),
+		DisplayServer.window_get_position()
+	)
+	if not bool(resolved.get("save", false)):
+		return
+	var pos: Vector2i = resolved["position"]
+	_frontend_config.set_value("window_position", "%d,%d" % [pos.x, pos.y])
 
 
 func _can_open_backlog() -> bool:
@@ -4601,13 +4644,33 @@ func _enter_fullscreen() -> void:
 		if DisplayServer.get_name() == "headless":
 			_windowed_size_before_fullscreen = WINDOW_BASE_SIZE * maxi(1, _window_scale)
 			_windowed_position_before_fullscreen = Vector2i(-1, -1)
+			_has_windowed_position_before_fullscreen = false
 		else:
 			_windowed_size_before_fullscreen = DisplayServer.window_get_size()
 			_windowed_position_before_fullscreen = DisplayServer.window_get_position()
+			_has_windowed_position_before_fullscreen = true
 	_window_scale = -1
 	_fullscreen_active = true
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+
+
+func _compute_fullscreen_restore_rect(
+	screen_usable_rects: Array[Rect2i],
+	primary_usable: Rect2i
+) -> Dictionary:
+	var size := _windowed_size_before_fullscreen
+	if size.x <= 0 or size.y <= 0:
+		size = WINDOW_BASE_SIZE
+	if _has_windowed_position_before_fullscreen:
+		var clamped := _compute_clamped_window_rect(
+			_windowed_position_before_fullscreen,
+			size,
+			screen_usable_rects,
+			primary_usable
+		)
+		return {"has_position": true, "rect": clamped}
+	return {"has_position": false, "rect": Rect2i(Vector2i.ZERO, size)}
 
 
 func _leave_fullscreen() -> void:
@@ -4615,14 +4678,17 @@ func _leave_fullscreen() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
-	var size := _windowed_size_before_fullscreen
-	if size.x <= 0 or size.y <= 0:
-		size = WINDOW_BASE_SIZE
-	DisplayServer.window_set_size(size)
-	if _windowed_position_before_fullscreen.x >= 0:
-		DisplayServer.window_set_position(_windowed_position_before_fullscreen)
+	var restore := _compute_fullscreen_restore_rect(
+		_collect_screen_usable_rects(),
+		DisplayServer.screen_get_usable_rect(DisplayServer.get_primary_screen())
+	)
+	var rect: Rect2i = restore["rect"]
+	DisplayServer.window_set_size(rect.size)
+	if bool(restore["has_position"]):
+		_window_scale = _window_scale_for_size(rect.size)
+		DisplayServer.window_set_position(rect.position)
 	else:
-		_center_window(size)
+		_center_window(rect.size)
 
 
 func _center_window(size: Vector2i) -> void:

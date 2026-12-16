@@ -16,23 +16,35 @@
 #   PARITY_PIXEL_CHECK  checkpoint to pixel-compare with the Rust PNG, 0 = skip
 #                       (default: 600, or the first checkpoint in save mode; the
 #                       Godot main scene window capture is realtime)
+#   PARITY_MAX_MAE      maximum allowed per-channel MAE in pixel check (default: 2.0)
 #   PARITY_SAVE         retail .sav to compare instead of a new game; checkpoints then
 #                       default to 120 (bonus `--load-save` mode)
 #   WOLF_DATA_ROOT      unpacked data root (default: <repo>/work/Data)
-#   WOLF_CLI            wolf-cli binary (default: <repo>/target/debug/wolf-cli.exe)
+#   WOLF_CLI            wolf-cli binary (default: <repo>/target/debug/wolf-cli[.exe])
 #   GODOT_BIN           Godot console executable
 #
-# All temporary files go to work/out/parity/. Re-runnable; safe to run from Git Bash.
+# All temporary files go to work/out/parity/. Re-runnable; safe to run on Windows/Linux/macOS.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source tools/env.sh >/dev/null 2>&1
 
 GODOT="${GODOT_BIN:-$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)}"
-CLI="${WOLF_CLI:-$PWD/target/debug/wolf-cli.exe}"
+EXE_SUFFIX=""
+case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
+esac
+DEFAULT_CLI="$PWD/target/debug/wolf-cli${EXE_SUFFIX}"
+if [ ! -x "$DEFAULT_CLI" ] && [ -x "$PWD/target/debug/wolf-cli" ]; then
+    DEFAULT_CLI="$PWD/target/debug/wolf-cli"
+elif [ ! -x "$DEFAULT_CLI" ] && [ -x "$PWD/target/debug/wolf-cli.exe" ]; then
+    DEFAULT_CLI="$PWD/target/debug/wolf-cli.exe"
+fi
+CLI="${WOLF_CLI:-$DEFAULT_CLI}"
 DATA_ROOT="${WOLF_DATA_ROOT:-$PWD/work/Data}"
 OUT="$PWD/work/out/parity"
 PIXEL_CHECK="${PARITY_PIXEL_CHECK:-}"
+MAX_MAE="${PARITY_MAX_MAE:-2.0}"
 SAVE="${PARITY_SAVE:-}"
 FRAMES=()
 
@@ -86,7 +98,7 @@ if [ ! -d "$DATA_ROOT" ]; then
     echo "parity: data root not found: $DATA_ROOT" >&2
     exit 1
 fi
-if [ ! -f "$GODOT" ]; then
+if [ -z "$GODOT" ] || [ ! -f "$GODOT" ]; then
     echo "parity: Godot not found: $GODOT" >&2
     exit 1
 fi
@@ -97,12 +109,20 @@ fi
 
 mkdir -p "$OUT"
 
-DATA_WIN=$(cygpath -m "$DATA_ROOT")
-OUT_WIN=$(cygpath -m "$OUT")
+to_host_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+DATA_WIN=$(to_host_path "$DATA_ROOT")
+OUT_WIN=$(to_host_path "$OUT")
 SAVE_WIN=""
 if [ -n "$SAVE" ]; then
     SAVE=$(cd "$(dirname "$SAVE")" && pwd)/$(basename "$SAVE")
-    SAVE_WIN=$(cygpath -m "$SAVE")
+    SAVE_WIN=$(to_host_path "$SAVE")
 fi
 
 MAX_FRAMES=0
@@ -316,11 +336,26 @@ if [ "$PIXEL_CHECK" != "0" ]; then
         echo "parity: no rust PNG for pixel check: $RUST_PNG" >&2
         exit 1
     fi
-    python - "$RUST_PNG" "$GODOT_PNG" "$PIXEL_CHECK" <<'PY'
+    PYTHON_BIN="${PYTHON_BIN:-}"
+    if [ -z "$PYTHON_BIN" ]; then
+        for candidate in python3 python; do
+            resolved="$(command -v "$candidate" 2>/dev/null || true)"
+            if [ -n "$resolved" ] && "$resolved" -c "import sys" >/dev/null 2>&1; then
+                PYTHON_BIN="$resolved"
+                break
+            fi
+        done
+    fi
+    if [ -z "$PYTHON_BIN" ]; then
+        echo "parity: python3/python not found" >&2
+        exit 1
+    fi
+    "$PYTHON_BIN" - "$RUST_PNG" "$GODOT_PNG" "$PIXEL_CHECK" "$MAX_MAE" <<'PY'
 import sys
 from PIL import Image, ImageChops
 
-rust_path, godot_path, frames = sys.argv[1], sys.argv[2], sys.argv[3]
+rust_path, godot_path, frames, max_mae_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+max_mae = float(max_mae_raw)
 a = Image.open(rust_path).convert("RGB")
 b = Image.open(godot_path).convert("RGB")
 if a.size != b.size:
@@ -343,12 +378,19 @@ mask8 = diff.point(lambda v: 255 if v > 8 else 0).convert("L")
 mask32 = diff.point(lambda v: 255 if v > 32 else 0).convert("L")
 print(
     f"PIXEL frames={frames} size={a.size[0]}x{a.size[1]} mae={mae:.4f} "
+    f"max_mae={max_mae:.4f} "
     f"within8={within8 * 100:.2f}% within32={within32 * 100:.2f}% "
     f"max_channel_diff={max_diff} changed_pixels={changed}/{pixels} "
     f"({changed * 100.0 / pixels:.2f}%) bbox={diff.getbbox()} "
     f"bbox_gt8={mask8.getbbox()} bbox_gt32={mask32.getbbox()} "
     f"(ratios are per channel)"
 )
+if max_mae >= 0 and mae > max_mae:
+    print(
+        f"parity: pixel MAE {mae:.4f} exceeds PARITY_MAX_MAE={max_mae:.4f}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 PY
 fi
 

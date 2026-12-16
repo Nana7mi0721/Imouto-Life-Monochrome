@@ -43,3 +43,34 @@ jobs:
 
       - name: Workspace Unit Tests (Offline / Mock data)
         run: cargo test --workspace --no-fail-fast
+
+  tooling-and-audit:
+    name: Tooling Tests, Repo Audit & Redlines
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --disable-pip-version-check pillow
+
+      - name: Tooling unit tests
+        run: |
+          python3 -m unittest discover -s tools -p "test_*.py" -v
+          python3 -m unittest discover -s tools/package -p "test_*.py" -v
+
+      - name: Repository privacy & hygiene audit
+        run: python3 tools/release_audit.py --repo-scan
+
+      - name: Verify global engine redlines
+        run: |
+          set -euo pipefail
+          test "$(grep -c '^gradle_build/use_gradle_build=' godot/export_presets.cfg)" -eq 1
+          grep -Fxq "gradle_build/use_gradle_build=false" godot/export_presets.cfg
+          test "$(grep -c '^window/handheld/orientation=' godot/project.godot)" -eq 1
+          grep -Fxq "window/handheld/orientation=4" godot/project.godot

@@ -61,15 +61,27 @@ func _run() -> void:
 		return
 	print("frontend_integration: backlog pauses the runtime")
 
+	var before_close_clicks: int = view.runtime_left_clicks
 	view._input(_key(KEY_ESCAPE))
-	await process_frame
-	await physics_frame
 	if bool(view.get("_backlog").call("is_open")):
 		_fail("Escape did not close the backlog")
 		_finish()
 		return
 	if not bool(view.get("_modal_release_guard")):
-		_fail("closing the backlog left no release guard")
+		_fail("closing the backlog did not immediately arm release guard")
+		_finish()
+		return
+	view.set("mouse_down", 1)
+	await process_frame
+	await physics_frame
+	if not bool(view.get("_modal_release_guard")) or view.runtime_left_clicks != before_close_clicks:
+		_fail("held mouse bled through release guard after backlog close")
+		_finish()
+		return
+	view.set("mouse_down", 0)
+	await physics_frame
+	if bool(view.get("_modal_release_guard")):
+		_fail("release guard did not clear after input release")
 		_finish()
 		return
 	print("frontend_integration: backlog close consumed the click")
