@@ -76,6 +76,8 @@ func _init() -> void:
 	_test_pause_clears_input()
 	_test_wolftext_baseline_shift()
 	_test_android_storage_staging()
+	_test_android_trigger_half_rest_and_reset_preserves_elevated()
+	_test_b_button_dedupe_from_backlog_and_hide_ui()
 
 	print("android_touch: failures=", failures)
 	quit(0 if failures == 0 else 1)
@@ -427,6 +429,80 @@ func _test_android_storage_staging() -> void:
 
 	probe.free()
 	_remove_dir_recursive(sandbox)
+
+
+func _test_android_trigger_half_rest_and_reset_preserves_elevated() -> void:
+	var probe := _TouchProbe.new()
+	probe.android_data_src = "test_android"
+
+	var trig_motion := InputEventJoypadMotion.new()
+	trig_motion.axis = JOY_AXIS_TRIGGER_RIGHT
+	trig_motion.axis_value = 0.50
+	probe._input(trig_motion)
+	var trig: Dictionary = probe._joy_triggers[1]
+	_check(bool(trig["pressed"]), "Android 0.50 trigger initially registers press")
+	_check(int(trig["stuck_since_ms"]) >= 0, "Android 0.50 trigger starts stuck timer without >=0.90 history")
+	_check(not bool(trig["elevated"]), "trigger is not elevated before stuck timeout")
+
+	trig["stuck_since_ms"] = Time.get_ticks_msec() - 200
+	probe._step_joy_trigger_stuck()
+	_check(bool(trig["elevated"]), "Android 0.50 trigger auto-elevates after >150ms")
+	_check(not bool(trig["pressed"]), "auto-elevated 0.50 trigger clears pressed state")
+	_check(not probe._joy_rt_skip_held, "auto-elevated 0.50 trigger clears RT skip held")
+
+	probe._reset_joy_motion_state()
+	_check(bool(trig["elevated"]), "_reset_joy_motion_state preserves elevated hardware calibration")
+
+	probe._input(trig_motion)
+	_check(not bool(trig["pressed"]), "0.50 does not re-trigger while elevated (t_on=0.78)")
+
+	trig_motion.axis_value = 0.85
+	probe._input(trig_motion)
+	_check(bool(trig["pressed"]), "0.85 still triggers when elevated")
+
+	trig_motion.axis_value = 0.05
+	probe._input(trig_motion)
+	_check(not bool(trig["elevated"]) and not bool(trig["pressed"]), "full release <=0.15 clears elevated")
+	probe.free()
+
+
+func _test_b_button_dedupe_from_backlog_and_hide_ui() -> void:
+	var probe := _TouchProbe.new()
+	probe.force_touch_mode = true
+	probe.fake_at_title = true
+
+	var backlog = preload("res://scripts/BacklogOverlay.gd").new()
+	backlog.call("setup", null, null)
+	probe.set("_backlog", backlog)
+	backlog.call("open", ["line 1"])
+	_check(bool(backlog.call("is_open")), "backlog opens for B-button dedupe test")
+
+	var joy_b := InputEventJoypadButton.new()
+	joy_b.button_index = JOY_BUTTON_B
+	joy_b.pressed = true
+	probe._input(joy_b)
+	_check(not bool(backlog.call("is_open")), "JOY_BUTTON_B closes backlog")
+
+	probe._last_joy_cancel_msec = Time.get_ticks_msec() - 50
+	probe._notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
+	_check(probe._modal_kind.is_empty(), "GO_BACK 50ms after backlog B-press does not pop quit modal")
+	_check(probe.app_quits == 0, "GO_BACK 50ms after backlog B-press does not quit")
+
+	probe.set("_hide_ui", true)
+	probe._last_joy_cancel_msec = -100000
+	probe._input(joy_b)
+	_check(not bool(probe.get("_hide_ui")), "JOY_BUTTON_B exits hide-ui")
+
+	probe._last_joy_cancel_msec = Time.get_ticks_msec() - 50
+	probe._notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
+	_check(probe._modal_kind.is_empty(), "GO_BACK 50ms after hide-ui B-press does not pop quit modal")
+
+	probe._last_joy_cancel_msec = Time.get_ticks_msec() - 150
+	probe._notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
+	_check(probe._modal_kind == "quit_app", "GO_BACK >100ms after B-press opens quit_app at title")
+
+	backlog.free()
+	probe.free()
 
 
 func _touch(index: int, pressed: bool, pos: Vector2) -> InputEventScreenTouch:

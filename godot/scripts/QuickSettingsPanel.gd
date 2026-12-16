@@ -148,6 +148,23 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 			var start: Vector2 = _touch_starts.get(drag_event.index, local)
 			_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 		return result
+	if event is InputEventJoypadButton:
+		var joy_event := event as InputEventJoypadButton
+		if not joy_event.pressed:
+			return result
+		result["consumed"] = true
+		match joy_event.button_index:
+			JOY_BUTTON_B, JOY_BUTTON_BACK:
+				close()
+			JOY_BUTTON_DPAD_UP:
+				_move_focus(-1)
+			JOY_BUTTON_DPAD_DOWN:
+				_move_focus(1)
+			JOY_BUTTON_DPAD_LEFT:
+				_apply_focus_change(result, -1)
+			JOY_BUTTON_DPAD_RIGHT, JOY_BUTTON_A:
+				_apply_focus_change(result, 1)
+		return result
 	if event is InputEventKey:
 		var key_event := event as InputEventKey
 		if not key_event.pressed or key_event.echo:
@@ -160,26 +177,15 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 			KEY_ESCAPE:
 				close()
 			KEY_UP:
-				_focus = (_focus - 1 + ROW_COUNT) % ROW_COUNT
-				queue_redraw()
+				_move_focus(-1)
 			KEY_DOWN, KEY_TAB:
-				_focus = (_focus + 1) % ROW_COUNT
-				queue_redraw()
+				_move_focus(1)
 			KEY_LEFT:
-				var changed_left := _change_row(_focus, -1)
-				result["changed"] = changed_left["changed"]
-				result["value"] = changed_left["value"]
-				queue_redraw()
+				_apply_focus_change(result, -1)
 			KEY_RIGHT:
-				var changed_right := _change_row(_focus, 1)
-				result["changed"] = changed_right["changed"]
-				result["value"] = changed_right["value"]
-				queue_redraw()
+				_apply_focus_change(result, 1)
 			KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
-				var changed_enter := _change_row(_focus, 1)
-				result["changed"] = changed_enter["changed"]
-				result["value"] = changed_enter["value"]
-				queue_redraw()
+				_apply_focus_change(result, 1)
 		return result
 	return result
 
@@ -320,11 +326,25 @@ func _activate_row(row: int, local: Vector2) -> Dictionary:
 		return _set_segment(row, segment)
 	if row == 2:
 		var rect := _control_rect(row)
+		if not rect.has_point(local):
+			return {"changed": "", "value": 0}
 		if local.x <= rect.position.x + 44.0:
 			return _step_auto_save(-1)
 		if local.x >= rect.position.x + rect.size.x - 44.0:
 			return _step_auto_save(1)
 	return {"changed": "", "value": 0}
+
+
+func _move_focus(delta: int) -> void:
+	_focus = (_focus + delta + ROW_COUNT) % ROW_COUNT
+	queue_redraw()
+
+
+func _apply_focus_change(result: Dictionary, direction: int) -> void:
+	var changed := _change_row(_focus, direction)
+	result["changed"] = changed["changed"]
+	result["value"] = changed["value"]
+	queue_redraw()
 
 
 func _set_segment(row: int, segment: int) -> Dictionary:

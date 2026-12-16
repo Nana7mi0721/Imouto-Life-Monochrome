@@ -9,6 +9,35 @@ var load_save := ""
 var failures := 0
 
 
+class _HoldSkipProbe extends "res://scripts/GameView.gd":
+	var fake_at_title := false
+	var fake_save_ui_active := false
+	var fake_in_submenu := false
+	var fake_choices_active := false
+	var fake_message_active := true
+
+	func _ready() -> void:
+		pass
+
+	func _wolf_at_title() -> bool:
+		return fake_at_title
+
+	func _wolf_save_ui_active() -> bool:
+		return fake_save_ui_active
+
+	func _wolf_in_submenu() -> bool:
+		return fake_in_submenu
+
+	func _wolf_choices_active() -> bool:
+		return fake_choices_active
+
+	func _wolf_message_active() -> bool:
+		return fake_message_active
+
+	func _wolf_save_slot_at(_x: int, _y: int) -> Dictionary:
+		return {}
+
+
 func _init() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--data-root="):
@@ -68,7 +97,84 @@ func _run() -> void:
 		_finish()
 		return
 	print("frontend_touch_routing: dock tap is consumed")
+
+	# Two-finger interleaved lift: finger 0 holds canvas, finger 1 taps QuickDock tab,
+	# finger 0 lifts first, then finger 1 lifts. Zero orphan touches may remain.
+	dock.call("collapse")
+	await physics_frame
+	var before_interleaved: int = view.runtime_left_clicks
+	view._input(_touch_idx(0, center, true))
+	view._input(_touch_idx(1, tab, true))
+	if not bool(dock.call("is_expanded")):
+		_fail("finger 1 tapping dock tab while finger 0 held did not expand dock")
+		_finish()
+		return
+	view._input(_touch_idx(0, center, false))
+	view._input(_touch_idx(1, tab, false))
+	await physics_frame
+	if not (view.get("_touch_points") as Dictionary).is_empty():
+		_fail("interleaved two-finger QuickDock lift left orphan touch points")
+		_finish()
+		return
+	if int(dock.get("_touch_index")) != -1:
+		_fail("QuickDock retained stale _touch_index after interleaved lift")
+		_finish()
+		return
+	if view.runtime_left_clicks != before_interleaved + 1:
+		_fail("finger 0 release after QuickDock touch was swallowed or duplicated")
+		_finish()
+		return
+	print("frontend_touch_routing: QuickDock interleaved two-finger lift leaves zero orphans")
+
+	_test_hold_skip_long_hold_and_choice_stop()
 	_finish()
+
+
+func _test_hold_skip_long_hold_and_choice_stop() -> void:
+	var probe := _HoldSkipProbe.new()
+	probe.force_touch_mode = true
+	probe.wolf = RefCounted.new()
+	var center := Vector2(512.0, 288.0)
+
+	# Engage hold-skip, then simulate >15s stationary hold before orphan pruning runs.
+	probe._input(_touch_idx(0, center, true))
+	probe._touch_hold_started_usec = Time.get_ticks_usec() - 500000
+	probe._update_hold_skip(0.016)
+	if not probe._hold_skip_active:
+		_fail("hold-skip did not engage after hold threshold")
+		probe.free()
+		return
+	probe._touch_last_msec[0] = Time.get_ticks_msec() - 16000
+	probe._update_hold_skip(0.016)
+	probe._prune_orphan_touches()
+	if not probe._hold_skip_active or not probe._touch_points.has(0):
+		_fail("hold-skip >15s was pruned as orphan instead of staying active")
+		probe.free()
+		return
+
+	# Choices appearing must immediately stop hold-skip.
+	probe.fake_choices_active = true
+	probe._update_hold_skip(0.016)
+	if probe._hold_skip_active:
+		_fail("hold-skip did not auto-stop when choices became active")
+		probe.free()
+		return
+
+	# Selective orphan pruning: timed-out finger 1 is erased without dropping active finger 0.
+	probe.fake_choices_active = false
+	probe._input(_touch_idx(0, center, false))
+	probe._input(_touch_idx(0, center, true))
+	probe._input(_touch_idx(1, Vector2(600.0, 288.0), true))
+	probe._touch_last_msec[0] = Time.get_ticks_msec()
+	probe._touch_last_msec[1] = Time.get_ticks_msec() - 16000
+	probe._prune_orphan_touches()
+	if not probe._touch_points.has(0) or probe._touch_points.has(1):
+		_fail("_prune_orphan_touches did not selectively remove only timed-out finger")
+		probe.free()
+		return
+
+	probe.free()
+	print("frontend_touch_routing: hold-skip >15s & choice auto-stop verified")
 
 
 func _finish() -> void:
@@ -84,8 +190,12 @@ func _fail(what: String) -> void:
 
 
 func _touch(at: Vector2, pressed: bool) -> InputEventScreenTouch:
+	return _touch_idx(0, at, pressed)
+
+
+func _touch_idx(index: int, at: Vector2, pressed: bool) -> InputEventScreenTouch:
 	var event := InputEventScreenTouch.new()
-	event.index = 0
+	event.index = index
 	event.pressed = pressed
 	event.position = at
 	return event

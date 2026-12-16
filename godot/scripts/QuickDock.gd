@@ -53,7 +53,7 @@ var _alpha := 1.0
 var _idle := 0.0
 var _expanded_idle := 0.0
 var _hover := -1
-var _touch_active := false
+var _touch_index := -1
 
 
 func setup(bold: Font, regular: Font, is_mobile: bool) -> void:
@@ -105,6 +105,7 @@ func set_runtime_available(available: bool) -> void:
 	if not available:
 		_expanded = false
 		_hover = -1
+		_touch_index = -1
 	visible = mobile and (available or _expanded)
 	queue_redraw()
 
@@ -114,6 +115,7 @@ func is_expanded() -> bool:
 
 
 func collapse() -> void:
+	_touch_index = -1
 	if not _expanded:
 		return
 	_expanded = false
@@ -185,20 +187,20 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 	if event is InputEventScreenTouch:
 		var touch_event := event as InputEventScreenTouch
 		if not touch_event.pressed:
-			if _touch_active:
-				_touch_active = false
+			if _touch_index >= 0 and touch_event.index == _touch_index:
+				_touch_index = -1
 				return "consume"
 			return ""
 		_idle = 0.0
 		if not _expanded:
 			if _tab_hit_rect().has_point(local):
-				_touch_active = true
+				_touch_index = touch_event.index
 				_expanded = true
 				_expanded_idle = 0.0
 				queue_redraw()
 				return "consume"
 			return ""
-		_touch_active = true
+		_touch_index = touch_event.index
 		_expanded_idle = 0.0
 		if _collapse_rect().has_point(local):
 			collapse()
@@ -210,7 +212,8 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 			collapse()
 		return "consume"
 	if event is InputEventScreenDrag:
-		return "consume" if _touch_active else ""
+		var drag_event := event as InputEventScreenDrag
+		return "consume" if (_touch_index >= 0 and drag_event.index == _touch_index) else ""
 	return ""
 
 

@@ -330,6 +330,9 @@ class _ModalLayer extends Node2D:
 	var open := false
 	## A fatal startup error has no cancel action and uses the larger panel.
 	var error_mode := false
+	var mobile_toast := false
+	var safe_top := 10.0
+	var safe_right := 12.0
 	var title := ""
 	var body := ""
 	var body_multiline := false
@@ -342,6 +345,14 @@ class _ModalLayer extends Node2D:
 
 	func panel_rect() -> Rect2:
 		return ERROR_PANEL if error_mode else PANEL
+
+	func toast_rect() -> Rect2:
+		if mobile_toast:
+			return Rect2(
+				Vector2(LOGICAL_SIZE.x - safe_right - TOAST_RECT.size.x, safe_top + 48.0),
+				TOAST_RECT.size
+			)
+		return TOAST_RECT
 
 	## The clickable button boxes, left to right.
 	func button_rects() -> Array[Rect2]:
@@ -424,9 +435,10 @@ class _ModalLayer extends Node2D:
 				draw_rect(rects[index], border, false, 2.0 if focused else 1.0)
 				_draw_label(labels[index], rects[index], 22.0, true)
 		if not toast.is_empty():
-			draw_rect(TOAST_RECT, Color(0.09, 0.09, 0.11, 0.90), true)
-			draw_rect(TOAST_RECT, Color(0.62, 0.72, 0.86, 0.85), false, 1.0)
-			_draw_label(toast, TOAST_RECT, 19.0, false, Color(0.92, 0.94, 0.98, 1.0))
+			var t_rect := toast_rect()
+			draw_rect(t_rect, Color(0.09, 0.09, 0.11, 0.90), true)
+			draw_rect(t_rect, Color(0.62, 0.72, 0.86, 0.85), false, 1.0)
+			_draw_label(toast, t_rect, 19.0, false, Color(0.92, 0.94, 0.98, 1.0))
 
 	## Draws one centred label through the same shaper the runtime text uses,
 	## so the modal matches the game's own typography.
@@ -942,6 +954,9 @@ func _ensure_modal_layer() -> void:
 	_modal_layer = _ModalLayer.new()
 	_modal_layer.name = "ModalLayer"
 	_modal_layer.z_index = 1500
+	_modal_layer.mobile_toast = _is_mobile_touch()
+	_modal_layer.safe_top = _safe_top
+	_modal_layer.safe_right = _safe_right
 	# Fonts are resolved after this layer so an error during font setup still
 	# has readable text instead of an empty panel.
 	_modal_layer.bold_font = _make_system_ui_font(true)
@@ -1036,48 +1051,72 @@ func _apply_scale_mode(mode: int) -> void:
 		batch.texture_filter = filter
 
 
-## Maps the platform safe area into the 1024x576 logical canvas. Desktop and
-## headless runs keep the minimum margins; a phone notch only ever moves the
-## floating widgets inward.
-func _update_safe_insets() -> void:
+static func _compute_safe_insets(window_rect: Rect2i, safe_area: Rect2i) -> Dictionary:
 	var left := 12.0
 	var top := 10.0
 	var right := 12.0
 	var bottom := 10.0
+	if window_rect.size.x > 0 and window_rect.size.y > 0:
+		var target_aspect := LOGICAL_SIZE.x / LOGICAL_SIZE.y
+		var win_aspect := float(window_rect.size.x) / float(window_rect.size.y)
+		var canvas_w := float(window_rect.size.x)
+		var canvas_h := float(window_rect.size.y)
+		var canvas_x := float(window_rect.position.x)
+		var canvas_y := float(window_rect.position.y)
+		if win_aspect > target_aspect:
+			canvas_h = float(window_rect.size.y)
+			canvas_w = canvas_h * target_aspect
+			canvas_x += (float(window_rect.size.x) - canvas_w) * 0.5
+		else:
+			canvas_w = float(window_rect.size.x)
+			canvas_h = canvas_w / target_aspect
+			canvas_y += (float(window_rect.size.y) - canvas_h) * 0.5
+		var canvas_rect := Rect2(canvas_x, canvas_y, canvas_w, canvas_h)
+		var overlap := Rect2(safe_area).intersection(canvas_rect)
+		if overlap.size.x > 0.0 and overlap.size.y > 0.0 and canvas_rect.size.x > 0.0 and canvas_rect.size.y > 0.0:
+			var scale_x := LOGICAL_SIZE.x / canvas_rect.size.x
+			var scale_y := LOGICAL_SIZE.y / canvas_rect.size.y
+			left = maxf(12.0, (overlap.position.x - canvas_rect.position.x) * scale_x + 8.0)
+			top = maxf(10.0, (overlap.position.y - canvas_rect.position.y) * scale_y + 6.0)
+			right = maxf(12.0, (canvas_rect.end.x - overlap.end.x) * scale_x + 8.0)
+			bottom = maxf(10.0, (canvas_rect.end.y - overlap.end.y) * scale_y + 6.0)
+	return {
+		"left": clampf(left, 0.0, LOGICAL_SIZE.x * 0.2),
+		"top": clampf(top, 0.0, LOGICAL_SIZE.y * 0.2),
+		"right": clampf(right, 0.0, LOGICAL_SIZE.x * 0.2),
+		"bottom": clampf(bottom, 0.0, LOGICAL_SIZE.y * 0.2),
+	}
+
+
+## Maps the platform safe area into the 1024x576 logical canvas. Desktop and
+## headless runs keep the minimum margins; a phone notch only ever moves the
+## floating widgets inward.
+func _update_safe_insets() -> void:
+	var insets := {
+		"left": 12.0,
+		"top": 10.0,
+		"right": 12.0,
+		"bottom": 10.0,
+	}
 	if _is_mobile_touch() and DisplayServer.get_name() != "headless":
 		var window_size := DisplayServer.window_get_size()
 		if window_size.x > 0 and window_size.y > 0:
 			var window_rect := Rect2i(DisplayServer.window_get_position(), window_size)
 			var safe := DisplayServer.get_display_safe_area()
-			var overlap := safe.intersection(window_rect)
-			if overlap.size.x > 0 and overlap.size.y > 0:
-				var scale_x := LOGICAL_SIZE.x / float(window_size.x)
-				var scale_y := LOGICAL_SIZE.y / float(window_size.y)
-				left = maxf(12.0, float(overlap.position.x - window_rect.position.x) * scale_x + 8.0)
-				top = maxf(10.0, float(overlap.position.y - window_rect.position.y) * scale_y + 6.0)
-				right = maxf(
-					12.0,
-					float(window_rect.end.x - overlap.end.x) * scale_x + 8.0
-				)
-				bottom = maxf(
-					10.0,
-					float(window_rect.end.y - overlap.end.y) * scale_y + 6.0
-				)
-	_safe_left = clampf(left, 0.0, LOGICAL_SIZE.x * 0.2)
-	_safe_top = clampf(top, 0.0, LOGICAL_SIZE.y * 0.2)
-	_safe_right = clampf(right, 0.0, LOGICAL_SIZE.x * 0.2)
-	_safe_bottom = clampf(bottom, 0.0, LOGICAL_SIZE.y * 0.2)
+			insets = _compute_safe_insets(window_rect, safe)
+	_safe_left = float(insets["left"])
+	_safe_top = float(insets["top"])
+	_safe_right = float(insets["right"])
+	_safe_bottom = float(insets["bottom"])
 	if _quick_dock != null:
 		_quick_dock.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
 	if _touch_feedback != null:
 		_touch_feedback.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
-	if _gamepad_cursor != null and is_inside_tree():
-		var xform := get_global_transform_with_canvas()
-		var top_left := xform * Vector2.ZERO
-		var bot_right := xform * LOGICAL_SIZE
-		var gp_rect := Rect2(top_left, bot_right - top_left)
-		if gp_rect.size.x > 0.0 and gp_rect.size.y > 0.0:
-			_gamepad_cursor.call("set_viewport_rect", gp_rect)
+	if _modal_layer != null:
+		_modal_layer.mobile_toast = _is_mobile_touch()
+		_modal_layer.safe_top = _safe_top
+		_modal_layer.safe_right = _safe_right
+		_modal_layer.queue_redraw()
 
 
 static func _compute_clamped_window_rect(
@@ -1458,25 +1497,10 @@ func _update_joy_trigger(trig_idx: int, raw_value: float) -> bool:
 	var val := clampf(raw_value, 0.0, 1.0)
 	var trig: Dictionary = _joy_triggers[trig_idx]
 	trig["raw"] = val
-	if bool(trig["elevated"]):
-		if val <= JOY_TRIGGER_ANDROID_RECOVER:
-			trig["elevated"] = false
-			trig["saw_full_press"] = false
-			trig["stuck_since_ms"] = -1
-	else:
-		if val >= JOY_TRIGGER_ANDROID_PEAK:
-			trig["saw_full_press"] = true
-			trig["stuck_since_ms"] = -1
-		elif bool(trig["saw_full_press"]) and val >= JOY_TRIGGER_ANDROID_STUCK_MIN and val <= JOY_TRIGGER_ANDROID_STUCK_MAX:
-			var now := Time.get_ticks_msec()
-			if int(trig["stuck_since_ms"]) < 0:
-				trig["stuck_since_ms"] = now
-			elif now - int(trig["stuck_since_ms"]) > JOY_TRIGGER_ANDROID_STUCK_MS:
-				trig["elevated"] = true
-				trig["saw_full_press"] = false
-				trig["stuck_since_ms"] = -1
-		else:
-			trig["stuck_since_ms"] = -1
+	if bool(trig["elevated"]) and val <= JOY_TRIGGER_ANDROID_RECOVER:
+		trig["elevated"] = false
+		trig["saw_full_press"] = false
+		trig["stuck_since_ms"] = -1
 	var t_on := JOY_TRIGGER_ANDROID_ON if bool(trig["elevated"]) else JOY_TRIGGER_ON
 	var t_off := JOY_TRIGGER_ANDROID_OFF if bool(trig["elevated"]) else JOY_TRIGGER_OFF
 	var was_pressed := bool(trig["pressed"])
@@ -1487,6 +1511,26 @@ func _update_joy_trigger(trig_idx: int, raw_value: float) -> bool:
 		next_pressed = false
 		if not bool(trig["elevated"]) and val < JOY_TRIGGER_ANDROID_STUCK_MIN:
 			trig["saw_full_press"] = false
+	if not bool(trig["elevated"]):
+		if val >= JOY_TRIGGER_ANDROID_PEAK:
+			trig["saw_full_press"] = true
+			trig["stuck_since_ms"] = -1
+		elif (
+			(bool(trig["saw_full_press"]) or (_is_android_runtime() and next_pressed))
+			and val >= JOY_TRIGGER_ANDROID_STUCK_MIN
+			and val <= JOY_TRIGGER_ANDROID_STUCK_MAX
+		):
+			var now := Time.get_ticks_msec()
+			if int(trig["stuck_since_ms"]) < 0:
+				trig["stuck_since_ms"] = now
+			elif now - int(trig["stuck_since_ms"]) > JOY_TRIGGER_ANDROID_STUCK_MS:
+				trig["elevated"] = true
+				trig["saw_full_press"] = false
+				trig["stuck_since_ms"] = -1
+				if next_pressed and val <= JOY_TRIGGER_ANDROID_OFF:
+					next_pressed = false
+		else:
+			trig["stuck_since_ms"] = -1
 	if next_pressed != was_pressed:
 		trig["pressed"] = next_pressed
 		if next_pressed:
@@ -1503,7 +1547,8 @@ func _step_joy_trigger_stuck() -> void:
 	var now := Time.get_ticks_msec()
 	for trig_idx in range(_joy_triggers.size()):
 		var trig: Dictionary = _joy_triggers[trig_idx]
-		if bool(trig["elevated"]) or not bool(trig["saw_full_press"]) or int(trig["stuck_since_ms"]) < 0:
+		var stuck_eligible := bool(trig["saw_full_press"]) or (_is_android_runtime() and bool(trig["pressed"]))
+		if bool(trig["elevated"]) or not stuck_eligible or int(trig["stuck_since_ms"]) < 0:
 			continue
 		if now - int(trig["stuck_since_ms"]) > JOY_TRIGGER_ANDROID_STUCK_MS:
 			trig["elevated"] = true
@@ -1554,7 +1599,6 @@ func _reset_joy_motion_state() -> void:
 		trig["pressed"] = false
 		trig["saw_full_press"] = false
 		trig["stuck_since_ms"] = -1
-		trig["elevated"] = false
 	if _gamepad_cursor != null:
 		_gamepad_cursor.call("set_stick_axis", Vector2.ZERO)
 		_gamepad_cursor.call("set_pressed", false)
@@ -1569,8 +1613,17 @@ func _update_hold_skip(_delta: float) -> void:
 			or _touch_max_move >= TOUCH_TAP_MAX_MOVE
 			or _frontend_overlay_open()
 			or _modal_kind != ""
+			or _wolf_at_title()
+			or _wolf_save_ui_active()
+			or _wolf_in_submenu()
+			or _wolf_choices_active()
+			or not _wolf_message_active()
 		):
 			_stop_hold_skip()
+			return
+		var now_msec := Time.get_ticks_msec()
+		for idx in _touch_points.keys():
+			_touch_last_msec[idx] = now_msec
 		return
 	if _touch_hold_fired or _touch_hold_started_usec <= 0:
 		return
@@ -1952,6 +2005,10 @@ func _physics_process(_delta: float) -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if event is InputEventJoypadButton:
+		var top_joy := event as InputEventJoypadButton
+		if top_joy.pressed and top_joy.button_index == JOY_BUTTON_B:
+			_last_joy_cancel_msec = Time.get_ticks_msec()
 	if (
 		event is InputEventKey
 		or event is InputEventMouseButton
@@ -1967,6 +2024,8 @@ func _input(event: InputEvent) -> void:
 			var gp_motion := event as InputEventMouseMotion
 			var rel_px := gp_motion.relative.length() if gp_motion.relative.length_squared() > 0.0 else -1.0
 			_gamepad_cursor.call("on_mouse_motion", _event_local(event), rel_px)
+		elif event is InputEventMouseButton and (event as InputEventMouseButton).pressed:
+			_gamepad_cursor.call("hide_cursor")
 		elif event is InputEventScreenTouch or event is InputEventScreenDrag:
 			_gamepad_cursor.call("on_touch_event")
 	# F11 is a window-level presentation hotkey. Handle it before the modal
@@ -1994,16 +2053,28 @@ func _input(event: InputEvent) -> void:
 		_mark_input_handled()
 		return
 	if _backlog != null and bool(_backlog.call("is_open")):
+		var was_open := true
 		_backlog.call("handle_event", event, _event_local(event))
+		if was_open and not bool(_backlog.call("is_open")):
+			_clear_held_input()
+			_modal_release_guard = true
+			_backlog_was_open = false
+			queue_redraw()
 		_mark_input_handled()
 		return
 	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+		var was_open := true
 		var settings_result: Dictionary = _quick_settings.call(
 			"handle_event",
 			event,
 			_event_local(event)
 		)
 		_apply_quick_settings_result(settings_result)
+		if was_open and not bool(_quick_settings.call("is_open")):
+			_clear_held_input()
+			_modal_release_guard = true
+			_quick_settings_was_open = false
+			queue_redraw()
 		_mark_input_handled()
 		return
 	if _hide_ui:
@@ -2226,16 +2297,18 @@ func _prune_orphan_touches() -> void:
 	if _touch_points.is_empty():
 		return
 	var now := Time.get_ticks_msec()
+	var pruned_any := false
 	for idx in _touch_points.keys():
 		var last_msec := int(_touch_last_msec.get(idx, 0))
 		if now - last_msec > TOUCH_ORPHAN_TIMEOUT_MS:
-			if _hold_skip_active:
-				_stop_hold_skip()
-			_touch_points.clear()
-			_touch_starts.clear()
-			_touch_last_msec.clear()
-			_reset_touch_gesture()
-			return
+			_touch_points.erase(idx)
+			_touch_starts.erase(idx)
+			_touch_last_msec.erase(idx)
+			pruned_any = true
+	if pruned_any and _touch_points.is_empty():
+		if _hold_skip_active:
+			_stop_hold_skip()
+		_reset_touch_gesture()
 
 
 ## Pure touch gesture layer (never alters desktop mouse/key handling).
@@ -2336,7 +2409,7 @@ func _handle_screen_drag(event: InputEventScreenDrag) -> void:
 	if _touch_swipe_consumed:
 		return
 	if (
-		start.x <= TOUCH_EDGE_X
+		start.x <= maxf(TOUCH_EDGE_X, _safe_left + 28.0)
 		and delta.x >= TOUCH_SWIPE_MIN_PX
 		and absf(delta.y) < absf(delta.x)
 	):
@@ -2460,7 +2533,11 @@ func _handle_modal_event(event: InputEvent) -> void:
 				return
 		# A click outside the panel is a cancel, like Escape. The fatal startup
 		# dialog has no cancel path, so it ignores clicks outside its button.
-		if _modal_kind != "startup_error" and _modal_kind != "android_staging":
+		if (
+			_modal_kind != "startup_error"
+			and _modal_kind != "android_staging"
+			and not _modal_layer.panel_rect().has_point(point)
+		):
 			_close_modal()
 		return
 	if event is InputEventScreenTouch:
