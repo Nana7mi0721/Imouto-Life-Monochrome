@@ -586,32 +586,31 @@ impl App {
         // frames), so it joins the sprite list rather than the glyph list.
         let newest = self.game.messages.last().map(|m| m.frames);
         if let Some(frames) = newest {
-            let Some(layout) = self.game.rendered_message_layout() else {
-                unreachable!("the newest message has a layout");
-            };
-            if let Some(at) = layout.cursor {
-                let frame = wolf_game::message::cursor_frame(frames);
-                let src = [
-                    0,
-                    frame * wolf_game::message::CURSOR_FRAME_H,
-                    wolf_game::message::CURSOR_FRAME_W,
-                    wolf_game::message::CURSOR_FRAME_H,
-                ];
-                let dst = [
-                    at[0],
-                    at[1],
-                    wolf_game::message::CURSOR_FRAME_W as f32,
-                    wolf_game::message::CURSOR_FRAME_H as f32,
-                ];
-                if let Some(quad) = self.atlas.sprite_from(
-                    &mut self.game.assets,
-                    wolf_game::message::CURSOR_FILE,
-                    wolf_game::message::CURSOR_SLOT,
-                    src,
-                    dst,
-                    1.0,
-                ) {
-                    sprites.push(Self::tint_instance(&quad));
+            if let Some(layout) = self.game.rendered_message_layout() {
+                if let Some(at) = layout.cursor {
+                    let frame = wolf_game::message::cursor_frame(frames);
+                    let src = [
+                        0,
+                        frame * wolf_game::message::CURSOR_FRAME_H,
+                        wolf_game::message::CURSOR_FRAME_W,
+                        wolf_game::message::CURSOR_FRAME_H,
+                    ];
+                    let dst = [
+                        at[0],
+                        at[1],
+                        wolf_game::message::CURSOR_FRAME_W as f32,
+                        wolf_game::message::CURSOR_FRAME_H as f32,
+                    ];
+                    if let Some(quad) = self.atlas.sprite_from(
+                        &mut self.game.assets,
+                        wolf_game::message::CURSOR_FILE,
+                        wolf_game::message::CURSOR_SLOT,
+                        src,
+                        dst,
+                        1.0,
+                    ) {
+                        sprites.push(Self::tint_instance(&quad));
+                    }
                 }
             }
         }

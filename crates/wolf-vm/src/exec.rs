@@ -2218,7 +2218,7 @@ fn compound(kind: i32, current: i32, value: i32) -> i32 {
         // two ops as `v3 = clamp(v3, 1, v82)`.
         0x600 => current.max(value),
         0x700 => current.min(value),
-        0x800 => value.abs(),
+        0x800 => value.wrapping_abs(),
         0x900 => {
             // Angle from slope, in tenths of a degree.
             let deg = (value as f64).atan2(current as f64).to_degrees();
@@ -6452,5 +6452,19 @@ two"],
         assert_eq!(split_first_line("plain.ogg\n80"), ("plain.ogg", "80"));
         assert_eq!(split_first_line("plain.ogg\r"), ("plain.ogg", ""));
         assert_eq!(split_first_line("plain.ogg"), ("plain.ogg", ""));
+    }
+
+    #[test]
+    fn op121_abs_wraps_i32_min_without_panicking() {
+        assert_eq!(compound(0x800, 0, i32::MIN), i32::MIN);
+        let ev = event(
+            1,
+            "abs_i32_min",
+            vec![cmd(121, &[2_000_000, i32::MIN, 0, 0x800], &[])],
+        );
+        let mut vm = vm_with(vec![ev]);
+        vm.start_event(1).expect("event");
+        vm.step_frame(&mut Recorder::default());
+        assert_eq!(vm.vars.get(0), i32::MIN);
     }
 }

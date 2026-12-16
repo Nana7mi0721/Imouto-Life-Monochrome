@@ -4092,6 +4092,8 @@ func _exit_tree() -> void:
 	_clear_joy_keep_screen_on()
 	_wake_idle_throttle()
 	_join_android_stage_thread()
+	if wolf != null and wolf.has_method("ios_cancel_picker"):
+		wolf.ios_cancel_picker()
 	_cleanup_ios_export_temp()
 	if _save_transfer_dialog != null and is_instance_valid(_save_transfer_dialog):
 		_save_transfer_dialog.queue_free()

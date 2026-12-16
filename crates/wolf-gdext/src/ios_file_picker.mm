@@ -71,6 +71,18 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
 		}
 		return nil;
 	}
+	static const unsigned long long kMaxImportFileBytes = 64ULL * 1024ULL * 1024ULL;
+	NSNumber *fileSize = nil;
+	[source getResourceValue:&fileSize forKey:NSURLFileSizeKey error:NULL];
+	if (fileSize && fileSize.unsignedLongLongValue > kMaxImportFileBytes) {
+		if (scoped) {
+			[source stopAccessingSecurityScopedResource];
+		}
+		if (error) {
+			*error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
+		}
+		return nil;
+	}
 	NSString *name = source.lastPathComponent.length ? source.lastPathComponent : @"import.sav";
 	NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
 			[NSString stringWithFormat:@"ImoutoLife-import-%@-%@", NSUUID.UUID.UUIDString, name]];

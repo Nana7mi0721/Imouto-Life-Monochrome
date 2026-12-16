@@ -24,7 +24,7 @@ use godot::builtin::VarDictionary;
 use godot::classes::{FileAccess, Image, ProjectSettings, RefCounted};
 use godot::prelude::*;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 mod ios_file_picker;
 mod localclock;
 
@@ -38,7 +38,13 @@ use wolf_vm::{ChoiceReply, SoundAction, SoundChannel, WaitState};
 struct WolfGdext;
 
 #[gdextension]
-unsafe impl ExtensionLibrary for WolfGdext {}
+unsafe impl ExtensionLibrary for WolfGdext {
+    fn on_stage_deinit(stage: InitStage) {
+        if stage == InitStage::Scene {
+            ios_cancel_picker_impl();
+        }
+    }
+}
 
 /// Adapts Godot's random-access `FileAccess` to [`wolf_format::media_pack`].
 ///
@@ -190,6 +196,14 @@ fn ios_poll_picker_result() -> bool {
 fn ios_poll_picker_result() -> bool {
     false
 }
+
+#[cfg(target_os = "ios")]
+fn ios_cancel_picker_impl() {
+    ios_file_picker::cancel_pending();
+}
+
+#[cfg(not(target_os = "ios"))]
+fn ios_cancel_picker_impl() {}
 
 /// Resolves Godot's virtual `res://` / `user://` roots for `std::fs`.
 fn globalize_path(path: &str) -> PathBuf {
@@ -1145,6 +1159,12 @@ impl WolfGame {
     #[func]
     fn poll_ios_picker_result(&self) -> bool {
         ios_poll_picker_result()
+    }
+
+    /// Cancels any pending iOS file picker callback and clears buffered results.
+    #[func]
+    fn ios_cancel_picker(&self) {
+        ios_cancel_picker_impl();
     }
 
     /// Sends the live session back to the title screen.

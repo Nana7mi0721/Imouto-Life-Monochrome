@@ -123,7 +123,7 @@ impl<'a> Reader<'a> {
     pub fn u32_array(&mut self, n: usize) -> Result<Vec<u32>> {
         // Guard the allocation against a corrupt length field.
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            return Err(Error::eof(self.pos, n.saturating_mul(4), self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -135,7 +135,7 @@ impl<'a> Reader<'a> {
     /// Read `n` little-endian `i32`s.
     pub fn i32_array(&mut self, n: usize) -> Result<Vec<i32>> {
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            return Err(Error::eof(self.pos, n.saturating_mul(4), self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -204,7 +204,7 @@ impl<'a> Reader<'a> {
     pub fn t_str_array(&mut self) -> Result<Vec<String>> {
         let n = self.u32()? as usize;
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            return Err(Error::eof(self.pos, n.saturating_mul(4), self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -664,5 +664,26 @@ mod tests {
         assert!(!bad, "repaired payload must be strict GBK");
         assert!(text.starts_with("。…哑铃"), "got {text:?}");
         assert!(text.contains("20000円"), "got {text:?}");
+    }
+
+    #[test]
+    fn u32_array_saturates_eof_byte_count_on_overflow() {
+        let mut reader = Reader::new(&[]);
+        assert_eq!(
+            reader.u32_array(usize::MAX),
+            Err(Error::Eof {
+                pos: 0,
+                want: usize::MAX,
+                have: 0,
+            })
+        );
+        assert_eq!(
+            reader.i32_array(usize::MAX),
+            Err(Error::Eof {
+                pos: 0,
+                want: usize::MAX,
+                have: 0,
+            })
+        );
     }
 }

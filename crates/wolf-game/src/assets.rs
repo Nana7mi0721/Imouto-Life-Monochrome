@@ -32,6 +32,12 @@ pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 /// Refuse absurd dimensions early: a corrupt header must not ask for a 4 GiB buffer.
 pub const MAX_DIMENSION: u32 = 16_384;
 
+/// Maximum per-image decode allocation budget passed to `image::Limits` (128 MiB).
+const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Pixel cap aligned with `MAX_DECODE_ALLOC_BYTES` for RGBA8 output (`width * height * 4`).
+const MAX_DECODE_PIXELS: u64 = MAX_DECODE_ALLOC_BYTES / 4;
+
 /// The self-describing delta body used by the exact media pipeline.
 const DELTA_MAGIC: &[u8; 8] = b"WOLFDLT1";
 const DELTA_HEADER_LEN: usize = 24;
@@ -721,23 +727,17 @@ impl Assets {
             return Ok(self.cache_decoded(name, composed));
         }
 
-        let decoded = image::load_from_memory(&bytes).map_err(|source| AssetError::Decode {
-            name: name.to_owned(),
-            source,
-        })?;
-        let (width, height) = (decoded.width(), decoded.height());
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-            return Err(AssetError::BadSize {
+        let data = decode_image_bounded(&bytes, MAX_DIMENSION, None).map_err(|err| match err {
+            BoundedDecodeError::Decode(source) => AssetError::Decode {
+                name: name.to_owned(),
+                source,
+            },
+            BoundedDecodeError::BadSize { width, height }
+            | BoundedDecodeError::SizeMismatch { width, height, .. } => AssetError::BadSize {
                 name: name.to_owned(),
                 width,
                 height,
-            });
-        }
-        let rgba = decoded.to_rgba8().into_raw();
-        let data = ImageData::new(width, height, rgba).ok_or_else(|| AssetError::BadSize {
-            name: name.to_owned(),
-            width,
-            height,
+            },
         })?;
         Ok(self.cache_decoded(name, data))
     }
@@ -751,19 +751,27 @@ impl Assets {
         delta_source: AssetSource,
         chain: &mut Vec<String>,
     ) -> Result<(ImageData, u8), AssetError> {
-        let patch = image::load_from_memory(delta.payload)
-            .map_err(|source| delta_error(name, format!("cannot decode patch: {source}")))?;
-        let (patch_w, patch_h) = (patch.width(), patch.height());
-        if patch_w != delta.w || patch_h != delta.h {
-            return Err(delta_error(
-                name,
-                format!(
-                    "patch is {patch_w}x{patch_h}, expected {}x{}",
-                    delta.w, delta.h
+        let patch = decode_image_bounded(delta.payload, MAX_DIMENSION, Some((delta.w, delta.h)))
+            .map_err(|err| match err {
+                BoundedDecodeError::SizeMismatch {
+                    width,
+                    height,
+                    expected_width,
+                    expected_height,
+                } => delta_error(
+                    name,
+                    format!(
+                        "patch is {width}x{height}, expected {expected_width}x{expected_height}"
+                    ),
                 ),
-            ));
-        }
-        let patch_rgba = patch.to_rgba8().into_raw();
+                BoundedDecodeError::BadSize { width, height } => {
+                    delta_error(name, format!("patch has unusable size {width}x{height}"))
+                }
+                BoundedDecodeError::Decode(source) => {
+                    delta_error(name, format!("cannot decode patch: {source}"))
+                }
+            })?;
+        let patch_rgba = patch.rgba;
         let canvas_len = usize::try_from(delta.canvas_w)
             .ok()
             .and_then(|width| {
@@ -1040,6 +1048,80 @@ fn delta_error(name: &str, detail: impl Into<String>) -> AssetError {
         name: name.to_owned(),
         detail: detail.into(),
     }
+}
+
+#[derive(Debug)]
+enum BoundedDecodeError {
+    Decode(image::ImageError),
+    BadSize {
+        width: u32,
+        height: u32,
+    },
+    SizeMismatch {
+        width: u32,
+        height: u32,
+        expected_width: u32,
+        expected_height: u32,
+    },
+}
+
+/// Validates container header dimensions against `max_dim`, pixel cap, and optional
+/// `expected_size` before allocating the full decode buffer.
+fn decode_image_bounded(
+    bytes: &[u8],
+    max_dim: u32,
+    expected_size: Option<(u32, u32)>,
+) -> Result<ImageData, BoundedDecodeError> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| BoundedDecodeError::Decode(image::ImageError::IoError(err)))?;
+    probe.limits(limits.clone());
+    let (width, height) = probe
+        .into_dimensions()
+        .map_err(BoundedDecodeError::Decode)?;
+
+    let pixel_count = u64::from(width).checked_mul(u64::from(height));
+    if width == 0
+        || height == 0
+        || width > max_dim
+        || height > max_dim
+        || pixel_count.is_none_or(|pixels| pixels > MAX_DECODE_PIXELS)
+    {
+        return Err(BoundedDecodeError::BadSize { width, height });
+    }
+    if let Some((expected_width, expected_height)) = expected_size {
+        if width != expected_width || height != expected_height {
+            return Err(BoundedDecodeError::SizeMismatch {
+                width,
+                height,
+                expected_width,
+                expected_height,
+            });
+        }
+    }
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| BoundedDecodeError::Decode(image::ImageError::IoError(err)))?;
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(BoundedDecodeError::Decode)?;
+    let (decoded_w, decoded_h) = (decoded.width(), decoded.height());
+    if decoded_w != width || decoded_h != height {
+        return Err(BoundedDecodeError::BadSize {
+            width: decoded_w,
+            height: decoded_h,
+        });
+    }
+    let rgba = decoded.to_rgba8().into_raw();
+    ImageData::new(decoded_w, decoded_h, rgba).ok_or(BoundedDecodeError::BadSize {
+        width: decoded_w,
+        height: decoded_h,
+    })
 }
 
 /// Parses a `WOLFDLT1` body, returning `None` for an ordinary image.
@@ -1570,5 +1652,109 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&overlay);
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(chunk_type);
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&png_crc32(&body).to_be_bytes());
+    }
+
+    fn minimal_png_header_with(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        // Include a tiny zlib-terminated IDAT so `read_info()` accepts headers when limits pass.
+        push_png_chunk(
+            &mut out,
+            b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn decode_image_bounded_rejects_oversized_png_header_without_allocating() {
+        let header = minimal_png_header_with(MAX_DIMENSION + 1, MAX_DIMENSION + 1, 8, 6);
+        assert!(matches!(
+            decode_image_bounded(&header, MAX_DIMENSION, None),
+            Err(BoundedDecodeError::Decode(image::ImageError::Limits(_)))
+        ));
+
+        let root = scratch_dir("oversized-png-header");
+        std::fs::create_dir_all(root.join("Picture")).expect("dir");
+        std::fs::write(root.join("Picture/huge.png"), &header).expect("write");
+        let mut assets = Assets::new(&root);
+        assert!(assets.load("Picture/huge.png").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_image_bounded_and_delta_reject_mismatched_patch_size_before_decoding() {
+        // 16384x2049 8-bit grayscale passes max_dim and decoder max_alloc (~32 MiB), so the
+        // pre-decode pixel cap (> 33,554,432 pixels) must reject it before allocating RGBA8.
+        let big_gray_png = minimal_png_header_with(MAX_DIMENSION, 2049, 8, 0);
+        assert!(matches!(
+            decode_image_bounded(&big_gray_png, MAX_DIMENSION, Some((1, 1))),
+            Err(BoundedDecodeError::BadSize {
+                width: MAX_DIMENSION,
+                height: 2049,
+            })
+        ));
+
+        const PNG_1X1: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert!(matches!(
+            decode_image_bounded(&PNG_1X1, MAX_DIMENSION, Some((2, 2))),
+            Err(BoundedDecodeError::SizeMismatch {
+                width: 1,
+                height: 1,
+                expected_width: 2,
+                expected_height: 2,
+            })
+        ));
+
+        let root = scratch_dir("mismatched-delta");
+        std::fs::create_dir_all(root.join("Picture")).expect("dir");
+        let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + PNG_1X1.len());
+        delta.extend_from_slice(DELTA_MAGIC);
+        delta.push(DELTA_MODE_SPARSE_CROP);
+        delta.push(0);
+        for val in [4u16, 4u16, 0u16, 0u16, 2u16, 2u16, 0u16] {
+            delta.extend_from_slice(&val.to_le_bytes());
+        }
+        delta.extend_from_slice(&PNG_1X1);
+        std::fs::write(root.join("Picture/bad_delta.png"), &delta).expect("write");
+
+        let mut assets = Assets::new(&root);
+        assert!(matches!(
+            assets.load("Picture/bad_delta.png"),
+            Err(AssetError::Delta { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

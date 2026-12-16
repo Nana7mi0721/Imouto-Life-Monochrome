@@ -1,11 +1,15 @@
 use std::cell::RefCell;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(any(target_os = "ios", test))]
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "ios")]
 use std::time::{Duration, Instant};
 
 use godot::prelude::*;
 
+#[cfg(target_os = "ios")]
 extern "C" {
     fn wolf_ios_present_import_picker();
     fn wolf_ios_present_export_picker(source_path: *const c_char, suggested_name: *const c_char);
@@ -13,10 +17,12 @@ extern "C" {
 
 /// A picker that stays armed longer than this is treated as abandoned, so a
 /// missed callback cannot lock the feature for the rest of the session.
+#[cfg(target_os = "ios")]
 const PICKER_STALE_AFTER: Duration = Duration::from_secs(600);
 
 struct Pending {
     callback: Callable,
+    #[cfg(target_os = "ios")]
     armed_at: Instant,
 }
 
@@ -40,6 +46,7 @@ fn take_result() -> Option<(String, i32)> {
         .take()
 }
 
+#[cfg(target_os = "ios")]
 fn arm(callback: Callable) -> bool {
     let armed = PENDING_CALLBACK.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -61,6 +68,7 @@ fn arm(callback: Callable) -> bool {
     armed
 }
 
+#[cfg(target_os = "ios")]
 pub fn pick_import(callback: Callable) -> bool {
     if !arm(callback) {
         return false;
@@ -71,6 +79,7 @@ pub fn pick_import(callback: Callable) -> bool {
     true
 }
 
+#[cfg(target_os = "ios")]
 pub fn export_file(source_path: &str, suggested_name: &str, callback: Callable) -> bool {
     let Ok(source) = CString::new(source_path) else {
         return false;
@@ -106,6 +115,17 @@ pub extern "C" fn wolf_gdext_ios_picker_result(path: *const c_char, status: c_in
     }
 }
 
+/// Clears any pending picker callback and discards any buffered picker result.
+///
+/// Called when the scene or extension shuts down so a late UIKit callback
+/// cannot invoke a destroyed GDScript receiver.
+pub fn cancel_pending() {
+    PENDING_CALLBACK.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+    let _ = take_result();
+}
+
 /// Consumes a picker result on the Godot thread.
 ///
 /// Must be called from the scene thread (the front-end polls it from
@@ -117,6 +137,9 @@ pub fn poll_result() -> bool {
     let Some(pending) = PENDING_CALLBACK.with(|slot| slot.borrow_mut().take()) else {
         return false;
     };
+    if !pending.callback.is_valid() {
+        return false;
+    }
     pending.callback.call_deferred(&[
         GString::from(path.as_str()).to_variant(),
         (status as i64).to_variant(),
@@ -137,5 +160,16 @@ mod tests {
         wolf_gdext_ios_picker_result(second.as_ptr(), 2);
         assert_eq!(take_result(), Some(("first.sav".to_owned(), 0)));
         assert_eq!(take_result(), None);
+    }
+
+    #[test]
+    fn cancel_pending_clears_buffered_result_and_pending_slot() {
+        let _ = take_result();
+        let path = CString::new("pending.sav").expect("CString");
+        wolf_gdext_ios_picker_result(path.as_ptr(), 0);
+        cancel_pending();
+        assert_eq!(take_result(), None);
+        assert!(!poll_result());
+        PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
     }
 }
