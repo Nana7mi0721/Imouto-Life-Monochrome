@@ -35,21 +35,18 @@ fn running(game: &Game, id: u32) -> bool {
 fn blocked_event_cleans_up_before_a_page_switch() {
     let root = data_root();
     let save = root.join("Save").join("SaveData01.sav");
-    if !save.is_file() {
-        eprintln!("skipping: no SaveData01 under {}", root.display());
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return;
     }
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root: {err}");
-            return;
-        }
-    };
-    if game.load_save(&save).is_err() {
-        eprintln!("skipping: cannot load SaveData01");
-        return;
-    }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.auto_choice = false;
     game.screen.clear();

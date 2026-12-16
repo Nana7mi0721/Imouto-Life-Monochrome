@@ -36,24 +36,16 @@ fn open_loaded(slot: u32) -> Option<Game> {
     let path = data_root()
         .join("Save")
         .join(format!("SaveData{slot:02}.sav"));
-    if !path.is_file() {
-        eprintln!("skipping: missing save {}", path.display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !path.is_file()
+    {
+        eprintln!("skipping: missing WOLF data or save {}", path.display());
         return None;
     }
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!(
-                "skipping: cannot open data root {}: {err}",
-                data_root().display()
-            );
-            return None;
-        }
-    };
-    if let Err(err) = savegame::load_into(&mut game, &path) {
-        eprintln!("skipping: cannot load {}: {err}", path.display());
-        return None;
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    savegame::load_into(&mut game, &path).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     Some(game)

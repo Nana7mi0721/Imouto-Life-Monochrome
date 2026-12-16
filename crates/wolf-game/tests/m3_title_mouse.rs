@@ -60,13 +60,17 @@ fn save_fingerprint() -> Vec<u8> {
 
 /// Boots the title map and runs to the three-option choice prompt.
 fn open_title() -> Option<Game> {
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping title-mouse tests: {err}");
-            return None;
-        }
-    };
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!(
+            "skipping title-mouse tests: no WOLF data under {}",
+            root.display()
+        );
+        return None;
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
     if let Err(err) = game.boot() {

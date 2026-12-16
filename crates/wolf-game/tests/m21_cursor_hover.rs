@@ -255,10 +255,7 @@ fn open_raid() -> Option<Game> {
     }
     let bytes = std::fs::read(root.join("MapData").join("SampleMapA.mps")).expect("map");
     let map = Map::parse(&bytes).expect("map parse");
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
-        return None;
-    };
+    let mut game = Game::new(&root).expect("open WOLF data");
     // Ev 18 and Ev 19 both run on `var100 >= 1`.
     game.vm.vars.set(100, 1);
     game.vm.vars.set(101, RAID_TOUCHES);

@@ -57,17 +57,19 @@ fn save_path() -> PathBuf {
 /// and the bedroom HUD, and stops there, so start_event drives a known state.
 fn open_loaded_bedroom() -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping mouse-menu tests: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&save_path()) {
-        eprintln!("skipping mouse-menu tests: {err}");
+    let save = save_path();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping mouse-menu tests: no WOLF data or save at {}",
+            save.display()
+        );
         return None;
     }
+    let mut game = Game::new(root).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     // Let messages dismiss themselves so events march to the next choice without input.
     game.auto_advance = true;
     game.auto_choice = false;

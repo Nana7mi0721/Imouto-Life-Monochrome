@@ -263,11 +263,16 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-16）
 
+* **2026-12-16 `397a3828` 第二轮盲审收口整改 R2-W1–R2-W6 落地（未发版）**：
+  按工单 `docs/reviews/work_order_round2_audit_397a3828_remediation.md` 完成 22 项已复核缺陷（12 P1 + 8 P2 + 2 P3）与 5 处互补边界，分 6 个顺序原子提交落地（`7c6966f` R2-W1 存档解析 OOM 预算与导入回滚/规范化 / `ac82637` R2-W2 `_bg_resume` 竞态、显存裁剪与静止降频 / `02b5392` R2-W3 移动端输入状态机、浮层重置与 Android 解包取消 / `91bbe99` R2-W4 iOS 文件选择器 `request_id` 与临时文件闭环 / `55b6f19` R2-W5 隐私脱敏、iOS CI 内容寻址与跨平台打包修复 / R2-W6 假绿测试清理、`smoke-godot.sh` 25 套与 `ci.yml` `godot-headless` 零数据门禁）：
+  - 红线零偏移：`window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、六大引擎契约、桌面选项行高 `27.0 px` 均完好，`work/Data` 未改。
+  - 全量门禁：`cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` / `WOLF_DATA_ROOT=no-such-dir cargo test --workspace` 全绿；`m17_ui_regressions` 23/23；`wolf-cli verify` PASS 64 / 1 SKIP；Python 单测 `tools` 21/21 + `tools/package` 17/17；`release_audit.py --repo-scan` `leaks=0`；`build-godot.sh && smoke-godot.sh` 25/25 全绿。未创建 tag / Release 或上传资产。
+
 * **2026-12-16 `da945228` 全量审查复核整改 W1–W6 落地（未发版）**：
   按工单 `docs/reviews/work_order_audit_da945228_remediation.md` 完成 6 个顺序提交（`1ded76f` W1 Rust 安全防线 /
   `2268e1f` W2 静止降频与 60 Hz transcript 修订缓存 / `7f5a676` W3 手柄光标、安全区画布折算与触控路由 /
   `9aecb38` W4 后台恢复清理、黑匣子脱敏、ZIP/sav 安全与仓内隐私审计 / `b34cf34` W5 桌面窗口 F11/DWM 钳制、
-  CI 门禁、iOS 排除图标与 `smoke-godot.sh` 接入 24 套无头测试 / W6 文档与版本同步）：
+  CI 门禁、iOS 排除图标与 `smoke-godot.sh` 接入 24 套无头测试 / `397a382` W6 文档与版本同步）：
   - 全仓红线完好：`window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、六大引擎契约与桌面选项行高 `27.0 px` 未动，`work/Data` 未改。
   - `release_audit.py --repo-scan` 覆盖除 `godot/addons/` 外全部跟踪文本文件且 `leaks=0`；`ci.yml` 新增 `tooling-and-audit` 自动门禁；`ios-unsigned.yml` 补 `fetch-depth: 0` 恢复模板 Artifact 复用。
   - 文档与工具元数据已对齐至 `v0.1.4`（iOS build 8、9 Cargo crates、24 套 Godot 无头回归）。未创建新 tag / Release 或上传新资产。

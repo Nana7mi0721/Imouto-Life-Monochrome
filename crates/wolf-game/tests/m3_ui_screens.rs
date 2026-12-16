@@ -93,13 +93,13 @@ fn open_loaded_bedroom() -> Option<Game> {
         eprintln!("skipping: data root not found at {}", root.display());
         return None;
     }
-    let mut game = match Game::new(root) {
-        Ok(game) => game,
-        Err(_) => {
-            eprintln!("skipping: Game::new failed");
-            return None;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.set_choice_cursor(1);
     game.auto_choice = true;

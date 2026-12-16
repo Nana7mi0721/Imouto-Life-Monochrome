@@ -41,10 +41,7 @@ fn a_resumed_map_keeps_the_mps_suffix_and_finds_its_scenery() {
         eprintln!("skipping: {} is missing", save_path_display());
         return;
     };
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open data root {}", root.display());
-        return;
-    };
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.load_save(&save_path).expect("the shipping save loads");
     game.frame();
 

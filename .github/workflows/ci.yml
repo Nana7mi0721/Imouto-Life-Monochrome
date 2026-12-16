@@ -74,3 +74,98 @@ jobs:
           grep -Fxq "gradle_build/use_gradle_build=false" godot/export_presets.cfg
           test "$(grep -c '^window/handheld/orientation=' godot/project.godot)" -eq 1
           grep -Fxq "window/handheld/orientation=4" godot/project.godot
+
+  godot-headless:
+    name: Godot Zero-Data Headless Tests
+    runs-on: windows-latest
+    env:
+      GODOT_VERSION: "4.7.2"
+      GODOT_RELEASE: "4.7.2-stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-godot-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-godot-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Godot Windows editor
+        id: godot_cache
+        uses: actions/cache@v4
+        with:
+          path: work/out/ci-godot
+          key: godot-win64-${{ env.GODOT_RELEASE }}
+
+      - name: Download Godot Windows editor
+        if: steps.godot_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/out/ci-godot
+          ZIP_PATH="$RUNNER_TEMP/godot-win64.zip"
+          curl -L --fail --retry 3 \
+            -o "$ZIP_PATH" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_win64.exe.zip"
+          unzip -qo "$ZIP_PATH" -d work/out/ci-godot
+          rm -f "$ZIP_PATH"
+
+      - name: Build GDExtension & import Godot project
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_EXE="$PWD/work/out/ci-godot/Godot_v${GODOT_RELEASE}_win64.exe"
+          test -f "$GODOT_EXE"
+          bash tools/build-godot.sh
+          if [ ! -f godot/.godot/extension_list.cfg ]; then
+            python tools/run_godot_headless.py \
+              --godot "$(cygpath -w "$GODOT_EXE")" \
+              --project "$(cygpath -w "$PWD/godot")" \
+              --mode import \
+              --expect-file "$(cygpath -w "$PWD/godot/.godot/extension_list.cfg")"
+          fi
+
+      - name: Run zero-data Godot headless regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_EXE="$PWD/work/out/ci-godot/Godot_v${GODOT_RELEASE}_win64.exe"
+          for script in \
+            key_map.gd \
+            mouse_latch.gd \
+            display_hotkeys.gd \
+            frontend_ui.gd \
+            backlog_overlay.gd \
+            android_staging_async.gd \
+            android_touch.gd \
+            startup_error_and_f11.gd \
+            crash_flight_recorder.gd
+          do
+            echo "==> $script"
+            "$GODOT_EXE" --headless --path godot --script "res://tests/$script"
+          done
+          echo "==> save_transfer.gd (zero-data)"
+          "$GODOT_EXE" --headless --path godot --script res://tests/save_transfer.gd -- \
+            --root="$PWD/work/out/save_transfer_test"
+          if [ -f "/c/Windows/Fonts/msyhbd.ttc" ] && [ -f "/c/Windows/Fonts/msyh.ttc" ]; then
+            echo "==> text_probe.gd --mode=check"
+            "$GODOT_EXE" --headless --path godot --script res://tests/text_probe.gd -- --mode=check
+          fi

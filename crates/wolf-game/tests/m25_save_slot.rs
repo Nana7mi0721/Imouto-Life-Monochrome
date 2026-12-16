@@ -84,10 +84,10 @@ fn grid() -> Option<Game> {
         eprintln!("skipping: no {}", save.display());
         return None;
     }
-    let mut game = Game::new(&root).ok()?;
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
-    game.load_save(&save).ok()?;
+    game.load_save(&save).expect("load save");
     assert!(game.start_event(131), "CE131 セーブ欄実行 starts");
     for _ in 0..40 {
         game.frame();
@@ -654,13 +654,13 @@ fn a_load_returns_to_the_map_and_does_not_enter_the_album() {
 #[test]
 fn a_missing_file_is_not_queued() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     let missing = root.join("Save").join("SaveData99.sav");
     assert!(game.request_load(&missing).is_err());
 }

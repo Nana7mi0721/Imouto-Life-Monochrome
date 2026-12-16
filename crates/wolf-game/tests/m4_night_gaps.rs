@@ -37,17 +37,16 @@ fn save_path(root: &Path) -> PathBuf {
 
 fn open_loaded() -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root {root:?}: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&save_path(&root)) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    let save = save_path(&root);
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!("skipping: no WOLF data or SaveData01 under {root:?}");
         return None;
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load SaveData01");
     game.auto_advance = false;
     game.auto_choice = false;
     Some(game)
@@ -179,17 +178,16 @@ fn displeasure_formula_is_100_percent_at_18_and_crosses_120_after_21() {
     // values on both sides of the boundary: 21 -> 116%, 22 -> 122%.
     for v64 in [18i32, 21, 22, 36] {
         let root = data_root();
-        let mut game = match Game::new(root.clone()) {
-            Ok(game) => game,
-            Err(err) => {
-                eprintln!("skipping: {err}");
-                return;
-            }
-        };
-        if let Err(err) = game.load_save(&save_path(&root)) {
-            eprintln!("skipping: {err}");
+        let save = save_path(&root);
+        if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+            && !root.join("CommonEvent.dat").is_file())
+            || !save.is_file()
+        {
+            eprintln!("skipping: no WOLF data or SaveData01 under {root:?}");
             return;
         }
+        let mut game = Game::new(root.clone()).expect("open WOLF data");
+        game.load_save(&save).expect("load save");
         game.vm.vars.set(63, 100);
         game.vm.vars.set(64, v64);
         game.vm.vars.set(24, 40);

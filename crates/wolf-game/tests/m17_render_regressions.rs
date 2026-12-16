@@ -120,13 +120,14 @@ fn open_balloon_scene() -> Option<(Game, Map)> {
         eprintln!("skipping: no WOLF data at {root:?}");
         return None;
     }
-    let mut game = Game::new(root.clone()).ok()?;
-    game.prime_engine();
     let save = root.join("Save").join("SaveData01.sav");
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    if !save.is_file() {
+        eprintln!("skipping: no SaveData01 under {}", root.display());
         return None;
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.prime_engine();
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.screen.clear();
     game.messages.clear();

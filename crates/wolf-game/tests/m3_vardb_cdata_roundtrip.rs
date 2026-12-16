@@ -47,13 +47,14 @@ fn save_file(slot: u32) -> PathBuf {
 }
 
 fn open_new() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 fn open_loaded(slot: u32) -> Option<Game> {

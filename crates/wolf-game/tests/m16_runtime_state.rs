@@ -48,16 +48,9 @@ fn open_game() -> Option<Game> {
         );
         return None;
     }
-    match Game::new(root) {
-        Ok(mut game) => {
-            game.auto_events.set_enabled(false);
-            Some(game)
-        }
-        Err(err) => {
-            eprintln!("skipping m16_runtime_state: cannot create Game: {err}");
-            None
-        }
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    game.auto_events.set_enabled(false);
+    Some(game)
 }
 
 fn save_data_one() -> Option<PathBuf> {

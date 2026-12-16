@@ -263,6 +263,14 @@ func _check_quick_settings() -> void:
 	panel.free()
 
 
+func _count_active_ripples(feedback: Node) -> int:
+	var count := 0
+	for ripple in (feedback.get("_ripples") as Array):
+		if bool(ripple.get("active", false)):
+			count += 1
+	return count
+
+
 func _check_touch_feedback() -> void:
 	var feedback = TouchFeedbackScript.new()
 	feedback.call("setup", true)
@@ -271,11 +279,16 @@ func _check_touch_feedback() -> void:
 	feedback.call("add_ripple", Vector2(420.0, 300.0))
 	feedback.call("add_ripple", Vector2(440.0, 300.0))
 	feedback.call("add_ripple", Vector2(460.0, 300.0))
+	_expect(_count_active_ripples(feedback) == 3, "feedback caps active ripples at 3 slots")
 	feedback.call("tick", 0.05)
+	_expect(_count_active_ripples(feedback) == 3, "active ripples persist before RIPPLE_SECONDS")
 	feedback.call("set_skip_badge", true)
 	feedback.call("show_hide_hint")
+	_expect(bool(feedback.get("_skip_badge")), "skip badge turns on")
+	_expect(bool(feedback.get("_hide_hint_active")), "hide hint turns on")
 	feedback.call("tick", 1.5)
-	_expect(true, "feedback layer tolerates four ripples and a timeout")
+	_expect(_count_active_ripples(feedback) == 0, "all ripples expire after timeout")
+	_expect(not bool(feedback.get("_hide_hint_active")), "mobile hide hint expires after timeout")
 	feedback.free()
 	var desktop = TouchFeedbackScript.new()
 	desktop.call("setup", false)

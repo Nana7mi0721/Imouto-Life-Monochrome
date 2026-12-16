@@ -60,21 +60,20 @@ fn visible(raw: &str) -> String {
 #[test]
 fn event_one_runs_ce268_and_the_name_reaches_the_balloon_plate() {
     let root = data_root();
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root {root:?}: {err}");
-            return;
-        }
-    };
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!("skipping: no WOLF data or SaveData01 under {root:?}");
+        return;
+    }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
     // The balloon display event CE270 is a 常時作動 coroutine; the real load path
     // starts the engine events before restoring the save. Without this the interface
     // events run but nothing paints the balloon.
     game.prime_engine();
-    if let Err(err) = game.load_save(&root.join("Save").join("SaveData01.sav")) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
-        return;
-    }
+    game.load_save(&save).expect("load SaveData01");
     game.auto_advance = false;
     // The save snapshot also contains whatever balloon window the player left open.
     // Start from an empty screen so the pictures below are attributable to this run.

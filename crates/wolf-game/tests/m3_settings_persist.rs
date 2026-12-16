@@ -81,19 +81,21 @@ fn visible(raw: &str) -> String {
 }
 
 fn bedroom() -> Option<Game> {
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return None;
-        }
-    };
-    game.start_engine_events();
-    let save = data_root().join("Save").join("SaveData01.sav");
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: {err}");
+    let root = data_root();
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping: missing WOLF data or save under {}",
+            root.display()
+        );
         return None;
     }
+    let mut game = Game::new(root).expect("open WOLF data");
+    game.start_engine_events();
+    game.load_save(&save).expect("load save");
     for _ in 0..5 {
         game.frame();
     }
@@ -401,13 +403,17 @@ fn scratch_dir(case: &str) -> PathBuf {
 }
 
 fn open_settings_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping settings test: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!(
+            "skipping settings test: no WOLF data under {}",
+            root.display()
+        );
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 /// The shipped System.sav is the settings source: volumes 100/100/100, the three
@@ -679,10 +685,11 @@ fn loading_a_numbered_save_does_not_change_the_global_settings() {
     };
     let before = game.settings();
     let path = data_root().join("Save").join("SaveData01.sav");
-    if let Err(err) = game.load_save(&path) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    if !path.is_file() {
+        eprintln!("skipping: missing save at {}", path.display());
         return;
     }
+    game.load_save(&path).expect("load save");
     assert_eq!(
         game.settings(),
         before,
@@ -712,10 +719,11 @@ fn save_system_settings_after_a_load_keeps_the_system_save_skeleton() {
     };
     let original = SaveFile::parse(&guard.original).expect("parse System.sav");
     let path = data_root().join("Save").join("SaveData01.sav");
-    if let Err(err) = game.load_save(&path) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    if !path.is_file() {
+        eprintln!("skipping: missing save at {}", path.display());
         return;
     }
+    game.load_save(&path).expect("load save");
     game.set_settings(GlobalSettings {
         bgm_volume: 60,
         se_volume: 70,

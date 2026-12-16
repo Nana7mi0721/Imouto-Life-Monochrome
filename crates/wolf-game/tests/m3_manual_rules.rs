@@ -47,16 +47,14 @@ fn save_dir() -> PathBuf {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!(
-                "skipping: cannot open data root {}: {err}",
-                data_root().display()
-            );
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 /// 直接读 SaveData01.sav 建立 Game（不跑标题/auto_choice 的 1600 帧，避免随机动作污染基线）。
@@ -68,10 +66,7 @@ fn open_loaded() -> Option<Game> {
         return None;
     }
     let mut game = open_game()?;
-    if let Err(err) = savegame::load_into(&mut game, &path) {
-        eprintln!("skipping: cannot load {}: {err}", path.display());
-        return None;
-    }
+    savegame::load_into(&mut game, &path).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     Some(game)

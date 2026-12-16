@@ -56,18 +56,16 @@ fn out_dir() -> PathBuf {
 /// Loads one shipped save into a fresh game and writes it back to `written`.
 fn round_trip(slot: u32, written: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
     let path = save_file(slot);
-    if !path.is_file() {
-        eprintln!("skipping: no save at {}", path.display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !path.is_file()
+    {
+        eprintln!("skipping: no WOLF data or save at {}", path.display());
         return None;
     }
     let original = std::fs::read(&path).expect("the shipped save is readable");
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return None;
-        }
-    };
+    let mut game = Game::new(root).expect("open WOLF data");
     game.load_save(&path).expect("the shipped save loads");
     std::fs::create_dir_all(written.parent().unwrap()).expect("work/out is writable");
     let _ = std::fs::remove_file(written);

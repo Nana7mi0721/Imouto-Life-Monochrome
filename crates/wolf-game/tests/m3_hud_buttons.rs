@@ -77,11 +77,18 @@ fn visible(raw: &str) -> String {
 /// Loading the save directly would leave MapRuntime with zero events, so the
 /// point-and-click trigger-0 pages would not be collected.
 fn load_bedroom() -> Option<Game> {
-    if !data_root().join("Save/SaveData01.sav").is_file() {
-        eprintln!("skipping: no SaveData01 under {}", data_root().display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !root.join("Save/SaveData01.sav").is_file()
+    {
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return None;
     }
-    let mut game = Game::new(data_root()).ok()?;
+    let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.set_choice_cursor(1); // title menu menu2 = load
     game.auto_choice = true;

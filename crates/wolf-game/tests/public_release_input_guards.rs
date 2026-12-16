@@ -32,22 +32,12 @@ fn open_game() -> Option<Game> {
         );
         return None;
     }
-    match Game::new(root.clone()) {
-        Ok(mut game) => {
-            // These guards are about map/host input. The shipped conditional
-            // background events include unrelated key pollers, so keep this test
-            // fixture to the map scripts it explicitly installs.
-            game.auto_events = Default::default();
-            Some(game)
-        }
-        Err(err) => {
-            eprintln!(
-                "skipping input-guard tests: cannot open {}: {err}",
-                root.display()
-            );
-            None
-        }
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    // These guards are about map/host input. The shipped conditional
+    // background events include unrelated key pollers, so keep this test
+    // fixture to the map scripts it explicitly installs.
+    game.auto_events = Default::default();
+    Some(game)
 }
 
 fn cmd(opcode: u32, args: &[i32], strings: &[&str]) -> Slot {

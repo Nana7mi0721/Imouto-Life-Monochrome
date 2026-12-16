@@ -67,17 +67,19 @@ fn visible(raw: &str) -> String {
 /// the bedroom HUD, and stops there, so start_event drives an event from a known state.
 fn open_loaded_bedroom() -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping night-action tests: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&root.join("Save").join("SaveData01.sav")) {
-        eprintln!("skipping night-action tests: {err}");
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping night-action tests: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return None;
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     // Let messages dismiss themselves so events march to the next choice without input.
     game.auto_advance = true;
     game.auto_choice = false;

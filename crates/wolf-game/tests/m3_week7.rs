@@ -53,13 +53,14 @@ fn data_root() -> PathBuf {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 /// 打开一个"基线已归一"的 Game：全新 Game 的运行期变量数据库可能缺少模板
@@ -76,7 +77,7 @@ fn normalized_game() -> Option<Game> {
         scratch_seq()
     ));
     game.save_to(&tmp).ok()?;
-    game.load_save(&tmp).ok()?;
+    game.load_save(&tmp).expect("load save");
     let _ = std::fs::remove_file(&tmp);
     Some(game)
 }

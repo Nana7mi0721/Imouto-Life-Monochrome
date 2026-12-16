@@ -21,7 +21,9 @@ use wolf_game::{key, Game};
 fn data_root() -> Option<PathBuf> {
     let raw = std::env::var("WOLF_DATA_ROOT").ok()?;
     let root = PathBuf::from(raw);
-    root.join("BasicData").is_dir().then_some(root)
+    (root.join("BasicData").join("CommonEvent.dat").is_file()
+        || root.join("CommonEvent.dat").is_file())
+    .then_some(root)
 }
 
 fn visible_pictures(game: &Game) -> Vec<String> {
@@ -34,7 +36,7 @@ fn visible_pictures(game: &Game) -> Vec<String> {
 
 fn boot_to_title() -> Option<Game> {
     let root = data_root()?;
-    let mut game = Game::new(root).ok()?;
+    let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
     game.boot().ok()?;

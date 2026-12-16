@@ -38,13 +38,7 @@ fn open_game() -> Option<Game> {
         );
         return None;
     }
-    match Game::new(root) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            None
-        }
-    }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 fn load_map(root: &Path, name: &str) -> Result<Map, String> {

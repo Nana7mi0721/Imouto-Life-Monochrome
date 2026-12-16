@@ -27,21 +27,18 @@ fn data_root() -> PathBuf {
 fn normal_bedroom() -> Option<Game> {
     let root = data_root();
     let save = root.join("Save").join("SaveData01.sav");
-    if !save.is_file() {
-        eprintln!("skipping: no SaveData01 under {}", root.display());
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return None;
     }
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
-        return None;
-    }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.auto_choice = false;
 

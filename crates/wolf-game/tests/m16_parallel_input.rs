@@ -347,13 +347,14 @@ fn data_root() -> PathBuf {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping parallel-input tests: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 fn run_synthetic_click_round(game: &mut Game, first_count: usize, second_count: usize) {

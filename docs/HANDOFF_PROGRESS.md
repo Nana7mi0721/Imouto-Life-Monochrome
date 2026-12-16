@@ -3626,7 +3626,43 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `tooling-and-audit` 门禁；`parity-godot.sh` 兼容 Linux/macOS 并加 `PARITY_MAX_MAE=2.0`；iOS
     导出预设排除 `icon_windows.png,window_icon.ico`；`tools/smoke-godot.sh` 接入 `android_staging_async.gd`、
     `android_touch.gd`、`startup_error_and_f11.gd` 与 `crash_flight_recorder.gd`（全套 24 脚本）。
-  - **W6（本提交）**：同步 `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/release/IOS_PRIVATE_BUILD.md`
+  - **W6（`397a382`）**：同步 `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/release/IOS_PRIVATE_BUILD.md`
     （清理退役 `-slim` 说明、补 `0.1.4` build 8）、`docs/release/PACKAGE_TUI.md`、`docs/HANDOFF_PROGRESS.md`、
     `docs/HANDOFF_M0.md` §11.1、`tools/smoke-godot.sh` 头部注释、`tools/pack_review_bundle.py`（8 → 9 crate）
-    与 `AGENTS.md`。未创建 tag / Release 或上传资产。
+    与 `AGENTS.md`，并在 `.gitignore` 屏蔽 `/docs/plans/` 与 `/docs/reviews/`。未创建 tag / Release 或上传资产。
+
+* **2026-12-16 第二轮独立盲审收口整改（基线 `397a3828`，顺序提交 R2-W1–R2-W6，未发版）**：
+  按工单 `docs/reviews/work_order_round2_audit_397a3828_remediation.md` 完成全部 22 项属实缺陷
+  （`R2-01`–`R2-22`，12 P1 + 8 P2 + 2 P3）与 5 处互补边界（`C-01`–`C-05`），6 个原子提交全部守住
+  `window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、六大引擎契约与桌面选项行高
+  `27.0 px` 红线，`work/Data` 未改：
+  - **R2-W1（`7c6966f`）**：`wolf-save/src/vardb.rs` 跨 `VariableType` 累计 `total_empty_rows <= 65_536`
+    防 805 B 畸形输入放大 OOM；`GameView._restore_save_backup()` 改为先 best-effort 原子覆写再删多余 `.sav`
+    并返回 `{ok, errors}`，不完整回滚在界面提示从 `Save-backup-*` 找回；`_normalise_save_archive_entry()`
+    收紧 UTF-8 `<= 240 B`、剥尾空格拦 `CON .foo.sav` 并规范化 `System.sav`/`SaveData*.sav` 大小写，
+    `_remove_other_save_files()` 改为精确匹配。
+  - **R2-W2（`ac82637`）**：`NOTIFICATION_APPLICATION_PAUSED` 先写 `System.sav` 再写 `_bg_resume.sav`；
+    `_maybe_offer_bg_resume_on_title()` 跳过 `System.sav` 并改用 `>=`；`RESUMED` 保护 `"bg_resume"` 模态框；
+    Rust 帧包新增 `manual_saved`（脚本存盘成功时清理 `_bg_resume.sav`）；`_trim_memory_caches_for_background()`
+    清 `frozen_texture` 及全 `_batch_pool` 纹理引用、`RESUMED` 缺图集时 `prewarm_draw + _sync_atlas`、
+    `Atlas::clear_preserving_revision()` 保持 `revision` 单调递增；静止降频跳过空转 `queue_redraw()`，
+    `can_idle_throttle()` 跳过不可见静图，`PatternFx::is_running()` 排除 `from == to`。
+  - **R2-W3（`02b5392`）**：`_stop_hold_skip()` 保留 `_touch_hold_fired` 至全部手指抬起，活跃态改为 45 帧无消息宽限；
+    真实鼠标事件清零 `_touch_last_pos`；Backlog 空列表早退前重置 `_backlog_last_count`/缓存；
+    `BacklogOverlay`/`QuickSettingsPanel`/`QuickDock` 暴露 `reset_input()` 并在失焦/清输入时统一调用；
+    Android 首次解包接入 `_android_stage_cancel` 协作取消并清理 `.tmp`；退出桌面全屏不再覆写 `_window_scale`。
+  - **R2-W4（`91bbe99`）**：iOS 文件选择器引入单调 `request_id` 闭环防旧回调误消费；呈现前校验根控制器窗口/模态态并用
+    1.0s 主队列 `dispatch_after` 兜底；新增跨层 `wolf_ios_cancel_picker()` 并在丢弃缓冲路径时清理 `ImoutoLife-import-*` 临时文件。
+  - **R2-W5（`55b6f19`）**：`CrashFlightRecorder.gd` 修复同行多路径、`/USERS/` 大小写与含空格环境变量脱敏并补 `.uid`；
+    `release_audit.py` 扩充 `.tscn`/`.bat`/`.mm` 等 9 类后缀并消除邮箱正则二次回溯；`ios-unsigned.yml` 模板产物改内容寻址、
+    哈希纳入 `build-godot-template.sh`/`env.sh` 并将 `ios.zip.sha256` 校验前移自愈；修复预发布版本号 4 段解析、
+    含空格目录 NDK 探测、`--sdk_root` 引号、`abs_path` `cygpath -u`、跨平台 CRLF 与全三端排除 `icon_android.png`。
+  - **R2-W6（本提交）**：清理 73 份 Rust 集成测试中“数据存在但 `Game::new`/`load_save` 报错却静默跳过”的假绿陷阱
+    （保留无数据离线跳过）；补严 `verify_ui_and_interaction_fixes.gd`（修正夜按钮点击坐标 `(965,537)` 并断言画面增量）、
+    `load_menu.gd`（去静默光标回退）、`save_transfer.gd`（补真实 `WolfGame.validate_save_bytes` 零数据测试）、
+    `frontend_ui.gd`（触控涟漪实态断言）与 `test_run_godot_headless.py`（0 字节文件校验）；`smoke-godot.sh` 接入
+    `text_probe.gd -- --mode=check`（全套 25 脚本），`ci.yml` 新增 `godot-headless` 零数据测试作业。
+  - **本地全量验收**：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+    `WOLF_DATA_ROOT=no-such-dir cargo test --workspace` 全绿；`m17_ui_regressions` 23/23 通过；`wolf-cli verify`
+    PASS 64 / 1 SKIP；Python `tools` 21/21 + `tools/package` 17/17 通过；`release_audit.py --repo-scan` `leaks=0`；
+    `build-godot.sh && smoke-godot.sh` 25 套全绿（`pictures=4 sprites=4`）。未创建 tag / Release 或上传资产。

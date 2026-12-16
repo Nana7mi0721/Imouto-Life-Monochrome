@@ -55,10 +55,20 @@ fn visible(raw: &str) -> String {
 
 /// A fresh game parked in the loaded-save bedroom state (engine events running, HUD restored).
 fn bedroom() -> Result<Game, String> {
-    let mut game = Game::new(data_root()).map_err(|err| err.to_string())?;
+    let root = data_root();
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        return Err(format!(
+            "missing WOLF data or save under {}",
+            root.display()
+        ));
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.start_engine_events();
-    let save = data_root().join("Save").join("SaveData01.sav");
-    game.load_save(&save)?;
+    game.load_save(&save).expect("load save");
     for _ in 0..5 {
         game.frame();
     }

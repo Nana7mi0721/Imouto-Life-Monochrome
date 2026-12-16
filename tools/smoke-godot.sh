@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Headless Godot checks (24 scripts): build the extension, import the project, then
+# Headless Godot checks (25 scripts): build the extension, import the project, then
 #   1. start the title menu and assert it produced pictures (`smoke.gd`, P0 baseline);
 #   2. verify P0 black-cover/scenery and night-UI interaction regressions (`verify_p0_fixes.gd`, `verify_ui_and_interaction_fixes.gd`);
 #   3. verify mouse title navigation, WOLF key table, and mouse latch (`mouse_title.gd`, `key_map.gd`, `mouse_latch.gd`);
 #   4. verify display hotkeys, QuickSettings/SafeInsets UI, and backlog overlay (`display_hotkeys.gd`, `frontend_ui.gd`, `backlog_overlay.gd`);
-#   5. verify Android staging/touch/trigger/B-button dedupe, fatal startup/F11/window memory, and CrashFlightRecorder sanitization (`android_staging_async.gd`, `android_touch.gd`, `startup_error_and_f11.gd`, `crash_flight_recorder.gd`);
+#   5. verify Android staging/touch/trigger/B-button dedupe, fatal startup/F11/window memory, CrashFlightRecorder sanitization, and text baseline metrics (`android_staging_async.gd`, `android_touch.gd`, `startup_error_and_f11.gd`, `crash_flight_recorder.gd`, `text_probe.gd -- --mode=check`);
 #   6. verify title wheel and GameView title wheel (`title_wheel.gd`, `gameview_title_wheel.gd`);
 #   7. when `SaveData01.sav` exists: verify save load, return button, load menu, save slot modal, frontend integration, and touch routing (`load_save.gd`, `save_return_button.gd`, `load_menu.gd`, `save_slot_modal.gd`, `frontend_integration.gd`, `frontend_touch_routing.gd`);
 #   8. verify save roundtrip, ZIP/sav transfer hardening, and MCP audit probe/driver (`save_roundtrip.gd`, `save_transfer.gd`, `audit_probe_smoke.gd`, `audit_driver_smoke.gd`).
@@ -91,6 +91,8 @@ fi
 "$GODOT" --headless --path godot --script res://tests/startup_error_and_f11.gd
 
 "$GODOT" --headless --path godot --script res://tests/crash_flight_recorder.gd
+
+"$GODOT" --headless --path godot --script res://tests/text_probe.gd -- --mode=check
 
 "$GODOT" --headless --path godot --script res://tests/title_wheel.gd -- \
     --data-root="$DATA_ROOT"

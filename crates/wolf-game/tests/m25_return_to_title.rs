@@ -34,10 +34,7 @@ fn open_game() -> Option<Game> {
         eprintln!("skipping m25_return_to_title: no WOLF data at {root:?}");
         return None;
     }
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping m25_return_to_title: cannot open the game");
-        return None;
-    };
+    let mut game = Game::new(&root).expect("open WOLF data");
     // The auto events are a second, unrelated source of frame work; this test
     // is about the return request alone.
     game.auto_events.set_enabled(false);

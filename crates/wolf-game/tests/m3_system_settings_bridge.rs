@@ -110,22 +110,19 @@ impl Drop for SystemSaveGuard {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(mut game) => {
-            // A pinned clock keeps the restart-equivalence comparison
-            // deterministic: the wall clock would otherwise tick between the
-            // two boots and move `Sys77..Sys82` under the comparison.
-            game.set_clock(Clock::Fixed(LocalDateTime::fixed(2026, 6, 15, 12, 34, 56)));
-            Some(game)
-        }
-        Err(err) => {
-            eprintln!(
-                "skipping: cannot open data root {}: {err}",
-                data_root().display()
-            );
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    let mut game = Game::new(root).expect("open WOLF data");
+    // A pinned clock keeps the restart-equivalence comparison
+    // deterministic: the wall clock would otherwise tick between the
+    // two boots and move `Sys77..Sys82` under the comparison.
+    game.set_clock(Clock::Fixed(LocalDateTime::fixed(2026, 6, 15, 12, 34, 56)));
+    Some(game)
 }
 
 // ---------------------------------------------------------------------------

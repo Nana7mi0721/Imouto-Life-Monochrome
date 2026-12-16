@@ -63,7 +63,13 @@ fn save_path(root: &Path) -> PathBuf {
 }
 
 fn new_game() -> Result<Game, String> {
-    Game::new(data_root()).map_err(|err| err.to_string())
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        return Err(format!("missing WOLF data under {}", root.display()));
+    }
+    Ok(Game::new(root).expect("open WOLF data"))
 }
 
 /// A fresh game parked in the loaded-save bedroom, with the engine-owned coroutines
@@ -71,7 +77,11 @@ fn new_game() -> Result<Game, String> {
 fn loaded_bedroom() -> Result<Game, String> {
     let mut game = new_game()?;
     game.start_engine_events();
-    game.load_save(&save_path(&data_root()))?;
+    let save = save_path(&data_root());
+    if !save.is_file() {
+        return Err(format!("missing save at {}", save.display()));
+    }
+    game.load_save(&save).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     Ok(game)

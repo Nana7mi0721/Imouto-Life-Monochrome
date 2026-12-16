@@ -183,14 +183,14 @@ fn retail_save_loads_are_repeatable_offline_and_forked_live() {
         return;
     };
     let save_path = root.join("Save").join("SaveData01.sav");
-    if !save_path.is_file() {
-        eprintln!("skipping: no SaveData01.sav at {save_path:?}");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save_path.is_file()
+    {
+        eprintln!("skipping: no WOLF data or SaveData01.sav at {save_path:?}");
         return;
     }
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
-        return;
-    };
+    let mut game = Game::new(&root).expect("open WOLF data");
 
     game.set_live_rng(false);
     let first_load = savegame::load_into(&mut game, &save_path).expect("load SaveData01");
@@ -219,10 +219,13 @@ fn game_session_reseeds_live_and_repins_deterministic() {
         return;
     };
     let expected = normalize_seed(dat.random_a);
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data at {root:?}");
         return;
-    };
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     assert_eq!(game.vm.rng.table_len(), RETAIL_TABLE_LEN);
 
     game.set_live_rng(false);

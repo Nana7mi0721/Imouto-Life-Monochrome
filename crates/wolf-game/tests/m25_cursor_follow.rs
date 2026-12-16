@@ -64,10 +64,7 @@ fn open_bedroom() -> Option<Game> {
     }
     let bytes = std::fs::read(root.join("MapData").join("SampleMapA.mps")).expect("map");
     let map = Map::parse(&bytes).expect("map parse");
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
-        return None;
-    };
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.start_pages(&map, None);
     Some(game)
 }
@@ -75,10 +72,13 @@ fn open_bedroom() -> Option<Game> {
 /// Boots the title screen and runs to its three-option prompt.
 fn open_title() -> Option<Game> {
     let root = data_root()?;
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open the game");
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data at {root:?}");
         return None;
-    };
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
     if let Err(err) = game.boot() {

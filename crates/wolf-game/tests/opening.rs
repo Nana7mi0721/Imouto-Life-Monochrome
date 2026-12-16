@@ -21,13 +21,13 @@ fn data_root() -> PathBuf {
 #[test]
 fn the_opening_script_runs_and_draws_its_pictures() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     // Messages dismiss themselves, but the opening prompt is HELD: dice the choice and
     // the script walks on into the character creation loop, which spins without a frame
     // wait (measured: 103 million instructions over 600 frames). Holding it is what the
@@ -167,13 +167,13 @@ fn the_opening_script_runs_and_draws_its_pictures() {
 #[test]
 fn the_new_game_processing_map_teleports_into_the_opening() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.auto_advance = true;
     if let Err(err) = game.start_map_event_by_name("Map003", 1) {
         eprintln!("skipping: cannot start new-game processing: {err}");
@@ -213,13 +213,13 @@ fn the_new_game_processing_map_teleports_into_the_opening() {
 #[test]
 fn the_title_menu_starts_a_new_game() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     if let Err(err) = game.boot() {
         eprintln!("skipping: cannot boot: {err}");
         return;
@@ -288,13 +288,13 @@ fn the_title_menu_starts_a_new_game() {
 #[test]
 fn a_title_new_game_can_be_saved_and_reloaded_after_the_opening() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     let template = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("work/retail_backup/Save/System.sav");

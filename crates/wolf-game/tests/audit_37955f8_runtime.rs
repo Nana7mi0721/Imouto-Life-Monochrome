@@ -103,13 +103,7 @@ fn open_game() -> Option<Game> {
         );
         return None;
     }
-    match Game::new(root) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping audit_37955f8_runtime: cannot create Game: {err}");
-            None
-        }
-    }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 /// A poll that waits one frame and then writes p1 into p2's variable.

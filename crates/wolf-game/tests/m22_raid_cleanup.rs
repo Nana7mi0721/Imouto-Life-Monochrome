@@ -44,17 +44,16 @@ fn save_path(root: &Path) -> PathBuf {
 
 fn open_loaded() -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(root.clone()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root {root:?}: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&save_path(&root)) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    let save = save_path(&root);
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!("skipping: no WOLF data or SaveData01 under {root:?}");
         return None;
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load SaveData01");
     game.auto_advance = false;
     game.auto_choice = false;
     Some(game)

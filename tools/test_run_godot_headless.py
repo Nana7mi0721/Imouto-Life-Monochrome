@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import run_godot_headless as wrapper  # noqa: E402
@@ -38,6 +40,22 @@ class RunGodotHeadlessTests(unittest.TestCase):
     def test_expected_outputs_require_nonempty_files(self) -> None:
         with self.subTest("empty list is not a completed output"):
             self.assertFalse(wrapper._expected_outputs_ready([]))
+
+        scratch_root = REPO_ROOT / "work" / "out"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix="test-godot-headless-", dir=scratch_root
+        ) as temporary:
+            root = Path(temporary)
+            empty_file = root / "empty.bin"
+            empty_file.write_bytes(b"")
+            nonempty_file = root / "ok.bin"
+            nonempty_file.write_bytes(b"ok")
+
+            with self.subTest("0-byte file is not ready"):
+                self.assertFalse(wrapper._expected_outputs_ready([empty_file]))
+            with self.subTest("non-empty file is ready"):
+                self.assertTrue(wrapper._expected_outputs_ready([nonempty_file]))
 
     def test_fatal_export_lines_are_detected(self) -> None:
         fatal = wrapper._fatal_line(["normal", "SCRIPT ERROR: parse failed"])

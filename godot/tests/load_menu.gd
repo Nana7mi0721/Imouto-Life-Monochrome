@@ -65,17 +65,12 @@ func _init() -> void:
 	print("load_menu: title menu after ", frames, " frames, cursor=", packet.get("choice_cursor", 0))
 
 	# ---- Choose row 1 ("load game"). ---------------------------------------
-	# Try a real Down tap first; fall back to a mouse click on row 1, then to the
-	# scripted cursor used by the Rust round-trip test.
+	# Try a real Down tap first, with one mouse-click fallback on row 1.
 	if int(packet.get("choice_cursor", 0)) != 1:
 		packet = _tap([WolfKeys.wolf_code(KEY_DOWN)], 12)
 	if int(packet.get("choice_cursor", 0)) != 1:
 		print("load_menu: keyboard Down did not move the title cursor; trying a mouse click")
 		packet = _click(Vector2i(100, 455))
-	if int(packet.get("choice_cursor", 0)) != 1:
-		print("load_menu: mouse click did not move the title cursor; setting it directly")
-		wolf.set_choice_cursor(1)
-		packet = _idle_frame()
 	if int(packet.get("choice_cursor", 0)) != 1:
 		push_error("load_menu: could not select title row 1")
 		quit(1)

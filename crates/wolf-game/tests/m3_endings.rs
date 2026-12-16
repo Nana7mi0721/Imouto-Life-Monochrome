@@ -69,18 +69,20 @@ fn var(game: &Game, index: usize) -> i32 {
 /// 读档卧室：引擎常驻事件全部启动，SaveData01 恢复 HUD，预热 5 帧。
 fn bedroom() -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping endings tests: {err}");
-            return None;
-        }
-    };
-    game.start_engine_events();
-    if let Err(err) = game.load_save(&root.join("Save").join("SaveData01.sav")) {
-        eprintln!("skipping endings tests: {err}");
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
         return None;
     }
+    let mut game = Game::new(&root).expect("open WOLF data");
+    game.start_engine_events();
+    let save = root.join("Save").join("SaveData01.sav");
+    if !save.is_file() {
+        eprintln!("skipping endings tests: missing {}", save.display());
+        return None;
+    }
+    game.load_save(&save).expect("load SaveData01");
     for _ in 0..5 {
         game.frame();
     }
@@ -144,13 +146,13 @@ fn run(game: &mut Game, frames: usize) -> Run {
 #[test]
 fn title_art_switches_on_the_clear_flag() {
     let root = data_root();
-    let mut game = match Game::new(&root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return;
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
     game.boot().expect("the title map has its autorun event");
@@ -319,7 +321,9 @@ fn pants_complete_branch_is_wired_for_the_grand_end() {
 #[test]
 fn album_reveals_one_slot_per_ending_flag() {
     let root = data_root();
-    if Game::new(&root).is_err() {
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
         eprintln!("skipping: no game data under {}", root.display());
         return;
     }

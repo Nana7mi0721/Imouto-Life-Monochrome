@@ -86,7 +86,7 @@ fn open_bedroom() -> Option<Game> {
     }
     let bytes = std::fs::read(&map_path).ok()?;
     let map = Map::parse(&bytes).ok()?;
-    let mut game = Game::new(&root).ok()?;
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.start_pages(&map, None);
     Some(game)
 }
@@ -102,11 +102,8 @@ fn open_loaded_bedroom(events: Option<&[u32]>) -> Option<Game> {
         );
         return None;
     }
-    let mut game = Game::new(&root).ok()?;
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
-        return None;
-    }
+    let mut game = Game::new(&root).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.auto_choice = false;
     let bytes = std::fs::read(&map_path).ok()?;

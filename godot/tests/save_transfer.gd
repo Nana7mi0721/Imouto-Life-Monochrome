@@ -96,6 +96,7 @@ func _init() -> void:
 	if (
 		_check_zip_round_trip(root)
 		and _check_zip_import_cancel(root)
+		and _check_wolf_validate_save_bytes(root)
 		and _check_direct_sav(root, data_root)
 		and _check_security_hardening(root)
 		and _check_bg_resume_lifecycle_and_mtime(root)
@@ -300,6 +301,129 @@ func _check_zip_import_cancel(root: String) -> bool:
 	) and ok
 	probe.free()
 	return ok
+
+
+func _make_synthetic_valid_sav() -> PackedByteArray:
+	var plain := PackedByteArray()
+	# 20-byte plaintext header (seeds at 0, 3, 9 = 0; checksum at 2; magic at 6 = 0x55)
+	for _i in range(0x14):
+		plain.append(0)
+	plain[6] = 0x55
+	plain.append(0x19) # START_BYTE
+	plain.append(1) # file_version u16 LE low (1)
+	plain.append(0) # file_version u16 LE high
+	plain.append(0)
+	plain.append(0)
+	plain.append(0)
+	# SavePart1 (56 bytes) + SavePart2(file_version=1: 170 bytes)
+	# + SavePart3 (20 + 4 + 1 = 25 bytes, with var6=1 LE)
+	# + SavePart4 (82 bytes) + SavePart5 (2 bytes)
+	for _i in range(56 + 170 + 20):
+		plain.append(0)
+	plain.append(1)
+	plain.append(0)
+	plain.append(0)
+	plain.append(0)
+	plain.append(0)
+	for _i in range(82 + 2):
+		plain.append(0)
+	# VariableDatabase: unknown=0x6F, type_count=0
+	plain.append(0x6F)
+	for _i in range(4):
+		plain.append(0)
+	# SavePart7 (1 byte) + END_BYTE (0x19)
+	plain.append(0)
+	plain.append(0x19)
+	var sum := 0
+	for i in range(0x14, plain.size()):
+		sum = (sum + plain[i]) & 0xFF
+	plain[2] = sum
+
+	# WolfSave 3-pass XOR involution with strides 1, 2, 5
+	var buf := plain.duplicate()
+	var seeds := [buf[0], buf[3], buf[9]]
+	var strides := [1, 2, 5]
+	for pass_idx in range(3):
+		var state := int(seeds[pass_idx])
+		var step := int(strides[pass_idx])
+		var at := 0x14
+		while at < buf.size():
+			state = (state * 214013 + 2531011) & 0xFFFFFFFF
+			var rand_val := (state >> 16) & 0x7FFF
+			buf[at] = buf[at] ^ ((rand_val >> 12) & 0xFF)
+			at += step
+	return buf
+
+
+func _check_wolf_validate_save_bytes(root: String) -> bool:
+	var wolf := WolfGame.new()
+	var valid_sav := _make_synthetic_valid_sav()
+	_check(
+		bool(wolf.validate_save_bytes(valid_sav)),
+		"real WolfGame.validate_save_bytes accepts valid synthetic .sav without data_root"
+	)
+
+	var bad_sav := "not-a-valid-wolf-save".to_utf8_buffer()
+	_check(
+		not bool(wolf.validate_save_bytes(bad_sav)),
+		"real WolfGame.validate_save_bytes rejects arbitrary non-save bytes"
+	)
+
+	var truncated_sav := valid_sav.slice(0, valid_sav.size() - 4)
+	_check(
+		not bool(wolf.validate_save_bytes(truncated_sav)),
+		"real WolfGame.validate_save_bytes rejects truncated .sav bytes"
+	)
+
+	var probe := _TransferProbe.new()
+	probe.wolf = wolf
+	var check_dir := root.path_join("wolf_validate")
+	DirAccess.make_dir_recursive_absolute(check_dir)
+
+	var valid_path := check_dir.path_join("synthetic_ok.sav")
+	_write_bytes(valid_path, valid_sav)
+	var valid_inspected: Dictionary = probe._inspect_save_import_source(valid_path)
+	_check(
+		bool(valid_inspected.get("ok", false)) and str(valid_inspected.get("kind", "")) == "sav",
+		"GameView._inspect_save_import_source accepts synthetic .sav with real WolfGame"
+	)
+
+	var bad_path := check_dir.path_join("synthetic_bad.sav")
+	_write_bytes(bad_path, bad_sav)
+	var bad_inspected: Dictionary = probe._inspect_save_import_source(bad_path)
+	_check(
+		not bool(bad_inspected.get("ok", false)),
+		"GameView._inspect_save_import_source rejects corrupt .sav with real WolfGame"
+	)
+
+	var bad_zip_path := check_dir.path_join("bad_payload.zip")
+	var bad_packer := ZIPPacker.new()
+	_check(bad_packer.open(bad_zip_path) == OK, "create ZIP with corrupt .sav payload")
+	bad_packer.start_file("SaveData01.sav")
+	bad_packer.write_file(bad_sav)
+	bad_packer.close_file()
+	bad_packer.close()
+	_check(
+		not bool(probe._validate_save_archive(bad_zip_path).get("ok", false)),
+		"GameView._validate_save_archive rejects ZIP containing corrupt .sav via real WolfGame"
+	)
+
+	var good_zip_path := check_dir.path_join("good_payload.zip")
+	var good_packer := ZIPPacker.new()
+	_check(good_packer.open(good_zip_path) == OK, "create ZIP with valid synthetic .sav payload")
+	good_packer.start_file("SaveData01.sav")
+	good_packer.write_file(valid_sav)
+	good_packer.close_file()
+	good_packer.close()
+	_check(
+		bool(probe._validate_save_archive(good_zip_path).get("ok", false)),
+		"GameView._validate_save_archive accepts ZIP containing valid synthetic .sav via real WolfGame"
+	)
+
+	probe.wolf = null
+	wolf = null
+	probe.free()
+	return failures == 0
 
 
 func _check_direct_sav(root: String, data_root: String) -> bool:

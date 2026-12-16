@@ -46,21 +46,16 @@ fn save_file(slot: u32) -> PathBuf {
 /// Loads one shipped save straight into the bedroom HUD state (no menu involvement).
 fn open_loaded(slot: u32) -> Option<Game> {
     let path = save_file(slot);
-    if !path.is_file() {
-        eprintln!("skipping: no save at {}", path.display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !path.is_file()
+    {
+        eprintln!("skipping: no WOLF data or save at {}", path.display());
         return None;
     }
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(_) => {
-            eprintln!("skipping: Game::new failed");
-            return None;
-        }
-    };
-    if savegame::load_into(&mut game, &path).is_err() {
-        eprintln!("skipping: load failed");
-        return None;
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    savegame::load_into(&mut game, &path).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     Some(game)

@@ -58,12 +58,16 @@ fn visible(raw: &str) -> String {
 /// data root or save file is absent.
 fn load_stable(slot: u32) -> Option<Game> {
     let path = data_root().join(format!("Save/SaveData{slot:02}.sav"));
-    if !path.is_file() {
-        eprintln!("skipping: {} not found", path.display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !path.is_file()
+    {
+        eprintln!("skipping: no WOLF data or {} not found", path.display());
         return None;
     }
-    let mut game = Game::new(data_root()).ok()?;
-    savegame::load_into(&mut game, &path).ok()?;
+    let mut game = Game::new(root).expect("open WOLF data");
+    savegame::load_into(&mut game, &path).expect("load save");
     game.auto_events.set_enabled(false);
     game.auto_advance = true;
     game.auto_choice = false;

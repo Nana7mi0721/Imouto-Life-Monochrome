@@ -82,14 +82,16 @@ fn quad_bounds(quads: &[SpriteQuad], number: i32) -> Option<[f32; 4]> {
 /// at the first frame where the balloon and its avatar are fully painted.
 fn sister_balloon() -> Option<(Game, Vec<SpriteQuad>)> {
     let root = data_root();
-    let mut game = Game::new(root.clone()).ok()?;
-    game.prime_engine();
-    if game
-        .load_save(&root.join("Save").join("SaveData01.sav"))
-        .is_err()
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
     {
-        return skip("cannot load SaveData01");
+        return skip("no WOLF data or SaveData01");
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.prime_engine();
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.screen.clear();
     game.messages.clear();
@@ -182,10 +184,13 @@ fn the_sister_balloon_matches_the_retail_screenshot() {
 #[test]
 fn picture_mode_never_leaks_the_native_face() {
     let root = data_root();
-    let Ok(mut game) = Game::new(root) else {
-        eprintln!("skipping: cannot open the data root");
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
         return;
-    };
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.screen.clear();
     game.messages.clear();
 
@@ -237,18 +242,20 @@ fn picture_mode_never_leaks_the_native_face() {
 #[test]
 fn a_black_screen_below_the_top_bar_keeps_the_gauge() {
     let root = data_root();
-    let Ok(mut game) = Game::new(root.clone()) else {
-        eprintln!("skipping: cannot open the data root");
-        return;
-    };
-    game.prime_engine();
-    if game
-        .load_save(&root.join("Save").join("SaveData01.sav"))
-        .is_err()
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
     {
-        eprintln!("skipping: cannot load SaveData01");
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return;
     }
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.prime_engine();
+    game.load_save(&save).expect("load save");
     for _ in 0..120 {
         game.frame();
     }

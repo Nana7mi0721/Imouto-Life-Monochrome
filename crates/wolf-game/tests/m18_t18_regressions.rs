@@ -37,16 +37,9 @@ fn open_game() -> Option<Game> {
         eprintln!("skipping: no WOLF data at {root:?}");
         return None;
     }
-    match Game::new(root) {
-        Ok(mut game) => {
-            game.auto_events.set_enabled(false);
-            Some(game)
-        }
-        Err(err) => {
-            eprintln!("skipping: cannot create Game: {err}");
-            None
-        }
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    game.auto_events.set_enabled(false);
+    Some(game)
 }
 
 fn open_loaded(events: &[u32]) -> Option<Game> {
@@ -60,17 +53,18 @@ fn open_loaded(events: &[u32]) -> Option<Game> {
         );
         return None;
     }
-    let mut game = match Game::new(root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
         return None;
     }
+    let mut game = Game::new(root).expect("open WOLF data");
+    if !save.is_file() {
+        eprintln!("skipping: missing save at {}", save.display());
+        return None;
+    }
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.auto_choice = false;
     let bytes = std::fs::read(&map_path).ok()?;
@@ -91,12 +85,9 @@ fn open_balloon_scene() -> Option<Game> {
         );
         return None;
     }
-    let mut game = Game::new(root).ok()?;
+    let mut game = Game::new(root).expect("open WOLF data");
     game.prime_engine();
-    if let Err(err) = game.load_save(&save) {
-        eprintln!("skipping: cannot load SaveData01: {err}");
-        return None;
-    }
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.screen.clear();
     game.messages.clear();

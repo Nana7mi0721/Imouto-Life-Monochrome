@@ -37,13 +37,7 @@ fn open_game() -> Option<Game> {
         eprintln!("skipping: no data under {}", data_root().display());
         return None;
     }
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            None
-        }
-    }
+    Some(Game::new(data_root()).expect("open WOLF data"))
 }
 
 fn self_slot(game: &Game, id: wolf_vm::InstanceId, slot: usize) -> i32 {

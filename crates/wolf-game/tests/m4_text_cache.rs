@@ -28,13 +28,13 @@ fn data_root() -> PathBuf {
 /// A game whose screen holds exactly one synthetic text picture.
 fn game_with_text(text: &str) -> Option<Game> {
     let root = data_root();
-    let mut game = match Game::new(root) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot open data root: {err}");
-            return None;
-        }
-    };
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.screen.clear();
     let mut picture = Picture::new(900);
     picture.kind = PictureKind::Text;

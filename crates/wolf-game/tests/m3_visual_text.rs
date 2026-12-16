@@ -63,15 +63,25 @@ fn visible(raw: &str) -> String {
 /// Loads SaveData01 into the bedroom HUD (picture 230 shows 行動力). Returns
 /// `Err` when the data dump is absent so callers can skip.
 fn bedroom() -> Result<Game, String> {
-    let mut game = Game::new(data_root()).map_err(|err| err.to_string())?;
+    let root = data_root();
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        return Err(format!(
+            "missing WOLF data or save under {}",
+            root.display()
+        ));
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     // Load the way the retail menu does: the engine's one-shot initialisers run to
     // completion before the save is applied (`wolf-cli play --load-save` primes the
     // same way). Loading before they run lets the restored common-event self banks
     // reach CE269 first, whose self99 guard then skips the message defaults and
     // leaves Sys9 at 0 (every message would type out instantly).
     game.prime_engine();
-    let save = data_root().join("Save").join("SaveData01.sav");
-    game.load_save(&save)?;
+    game.load_save(&save).expect("load save");
     game.auto_events.set_enabled(false);
     for _ in 0..5 {
         game.frame();

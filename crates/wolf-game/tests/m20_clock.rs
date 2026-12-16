@@ -64,10 +64,13 @@ fn the_system_clock_reports_a_plausible_civil_time() {
 #[test]
 fn the_frame_publishes_the_pinned_clock_into_sys77_to_sys82() {
     let root = data_root();
-    let Ok(mut game) = Game::new(&root) else {
-        eprintln!("skipping: cannot open data root {}", root.display());
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
         return;
-    };
+    }
+    let mut game = Game::new(&root).expect("open WOLF data");
     game.set_clock(Clock::Fixed(LocalDateTime::fixed(2026, 6, 15, 12, 34, 56)));
     if let Err(err) = game.boot() {
         eprintln!("skipping: boot failed ({err})");

@@ -29,13 +29,14 @@ fn data_root() -> PathBuf {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 /// 屏幕 picture 文本与当前消息文本合并：HUD 标签可能落在任意一层。

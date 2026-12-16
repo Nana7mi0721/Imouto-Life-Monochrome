@@ -26,12 +26,18 @@ fn data_root() -> PathBuf {
 fn open_night() -> Option<Game> {
     let root = data_root();
     let save = root.join("Save").join("SaveData01.sav");
-    if !save.is_file() {
-        eprintln!("skipping: no SaveData01 under {}", root.display());
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
         return None;
     }
-    let mut game = Game::new(root.clone()).ok()?;
-    game.load_save(&save).ok()?;
+    let mut game = Game::new(root.clone()).expect("open WOLF data");
+    game.load_save(&save).expect("load save");
     game.auto_advance = false;
     game.auto_choice = false;
 

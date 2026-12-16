@@ -181,21 +181,16 @@ fn is_running(game: &Game, event: u32) -> bool {
 /// Returns None (after printing why) when the data set is missing.
 fn open_loaded(slot: u32) -> Option<Game> {
     let path = save_file(slot);
-    if !path.is_file() {
-        eprintln!("skipping: {} not found", path.display());
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !path.is_file()
+    {
+        eprintln!("skipping: no WOLF data or {} not found", path.display());
         return None;
     }
-    let mut game = match Game::new(data_root()) {
-        Ok(g) => g,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return None;
-        }
-    };
-    if let Err(err) = savegame::load_into(&mut game, &path) {
-        eprintln!("skipping: {err}");
-        return None;
-    }
+    let mut game = Game::new(root).expect("open WOLF data");
+    savegame::load_into(&mut game, &path).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     Some(game)
@@ -550,13 +545,7 @@ fn save_ui_writes_slot3_then_loads_it_back() {
     guard.assert_existing_safe();
 
     // ---- LOAD phase: boot to title, load, and read slot 3 back ----------
-    let mut loader = match Game::new(data_root()) {
-        Ok(g) => g,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
-    };
+    let mut loader = Game::new(data_root()).expect("open WOLF data");
     loader.auto_advance = true;
     loader.auto_choice = false;
     if let Err(err) = loader.boot() {

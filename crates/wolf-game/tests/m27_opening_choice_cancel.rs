@@ -36,13 +36,14 @@ fn save_path() -> PathBuf {
 }
 
 fn open_game() -> Option<Game> {
-    match Game::new(data_root()) {
-        Ok(game) => Some(game),
-        Err(err) => {
-            eprintln!("skipping opening tests: {err}");
-            None
-        }
+    let root = data_root();
+    if !root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file()
+    {
+        eprintln!("skipping: no WOLF data under {}", root.display());
+        return None;
     }
+    Some(Game::new(root).expect("open WOLF data"))
 }
 
 fn press(game: &mut Game, bits: u32) {
@@ -469,10 +470,12 @@ fn every_profession_row_applies_the_same_opening_money_formula() {
 #[test]
 fn a_cancelable_night_menu_still_cancels() {
     let Some(mut game) = open_game() else { return };
-    if game.load_save(&save_path()).is_err() {
-        eprintln!("skipping night-menu cancel test: {}", save_path().display());
+    let save = save_path();
+    if !save.is_file() {
+        eprintln!("skipping night-menu cancel test: {}", save.display());
         return;
     }
+    game.load_save(&save).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
     assert!(game.start_event(245), "CE245 starts");

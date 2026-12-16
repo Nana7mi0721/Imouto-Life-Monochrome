@@ -90,13 +90,18 @@ fn is_signed_int(text: &str) -> bool {
 /// Boots the title map, takes the load path (SaveData01), and runs long enough to land
 /// in the bedroom HUD. Skips when the data or the save is absent.
 fn open_loaded_bedroom() -> Option<Game> {
-    let mut game = match Game::new(data_root()) {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return None;
-        }
-    };
+    let root = data_root();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !root.join("Save").join("SaveData01.sav").is_file()
+    {
+        eprintln!(
+            "skipping: no WOLF data or SaveData01 under {}",
+            root.display()
+        );
+        return None;
+    }
+    let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.set_choice_cursor(1); // menu2 = load
     game.auto_choice = true;
