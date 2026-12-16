@@ -19,6 +19,7 @@ class _TransferProbe extends "res://scripts/GameView.gd":
 class _BgResumeMockWolf:
 	var at_title_flag := false
 	var save_ui_flag := false
+	var last_load_request := ""
 
 	func is_open() -> bool:
 		return true
@@ -39,6 +40,10 @@ class _BgResumeMockWolf:
 
 	func validate_save_bytes(bytes: PackedByteArray) -> bool:
 		return bytes.size() > 0
+
+	func request_load(path: String) -> bool:
+		last_load_request = path
+		return true
 
 	func save_settings() -> void:
 		pass
@@ -557,7 +562,39 @@ func _check_bg_resume_lifecycle_and_mtime(root: String) -> bool:
 	_check(probe._modal_kind == "bg_resume", "fresh _bg_resume.sav opens bg_resume modal")
 	probe._close_modal()
 
+	# R2-03: System.sav written strictly AFTER _bg_resume.sav (T+1 vs T) must NOT suppress bg_resume,
+	# and PAUSED -> RESUMED while bg_resume modal is open must preserve _bg_resume.sav until confirmed.
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_check(FileAccess.file_exists(bg_path), "PAUSED writes _bg_resume.sav before System.sav T+1 check")
+	OS.delay_msec(1100)
+	_write_file(bg_dir.path_join("System.sav"), "newer-system-settings")
+	probe._bg_resume_checked = false
+	probe._modal_kind = ""
+	probe._maybe_offer_bg_resume_on_title()
+	_check(probe._modal_kind == "bg_resume", "newer System.sav does not suppress bg_resume modal")
+	_check(FileAccess.file_exists(bg_path), "newer System.sav does not delete _bg_resume.sav")
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	probe._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	_check(FileAccess.file_exists(bg_path), "PAUSED->RESUMED while bg_resume modal is open preserves _bg_resume.sav")
+	_check(probe._modal_kind == "bg_resume", "bg_resume modal remains open after PAUSED->RESUMED")
+	probe._modal_layer.focus_index = 0
+	mock_wolf.last_load_request = ""
+	probe._activate_modal_focus()
+	_check(mock_wolf.last_load_request == bg_path, "confirming bg_resume modal after PAUSED->RESUMED loads _bg_resume.sav")
+	probe._pending_delete_bg_resume = false
+	probe._delete_bg_resume_snapshot()
+
+	# R2-03: Same-second (>=) SaveData01.sav mtime deletes _bg_resume.sav without opening modal.
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_write_file(bg_dir.path_join("SaveData01.sav"), "same-second-save")
+	probe._bg_resume_checked = false
+	probe._modal_kind = ""
+	probe._maybe_offer_bg_resume_on_title()
+	_check(probe._modal_kind.is_empty(), "same-second SaveData01.sav suppresses bg_resume modal via >=")
+	_check(not FileAccess.file_exists(bg_path), "same-second SaveData01.sav deletes _bg_resume.sav")
+
 	# A normal .sav written strictly after _bg_resume.sav causes silent deletion without modal.
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
 	OS.delay_msec(1100)
 	_write_file(bg_dir.path_join("SaveData01.sav"), "newer-save")
 	probe._bg_resume_checked = false

@@ -267,13 +267,27 @@ impl Atlas {
         if !self.reset_pending {
             return;
         }
+        self.clear_page();
+    }
+
+    /// Clears all packed entries and pixel storage while strictly advancing `revision`.
+    ///
+    /// Background memory trimming calls this instead of constructing a fresh `Atlas`
+    /// so `revision` never resets back to `1` and collides with a cached GPU texture.
+    pub fn clear_preserving_revision(&mut self) {
+        self.clear_page();
+        self.misses.clear();
+        self.missed.clear();
+    }
+
+    fn clear_page(&mut self) {
         self.reset_pending = false;
         self.entries.clear();
         self.sources.clear();
         self.shelves.clear();
         self.pixels.fill(0);
         self.used_area = 0;
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1).max(1);
     }
 
     /// Changes whenever the pixel content changes. Front-ends compare it to decide
@@ -1060,6 +1074,23 @@ mod tests {
         // Re-adding a cached key leaves the pixels untouched.
         atlas.add("a", &image(8, 8, 0x44)).expect("cached");
         assert_eq!(atlas.revision(), after_add);
+    }
+
+    #[test]
+    fn clear_preserving_revision_clears_entries_and_strictly_advances_revision() {
+        let mut atlas = Atlas::with_size(16, 16);
+        atlas.add("a", &image(8, 8, 0x33)).expect("a");
+        assert_eq!(atlas.len(), 1);
+        let rev_after_add = atlas.revision();
+
+        atlas.clear_preserving_revision();
+        assert_eq!(atlas.len(), 0);
+        assert!(atlas.revision() > rev_after_add);
+        assert!(atlas.revision() > 0);
+
+        let rev_after_first_clear = atlas.revision();
+        atlas.clear_preserving_revision();
+        assert!(atlas.revision() > rev_after_first_clear);
     }
 
     #[test]

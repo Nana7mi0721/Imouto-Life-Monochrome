@@ -9,7 +9,68 @@ extends SceneTree
 var view: Control
 var data_root := ""
 var load_save := ""
+var scratch_save_dir := ""
 var failures := 0
+
+
+class _IdleThrottleMockWolf:
+	var can_throttle := true
+
+	func set_wheel(_notches: int) -> void:
+		pass
+
+	func set_input(_key_bits: int, _raw_keys: PackedInt32Array, _mouse_pos: Vector2i, _buttons: int) -> void:
+		pass
+
+	func frame() -> Dictionary:
+		return {
+			"can_idle_throttle": can_throttle,
+			"sprites": [{"number": 1, "z": 1, "rect": Rect2(0, 0, 10, 10), "src": Rect2(0, 0, 10, 10), "tint": Color.WHITE, "alpha": 1.0, "blend": 0}],
+			"texts": [],
+			"overlays": [],
+			"ap": {},
+		}
+
+	func atlas_len() -> int:
+		return 1
+
+	func atlas_size() -> Vector2i:
+		return Vector2i.ZERO
+
+	func key_config_revision() -> int:
+		return 0
+
+	func key_config() -> Array:
+		return []
+
+	func at_title() -> bool:
+		return false
+
+	func save_ui_active() -> bool:
+		return false
+
+	func in_submenu() -> bool:
+		return false
+
+	func choices_active() -> bool:
+		return false
+
+	func message_active() -> bool:
+		return false
+
+	func transcript() -> Array:
+		return []
+
+	func transcript_revision() -> int:
+		return 0
+
+	func save_settings() -> void:
+		pass
+
+
+class _IdleThrottleProbe extends "res://scripts/GameView.gd":
+	func _ready() -> void:
+		pass
 
 
 func _init() -> void:
@@ -126,12 +187,155 @@ func _run() -> void:
 		_finish()
 		return
 	print("frontend_integration: hide-ui consumes the restore press")
+
+	# R2-05 (a): Draw 2 blended batches, trim caches, verify every _batch_pool slot has atlas == null.
+	view.set("_modal_release_guard", false)
+	await physics_frame
+	var blend_items := [
+		{
+			"sprite": {
+				"number": 10,
+				"z": 10,
+				"rect": Rect2(0.0, 0.0, 32.0, 32.0),
+				"src": Rect2(0.0, 0.0, 32.0, 32.0),
+				"tint": Color.WHITE,
+				"alpha": 1.0,
+				"blend": 1,
+			},
+			"z": 10,
+			"seq": 0,
+		},
+		{
+			"sprite": {
+				"number": 11,
+				"z": 11,
+				"rect": Rect2(32.0, 0.0, 32.0, 32.0),
+				"src": Rect2(0.0, 0.0, 32.0, 32.0),
+				"tint": Color.WHITE,
+				"alpha": 1.0,
+				"blend": 2,
+			},
+			"z": 11,
+			"seq": 1,
+		},
+	]
+	view.call("_sync_blend_batches", blend_items, [])
+	var pool: Array = view.get("_batch_pool")
+	if pool.size() < 2 or pool[0].atlas == null or pool[1].atlas == null:
+		_fail("2 blended batches did not bind atlas before trim")
+		_finish()
+		return
+	view.call("_trim_memory_caches_for_background")
+	if view.get("atlas_texture") != null or view.get("frozen_texture") != null:
+		_fail("trim_memory_caches did not clear GameView textures")
+		_finish()
+		return
+	for batch in pool:
+		if (
+			batch.atlas != null
+			or batch.frozen_texture != null
+			or batch.save_transfer_texture != null
+			or not batch.items.is_empty()
+			or not batch.overlays.is_empty()
+		):
+			_fail("trim_memory_caches left stale texture/item references in _batch_pool")
+			_finish()
+			return
+	view.wolf.prewarm_draw()
+	view.call("_sync_atlas")
+	print("frontend_integration: _trim_memory_caches clears _batch_pool")
+
+	# R2-05 (b): Open Backlog, simulate PAUSED -> RESUMED, verify atlas_texture is rebuilt.
+	scratch_save_dir = ProjectSettings.globalize_path("res://../work/out/frontend_integration_save")
+	DirAccess.make_dir_recursive_absolute(scratch_save_dir)
+	view.set("save_dir_override", scratch_save_dir)
+	if not bool(view.call("_open_backlog")):
+		_fail("backlog did not open before PAUSED->RESUMED check")
+		_finish()
+		return
+	view._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	if view.get("atlas_texture") != null:
+		_fail("APPLICATION_PAUSED did not clear atlas_texture")
+		_finish()
+		return
+	view._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	if view.get("atlas_texture") == null:
+		_fail("APPLICATION_RESUMED did not rebuild atlas_texture while backlog open")
+		_finish()
+		return
+	view._input(_key(KEY_ESCAPE))
+	view.set("_modal_release_guard", false)
+	await process_frame
+	print("frontend_integration: PAUSED->RESUMED rebuilds atlas behind backlog")
+
+	# R2-14: 25 consecutive static frames under idle throttle stop redrawing, then resume on wake.
+	var throttle_probe := _IdleThrottleProbe.new()
+	throttle_probe.set_process(false)
+	throttle_probe.set_physics_process(false)
+	root.add_child(throttle_probe)
+	throttle_probe.call("_ensure_modal_layer")
+	var mock_wolf := _IdleThrottleMockWolf.new()
+	throttle_probe.set("wolf", mock_wolf)
+	for _i in range(25):
+		throttle_probe._physics_process(0.016)
+		if bool(throttle_probe.get("_idle_throttle_active")):
+			break
+	if not bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle never activated during static frames")
+		root.remove_child(throttle_probe)
+		throttle_probe.free()
+		_finish()
+		return
+	# One throttled frame records steady-state snapshot, then 25 static frames must not increment redraws.
+	throttle_probe._physics_process(0.016)
+	var redraws_before: int = int(throttle_probe.get("_redraw_requests"))
+	for _i in range(25):
+		throttle_probe._physics_process(0.016)
+	if not bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle dropped out unexpectedly during static frames")
+		root.remove_child(throttle_probe)
+		throttle_probe.free()
+		_finish()
+		return
+	if int(throttle_probe.get("_redraw_requests")) != redraws_before:
+		_fail(
+			"idle throttle continued redrawing during 25 static frames: before=%d after=%d"
+			% [redraws_before, int(throttle_probe.get("_redraw_requests"))]
+		)
+		root.remove_child(throttle_probe)
+		throttle_probe.free()
+		_finish()
+		return
+	var wake_motion := InputEventMouseMotion.new()
+	wake_motion.position = Vector2(400.0, 300.0)
+	throttle_probe._input(wake_motion)
+	if bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("mouse motion did not wake idle throttle")
+		root.remove_child(throttle_probe)
+		throttle_probe.free()
+		_finish()
+		return
+	if int(throttle_probe.get("_redraw_requests")) <= redraws_before:
+		_fail("waking idle throttle did not trigger an immediate redraw")
+		root.remove_child(throttle_probe)
+		throttle_probe.free()
+		_finish()
+		return
+	root.remove_child(throttle_probe)
+	throttle_probe.free()
+	print("frontend_integration: idle throttle suppresses static redraws and wakes cleanly")
 	_finish()
 
 
 func _finish() -> void:
 	if view != null:
 		view.queue_free()
+	if not scratch_save_dir.is_empty() and DirAccess.dir_exists_absolute(scratch_save_dir):
+		var dir := DirAccess.open(scratch_save_dir)
+		if dir != null:
+			for file_name in dir.get_files():
+				DirAccess.remove_absolute(scratch_save_dir.path_join(file_name))
+		DirAccess.remove_absolute(scratch_save_dir)
 	print("frontend_integration: failures=", failures)
 	quit(0 if failures == 0 else 1)
 

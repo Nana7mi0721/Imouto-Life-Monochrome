@@ -336,7 +336,7 @@ impl WolfGame {
         if let Some(game) = self.game.as_mut() {
             game.trim_memory_caches();
         }
-        self.atlas = Atlas::new();
+        self.atlas.clear_preserving_revision();
     }
 
     /// Enables or disables touch-mode input and UI adaptations.
@@ -894,6 +894,7 @@ impl WolfGame {
         packet.set("can_idle_throttle", game.can_idle_throttle());
         // The daily auto-save finished; the front-end may show a short banner.
         packet.set("auto_saved", game.auto_saved_banner());
+        packet.set("manual_saved", game.manual_saved());
         // A queued 220 load failed to parse. The front-end may offer the sibling
         // `.prev` backup; an empty string means no failure this frame.
         let load_failed = game.take_load_failure().map_or_else(GString::new, |path| {

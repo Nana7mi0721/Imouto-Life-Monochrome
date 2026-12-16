@@ -677,6 +677,8 @@ var _bg_resume_checked := false
 var _pending_delete_bg_resume := false
 var _idle_throttle_frames := 0
 var _idle_throttle_active := false
+var _last_redraw_snapshot: Array = []
+var _redraw_requests := 0
 ## The slot the daily auto-save writes to, 0 when it is off.
 var _auto_save_slot := 0
 var _modal_canvas_layer: CanvasLayer
@@ -1975,11 +1977,14 @@ func _physics_process(_delta: float) -> void:
 	# The daily auto-save finished; the banner rides on the modal layer so it
 	# never fights a picture of the game.
 	var toast := ""
+	if bool(packet.get("manual_saved", false)):
+		_delete_bg_resume_snapshot()
 	if bool(packet.get("auto_saved", false)) and _auto_save_slot > 0:
 		_delete_bg_resume_snapshot()
 		toast = "已自动保存到存档槽 %d" % _auto_save_slot
 		_record_flight("save", "auto_slot=%d" % _auto_save_slot)
-	if toast != _modal_layer.toast:
+	var toast_changed := toast != _modal_layer.toast
+	if toast_changed:
 		_modal_layer.toast = toast
 		_modal_layer.queue_redraw()
 	var wolf_us := Time.get_ticks_usec() - wolf_started
@@ -1992,7 +1997,8 @@ func _physics_process(_delta: float) -> void:
 		_mark_flight_clean_exit("opcode175")
 		get_tree().quit()
 		return
-	if packet.get("freeze", false):
+	var freeze_triggered := bool(packet.get("freeze", false))
+	if freeze_triggered:
 		print("wolf: freeze at game frame ", game_frames)
 	_update_frozen_frame(packet)
 	_apply_sounds(packet.get("sounds", []))
@@ -2027,7 +2033,8 @@ func _physics_process(_delta: float) -> void:
 	perf_sync_us_max = maxi(perf_sync_us_max, sync_us)
 	perf_sync_calls += 1
 	var atlas_revision: int = wolf.atlas_len()
-	if atlas_revision != perf_atlas_revision:
+	var atlas_changed := atlas_revision != perf_atlas_revision
+	if atlas_changed:
 		perf_atlas_revision = atlas_revision
 		perf_atlas_revision_changes += 1
 	if not diagnostics_printed:
@@ -2043,7 +2050,33 @@ func _physics_process(_delta: float) -> void:
 			var rect: Rect2 = sprite["rect"]
 			if rect.size.x * rect.size.y > 200000.0:
 				print("wolf:   large sprite #", sprite.get("number", 0), " rect=", rect, " src=", sprite["src"], " alpha=", sprite["alpha"], " tint=", sprite["tint"])
-	queue_redraw()
+	if _idle_throttle_active:
+		var overlay_state := [
+			_modal_kind,
+			_frontend_overlay_open(),
+			_hide_ui,
+			_wolf_save_ui_active(),
+			_modal_layer.toast,
+		]
+		var draw_snapshot := [
+			packet.get("sprites", []),
+			packet.get("texts", []),
+			packet.get("overlays", []),
+			packet.get("ap", {}),
+			overlay_state,
+			atlas_texture != null,
+		]
+		if (
+			atlas_changed
+			or toast_changed
+			or freeze_triggered
+			or draw_snapshot != _last_redraw_snapshot
+		):
+			_last_redraw_snapshot = draw_snapshot
+			_queue_canvas_redraw()
+	else:
+		_last_redraw_snapshot = []
+		_queue_canvas_redraw()
 	if not _bg_resume_checked and _wolf_at_title() and _modal_kind.is_empty():
 		_maybe_offer_bg_resume_on_title()
 	_update_idle_throttle(packet)
@@ -4242,6 +4275,15 @@ func _trim_memory_caches_for_background() -> void:
 	atlas_texture = null
 	atlas_len = -1
 	atlas_pixel_size = Vector2i.ZERO
+	frozen_texture = null
+	for batch in _batch_pool:
+		batch.items.clear()
+		batch.overlays.clear()
+		batch.atlas = null
+		batch.frozen_texture = null
+		batch.save_transfer_texture = null
+		batch.save_transfer_visible = false
+		batch.visible = false
 	audio_cache.clear()
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
@@ -4272,17 +4314,23 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_APPLICATION_PAUSED:
 		_wake_idle_throttle()
 		_clear_joy_keep_screen_on()
+		_save_settings_on_exit()
 		_save_bg_resume_snapshot()
 		_pause_audio_for_background()
-		_save_settings_on_exit()
 		_stop_hold_skip()
 		_clear_held_input()
 		_trim_memory_caches_for_background()
 		_record_flight("pause", "app_paused")
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
-		_delete_bg_resume_snapshot()
+		if _modal_kind != "bg_resume" and not _pending_delete_bg_resume:
+			_delete_bg_resume_snapshot()
 		_update_safe_insets()
 		_resume_audio_after_background()
+		if wolf != null and atlas_texture == null and wolf.has_method("atlas_len"):
+			if wolf.has_method("prewarm_draw"):
+				wolf.prewarm_draw()
+			_sync_atlas()
+			_queue_canvas_redraw()
 		_record_flight("resume", "app_resumed")
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_delete_bg_resume_snapshot()
@@ -4392,9 +4440,13 @@ func _maybe_offer_bg_resume_on_title() -> void:
 	var dir := DirAccess.open(save_dir_abs)
 	if dir != null:
 		for file_name in dir.get_files():
-			if file_name.begins_with("_") or not file_name.to_lower().ends_with(".sav"):
+			if (
+				file_name.begins_with("_")
+				or file_name.to_lower() == "system.sav"
+				or not file_name.to_lower().ends_with(".sav")
+			):
 				continue
-			if FileAccess.get_modified_time(save_dir_abs.path_join(file_name)) > bg_mtime:
+			if FileAccess.get_modified_time(save_dir_abs.path_join(file_name)) >= bg_mtime:
 				_delete_bg_resume_snapshot()
 				return
 	var bytes := FileAccess.get_file_as_bytes(final_path)
@@ -4418,11 +4470,20 @@ func _maybe_offer_bg_resume_on_title() -> void:
 	print("ui: background resume modal opened")
 
 
+func _queue_canvas_redraw() -> void:
+	_redraw_requests += 1
+	queue_redraw()
+
+
 func _wake_idle_throttle() -> void:
+	var was_active := _idle_throttle_active
 	_idle_throttle_frames = 0
 	_idle_throttle_active = false
+	_last_redraw_snapshot = []
 	if OS.low_processor_usage_mode:
 		OS.low_processor_usage_mode = false
+	if was_active:
+		_queue_canvas_redraw()
 
 
 func _update_idle_throttle(frame_dict: Dictionary) -> void:
@@ -4958,7 +5019,9 @@ func _draw() -> void:
 		for batch in _batch_pool:
 			batch.items.clear()
 			batch.overlays.clear()
+			batch.atlas = null
 			batch.frozen_texture = null
+			batch.save_transfer_texture = null
 			batch.save_transfer_visible = false
 			batch.visible = false
 		for item in items:
@@ -4988,6 +5051,11 @@ func _draw() -> void:
 
 	# Mixed-blend path (whenever ANY sprite has blend in 1, 2, 3)
 	# GameView._draw() draws ONLY the black background.
+	_sync_blend_batches(items, overlays)
+	_record_draw_time(draw_started)
+
+
+func _sync_blend_batches(items: Array, overlays: Array) -> void:
 	# Group items into contiguous batches where all items in a batch share the same blend.
 	var batches: Array[Dictionary] = []
 	var current_blend := -1
@@ -5046,11 +5114,11 @@ func _draw() -> void:
 		var unused := _batch_pool[i]
 		unused.items.clear()
 		unused.overlays.clear()
+		unused.atlas = null
 		unused.frozen_texture = null
 		unused.save_transfer_texture = null
 		unused.save_transfer_visible = false
 		unused.visible = false
-	_record_draw_time(draw_started)
 
 
 func _record_draw_time(started: int) -> void:

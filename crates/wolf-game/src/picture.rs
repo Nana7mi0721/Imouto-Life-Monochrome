@@ -608,10 +608,10 @@ impl PatternFx {
         }
     }
 
-    /// True while the animation still owns the pattern field.
+    /// True while the animation still owns the pattern field with distinct bounds.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        !self.done
+        !self.done && self.from != self.to
     }
 
     /// Advances the hold timer, stepping the pattern when it expires.
@@ -4069,5 +4069,14 @@ mod effect_tests {
             zoom.advance();
         }
         assert_eq!(zoom.percent(), 200, "the ramp parks at its target");
+    }
+
+    #[test]
+    fn pattern_fx_is_running_ignores_degenerate_equal_bounds() {
+        let degenerate = PatternFx::new(EFFECT_PATTERN_LOOP, 2, 2, 4, 1);
+        assert!(!degenerate.is_running());
+
+        let active = PatternFx::new(EFFECT_PATTERN_LOOP, 1, 3, 4, 1);
+        assert!(active.is_running());
     }
 }

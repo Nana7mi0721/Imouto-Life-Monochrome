@@ -1194,6 +1194,8 @@ pub struct Game {
     ce258_running: bool,
     /// Frames left of the "auto-saved" banner the front-end can show.
     auto_saved_frames: u32,
+    /// True during the frame in which a script-driven manual save (`220` mode 0) wrote to disk.
+    manual_saved_this_frame: bool,
     /// `130` teleports queued by the interpreter; applied after the VM step that asked.
     map_requests: Vec<MapRequest>,
     /// The last save this game loaded or was born from, used as the template for
@@ -1433,6 +1435,7 @@ impl Game {
             auto_save_slot: None,
             ce258_running: false,
             auto_saved_frames: 0,
+            manual_saved_this_frame: false,
             map_requests: Vec::new(),
             base_save,
             system_save,
@@ -1631,6 +1634,9 @@ impl Game {
             let alpha_fading = picture.fade > 0
                 && picture.opacity != picture.fade_from
                 && picture.age.saturating_sub(picture.fade_start) < picture.fade;
+            if !alpha_fading && picture.opacity <= 0 {
+                return false;
+            }
             let zoom_active = picture
                 .zoom
                 .as_ref()
@@ -2240,6 +2246,12 @@ impl Game {
         self.auto_saved_frames > 0
     }
 
+    /// True during the frame in which a manual save slot write (`220` mode 0) succeeded.
+    #[must_use]
+    pub fn manual_saved(&self) -> bool {
+        self.manual_saved_this_frame
+    }
+
     /// The save slot under the pointer, when the save/load grid is up.
     ///
     /// CE94 draws one panel per slot row and those panels are the authoritative
@@ -2842,6 +2854,7 @@ impl Game {
         self.clear_transient_prompts();
         self.reserved_events.clear();
         self.save_requests.clear();
+        self.manual_saved_this_frame = false;
         self.last_load_failure = None;
         self.map_requests.clear();
         self.boot_map_active = false;
@@ -5317,6 +5330,7 @@ impl Game {
 
     /// Advances one frame at 1/60 s.
     pub fn frame(&mut self) -> FrameOutcome {
+        self.manual_saved_this_frame = false;
         self.sounds.clear();
         self.flush_pending_sounds();
         // Carry a press edge that arrives while no script poll runs. The front-end only
@@ -5565,6 +5579,12 @@ impl Game {
                 }
                 crate::savegame::SaveRequest::Save(path) => match self.save_to(&path) {
                     Ok(bytes) => {
+                        if !path
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("System.sav"))
+                        {
+                            self.manual_saved_this_frame = true;
+                        }
                         self.diagnostics
                             .insert(format!("220 SaveLoad: wrote {bytes} byte(s)"), 1);
                     }
@@ -9696,5 +9716,82 @@ mod tests {
         let touch_left = hover_picture_rect(left_arrow, 12004, true);
         assert!(touch_left[2] >= 44.0);
         assert!(touch_left[3] >= 64.0);
+    }
+
+    #[test]
+    fn can_idle_throttle_ignores_invisible_effect_pictures_and_degenerate_patterns() {
+        let (root, mut game) = synthetic_game("idle-invisible", Vec::new());
+        {
+            let mut h = host(&mut game);
+            h.show_choices(&["a".to_owned(), "b".to_owned()]);
+        }
+        assert!(game.can_idle_throttle());
+
+        // Opacity == 0 without active alpha fade must not block idle throttle even with effects.
+        let mut invisible = crate::picture::Picture::new(10);
+        invisible.opacity = 0;
+        invisible.fade = 0;
+        invisible.breath = Some(crate::picture::Breath::new((5, 5), 30, 10));
+        invisible.pattern = Some(crate::picture::PatternFx::new(
+            crate::picture::EFFECT_PATTERN_LOOP,
+            1,
+            3,
+            4,
+            1,
+        ));
+        invisible.effects.push(crate::picture::PictureEffect::new(
+            crate::picture::EFFECT_BLINK,
+            30,
+            [50, 50, 50],
+        ));
+        game.screen.insert(invisible);
+        assert!(game.can_idle_throttle());
+
+        // An active fade-in from opacity 0 must still block throttle.
+        game.screen.get_mut(10).expect("pic").fade = 10;
+        game.screen.get_mut(10).expect("pic").fade_from = 255;
+        assert!(!game.can_idle_throttle());
+
+        // Visible picture with a degenerate from == to pattern allows throttle.
+        game.screen.clear();
+        let mut flat_pattern = crate::picture::Picture::new(11);
+        flat_pattern.opacity = 255;
+        flat_pattern.pattern = Some(crate::picture::PatternFx::new(
+            crate::picture::EFFECT_PATTERN_LOOP,
+            2,
+            2,
+            4,
+            1,
+        ));
+        game.screen.insert(flat_pattern);
+        assert!(game.can_idle_throttle());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_saved_flag_tracks_non_system_save_requests_for_one_frame() {
+        let save_event = common_event(1, "manual_save", vec![cmd(220, &[0, 1], &[])]);
+        let (root, mut game) = synthetic_game("manual-saved", vec![save_event]);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        assert!(!game.manual_saved());
+
+        assert!(game.start_event(1));
+        game.frame();
+        assert!(game.manual_saved());
+        assert!(game.save_dir().join("SaveData01.sav").is_file());
+
+        // Resets on the following frame.
+        game.frame();
+        assert!(!game.manual_saved());
+
+        // Saving System.sav via SaveRequest::Save must not set manual_saved.
+        game.save_requests.push(crate::savegame::SaveRequest::Save(
+            game.save_dir().join("System.sav"),
+        ));
+        game.frame();
+        assert!(!game.manual_saved());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
