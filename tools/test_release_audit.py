@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
@@ -110,6 +111,57 @@ class ReleaseAuditTests(unittest.TestCase):
         errors, _stats = self.audit(release, "windows")
 
         self.assertTrue(any("personal email" in error for error in errors))
+
+    def test_repo_scan_catches_docs_reviews_email_and_skips_mps_assets(self) -> None:
+        reviews_dir = self.root / "docs" / "reviews"
+        reviews_dir.mkdir(parents=True)
+        addons_dir = self.root / "godot" / "addons" / "demo"
+        addons_dir.mkdir(parents=True)
+
+        leak = "person" + "@" + "private.test"
+        (reviews_dir / "leak.md").write_text(f"author: {leak}\n", encoding="utf-8")
+        (reviews_dir / "clean.md").write_text("map@SampleMapA.mps\n", encoding="utf-8")
+        (addons_dir / "ignored.md").write_text(f"addon: {leak}\n", encoding="utf-8")
+
+        tracked = [
+            "docs/reviews/leak.md",
+            "docs/reviews/clean.md",
+            "godot/addons/demo/ignored.md",
+        ]
+        with mock.patch.object(release_audit, "_repo_files", return_value=tracked):
+            errors = release_audit._repo_scan(self.root)
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docs/reviews/leak.md", errors[0])
+        self.assertIn("personal email", errors[0])
+
+    def test_verify_checksums_rejects_traversal_and_absolute_paths(self) -> None:
+        outside = self.root / "escape.txt"
+        outside.write_bytes(b"secret")
+        outside_hash = sha256(outside)
+
+        sub = self.root / "sub"
+        sub.mkdir()
+        manifest = sub / "checksums.txt"
+        manifest.write_text(
+            "\n".join(
+                [
+                    f"{outside_hash}  ../escape.txt",
+                    f"{outside_hash}  /etc/passwd",
+                    f"{outside_hash}  C:\\Windows\\win.ini",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        errors: list[str] = []
+        stats = {"files": 0, "bytes": 0, "archives": 0, "hashed": 0}
+        release_audit._verify_checksums(manifest, errors, stats)
+
+        self.assertEqual(stats["hashed"], 0)
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(all("invalid checksum path" in error for error in errors))
 
 
 if __name__ == "__main__":

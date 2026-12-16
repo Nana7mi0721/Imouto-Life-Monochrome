@@ -61,7 +61,7 @@ RELEASE_PATH_PATTERNS = (
             r"\b(?!inusuku@)[A-Za-z0-9._%+-]+@"
             r"(?!example\.(?:com|org|net)\b|users\.noreply\.github\.com\b|github\.com\b)"
             r"(?:[A-Za-z0-9-]+\.)+"
-            r"(?!png\b|jpg\b|jpeg\b|webp\b|gif\b|svg\b|tres\b|tscn\b)[A-Za-z]{2,}\b",
+            r"(?!png\b|jpg\b|jpeg\b|webp\b|gif\b|svg\b|tres\b|tscn\b|mps\b)[A-Za-z]{2,}\b",
             re.IGNORECASE,
         ),
     ),
@@ -135,6 +135,7 @@ def _verify_checksums(
     stats: dict[str, int],
 ) -> None:
     base = manifest.parent
+    resolved_base = base.resolve()
     for lineno, raw_line in enumerate(
         manifest.read_text(encoding="utf-8", errors="replace").splitlines(), 1
     ):
@@ -148,7 +149,30 @@ def _verify_checksums(
             )
             continue
         expected, relative = match.groups()
+        rel_posix = PurePosixPath(relative.replace("\\", "/"))
+        if (
+            Path(relative).is_absolute()
+            or rel_posix.is_absolute()
+            or re.match(r"^[A-Za-z]:", relative)
+            or ".." in rel_posix.parts
+        ):
+            errors.append(
+                f"{manifest.name}:{lineno}: invalid checksum path: {relative}"
+            )
+            continue
         target = base / relative
+        try:
+            resolved_target = target.resolve()
+        except OSError:
+            errors.append(
+                f"{manifest.name}:{lineno}: invalid checksum path: {relative}"
+            )
+            continue
+        if not resolved_target.is_relative_to(resolved_base):
+            errors.append(
+                f"{manifest.name}:{lineno}: checksum path escapes directory: {relative}"
+            )
+            continue
         if not target.is_file():
             errors.append(
                 f"{manifest.name}:{lineno}: checksum target missing: {relative}"
@@ -276,22 +300,8 @@ def _repo_files(repo: Path) -> list[str]:
 
 def _repo_scan(repo: Path) -> list[str]:
     errors: list[str] = []
-    prefixes = (
-        ".github/",
-        "AGENTS.md",
-        "Cargo.toml",
-        "README",
-        "crates/",
-        "docs/HANDOFF_M0.md",
-        "docs/HANDOFF_PROGRESS.md",
-        "docs/release/",
-        "godot/",
-        "tools/",
-    )
     for relative in _repo_files(repo):
-        if not relative.startswith(prefixes):
-            continue
-        if relative.startswith("godot/addons/"):
+        if relative.replace("\\", "/").startswith("godot/addons/"):
             continue
         path = repo / relative
         if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:

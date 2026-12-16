@@ -38,12 +38,34 @@ static func _sanitization_rules() -> Array[Dictionary]:
 	if not _cached_rules.is_empty():
 		return _cached_rules
 	var specs: Array[Array] = [
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+", "<HOME>"],
-		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+", "<HOME>"],
-		["/(?:Users|home)/[^/\\s\"'<>|]+", "<HOME>"],
-		["(?:/private)?/var/mobile/Containers/Data/Application/[^/\\s\"'<>|]+", "<SANDBOX>"],
-		["/data/user/\\d+/[^/\\s\"'<>|]+", "<SANDBOX>"],
-		["/storage/emulated/\\d+", "<SANDBOX>"],
+		[
+			"(?i)(?:[A-Za-z]:|\\\\\\\\[^\\\\/\\s\"'<>|]+(?:[\\\\/][^\\\\/\\s\"'<>|]+)?)[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n]+(?=[\\\\/\"'<>|\\r\\n]|$)",
+			"<HOME>",
+		],
+		[
+			"(?i)/[A-Za-z]/Users/[^/\\\\\"'<>|\\r\\n]+(?=[/\\\\\"'<>|\\r\\n]|$)",
+			"<HOME>",
+		],
+		[
+			"/(?:Users|home)/[^/\\\\\"'<>|\\r\\n]+(?=[/\\\\\"'<>|\\r\\n]|$)",
+			"<HOME>",
+		],
+		[
+			"(?i)(?:(?:/private)?/var/(?:mobile/)?)?Containers/(?:Data|Bundle|Shared)/(?:Application|AppGroup)/[^/\\\\\\s\"'<>|]+",
+			"<SANDBOX>",
+		],
+		[
+			"/data/(?:user/\\d+|data)/[^/\\\\\\s\"'<>|]+",
+			"<SANDBOX>",
+		],
+		[
+			"/storage/emulated/\\d+",
+			"<SANDBOX>",
+		],
+		[
+			"(?i)\\b(?:USERNAME|USERPROFILE|HOME)=(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|(?:<HOME>|<SANDBOX>|[^\\s\"'<>|])+)",
+			"<ENV>",
+		],
 	]
 	for spec in specs:
 		var rx := RegEx.new()
@@ -147,7 +169,7 @@ func get_entry_count() -> int:
 
 static func _line_has_clean_exit(line: String) -> bool:
 	var lower := line.to_lower()
-	return lower.contains("[%s]" % CLEAN_EXIT_MARKER) or lower.contains(CLEAN_EXIT_MARKER)
+	return lower.contains("[%s]" % CLEAN_EXIT_MARKER)
 
 
 static func _last_non_empty_line(raw: String) -> String:

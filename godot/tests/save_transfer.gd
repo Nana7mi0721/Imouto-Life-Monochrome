@@ -16,6 +16,34 @@ class _TransferProbe extends "res://scripts/GameView.gd":
 		return fake_title and fake_save_ui
 
 
+class _BgResumeMockWolf:
+	var at_title_flag := false
+	var save_ui_flag := false
+
+	func is_open() -> bool:
+		return true
+
+	func at_title() -> bool:
+		return at_title_flag
+
+	func save_ui_active() -> bool:
+		return save_ui_flag
+
+	func save_to(path: String) -> bool:
+		var f := FileAccess.open(path, FileAccess.WRITE)
+		if f == null:
+			return false
+		f.store_buffer("BG_RESUME_VALID_PAYLOAD".to_utf8_buffer())
+		f.close()
+		return true
+
+	func validate_save_bytes(bytes: PackedByteArray) -> bool:
+		return bytes.size() > 0
+
+	func save_settings() -> void:
+		pass
+
+
 const NOTICE_RECT := Rect2(716.0, 96.0, 276.0, 216.0)
 const IMPORT_RECT := Rect2(800.0, 330.0, 90.0, 70.0)
 const EXPORT_RECT := Rect2(898.0, 330.0, 90.0, 70.0)
@@ -46,6 +74,8 @@ func _init() -> void:
 		_check_zip_round_trip(root)
 		and _check_zip_import_cancel(root)
 		and _check_direct_sav(root, data_root)
+		and _check_security_hardening(root)
+		and _check_bg_resume_lifecycle_and_mtime(root)
 	):
 		print("save_transfer: zip/sav export/import/button checks=ok")
 		quit(0)
@@ -315,6 +345,217 @@ func _check_direct_sav(root: String, data_root: String) -> bool:
 		)
 	probe.wolf = null
 	wolf = null
+	probe.free()
+	return failures == 0
+
+
+func _make_synthetic_zip(
+	flags: int,
+	method: int,
+	compressed: int,
+	uncompressed: int,
+	entry_name: String,
+	tail_comment := PackedByteArray(),
+	extra_dir_bytes := 0,
+	corrupt_eocd_comment_len := false
+) -> PackedByteArray:
+	var name_bytes := entry_name.to_utf8_buffer()
+	# Minimal central directory header (46 bytes + name_bytes)
+	var cd := PackedByteArray()
+	cd.resize(46 + name_bytes.size() + extra_dir_bytes)
+	cd.fill(0)
+	cd.encode_u32(0, 0x02014B50)
+	cd.encode_u16(8, flags)
+	cd.encode_u16(10, method)
+	cd.encode_u32(20, compressed)
+	cd.encode_u32(24, uncompressed)
+	cd.encode_u16(28, name_bytes.size())
+	for i in range(name_bytes.size()):
+		cd[46 + i] = name_bytes[i]
+	# Minimal local file header (30 bytes) as prefix so cd_offset > 0
+	var local_hdr := PackedByteArray()
+	local_hdr.resize(30)
+	local_hdr.fill(0)
+	local_hdr.encode_u32(0, 0x04034B50)
+	var cd_offset := local_hdr.size()
+	var eocd := PackedByteArray()
+	eocd.resize(22 + tail_comment.size())
+	eocd.fill(0)
+	eocd.encode_u32(0, 0x06054B50)
+	eocd.encode_u16(8, 1)
+	eocd.encode_u16(10, 1)
+	eocd.encode_u32(12, cd.size())
+	eocd.encode_u32(16, cd_offset)
+	eocd.encode_u16(20, tail_comment.size() + (1 if corrupt_eocd_comment_len else 0))
+	for i in range(tail_comment.size()):
+		eocd[22 + i] = tail_comment[i]
+	var out := PackedByteArray()
+	out.append_array(local_hdr)
+	out.append_array(cd)
+	out.append_array(eocd)
+	return out
+
+
+func _write_bytes(path: String, bytes: PackedByteArray) -> void:
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		push_error("save_transfer: cannot write bytes " + path)
+		failures += 1
+		return
+	file.store_buffer(bytes)
+	file.close()
+
+
+func _check_security_hardening(root: String) -> bool:
+	var sec_dir := root.path_join("security")
+	DirAccess.make_dir_recursive_absolute(sec_dir)
+	var probe := _TransferProbe.new()
+	var view_constants: Dictionary = load("res://scripts/GameView.gd").get_script_constant_map()
+	_check(
+		int(view_constants.get("SAVE_ARCHIVE_MAX_BYTES", 0)) == 64 * 1024 * 1024,
+		"SAVE_ARCHIVE_MAX_BYTES is tightened to 64 MiB"
+	)
+
+	# 1. Reserved DOS names, _ prefix, invalid chars, DEL, trailing space/dot.
+	for bad_name in [
+		"CON.sav",
+		"con.sav",
+		"NUL.sav",
+		"PRN.sav",
+		"AUX.sav",
+		"COM1.sav",
+		"LPT9.sav",
+		"con.extra.sav",
+		"_bg_resume.sav",
+		"_private.sav",
+		"bad<name.sav",
+		"bad>name.sav",
+		"bad\"name.sav",
+		"bad|name.sav",
+		"bad?name.sav",
+		"bad*name.sav",
+		"bad" + String.chr(0x7F) + ".sav",
+		"SaveData01 .sav",
+		"SaveData01..sav",
+		"SaveData01.sav ",
+		"SaveData01.sav.",
+	]:
+		_check(
+			not bool(probe._normalise_save_archive_entry(bad_name).get("ok", false)),
+			"rejects unsafe archive entry name: " + bad_name
+		)
+
+	# 2. Forged EOCD inside comment: real EOCD is still located if comment has PK\x05\x06,
+	#    while corrupted comment_len EOCD is rejected.
+	var forged_comment := PackedByteArray()
+	forged_comment.resize(22)
+	forged_comment.fill(0)
+	forged_comment.encode_u32(0, 0x06054B50)
+	forged_comment.encode_u16(10, 99)
+	forged_comment.encode_u16(20, 99)
+	var valid_with_forged_comment := _make_synthetic_zip(0, 0, 128, 128, "System.sav", forged_comment)
+	var forged_comment_path := sec_dir.path_join("forged_comment.zip")
+	_write_bytes(forged_comment_path, valid_with_forged_comment)
+	_check(
+		bool(probe._check_save_archive_limits(forged_comment_path).get("ok", false)),
+		"real EOCD survives forged EOCD signature inside trailing comment"
+	)
+
+	var bad_comment_len_zip := _make_synthetic_zip(0, 0, 128, 128, "System.sav", PackedByteArray(), 0, true)
+	var bad_comment_len_path := sec_dir.path_join("bad_comment_len.zip")
+	_write_bytes(bad_comment_len_path, bad_comment_len_zip)
+	_check(
+		not bool(probe._check_save_archive_limits(bad_comment_len_path).get("ok", false)),
+		"EOCD with mismatched comment length is rejected"
+	)
+
+	var trailing_dir_zip := _make_synthetic_zip(0, 0, 128, 128, "System.sav", PackedByteArray(), 8)
+	var trailing_dir_path := sec_dir.path_join("trailing_dir.zip")
+	_write_bytes(trailing_dir_path, trailing_dir_zip)
+	_check(
+		not bool(probe._check_save_archive_limits(trailing_dir_path).get("ok", false)),
+		"central directory with trailing unconsumed bytes is rejected"
+	)
+
+	# 3. Encrypted, ZIP64, excessive compression ratio, and method!=0 compressed=0 uncompressed>0.
+	var enc_path := sec_dir.path_join("encrypted.zip")
+	_write_bytes(enc_path, _make_synthetic_zip(0x1, 8, 64, 128, "System.sav"))
+	_check(not bool(probe._check_save_archive_limits(enc_path).get("ok", false)), "encrypted ZIP is rejected")
+
+	var zip64_path := sec_dir.path_join("zip64.zip")
+	_write_bytes(zip64_path, _make_synthetic_zip(0, 8, 0xFFFFFFFF, 128, "System.sav"))
+	_check(not bool(probe._check_save_archive_limits(zip64_path).get("ok", false)), "ZIP64 archive is rejected")
+
+	var ratio_path := sec_dir.path_join("ratio_bomb.zip")
+	_write_bytes(ratio_path, _make_synthetic_zip(0, 8, 10, 10 * 2048 + 1, "System.sav"))
+	_check(not bool(probe._check_save_archive_limits(ratio_path).get("ok", false)), "excessive compression ratio is rejected")
+
+	var zero_comp_path := sec_dir.path_join("zero_comp.zip")
+	_write_bytes(zero_comp_path, _make_synthetic_zip(0, 8, 0, 1024, "System.sav"))
+	_check(
+		not bool(probe._check_save_archive_limits(zero_comp_path).get("ok", false)),
+		"deflated entry with compressed=0 and uncompressed>0 is rejected"
+	)
+
+	# 4. Single .sav > 32 MiB is rejected by _inspect_save_import_source().
+	var big_sav_path := sec_dir.path_join("too_big.sav")
+	var f := FileAccess.open(big_sav_path, FileAccess.WRITE)
+	if f != null:
+		f.store_buffer(PackedByteArray([0x57, 0x4F, 0x4C, 0x46]))
+		f.seek(32 * 1024 * 1024)
+		f.store_8(0x01)
+		f.close()
+	var big_res: Dictionary = probe._inspect_save_import_source(big_sav_path)
+	_check(not bool(big_res.get("ok", false)), ">32 MiB single .sav import is rejected")
+
+	probe.free()
+	return failures == 0
+
+
+func _check_bg_resume_lifecycle_and_mtime(root: String) -> bool:
+	var bg_dir := root.path_join("bg_resume_dir")
+	DirAccess.make_dir_recursive_absolute(bg_dir)
+	var probe := _TransferProbe.new()
+	probe.save_dir_override = bg_dir
+	var mock_wolf := _BgResumeMockWolf.new()
+	probe.wolf = mock_wolf
+
+	# PAUSED writes _bg_resume.sav; RESUMED deletes it.
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	var bg_path := probe._bg_resume_path()
+	_check(FileAccess.file_exists(bg_path), "APPLICATION_PAUSED writes _bg_resume.sav")
+	probe._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	_check(not FileAccess.file_exists(bg_path), "APPLICATION_RESUMED deletes _bg_resume.sav")
+
+	# _bg_resume.sav newer than normal saves -> offers bg_resume modal.
+	_write_file(bg_dir.path_join("SaveData01.sav"), "older-save")
+	OS.delay_msec(1100)
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_check(FileAccess.file_exists(bg_path), "PAUSED writes fresh _bg_resume.sav")
+	probe._bg_resume_checked = false
+	probe._modal_kind = ""
+	probe._maybe_offer_bg_resume_on_title()
+	_check(probe._modal_kind == "bg_resume", "fresh _bg_resume.sav opens bg_resume modal")
+	probe._close_modal()
+
+	# A normal .sav written strictly after _bg_resume.sav causes silent deletion without modal.
+	OS.delay_msec(1100)
+	_write_file(bg_dir.path_join("SaveData01.sav"), "newer-save")
+	probe._bg_resume_checked = false
+	probe._modal_kind = ""
+	probe._maybe_offer_bg_resume_on_title()
+	_check(probe._modal_kind.is_empty(), "stale _bg_resume.sav older than SaveData01.sav does not open modal")
+	_check(not FileAccess.file_exists(bg_path), "stale _bg_resume.sav is silently deleted")
+
+	# Manual save (_activate_save_slot "save") also deletes _bg_resume.sav.
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_check(FileAccess.file_exists(bg_path), "PAUSED writes _bg_resume.sav before manual save check")
+	probe._modal_slot = {"slot": 1, "path": bg_dir.path_join("SaveData01.sav")}
+	probe._modal_click = Vector2i(100, 100)
+	probe._activate_save_slot("save")
+	_check(not FileAccess.file_exists(bg_path), "manual save deletes _bg_resume.sav")
+
+	probe.wolf = null
 	probe.free()
 	return failures == 0
 

@@ -124,9 +124,14 @@ const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
 const IOS_ASSET_CACHE_BYTES := 64 * 1024 * 1024
 ## Save archives are normally well under a megabyte; this bound keeps a corrupt
 ## or hostile zip from allocating without limit before the user confirms.
-const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_BYTES := 64 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const RESERVED_DOS_FILENAMES := [
+	"con", "prn", "aux", "nul",
+	"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+	"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
 const ZIP_EOCD_SIGNATURE := 0x06054B50
 const ZIP_CENTRAL_SIGNATURE := 0x02014B50
 const SAVE_TRANSFER_COPY_CHUNK_BYTES := 1024 * 1024
@@ -1928,6 +1933,7 @@ func _physics_process(_delta: float) -> void:
 	# never fights a picture of the game.
 	var toast := ""
 	if bool(packet.get("auto_saved", false)) and _auto_save_slot > 0:
+		_delete_bg_resume_snapshot()
 		toast = "已自动保存到存档槽 %d" % _auto_save_slot
 		_record_flight("save", "auto_slot=%d" % _auto_save_slot)
 	if toast != _modal_layer.toast:
@@ -2837,6 +2843,7 @@ func _activate_save_slot(action: String) -> void:
 	_close_modal()
 	match action:
 		"save":
+			_delete_bg_resume_snapshot()
 			_record_flight("save", "slot=%d" % slot_num)
 			_pending_click = click
 		"load":
@@ -3301,7 +3308,7 @@ func _inspect_save_import_source(path: String) -> Dictionary:
 			zip_result["kind"] = "zip"
 		return zip_result
 
-	var raw := _read_file_bytes_limited(path, SAVE_ARCHIVE_MAX_BYTES)
+	var raw := _read_file_bytes_limited(path, SAVE_ARCHIVE_MAX_ENTRY_BYTES)
 	if not bool(raw.get("ok", false)):
 		return raw
 	var bytes: PackedByteArray = raw.get("bytes", PackedByteArray())
@@ -3804,7 +3811,14 @@ func _validate_save_archive(path: String) -> Dictionary:
 	var entries: Array = []
 	var seen: Dictionary = {}
 	var total_bytes := 0
-	for raw_name in reader.get_files():
+	var archive_files: PackedStringArray = reader.get_files()
+	if archive_files.size() > SAVE_ARCHIVE_MAX_ENTRIES:
+		reader.close()
+		return {
+			"ok": false,
+			"message": "压缩包条目过多（%d），已中止导入。" % archive_files.size(),
+		}
+	for raw_name in archive_files:
 		var parsed := _normalise_save_archive_entry(raw_name)
 		if not bool(parsed.get("ok", false)):
 			reader.close()
@@ -3875,8 +3889,10 @@ func _check_save_archive_limits(path: String) -> Dictionary:
 	var eocd := -1
 	for index in range(tail.size() - 22, -1, -1):
 		if tail.decode_u32(index) == ZIP_EOCD_SIGNATURE:
-			eocd = index
-			break
+			var comment_len := tail.decode_u16(index + 20)
+			if index + 22 + comment_len == tail.size():
+				eocd = index
+				break
 	if eocd < 0:
 		file.close()
 		return {"ok": false, "message": "所选压缩包缺少 ZIP 目录。"}
@@ -3927,10 +3943,14 @@ func _check_save_archive_limits(path: String) -> Dictionary:
 			}
 		if compressed > 0 and uncompressed > compressed * 2048:
 			return {"ok": false, "message": "压缩包解压比异常，已中止导入。"}
+		if method != 0 and compressed == 0 and uncompressed > 0:
+			return {"ok": false, "message": "压缩包条目大小异常，已中止导入。"}
 		total += uncompressed
 		if total > SAVE_ARCHIVE_MAX_BYTES:
 			return {"ok": false, "message": "存档压缩包过大，已中止导入。"}
 		cursor += 46 + name_length + extra_length + comment_length
+	if cursor != directory.size():
+		return {"ok": false, "message": "压缩包目录大小不匹配，已中止导入。"}
 	return {"ok": true}
 
 
@@ -3941,19 +3961,31 @@ func _normalise_save_archive_entry(value: Variant) -> Dictionary:
 	if raw.is_empty() or raw.length() > 255:
 		return {"ok": false}
 	for index in range(raw.length()):
-		if raw.unicode_at(index) < 0x20:
+		var code := raw.unicode_at(index)
+		if code < 0x20 or code == 0x7F:
+			return {"ok": false}
+		var ch := raw.substr(index, 1)
+		if ch in ["<", ">", "\"", "|", "?", "*"]:
 			return {"ok": false}
 	var name := raw.replace("\\", "/")
 	if name.begins_with("/") or name.contains("/") or name.contains(":"):
 		return {"ok": false}
-	if name == "." or name == "..":
+	if name == "." or name == ".." or name.begins_with("_"):
+		return {"ok": false}
+	if name.ends_with(" ") or name.ends_with("."):
+		return {"ok": false}
+	var first_seg := name.split(".")[0].to_lower()
+	if RESERVED_DOS_FILENAMES.has(first_seg):
 		return {"ok": false}
 	var lower := name.to_lower()
 	if lower == "manifest.txt":
 		return {"ok": true, "kind": "manifest", "name": name}
 	if not lower.ends_with(".sav") or name.length() <= 4:
 		return {"ok": false}
-	if name.get_basename().to_lower() != lower.trim_suffix(".sav"):
+	var base := name.get_basename()
+	if base.is_empty() or base.ends_with(" ") or base.ends_with("."):
+		return {"ok": false}
+	if base.to_lower() != lower.trim_suffix(".sav"):
 		return {"ok": false}
 	return {"ok": true, "kind": "sav", "name": name}
 
@@ -4162,6 +4194,7 @@ func _notification(what: int) -> void:
 		_trim_memory_caches_for_background()
 		_record_flight("pause", "app_paused")
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
+		_delete_bg_resume_snapshot()
 		_update_safe_insets()
 		_resume_audio_after_background()
 		_record_flight("resume", "app_resumed")
@@ -4268,6 +4301,16 @@ func _maybe_offer_bg_resume_on_title() -> void:
 	var final_path := _bg_resume_path()
 	if final_path.is_empty() or not FileAccess.file_exists(final_path):
 		return
+	var bg_mtime := FileAccess.get_modified_time(final_path)
+	var save_dir_abs := final_path.get_base_dir()
+	var dir := DirAccess.open(save_dir_abs)
+	if dir != null:
+		for file_name in dir.get_files():
+			if file_name.begins_with("_") or not file_name.to_lower().ends_with(".sav"):
+				continue
+			if FileAccess.get_modified_time(save_dir_abs.path_join(file_name)) > bg_mtime:
+				_delete_bg_resume_snapshot()
+				return
 	var bytes := FileAccess.get_file_as_bytes(final_path)
 	if bytes.is_empty() or not bool(wolf.validate_save_bytes(bytes)):
 		_delete_bg_resume_snapshot()
