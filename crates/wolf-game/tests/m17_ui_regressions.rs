@@ -421,6 +421,18 @@ fn night_message_click_is_not_eaten_by_parallel_pollers() {
     let Some(mut game) = night_game() else {
         return;
     };
+    if game
+        .vm
+        .vars
+        .common_self
+        .get(&230)
+        .is_some_and(|bank| bank.get(10) != 0)
+    {
+        eprintln!(
+            "skipping night_message_click_is_not_eaten_by_parallel_pollers: SaveData01.sav already triggered CE230 self[10] first-night tutorial"
+        );
+        return;
+    }
 
     let notice = |game: &Game| {
         game.messages

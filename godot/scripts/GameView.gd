@@ -677,6 +677,7 @@ var _frontend_layers_ready := false
 var _backlog_mirror: Array[String] = []
 var _backlog_last_count := 0
 var _backlog_last_transcript: Array[String] = []
+var _backlog_revision_cache: int = -1
 var _backlog_was_open := false
 var _quick_settings_was_open := false
 var _auto_mode := false
@@ -820,6 +821,7 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 		return
 
 	_setup_audio()
+	_backlog_revision_cache = -1
 	wolf = ClassDB.instantiate("WolfGame")
 	if wolf == null:
 		_fail_startup("WolfGame GDExtension 未注册，无法创建游戏实例。", root)
@@ -1157,10 +1159,19 @@ func _can_open_backlog() -> bool:
 	return true
 
 
-func _refresh_backlog_mirror() -> void:
+func _refresh_backlog_mirror(force: bool = false) -> void:
 	if wolf == null or not wolf.has_method("transcript"):
+		_backlog_revision_cache = -1
 		return
+	var has_revision := wolf.has_method("transcript_revision")
+	var current_revision := -1
+	if has_revision:
+		current_revision = int(wolf.transcript_revision())
+		if not force and current_revision == _backlog_revision_cache:
+			return
 	var lines: Array = wolf.transcript()
+	if has_revision:
+		_backlog_revision_cache = current_revision
 	if lines.is_empty():
 		return
 	var text_lines: Array[String] = []
@@ -1200,7 +1211,7 @@ func _backlog_transcript_overlap(previous: Array[String], current: Array[String]
 func _open_backlog() -> bool:
 	if _backlog == null or not _can_open_backlog():
 		return false
-	_refresh_backlog_mirror()
+	_refresh_backlog_mirror(true)
 	_backlog.call("open", _backlog_mirror.duplicate())
 	_backlog_was_open = true
 	if _quick_dock != null:

@@ -1035,6 +1035,8 @@ pub struct Game {
     pub messages: Vec<Message>,
     /// Message transcript: every message shown since the current title/load, oldest first.
     pub history: Vec<Message>,
+    /// Monotonically incremented whenever `history` changes.
+    transcript_revision: u64,
     /// Pending choice prompt.
     pub choices: Option<Choices>,
     /// Touch layout latched when the active choice prompt opened so mid-session
@@ -1373,6 +1375,7 @@ impl Game {
             audio: None,
             messages: Vec::new(),
             history: Vec::new(),
+            transcript_revision: 0,
             choices: None,
             choice_touch_layout: false,
             screen_tint_animating: false,
@@ -1612,8 +1615,9 @@ impl Game {
             return false;
         }
         if self.vm.instances().iter().any(|instance| {
-            instance.program.self_base == wolf_vm::program::COMMON_SELF_BASE
-                && matches!(instance.event, 238 | 239)
+            matches!(instance.wait, wolf_vm::WaitState::Frames(_))
+                || (instance.program.self_base == wolf_vm::program::COMMON_SELF_BASE
+                    && matches!(instance.event, 238 | 239))
         }) {
             return false;
         }
@@ -1632,10 +1636,21 @@ impl Game {
                 .as_ref()
                 .is_some_and(|zoom| zoom.elapsed < zoom.duration);
             let shake_active = picture.shake.as_ref().is_some_and(|shake| !shake.is_over());
+            let breath_active = picture.breath.is_some();
+            let pattern_active = picture
+                .pattern
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_running());
             let flash_active = picture.effects.iter().any(|effect| {
-                effect.kind == crate::picture::EFFECT_FLASH && effect.age < effect.duration
+                effect.kind == crate::picture::EFFECT_BLINK
+                    || (effect.kind == crate::picture::EFFECT_FLASH && effect.age < effect.duration)
             });
-            alpha_fading || zoom_active || shake_active || flash_active
+            alpha_fading
+                || zoom_active
+                || shake_active
+                || breath_active
+                || pattern_active
+                || flash_active
         });
         if active_picture_animation {
             return false;
@@ -2823,15 +2838,8 @@ impl Game {
         // on the way back to the title so a long session cannot keep every viewed CG
         // and HUD frame resident; boot decodes what the title needs again.
         self.assets.clear();
-        self.screen_tint = ScreenTint::default();
-        self.screen_transition = ScreenTransition::default();
-        self.messages.clear();
-        self.history.clear();
-        self.choices = None;
-        self.choice_touch_layout = false;
-        self.screen_tint_animating = false;
-        self.balloon_body_changed = false;
-        self.replies.clear();
+        self.clear_message_history();
+        self.clear_transient_prompts();
         self.reserved_events.clear();
         self.save_requests.clear();
         self.last_load_failure = None;
@@ -2964,6 +2972,7 @@ impl Game {
         if self.choices.take().is_some() {
             self.choice_cursor = 0;
             self.choice_touch_layout = false;
+            self.replies.clear();
         }
         self.tilemap = match &self.tilesets {
             Some(sets) => sets
@@ -3553,12 +3562,19 @@ impl Game {
         &self.history
     }
 
+    /// Monotonic counter incremented whenever [`Self::message_history`] changes.
+    #[must_use]
+    pub fn transcript_revision(&self) -> u64 {
+        self.transcript_revision
+    }
+
     /// Forgets the transcript.
     ///
     /// Called when the title screen or a load replaces the conversation, so the
     /// overlay never mixes two unrelated scenes.
     pub fn clear_message_history(&mut self) {
         self.history.clear();
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
     }
 
     /// Drops prompts that belong to the coroutine a load is about to replace.
@@ -3573,6 +3589,9 @@ impl Game {
         self.choice_touch_layout = false;
         self.screen_tint_animating = false;
         self.balloon_body_changed = false;
+        self.replies.clear();
+        self.screen_tint = ScreenTint::default();
+        self.screen_transition = ScreenTransition::default();
         self.choice_cursor = 0;
         self.frame_mouse_blocked = false;
         self.pending_mouse = 0;
@@ -5413,6 +5432,7 @@ impl Game {
             audio: self.audio.as_mut(),
             messages: &mut self.messages,
             history: &mut self.history,
+            transcript_revision: &mut self.transcript_revision,
             choices: &mut self.choices,
             choice_touch_layout: &mut self.choice_touch_layout,
             translator: &self.translator,
@@ -6087,6 +6107,7 @@ struct GameHost<'a> {
     audio: Option<&'a mut wolf_audio::Engine>,
     messages: &'a mut Vec<Message>,
     history: &'a mut Vec<Message>,
+    transcript_revision: &'a mut u64,
     choices: &'a mut Option<Choices>,
     choice_touch_layout: &'a mut bool,
     /// content catalog; the host applies it where text leaves the VM.
@@ -6390,6 +6411,7 @@ impl Host for GameHost<'_> {
             let excess = self.history.len() - HISTORY_LIMIT;
             self.history.drain(..excess);
         }
+        *self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.messages.clear();
         self.messages.push(message);
         self.stats.messages += 1;
@@ -8149,6 +8171,7 @@ mod tests {
             audio: game.audio.as_mut(),
             messages: &mut game.messages,
             history: &mut game.history,
+            transcript_revision: &mut game.transcript_revision,
             choices: &mut game.choices,
             choice_touch_layout: &mut game.choice_touch_layout,
             translator: &game.translator,
@@ -9339,6 +9362,322 @@ mod tests {
         assert!(!game.can_idle_throttle());
         game.messages[0].frames = 100;
         assert!(game.can_idle_throttle());
+
+        // Breath, running pattern, and blink effects block throttle.
+        let mut breath_pic = crate::picture::Picture::new(11);
+        breath_pic.breath = Some(crate::picture::Breath::new((5, 5), 30, 10));
+        game.screen.insert(breath_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+        assert!(game.can_idle_throttle());
+
+        let mut pattern_pic = crate::picture::Picture::new(12);
+        pattern_pic.pattern = Some(crate::picture::PatternFx::new(
+            crate::picture::EFFECT_PATTERN_LOOP,
+            1,
+            3,
+            4,
+            1,
+        ));
+        game.screen.insert(pattern_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+        assert!(game.can_idle_throttle());
+
+        let mut blink_pic = crate::picture::Picture::new(13);
+        blink_pic.effects.push(crate::picture::PictureEffect::new(
+            crate::picture::EFFECT_BLINK,
+            30,
+            [50, 50, 50],
+        ));
+        game.screen.insert(blink_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+        assert!(game.can_idle_throttle());
+
+        // A VM instance waiting on timed frames must not be throttled.
+        let waiter = common_event(1, "wait_frames", vec![cmd(180, &[10], &[])]);
+        game.vm = Vm::new(ProgramSet::from_common_events(&CommonEventData {
+            version_header: 0x00,
+            version: 0x8F,
+            events: vec![waiter],
+            footer: 0x8F,
+        }));
+        assert!(game.start_event(1));
+        game.frame();
+        assert!(matches!(
+            game.vm.instances().first().map(|inst| &inst.wait),
+            Some(wolf_vm::WaitState::Frames(_))
+        ));
+        assert!(!game.can_idle_throttle());
+    }
+
+    fn cmd(opcode: u32, args: &[i32], strings: &[&str]) -> wolf_format::command::Slot {
+        let mut params = Vec::new();
+        for arg in args {
+            params.extend_from_slice(&arg.to_le_bytes());
+        }
+        wolf_format::command::Slot::Command(Box::new(wolf_format::command::Command {
+            param_count: (args.len() + 1) as u8,
+            opcode,
+            params,
+            branch_depth: 0,
+            strings: strings.iter().map(|s| (*s).to_owned()).collect(),
+            tail: wolf_format::command::Tail::None,
+        }))
+    }
+
+    fn common_event(
+        id: u32,
+        title: &str,
+        commands: Vec<wolf_format::command::Slot>,
+    ) -> wolf_format::commonevent::CommonEvent {
+        wolf_format::commonevent::CommonEvent {
+            id,
+            raw_condition: 0,
+            condition_variable: 0,
+            condition_value: 0,
+            arg_num_count: 0,
+            arg_str_count: 0,
+            title: title.to_owned(),
+            commands,
+            memo: String::new(),
+            arg_names: Vec::new(),
+            arg_special_spec: Vec::new(),
+            arg_string_pages: Vec::new(),
+            arg_value_pages: Vec::new(),
+            default_values: Vec::new(),
+            color: 0,
+            self_variable_names: vec![String::new(); 100],
+            return_name: String::new(),
+            return_value_id: 0,
+        }
+    }
+
+    fn synthetic_game(
+        tag: &str,
+        events: Vec<wolf_format::commonevent::CommonEvent>,
+    ) -> (PathBuf, Game) {
+        let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        root.pop();
+        root.pop();
+        root.push("target");
+        root.push("test-scratch");
+        root.push(format!("game-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let basic = root.join("BasicData");
+        std::fs::create_dir_all(&basic).expect("scratch BasicData");
+        // Empty CommonEvent.dat (2.00 generation: version_header=0x00, footer=0x8F).
+        let mut empty_ce = Vec::with_capacity(16);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC);
+        empty_ce.push(0x00);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC_TYPE);
+        empty_ce.push(0x8F);
+        empty_ce.extend_from_slice(&0u32.to_le_bytes());
+        empty_ce.push(0x8F);
+        std::fs::write(basic.join("CommonEvent.dat"), &empty_ce).expect("write CommonEvent.dat");
+
+        let mut game = Game::new(&root).expect("synthetic game");
+        game.auto_advance = false;
+        game.auto_choice = false;
+        if !events.is_empty() {
+            game.vm = Vm::new(ProgramSet::from_common_events(&CommonEventData {
+                version_header: 0x00,
+                version: 0x8F,
+                events,
+                footer: 0x8F,
+            }));
+        }
+        (root, game)
+    }
+
+    #[test]
+    fn can_idle_throttle_blocks_on_breath_pattern_blink_and_frame_wait() {
+        let waiter = common_event(1, "wait_frames", vec![cmd(180, &[10], &[])]);
+        let (root, mut game) = synthetic_game("idle-throttle", vec![waiter]);
+        {
+            let mut host = host(&mut game);
+            host.show_choices(&["a".to_owned(), "b".to_owned()]);
+        }
+        assert!(game.can_idle_throttle());
+
+        let mut breath_pic = crate::picture::Picture::new(11);
+        breath_pic.breath = Some(crate::picture::Breath::new((5, 5), 30, 10));
+        game.screen.insert(breath_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+
+        let mut pattern_pic = crate::picture::Picture::new(12);
+        pattern_pic.pattern = Some(crate::picture::PatternFx::new(
+            crate::picture::EFFECT_PATTERN_LOOP,
+            1,
+            3,
+            4,
+            1,
+        ));
+        game.screen.insert(pattern_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+
+        let mut blink_pic = crate::picture::Picture::new(13);
+        blink_pic.effects.push(crate::picture::PictureEffect::new(
+            crate::picture::EFFECT_BLINK,
+            30,
+            [50, 50, 50],
+        ));
+        game.screen.insert(blink_pic);
+        assert!(!game.can_idle_throttle());
+        game.screen.clear();
+        assert!(game.can_idle_throttle());
+
+        assert!(game.start_event(1));
+        game.frame();
+        assert!(!game.can_idle_throttle());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_message_exclusively_consumes_click_against_parallel_opcode123_poller() {
+        let dialog = common_event(
+            1,
+            "dialog",
+            vec![
+                cmd(101, &[], &["active notice"]),
+                cmd(121, &[2_000_000, 1, 0, 0], &[]),
+            ],
+        );
+        let (root, mut game) = synthetic_game("msg-priority", vec![dialog]);
+        let map = wolf_format::mps::Map {
+            version_header: 0x00,
+            version: 0x65,
+            name: String::new(),
+            tileset_index: 0,
+            width: 32,
+            height: 24,
+            has_tile_data: false,
+            layers: Vec::new(),
+            events: vec![wolf_format::mps::MapEvent {
+                id: 1,
+                name: "poller".to_owned(),
+                x: 0,
+                y: 0,
+                pages: vec![wolf_format::mps::MapEventPage {
+                    graphic_chip_id: u32::MAX,
+                    graphic: String::new(),
+                    direction: 0,
+                    frame: 0,
+                    opacity: 255,
+                    display_type: 0,
+                    trigger: 2,
+                    trigger_switches: [0; 4],
+                    trigger_variables: [0; 4],
+                    trigger_values: [0; 4],
+                    route: wolf_format::command::RouteData::default(),
+                    commands: vec![
+                        cmd(170, &[0], &[]),
+                        cmd(123, &[2_000_001, 0x91], &[]),
+                        cmd(121, &[2_000_002, 1, 0, 0x100], &[]),
+                        cmd(498, &[], &[]),
+                    ],
+                    features: 3,
+                    shadow_graphic: 0,
+                    collision_width: 0,
+                    collision_height: 0,
+                    footer: wolf_format::mps::Map::PAGE_FOOTER,
+                }],
+            }],
+            footer: wolf_format::mps::Map::FOOTER,
+        };
+        game.start_pages(&map, None);
+        assert!(game.start_event(1));
+
+        // Frame 1: dialog opens the message box; parallel map poller blocks on opcode 123.
+        game.frame();
+        assert_eq!(game.messages.len(), 1);
+        assert_eq!(game.vm.vars.get(0), 0);
+        assert_eq!(game.vm.vars.get(1), 0);
+        assert_eq!(game.vm.vars.get(2), 0);
+
+        // Single left-click frame: message box must consume the click exclusively.
+        game.mouse = [512, 288];
+        game.mouse_buttons = 1;
+        game.frame();
+        game.mouse_buttons = 0;
+        game.frame();
+
+        assert!(
+            game.messages.is_empty(),
+            "click must dismiss the active message"
+        );
+        assert_eq!(game.vm.vars.get(0), 1, "dialog must advance after dismiss");
+        assert_eq!(
+            game.vm.vars.get(1),
+            0,
+            "parallel opcode 123 poller must not receive the message-dismiss click"
+        );
+        assert_eq!(game.vm.vars.get(2), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_to_title_and_load_save_clear_transient_state_and_bump_transcript_revision() {
+        let (root, mut game) = synthetic_game("transient-clear", Vec::new());
+        assert_eq!(game.transcript_revision(), 0);
+
+        let seed_transient = |game: &mut Game| {
+            {
+                let mut h = host(game);
+                h.show_message("line", None);
+                h.show_choices(&["a".to_owned(), "b".to_owned()]);
+            }
+            game.replies.push_back(wolf_vm::ChoiceReply::Cancel);
+            game.screen_tint.set(0x01FF_FFFF, 10);
+            game.screen_transition.install(-1, 10);
+            game.screen_transition.execute();
+            game.pending_mouse = key::OK;
+            game.pending_mouse_age = 2;
+            game.mouse_consumed_bits = key::OK;
+            game.frame_mouse_blocked = true;
+        };
+
+        seed_transient(&mut game);
+        let rev_after_msg = game.transcript_revision();
+        assert!(rev_after_msg > 0);
+        game.reset_to_title();
+        assert!(game.transcript_revision() > rev_after_msg);
+        assert!(game.messages.is_empty());
+        assert!(game.message_history().is_empty());
+        assert!(game.choices.is_none());
+        assert!(game.replies.is_empty());
+        assert_eq!(game.screen_tint, ScreenTint::default());
+        assert!(!game.screen_transition.is_active());
+        assert_eq!(game.pending_mouse, 0);
+        assert_eq!(game.pending_mouse_age, 0);
+        assert_eq!(game.mouse_consumed_bits, 0);
+        assert!(!game.frame_mouse_blocked);
+
+        // Also verify load_save clears all transient fields and bumps transcript_revision.
+        let save_path = root.join("Save").join("SaveData01.sav");
+        let save = crate::savegame::synthetic_save_for_tests();
+        crate::savegame::write_save(&save_path, &save).expect("write synthetic save");
+        seed_transient(&mut game);
+        let rev_before_load = game.transcript_revision();
+        game.load_save(&save_path).expect("load synthetic save");
+        assert!(game.transcript_revision() > rev_before_load);
+        assert!(game.messages.is_empty());
+        assert!(game.message_history().is_empty());
+        assert!(game.choices.is_none());
+        assert!(game.replies.is_empty());
+        assert_eq!(game.screen_tint, ScreenTint::default());
+        assert!(!game.screen_transition.is_active());
+        assert_eq!(game.pending_mouse, 0);
+        assert_eq!(game.pending_mouse_age, 0);
+        assert_eq!(game.mouse_consumed_bits, 0);
+        assert!(!game.frame_mouse_blocked);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

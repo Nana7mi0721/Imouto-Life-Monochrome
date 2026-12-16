@@ -534,6 +534,15 @@ impl WolfGame {
         out
     }
 
+    /// Monotonic revision counter bumped whenever `transcript()` changes, or -1 if unloaded.
+    #[func]
+    fn transcript_revision(&self) -> i64 {
+        let Some(game) = self.game.as_ref() else {
+            return -1;
+        };
+        i64::try_from(game.transcript_revision()).unwrap_or(i64::MAX)
+    }
+
     /// Snapshot of every live VM coroutine, for probe diagnostics.
     ///
     /// The wait field is a stable category: `none`, `timer`, `message`,

@@ -110,7 +110,7 @@ pub fn previous_save_path(path: &Path) -> PathBuf {
 fn backup_existing_save(path: &Path) -> Result<(), String> {
     let bytes =
         std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    if SaveFile::parse(&bytes).is_err() {
+    if !matches!(SaveFile::parse(&bytes), Ok(save) if save.checksum_ok()) {
         return Ok(());
     }
     let backup = previous_save_path(path);
@@ -134,16 +134,16 @@ fn backup_existing_save(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// True when the sibling `.prev` exists and parses as a WOLF save.
+/// True when the sibling `.prev` exists, parses as a WOLF save, and passes checksum.
 #[must_use]
 pub fn has_valid_previous_save(path: &Path) -> bool {
     let backup = previous_save_path(path);
     std::fs::read(&backup)
-        .map(|bytes| SaveFile::parse(&bytes).is_ok())
+        .map(|bytes| matches!(SaveFile::parse(&bytes), Ok(save) if save.checksum_ok()))
         .unwrap_or(false)
 }
 
-/// Restores the `.prev` sibling over `path` after validating it.
+/// Restores the `.prev` sibling over `path` after validating its checksum.
 ///
 /// The damaged slot is not copied into `.prev`, so repeated recovery attempts
 /// keep working even when the new write fails.
@@ -151,8 +151,12 @@ pub fn recover_previous_save(path: &Path) -> Result<(), String> {
     let backup = previous_save_path(path);
     let bytes = std::fs::read(&backup)
         .map_err(|err| format!("cannot read backup {}: {err}", backup.display()))?;
-    SaveFile::parse(&bytes)
-        .map_err(|err| format!("cannot parse backup {}: {err}", backup.display()))?;
+    if !matches!(SaveFile::parse(&bytes), Ok(save) if save.checksum_ok()) {
+        return Err(format!(
+            "backup {} is invalid or failed checksum verification",
+            backup.display()
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -835,6 +839,87 @@ fn empty_page_table() -> SavePart1_1_1 {
 }
 
 #[cfg(test)]
+pub(crate) fn synthetic_save_for_tests() -> SaveFile {
+    use wolf_save::part2::SavePart2;
+    use wolf_save::{CRYPT_START, END_BYTE, HEADER_LEN, START_BYTE};
+
+    let mut plain = vec![0u8; HEADER_LEN];
+    plain[6] = 0x55;
+    plain.push(START_BYTE);
+    plain.extend_from_slice(&1u16.to_le_bytes());
+    plain.push(0);
+    plain.extend_from_slice(&0u16.to_le_bytes());
+
+    // SavePart1 (file_version = 0): var1..3 (12) + chip (4) + 7 auto_tiles (28) + counts (12).
+    plain.extend_from_slice(&[0u8; 56]);
+    let part2 = SavePart2 {
+        var1: 0,
+        var2: 0,
+        vars3_21: [0; 19],
+        vars22_24: [0; 3],
+        var25: 0,
+        vars26_28: [0; 3],
+        vars29_37: [0; 9],
+        var38: 0,
+        var39: 0,
+        vars40_41: [0; 2],
+        vars42_45: [0; 4],
+        vars46_48: [0; 3],
+        var49: 0,
+        var50: 0,
+        var51: 0,
+        vars52_53: [0; 2],
+        block100: None,
+        vars64_69: [0; 6],
+        var70: 0,
+        md1_md2: None,
+        var71: 0,
+        vars72_74: [0; 3],
+        bgm: None,
+        block109: None,
+        var82: 0,
+        mds7_9: None,
+        var83: 0,
+        var84: 0,
+        var85: 0,
+        var86: 0,
+        var87: 0,
+        vars88_89: [0; 2],
+        var90: 0,
+        var91: 0,
+        vars92_95: [0; 4],
+        var96: 0,
+        var97: 0,
+        block137: None,
+        block8a: None,
+    }
+    .to_bytes(0)
+    .expect("part2");
+    plain.extend_from_slice(&part2);
+    // SavePart3 (file_version = 0): var1 + var2..var5 (20 zero bytes) + var6=1 + 1 empty slot (0u8).
+    plain.extend_from_slice(&[0u8; 20]);
+    plain.extend_from_slice(&1u32.to_le_bytes());
+    plain.push(0);
+    // SavePart4 (file_version = 0): lead SavePart1_1 (72) + objects (4) + var2/3 (2) + vars2 (4).
+    plain.extend_from_slice(&[0u8; 82]);
+    // SavePart5 (file_version = 0): 0 events (u16 = 0).
+    plain.extend_from_slice(&[0u8; 2]);
+    // VariableDatabase: unknown=0x6F, type_count=0.
+    plain.extend_from_slice(&[0x6F, 0, 0, 0, 0]);
+    // SavePart7: var1=0.
+    plain.push(0);
+    plain.push(END_BYTE);
+    plain[2] = plain[CRYPT_START..]
+        .iter()
+        .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+
+    let encrypted = wolf_save::encrypt(&plain).expect("encrypt");
+    let save = SaveFile::parse(&encrypted).expect("synthetic save parses");
+    assert!(save.checksum_ok());
+    save
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1050,5 +1135,49 @@ mod tests {
         assert_eq!(picture.file, "<SQUARE>");
         assert_eq!(picture.window, Some((150, 14)));
         assert_eq!(picture.scale, 62);
+    }
+
+    #[test]
+    fn bit_flipped_main_slot_does_not_overwrite_valid_previous_backup() {
+        let save = synthetic_save_for_tests();
+        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        dir.pop();
+        dir.pop();
+        dir.push("target");
+        dir.push("test-scratch");
+        dir.push(format!("save-checksum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+
+        let path = dir.join("SaveData01.sav");
+        write_save(&path, &save).expect("first save");
+        write_save(&path, &save).expect("second save creates .prev");
+        let backup = previous_save_path(&path);
+        let good_backup = std::fs::read(&backup).expect("good .prev bytes");
+        assert!(has_valid_previous_save(&path));
+
+        // Flip one byte in the encrypted body so SaveFile::parse still succeeds
+        // structurally while checksum_ok() becomes false.
+        let mut flipped_main = std::fs::read(&path).expect("main bytes");
+        let target_idx = wolf_save::CRYPT_START + 8;
+        flipped_main[target_idx] ^= 0x01;
+        let parsed_corrupt = SaveFile::parse(&flipped_main).expect("structurally parseable");
+        assert!(!parsed_corrupt.checksum_ok());
+        std::fs::write(&path, &flipped_main).expect("write bit-flipped main slot");
+
+        // Writing a fresh save must NOT copy the checksum-corrupt main slot into .prev.
+        write_save(&path, &save).expect("overwrite bit-flipped slot");
+        assert_eq!(std::fs::read(&backup).expect("backup bytes"), good_backup);
+        assert!(has_valid_previous_save(&path));
+        recover_previous_save(&path).expect("good .prev recovers");
+
+        // A checksum-corrupt .prev itself is rejected by both predicates and recovery.
+        let mut flipped_backup = good_backup;
+        flipped_backup[target_idx] ^= 0x01;
+        std::fs::write(&backup, &flipped_backup).expect("write bit-flipped .prev");
+        assert!(!has_valid_previous_save(&path));
+        assert!(recover_previous_save(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
