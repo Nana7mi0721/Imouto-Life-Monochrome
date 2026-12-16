@@ -6,8 +6,60 @@
 
 ## [未发布]
 
-### 版本（0.1.4 本地候选）
+### 修复与加固（`da945228` 全量审查复核整改 W1–W6）
+- **Rust 安全与边界防御（W1）**：`ios_file_picker` 增加 `cancel_pending()`、
+  `ExtensionLibrary::on_stage_deinit(InitStage::Scene)` 清理挂起回调与
+  `poll_result()` 有效性守卫，并在 `WolfCopyIntoAppTemp()` 限制拷贝文件
+  `<= 64 MiB`；`wolf-cli play` 去除可达 `unreachable!()`；`assets.rs` 统一
+  `decode_image_bounded()`（`ImageReader` + `Limits` + `into_dimensions()` 预检）；
+  `exec.rs` `op121 0x800` 改用 `wrapping_abs()`，`bytes.rs` 数组 EOF 报错改用
+  `saturating_mul(4)`。
+- **引擎状态机与 FFI 性能（W2）**：`Game::can_idle_throttle()` 补齐呼吸缩放、
+  序列帧动画、`EFFECT_BLINK` 与 `WaitState::Frames(_)` 判定；新增单调
+  `transcript_revision`，消除 `GameView.gd` 每帧全量拷贝 `wolf.transcript()`；
+  `savegame.rs` `.prev` 备份/检测/恢复强制校验 `checksum_ok()`；
+  `clear_transient_prompts()` / `reset_to_title()` / `install_map()` 补齐
+  `replies`、`screen_tint`、`screen_transition` 与鼠标态清理；补齐无数据点击优先级单测。
+- **跨端输入与 UI/UX（W3）**：移除 `_update_safe_insets()` 对手柄虚拟光标的
+  物理矩形重设并支持鼠标按下立即隐藏；`QuickSettingsPanel` 支持手柄方向键/A/B
+  操作且第 2 行点击校验命中框，浮层关闭即时arm `_modal_release_guard`，模态框
+  鼠标点击区与触控对齐；`QuickDock` 改为触控索引追踪；`_compute_safe_insets()`
+  按 16:9 `aspect="keep"` 实际画布折算安全区并下移移动端 Toast 避让 `QuickDock`；
+  修复 Android 手柄 `[0.45, 0.55]` 扳机半程卡死与 B 键 100ms 去重；长按快进
+  >15s 不中断且遇选项自动停、孤儿触点清理仅移除超时索引。
+- **后台恢复、安全加固与隐私合规（W4）**：`_bg_resume.sav` 在切回前台、手动/自动
+  存盘时清理并增加 `mtime` 防回滚；`CrashFlightRecorder` 增强含空格/中文用户名、
+  UNC、iOS Bundle/AppGroup、Android `/data/data/` 与环境变量脱敏，`_line_has_clean_exit()`
+  严格匹配 `[clean_exit]`；存档 ZIP 校验 EOCD 注释长度、中央目录尾字节、异常
+  `method!=0 && compressed==0` 与 `64 MiB` 总量上限，单 `.sav` 导入限 `32 MiB`，
+  拒绝 `_` 前缀、非法字符与 Windows 保留设备名；脱敏历史报告个人邮箱与本机路径，
+  `release_audit.py --repo-scan` 覆盖全部跟踪文本文件（排除 `godot/addons/`）并
+  放行 `*.mps` 资源，`_verify_checksums()` 拒绝越权路径。
+- **桌面窗口、CI、测试与导出（W5）**：`_save_window_position()` 跳过最小化/最大化
+  并在全屏时改存前置窗口位置；以显式 `_has_windowed_position_before_fullscreen`
+  与 `_compute_clamped_window_rect()`（中心点/最大交集屏幕判定）修复负坐标副屏与
+  Windows DWM `x = -7` 边框误居中；`ios-unsigned.yml` 补 `fetch-depth: 0`，`ci.yml`
+  新增 Python 工具单测、`release_audit --repo-scan` 与红线校验 job；`parity-godot.sh`
+  兼容 Linux/macOS 并增加 `PARITY_MAX_MAE=2.0` 阈值；iOS 导出预设排除 Windows 图标；
+  `tools/smoke-godot.sh` 接入 `android_staging_async.gd`、`android_touch.gd`、
+  `startup_error_and_f11.gd` 与 `crash_flight_recorder.gd`（共 24 套无头脚本）。
 
+---
+
+## [0.1.4] - 2026-12-13
+
+### 发布（Release）
+- **GitHub Release `v0.1.4`（Latest）**：Release ID `480244829`，注解标签
+  `v0.1.4` 指向 `9486630`（运行二进制基于 `0492ede` 全平台适配 T1–T7 + P3 微调），
+  共上传 5 项经校验资产：
+  - `ImoutoLife-0.1.4-windows-amd64-setup.exe`（91,193,509 B）
+  - `ImoutoLife-0.1.4-windows-amd64.zip`（98,549,673 B）
+  - `ImoutoLife-0.1.4-android-arm64.apk`（95,043,574 B）
+  - `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（116,761,513 B，完整 Data 注入版）
+  - `SHA256SUMS.txt`（415 B）
+  同步将 `v0.1.0`–`v0.1.3` 规范为注解标签并统一既有 Release 说明格式。
+
+### 版本与构建说明
 - **版本号提升到 0.1.4**：`Cargo.toml` 的 `[workspace.package].version`、
   `godot/export_presets.cfg`（Windows `file_version/product_version=
   0.1.4.0`、Android `versionCode=9` / `versionName=0.1.4`、iOS
@@ -15,24 +67,25 @@
   `GameView.APP_VERSION_FALLBACK` 同步提升；Godot smoke 继续校验
   `APP_VERSION_FALLBACK` 与 Cargo 版本一致。三端打包输出一律落到
   `work/out/dist/**/0.1.4/`。
-
-### 发布包（0.1.4 本地候选，未上传）
-
 - **Windows 0.1.4**：Godot 4.7.2 aggressive 定制模板 + `standard-lossless`
-  重打，`work/out/dist/godot/0.1.4/`（22 文件 / 139,996,773 B）、便携 zip
-  98,517,977 B、NSIS 安装包 91,123,558 B；`release_audit` 通过，打包后
-  headless 180 帧 exit 0 且日志含 `[build v0.1.4]`。
-- **Android 0.1.4**：正式 release 证书签名的 arm64-v8a APK 95,010,458 B，
+  基于 `0492ede` 重打，`work/out/dist/godot/0.1.4/`（22 文件 / 140,031,317 B）、
+  便携 zip `98,549,673 B`、NSIS 安装包 `91,193,509 B`；`release_audit` 通过，
+  打包后 headless 180 帧 exit 0 且日志含 `[build v0.1.4]`。
+- **Android 0.1.4**：正式 release 证书签名的 arm64-v8a APK `95,043,574 B`，
   证书 SHA-256 `568b54bb…` 与 0.1.3 一致（可覆盖升级），`versionCode=9`、
   `versionName=0.1.4`，`verify-apk --require-so` 通过。
-- **iOS 0.1.4**：由 `ios-unsigned.yml`（workflow `48770986141`，macos-latest，
-  提交 `a9ebd7e`）产出 engine-only IPA 26,612,582 B，再在 Windows 用
+- **iOS 0.1.4**：由 `ios-unsigned.yml`（run `49086734592`，macos-latest，
+  提交 `0492ede`）产出 engine-only IPA `26,647,365 B`，再在 Windows 用
   `inject-ios-data.sh` 注入 0.1.4 数据与 CJK 字体，得到 full IPA
-  116,726,730 B，SHA-256 `338d5fca…`。`Info.plist` 为 0.1.4 / build 8，
+  `116,761,513 B`，SHA-256 `2d25985a…`。`Info.plist` 为 0.1.4 / build 8，
   iPhone 与 iPad 均左右横屏，CRC 全通过，`release_audit --platform ios` 通过。
   engine-only artifact 仅作构建注入用途，未挂到 Release。
-- **空间清理**：删除 0.1.2/0.1.3 旧包体、打包暂存与一次性产物后，
-  `du -sh .` 由 2.3 GB 降到 **1.8 GB**。未创建 tag / Release，未上传资产。
+- **跨平台体验适配（T1–T7）与格式化收口**：完成触控选项行高 `36.0 px`（桌面保持
+  `27.0 px`）、iOS 后台音频释放与断点续播、`_bg_resume.sav` 后台保活快照、
+  `can_idle_throttle()` 静止低功耗、右摇杆虚拟光标、15s 孤儿触点自愈与 8 KiB
+  `CrashFlightRecorder` 崩溃黑匣子（`ae2a063` / `0492ede` / `9486630`）。
+- **空间清理**：清理旧包体与暂存产物后 `du -sh .` 为 **1.9 GB**（`9486630` 发布前
+  实测）。
 
 ### 构建（Changed）
 - **真无损媒体包 v2**：`WOLFDLT1` 新增 Mode 3 稀疏透明掩码与深度 ≤3

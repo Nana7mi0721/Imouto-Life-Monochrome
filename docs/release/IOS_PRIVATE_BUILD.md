@@ -17,11 +17,11 @@ iOS 导出预设位于 `godot/export_presets.cfg` 的 `[preset.2]`：
 | 设备族 | iPhone + iPad |
 | 方向 | 横屏（由 `godot/project.godot` 的手持方向设置决定） |
 | Bundle ID | `com.inusuku.imoutolife` |
-| 短版本 | `0.1.1` |
-| 构建号 | `2` |
+| 短版本 | `0.1.4` |
+| 构建号 | `8` |
 | 最低 iOS | `15.0` |
 | 架构 | arm64 |
-| 图标 | `res://icon_windows.png` → `icons/icon_1024x1024` |
+| 图标 | `res://icon_android.png` → `icons/icon_1024x1024` |
 | 导出方式 | 仅导出 Xcode 工程（`application/export_project_only=true`） |
 | 文件访问 | Files App 与 iTunes 文件共享开启，便于私有存档备份 |
 
@@ -45,8 +45,8 @@ iOS 不允许应用主动关闭自身，因此 iOS 版标题菜单只保留“�
 4. 上传两个文件：
 
 ```text
-work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
-work/out/dist/ios/0.1.1/SHA256SUMS.txt
+work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
+work/out/dist/ios/0.1.4/SHA256SUMS.txt
 ```
 
 CI **不包含** `Data/` 或字体，也不会把完整 IPA 上传到公开位置。GitHub Actions 的
@@ -76,7 +76,7 @@ bash tools/package-ios.sh --unsigned --skip-build --force
 ```bash
 bash tools/package-ios.sh \
   --godot "/Applications/Godot.app/Contents/MacOS/Godot" \
-  --out-dir "work/out/dist/ios/0.1.1" \
+  --out-dir "work/out/dist/ios/0.1.4" \
   --unsigned \
   --force
 ```
@@ -84,8 +84,8 @@ bash tools/package-ios.sh \
 产物：
 
 ```text
-work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
-work/out/dist/ios/0.1.1/SHA256SUMS.txt
+work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
+work/out/dist/ios/0.1.4/SHA256SUMS.txt
 ```
 
 Godot 4.7 对 `--export-release "iOS" <out>/ImoutoLife.xcodeproj` 的实际布局是
@@ -100,12 +100,12 @@ Godot 4.7 对 `--export-release "iOS" <out>/ImoutoLife.xcodeproj` 的实际布�
 ```bash
 bash tools/package-ios.sh \
   --unsigned \
-  --data-dir "work/out/dist/godot/0.1.1/Data" \
+  --data-dir "work/out/dist/godot/0.1.4/Data" \
   --force
 ```
 
 `--data-dir` 会把数据复制到 `.app/Data`。这样得到的仍是 unsigned IPA，签名前
-不要再用注入脚本重复处理。0.1.1 的两个 full IPA 已作为 Release 附件分发。
+不要再用注入脚本重复处理。正式 Release 只提供注入完整数据的 full IPA，禁止上传 engine-only IPA。
 
 ## 4. Windows：向 IPA 注入 Data
 
@@ -122,10 +122,10 @@ cd "$(git rev-parse --show-toplevel)"
 source tools/env.sh >/dev/null 2>&1
 
 bash tools/inject-ios-data.sh \
-  "work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned-engine.ipa" \
-  "work/out/dist/godot/0.1.1/Data" \
+  "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
+  "work/out/dist/godot/0.1.4/Data" \
   --font "path/to/NotoSansCJKsc-Bold.otf" \
-  --out "work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned.ipa"
+  --out "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa"
 ```
 
 如果数据目录中已经有正确的 `NotoSansCJKsc-Bold.otf`，可以省略 `--font`；没有该
@@ -145,26 +145,25 @@ bash tools/inject-ios-data.sh \
 构建应显式传入上面的标准名。成功时会打印 SHA-256。期望文件：
 
 ```text
-work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned-engine.ipa
-work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
+work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa
+work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
 ```
 
-私有构建只有一个无损 Data 包，直接注入同一份 engine-only IPA：
+私有构建只有一个 `standard-lossless` 无损 Data 包，直接注入同一份 engine-only IPA：
 
 ```text
-ImoutoLife-0.1.1-ios-arm64-unsigned.ipa
-  源 Data: work/out/dist/godot/0.1.1/Data
+ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
+  源 Data: work/out/dist/godot/0.1.4/Data
 ```
 
-Windows、Android、iOS 三端复用同一份 `media.pak` 媒体契约；文件名不再带
-`-slim` 后缀，Bundle ID、版本、签名流程与存档位置保持一致。
+Windows、Android、iOS 三端统一使用同一份 `standard-lossless` `media.pak` 媒体契约（早期 `0.1.1`/`0.1.2` 的独立 slim 变体已退役，不再产出），Bundle ID、版本、签名流程与存档位置保持一致。
 
 也可以直接使用位置参数，省略显式 `--out`：
 
 ```bash
 bash tools/inject-ios-data.sh \
-  "work/out/dist/ios/0.1.1/ImoutoLife-0.1.1-ios-arm64-unsigned-engine.ipa" \
-  "work/out/dist/godot/0.1.1/Data" \
+  "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
+  "work/out/dist/godot/0.1.4/Data" \
   --font "path/to/NotoSansCJKsc-Bold.otf"
 ```
 
@@ -172,7 +171,7 @@ bash tools/inject-ios-data.sh \
 
 1. 在 Windows 安装 Apple 设备驱动（iTunes/Apple Devices）和 Sideloadly，USB 连接
    iPhone/iPad，解锁并选择“信任此电脑”。
-2. 把 `ImoutoLife-0.1.1-ios-arm64-unsigned.ipa` 拖入 Sideloadly。
+2. 把 `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 拖入 Sideloadly。
 3. 输入自己的 Apple ID，按提示完成免费开发者签名；不要使用他人的账号。
 4. 选择设备并开始安装。若系统要求开发者模式，按下一节开启后重试。
 5. 安装完成后首次启动可能提示“不受信任的开发者”，按下一节信任证书。
@@ -236,14 +235,14 @@ App”下选择对应 Apple ID/开发者证书 → 信任。随后重新启动�
 macOS：
 
 ```bash
-cd work/out/dist/ios/0.1.2
+cd work/out/dist/ios/0.1.4
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
 Windows 可对注入后的 IPA 计算并比对 SHA-256：
 
 ```powershell
-certutil -hashfile "work\out\dist\ios\0.1.2\ImoutoLife-0.1.2-ios-arm64-unsigned.ipa" SHA256
+certutil -hashfile "work\out\dist\ios\0.1.4\ImoutoLife-0.1.4-ios-arm64-unsigned.ipa" SHA256
 ```
 
 发布检查只需确认最终 IPA 文件名、SHA-256、注入后的 `Payload/*.app/Data/BasicData`
@@ -386,3 +385,18 @@ full IPA 已随 GitHub pre-release `v0.1.3`（Release ID `466378645`，
 tag `c6335b8`）上传，远端 SHA-256 与本地一致。engine-only IPA 已从
 Release 撤下，后续仅作为本地/CI 注入中间产物，不再上传为发布资产。
 IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋转与触控命中。
+
+## 15. 0.1.4 build 8 构建与发布产物（2026-12-13，已随 v0.1.4 发布）
+
+本节取代 §14 作为当前 iOS 正式发布基线（历史 `0.1.1`/`0.1.2` 的 `-slim` 变体已全面退役，三端统一使用 `standard-lossless` `WOLFDLT1` v2 媒体包）。GitHub Actions `iOS Unsigned IPA` run `49086734592`（提交 `0492ede`，命中定制 iOS 模板缓存）在 `macos-latest` 上完成 GDExtension 静态库、Godot 导出与无签名 `xcodebuild`，随后在本地注入 `0.1.4` Data 与 `NotoSansCJKsc-Bold.otf`：
+
+| 产物 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `ImoutoLife-0.1.4-ios-arm64-unsigned`（仅内部 CI artifact） | 26,559,461 B（ZIP） | `93ebf917…` |
+| `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（engine-only，仅本地注入输入） | 26,647,365 B | `869b7920d2b8bf54e7970da74d4af4de88725d78b38704dde1bcb1b9b6e1dff9` |
+| `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（full Data 注入版，已发布） | 116,761,513 B | `2d25985a87adcb1989e8f0b4e235e2c31290b9cc04edd6fac674f263664af395` |
+
+- `Info.plist` 为 `CFBundleShortVersionString=0.1.4`、`CFBundleVersion=8`，Bundle ID `com.inusuku.imoutolife`，最低 iOS 15.0；iPhone/iPad 仅左右横屏（`window/handheld/orientation=4`）。
+- 含 `Data/BasicData/`（9 文件）、`Data/MapData/`（5 图）、干净 `Data/Save/System.sav`、`Data/media.pak`（69,887,520 B）与 `Data/NotoSansCJKsc-Bold.otf`（17,002,248 B）；38 个 ZIP 条目 CRC 全通过，`Payload/ImoutoLife.app/ImoutoLife` 权限 `0755`，`release_audit.py --platform ios` 通过（`RELEASE_AUDIT_OK files=2 bytes=116761619 archives=1 hashed=1`）。
+- 完整注入版 `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 已随 GitHub Release `v0.1.4`（annotated tag `v0.1.4` → `9486630`，Release ID `480244829`，Latest）发布，engine-only IPA 未上传到任何 Release。
+- 后续工作流修复（`ios-unsigned.yml` `actions/checkout@v4` 启用 `fetch-depth: 0`、iOS 导出预设 `[preset.2]` 排除 `icon_windows.png,window_icon.ico`）已于 `da945228` 审计整改 W5 合入 `master`。

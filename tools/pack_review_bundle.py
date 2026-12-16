@@ -232,8 +232,8 @@ BASE_NOTE = """Imouto! Life ~Monochrome~ — Rust core + Godot 4.7.2 frontend
 Source bundle for cloud-sandbox code review and bug hunting.
 
 LAYOUT
-  crates/            8 Rust crates (wolf-format / wolf-save / wolf-vm / wolf-render /
-                     wolf-audio / wolf-game / wolf-cli / wolf-gdext)
+  crates/            9 Rust crates (wolf-format / wolf-save / wolf-vm / wolf-render /
+                     wolf-audio / wolf-game / wolf-cli / wolf-launcher / wolf-gdext)
   godot/             Godot project (scripts/, tests/, project.godot, main.tscn)
   tools/             audit_bytecode.py + build-godot.sh + smoke-godot.sh +
                      parity-godot.sh + reverse-engineering helpers

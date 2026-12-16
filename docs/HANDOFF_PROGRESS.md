@@ -3594,3 +3594,39 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `ImoutoLife-0.1.4-android-arm64.apk`（95,043,574 B）、
     `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（116,761,513 B，完整 Data 注入版）与
     `SHA256SUMS.txt`（415 B）。engine-only IPA 未上传。`release_audit --repo-scan` `leaks=0`。
+
+* **2026-12-16 全量审查复核整改（基线 `da945228`，顺序提交 W1–W6，未发版）**：
+  按工单 `docs/reviews/work_order_audit_da945228_remediation.md` 完成 Wave 1（1 P0 + 15 P1）与
+  Wave 2（13 项高 ROI P2/P3）全部落地，严格守住 `orientation=4`、`gradle_build/use_gradle_build=false`、
+  六大引擎契约与桌面选项行高 `27.0 px` 红线，未修改 `work/Data`：
+  - **W1（`1ded76f`）**：`ios_file_picker` 增加 `cancel_pending()`、`on_stage_deinit(InitStage::Scene)`
+    与 `is_valid()` 守卫，ObjC++ `WolfCopyIntoAppTemp()` 限 `<= 64 MiB`；`wolf-cli play` 清除
+    `unreachable!()`；`assets.rs` 统一 `decode_image_bounded()`（`ImageReader` + `Limits` +
+    `into_dimensions()` 预检 + `128 MiB` 分配上限）；`exec.rs` `op121 0x800` 用 `wrapping_abs()`、
+    `bytes.rs` 数组 EOF 用 `saturating_mul(4)`。
+  - **W2（`2268e1f`）**：`Game::can_idle_throttle()` 补齐呼吸缩放/序列帧/`EFFECT_BLINK`/`WaitState::Frames(_)`；
+    新增单调 `transcript_revision` 并接入 `GameView.gd` `_backlog_revision_cache` 消除 60 Hz 全量
+    `transcript()` 拷贝；`savegame.rs` `.prev` 备份/检测/恢复校验 `checksum_ok()`；`clear_transient_prompts()` /
+    `reset_to_title()` / `install_map()` 补齐 `replies`/`screen_tint`/`screen_transition`/鼠标态清理；
+    `game.rs` 补无数据点击优先级单测，`m17_ui_regressions.rs` `night_game()` 兼容已触发教程的 `SaveData01.sav`。
+  - **W3（`7f5a676`）**：移除 `_update_safe_insets()` 对手柄虚拟光标的物理矩形覆写并支持鼠标按下立即隐藏；
+    `QuickSettingsPanel.gd` 支持手柄操作且第 2 行点击校验命中框，浮层关闭即时激活 `_modal_release_guard`，
+    模态框鼠标点击对齐触控区；`QuickDock.gd` 改为 `_touch_index` 追踪；`_compute_safe_insets()` 按
+    16:9 `aspect="keep"` 实际画布折算并下移移动端 Toast 避让 `QuickDock`；修复 Android `[0.45, 0.55]`
+    扳机卡死与 B 键去重；长按快进 >15s 防断且遇选项自动停、孤儿触点清理仅移除超时索引。
+  - **W4（`9aecb38`）**：`_bg_resume.sav` 在切回前台、手动/自动存盘时清理并加 `mtime` 防回滚；
+    `CrashFlightRecorder.gd` 增强中英文含空格用户名、UNC、iOS Bundle/AppGroup、Android `/data/data/`
+    与环境变量脱敏，`_line_has_clean_exit()` 严格匹配 `[clean_exit]`；ZIP 导入校验 EOCD 注释长度、
+    中央目录尾字节、异常 `method!=0 && compressed==0` 与 `64 MiB` 上限，单 `.sav` 限 `32 MiB`，拒绝
+    `_` 前缀/非法字符/保留设备名；脱敏历史报告个人邮箱与本机路径，`release_audit.py --repo-scan`
+    覆盖全部跟踪文本文件（排除 `godot/addons/`）并放行 `*.mps`，`_verify_checksums()` 拒绝越权路径。
+  - **W5（`b34cf34`）**：`_save_window_position()` 跳过最小化/最大化并在全屏时改存前置窗口位置，
+    `_has_windowed_position_before_fullscreen` + `_compute_clamped_window_rect()` 修复负坐标副屏与
+    Windows DWM `x = -7` 误居中；`ios-unsigned.yml` 补 `fetch-depth: 0`，`ci.yml` 新增
+    `tooling-and-audit` 门禁；`parity-godot.sh` 兼容 Linux/macOS 并加 `PARITY_MAX_MAE=2.0`；iOS
+    导出预设排除 `icon_windows.png,window_icon.ico`；`tools/smoke-godot.sh` 接入 `android_staging_async.gd`、
+    `android_touch.gd`、`startup_error_and_f11.gd` 与 `crash_flight_recorder.gd`（全套 24 脚本）。
+  - **W6（本提交）**：同步 `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/release/IOS_PRIVATE_BUILD.md`
+    （清理退役 `-slim` 说明、补 `0.1.4` build 8）、`docs/release/PACKAGE_TUI.md`、`docs/HANDOFF_PROGRESS.md`、
+    `docs/HANDOFF_M0.md` §11.1、`tools/smoke-godot.sh` 头部注释、`tools/pack_review_bundle.py`（8 → 9 crate）
+    与 `AGENTS.md`。未创建 tag / Release 或上传资产。

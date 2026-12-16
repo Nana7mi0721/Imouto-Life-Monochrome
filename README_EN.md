@@ -8,7 +8,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-blueviolet.svg" alt="Version"></a>
 </p>
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
@@ -37,8 +37,9 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 - **🖥️ Native Cross-Platform Support**
   - **Windows**: Clean standalone launcher, portable ZIP, and full NSIS installer integration.
   - **Android**: ARM64 native dynamic library support with touch-optimized gesture and interaction boundaries.
-- **iOS**: Custom Godot export template built in macOS CI, unsigned engine-only
-  IPA generation, and local Data injection for unsigned full IPA candidates.
+  - **iOS**: Custom Godot export template built in macOS CI, with full unsigned
+    IPAs (`Data/` + CJK font injected) published on Releases (engine-only IPAs
+    remain internal build intermediates).
 - **🎨 High-Fidelity Rendering Beyond Original Limits**
   - Break free from the fixed 1024x576 resolution with smooth arbitrary scaling and tear-free fullscreen rendering.
   - Pixel-exact reproduction of rendering layers, alpha blending math, and typography (**99.779%** pixel match on the title screen).
@@ -59,30 +60,29 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 ### 1. Download Release Packages
 
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-and choose the package for your platform. The Windows, Android and iOS 0.1.3
-candidates are still in local acceptance testing and have not been published;
-the latest available release is `v0.1.2`. All three platforms use custom Godot
-export templates and the same manifest-pruned `standard-lossless` media pack. The
-iOS custom template and engine-only IPA were built successfully in macOS CI,
-and the full IPA has been assembled locally with game Data, but device or
-simulator acceptance is still pending.
+and choose the package for your platform. The current latest release is
+`v0.1.4`. All three platforms use custom Godot 4.7.2 export templates and the
+same `standard-lossless` (`WOLFDLT1` v2) media pack.
 
-> **Android signing change (not yet released)**: if 0.1.3 passes acceptance and
-> is released, it will use a new certificate that is incompatible with 0.1.2 and
-> earlier. When it ships, back up saves, uninstall the old build, and then
-> install the new package. Installing over the old build will fail because the
-> signatures differ; uninstalling removes saves stored in the app-private
-> directory.
+> **Android signing note**: `0.1.3` and `0.1.4` share the same release
+> certificate (so `0.1.3 -> 0.1.4` upgrades directly), which is incompatible
+> with `0.1.2` and earlier. When upgrading from `0.1.2` or older, back up your
+> saves, uninstall the old build, and then install the new package; installing
+> over an older signature will fail, and uninstalling removes saves stored in
+> the app-private directory.
 
-- **Windows / Android**:
-  - The 0.1.3 local candidates are not uploaded; continue using `v0.1.2` from
-    the Releases page.
+- **Windows**:
+  - `ImoutoLife-0.1.4-windows-amd64-setup.exe` (NSIS installer) and
+    `ImoutoLife-0.1.4-windows-amd64.zip` (portable archive).
+- **Android**:
+  - `ImoutoLife-0.1.4-android-arm64.apk` (release-signed arm64 APK).
 - **iOS**:
-  - The latest available release remains `v0.1.2`; the 0.1.3 custom template,
-    engine-only IPA and locally injected full IPA are unreleased candidates
-    and have not passed device acceptance.
-- Download names and the signing migration note will be updated after 0.1.3
-  passes acceptance testing.
+  - `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` (0.1.4 / build 8, full unsigned
+    IPA with game Data and CJK font injected); re-sign with your own Apple ID
+    via Sideloadly before installing (see
+    [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)).
+  - Release checksums are provided in `SHA256SUMS.txt`; engine-only IPAs are
+    never published as release assets.
 
 ### 2. Game Data
 

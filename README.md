@@ -8,7 +8,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-blueviolet.svg" alt="Version"></a>
 </p>
 
 《妹！生活 ～単色～》（いぬすく 2019，WOLF RPG Editor，zh-CN 汉化 2.03）的高性能现代化跨平台重构工程。
@@ -58,22 +58,27 @@
 ### 1. 获取发行包
 
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-按平台下载发行包。0.1.3 的 Windows、Android 与 iOS 包仍处于本地验收
-阶段，尚未发布；当前 Releases 最新可用包为 `v0.1.2`。三端均使用定制
-Godot 导出模板和同一份 manifest 剪枝后的 `standard-lossless` 媒体包。iOS
-定制模板与 engine-only IPA 已由 macOS CI 构建成功，full IPA 已在本地注入
-Data，但仍需真机或模拟器验收后再决定是否发布。
+按平台下载发行包。当前最新正式版为 `v0.1.4`，Windows、Android 与 iOS
+三端均使用定制 Godot 4.7.2 导出模板与同一份 `standard-lossless`
+（`WOLFDLT1` v2）无损媒体包。
 
-> **Android 签名变更（尚未发布）**：若 0.1.3 验收通过并发布，将使用新 release
-> 证书，与 0.1.2 及更早版本不兼容。发布后升级前需先备份存档、卸载旧版，再安装
-> 新包。直接覆盖会因签名不一致失败；卸载会删除应用私有目录中的存档。
+> **Android 签名变更提醒**：`0.1.3` 与 `0.1.4` 使用同一 release 证书（可从
+> `0.1.3` 直接覆盖升级），但与 `0.1.2` 及更早版本不兼容。从 `0.1.2` 或更早
+> 版本升级前，请先备份存档、卸载旧版，再安装新版；直接覆盖会因签名不一致失败，
+> 卸载会删除应用私有目录中的存档。
 
-- **Windows / Android 用户**：
-  - 0.1.3 本地验收包尚未上传。当前请继续使用 Releases 中的 `v0.1.2`。
+- **Windows 用户**：
+  - 提供安装程序 `ImoutoLife-0.1.4-windows-amd64-setup.exe` 与便携压缩包
+    `ImoutoLife-0.1.4-windows-amd64.zip`。
+- **Android 用户**：
+  - 提供正式签名 arm64 安装包 `ImoutoLife-0.1.4-android-arm64.apk`。
 - **iOS 用户**：
-  - 最新可用发行包仍为 `v0.1.2`；0.1.3 定制模板、engine-only IPA 与
-    本地注入的 full IPA 仅作为未发布候选，尚未做真机验收。
-- 待 0.1.3 验收完成后再更新本页的下载文件名与签名迁移说明。
+  - 提供已注入完整游戏数据与中文字体的无签名完整包
+    `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（0.1.4 / build 8），需通过
+    Sideloadly 等工具使用个人 Apple ID 重签名后安装（参见
+    [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)）。
+  - Release 资产校验和见同页 `SHA256SUMS.txt`；engine-only 构建中间产物不会挂到
+    Release。
 
 ### 2. 游戏数据
 

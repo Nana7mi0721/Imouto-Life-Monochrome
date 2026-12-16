@@ -261,7 +261,16 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-13）
+### 11.1 当前状态（2026-12-16）
+
+* **2026-12-16 `da945228` 全量审查复核整改 W1–W6 落地（未发版）**：
+  按工单 `docs/reviews/work_order_audit_da945228_remediation.md` 完成 6 个顺序提交（`1ded76f` W1 Rust 安全防线 /
+  `2268e1f` W2 静止降频与 60 Hz transcript 修订缓存 / `7f5a676` W3 手柄光标、安全区画布折算与触控路由 /
+  `9aecb38` W4 后台恢复清理、黑匣子脱敏、ZIP/sav 安全与仓内隐私审计 / `b34cf34` W5 桌面窗口 F11/DWM 钳制、
+  CI 门禁、iOS 排除图标与 `smoke-godot.sh` 接入 24 套无头测试 / W6 文档与版本同步）：
+  - 全仓红线完好：`window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、六大引擎契约与桌面选项行高 `27.0 px` 未动，`work/Data` 未改。
+  - `release_audit.py --repo-scan` 覆盖除 `godot/addons/` 外全部跟踪文本文件且 `leaks=0`；`ci.yml` 新增 `tooling-and-audit` 自动门禁；`ios-unsigned.yml` 补 `fetch-depth: 0` 恢复模板 Artifact 复用。
+  - 文档与工具元数据已对齐至 `v0.1.4`（iOS build 8、9 Cargo crates、24 套 Godot 无头回归）。未创建新 tag / Release 或上传新资产。
 
 * **2026-12-13 `v0.1.4` 正式发版 + 既有 tag/Release 规范化（HEAD `9486630`）**：
   - 修复 `crates/wolf-game/src/choice.rs` 两处测试 `cargo fmt` 格式差异（`9486630`），

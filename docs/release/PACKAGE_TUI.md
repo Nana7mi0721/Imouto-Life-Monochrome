@@ -101,8 +101,8 @@ py -3 tools/package_tui.py --profile godot --force --yes
 # 默认自动选择 work/out/dist/godot/<version>/Data；
 # 也可显式传 --data-root 指定已含 media.pak 的 Data。
 py -3 tools/package_tui.py --profile ios-inject \
-  --ios-ipa work/out/ios-actions/engine-ipa-extracted/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
-  --ios-out work/out/dist/ios/0.1.3/ImoutoLife-0.1.3-ios-arm64-unsigned.ipa \
+  --ios-ipa work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
+  --ios-out work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
   --ios-font work/out/ios-fonts/NotoSansCJKsc-Bold.otf \
   --yes
 
