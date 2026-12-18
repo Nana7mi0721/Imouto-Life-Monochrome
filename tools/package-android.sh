@@ -985,6 +985,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     BUILD_ARGS=(--dist --api "$API_LEVEL")
     if [ -n "$NDK_OPT" ]; then
         BUILD_ARGS+=(--ndk "$NDK_OPT")
+    elif find_ndk; then
+        BUILD_ARGS+=(--ndk "$NDK_DIR")
     fi
     bash "$BUILD_ANDROID_SCRIPT" "${BUILD_ARGS[@]}"
     echo "==> building media packer"

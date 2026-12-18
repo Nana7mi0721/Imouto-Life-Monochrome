@@ -1996,6 +1996,9 @@ def run_command(command: Command, session: str) -> int:
     makensis = find_makensis()
     if makensis:
         env.setdefault("MAKENSIS_BIN", makensis)
+    ndk_dir, _ = find_android_ndk()
+    if ndk_dir:
+        env.setdefault("ANDROID_NDK_HOME", str(ndk_dir))
 
     popen_kwargs: dict[str, Any] = {}
     if platform.system() != "Windows":

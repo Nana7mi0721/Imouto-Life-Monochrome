@@ -141,6 +141,11 @@ pick_latest_ndk_glob() {
     printf '%s\n' "${candidates[@]}" | sort -V | tail -n1
 }
 
+windows_drive_roots() {
+    command -v mount >/dev/null 2>&1 || return 0
+    mount | sed -n 's/^\([A-Za-z]\): on \(\/[A-Za-z]\) .*/\2/p' | sort -u
+}
+
 find_ndk() {
     local candidate raw sdk_dir found
 
@@ -166,6 +171,21 @@ find_ndk() {
         [ -n "$raw" ] || continue
         sdk_dir="$(to_posix_path "$raw")"
         if found="$(pick_latest_ndk_glob "$sdk_dir/ndk" "")"; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+    done
+
+    for raw in "${PROGRAMDATA:-}"; do
+        [ -n "$raw" ] || continue
+        if found="$(pick_latest_ndk_glob "$(to_posix_path "$raw")/android-sdk/ndk" "")"; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+    done
+
+    for raw in $(windows_drive_roots); do
+        if found="$(pick_latest_ndk_glob "$raw/ProgramData/android-sdk/ndk" "")"; then
             printf '%s\n' "$found"
             return 0
         fi
@@ -197,8 +217,9 @@ Searched in order:
   1. --ndk <PATH>
   2. \$ANDROID_NDK_HOME / \$ANDROID_NDK_ROOT
   3. \$ANDROID_HOME/ndk/* / \$ANDROID_SDK_ROOT/ndk/*
-  4. \$LOCALAPPDATA/Android/Sdk/ndk/*
-  5. work/out/tools/android-ndk*
+  4. \$PROGRAMDATA/android-sdk/ndk/* / <drive>:/ProgramData/android-sdk/ndk/*
+  5. \$LOCALAPPDATA/Android/Sdk/ndk/*
+  6. work/out/tools/android-ndk*
 
 How to install and configure:
   1. Download Android NDK (r27c or newer, Windows x86_64) from:
