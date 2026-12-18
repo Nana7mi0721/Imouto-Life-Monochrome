@@ -384,43 +384,39 @@ grep -Fxq 'window/handheld/orientation=4' "$REPO/godot/project.godot" || \
 [ -f "$RELEASE_DATA_TOOL" ] || \
     die "release data helper missing: $RELEASE_DATA_TOOL"
 [ -f "$IOS_ICON" ] || die "missing iOS app icon: $IOS_ICON"
-PRESET_SECTION="$(awk -v target="iOS" '
-    function emit() {
-        if (matched) {
-            printf "%s", buf
-            found = 1
-        }
-    }
+PRESET_INDEX="$(awk -v target="iOS" '
     /^\[preset\.[0-9]+\]$/ {
-        if (in_preset) emit()
+        idx = $0
+        sub(/^\[preset\./, "", idx)
+        sub(/\]$/, "", idx)
         in_preset = 1
-        matched = 0
-        buf = ""
         next
     }
-    /^\[/ {
-        if (in_preset) {
-            emit()
-            in_preset = 0
-        }
-        next
-    }
-    in_preset {
-        buf = buf $0 "\n"
-        if ($0 == "name=\"" target "\"") matched = 1
-    }
-    END {
-        if (in_preset) emit()
-        if (!found) exit 1
-    }
+    /^\[/ { in_preset = 0; next }
+    in_preset && $0 == "name=\"" target "\"" { print idx; found = 1; exit }
+    END { if (!found) exit 1 }
 ' "$PRESET_FILE")" || die "export preset not found: iOS"
+extract_section() {
+    awk -v header="$1" '
+        $0 == header { in_section = 1; next }
+        /^\[/ { if (in_section) exit; next }
+        in_section { print }
+    ' "$PRESET_FILE"
+}
+PRESET_SECTION="$(extract_section "[preset.${PRESET_INDEX}]")"
+PRESET_OPTIONS="$(extract_section "[preset.${PRESET_INDEX}.options]")"
 for expected in \
     'name="iOS"' \
-    'platform="iOS"' \
+    'platform="iOS"'
+do
+    grep -Fq -- "$expected" <<< "$PRESET_SECTION" || \
+        die "export preset iOS is missing: $expected"
+done
+for expected in \
     'icons/icon_1024x1024="res://icon_android.png"' \
     'application/export_project_only=true'
 do
-    grep -Fq -- "$expected" <<< "$PRESET_SECTION" || \
+    grep -Fq -- "$expected" <<< "$PRESET_OPTIONS" || \
         die "export preset iOS is missing: $expected"
 done
 PRESET_EXCLUDE_FILTER="$(printf '%s\n' "$PRESET_SECTION" \

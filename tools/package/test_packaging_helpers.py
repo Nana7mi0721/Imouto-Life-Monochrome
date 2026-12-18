@@ -462,6 +462,31 @@ printf '%s\\n%s\\n' "$a" "$b"
             workflow.index("name: Build GDExtension iOS static library"),
         )
 
+    def test_package_ios_preset_validation_checks_both_header_and_options(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required for shell preset validation tests")
+
+        script = REPO_ROOT / "tools/package-ios.sh"
+        preset_file = REPO_ROOT / "godot/export_presets.cfg"
+        gdext_file = REPO_ROOT / "godot/bin/wolf_gdext.gdextension"
+        snippet = f"""
+set -euo pipefail
+die() {{ echo "error: $*" >&2; exit 1; }}
+PRESET_FILE="{preset_file.as_posix()}"
+GDEXT_FILE="{gdext_file.as_posix()}"
+eval "$(sed -n '/^PRESET_INDEX=/,/^grep -Eq /p' "{script.as_posix()}")
+    die \\"$GDEXT_FILE does not declare ios.release.arm64\\""
+"""
+        result = subprocess.run(
+            [bash, "-c", snippet],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
