@@ -446,10 +446,20 @@ printf '%s\\n%s\\n' "$a" "$b"
         workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
             encoding="utf-8"
         )
+        self.assertIn("uses: actions/cache/restore@v4", workflow)
+        self.assertIn("uses: actions/cache/save@v4", workflow)
         self.assertIn("id: ios_template_build", workflow)
         self.assertIn(
-            "if: ${{ !cancelled() && steps.ios_template_build.outcome == 'success' }}",
+            "if: steps.ios_template_build.outcome == 'success'",
             workflow,
+        )
+        self.assertLess(
+            workflow.index("name: Save iOS custom template cache"),
+            workflow.index("name: Build GDExtension iOS static library"),
+        )
+        self.assertLess(
+            workflow.index("name: Upload custom iOS export template"),
+            workflow.index("name: Build GDExtension iOS static library"),
         )
 
 

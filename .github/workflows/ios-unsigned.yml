@@ -72,7 +72,7 @@ jobs:
 
       - name: Restore iOS custom template
         id: ios_template_cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
@@ -221,6 +221,26 @@ jobs:
           rm -rf work/out/godot-template/src work/out/godot-template/pyenv
           echo "removed the official base template and Godot source tree"
 
+      - name: Save iOS custom template cache
+        if: steps.ios_template_cache.outputs.cache-hit != 'true' && steps.ios_template_build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
+          key: ${{ steps.ios_template.outputs.key }}
+
+      - name: Upload custom iOS export template
+        if: steps.ios_template_build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImoutoLife-${{ steps.version.outputs.version }}-ios-template-${{ steps.ios_template.outputs.hash }}
+          path: |
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
+            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Build GDExtension iOS static library
         run: bash tools/build-ios.sh
 
@@ -230,17 +250,6 @@ jobs:
           TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
           bash tools/package-ios.sh --version "${{ steps.version.outputs.version }}" \
             --skip-build --unsigned --force --template "$TEMPLATE_ZIP"
-
-      - name: Upload custom iOS export template
-        if: ${{ !cancelled() && steps.ios_template_build.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ImoutoLife-${{ steps.version.outputs.version }}-ios-template-${{ steps.ios_template.outputs.hash }}
-          path: |
-            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
-            work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
