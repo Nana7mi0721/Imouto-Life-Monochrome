@@ -6,9 +6,12 @@
 //! or length mistake cannot silently corrupt the script stream.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wolf_format::bytes::repair_wolf_str;
 use wolf_format::command::SlotStats;
@@ -24,7 +27,7 @@ type CleanResult<T> = std::result::Result<T, String>;
 const COMMON_EVENT: &str = "BasicData/CommonEvent.dat";
 const DATABASE: &str = "BasicData/DataBase.dat";
 
-pub fn run(args: &[String]) -> ExitCode {
+pub fn run(args: &[OsString]) -> ExitCode {
     match run_inner(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -34,7 +37,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_inner(args: &[String]) -> CleanResult<()> {
+fn run_inner(args: &[OsString]) -> CleanResult<()> {
     let options = Options::parse(args)?;
     if options.help {
         print_help();
@@ -110,11 +113,14 @@ struct Options {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> CleanResult<Self> {
+    fn parse(args: &[OsString]) -> CleanResult<Self> {
         let mut options = Self::default();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            match arg.as_str() {
+            let token = arg
+                .to_str()
+                .ok_or_else(|| format!("option is not valid Unicode: {}", arg.to_string_lossy()))?;
+            match token {
                 "--in" | "--input" => {
                     options.input = Some(PathBuf::from(
                         iter.next().ok_or("option --in requires a value")?,
@@ -131,10 +137,11 @@ impl Options {
                     ));
                 }
                 "--blob-suffix" => {
-                    options.blob_suffix = iter
-                        .next()
-                        .ok_or("option --blob-suffix requires a value")?
-                        .clone();
+                    let value = iter.next().ok_or("option --blob-suffix requires a value")?;
+                    options.blob_suffix = value
+                        .to_str()
+                        .ok_or("option --blob-suffix must be valid Unicode")?
+                        .to_owned();
                 }
                 "--dry-run" => options.dry_run = true,
                 "--help" | "-h" => options.help = true,
@@ -176,13 +183,26 @@ fn validate_data_root(root: &Path, blob_suffix: &str) -> CleanResult<()> {
 }
 
 fn validate_blob_suffix(suffix: &str) -> CleanResult<()> {
-    if suffix.is_empty() || (suffix.starts_with('.') && !suffix.contains(['/', '\\'])) {
-        Ok(())
-    } else {
-        Err(format!(
-            "--blob-suffix must be empty or start with '.' and contain no slash: {suffix:?}"
-        ))
+    if suffix.is_empty() {
+        return Ok(());
     }
+    let mut chars = suffix.chars();
+    if chars.next() != Some('.') {
+        return Err(format!(
+            "--blob-suffix must be empty or a simple dot-prefixed extension: {suffix:?}"
+        ));
+    }
+    let extension = &suffix[1..];
+    if extension.is_empty()
+        || !extension
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(format!(
+            "--blob-suffix must be empty or a simple dot-prefixed extension: {suffix:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn physical_path(root: &Path, logical: &str, blob_suffix: &str) -> PathBuf {
@@ -680,7 +700,12 @@ fn map_paths(root: &Path, blob_suffix: &str) -> CleanResult<Vec<String>> {
                 .file_name()
                 .ok_or("MapData entry has no file name")?
                 .to_string_lossy();
-            let logical = name.strip_suffix(blob_suffix).unwrap_or(&name);
+            // With a blob suffix only the physical suffixed names exist. Falling back
+            // to the unsuffixed name here would later append the suffix a second time
+            // and read a file that is not on disk.
+            let Some(logical) = name.strip_suffix(blob_suffix) else {
+                continue;
+            };
             if logical
                 .rsplit_once('.')
                 .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mps"))
@@ -1087,18 +1112,49 @@ fn verify_database_rewrite(
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> CleanResult<()> {
-    let temp = path.with_extension(format!(
-        "{}.clean-data.tmp",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("tmp")
-    ));
-    fs::write(&temp, bytes).map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("cannot replace {}: {error}", path.display()));
+    static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("cannot write {}: path has no file name", path.display()))?
+        .to_string_lossy();
+    for _ in 0..32 {
+        let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{name}.clean-data-{}-{serial}.tmp",
+            std::process::id()
+        ));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot write {}: {error}", temp.display()));
+            }
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(format!("cannot write {}: {error}", temp.display()));
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("cannot replace {}: {error}", path.display()));
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "cannot write {}: exhausted unique temporary names",
+        path.display()
+    ))
 }
 
 struct CleanReport {
@@ -1470,6 +1526,19 @@ mod tests {
         Some(root)
     }
 
+    fn clean_data_temp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("list scratch directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".clean-data-"))
+            })
+            .collect()
+    }
+
     fn common_event_spans(data: &[u8]) -> Vec<CommandTextSpan> {
         scan_command_file(data, TextContainer::CommonEvent, COMMON_EVENT)
             .expect("scan staged CommonEvent.dat")
@@ -1684,12 +1753,12 @@ mod tests {
             .expect("write rule map");
 
         run_inner(&[
-            "--in".to_owned(),
-            root.display().to_string(),
-            "--map".to_owned(),
-            rule_map.display().to_string(),
-            "--blob-suffix".to_owned(),
-            ".blob".to_owned(),
+            OsString::from("--in"),
+            OsString::from(root.display().to_string()),
+            OsString::from("--map"),
+            OsString::from(rule_map.display().to_string()),
+            OsString::from("--blob-suffix"),
+            OsString::from(".blob"),
         ])
         .expect("clean-data with --blob-suffix .blob");
 
@@ -1699,9 +1768,131 @@ mod tests {
         assert!(!plain_path.exists(), "the .dat image must not be created");
         assert!(
             !root
-                .join("BasicData/CommonEvent.dat.blob.clean-data.tmp")
+                .join("BasicData/CommonEvent.dat.clean-data.tmp")
                 .exists(),
-            "atomic write must not leave a temporary file behind"
+            "atomic write must not reuse the old fixed temporary name"
+        );
+        assert!(
+            clean_data_temp_files(&root.join("BasicData")).is_empty(),
+            "atomic write must not leave any unique temporary file behind"
+        );
+    }
+
+    #[test]
+    fn blob_suffix_validation_rejects_ambiguous_extensions() {
+        for suffix in ["", ".blob", ".cfb", ".blob-1_2"] {
+            assert!(
+                validate_blob_suffix(suffix).is_ok(),
+                "rejected valid suffix {suffix:?}"
+            );
+        }
+        for suffix in [
+            ".",
+            "..",
+            "...",
+            ".blob/evil",
+            ".blob\\evil",
+            ".blob:stream",
+            ".blob extra",
+            ".blob\n",
+            ".blob\0",
+        ] {
+            assert!(
+                validate_blob_suffix(suffix).is_err(),
+                "accepted invalid suffix {suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_paths_only_maps_files_with_the_physical_blob_suffix() {
+        let scratch = ScratchDir::new("blob-map-paths");
+        let root = scratch.path().join("Data");
+        let maps = root.join("MapData");
+        fs::create_dir_all(&maps).expect("create MapData scratch");
+        fs::write(maps.join("Alpha.mps.blob"), b"blob").expect("write suffixed map");
+        fs::write(maps.join("Beta.mps"), b"plain").expect("write plain map");
+        fs::write(maps.join("Gamma.mps.blob.backup"), b"backup").expect("write backup");
+
+        assert_eq!(
+            map_paths(&root, ".blob").expect("list suffixed maps"),
+            vec!["MapData/Alpha.mps".to_owned()]
+        );
+        assert_eq!(
+            map_paths(&root, "").expect("list plain maps"),
+            vec!["MapData/Beta.mps".to_owned()]
+        );
+    }
+
+    #[test]
+    fn write_atomic_unique_temp_names_survive_concurrent_writers() {
+        let scratch = ScratchDir::new("write-atomic-concurrent");
+        let dir = scratch.path().join("out");
+        fs::create_dir_all(&dir).expect("create output scratch");
+        let target = dir.join("CommonEvent.dat.blob");
+        let payloads: Vec<Vec<u8>> = (0..8u8)
+            .map(|index| vec![b'a' + index; 64 * 1024])
+            .collect();
+
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let target = target.clone();
+                let payload = payload.clone();
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        write_atomic(&target, &payload).expect("concurrent atomic write");
+                    }
+                });
+            }
+        });
+
+        let data = fs::read(&target).expect("read target after concurrent writes");
+        assert!(
+            payloads.iter().any(|payload| payload == &data),
+            "the target must be one complete payload, not an interleaved write"
+        );
+        assert!(
+            clean_data_temp_files(&dir).is_empty(),
+            "concurrent writers must not leave temporary files behind"
+        );
+    }
+
+    #[test]
+    fn write_atomic_ignores_the_old_fixed_temp_name() {
+        let scratch = ScratchDir::new("write-atomic-fixed-name");
+        let dir = scratch.path().join("out");
+        fs::create_dir_all(&dir).expect("create output scratch");
+        let target = dir.join("CommonEvent.dat");
+        let stale = dir.join("CommonEvent.dat.clean-data.tmp");
+        fs::write(&stale, b"stale").expect("write stale fixed temp file");
+
+        write_atomic(&target, b"fresh").expect("atomic write");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"fresh");
+        assert_eq!(
+            fs::read(&stale).expect("read stale temp file"),
+            b"stale",
+            "the old fixed temp path belongs to someone else and must not be reused"
+        );
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_its_temp_file_when_rename_fails() {
+        let scratch = ScratchDir::new("write-atomic-rename-failure");
+        let dir = scratch.path().join("out");
+        fs::create_dir_all(&dir).expect("create output scratch");
+        let target = dir.join("CommonEvent.dat");
+        fs::create_dir(&target).expect("make the target a directory");
+
+        let error = write_atomic(&target, b"cannot replace a directory")
+            .expect_err("replacing a directory must fail");
+        assert!(
+            error.contains("cannot replace"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            clean_data_temp_files(&dir).is_empty(),
+            "a failed rename must remove its temporary file"
         );
     }
 

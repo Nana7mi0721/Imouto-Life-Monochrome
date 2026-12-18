@@ -30,6 +30,7 @@ mod ver6;
 use crate::bytes::Reader;
 use crate::error::{Error, Result};
 use key::{key_conv, key_create, KEY_BYTES};
+use std::collections::HashSet;
 
 /// CRC-32 helper shared with formats outside DXArchive (currently the media
 /// pack index). The DXArchive implementation stays private to this module.
@@ -82,6 +83,94 @@ const COPY_CHUNK: usize = 0x1000_0000;
 
 /// Deepest directory nesting accepted, as a guard against a cyclic tree.
 const MAX_DEPTH: usize = 32;
+
+/// Hard ceiling on the number of file-head records a single archive may expand
+/// to. A real title stays far below this; the bound stops a crafted directory
+/// table from driving an unbounded walk.
+const MAX_ENTRIES: usize = 1_000_000;
+
+/// Height headroom for the LZ stream of a compressed head region: every literal
+/// byte costs at most two encoded bytes (keycode doubling), plus the 9-byte
+/// block header.
+fn head_lz_limit(expected: usize) -> usize {
+    expected.saturating_mul(2).saturating_add(64)
+}
+
+/// Reject an entry name that could escape the extraction root once joined onto
+/// a path.
+pub(super) fn validate_entry_name(name: &str, what: &'static str, pos: usize) -> Result<()> {
+    if name == "." || name == ".." {
+        return Err(Error::field(
+            what,
+            pos,
+            format!("entry name {name:?} is a dot segment"),
+        ));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(Error::field(
+            what,
+            pos,
+            format!("entry name {name:?} contains a path separator"),
+        ));
+    }
+    if name.contains(':') {
+        return Err(Error::field(
+            what,
+            pos,
+            format!("entry name {name:?} contains a drive prefix or stream separator"),
+        ));
+    }
+    Ok(())
+}
+
+/// Traversal budget shared by the v8 and v6 directory walks: every directory
+/// record may be entered only once, and the total number of file-head records
+/// expanded across the whole tree is capped.
+pub(super) struct WalkState {
+    visited: HashSet<u64>,
+    total: usize,
+}
+
+impl WalkState {
+    pub(super) fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            total: 0,
+        }
+    }
+
+    /// Account for entering the directory record at `dir_offset` before its
+    /// file-head loop runs. `at` is the file-table offset reported on failure.
+    pub(super) fn enter(
+        &mut self,
+        dir_offset: u64,
+        file_head_num: u64,
+        what: &'static str,
+        at: usize,
+    ) -> Result<()> {
+        if !self.visited.insert(dir_offset) {
+            return Err(Error::field(
+                what,
+                at,
+                format!("directory offset {dir_offset} is referenced more than once"),
+            ));
+        }
+        let count = usize::try_from(file_head_num)
+            .map_err(|_| Error::field(what, at, "file head count does not fit this platform"))?;
+        self.total = self
+            .total
+            .checked_add(count)
+            .ok_or_else(|| Error::field(what, at, "file head count overflows usize"))?;
+        if self.total > MAX_ENTRIES {
+            return Err(Error::field(
+                what,
+                at,
+                format!("archive expands to more than {MAX_ENTRIES} entries"),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Decoded `DARC_HEAD` (docs/FORMAT_SPEC.md §8.2).
 #[derive(Debug, Clone, Copy)]
@@ -271,7 +360,8 @@ impl DxArchive {
             directory_table: size_of(head.directory_table_start_address)?,
         };
         let mut entries = Vec::new();
-        tables.walk(0, "", 0, head.data_start_address, &mut entries)?;
+        let mut state = WalkState::new();
+        tables.walk(0, "", 0, head.data_start_address, &mut state, &mut entries)?;
 
         Ok(Self {
             data: data.to_vec(),
@@ -404,8 +494,21 @@ impl DxArchive {
             if let Some(key) = key.as_ref() {
                 key_conv(&mut coded, key, entry.size);
             }
-            let decoded = huffman::decode(&coded, "DXArchive file data")?;
             let coded_size = size_of(press)?;
+            // The LZ stage can at most double each plaintext byte (the escape
+            // byte is emitted twice) plus its nine-byte header. Cap the Huffman
+            // output independently of the untrusted `press_size` directory field.
+            let coded_limit = dest_size.saturating_mul(2).saturating_add(9);
+            if coded_size > coded_limit {
+                return Err(Error::field(
+                    "DXArchive file data",
+                    entry.data_offset as usize,
+                    format!(
+                        "LZ stream size {coded_size} exceeds the worst-case bound {coded_limit} for {dest_size} plaintext byte(s)"
+                    ),
+                ));
+            }
+            let decoded = huffman::decode(&coded, coded_size, "DXArchive file data")?;
             let lz = if split && coded_size > whole_block * 2 {
                 // The encoder Huffman-coded only the head and the tail of the
                 // LZ stream; the middle stays in the archive, XORed separately.
@@ -421,10 +524,14 @@ impl DxArchive {
                     ));
                 }
                 let middle_len = coded_size - whole_block * 2;
+                // Validate the on-disk middle before reserving the rebuilt buffer.
+                let middle_start = entry.data_offset.checked_add(huff).ok_or_else(|| {
+                    Error::field("DXArchive file data", 0, "file body offset overflows u64")
+                })?;
+                let middle = self.body(middle_start, middle_len as u64)?;
                 let mut rebuilt = vec![0u8; coded_size];
                 rebuilt[..whole_block].copy_from_slice(&decoded[..whole_block]);
-                rebuilt[whole_block..whole_block + middle_len]
-                    .copy_from_slice(self.body(entry.data_offset + huff, middle_len as u64)?);
+                rebuilt[whole_block..whole_block + middle_len].copy_from_slice(middle);
                 if let Some(key) = key.as_ref() {
                     key_conv(
                         &mut rebuilt[whole_block..whole_block + middle_len],
@@ -450,7 +557,7 @@ impl DxArchive {
                 decoded[..coded_size].to_vec()
             };
             return expect_size(
-                lz::decode(&lz, "DXArchive file data")?,
+                lz::decode(&lz, dest_size, "DXArchive file data")?,
                 dest_size,
                 "DXArchive file data",
                 entry.data_offset,
@@ -464,7 +571,7 @@ impl DxArchive {
                 key_conv(&mut coded, key, entry.size);
             }
             return expect_size(
-                lz::decode(&coded, "DXArchive file data")?,
+                lz::decode(&coded, dest_size, "DXArchive file data")?,
                 dest_size,
                 "DXArchive file data",
                 entry.data_offset,
@@ -476,7 +583,7 @@ impl DxArchive {
             if let Some(key) = key.as_ref() {
                 key_conv(&mut coded, key, entry.size);
             }
-            let decoded = huffman::decode(&coded, "DXArchive file data")?;
+            let decoded = huffman::decode(&coded, dest_size, "DXArchive file data")?;
             if split && dest_size > whole_block * 2 {
                 if decoded.len() < whole_block * 2 {
                     return Err(Error::field(
@@ -490,10 +597,14 @@ impl DxArchive {
                     ));
                 }
                 let middle_len = dest_size - whole_block * 2;
+                // Validate the on-disk middle before reserving the rebuilt buffer.
+                let middle_start = entry.data_offset.checked_add(huff).ok_or_else(|| {
+                    Error::field("DXArchive file data", 0, "file body offset overflows u64")
+                })?;
+                let middle = self.body(middle_start, middle_len as u64)?;
                 let mut rebuilt = vec![0u8; dest_size];
                 rebuilt[..whole_block].copy_from_slice(&decoded[..whole_block]);
-                rebuilt[whole_block..whole_block + middle_len]
-                    .copy_from_slice(self.body(entry.data_offset + huff, middle_len as u64)?);
+                rebuilt[whole_block..whole_block + middle_len].copy_from_slice(middle);
                 if let Some(key) = key.as_ref() {
                     key_conv(
                         &mut rebuilt[whole_block..whole_block + middle_len],
@@ -508,19 +619,15 @@ impl DxArchive {
             return expect_size(decoded, dest_size, "DXArchive file data", entry.data_offset);
         }
 
-        // Stored: copy in buffer-sized chunks. The phase advances with the
-        // bytes already written, so a chunk boundary anywhere still works.
+        // Stored: validate the whole span before reserving `dest_size` bytes,
+        // then copy in buffer-sized chunks. The phase advances with the bytes
+        // already written, so a chunk boundary anywhere still works.
+        let stored = self.body(entry.data_offset, entry.size)?;
         let mut out = Vec::with_capacity(dest_size);
         let mut written = 0usize;
         while written < dest_size {
             let chunk = (dest_size - written).min(COPY_CHUNK);
-            let start = entry
-                .data_offset
-                .checked_add(written as u64)
-                .ok_or_else(|| {
-                    Error::field("DXArchive file data", 0, "file body offset overflows u64")
-                })?;
-            let mut piece = self.body(start, chunk as u64)?.to_vec();
+            let mut piece = stored[written..written + chunk].to_vec();
             if let Some(key) = key.as_ref() {
                 key_conv(&mut piece, key, entry.size.wrapping_add(written as u64));
             }
@@ -561,7 +668,8 @@ fn read_head_region(
 ) -> Result<Vec<u8>> {
     const WHAT: &str = "DXArchive head region";
     let start = size_of(head.file_name_table_start_address)?;
-    let expected = head.head_size as usize;
+    let expected = usize::try_from(head.head_size)
+        .map_err(|_| Error::field(WHAT, 0, "head size does not fit this platform"))?;
 
     let mut bytes = if head.flags & FLAG_NO_HEAD_PRESS != 0 {
         // Uncompressed head: exactly HeadSize bytes follow the name table start.
@@ -578,8 +686,8 @@ fn read_head_region(
         if encrypted {
             key_conv(&mut raw, &key_create(key_string), 0);
         }
-        let lz = huffman::decode(&raw, WHAT)?;
-        lz::decode(&lz, WHAT)?
+        let lz = huffman::decode(&raw, head_lz_limit(expected), WHAT)?;
+        lz::decode(&lz, expected, WHAT)?
     };
 
     if bytes.len() != expected {
@@ -720,10 +828,9 @@ impl<'a> Tables<'a> {
                 "file name is not NUL terminated",
             )
         })?;
-        Ok(Name {
-            upper,
-            original: sjis::decode(&tail[..length]),
-        })
+        let original = sjis::decode(&tail[..length]);
+        validate_entry_name(&original, WHAT, start)?;
+        Ok(Name { upper, original })
     }
 
     /// Append the upper-case names of every ancestor directory of the directory
@@ -763,6 +870,7 @@ impl<'a> Tables<'a> {
         prefix: &str,
         depth: usize,
         data_start: u64,
+        state: &mut WalkState,
         out: &mut Vec<ArchiveEntry>,
     ) -> Result<()> {
         const WHAT: &str = "DXArchive directory tree";
@@ -774,6 +882,7 @@ impl<'a> Tables<'a> {
             ));
         }
         let directory = self.directory(dir_offset)?;
+        state.enter(dir_offset, directory.file_head_num, WHAT, self.file_table)?;
         let mut ancestors = Vec::new();
         self.push_ancestors(dir_offset, &mut ancestors)?;
 
@@ -792,7 +901,7 @@ impl<'a> Tables<'a> {
                 child.push_str(prefix);
                 child.push_str(&name.original);
                 child.push('/');
-                self.walk(file.data_address, &child, depth + 1, data_start, out)?;
+                self.walk(file.data_address, &child, depth + 1, data_start, state, out)?;
                 continue;
             }
 
@@ -852,4 +961,176 @@ fn expect_size(out: Vec<u8>, expected: usize, what: &'static str, at: u64) -> Re
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Append one name-table record (`pack`, `parity`, upper-case block, then
+    /// the NUL-terminated original name) and return its table offset.
+    fn push_name(table: &mut Vec<u8>, name: &str) -> u64 {
+        let upper: Vec<u8> = name.bytes().map(|byte| byte.to_ascii_uppercase()).collect();
+        let pack = upper.len().div_ceil(4);
+        let mut padded = vec![0u8; pack * 4];
+        padded[..upper.len()].copy_from_slice(&upper);
+        let parity = upper
+            .iter()
+            .fold(0u16, |acc, &byte| acc.wrapping_add(u16::from(byte)));
+        let at = table.len() as u64;
+        table.extend_from_slice(&(pack as u16).to_le_bytes());
+        table.extend_from_slice(&parity.to_le_bytes());
+        table.extend_from_slice(&padded);
+        table.extend_from_slice(name.as_bytes());
+        table.push(0);
+        at
+    }
+
+    fn push_file_head(
+        heads: &mut Vec<u8>,
+        name_address: u64,
+        attributes: u64,
+        data_address: u64,
+        data_size: u64,
+    ) {
+        heads.extend_from_slice(&name_address.to_le_bytes());
+        heads.extend_from_slice(&attributes.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]); // DARC_FILETIME
+        heads.extend_from_slice(&data_address.to_le_bytes());
+        heads.extend_from_slice(&data_size.to_le_bytes());
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+    }
+
+    fn assemble_v8(names: &[u8], heads: &[u8], directory: &[u8], bodies: &[u8]) -> Vec<u8> {
+        let file_table_start = names.len() as u64;
+        let directory_table_start = file_table_start + heads.len() as u64;
+        let head_size = directory_table_start + directory.len() as u64;
+
+        let mut head = Vec::new();
+        head.extend_from_slice(names);
+        head.extend_from_slice(heads);
+        head.extend_from_slice(directory);
+
+        let mut out = vec![0u8; HEADER_SIZE];
+        out[0..2].copy_from_slice(&DXA_HEAD.to_le_bytes());
+        out[2..4].copy_from_slice(&VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&(head_size as u32).to_le_bytes());
+        out[8..16].copy_from_slice(&(HEADER_SIZE as u64 + head_size).to_le_bytes());
+        out[16..24].copy_from_slice(&(HEADER_SIZE as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&file_table_start.to_le_bytes());
+        out[32..40].copy_from_slice(&directory_table_start.to_le_bytes());
+        out[40..44].copy_from_slice(&932u32.to_le_bytes());
+        out[44..48].copy_from_slice(&(FLAG_NO_KEY | FLAG_NO_HEAD_PRESS).to_le_bytes());
+        out[48] = HUFFMAN_KB_WHOLE;
+        out.extend_from_slice(&head);
+        out.extend_from_slice(bodies);
+        out
+    }
+
+    /// Build a plaintext v8 archive with one root directory holding `files`.
+    fn v8_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut bodies = Vec::new();
+        let mut body_offset = 0u64;
+        for (name, body) in files {
+            let name_address = push_name(&mut names, name);
+            push_file_head(&mut heads, name_address, 0, body_offset, body.len() as u64);
+            bodies.extend_from_slice(body);
+            body_offset += body.len() as u64;
+        }
+        let mut directory = Vec::with_capacity(DIRECTORY_SIZE);
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&(files.len() as u64).to_le_bytes());
+        directory.extend_from_slice(&0u64.to_le_bytes());
+        assemble_v8(&names, &heads, &directory, &bodies)
+    }
+
+    #[test]
+    fn a_minimal_v8_archive_round_trips_stored_entries() {
+        let bytes = v8_archive(&[("hello.txt", b"hello world"), ("second.bin", b"xyz")]);
+        let archive = DxArchive::open(&bytes).expect("open v8 archive");
+        assert_eq!(archive.version(), 8);
+        assert_eq!(archive.entries().len(), 2);
+        assert_eq!(archive.entries()[0].name, "hello.txt");
+        assert_eq!(archive.entries()[0].directory, "");
+        assert_eq!(
+            archive.read(&archive.entries()[0]).expect("first body"),
+            b"hello world"
+        );
+        assert_eq!(
+            archive.read(&archive.entries()[1]).expect("second body"),
+            b"xyz"
+        );
+    }
+
+    #[test]
+    fn a_truncated_v8_body_is_an_error_not_a_panic() {
+        let mut bytes = v8_archive(&[("hello.txt", b"hello world")]);
+        bytes.truncate(bytes.len() - 4);
+        let archive = DxArchive::open(&bytes).expect("the head region is intact");
+        assert_eq!(archive.entries().len(), 1);
+        assert!(archive.read(&archive.entries()[0]).is_err());
+    }
+
+    #[test]
+    fn a_huge_declared_body_size_fails_before_allocating() {
+        let data = v8_archive(&[("hello.txt", b"hello world")]);
+        let archive = DxArchive::open(&data).expect("open");
+        let mut entry = archive.entries()[0].clone();
+        entry.size = 1u64 << 40;
+        assert!(archive.read(&entry).is_err());
+    }
+
+    #[test]
+    fn entry_names_with_separators_or_dot_segments_are_rejected() {
+        for name in [
+            "../evil.png",
+            "dir/file.png",
+            "dir\\file.png",
+            "C:evil.png",
+            "..",
+        ] {
+            let bytes = v8_archive(&[(name, b"x")]);
+            let error = DxArchive::open(&bytes).expect_err("unsafe name must be rejected");
+            assert!(
+                matches!(error, Error::Field { .. }),
+                "name {name:?}: got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_self_referencing_directory_is_rejected_instead_of_recursing() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let name_address = push_name(&mut names, "loop");
+        push_file_head(&mut heads, name_address, ATTRIBUTE_DIRECTORY, 0, 0);
+        let mut directory = Vec::with_capacity(DIRECTORY_SIZE);
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&1u64.to_le_bytes()); // file_head_num
+        directory.extend_from_slice(&0u64.to_le_bytes()); // file_head_address
+        let bytes = assemble_v8(&names, &heads, &directory, &[]);
+        let error = DxArchive::open(&bytes).expect_err("directory cycle must be rejected");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("more than once"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_archive_cannot_claim_more_entries_than_the_limit() {
+        let mut bytes = v8_archive(&[("a.txt", b"a")]);
+        let dir_start = u64::from_le_bytes(bytes[32..40].try_into().expect("dir start")) as usize;
+        let root = HEADER_SIZE + dir_start;
+        bytes[root + 16..root + 24].copy_from_slice(&(MAX_ENTRIES as u64 + 1).to_le_bytes());
+        let error = DxArchive::open(&bytes).expect_err("entry cap must reject");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("entries"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
 }

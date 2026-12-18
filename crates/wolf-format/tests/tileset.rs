@@ -159,8 +159,9 @@ fn corrupt_autotile_names_are_kept_as_raw_bytes() {
     };
     let parsed = TileSetData::parse(&data).expect("TileSetData.dat parses");
 
-    // Tileset 5 ships 10 autotile names that are not valid UTF-8 (double-encoded
-    // Shift-JIS residue). They must survive as raw bytes and decode lossily.
+    // Tileset 5 ships 10 autotile names that are not valid UTF-8 (GBK Chinese
+    // names in this localization). They must survive as raw bytes and decode
+    // through the WOLF string decoder without replacement characters.
     let mut invalid = 0;
     for tileset in &parsed.tilesets {
         for (index, raw) in tileset.raw_autotile_bytes.iter().enumerate() {
@@ -168,11 +169,16 @@ fn corrupt_autotile_names_are_kept_as_raw_bytes() {
                 invalid += 1;
                 assert!(
                     !tileset.autotiles[index].is_empty(),
-                    "lossy decode of a corrupt name must not be dropped"
+                    "decoding a non-UTF-8 name must not drop it"
+                );
+                assert_eq!(
+                    tileset.autotiles[index],
+                    wolf_format::bytes::decode_wolf_str(raw),
+                    "autotile {index} must use the WOLF string decoder"
                 );
                 assert!(
-                    tileset.autotiles[index].contains('\u{FFFD}'),
-                    "lossy decode must mark the replacement characters"
+                    !tileset.autotiles[index].contains('\u{FFFD}'),
+                    "the GBK name must decode without replacement characters"
                 );
             }
         }

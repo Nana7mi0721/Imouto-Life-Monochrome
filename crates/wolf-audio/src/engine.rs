@@ -5,7 +5,7 @@
 //! run and a desktop run share the same code path.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -183,9 +183,12 @@ impl Engine {
         // Restarting the voice each time would produce an audible retrigger; only a
         // genuinely different track replaces the current one. Volume-only repeats still
         // take effect.
-        if self.lock().bgm_playing() && self.bgm_file.as_deref() == Some(file) {
-            self.lock().set_bgm_volume(volume);
-            return Ok(());
+        {
+            let mut mixer = self.lock();
+            if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(file) {
+                mixer.set_bgm_voice_volume(volume);
+                return Ok(());
+            }
         }
         let audio = self.load(file)?;
         self.lock().play_bgm(audio, looping, volume);
@@ -209,9 +212,12 @@ impl Engine {
         volume: f32,
         fade_frames: u32,
     ) -> Result<(), AudioError> {
-        if self.lock().bgm_playing() && self.bgm_file.as_deref() == Some(file) {
-            self.lock().set_bgm_volume(volume);
-            return Ok(());
+        {
+            let mut mixer = self.lock();
+            if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(file) {
+                mixer.set_bgm_voice_volume(volume);
+                return Ok(());
+            }
         }
         let audio = self.load(file)?;
         self.lock()
@@ -397,23 +403,70 @@ impl Engine {
 
     /// Resolve a WOLF-relative audio path against the mod overlays and the asset root.
     ///
-    /// Overlays are searched newest first, then the current directory, then the base
-    /// root and `root/Data`. An absolute path is used as-is.
+    /// Overlays are searched newest first, then the base root and `root/Data`. The
+    /// process working directory is deliberately never searched. Paths containing a
+    /// `..` component, NUL bytes or an empty name are rejected, and an absolute path
+    /// is only accepted when it resolves inside one of the configured roots: a
+    /// SoundCmd must not be able to read arbitrary files outside the game data.
     pub fn resolve(&self, file: &str) -> Option<PathBuf> {
+        if file.is_empty() || file.contains('\0') {
+            return None;
+        }
         let normalised = file.replace('\\', "/");
-        let p = Path::new(&normalised);
-        if p.is_absolute() {
-            return p.is_file().then(|| p.to_path_buf());
+        let path = Path::new(&normalised);
+
+        // Windows drive-relative spellings ("C:foo") and rooted-but-not-absolute
+        // paths ("\foo") would make `Path::join` replace the configured root, so
+        // they are treated as absolute and rejected unless fully qualified.
+        let rooted = path
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir));
+        if rooted || path.is_absolute() {
+            if !path.is_absolute() {
+                return None;
+            }
+            return self.resolve_absolute(path);
         }
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
+
         for overlay in self.overlays.iter().rev() {
-            candidates.push(overlay.join(p));
-            candidates.push(overlay.join("Data").join(p));
+            if let Some(found) = contained_relative(overlay, path) {
+                return Some(found);
+            }
+            if let Some(found) = contained_relative(&overlay.join("Data"), path) {
+                return Some(found);
+            }
         }
-        candidates.push(p.to_path_buf());
-        candidates.push(self.asset_root.join(p));
-        candidates.push(self.asset_root.join("Data").join(p));
-        candidates.into_iter().find(|candidate| candidate.is_file())
+        if let Some(found) = contained_relative(&self.asset_root, path) {
+            return Some(found);
+        }
+        contained_relative(&self.asset_root.join("Data"), path)
+    }
+
+    /// Accept an absolute path only when it canonicalises inside a configured root.
+    fn resolve_absolute(&self, path: &Path) -> Option<PathBuf> {
+        if !path.is_file() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        let roots = self
+            .overlays
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(self.asset_root.as_path()));
+        for root in roots {
+            if let Ok(root) = std::fs::canonicalize(root) {
+                if canonical.starts_with(root) {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+        None
     }
 
     fn load(&self, file: &str) -> Result<DecodedAudio, AudioError> {
@@ -431,6 +484,23 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `root/relative` if it is an existing file whose canonical path stays under `root`.
+///
+/// Canonicalisation resolves `..` and symlinks, so a symlinked directory cannot
+/// smuggle a file outside the configured root even though the lexical path looks
+/// relative.
+fn contained_relative(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let candidate = root.join(relative);
+    if !candidate.is_file() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_root)
+        .then_some(candidate)
 }
 
 fn build_stream(
@@ -461,25 +531,107 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    // Owned by the callback closure and reused, so steady-state callbacks do not
+    // allocate while converting the mixer's f32 output to the device format.
+    let mut scratch: Vec<f32> = Vec::with_capacity(4096);
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-                if channels == 0 {
-                    return;
-                }
-                let frames = data.len() / channels;
-                let mut guard = mixer
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let rendered = guard.render(frames);
-                for (dst, src) in data.iter_mut().zip(rendered) {
-                    *dst = T::from_sample(src);
-                }
+                fill_output(&mixer, &mut scratch, channels, data);
             },
             |err: cpal::Error| eprintln!("[wolf-audio] stream error: {err}"),
             None,
         )
         .map_err(|e| format!("build_output_stream: {e}"))?;
     Ok(stream)
+}
+
+/// Fill one output callback from the mixer.
+///
+/// `try_lock` instead of `lock`: this runs on the audio thread, and blocking there
+/// while another thread holds the mixer can glitch the device. If the lock is busy,
+/// the callback emits silence instead of waiting. `scratch` is owned by the stream
+/// closure and reused across callbacks, so there is no per-callback allocation once
+/// it has grown to the largest callback seen.
+fn fill_output<T>(mixer: &Mutex<Mixer>, scratch: &mut Vec<f32>, channels: usize, data: &mut [T])
+where
+    T: SizedSample + FromSample<f32>,
+{
+    if channels == 0 {
+        for sample in data.iter_mut() {
+            *sample = T::from_sample(0.0f32);
+        }
+        return;
+    }
+    let frames = data.len() / channels;
+    let samples = frames * channels;
+    let mut guard = match mixer.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            for sample in data.iter_mut() {
+                *sample = T::from_sample(0.0f32);
+            }
+            return;
+        }
+    };
+    if scratch.len() < samples {
+        scratch.resize(samples, 0.0);
+    }
+    guard.render_into(&mut scratch[..samples]);
+    drop(guard);
+    for (dst, &src) in data[..samples].iter_mut().zip(scratch[..samples].iter()) {
+        *dst = T::from_sample(src);
+    }
+    for dst in data[samples..].iter_mut() {
+        *dst = T::from_sample(0.0f32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn constant(value: f32, frames: usize, rate: u32, channels: u16) -> DecodedAudio {
+        DecodedAudio {
+            sample_rate: rate,
+            channels,
+            samples: vec![value; frames * channels as usize],
+            loop_start: None,
+            loop_end: None,
+        }
+    }
+
+    #[test]
+    fn a_busy_mixer_lock_emits_silence_without_blocking() {
+        let mixer = Mutex::new(Mixer::new(48_000, 1));
+        let guard = mixer.lock().expect("lock for the test");
+        let mut scratch = Vec::new();
+        let mut data = [1.0f32; 8];
+
+        fill_output(&mixer, &mut scratch, 1, &mut data);
+
+        assert_eq!(data, [0.0f32; 8]);
+        assert!(
+            scratch.is_empty(),
+            "a skipped callback must not touch the scratch buffer"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn an_unlocked_mixer_fills_the_callback_and_zeroes_partial_frames() {
+        let mut mixer = Mixer::new(48_000, 2);
+        mixer.play_se(constant(0.25, 64, 48_000, 1), 1.0);
+        let mixer = Mutex::new(mixer);
+        let mut scratch = Vec::new();
+        let mut data = [9.0f32; 5]; // two stereo frames plus one stranded sample
+
+        fill_output(&mixer, &mut scratch, 2, &mut data);
+
+        assert_eq!(&data[..4], &[0.25f32; 4]);
+        assert_eq!(data[4], 0.0);
+        assert_eq!(scratch.len(), 4);
+    }
 }

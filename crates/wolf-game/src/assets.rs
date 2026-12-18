@@ -33,10 +33,10 @@ pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 pub const MAX_DIMENSION: u32 = 16_384;
 
 /// Maximum per-image decode allocation budget passed to `image::Limits` (128 MiB).
-const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Pixel cap aligned with `MAX_DECODE_ALLOC_BYTES` for RGBA8 output (`width * height * 4`).
-const MAX_DECODE_PIXELS: u64 = MAX_DECODE_ALLOC_BYTES / 4;
+pub const MAX_DECODE_PIXELS: u64 = MAX_DECODE_ALLOC_BYTES / 4;
 
 /// The self-describing delta body used by the exact media pipeline.
 const DELTA_MAGIC: &[u8; 8] = b"WOLFDLT1";
@@ -981,37 +981,52 @@ fn resolve_in(root: &Path, relative: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    // A name without an extension: probe the codecs the game ships.
-    if Path::new(relative).extension().is_none() {
-        for extension in PROBE_EXTENSIONS {
-            let candidate = root.join(format!("{relative}.{extension}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    // Case-insensitive walk, one path segment at a time.
+    // Case-insensitive walk, one path segment at a time. The last segment also
+    // probes the codec extensions case-insensitively, so a bare stem still resolves
+    // on a case-sensitive filesystem when the file on disk is `kagura/BG.PNG`.
+    let segments: Vec<&str> = relative.split('/').collect();
+    let (last, directories) = segments.split_last()?;
     let mut current = root.to_path_buf();
-    for segment in relative.split('/') {
-        let entries = std::fs::read_dir(&current).ok()?;
-        let mut found: Option<PathBuf> = None;
-        for entry in entries.flatten() {
-            let candidate = entry.path();
-            let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if file_name.eq_ignore_ascii_case(segment) {
-                found = Some(candidate);
-                break;
-            }
+    for segment in directories {
+        current = find_entry(&current, segment, false)?;
+    }
+    let found = find_entry(&current, last, true)?;
+    found.is_file().then_some(found)
+}
+
+/// Finds one entry of `dir` whose name equals `segment` case-insensitively.
+///
+/// With `probe_extension`, a segment that carries no extension also matches
+/// `segment.<ext>` for each extension in [`PROBE_EXTENSIONS`], in that order, and
+/// the comparison is case-insensitive on both the stem and the extension.
+fn find_entry(dir: &Path, segment: &str, probe_extension: bool) -> Option<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let find = |wanted: &str| {
+        entries
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+            })
+            .cloned()
+    };
+    if let Some(exact) = find(segment) {
+        if !probe_extension || exact.is_file() {
+            return Some(exact);
         }
-        current = found?;
     }
-    if current.is_file() {
-        Some(current)
-    } else {
-        None
+    if !probe_extension || Path::new(segment).extension().is_some() {
+        return None;
     }
+    PROBE_EXTENSIONS
+        .iter()
+        .find_map(|extension| find(&format!("{segment}.{extension}")))
 }
 
 /// Maps the author's misspelt `Picture/word_effectNN.png` to the real
@@ -1507,6 +1522,32 @@ mod tests {
         assert_eq!(assets.len(), 1);
         assert!(assets.cached("SystemGraphic/TitleGraphic").is_some());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_last_segment_probe_matches_extensions_case_insensitively() {
+        let root = scratch_dir("probe-case");
+        std::fs::create_dir_all(root.join("kagura")).expect("dir");
+        std::fs::write(root.join("kagura").join("BG.PNG"), [0u8; 1]).expect("write");
+        // The walk must match without the filesystem's own case folding: both the
+        // requested stem and the extension on disk differ in case.
+        assert_eq!(
+            find_entry(&root.join("kagura"), "bg", true),
+            Some(root.join("kagura").join("BG.PNG"))
+        );
+        assert!(
+            find_entry(&root.join("kagura"), "bg", false).is_none(),
+            "a directory segment must not guess extensions"
+        );
+        // With several decodable files the probe order follows PROBE_EXTENSIONS.
+        std::fs::write(root.join("kagura").join("twin.jpg"), [0u8; 1]).expect("write");
+        std::fs::write(root.join("kagura").join("twin.PNG"), [0u8; 1]).expect("write");
+        assert_eq!(
+            find_entry(&root.join("kagura"), "Twin", true)
+                .and_then(|path| path.file_name().map(|name| name.to_owned())),
+            Some(std::ffi::OsString::from("twin.PNG"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

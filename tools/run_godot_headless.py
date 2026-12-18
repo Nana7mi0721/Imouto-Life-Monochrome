@@ -15,6 +15,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -209,9 +210,9 @@ def _fatal_line(lines: list[str]) -> str | None:
 
 
 def _kill_process_tree(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
     if os.name == "nt":
+        if process.poll() is not None:
+            return
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(process.pid)],
             stdin=subprocess.DEVNULL,
@@ -219,8 +220,16 @@ def _kill_process_tree(process: subprocess.Popen[str]) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-    else:
-        process.kill()
+        return
+    kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
+    try:
+        os.killpg(process.pid, kill_signal)
+    except (ProcessLookupError, PermissionError):
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
 
 
 def _run(

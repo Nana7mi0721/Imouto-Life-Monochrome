@@ -48,20 +48,10 @@ fn game_data() -> Option<(CommonEventData, PathBuf)> {
         eprintln!("skipping: missing {}", save.display());
         return None;
     }
-    let bytes = match std::fs::read(&common) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("skipping: cannot read {}: {err}", common.display());
-            return None;
-        }
-    };
-    let events = match CommonEventData::parse(&bytes) {
-        Ok(events) => events,
-        Err(err) => {
-            eprintln!("skipping: cannot parse {}: {err}", common.display());
-            return None;
-        }
-    };
+    let bytes =
+        std::fs::read(&common).unwrap_or_else(|err| panic!("read {}: {err}", common.display()));
+    let events = CommonEventData::parse(&bytes)
+        .unwrap_or_else(|err| panic!("parse {}: {err}", common.display()));
     Some((events, root))
 }
 

@@ -326,12 +326,23 @@ const CONTEXT_DEPENDENT: &[u32] = &[212];
 
 #[test]
 fn own_events_advance_or_report_their_input_needs() {
+    let root = data_root();
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping m3_event_inputs: missing WOLF data or save under {}",
+            root.display()
+        );
+        return;
+    }
     let ids = selected_ids();
     let budget = frame_budget();
     let cap = Duration::from_secs(per_event_secs());
     let titles = titles();
 
-    let mut skipped = None;
     let mut rows: Vec<(u32, Result<InputReport, String>)> = Vec::new();
     let mut context_rows: Vec<u32> = Vec::new();
     for id in ids {
@@ -342,18 +353,8 @@ fn own_events_advance_or_report_their_input_needs() {
         }
         match run_one_input(id, budget, cap) {
             Ok(report) => rows.push((id, Ok(report))),
-            Err(err) => {
-                if rows.is_empty() {
-                    skipped = Some(err);
-                    break;
-                }
-                rows.push((id, Err(err)));
-            }
+            Err(err) => rows.push((id, Err(err))),
         }
-    }
-    if let Some(reason) = skipped {
-        eprintln!("skipping m3_event_inputs: {reason}");
-        return;
     }
 
     let mut failures = Vec::new();

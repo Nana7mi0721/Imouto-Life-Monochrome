@@ -71,6 +71,8 @@ def selected_media(entries: list[str], prefixes: list[str]) -> list[str]:
 
 
 def ensure_safe_dest(dest: Path, *, replacing: bool = True) -> Path:
+    if dest.is_symlink():
+        fail(f"refusing to use a symbolic link as staging destination: {dest}")
     resolved = dest.resolve()
     repo = Path(__file__).resolve().parents[2]
     allowed = (repo / "work" / "out").resolve()
@@ -117,6 +119,11 @@ def full_body(source: Path, image: Image.Image | None = None) -> tuple[bytes, st
 
 def load_rgba(source: Path) -> Image.Image:
     with Image.open(source) as opened:
+        if opened.format == "PNG" and opened.mode in lossless_media.PNG_MODES_UNSUPPORTED:
+            fail(
+                f"unsupported PNG mode {opened.mode!r} in {source.name}: "
+                "16-bit/high-depth PNG cannot be staged with exact T=0"
+            )
         opened.load()
         return opened.convert("RGBA")
 
@@ -180,6 +187,19 @@ def pack_delta(
 ) -> bytes:
     canvas_w, canvas_h = canvas
     x, y, width, height = rect
+    if mode not in (MODE_RECT_PATCH, MODE_SPARSE_CROP, MODE_MASKED_PATCH):
+        fail(f"unsupported delta mode {mode}")
+    if not (0 < canvas_w <= 0xFFFF and 0 < canvas_h <= 0xFFFF):
+        fail(f"delta canvas {canvas_w}x{canvas_h} is outside the WOLFDLT1 u16 range")
+    if not (0 < width <= 0xFFFF and 0 < height <= 0xFFFF and x >= 0 and y >= 0):
+        fail(f"delta rectangle {rect} is outside the WOLFDLT1 u16 range")
+    if x + width > canvas_w or y + height > canvas_h:
+        fail(f"delta rectangle {rect} exceeds canvas {canvas_w}x{canvas_h}")
+    if mode == MODE_SPARSE_CROP:
+        if base_path:
+            fail("sparse crop must not carry a base path")
+    elif not valid_base_path(base_path):
+        fail(f"unsafe delta base path: {base_path!r}")
     base = base_path.encode("utf-8")
     header = struct.pack(
         "<8sBBHHHHHHH",
@@ -977,12 +997,43 @@ def write_report(path: Path | None, report: dict[str, object]) -> None:
         return
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".new")
-    temporary.write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
-    temporary.replace(path)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def validate_media_inputs(sources: dict[str, Path]) -> None:
+    for rel, source in sources.items():
+        if source.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        try:
+            with Image.open(source) as opened:
+                if (
+                    opened.format == "PNG"
+                    and opened.mode in lossless_media.PNG_MODES_UNSUPPORTED
+                ):
+                    fail(
+                        f"image {rel} uses unsupported PNG mode {opened.mode!r}: "
+                        "16-bit/high-depth PNG cannot be staged with exact T=0"
+                    )
+                width, height = opened.size
+        except OSError as error:
+            fail(f"cannot read image header for {rel}: {error}")
+        if width <= 0 or height <= 0 or width > 0xFFFF or height > 0xFFFF:
+            fail(
+                f"image {rel} size {width}x{height} cannot be represented in "
+                "WOLFDLT1 (1..65535 per axis)"
+            )
 
 
 def main() -> None:
@@ -1018,6 +1069,7 @@ def main() -> None:
     entries = release_data.read_manifest(args.manifest.resolve())
     selected = selected_media(entries, prefixes)
     sources = {rel: release_data.resolve_source(root, rel) for rel in selected}
+    validate_media_inputs(sources)
 
     dest = ensure_safe_dest(args.dest, replacing=not args.verify_only)
     if args.dry_run:

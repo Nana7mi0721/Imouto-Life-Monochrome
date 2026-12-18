@@ -478,6 +478,14 @@ impl SavePart1 {
                 // No map snapshot: parse reads this word only as the sentinel.
                 push_u32(&mut out, u32::MAX);
             } else {
+                if self.map_tiles.first() == Some(&u32::MAX) {
+                    return Err(Error::field(
+                        "SavePart1 map tiles",
+                        out.len(),
+                        "the first tile is 0xFFFFFFFF, which parse reads as the 'no map snapshot' sentinel"
+                            .to_string(),
+                    ));
+                }
                 let want = (self.map_width as usize)
                     .checked_mul(self.map_height as usize)
                     .and_then(|per_layer| per_layer.checked_mul(3))
@@ -718,5 +726,82 @@ impl SavePart1_1_1_1 {
         push_u8(&mut out, count);
         out.extend_from_slice(&self.vars2);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VERSION: u16 = 0x69;
+
+    fn sample() -> SavePart1 {
+        SavePart1 {
+            var1: 1,
+            var2: 0,
+            var3: 0,
+            map_width: 1,
+            map_height: 1,
+            map_tiles: vec![10, 20, 30],
+            chip_image: Vec::new(),
+            auto_tiles: vec![Vec::new(); 7],
+            vars2_new: Vec::new(),
+            vars2_old: Vec::new(),
+            objects: Vec::new(),
+            tail_vars: Vec::new(),
+            vars3: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sample_round_trips_through_parse() {
+        let part = sample();
+        let bytes = part.to_bytes(VERSION).expect("encode");
+        let mut reader = Reader::new(&bytes);
+        let parsed = parse(&mut reader, VERSION).expect("parse");
+        reader.expect_end().expect("all bytes consumed");
+        assert_eq!(parsed, part);
+    }
+
+    #[test]
+    fn first_tile_sentinel_is_rejected() {
+        let mut part = sample();
+        part.map_tiles[0] = u32::MAX;
+        let err = part.to_bytes(VERSION).expect_err("sentinel tile must fail");
+        assert!(
+            matches!(
+                err,
+                Error::Field {
+                    what: "SavePart1 map tiles",
+                    ..
+                }
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_map_round_trips_as_the_sentinel() {
+        let mut part = sample();
+        part.map_width = 0;
+        part.map_height = 0;
+        part.map_tiles.clear();
+        let bytes = part.to_bytes(VERSION).expect("encode");
+        let mut reader = Reader::new(&bytes);
+        let parsed = parse(&mut reader, VERSION).expect("parse");
+        assert!(parsed.map_tiles.is_empty());
+        assert_eq!(parsed.map_width, 0);
+        assert_eq!(parsed.map_height, 0);
+    }
+
+    #[test]
+    fn mismatched_table_lengths_are_rejected() {
+        let mut part = sample();
+        part.map_tiles.pop();
+        assert!(part.to_bytes(VERSION).is_err(), "tile count mismatch");
+
+        let mut part = sample();
+        part.auto_tiles.pop();
+        assert!(part.to_bytes(VERSION).is_err(), "auto tile count mismatch");
     }
 }

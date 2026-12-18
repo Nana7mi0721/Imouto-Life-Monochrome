@@ -72,13 +72,34 @@ impl<'a> BitReader<'a> {
 
 /// Decompress one Huffman block.
 ///
-/// `what` names the block in error messages.
-pub(super) fn decode(press: &[u8], what: &'static str) -> Result<Vec<u8>> {
+/// `max_output` bounds the block's declared original size so a corrupt header
+/// cannot drive an unbounded expansion. `what` names the block in error
+/// messages.
+pub(super) fn decode(press: &[u8], max_output: usize, what: &'static str) -> Result<Vec<u8>> {
     let mut reader = BitReader::new(press);
     let size_bits = reader.read(6)?;
     let original_size = reader.read(size_bits as u32 + 1)?;
     let press_bits = reader.read(6)?;
     let _press_size = reader.read(press_bits as u32 + 1)?;
+
+    let dest_size = usize::try_from(original_size).map_err(|_| {
+        Error::field(
+            what,
+            0,
+            format!(
+                "Huffman block declares {original_size} byte(s), which does not fit this platform"
+            ),
+        )
+    })?;
+    if dest_size > max_output {
+        return Err(Error::field(
+            what,
+            0,
+            format!(
+                "Huffman block declares {dest_size} byte(s), above the {max_output}-byte limit"
+            ),
+        ));
+    }
 
     let mut weight = [0u16; SYMBOL_COUNT];
     for index in 0..SYMBOL_COUNT {
@@ -149,20 +170,18 @@ pub(super) fn decode(press: &[u8], what: &'static str) -> Result<Vec<u8>> {
         data_num -= 1;
     }
 
-    let dest_size = usize::try_from(original_size).map_err(|_| {
-        Error::field(
-            what,
-            0,
-            format!(
-                "Huffman block declares {original_size} byte(s), which does not fit this platform"
-            ),
-        )
-    })?;
     let mut out = Vec::with_capacity(dest_size.min(INITIAL_CAPACITY));
 
     // Each symbol is one least-significant-bit-first walk from the root.
     let mut bit_pos = 0usize;
     for _ in 0..dest_size {
+        if out.len().saturating_add(1) > dest_size {
+            return Err(Error::field(
+                what,
+                0,
+                format!("Huffman block expands past its declared {dest_size} byte(s)"),
+            ));
+        }
         let mut node = ROOT;
         while node >= SYMBOL_COUNT {
             let byte_index = bit_pos / 8;
@@ -183,6 +202,43 @@ pub(super) fn decode(press: &[u8], what: &'static str) -> Result<Vec<u8>> {
 mod tests {
     use super::BitReader;
 
+    /// MSB-first bit writer matching the Huffman header layout.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        byte: u8,
+        bits: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                byte: 0,
+                bits: 0,
+            }
+        }
+
+        fn push(&mut self, value: u32, width: u32) {
+            for index in (0..width).rev() {
+                let bit = ((value >> index) & 1) as u8;
+                self.byte = (self.byte << 1) | bit;
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.byte);
+                    self.byte = 0;
+                    self.bits = 0;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits != 0 {
+                self.bytes.push(self.byte << (8 - self.bits));
+            }
+            self.bytes
+        }
+    }
+
     #[test]
     fn reads_bits_most_significant_first() {
         let mut reader = BitReader::new(&[0b1010_0110, 0b1111_0000]);
@@ -195,33 +251,31 @@ mod tests {
     #[test]
     fn empty_block_decodes_to_nothing() {
         // OriginalSize = 0, PressSize = 0, then 256 zero-delta weights.
-        let mut press: Vec<u8> = Vec::new();
-        let mut byte = 0u8;
-        let mut bits = 0u32;
-        let mut push = |value: u32, width: u32| {
-            for index in (0..width).rev() {
-                let bit = ((value >> index) & 1) as u8;
-                byte = (byte << 1) | bit;
-                bits += 1;
-                if bits == 8 {
-                    press.push(byte);
-                    byte = 0;
-                    bits = 0;
-                }
-            }
-        };
-        push(0, 6); // OriginalSize uses one bit
-        push(0, 1);
-        push(0, 6); // PressSize uses one bit
-        push(0, 1);
+        let mut writer = BitWriter::new();
+        writer.push(0, 6); // OriginalSize uses one bit
+        writer.push(0, 1);
+        writer.push(0, 6); // PressSize uses one bit
+        writer.push(0, 1);
         for _ in 0..256 {
-            push(0, 3); // BitNum = (0 + 1) * 2
-            push(0, 1); // Minus
-            push(0, 2); // SaveData
+            writer.push(0, 3); // BitNum = (0 + 1) * 2
+            writer.push(0, 1); // Minus
+            writer.push(0, 2); // SaveData
         }
-        if bits != 0 {
-            press.push(byte << (8 - bits));
-        }
-        assert_eq!(super::decode(&press, "test").unwrap(), Vec::<u8>::new());
+        let press = writer.finish();
+        assert_eq!(
+            super::decode(&press, 1 << 20, "test").unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn a_declared_size_above_the_limit_is_rejected() {
+        let mut writer = BitWriter::new();
+        writer.push(16, 6); // OriginalSize uses 17 bits
+        writer.push(100_000, 17);
+        writer.push(0, 6); // PressSize uses one bit
+        writer.push(0, 1);
+        let press = writer.finish();
+        assert!(super::decode(&press, 1024, "bomb").is_err());
     }
 }

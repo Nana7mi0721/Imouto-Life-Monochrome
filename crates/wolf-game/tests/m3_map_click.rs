@@ -90,27 +90,24 @@ fn loaded_with(events: &[u32]) -> Option<Game> {
     }
     let mut game = Game::new(root.clone()).expect("open WOLF data");
     game.load_save(&save).expect("load save");
-    let map = match read_map("SampleMapA.mps", events) {
-        Ok(map) => map,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return None;
-        }
-    };
+    let map = read_map("SampleMapA.mps", events)?;
     game.auto_advance = true;
     game.auto_choice = false;
     game.start_pages(&map, None);
     Some(game)
 }
 
-fn read_map(name: &str, events: &[u32]) -> Result<Map, String> {
+fn read_map(name: &str, events: &[u32]) -> Option<Map> {
     let path = data_root().join("MapData").join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if !path.is_file() {
+        eprintln!("skipping: missing {}", path.display());
+        return None;
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let mut map =
-        Map::parse(&bytes).map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
+        Map::parse(&bytes).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
     map.events.retain(|event| events.contains(&event.id));
-    Ok(map)
+    Some(map)
 }
 
 /// Strips WOLF text escapes so assertions look at the glyphs the player sees.
@@ -343,12 +340,8 @@ fn a_running_story_scene_blocks_the_quick_save_icon() {
 
 #[test]
 fn action_key_hit_area_matches_the_shipped_event_geometry() {
-    let map = match read_map("SampleMapA.mps", &[5]) {
-        Ok(map) => map,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(map) = read_map("SampleMapA.mps", &[5]) else {
+        return;
     };
     let save = map
         .events
@@ -466,7 +459,7 @@ fn clicking_the_status_hotspot_draws_the_status_panel() {
 // ---------------------------------------------------------------------------
 
 /// The map's night-interface pages plus the action-key exit ev21.
-fn night_map() -> Result<Map, String> {
+fn night_map() -> Option<Map> {
     read_map("SampleMapA.mps", &[15, 16, 17, 18, 19, 20, 21, 23, 26])
 }
 
@@ -481,12 +474,8 @@ fn clicking_the_end_button_opens_ev21_and_the_yes_answer_ends_the_interface() {
     let Some(mut game) = loaded_with(&[]) else {
         return;
     };
-    let map = match night_map() {
-        Ok(map) => map,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(map) = night_map() else {
+        return;
     };
     let save_before = save_fingerprint();
     game.start_pages(&map, None);
@@ -587,15 +576,11 @@ fn night_body_click_does_not_start_the_daytime_sister_event() {
     let Some(mut game) = loaded_with(&[]) else {
         return;
     };
-    let map = match read_map(
+    let Some(map) = read_map(
         "SampleMapA.mps",
         &[1, 2, 3, 4, 15, 16, 17, 18, 19, 20, 23, 26],
-    ) {
-        Ok(map) => map,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    ) else {
+        return;
     };
     game.start_pages(&map, None);
     game.vm.vars.set(100, 1);

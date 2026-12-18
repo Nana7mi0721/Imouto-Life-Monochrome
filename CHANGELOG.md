@@ -6,6 +6,35 @@
 
 ## [未发布]
 
+### 安全纵深加固与长尾收口（两阶段整改 P1-W1–P2-W4）
+- **打包与发布（P1-W1/P1-W2）**：`package-godot.sh` 的排除过滤器改为逐 token 校验；
+  `package-ios.sh`/`ios_inject_data.py`/`package-playable.sh` 强制 `release-data.manifest`
+  白名单并拒绝 `SaveData*.sav`；`release_audit.py` 支持无 Git 目录安全遍历；所有打包入口统一
+  版本正则与 `work/out` 删除边界；`package-playable.sh` 改用 Python 替换；`render_nsis.py`
+  单次 `re.sub` 并拒绝注入字符；模板哈希改用相对文件名。
+- **存档与移动端前端（P1-W3/P1-W4）**：`savegame.rs` 统一原子 `.tmp`/`.prev` 写入并接入
+  `Game::save_to`/`write_system_settings`；导入 `System.sav` 后退出不再被旧内存覆盖；读档/回标题
+  全量重置运行时与画面状态；Opcode 222 写系统变量后同步 Part2；iOS 文件选择器补超时取消、
+  单调 request_id、后台 `NSFileCoordinator` 64 MiB 流式拷贝；Android 清单与 `blob_suffix`
+  校验、`_replace_file_atomic` 备份-交换-恢复、低内存缓存裁剪。
+- **Rust 解析/VM/存档/游戏层（P2-W1–P2-W3）**：`wolf-format` 全部解析器补 `checked_*` 运算、
+  显式解压输出上限、目录 DAG visited/条目上限、路径穿越拒绝、零尺寸/层截断与编码校验；
+  `wolf-vm` 公共事件改 `BTreeMap<u32, Arc<Program>>`、Opcode 121 批处理按帧预算恢复、
+  字符串 1 MiB 上限、稀疏 `sys_strings` 与实例 id 回绕避碰；`wolf-save` 保留原始名称字节、
+  补 Part1/Part3 哨兵与克隆提交；`wolf-game` 存档/补丁路径限定、`wrapping_div/rem`、行数上限、
+  饱和算术、Mod 地图去重、CP932/GBK 写回与 `image::Limits`。
+- **渲染/音频/CLI/gdext/Godot/打包工具（P2-W4）**：`wolf-render` 空文本清理与设备限额；
+  `wolf-audio` 同曲 per-voice 音量、BGS 独立增益、`Engine::resolve` 越界拒绝、解码限额、
+  32 路 SE 上限与无分配 `render_into`/`try_lock`；CLI/launcher 用 `args_os()`、原子写与
+  `--blob-suffix`/F12/`titles_indexed` 修复；`wolf-gdext` 只读 diagnostics、资产缓存/图标
+  上限、`SendMessageW` 前释放锁、临时文件根校验与 iOS Simulator/Device 分支；`GameView.gd`
+  延迟 SE 游戏帧队列、日志脱敏、viewport 断开、6 键上下导航与 iOS 选择器暂停 tick；打包工具
+  随机临时名/配置锁/符号链接拦截/Keystore env/Godot 超时 `killpg`。
+- **验证**：`cargo fmt`/`cargo clippy --workspace --all-targets -D warnings`/零数据
+  `cargo test --workspace` 全绿；`wolf-cli verify` PASS 64 / 1 SKIP；Python `tools` 25/25、
+  `tools/package` 27/27；`release_audit.py --repo-scan` `leaks=0`；`smoke-godot.sh` 27 套全绿
+  （`pictures=4 sprites=4`）；未创建 tag/Release 或上传发布资产。
+
 ### 修复与加固（`da945228` 全量审查复核整改 W1–W6）
 - **Rust 安全与边界防御（W1）**：`ios_file_picker` 增加 `cancel_pending()`、
   `ExtensionLibrary::on_stage_deinit(InitStage::Scene)` 清理挂起回调与

@@ -553,6 +553,20 @@ impl MediaPack {
 
     fn read_entry(&self, index: usize) -> Result<Option<Vec<u8>>, MediaPackError> {
         let entry = &self.entries[index];
+        // Re-check the Store invariant at the point of use before reserving the
+        // body buffer (parse_index already enforces it for opened packs).
+        if entry.codec == BodyCodec::Store && entry.size != entry.raw_size {
+            return Err(corrupt(format!(
+                "{} stores {} bytes but declares a {} byte body",
+                entry.path, entry.size, entry.raw_size
+            )));
+        }
+        if entry.size > MAX_ENTRY_RAW_BYTES {
+            return Err(corrupt(format!(
+                "{} stores {} byte(s), above the {MAX_ENTRY_RAW_BYTES}-byte limit",
+                entry.path, entry.size
+            )));
+        }
         let size = usize::try_from(entry.size)
             .map_err(|_| corrupt(format!("{} is too large for this platform", entry.path)))?;
         let mut bytes = vec![0u8; size];
@@ -665,7 +679,7 @@ fn parse_index(
         if version == 1 && codec != BodyCodec::Store {
             return Err(corrupt(format!("{path} declares compression in a v1 pack")));
         }
-        if codec == BodyCodec::Store && raw_size < size {
+        if codec == BodyCodec::Store && raw_size != size {
             return Err(corrupt(format!(
                 "{path} stores {size} bytes but declares a {raw_size} byte body"
             )));
@@ -843,6 +857,9 @@ impl MediaPackWriter {
         let output = output.as_ref();
         let mut files = self.files.clone();
         files.sort_by(|left, right| left.path.cmp(&right.path));
+        if files.len() > u32::MAX as usize {
+            return Err(corrupt("more than 4,294,967,295 files"));
+        }
         let mut out = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -863,6 +880,12 @@ impl MediaPackWriter {
                 std::fs::read(&file.source).map_err(|source| io_error(&file.source, source))?;
             let raw_size = u64::try_from(bytes.len())
                 .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
+            if raw_size > MAX_ENTRY_RAW_BYTES {
+                return Err(corrupt(format!(
+                    "{} is {raw_size} byte(s), above the {MAX_ENTRY_RAW_BYTES}-byte limit",
+                    file.path
+                )));
+            }
             source_bytes = source_bytes
                 .checked_add(raw_size)
                 .ok_or_else(|| corrupt("total source size overflow"))?;
@@ -922,6 +945,12 @@ impl MediaPackWriter {
                 .map_err(|source| io_error(output, source))?;
         }
         let mut index = encode_index(&entries)?;
+        if index.len() as u64 > MAX_INDEX_BYTES {
+            return Err(corrupt(format!(
+                "index would be {} byte(s), above the {MAX_INDEX_BYTES}-byte limit",
+                index.len()
+            )));
+        }
         let index_size =
             u64::try_from(index.len()).map_err(|_| corrupt("index size does not fit in u64"))?;
         xor_bytes(&mut index, index_offset);
@@ -954,14 +983,25 @@ impl MediaPackWriter {
     }
 }
 
-fn check_source(path: &Path) -> Result<(), MediaPackError> {
-    if !path.is_file() {
+fn check_source(path: &Path) -> Result<u64, MediaPackError> {
+    let metadata = std::fs::metadata(path).map_err(|error| MediaPackError::Source {
+        path: path.to_path_buf(),
+        detail: format!("cannot read metadata: {error}"),
+    })?;
+    if !metadata.is_file() {
         return Err(MediaPackError::Source {
             path: path.to_path_buf(),
             detail: "not an existing regular file".to_owned(),
         });
     }
-    Ok(())
+    let len = metadata.len();
+    if len > MAX_ENTRY_RAW_BYTES {
+        return Err(MediaPackError::Source {
+            path: path.to_path_buf(),
+            detail: format!("{len} byte(s) is above the {MAX_ENTRY_RAW_BYTES}-byte entry limit"),
+        });
+    }
+    Ok(len)
 }
 
 fn encode_index(entries: &[Entry]) -> Result<Vec<u8>, MediaPackError> {
@@ -1224,5 +1264,38 @@ mod tests {
         xor_bytes(&mut index, index_offset);
         packed.extend_from_slice(&index);
         std::fs::write(path, packed).expect("write v1 fixture");
+    }
+
+    fn store_index(stored_size: u64, raw_size: u64) -> Vec<u8> {
+        let path = "Picture/store.png";
+        let mut index = Vec::new();
+        index.extend_from_slice(
+            &u16::try_from(path.len())
+                .expect("path length")
+                .to_le_bytes(),
+        );
+        index.extend_from_slice(&32u64.to_le_bytes());
+        index.extend_from_slice(&stored_size.to_le_bytes());
+        index.extend_from_slice(&raw_size.to_le_bytes());
+        index.extend_from_slice(&0u32.to_le_bytes());
+        index.push(BodyCodec::Store as u8);
+        index.push(0);
+        index.extend_from_slice(path.as_bytes());
+        index
+    }
+
+    #[test]
+    fn store_entries_must_declare_matching_stored_and_raw_sizes() {
+        for (stored, raw) in [(64u64, 128u64), (128u64, 64u64)] {
+            let index = store_index(stored, raw);
+            let error = parse_index(&index, 1, 1024, VERSION)
+                .expect_err("a Store mismatch must be rejected while parsing the index");
+            assert!(matches!(error, MediaPackError::Corrupt { .. }));
+        }
+        let index = store_index(64, 64);
+        let entries = parse_index(&index, 1, 1024, VERSION).expect("matching Store entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].size, 64);
+        assert_eq!(entries[0].raw_size, 64);
     }
 }

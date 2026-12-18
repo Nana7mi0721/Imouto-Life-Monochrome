@@ -70,14 +70,15 @@ impl MapTree {
         reader.expect(&Self::MAGIC, "MapTree magic")?;
         let version = reader.u8()?;
         let count = reader.u32()? as usize;
-        // Guard against a corrupt count before allocating.
-        if count > reader.remaining() / 8 {
+        // Guard against a corrupt count before allocating; one byte of the
+        // remaining input is the footer, not part of an entry.
+        if count > reader.remaining().saturating_sub(1) / 8 {
             return Err(Error::field(
                 "MapTree entry_count",
                 reader.pos(),
                 format!(
                     "declared {count} entries ({} bytes) but only {} remain",
-                    count * 8,
+                    count.saturating_mul(8),
                     reader.remaining()
                 ),
             ));
@@ -89,6 +90,14 @@ impl MapTree {
             entries.push(MapTreeEntry { parent, map_id });
         }
         let footer = reader.u8()?;
+        if footer != Self::FOOTER {
+            return Err(Error::magic(
+                "MapTree footer",
+                reader.pos() - 1,
+                &[footer],
+                &[Self::FOOTER],
+            ));
+        }
         reader.expect_end()?;
         Ok(Self {
             version,
@@ -152,7 +161,7 @@ impl MapTreeOpenStatus {
         let mut reader = Reader::new(data);
         reader.skip(20)?;
         let count = reader.u32()? as usize;
-        if count > reader.remaining() {
+        if count > reader.remaining().saturating_sub(1) {
             return Err(Error::field(
                 "MapTreeOpenStatus count",
                 reader.pos(),
@@ -167,6 +176,14 @@ impl MapTreeOpenStatus {
             open.push(reader.u8()?);
         }
         let footer = reader.u8()?;
+        if footer != Self::FOOTER {
+            return Err(Error::magic(
+                "MapTreeOpenStatus footer",
+                reader.pos() - 1,
+                &[footer],
+                &[Self::FOOTER],
+            ));
+        }
         reader.expect_end()?;
         Ok(Self { open, footer })
     }
@@ -175,5 +192,55 @@ impl MapTreeOpenStatus {
     #[must_use]
     pub fn is_open(&self, map_id: u32) -> bool {
         self.open.get(map_id as usize).copied().unwrap_or(0) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree_bytes(entries: &[(i32, u32)], footer: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MapTree::MAGIC);
+        bytes.push(MapTree::VERSION);
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (parent, map_id) in entries {
+            bytes.extend_from_slice(&parent.to_le_bytes());
+            bytes.extend_from_slice(&map_id.to_le_bytes());
+        }
+        bytes.push(footer);
+        bytes
+    }
+
+    #[test]
+    fn a_wrong_footer_is_rejected() {
+        let bytes = tree_bytes(&[(-1, 0)], MapTree::FOOTER ^ 0xFF);
+        assert!(matches!(MapTree::parse(&bytes), Err(Error::Magic { .. })));
+    }
+
+    #[test]
+    fn a_count_that_leaves_no_room_for_the_footer_is_rejected() {
+        let mut bytes = tree_bytes(&[(-1, 0)], MapTree::FOOTER);
+        bytes.truncate(bytes.len() - 1);
+        assert!(MapTree::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn open_status_validates_its_footer() {
+        let mut wrong = vec![0u8; 20];
+        wrong.extend_from_slice(&1u32.to_le_bytes());
+        wrong.push(1);
+        wrong.push(0);
+        assert!(matches!(
+            MapTreeOpenStatus::parse(&wrong),
+            Err(Error::Magic { .. })
+        ));
+
+        let mut valid = vec![0u8; 20];
+        valid.extend_from_slice(&1u32.to_le_bytes());
+        valid.push(1);
+        valid.push(MapTreeOpenStatus::FOOTER);
+        let status = MapTreeOpenStatus::parse(&valid).expect("valid open status");
+        assert!(status.is_open(0));
     }
 }

@@ -54,10 +54,8 @@ fn the_return_request_waits_for_the_end_of_the_frame() {
     let Some(mut game) = open_game() else {
         return;
     };
-    if let Err(err) = game.start_map_event_by_name("SampleMapA", 0) {
-        eprintln!("skipping m25_return_to_title: cannot start the opening: {err}");
-        return;
-    }
+    game.start_map_event_by_name("SampleMapA", 0)
+        .expect("start the opening");
     assert_eq!(
         game.current_map_path.as_deref(),
         Some(BEDROOM_MAP),
@@ -89,10 +87,8 @@ fn a_second_return_request_leaves_the_title_alone() {
     let Some(mut game) = open_game() else {
         return;
     };
-    if let Err(err) = game.start_map_event_by_name("SampleMapA", 0) {
-        eprintln!("skipping m25_return_to_title: cannot start the opening: {err}");
-        return;
-    }
+    game.start_map_event_by_name("SampleMapA", 0)
+        .expect("start the opening");
     game.trigger_return_to_title();
     game.frame();
     assert_eq!(game.current_map_path.as_deref(), Some(BOOT_MAP));

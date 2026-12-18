@@ -535,26 +535,57 @@ fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// True when target names any of candidates by full path or base name.
+/// True when `target` names any of `candidates`.
+///
+/// A bare base name matches any candidate with that file name, because database
+/// patches name `DataBase.dat` while the loader knows it as `BasicData/DataBase.dat`.
+/// A target that carries a directory qualifier must agree with the candidate's
+/// directory: it matches the same path or a path-suffix relation on a segment
+/// boundary, so `Other/foo.bin` never patches `BasicData/foo.bin`. Paths that try to
+/// leave the data root (`..`, absolute, drive prefixes, NUL) match nothing.
 fn target_matches(target: &str, candidates: &[&str]) -> bool {
-    let target = normalize_target(target);
-    let target_base = base_name(&target);
+    let Some(target) = normalize_target(target) else {
+        return false;
+    };
     candidates.iter().any(|candidate| {
-        let candidate = normalize_target(candidate);
-        candidate == target || base_name(&candidate) == target_base
+        let Some(candidate) = normalize_target(candidate) else {
+            return false;
+        };
+        target == candidate
+            || has_path_suffix(&candidate, &target)
+            || has_path_suffix(&target, &candidate)
     })
 }
 
-fn normalize_target(value: &str) -> String {
-    value
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_ascii_lowercase()
+/// True when `path` ends with `suffix` on a `/` boundary.
+fn has_path_suffix(path: &str, suffix: &str) -> bool {
+    path.len() > suffix.len()
+        && path.ends_with(suffix)
+        && path.as_bytes()[path.len() - suffix.len() - 1] == b'/'
 }
 
-fn base_name(value: &str) -> &str {
-    value.rsplit('/').next().unwrap_or(value)
+/// Normalises one patch target or candidate name for matching.
+///
+/// Returns `None` for paths that cannot name a game file: empty strings, NUL bytes,
+/// absolute or drive-prefixed paths, and anything with a `..` segment.
+fn normalize_target(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other.to_ascii_lowercase()),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -770,6 +801,49 @@ mod tests {
         assert!(target_matches("DataBase.dat", &["BasicData/DataBase.dat"]));
         assert!(target_matches("BasicData/DataBase.dat", &["DataBase.dat"]));
         assert!(!target_matches("CDataBase.dat", &["DataBase.dat"]));
+        assert!(target_matches(
+            "BasicData/DataBase.dat",
+            &["BasicData/DataBase.dat"]
+        ));
+        assert!(target_matches(
+            "BasicData\\DataBase.dat",
+            &["basicdata/database.dat"]
+        ));
+    }
+
+    #[test]
+    fn target_matching_confines_a_qualified_path_to_its_directory() {
+        // A patch that names a different directory must not land on the same base
+        // name in another one.
+        assert!(!target_matches(
+            "Other/DataBase.dat",
+            &["BasicData/DataBase.dat"]
+        ));
+        assert!(!target_matches(
+            "BasicData/DataBase.dat",
+            &["Other/DataBase.dat"]
+        ));
+        // Escapes are rejected outright instead of matching by base name.
+        assert!(!target_matches("../DataBase.dat", &["DataBase.dat"]));
+        assert!(!target_matches("/DataBase.dat", &["DataBase.dat"]));
+        assert!(!target_matches("C:/DataBase.dat", &["DataBase.dat"]));
+        assert!(!target_matches("C:DataBase.dat", &["DataBase.dat"]));
+        assert!(!target_matches("DataBase.dat\0", &["DataBase.dat"]));
+
+        // The same confinement holds when a patch is actually applied.
+        let set = byte_set(vec![PatchOp::Bytes {
+            target: "Other/foo.bin".to_owned(),
+            offset: 0,
+            expect: vec![0],
+            replace: vec![9],
+        }]);
+        let mut data = vec![0u8, 0];
+        assert_eq!(
+            set.apply_bytes(&mut data, &["BasicData/foo.bin"]).unwrap(),
+            0,
+            "a qualified target for another directory must not apply"
+        );
+        assert_eq!(data, vec![0, 0]);
     }
 
     #[test]

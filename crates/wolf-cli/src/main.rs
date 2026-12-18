@@ -23,8 +23,10 @@ pub(crate) static AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub(crate) static CLOCK: std::sync::OnceLock<wolf_game::LocalDateTime> = std::sync::OnceLock::new();
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use std::sync::Arc;
 
@@ -83,12 +85,36 @@ impl Check {
     }
 }
 
+/// Typed accessors over the `OsString` argument stream.
+///
+/// Option tokens are matched through `to_str`; path values stay `OsString` so a
+/// Windows path containing non-Unicode code units survives the parse unchanged.
+trait OsArgs {
+    fn next_os(&mut self) -> Option<OsString>;
+    fn next_utf8(&mut self) -> Option<String>;
+    fn next_parsed<T: FromStr>(&mut self) -> Option<T>;
+}
+
+impl<I: Iterator<Item = OsString>> OsArgs for I {
+    fn next_os(&mut self) -> Option<OsString> {
+        self.next()
+    }
+
+    fn next_utf8(&mut self) -> Option<String> {
+        self.next()?.into_string().ok()
+    }
+
+    fn next_parsed<T: FromStr>(&mut self) -> Option<T> {
+        self.next()?.to_str()?.parse().ok()
+    }
+}
+
 fn main() -> ExitCode {
     // The retail engine reads the *local* wall clock; the game layer is pure
     // Rust, so the host hands it a reader before any game is built.
     localclock::install();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.first().is_some_and(|arg| arg == "clean-data") {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().and_then(|arg| arg.to_str()) == Some("clean-data") {
         return clean_data::run(&raw_args[1..]);
     }
     let mut args = raw_args.into_iter();
@@ -187,56 +213,55 @@ fn main() -> ExitCode {
     let mut assets_format = "tsv".to_owned();
     let mut assets_db = false;
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    while let Some(arg) = args.next_os() {
+        let Some(token) = arg.to_str() else {
+            eprintln!("unknown flag: {}", arg.to_string_lossy());
+            print_help();
+            return ExitCode::from(2);
+        };
+        match token {
             "--root" | "-r" => {
-                root = args.next().map(PathBuf::from);
+                root = args.next_os().map(PathBuf::from);
             }
             "--event" | "-e" => {
-                event = args.next().and_then(|value| value.parse().ok());
+                event = args.next_parsed();
             }
             "--frames" | "-f" => {
-                frames = args
-                    .next()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(600);
+                frames = args.next_parsed().unwrap_or(600);
             }
             "--trace" | "-t" => trace = true,
             "--hot" => hot = true,
             "--until" => {
-                frame_limit = args.next().and_then(|value| value.parse().ok());
+                frame_limit = args.next_parsed();
             }
             "--out" | "-o" => {
-                out = args.next().map(PathBuf::from);
+                out = args.next_os().map(PathBuf::from);
             }
             "--answer" | "-a" => {
-                answer = args.next().and_then(|value| value.parse().ok());
+                answer = args.next_parsed();
             }
             // Frames a prompt must stay on screen before --answer's automatic click
             // lands. 0 clicks the instant the script asks, which lets a menu loop burn a
             // whole frame budget in one frame; 1 emulates a player confirming once a
             // frame, so a capture marches through character creation instead of spinning.
             "--answer-delay" => {
-                answer_delay = args
-                    .next()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
+                answer_delay = args.next_parsed().unwrap_or(0);
             }
             // A pointer for headless captures. The game is mouse-driven - its own title
             // hint line reads 通过鼠标进行选择，点击进行确定和取消 - so a capture that never
             // moves the mouse cannot reach any menu that hit-tests it.
             "--pointer" => {
-                pointer = args.next().and_then(|value| parse_point(&value));
+                pointer = args.next_utf8().as_deref().and_then(parse_point);
             }
             // Frame (0-based) at which that pointer presses the left button once.
             "--press-frame" => {
-                press_frame = args.next().and_then(|value| value.parse().ok());
+                press_frame = args.next_parsed();
             }
             // Frame (0-based) at which a WOLF key code is held for exactly one frame.
             // Repeat the flag to inject more than one press; H-scene polls wait on
             // opcode 123, which the mouse path cannot satisfy.
             "--key-frame" => {
-                if let Some((frame, code)) = args.next().as_deref().and_then(parse_key_frame) {
+                if let Some((frame, code)) = args.next_utf8().as_deref().and_then(parse_key_frame) {
                     key_frames.push((frame, code));
                 }
             }
@@ -244,7 +269,7 @@ fn main() -> ExitCode {
             // every frame). Repeat the flag to layer several cadences. This is how a
             // headless probe satisfies an opcode-123 poll loop it cannot pre-compute.
             "--press-every" => {
-                if let Some((every, code)) = args.next().as_deref().and_then(parse_key_frame) {
+                if let Some((every, code)) = args.next_utf8().as_deref().and_then(parse_key_frame) {
                     press_every.push((every, code));
                 }
             }
@@ -255,10 +280,10 @@ fn main() -> ExitCode {
             // that common event whenever it moves, so a headless probe can see which
             // poll a menu loop is blocked on.
             "--watch" => {
-                watch = args.next().and_then(|value| value.parse().ok());
+                watch = args.next_parsed();
             }
             "--watch-var" => {
-                if let Some(addr) = args.next().and_then(|value| value.parse::<u32>().ok()) {
+                if let Some(addr) = args.next_parsed::<u32>() {
                     watch_vars.push(addr);
                 }
             }
@@ -267,7 +292,7 @@ fn main() -> ExitCode {
             // short-lived runner such as CE240 can start and end between `--watch`
             // program-counter prints, so this reports its lifetime directly.
             "--watch-start" => {
-                if let Some(id) = args.next().and_then(|value| value.parse::<u32>().ok()) {
+                if let Some(id) = args.next_parsed::<u32>() {
                     watch_start.push(id);
                 }
             }
@@ -277,13 +302,15 @@ fn main() -> ExitCode {
             "--include-maps" => assets_include_maps = true,
             "--db-defaults" => assets_db = true,
             "--coords" => assets_coords = true,
-            "--format" => assets_format = args.next().unwrap_or_else(|| "tsv".to_owned()),
+            "--format" => {
+                assets_format = args.next_utf8().unwrap_or_else(|| "tsv".to_owned());
+            }
             "--map" | "-m" => {
-                map = args.next();
+                map = args.next_utf8();
             }
             // Render a map EVENT (a story script) rather than the tile layer.
             "--map-run" => {
-                map_run = args.next();
+                map_run = args.next_utf8();
             }
             "--hold-message" => hold_message = true,
             // Turn on real audio output. Every runner honours it; the engine degrades
@@ -293,20 +320,17 @@ fn main() -> ExitCode {
             // section 2.2). `off` reproduces the pre-scheduler behaviour byte for byte;
             // the default is on.
             "--auto-events" => {
-                let value = args.next().unwrap_or_default();
+                let value = args.next_utf8().unwrap_or_default();
                 auto_events = !matches!(value.trim(), "off" | "0" | "false");
             }
             "--page" => {
-                page = args
-                    .next()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
+                page = args.next_parsed().unwrap_or(0);
             }
             // Which parallel-process-always events the engine starts, replacing
             // ENGINE_ALWAYS. An empty value starts none of them, which is the A/B
             // baseline (docs/ENGINE_EVENTS.md section 8.3).
             "--engine-events" => {
-                let value = args.next().unwrap_or_default();
+                let value = args.next_utf8().unwrap_or_default();
                 let ids: Vec<u32> = value
                     .split(',')
                     .filter_map(|part| part.trim().parse().ok())
@@ -316,7 +340,7 @@ fn main() -> ExitCode {
             // Photograph a retail save instead of a script entry: the picture layer and
             // the normal variables come out of the file (docs/SAVE_SPEC.md §10).
             "--load-save" => {
-                load_save = args.next().map(PathBuf::from);
+                load_save = args.next_os().map(PathBuf::from);
             }
             "--boot" => {
                 boot_explicit = true;
@@ -328,7 +352,7 @@ fn main() -> ExitCode {
                 prime_engine = true;
             }
             "--scale" => {
-                let value = args.next().unwrap_or_default();
+                let value = args.next_utf8().unwrap_or_default();
                 match ScaleMode::parse(&value) {
                     Some(mode) => scale_mode = mode,
                     None => {
@@ -341,7 +365,7 @@ fn main() -> ExitCode {
             }
             "--fullscreen" => fullscreen = true,
             "--clock" => {
-                let value = args.next().unwrap_or_default();
+                let value = args.next_utf8().unwrap_or_default();
                 match parse_clock(&value) {
                     Ok(stamp) => {
                         let _ = CLOCK.set(stamp);
@@ -355,25 +379,25 @@ fn main() -> ExitCode {
             "--debug" => debug_overlay = true,
             "--stats" => stats_overlay = true,
             "--hotkeys" => {
-                hotkeys_path = args.next().map(PathBuf::from);
+                hotkeys_path = args.next_os().map(PathBuf::from);
             }
             "--translation" => {
-                translation = args.next().map(PathBuf::from);
+                translation = args.next_os().map(PathBuf::from);
             }
             "--template" => {
-                translations_template = args.next().map(PathBuf::from);
+                translations_template = args.next_os().map(PathBuf::from);
             }
             "--check" => {
-                translations_check = args.next().map(PathBuf::from);
+                translations_check = args.next_os().map(PathBuf::from);
             }
             "--strict" => translations_strict = true,
             "--mod" => {
-                if let Some(path) = args.next() {
+                if let Some(path) = args.next_os() {
                     mods.push(PathBuf::from(path));
                 }
             }
             "--debug-var" => {
-                let value = args.next().unwrap_or_default();
+                let value = args.next_utf8().unwrap_or_default();
                 match play::parse_debug_vars(&value) {
                     Ok(mut vars) => debug_vars.append(&mut vars),
                     Err(err) => {
@@ -383,36 +407,36 @@ fn main() -> ExitCode {
                 }
             }
             "--filter" | "-F" => {
-                filter = args.next();
+                filter = args.next_utf8();
             }
             "--wolf" => {
-                wolf_path = args.next().map(PathBuf::from);
+                wolf_path = args.next_os().map(PathBuf::from);
             }
             // dump inputs / probes (see run_dump).
             "--var" => {
-                if let Some((addr, value)) = args.next().as_deref().and_then(parse_addr_val) {
+                if let Some((addr, value)) = args.next_utf8().as_deref().and_then(parse_addr_val) {
                     seed_vars.push((addr, value));
                 }
             }
             "--self" => {
-                if let Some((slot, value)) = args.next().as_deref().and_then(parse_slot_val) {
+                if let Some((slot, value)) = args.next_utf8().as_deref().and_then(parse_slot_val) {
                     seed_selfs.push((slot, value));
                 }
             }
             "--db" => {
                 if let Some((container, db_type)) =
-                    args.next().as_deref().and_then(parse_container_type)
+                    args.next_utf8().as_deref().and_then(parse_container_type)
                 {
                     show_dbs.push((container, db_type));
                 }
             }
             "--print-var" => {
-                if let Some(addr) = args.next().and_then(|value| value.parse().ok()) {
+                if let Some(addr) = args.next_parsed() {
                     print_vars.push(addr);
                 }
             }
             "--print-self" => {
-                if let Some(slot) = args.next().and_then(|value| value.parse().ok()) {
+                if let Some(slot) = args.next_parsed() {
                     print_selfs.push(slot);
                 }
             }
@@ -1349,6 +1373,50 @@ fn run_verify(root: &Path, wolf_path: Option<&Path>) -> ExitCode {
     report(&checks)
 }
 
+/// Validate an archive entry path before joining it onto the extraction root.
+///
+/// The archive reader already rejects separators and dot segments inside individual
+/// directory names, but `verify_wolf` must not depend on that: a crafted entry path
+/// is rejected here on every platform. Backslashes are normalised first so a Windows
+/// separator cannot smuggle `..` or an absolute prefix through.
+fn archive_entry_relative_path(path: &str) -> Result<PathBuf, &'static str> {
+    if path.is_empty() {
+        return Err("empty path");
+    }
+    if path.contains('\0') {
+        return Err("contains NUL");
+    }
+    if path.contains(':') {
+        return Err("contains a drive prefix or stream separator");
+    }
+    let normalised = path.replace('\\', "/");
+    if normalised.starts_with('/') {
+        return Err("absolute path");
+    }
+    let mut relative = PathBuf::new();
+    for component in normalised.split('/') {
+        if component.is_empty() {
+            return Err("empty path segment");
+        }
+        if component == "." || component == ".." {
+            return Err("dot segment");
+        }
+        relative.push(component);
+    }
+    Ok(relative)
+}
+
+/// Adds `value` to `total`, returning false instead of wrapping on overflow.
+fn accumulate_checked(total: &mut u64, value: u64) -> bool {
+    match total.checked_add(value) {
+        Some(sum) => {
+            *total = sum;
+            true
+        }
+        None => false,
+    }
+}
+
 /// `verify --wolf <PATH>`: open the shipped archive with our own reader and
 /// compare every entry against the unpacked data root, byte for byte. This pins the
 /// whole decryption+decompression chain (VER6 or VER8) end to end: 1,361 entries and
@@ -1401,16 +1469,33 @@ fn verify_wolf(root: &Path, wolf: &Path, checks: &mut Vec<Check>) {
 
     let mut total_declared = 0u64;
     let mut total_decoded = 0u64;
+    let mut declared_overflow = false;
+    let mut decoded_overflow = false;
     let mut compared = 0usize;
     let mut equal = 0usize;
     let mut read_failures = 0usize;
+    let mut rejected_paths = 0usize;
     let mut mismatches: Vec<String> = Vec::new();
     for entry in archive.entries() {
-        total_declared += entry.size;
+        if !accumulate_checked(&mut total_declared, entry.size) {
+            declared_overflow = true;
+        }
+        let relative = match archive_entry_relative_path(&entry.path()) {
+            Ok(relative) => relative,
+            Err(reason) => {
+                rejected_paths += 1;
+                if mismatches.len() < 10 {
+                    mismatches.push(format!("{} (unsafe entry path: {reason})", entry.path()));
+                }
+                continue;
+            }
+        };
         match archive.read(entry) {
             Ok(data) => {
-                total_decoded += data.len() as u64;
-                match std::fs::read(root.join(entry.path())) {
+                if !accumulate_checked(&mut total_decoded, data.len() as u64) {
+                    decoded_overflow = true;
+                }
+                match std::fs::read(root.join(&relative)) {
                     Ok(reference) => {
                         compared += 1;
                         if reference == data {
@@ -1439,15 +1524,36 @@ fn verify_wolf(root: &Path, wolf: &Path, checks: &mut Vec<Check>) {
             }
         }
     }
+    if declared_overflow {
+        checks.push(Check::text(
+            "dxarchive.total_bytes",
+            "179877496",
+            "overflow",
+        ));
+    } else {
+        checks.push(Check::num(
+            "dxarchive.total_bytes",
+            179_877_496,
+            total_declared,
+        ));
+    }
+    if decoded_overflow {
+        checks.push(Check::text(
+            "dxarchive.decoded_bytes",
+            "179877496",
+            "overflow",
+        ));
+    } else {
+        checks.push(Check::num(
+            "dxarchive.decoded_bytes",
+            179_877_496,
+            total_decoded,
+        ));
+    }
     checks.push(Check::num(
-        "dxarchive.total_bytes",
-        179_877_496,
-        total_declared,
-    ));
-    checks.push(Check::num(
-        "dxarchive.decoded_bytes",
-        179_877_496,
-        total_decoded,
+        "dxarchive.unsafe_paths",
+        0,
+        rejected_paths as u64,
     ));
     checks.push(Check::num(
         "dxarchive.read_failures",
@@ -1566,25 +1672,30 @@ fn run_precompile(root: &Path) -> ExitCode {
         // debug menu both depend on this index).
         Check::num(
             "titles_indexed",
-            count_titles_indexed(&programs),
-            count_titles_indexed(&programs),
+            295,
+            count_titles_indexed(&programs, &events),
         ),
     ];
     report(&checks)
 }
 
 /// How many event titles the name index can resolve again.
-fn count_titles_indexed(programs: &ProgramSet) -> u64 {
-    let mut count = 0u64;
-    for id in 0..programs.len() as u32 {
-        if let Some(program) = programs.event(id) {
-            let title = program.title.trim();
-            if !title.is_empty() && programs.id_by_name(title).is_some() {
-                count += 1;
-            }
-        }
-    }
-    count
+fn count_titles_indexed(programs: &ProgramSet, events: &CommonEventData) -> u64 {
+    // `ProgramSet` stores events in a sparse `BTreeMap` and only exposes lookup by
+    // id, so `0..programs.len()` misses every id above the population count. Walk the
+    // ids that were actually parsed instead; they may be sparse and need not start at 0.
+    events
+        .events
+        .iter()
+        .filter(|event| {
+            let title = event.title.trim();
+            !title.is_empty()
+                && programs.event(event.id).is_some_and(|program| {
+                    let program_title = program.title.trim();
+                    !program_title.is_empty() && programs.id_by_name(program_title).is_some()
+                })
+        })
+        .count() as u64
 }
 
 /// Everything the interpreter asked the platform layer to do, counted.
@@ -5010,7 +5121,8 @@ fn run_map_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        font_paths_in, key_bits_for_frame, layered_basic_file, layered_file, parse_key_frame,
+        accumulate_checked, archive_entry_relative_path, count_titles_indexed, font_paths_in,
+        key_bits_for_frame, layered_basic_file, layered_file, parse_key_frame,
         renderer_accepts_font, resolve_capture_entry, system_font_files, CaptureEntry,
     };
     use std::path::{Path, PathBuf};
@@ -5269,6 +5381,81 @@ mod tests {
         for dir in [root, first, later, nested] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn archive_entry_paths_stay_inside_the_root() {
+        assert_eq!(
+            archive_entry_relative_path("BasicData/Game.dat").expect("plain relative path"),
+            PathBuf::from("BasicData/Game.dat")
+        );
+        assert_eq!(
+            archive_entry_relative_path("BasicData\\Game.dat").expect("backslash path"),
+            PathBuf::from("BasicData/Game.dat")
+        );
+        for path in [
+            "",
+            "/etc/passwd",
+            "\\server\\share",
+            "C:/Windows/System32/config",
+            "C:relative",
+            "BasicData/../escape.dat",
+            "BasicData\\..\\escape.dat",
+            "BasicData//Game.dat",
+            "BasicData/\0/Game.dat",
+        ] {
+            assert!(
+                archive_entry_relative_path(path).is_err(),
+                "accepted unsafe archive entry {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_byte_totals_detect_overflow() {
+        let mut total = u64::MAX - 1;
+        assert!(accumulate_checked(&mut total, 1));
+        assert_eq!(total, u64::MAX);
+        assert!(!accumulate_checked(&mut total, 1));
+        assert_eq!(total, u64::MAX, "a failed add must not wrap the total");
+    }
+
+    #[test]
+    fn title_index_count_walks_sparse_event_ids() {
+        use wolf_format::commonevent::{CommonEvent, CommonEventData};
+        use wolf_vm::ProgramSet;
+
+        fn event(id: u32, title: &str) -> CommonEvent {
+            CommonEvent {
+                id,
+                raw_condition: 0,
+                condition_variable: 0,
+                condition_value: 0,
+                arg_num_count: 0,
+                arg_str_count: 0,
+                title: title.to_owned(),
+                commands: Vec::new(),
+                memo: String::new(),
+                arg_names: Vec::new(),
+                arg_special_spec: Vec::new(),
+                arg_string_pages: Vec::new(),
+                arg_value_pages: Vec::new(),
+                default_values: Vec::new(),
+                color: 0,
+                self_variable_names: Vec::new(),
+                return_name: String::new(),
+                return_value_id: 0,
+            }
+        }
+
+        let events = CommonEventData {
+            version_header: 0,
+            version: 0x8F,
+            events: vec![event(0, "zero"), event(7, "seven"), event(70_000, "high")],
+            footer: 0x8F,
+        };
+        let programs = ProgramSet::from_common_events(&events);
+        assert_eq!(count_titles_indexed(&programs, &events), 3);
     }
 }
 #[cfg(test)]

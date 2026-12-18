@@ -73,10 +73,7 @@ fn open_title() -> Option<Game> {
     let mut game = Game::new(root).expect("open WOLF data");
     game.auto_advance = true;
     game.auto_choice = false;
-    if let Err(err) = game.boot() {
-        eprintln!("skipping title-mouse tests: {err}");
-        return None;
-    }
+    game.boot().expect("boot title");
     for _ in 0..240 {
         game.frame();
         if game.choices.is_some() {

@@ -503,6 +503,29 @@ struct Placed {
     alpha: u8,
 }
 
+/// The CPU-side layout of the frame currently being prepared.
+///
+/// Kept separate from the GPU resources so the "empty list clears the previous
+/// frame" contract is testable without a device.
+#[derive(Default)]
+struct PreparedFrame {
+    /// Shaped buffers for the current frame, indexed by `placed`.
+    buffers: Vec<Buffer>,
+    /// Every area to draw this frame, in the order glyphon must emit it.
+    placed: Vec<Placed>,
+    /// Statistics from the last successful `prepare`.
+    stats: TextStats,
+}
+
+impl PreparedFrame {
+    /// Drop every shaped buffer, placement and statistic from the previous frame.
+    fn clear(&mut self) {
+        self.buffers.clear();
+        self.placed.clear();
+        self.stats = TextStats::default();
+    }
+}
+
 /// Owns the glyphon atlas + font system and draws `TextItem`s into a render pass.
 ///
 /// One instance per `super::Renderer`. The atlas and the shaped buffers live
@@ -523,12 +546,8 @@ pub struct TextRenderer {
     font_family: String,
     /// Logical canvas size the pass renders into.
     screen: [u32; 2],
-    /// Shaped buffers for the current frame, indexed by `placed`.
-    buffers: Vec<Buffer>,
-    /// Every area to draw this frame, in the order glyphon must emit it.
-    placed: Vec<Placed>,
-    /// Statistics from the last successful `prepare`.
-    stats: TextStats,
+    /// Everything `prepare` produced for the current frame.
+    frame: PreparedFrame,
 }
 
 impl TextRenderer {
@@ -572,9 +591,7 @@ impl TextRenderer {
             fallback_ids: Vec::new(),
             font_family: String::new(),
             screen,
-            buffers: Vec::new(),
-            placed: Vec::new(),
-            stats: TextStats::default(),
+            frame: PreparedFrame::default(),
         }
     }
 
@@ -599,9 +616,7 @@ impl TextRenderer {
         self.font_id = Some(id);
         self.fallback_ids = fallback_ids;
         self.font_family = family;
-        self.buffers.clear();
-        self.placed.clear();
-        self.stats = TextStats::default();
+        self.clear();
         Ok(())
     }
 
@@ -631,10 +646,17 @@ impl TextRenderer {
                 self.fallback_ids.push(id);
             }
         }
-        self.buffers.clear();
-        self.placed.clear();
-        self.stats = TextStats::default();
+        self.clear();
         Ok(())
+    }
+
+    /// Drop the prepared layout for the current frame and reset its statistics.
+    ///
+    /// After this call [`TextRenderer::render`] is a no-op until the next
+    /// [`TextRenderer::prepare`], so a frame with no text pictures cannot leave
+    /// the previous frame's glyphs on the canvas.
+    pub fn clear(&mut self) {
+        self.frame.clear();
     }
 
     /// Whether `set_font` has succeeded at least once.
@@ -663,7 +685,7 @@ impl TextRenderer {
         );
     }
 
-    /// Shape `text` into a fresh buffer and return its index in `Self::buffers`.
+    /// Shape `text` into a fresh buffer and return its index in `PreparedFrame::buffers`.
     ///
     /// The layout metrics, box, wrap and alignment are the caller's, so an
     /// outline buffer is shaped exactly like the body it decorates and therefore
@@ -693,8 +715,8 @@ impl TextRenderer {
             .color(Color::rgba(colour[0], colour[1], colour[2], alpha));
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(align.to_cosmic()));
         buffer.shape_until_scroll(&mut self.font_system, false);
-        self.buffers.push(buffer);
-        self.buffers.len() - 1
+        self.frame.buffers.push(buffer);
+        self.frame.buffers.len() - 1
     }
 
     /// Shape and upload every item, and remember them for `Self::render`.
@@ -711,9 +733,7 @@ impl TextRenderer {
         let font_id = self.font_id.ok_or(TextError::NoFont)?;
         let fallback_ids = self.fallback_ids.clone();
         let family = self.font_family.clone();
-        self.buffers.clear();
-        self.placed.clear();
-        self.stats = TextStats::default();
+        self.frame.clear();
 
         for item in items {
             let Some(bx) = layout_box(item.rect, self.screen) else {
@@ -786,19 +806,19 @@ impl TextRenderer {
                     Some(item.align.to_cosmic()),
                 );
                 buffer.shape_until_scroll(&mut self.font_system, false);
-                missing.retain(|ch| !self.stats.missing.contains(ch));
-                self.stats.missing.append(&mut missing);
-                self.stats.substituted += replaced;
+                missing.retain(|ch| !self.frame.stats.missing.contains(ch));
+                self.frame.stats.missing.append(&mut missing);
+                self.frame.stats.substituted += replaced;
                 shaped = Cow::Owned(rewritten);
             }
 
             for run in buffer.layout_runs() {
-                self.stats.lines += 1;
-                self.stats.glyphs += run.glyphs.len();
+                self.frame.stats.lines += 1;
+                self.frame.stats.glyphs += run.glyphs.len();
             }
-            self.stats.items += 1;
-            self.buffers.push(buffer);
-            let body = self.buffers.len() - 1;
+            self.frame.stats.items += 1;
+            self.frame.buffers.push(buffer);
+            let body = self.frame.buffers.len() - 1;
 
             // Outline: four copies of the *same* shaped text at ring offsets,
             // queued before the body. Reusing one buffer is what keeps this
@@ -822,7 +842,7 @@ impl TextRenderer {
                 let clip = expand_clip(bx.clip, pad, self.screen);
                 let w = f32::from(outline.width_px);
                 for (dx, dy) in [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w)] {
-                    self.placed.push(Placed {
+                    self.frame.placed.push(Placed {
                         buffer: index,
                         left: bx.left + dx,
                         top: bx.top + dy,
@@ -830,9 +850,9 @@ impl TextRenderer {
                         alpha,
                     });
                 }
-                self.stats.outlines += 4;
+                self.frame.stats.outlines += 4;
             }
-            self.placed.push(Placed {
+            self.frame.placed.push(Placed {
                 buffer: body,
                 left: bx.left,
                 top: bx.top,
@@ -841,8 +861,8 @@ impl TextRenderer {
             });
         }
 
-        if self.placed.is_empty() {
-            return Ok(self.stats.clone());
+        if self.frame.placed.is_empty() {
+            return Ok(self.frame.stats.clone());
         }
 
         // One area per placed entry, in push order. glyphon emits its glyph quads
@@ -850,10 +870,11 @@ impl TextRenderer {
         // outline entries were pushed first" is precisely what puts the outline
         // underneath the body instead of on top of it.
         let areas: Vec<TextArea<'_>> = self
+            .frame
             .placed
             .iter()
             .map(|placed| TextArea {
-                buffer: &self.buffers[placed.buffer],
+                buffer: &self.frame.buffers[placed.buffer],
                 left: placed.left,
                 top: placed.top,
                 scale: 1.0,
@@ -884,7 +905,7 @@ impl TextRenderer {
             )
             .map_err(|err| TextError::Prepare(format!("{err}")))?;
 
-        Ok(self.stats.clone())
+        Ok(self.frame.stats.clone())
     }
 
     /// Encode the prepared glyphs into an already-open render pass.
@@ -892,7 +913,7 @@ impl TextRenderer {
     /// Must share the pass with the sprite batch: whichever pass runs first owns
     /// the load/clear, and a second pass would clear the sprites away.
     pub fn render<'pass>(&'pass self, pass: &mut RenderPass<'pass>) -> Result<(), TextError> {
-        if self.placed.is_empty() {
+        if self.frame.placed.is_empty() {
             return Ok(());
         }
         self.glyphs
@@ -903,7 +924,7 @@ impl TextRenderer {
     /// Statistics from the last `Self::prepare`.
     #[must_use]
     pub const fn stats(&self) -> &TextStats {
-        &self.stats
+        &self.frame.stats
     }
 
     /// Release glyphs the atlas no longer needs.
@@ -920,6 +941,31 @@ impl TextRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `clear` must drop every shaped buffer, placement and statistic so `render`
+    /// has nothing left to replay.
+    #[test]
+    fn clearing_a_prepared_frame_drops_buffers_placements_and_stats() {
+        let mut frame = PreparedFrame::default();
+        frame.placed.push(Placed {
+            buffer: 0,
+            left: 1.0,
+            top: 2.0,
+            clip: [0, 0, 10, 10],
+            alpha: 255,
+        });
+        frame.stats.items = 1;
+        frame.stats.glyphs = 7;
+
+        frame.clear();
+
+        // `buffers` cannot be populated without a real font (cosmic-text's
+        // `Buffer::new` needs one), but the same `clear` empties it alongside the
+        // placements and stats.
+        assert!(frame.buffers.is_empty());
+        assert!(frame.placed.is_empty());
+        assert_eq!(frame.stats, TextStats::default());
+    }
 
     /// WOLF ships text pictures with a 1x1 rect (it computes its own box from the
     /// strings), so the only layout decision the renderer gets to make is "grow to
@@ -1160,6 +1206,28 @@ mod tests {
     }
 
     const BODY_RECT: [f32; 4] = [40.0, 40.0, 400.0, 200.0];
+
+    /// An empty text list must not replay the previous frame's placements: `present`
+    /// clears the text pass instead of calling `prepare` with an empty list.
+    #[test]
+    fn an_empty_text_list_clears_the_previous_frames_glyphs() {
+        let Some(mut renderer) = offscreen() else {
+            return;
+        };
+        renderer.draw_text(&[TextItem::new("M", BODY_RECT, 96.0)]);
+        renderer.present();
+        let with_text = renderer.capture_rgba().expect("offscreen capture");
+        assert!(lit(&with_text) > 100, "the text never drew");
+        assert_eq!(renderer.text_stats().items, 1);
+
+        renderer.draw_text(&[]);
+        assert!(renderer.text_items().is_empty());
+        assert_eq!(renderer.text_stats().items, 0);
+        renderer.present();
+        let cleared = renderer.capture_rgba().expect("offscreen capture");
+        assert_eq!(lit(&cleared), 0, "stale glyphs survived an empty text list");
+        assert_eq!(renderer.text_stats().items, 0);
+    }
 
     /// The whole point of the field: two items that differ only in `colour` must
     /// land on different pixels, and the coloured one must actually be red where

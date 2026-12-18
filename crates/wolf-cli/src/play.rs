@@ -177,7 +177,7 @@ pub fn run(
     game.apply_settings();
     crate::install_font_metrics(&mut game, root);
     if let Some(path) = translation {
-        match game.merge_translation_file(path) {
+        match merge_translation_catalog(&mut game, path) {
             Ok(entries) => println!("translation: {entries} entr(ies) from {}", path.display()),
             Err(err) => {
                 eprintln!("translation: {err}");
@@ -314,6 +314,12 @@ pub fn run(
         }
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Applies the explicit `--translation` catalog without dropping mod-level catalogs.
+fn merge_translation_catalog(game: &mut Game, path: &std::path::Path) -> Result<usize, String> {
+    game.merge_translation_file(path)
+        .map_err(|err| err.to_string())
 }
 
 struct App {
@@ -522,7 +528,7 @@ impl App {
         game.apply_settings();
         crate::install_font_metrics(&mut game, &root);
         if let Some(path) = &self.translation {
-            if let Err(err) = game.load_translation_file(path) {
+            if let Err(err) = merge_translation_catalog(&mut game, path) {
                 eprintln!("restart failed (translation): {err}");
                 return;
             }
@@ -1214,7 +1220,7 @@ mod tests {
     };
     use crate::hotkeys::HotkeyConfig;
     use winit::keyboard::{Key, NamedKey};
-    use wolf_game::Message;
+    use wolf_game::{Game, Message};
 
     /// manual01/F12_Reset: only F12 restarts; F10 stays the quit key and the ordinary
     /// gameplay keys must never trigger a reload.
@@ -1383,5 +1389,87 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(custom.is_restart(&Key::Named(NamedKey::F5)));
         assert!(!custom.is_restart(&Key::Named(NamedKey::F12)));
+    }
+
+    #[test]
+    fn restart_keeps_mod_translation_when_merging_the_explicit_catalog() {
+        let root = std::env::var_os("WOLF_DATA_ROOT")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .expect("crates/wolf-cli lives below the repository root")
+                    .join("work/Data")
+            });
+        if !root.join("BasicData/CommonEvent.dat").is_file() {
+            eprintln!("skipping restart translation test: no game data root");
+            return;
+        }
+
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("crates/wolf-cli lives below the repository root")
+            .join("target/test-scratch/play_restart_translation")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&scratch);
+        let mod_dir = scratch.join("mod");
+        std::fs::create_dir_all(&mod_dir).expect("create mod overlay");
+        std::fs::write(mod_dir.join("translations.tsv"), "mod-source\tmod-target\n")
+            .expect("write mod translation");
+        let explicit = scratch.join("explicit.tsv");
+        std::fs::write(&explicit, "explicit-source\texplicit-target\n")
+            .expect("write explicit translation");
+
+        let game = Game::with_overlays(&root, vec![mod_dir.clone()])
+            .expect("build a game with a mod translation");
+        assert_eq!(game.translation_len(), 1);
+        let mut app = super::App {
+            game,
+            root: root.clone(),
+            atlas: wolf_game::atlas::Atlas::new(),
+            sprites: Vec::new(),
+            texts: Vec::new(),
+            held: std::collections::HashSet::new(),
+            raw_held: Vec::new(),
+            mouse: [-1, -1],
+            mouse_buttons: 0,
+            window: None,
+            renderer: None,
+            uploaded_revision: 0,
+            frame_limit: Some(0),
+            next_frame: std::time::Instant::now(),
+            fps_frames: 0,
+            fps_since: std::time::Instant::now(),
+            fps: 0,
+            display: super::DisplayOptions::default(),
+            debug_overlay: false,
+            debug_vars: Vec::new(),
+            stats_overlay: false,
+            backlog: false,
+            backlog_scroll: 0,
+            translation: Some(explicit),
+            mods: vec![mod_dir],
+            hotkeys: HotkeyConfig::default(),
+        };
+
+        app.restart();
+
+        assert_eq!(
+            app.game.translation_len(),
+            2,
+            "restart must merge --translation over the mod catalog, not replace it"
+        );
+        assert_eq!(
+            app.game.translator().translate("mod-source"),
+            Some("mod-target")
+        );
+        assert_eq!(
+            app.game.translator().translate("explicit-source"),
+            Some("explicit-target")
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

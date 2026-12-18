@@ -52,13 +52,12 @@ struct SystemSaveGuard {
 impl SystemSaveGuard {
     fn install() -> Option<Self> {
         let path = data_root().join("Save").join("System.sav");
-        let original = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                eprintln!("skipping: cannot read {}: {err}", path.display());
-                return None;
-            }
-        };
+        if !path.is_file() {
+            eprintln!("skipping: missing {}", path.display());
+            return None;
+        }
+        let original =
+            std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         let sha = fnv(&original);
         let backup_dir = repo_root()
             .join("work")
@@ -266,10 +265,7 @@ fn restart_rebuilds_game_fresh_and_resets_vars_clock_and_playtime() {
     };
     // 基线：一次干净 boot（+1 帧，与 App::restart 末尾 self.step() 对齐）。
     let mut fresh = fresh;
-    if let Err(err) = fresh.boot() {
-        eprintln!("skipping: boot failed ({err})");
-        return;
-    }
+    fresh.boot().expect("boot title");
     fresh.frame();
     assert_eq!(fresh.stats.warnings, 0, "全新 boot 不应告警");
 

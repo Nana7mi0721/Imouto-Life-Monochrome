@@ -15,6 +15,19 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::AudioError;
 
+/// Maximum number of channels accepted from a decoded stream.
+pub const MAX_CHANNELS: u16 = 8;
+/// Lowest sample rate accepted from a decoded stream.
+pub const MIN_SAMPLE_RATE: u32 = 4_000;
+/// Highest sample rate accepted from a decoded stream.
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+/// Maximum decoded duration in seconds.
+pub const MAX_DURATION_SECS: f64 = 1_800.0;
+/// Maximum total decoded frames (one frame spans every channel).
+pub const MAX_FRAMES: u64 = 64 * 1024 * 1024;
+/// Maximum total interleaved samples retained in memory (64 Mi f32 = 256 MiB).
+pub const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+
 /// Decoded audio, always stored as interleaved `f32` samples.
 #[derive(Clone, Debug)]
 pub struct DecodedAudio {
@@ -65,13 +78,80 @@ impl DecodedAudio {
     /// available source channel.
     pub fn sample(&self, frame: usize, channel: usize) -> f32 {
         let ch = self.channels as usize;
-        if ch == 0 {
+        if ch == 0 || self.samples.is_empty() {
             return 0.0;
         }
-        let frame = frame.min(self.frames().saturating_sub(1));
+        let frames = self.samples.len() / ch;
+        if frames == 0 {
+            return 0.0;
+        }
+        let frame = frame.min(frames - 1);
         let src_ch = if ch == 1 { 0 } else { channel.min(ch - 1) };
         self.samples[frame * ch + src_ch]
     }
+}
+
+/// Validate a sample rate reported by the container or a decoded packet.
+fn validate_sample_rate(sample_rate: u32) -> Result<(), AudioError> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(AudioError::Limit(format!(
+            "sample rate {sample_rate} Hz is outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE} Hz"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a channel count reported by the container or a decoded packet.
+fn validate_channel_count(channels: usize) -> Result<(), AudioError> {
+    if channels == 0 || channels > usize::from(MAX_CHANNELS) {
+        return Err(AudioError::Limit(format!(
+            "channel count {channels} is outside 1..={MAX_CHANNELS}"
+        )));
+    }
+    Ok(())
+}
+
+/// Account for one decoded packet and enforce the decoding resource caps.
+///
+/// Pure so the limit paths are testable without building a multi-hundred-MiB
+/// media fixture. Returns the new cumulative frame count.
+fn check_decode_budget(
+    samples_so_far: usize,
+    frames_so_far: u64,
+    packet_samples: usize,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<u64, AudioError> {
+    if channels == 0 || !packet_samples.is_multiple_of(channels) {
+        return Err(AudioError::Limit(format!(
+            "decoded packet of {packet_samples} samples is not a whole number of \
+             {channels}-channel frames"
+        )));
+    }
+    let packet_frames = u64::try_from(packet_samples / channels)
+        .map_err(|_| AudioError::Limit("decoded frame count does not fit u64".into()))?;
+    let total_frames = frames_so_far
+        .checked_add(packet_frames)
+        .ok_or_else(|| AudioError::Limit("decoded frame count overflowed".into()))?;
+    let total_samples = samples_so_far
+        .checked_add(packet_samples)
+        .ok_or_else(|| AudioError::Limit("decoded sample count overflowed".into()))?;
+    if total_samples > MAX_SAMPLES {
+        return Err(AudioError::Limit(format!(
+            "decoded sample count {total_samples} exceeds the {MAX_SAMPLES}-sample cap"
+        )));
+    }
+    if total_frames > MAX_FRAMES {
+        return Err(AudioError::Limit(format!(
+            "decoded frame count {total_frames} exceeds the {MAX_FRAMES}-frame cap"
+        )));
+    }
+    if sample_rate != 0 && total_frames as f64 / f64::from(sample_rate) > MAX_DURATION_SECS {
+        return Err(AudioError::Limit(format!(
+            "decoded duration exceeds the {MAX_DURATION_SECS}-second cap"
+        )));
+    }
+    Ok(total_frames)
 }
 
 /// Decode an audio file from disk.
@@ -126,6 +206,13 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
     let mut scratch: Vec<f32> = Vec::new();
     let mut sample_rate = params.sample_rate.unwrap_or(0);
     let mut channels = params.channels.as_ref().map(|c| c.count()).unwrap_or(0);
+    if sample_rate != 0 {
+        validate_sample_rate(sample_rate)?;
+    }
+    if channels != 0 {
+        validate_channel_count(channels)?;
+    }
+    let mut frames_decoded: u64 = 0;
 
     loop {
         let packet = match format.next_packet() {
@@ -146,11 +233,22 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
                     continue;
                 }
                 let spec = buf.spec();
+                validate_sample_rate(spec.rate())?;
+                let packet_channels = spec.channels().count();
+                validate_channel_count(packet_channels)?;
                 if sample_rate == 0 {
                     sample_rate = spec.rate();
                 }
-                channels = spec.channels().count();
-                scratch.resize(buf.samples_interleaved(), 0.0);
+                channels = packet_channels;
+                let packet_samples = buf.samples_interleaved();
+                frames_decoded = check_decode_budget(
+                    samples.len(),
+                    frames_decoded,
+                    packet_samples,
+                    sample_rate,
+                    packet_channels,
+                )?;
+                scratch.resize(packet_samples, 0.0);
                 buf.copy_to_slice_interleaved(&mut scratch);
                 samples.extend_from_slice(&scratch);
             }
@@ -164,13 +262,15 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
         return Err(AudioError::Empty("no audio frames decoded".into()));
     }
 
-    let total_frames = samples.len() / channels;
+    let channels = u16::try_from(channels)
+        .map_err(|_| AudioError::Limit(format!("channel count {channels} does not fit u16")))?;
+    let total_frames = samples.len() / usize::from(channels);
     let (mut ls, mut le) = (None, None);
-    if let Some(start) = loop_start {
-        let start = start as usize;
+    if let Some(start) = loop_start.and_then(|value| usize::try_from(value).ok()) {
         if start < total_frames {
             let end = loop_length
-                .map(|len| start.saturating_add(len as usize))
+                .and_then(|len| usize::try_from(len).ok())
+                .map(|len| start.saturating_add(len))
                 .unwrap_or(total_frames)
                 .min(total_frames);
             if end > start {
@@ -182,7 +282,7 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
 
     Ok(DecodedAudio {
         sample_rate,
-        channels: channels as u16,
+        channels,
         samples,
         loop_start: ls,
         loop_end: le,
@@ -225,5 +325,103 @@ fn scan_tag(tag: &symphonia::core::meta::Tag, start: &mut Option<u64>, length: &
         "LOOPSTART" => *start = parsed,
         "LOOPLENGTH" => *length = parsed,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio(channels: u16, samples: Vec<f32>) -> DecodedAudio {
+        DecodedAudio {
+            sample_rate: 48_000,
+            channels,
+            samples,
+            loop_start: None,
+            loop_end: None,
+        }
+    }
+
+    #[test]
+    fn sample_returns_zero_for_empty_or_partial_buffers() {
+        let empty = audio(2, Vec::new());
+        assert_eq!(empty.sample(0, 0), 0.0);
+        assert_eq!(empty.sample(42, 7), 0.0);
+        assert_eq!(audio(0, vec![1.0]).sample(0, 0), 0.0);
+
+        // channels > 0 but fewer samples than one frame: frames() == 0, so every
+        // read is zero instead of an out-of-bounds panic.
+        let partial = audio(2, vec![0.5]);
+        assert_eq!(partial.frames(), 0);
+        assert_eq!(partial.sample(0, 0), 0.0);
+        assert_eq!(partial.sample(3, 1), 0.0);
+    }
+
+    #[test]
+    fn sample_clamps_frame_and_channel_to_the_valid_range() {
+        let source = audio(2, vec![0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(source.sample(0, 0), 0.1);
+        assert_eq!(source.sample(1, 1), 0.4);
+        assert_eq!(source.sample(99, 0), 0.3);
+        assert_eq!(source.sample(0, 99), 0.2);
+    }
+
+    #[test]
+    fn stream_format_limits_are_enforced() {
+        assert!(validate_sample_rate(MIN_SAMPLE_RATE).is_ok());
+        assert!(validate_sample_rate(MAX_SAMPLE_RATE).is_ok());
+        assert!(matches!(
+            validate_sample_rate(MIN_SAMPLE_RATE - 1),
+            Err(AudioError::Limit(_))
+        ));
+        assert!(matches!(
+            validate_sample_rate(MAX_SAMPLE_RATE + 1),
+            Err(AudioError::Limit(_))
+        ));
+
+        assert!(validate_channel_count(1).is_ok());
+        assert!(validate_channel_count(usize::from(MAX_CHANNELS)).is_ok());
+        assert!(matches!(
+            validate_channel_count(0),
+            Err(AudioError::Limit(_))
+        ));
+        assert!(matches!(
+            validate_channel_count(usize::from(MAX_CHANNELS) + 1),
+            Err(AudioError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn decode_budget_accepts_normal_packets_and_rejects_every_cap() {
+        assert_eq!(
+            check_decode_budget(0, 0, 960, 48_000, 2).unwrap(),
+            480,
+            "960 interleaved stereo samples are 480 frames"
+        );
+
+        assert!(matches!(
+            check_decode_budget(MAX_SAMPLES - 1, 0, 2, 48_000, 1),
+            Err(AudioError::Limit(_))
+        ));
+        assert!(matches!(
+            check_decode_budget(0, MAX_FRAMES, 1, 48_000, 1),
+            Err(AudioError::Limit(_))
+        ));
+        // 1,800 s at 4 kHz is exactly at the cap; one extra frame trips it.
+        let cap_frames = (MAX_DURATION_SECS * f64::from(MIN_SAMPLE_RATE)) as usize;
+        assert!(check_decode_budget(0, 0, cap_frames, MIN_SAMPLE_RATE, 1).is_ok());
+        assert!(matches!(
+            check_decode_budget(0, 0, cap_frames + 1, MIN_SAMPLE_RATE, 1),
+            Err(AudioError::Limit(_))
+        ));
+
+        assert!(matches!(
+            check_decode_budget(usize::MAX - 1, 0, 4, 48_000, 1),
+            Err(AudioError::Limit(_))
+        ));
+        assert!(matches!(
+            check_decode_budget(0, 0, 3, 48_000, 2),
+            Err(AudioError::Limit(_))
+        ));
     }
 }

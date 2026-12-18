@@ -32,7 +32,7 @@
 //! reject the game's own data, so orphans are counted in [PrecompileStats] and
 //! execution treats them as no-ops.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use wolf_format::command::{Command, Slot};
@@ -464,8 +464,10 @@ impl Program {
 /// Every common event, precompiled and indexed the way the call opcodes need.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramSet {
-    /// Indexed by event id; `None` for ids the file skips.
-    events: Vec<Option<Arc<Program>>>,
+    /// Event id -> program. Sparse because a corrupt or hand-edited
+    /// `CommonEvent.dat` may use any `u32` id; a dense vector indexed by id
+    /// would allocate up to 4 billion slots for `u32::MAX`.
+    events: BTreeMap<u32, Arc<Program>>,
     /// Event title -> id, for `300 CallByName`.
     by_name: HashMap<String, u32>,
     /// Title with a leading `[..]` tag stripped -> id. WOLF event titles carry a
@@ -479,7 +481,7 @@ impl ProgramSet {
     /// Precompile every event in a `CommonEvent.dat`.
     #[must_use]
     pub fn from_common_events(data: &CommonEventData) -> Self {
-        let mut events: Vec<Option<Arc<Program>>> = Vec::new();
+        let mut events: BTreeMap<u32, Arc<Program>> = BTreeMap::new();
         let mut stats = PrecompileStats::default();
         let mut by_name = HashMap::new();
         let mut by_name_plain = HashMap::new();
@@ -490,11 +492,7 @@ impl ProgramSet {
             let id = program.id;
             by_name.insert(program.title.clone(), id);
             by_name_plain.insert(strip_tag(&program.title).to_owned(), id);
-            let index = id as usize;
-            if events.len() <= index {
-                events.resize_with(index + 1, || None);
-            }
-            events[index] = Some(program);
+            events.insert(id, program);
         }
 
         Self {
@@ -508,19 +506,19 @@ impl ProgramSet {
     /// Fetch a precompiled event by id.
     #[must_use]
     pub fn event(&self, id: u32) -> Option<&Arc<Program>> {
-        self.events.get(id as usize).and_then(Option::as_ref)
+        self.events.get(&id)
     }
 
     /// Number of populated ids (not the highest id + 1).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.iter().filter(|e| e.is_some()).count()
+        self.events.len()
     }
 
     /// True when no event was loaded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.events.iter().all(Option::is_none)
+        self.events.is_empty()
     }
 
     /// Resolve a `300 CallByName` target.
@@ -805,6 +803,22 @@ mod tests {
     fn tag_stripping_matches_both_title_forms() {
         assert_eq!(strip_tag("[共] テスト"), "テスト");
         assert_eq!(strip_tag("plain"), "plain");
+    }
+
+    #[test]
+    fn u32_max_event_id_does_not_allocate_a_dense_table() {
+        let data = CommonEventData {
+            version_header: 0x55,
+            version: 0xC9,
+            events: vec![fake_event(u32::MAX, "max id", vec![cmd(180, &[1], &[])])],
+            footer: 0x90,
+        };
+        let programs = ProgramSet::from_common_events(&data);
+        assert_eq!(programs.len(), 1);
+        assert!(!programs.is_empty());
+        assert!(programs.event(u32::MAX).is_some());
+        assert!(programs.event(0).is_none());
+        assert_eq!(programs.id_by_name("max id"), Some(u32::MAX));
     }
 
     fn fake_event(

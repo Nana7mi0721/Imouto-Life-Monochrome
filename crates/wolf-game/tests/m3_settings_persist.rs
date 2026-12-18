@@ -128,13 +128,12 @@ struct SystemSaveGuard {
 impl SystemSaveGuard {
     fn install() -> Option<Self> {
         let path = data_root().join("Save").join("System.sav");
-        let original = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                eprintln!("skipping: cannot read {}: {err}", path.display());
-                return None;
-            }
-        };
+        if !path.is_file() {
+            eprintln!("skipping: missing {}", path.display());
+            return None;
+        }
+        let original =
+            std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         let sha = fnv(&original);
         let backup_dir = repo_root()
             .join("work")

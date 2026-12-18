@@ -1,4 +1,4 @@
-//! Software mixer: 1 looping BGM voice + any number of concurrent SE voices.
+//! Software mixer: 1 looping BGM voice + up to [`MAX_SE_VOICES`] concurrent SE voices.
 //!
 //! The mixer is completely independent of any audio device. `render(frames)` produces the next
 //! chunk of interleaved f32 output, so it can be unit-tested offline and also drives the cpal
@@ -14,6 +14,8 @@
 //! * a fading BGM ramps monotonically to silence and is then dropped;
 //! * once a voice reports `done` inside a render chunk it contributes silence for the rest of
 //!   that chunk (a finished one-shot SE must not hold its last sample as a DC tail);
+//! * the BGM master volume multiplies only the BGM bus; the BGS ambience bus has its own
+//!   per-voice gain and is never muted by the BGM master;
 //! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
 
 use std::sync::Arc;
@@ -23,6 +25,13 @@ use crate::decode::DecodedAudio;
 /// The rate at which WOLF RPG Editor advances game frames. Used to translate `SoundCmd.frames`
 /// (a fade length in game frames) into output samples.
 pub const GAME_FPS: f32 = 60.0;
+
+/// Maximum number of concurrent SE voices.
+///
+/// When the bus is full, the oldest voice is dropped to make room for the new
+/// one: a script that fires dozens of one-frame UI sounds must not grow the mix
+/// without bound, and dropping a tail is less audible than rejecting a new cue.
+pub const MAX_SE_VOICES: usize = 32;
 
 /// Translate a length in game frames (60 fps) to output frames at `out_rate` Hz.
 ///
@@ -142,29 +151,38 @@ impl Voice {
         }
 
         if self.looping {
-            match (self.audio.loop_start, self.audio.loop_end) {
-                (Some(start), Some(end)) if end > start => {
-                    let start = start as f64;
-                    let end = (end as f64).min(total);
-                    if end > start {
-                        while self.pos >= end {
-                            self.pos -= end - start;
-                        }
-                    } else if self.pos >= total {
-                        self.pos -= total;
-                    }
-                }
-                _ => {
-                    while self.pos >= total {
-                        self.pos -= total;
-                    }
-                }
-            }
+            self.pos =
+                wrap_loop_position(self.pos, self.audio.loop_start, self.audio.loop_end, total);
             true
         } else {
             self.pos < total
         }
     }
+}
+
+/// Wrap a playback cursor into the active loop region, or the whole track.
+///
+/// Euclidean remainder keeps the wrap O(1) even when one resampling step is
+/// larger than the loop, and it maps a negative or non-finite cursor back into
+/// `[0, total)` instead of relying on a potentially huge `while` loop.
+fn wrap_loop_position(pos: f64, loop_start: Option<u64>, loop_end: Option<u64>, total: f64) -> f64 {
+    if total <= 0.0 || !pos.is_finite() {
+        return 0.0;
+    }
+    if let (Some(start), Some(end)) = (loop_start, loop_end) {
+        let start = start as f64;
+        let end = (end as f64).min(total);
+        if end > start {
+            if pos >= end {
+                return start + (pos - start).rem_euclid(end - start);
+            }
+            return pos.max(0.0);
+        }
+    }
+    if pos >= total {
+        return pos.rem_euclid(total);
+    }
+    pos.max(0.0)
 }
 
 /// Software mixer. Output is always interleaved f32.
@@ -237,11 +255,15 @@ impl Mixer {
     ///
     /// `delay_frames` is the `SoundCmd.frames` start delay in game frames (60 fps); 0 starts
     /// immediately (the historical behaviour). The source cursor is not advanced while the
-    /// voice is still delayed, so no audio is skipped.
+    /// voice is still delayed, so no audio is skipped. At [`MAX_SE_VOICES`] concurrent
+    /// voices the oldest one is dropped to make room for this one.
     pub fn play_se_delayed(&mut self, audio: DecodedAudio, volume: f32, delay_frames: u32) {
         let mut voice = Voice::new(audio, false, volume);
         if delay_frames > 0 {
             voice.delay_left = game_frames_to_output(delay_frames, self.out_rate);
+        }
+        if self.ses.len() >= MAX_SE_VOICES {
+            self.ses.remove(0);
         }
         self.ses.push(voice);
     }
@@ -312,6 +334,18 @@ impl Mixer {
         self.bgm_volume = volume.clamp(0.0, 1.0);
     }
 
+    /// Update the gain of the currently playing BGM voice without restarting it.
+    ///
+    /// This is the per-track volume carried by a `SoundCmd`; it is independent of the
+    /// master BGM gain set by [`Mixer::set_bgm_volume`]. Repeating a command for the
+    /// track that is already playing must use this instead of the master gain, or a
+    /// second repeat would attenuate the track twice.
+    pub fn set_bgm_voice_volume(&mut self, volume: f32) {
+        if let Some(voice) = self.bgm.as_mut() {
+            voice.volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
     /// Update the gain of the currently playing BGS voice without restarting it.
     pub fn set_bgs_voice_volume(&mut self, volume: f32) {
         if let Some(voice) = self.bgs.as_mut() {
@@ -343,103 +377,110 @@ impl Mixer {
         self.ses.len()
     }
 
+    /// Render the next frames of interleaved output into `out` without allocating.
+    ///
+    /// `out.len()` is treated as `frames * out_channels`; a trailing partial frame is
+    /// zeroed. The buffer is overwritten, not mixed into. Mixed samples are clamped to
+    /// [-1.0, 1.0].
+    pub fn render_into(&mut self, out: &mut [f32]) {
+        let ch = self.out_channels as usize;
+        let frames = out.len() / ch;
+        let out_rate = self.out_rate;
+        let bgm_volume = self.bgm_volume;
+        let se_volume = self.se_volume;
+
+        for frame in out[..frames * ch].chunks_exact_mut(ch) {
+            frame.fill(0.0);
+            if let Some(voice) = self.bgm.as_mut() {
+                mix_voice(voice, bgm_volume, frame, out_rate);
+            }
+            if let Some(voice) = self.bgs.as_mut() {
+                // BGS is its own ambience bus: the BGM master gain must not mute it.
+                mix_voice(voice, 1.0, frame, out_rate);
+            }
+            for voice in self.ses.iter_mut() {
+                mix_voice(voice, se_volume, frame, out_rate);
+            }
+            for sample in frame.iter_mut() {
+                *sample = sample.clamp(-1.0, 1.0);
+            }
+        }
+        for sample in out[frames * ch..].iter_mut() {
+            *sample = 0.0;
+        }
+
+        if self.bgm.as_ref().is_some_and(|voice| voice.done) {
+            self.bgm = None;
+        }
+        if self.bgs.as_ref().is_some_and(|voice| voice.done) {
+            self.bgs = None;
+        }
+        self.ses.retain(|voice| !voice.done);
+    }
+
     /// Render the next `frames` frames of interleaved output. Length is exactly
     /// `frames * out_channels`. Mixed samples are clamped to [-1.0, 1.0].
     pub fn render(&mut self, frames: usize) -> Vec<f32> {
         let ch = self.out_channels as usize;
         let mut out = vec![0.0f32; frames * ch];
-        let out_rate = self.out_rate;
-        let bgm_volume = self.bgm_volume;
-        let se_volume = self.se_volume;
-
-        for f in 0..frames {
-            let base = f * ch;
-
-            if let Some(voice) = self.bgm.as_mut() {
-                if !voice.done {
-                    let fade_gain = match voice.fade.as_mut() {
-                        Some(fade) => fade.next_gain(),
-                        None => 1.0,
-                    };
-                    let mut fade_in_gain = 1.0f32;
-                    if let Some(fade_in) = voice.fade_in.as_mut() {
-                        fade_in_gain = fade_in.next_gain();
-                    }
-                    if voice.fade_in.as_ref().is_some_and(|fade| fade.is_done()) {
-                        voice.fade_in = None;
-                    }
-                    let gain = voice.volume * bgm_volume * fade_gain * fade_in_gain;
-                    for c in 0..ch {
-                        out[base + c] += voice.sample(c) * gain;
-                    }
-                    if !voice.advance(out_rate) {
-                        voice.done = true;
-                    }
-                    if voice.fade.as_ref().is_some_and(|fade| fade.is_done()) {
-                        voice.done = true;
-                    }
-                }
-            }
-
-            if let Some(voice) = self.bgs.as_mut() {
-                if !voice.done {
-                    let fade_gain = match voice.fade.as_mut() {
-                        Some(fade) => fade.next_gain(),
-                        None => 1.0,
-                    };
-                    let mut fade_in_gain = 1.0f32;
-                    if let Some(fade_in) = voice.fade_in.as_mut() {
-                        fade_in_gain = fade_in.next_gain();
-                    }
-                    if voice.fade_in.as_ref().is_some_and(|fade| fade.is_done()) {
-                        voice.fade_in = None;
-                    }
-                    let gain = voice.volume * bgm_volume * fade_gain * fade_in_gain;
-                    for c in 0..ch {
-                        out[base + c] += voice.sample(c) * gain;
-                    }
-                    if !voice.advance(out_rate) {
-                        voice.done = true;
-                    }
-                    if voice.fade.as_ref().is_some_and(|fade| fade.is_done()) {
-                        voice.done = true;
-                    }
-                }
-            }
-
-            for voice in self.ses.iter_mut() {
-                // A voice that ended earlier in this chunk must not hold its clamped last
-                // sample for the rest of the buffer: that would emit a DC tail (up to a
-                // whole callback) after a one-shot SE has finished.
-                if voice.done {
-                    continue;
-                }
-                // A delayed SE stays silent and does not move its source cursor.
-                if voice.delay_left > 0 {
-                    voice.delay_left -= 1;
-                    continue;
-                }
-                let gain = voice.volume * se_volume;
-                for c in 0..ch {
-                    out[base + c] += voice.sample(c) * gain;
-                }
-                if !voice.advance(out_rate) {
-                    voice.done = true;
-                }
-            }
-
-            for c in 0..ch {
-                out[base + c] = out[base + c].clamp(-1.0, 1.0);
-            }
-        }
-
-        if self.bgm.as_ref().is_some_and(|v| v.done) {
-            self.bgm = None;
-        }
-        if self.bgs.as_ref().is_some_and(|v| v.done) {
-            self.bgs = None;
-        }
-        self.ses.retain(|v| !v.done);
+        self.render_into(&mut out);
         out
+    }
+}
+
+/// Mix one voice into one interleaved output frame.
+fn mix_voice(voice: &mut Voice, master: f32, frame: &mut [f32], out_rate: u32) {
+    // A voice that ended earlier in this chunk must not hold its clamped last
+    // sample for the rest of the buffer: that would emit a DC tail (up to a whole
+    // callback) after a one-shot SE has finished.
+    if voice.done {
+        return;
+    }
+    // A delayed SE stays silent and does not move its source cursor.
+    if voice.delay_left > 0 {
+        voice.delay_left -= 1;
+        return;
+    }
+    let fade_gain = match voice.fade.as_mut() {
+        Some(fade) => fade.next_gain(),
+        None => 1.0,
+    };
+    let mut fade_in_gain = 1.0f32;
+    if let Some(fade_in) = voice.fade_in.as_mut() {
+        fade_in_gain = fade_in.next_gain();
+    }
+    if voice.fade_in.as_ref().is_some_and(|fade| fade.is_done()) {
+        voice.fade_in = None;
+    }
+    let gain = voice.volume * master * fade_gain * fade_in_gain;
+    for (channel, sample) in frame.iter_mut().enumerate() {
+        *sample += voice.sample(channel) * gain;
+    }
+    if !voice.advance(out_rate) {
+        voice.done = true;
+    }
+    if voice.fade.as_ref().is_some_and(|fade| fade.is_done()) {
+        voice.done = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_loop_position_handles_negative_and_non_finite_cursors() {
+        assert_eq!(wrap_loop_position(-1.0, None, None, 4.0), 0.0);
+        assert_eq!(wrap_loop_position(-5.0, Some(1), Some(3), 4.0), 0.0);
+        assert_eq!(wrap_loop_position(f64::NAN, None, None, 4.0), 0.0);
+        assert_eq!(wrap_loop_position(f64::INFINITY, None, None, 4.0), 0.0);
+    }
+
+    #[test]
+    fn wrap_loop_position_uses_euclidean_remainder() {
+        assert_eq!(wrap_loop_position(4.0, None, None, 4.0), 0.0);
+        assert_eq!(wrap_loop_position(9.0, None, None, 4.0), 1.0);
+        assert_eq!(wrap_loop_position(5.0, Some(1), Some(3), 4.0), 1.0);
+        assert_eq!(wrap_loop_position(2.5, Some(1), Some(3), 4.0), 2.5);
     }
 }

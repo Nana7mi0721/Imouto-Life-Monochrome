@@ -208,10 +208,8 @@ fn a_left_click_advances_the_message_window() {
     let Some(mut game) = open_game() else { return };
     game.auto_advance = false;
     game.auto_choice = false;
-    if let Err(err) = game.start_map_event_by_name("SampleMapA", 0) {
-        eprintln!("skipping: cannot start the opening: {err}");
-        return;
-    }
+    game.start_map_event_by_name("SampleMapA", 0)
+        .expect("start the opening");
 
     // Walk the opening until the first 101 parks on its message wait.
     let mut shown = 0u64;

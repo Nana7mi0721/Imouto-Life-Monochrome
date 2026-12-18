@@ -265,7 +265,7 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
     // the save-thumbnail path). They were never loaded, so a saved name reverted to
     // whatever the live variable happened to hold.
     for (index, body) in save.part3.mds1.iter().enumerate() {
-        let (text, _bad) = wolf_format::gbk::decode(strip_nul(body));
+        let text = decode_save_text(strip_nul(body));
         game.vm.vars.set_str(index, &text);
     }
     loaded.normal_strings = save.part3.mds1.len();
@@ -288,7 +288,7 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
         }
         for slot in 0..wolf_vm::vars::EVENT_SELF_STRINGS {
             if let Some(body) = save.part3.self_string_bytes(event, slot) {
-                let (text, _bad) = wolf_format::gbk::decode(strip_nul(body));
+                let text = decode_save_text(strip_nul(body));
                 bank.set_str(slot, &text);
             }
         }
@@ -325,7 +325,7 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
     // first frame after a load already has the right track (and so a script that only
     // tweaks the volume keeps playing instead of restarting silence).
     game.current_bgm = save.part2.bgm.as_ref().and_then(|bgm| {
-        let (path, _bad) = wolf_format::gbk::decode(strip_nul(&bgm.path1));
+        let path = decode_save_text(strip_nul(&bgm.path1));
         if path.is_empty() {
             None
         } else {
@@ -380,9 +380,9 @@ pub fn picture_from_record(record: &SavePart5_1) -> Option<Picture> {
     let number = record.var1 as i32;
     let name = {
         // File / window names are ASCII paths in every shipped save, but the Chinese
-        // fan translation stores display strings in GBK, so decode defensively.
-        let (decoded, _bad) = wolf_format::gbk::decode(strip_nul(&record.md1));
-        decoded
+        // fan translation stores display strings in GBK, so decode defensively with
+        // the same CP932/GBK detector every other data string uses.
+        decode_save_text(strip_nul(&record.md1))
     };
     let mut picture = Picture::new(number);
 
@@ -550,7 +550,8 @@ pub fn part5_from_screen(screen: &Screen) -> SavePart5 {
 /// The inverse of [`decode_picture_text`] for the escapes the retail saves use:
 /// `\E` (outline), `\f[n]` (font size) and `\c[n]` (palette index). Other escapes are
 /// left literal, which is harmless: the save is a snapshot of already-expanded text.
-/// Plain text is written as GBK, matching how the Chinese fan translation stores it.
+/// Plain text goes through [`encode_save_text`], so it lands in a legacy encoding the
+/// decoder reads back as the same text.
 #[must_use]
 pub fn encode_picture_text(text: &str) -> Vec<u8> {
     let chars: Vec<char> = text.chars().collect();
@@ -561,8 +562,7 @@ pub fn encode_picture_text(text: &str) -> Vec<u8> {
         if chars[index] == '\\' {
             if let Some((consumed, bytes)) = encode_escape(&chars[index..]) {
                 if !pending.is_empty() {
-                    // The Chinese fan translation stores display strings in GBK.
-                    out.extend_from_slice(&wolf_format::gbk::encode(&pending));
+                    out.extend_from_slice(&encode_save_text(&pending));
                     pending.clear();
                 }
                 out.extend_from_slice(&bytes);
@@ -574,10 +574,45 @@ pub fn encode_picture_text(text: &str) -> Vec<u8> {
         index += 1;
     }
     if !pending.is_empty() {
-        out.extend_from_slice(&wolf_format::gbk::encode(&pending));
+        out.extend_from_slice(&encode_save_text(&pending));
     }
     out.push(0);
     out
+}
+
+/// Decodes one save text field (normal string, self string, BGM path, picture text).
+///
+/// A save mixes code pages: the original template text is CP932 while the Chinese fan
+/// translation and anything the player typed is GBK (and a newer build may have written
+/// UTF-8). [`wolf_format::bytes::decode_wolf_str`] is the same detector the `.dat`
+/// loaders use, so a loaded value always matches what
+/// [`encode_save_text`] must reproduce on the next save.
+#[must_use]
+pub(crate) fn decode_save_text(raw: &[u8]) -> String {
+    wolf_format::bytes::decode_wolf_str(raw)
+}
+
+/// Encodes text that is written back into a save field.
+///
+/// GBK is the fan translation's display code page, so it is tried first. The candidate
+/// is only accepted when it decodes back to the exact same string through both
+/// [`wolf_format::gbk::decode`] and [`decode_save_text`]: the GBK encoder turns
+/// unmappable characters into `?`, and a few GBK pairs are also valid UTF-8, which the
+/// detector would read as the wrong text. Everything else falls back to UTF-8, which
+/// the decoder tries strictly first. Unedited CP932/GBK bytes are never re-encoded at
+/// all -- the callers keep the original body while the text still matches (see
+/// `Game::save_to` and [`encode_picture_text`]).
+#[must_use]
+pub(crate) fn encode_save_text(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    let gbk = wolf_format::gbk::encode(text);
+    let (decoded, bad) = wolf_format::gbk::decode(&gbk);
+    if !bad && decoded == text && decode_save_text(&gbk) == text {
+        return gbk;
+    }
+    text.as_bytes().to_vec()
 }
 
 fn encode_escape(chars: &[char]) -> Option<(usize, Vec<u8>)> {
@@ -598,7 +633,7 @@ fn encode_escape(chars: &[char]) -> Option<(usize, Vec<u8>)> {
         let code = if kind == 'c' && value == 0 {
             0x0f
         } else {
-            value + 14
+            value.saturating_add(14)
         };
         if !(1..=255).contains(&code) {
             return None;
@@ -615,7 +650,9 @@ fn encode_escape(chars: &[char]) -> Option<(usize, Vec<u8>)> {
 
 /// Decodes the picture-string byte stream stored in \`SavePart5_1::md1\`.
 ///
-/// The stream is GBK text interleaved with \`0x01 <total_len> <payload>\` escapes.
+/// The stream is legacy display text (CP932 template text or GBK fan-translation
+/// text, detected the same way as every other data string) interleaved with
+/// \`0x01 <total_len> <payload>\` escapes.
 /// The four escapes that occur in the retail saves decode as:
 ///
 /// * \`01 02 05\` - \`\E\` (outline on).
@@ -632,15 +669,14 @@ pub fn decode_picture_text(bytes: &[u8]) -> String {
             break;
         }
         if byte != 1 {
-            // The Chinese fan translation stores display strings in GBK, so gather
-            // the whole text run up to the next 0x01 escape / 0x00 terminator and
-            // decode it as GBK. GBK trailing bytes never fall in 0x00..=0x01, so the
-            // delimiters are unambiguous.
+            // Gather the whole text run up to the next 0x01 escape / 0x00 terminator
+            // and decode it like every other save string. Neither a GBK nor a CP932
+            // trailing byte can be 0x00 or 0x01, so the delimiters are unambiguous.
             let start = i;
             while i < bytes.len() && bytes[i] != 0 && bytes[i] != 1 {
                 i += 1;
             }
-            let (text, _bad) = wolf_format::gbk::decode(&bytes[start..i]);
+            let text = decode_save_text(&bytes[start..i]);
             out.push_str(&text);
             continue;
         }
@@ -971,6 +1007,80 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chars = text.chars();
+        while let (Some(high), Some(low)) = (chars.next(), chars.next()) {
+            let high = high.to_digit(16).expect("hex digit");
+            let low = low.to_digit(16).expect("hex digit");
+            out.push((high * 16 + low) as u8);
+        }
+        out
+    }
+
+    /// `[ｽﾃｰﾀｽ]レベル` in CP932 and `没有数据` in GBK: the two legacy code pages a
+    /// save mixes (see wolf-format/tests/wolf_str_decode.rs).
+    const CP932_SAMPLE: &str = "5bbdc3b0c0bd5d838c8378838b";
+    const GBK_SAMPLE: &str = "c3bbd3d0cafdbedd";
+
+    #[test]
+    fn save_text_fields_round_trip_through_the_legacy_encoder() {
+        let cp932 = hex(CP932_SAMPLE);
+        let gbk = hex(GBK_SAMPLE);
+        assert_eq!(decode_save_text(&cp932), "[ｽﾃｰﾀｽ]レベル");
+        assert_eq!(decode_save_text(&gbk), "没有数据");
+        for text in [
+            "[ｽﾃｰﾀｽ]レベル",
+            "没有数据",
+            "测试名",
+            "ヒーローさん",
+            "BGM/asa_otozure.ogg",
+            "mixed 汉字 and kana かな",
+        ] {
+            let encoded = encode_save_text(text);
+            assert_eq!(
+                decode_save_text(&encoded),
+                text,
+                "encoded bytes for {text:?} must decode back to the same text"
+            );
+        }
+        assert_eq!(encode_save_text("plain ascii"), b"plain ascii".to_vec());
+    }
+
+    #[test]
+    fn a_cp932_or_gbk_text_picture_survives_decode_and_re_encode() {
+        let mut cp932_stream = vec![0x01, 0x05, 0x03, 0x0e, 0x26, 0x01];
+        cp932_stream.extend_from_slice(&hex(CP932_SAMPLE));
+        cp932_stream.push(0);
+        assert_eq!(decode_picture_text(&cp932_stream), "\\f[24][ｽﾃｰﾀｽ]レベル");
+
+        let mut gbk_stream = vec![0x01, 0x05, 0x03, 0x0e, 0x26, 0x01];
+        gbk_stream.extend_from_slice(&hex(GBK_SAMPLE));
+        gbk_stream.push(0);
+        assert_eq!(decode_picture_text(&gbk_stream), "\\f[24]没有数据");
+
+        for text in ["\\f[24][ｽﾃｰﾀｽ]レベル", "\\f[24]没有数据", "\\E\\c[9]测试名"]
+        {
+            let encoded = encode_picture_text(text);
+            assert_eq!(
+                decode_picture_text(&encoded),
+                text,
+                "a decoded text picture must re-encode to the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflowing_escape_value_is_rejected_not_a_panic() {
+        let huge: Vec<char> = "\\f[99999999999999999999]".chars().collect();
+        assert!(encode_escape(&huge).is_none());
+        let max: Vec<char> = "\\c[2147483647]".chars().collect();
+        assert!(encode_escape(&max).is_none());
+        // The text encoder leaves the unusable escape literal instead of panicking.
+        let encoded = encode_picture_text("\\f[2147483647]x");
+        assert_eq!(decode_picture_text(&encoded), "\\f[2147483647]x");
     }
 
     #[test]

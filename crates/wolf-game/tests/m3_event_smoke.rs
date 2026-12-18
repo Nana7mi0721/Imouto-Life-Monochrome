@@ -219,11 +219,22 @@ fn control(frames: u32) -> Result<(u64, BTreeMap<String, u64>), String> {
 
 #[test]
 fn smoke_events() {
+    let root = data_root();
+    let save = root.join("Save").join("SaveData01.sav");
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping m3_event_smoke: missing WOLF data or save under {}",
+            root.display()
+        );
+        return;
+    }
     let ids = selected_ids();
     let frames = frame_budget();
     let mut rows: Vec<(u32, Result<EventReport, String>)> = Vec::new();
     let mut context_rows: Vec<u32> = Vec::new();
-    let mut skipped = None;
     for id in ids {
         if CONTEXT_DEPENDENT.iter().any(|(ctx, _)| *ctx == id) {
             println!("EVT {id:>3} CONTEXT-DEPENDENT (not run)");
@@ -232,19 +243,8 @@ fn smoke_events() {
         }
         match run_one(id, frames) {
             Ok(report) => rows.push((id, Ok(report))),
-            Err(err) => {
-                // A missing data root / save only manifests on the first attempt; skip all.
-                if rows.is_empty() {
-                    skipped = Some(err);
-                    break;
-                }
-                rows.push((id, Err(err)));
-            }
+            Err(err) => rows.push((id, Err(err))),
         }
-    }
-    if let Some(reason) = skipped {
-        eprintln!("skipping m3_event_smoke: {reason}");
-        return;
     }
 
     match control(frames) {

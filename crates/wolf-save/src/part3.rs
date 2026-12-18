@@ -588,7 +588,9 @@ impl SavePart3 {
         if index >= span.len() {
             return None;
         }
-        Some(self.row_words[span.start + index] as i32)
+        self.row_words
+            .get(span.start.checked_add(index)?)
+            .map(|word| *word as i32)
     }
 
     /// Overwrite normal variable 2000000 + index; false when out of range.
@@ -599,7 +601,13 @@ impl SavePart3 {
         if index >= span.len() {
             return false;
         }
-        self.row_words[span.start + index] = value as u32;
+        let Some(offset) = span.start.checked_add(index) else {
+            return false;
+        };
+        let Some(word) = self.row_words.get_mut(offset) else {
+            return false;
+        };
+        *word = value as u32;
         true
     }
 
@@ -615,7 +623,9 @@ impl SavePart3 {
         if slot >= span.len() {
             return None;
         }
-        Some(self.list_words[span.start + slot] as i32)
+        self.list_words
+            .get(span.start.checked_add(slot)?)
+            .map(|word| *word as i32)
     }
 
     /// Overwrite self variable slot of common event event; false when out of
@@ -627,7 +637,13 @@ impl SavePart3 {
         if slot >= span.len() {
             return false;
         }
-        self.list_words[span.start + slot] = value as u32;
+        let Some(offset) = span.start.checked_add(slot) else {
+            return false;
+        };
+        let Some(word) = self.list_words.get_mut(offset) else {
+            return false;
+        };
+        *word = value as u32;
         true
     }
 
@@ -644,7 +660,9 @@ impl SavePart3 {
         if slot >= span.len() {
             return None;
         }
-        self.slot_strings.get(span.start + slot).map(Vec::as_slice)
+        self.slot_strings
+            .get(span.start.checked_add(slot)?)
+            .map(Vec::as_slice)
     }
 
     /// Self string variable slot of common event event as text.
@@ -685,7 +703,13 @@ impl SavePart3 {
         if !stored.ends_with(&[0]) {
             stored.push(0);
         }
-        self.slot_strings[span.start + slot] = stored;
+        let Some(offset) = span.start.checked_add(slot) else {
+            return false;
+        };
+        let Some(cell) = self.slot_strings.get_mut(offset) else {
+            return false;
+        };
+        *cell = stored;
         true
     }
 }
@@ -755,4 +779,86 @@ fn text_of(bytes: &[u8]) -> Option<&str> {
         _ => bytes,
     };
     core::str::from_utf8(body).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> SavePart3 {
+        SavePart3 {
+            var1: 1,
+            var2: 1,
+            group_counts: vec![2],
+            group_bytes: vec![1, 2],
+            group_words: vec![11, 21, 22],
+            var3: 1,
+            row_counts: vec![2],
+            row_words: vec![7, 8],
+            var4: 1,
+            mds1: vec![vec![b'a', 0]],
+            var5: 1,
+            list_counts: vec![2],
+            list_words: vec![100, 200],
+            var6: 1,
+            slot_counts: vec![1],
+            slot_strings: vec![vec![b'h', b'i', 0]],
+        }
+    }
+
+    #[test]
+    fn sample_round_trips_through_parse() {
+        let part = sample();
+        for version in [0x60u16, 0x8C] {
+            let bytes = part.to_bytes_with_version(version).expect("encode");
+            let mut reader = Reader::new(&bytes);
+            let parsed = parse(&mut reader, version).expect("parse");
+            reader.expect_end().expect("all bytes consumed");
+            assert_eq!(parsed, part, "version {version:#06X}");
+        }
+    }
+
+    #[test]
+    fn accessors_reject_inconsistent_sentinel_counts_without_panicking() {
+        let mut part = sample();
+        part.row_counts = vec![u32::MAX];
+        part.row_words.clear();
+        assert_eq!(part.normal_var(0), None);
+        assert!(!part.set_normal_var(0, 5));
+        assert!(part.to_bytes().is_err());
+
+        let mut part = sample();
+        part.list_counts = vec![u32::MAX as u8];
+        part.list_words.clear();
+        assert_eq!(part.self_var(0, 0), None);
+        assert!(!part.set_self_var(0, 0, 5));
+        assert!(part.to_bytes().is_err());
+
+        let mut part = sample();
+        part.slot_counts = vec![2];
+        part.slot_strings.truncate(1);
+        assert_eq!(part.self_string_bytes(0, 1), None);
+        assert!(!part.set_self_string_bytes(0, 1, b"x"));
+        assert!(!part.set_self_string(0, 1, "x"));
+        assert!(part.to_bytes().is_err());
+    }
+
+    #[test]
+    fn sentinel_count_errors_are_rejected_by_to_bytes() {
+        let mut part = sample();
+        part.var5 = 10_001;
+        assert!(part.to_bytes().is_err(), "var5 above 10_000");
+
+        let mut part = sample();
+        part.var6 = 0;
+        assert!(part.to_bytes().is_err(), "var6 zero");
+
+        let mut part = sample();
+        part.var2 = 2;
+        assert!(part.to_bytes().is_err(), "group count mismatch");
+
+        let mut part = sample();
+        part.var3 = 2;
+        assert!(part.to_bytes().is_err(), "row count mismatch");
+    }
 }

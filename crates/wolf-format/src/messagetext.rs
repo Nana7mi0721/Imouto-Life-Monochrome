@@ -627,13 +627,14 @@ const CODE_NAMES: [&str; 36] = [
 
 fn tokenize_depth(s: &str, depth: u8) -> Vec<TextToken> {
     let bytes = s.as_bytes();
+    let brackets = BracketIndex::new(s);
     let mut tokens = Vec::new();
     let mut text = String::new();
     let mut index = 0usize;
     while index < bytes.len() {
         let byte = bytes[index];
         let parsed = match byte {
-            b'\\' => parse_escape(s, index, depth),
+            b'\\' => parse_escape(s, index, depth, &brackets),
             b'<' => parse_align(s, index),
             _ => None,
         };
@@ -685,7 +686,49 @@ fn parse_align(s: &str, start: usize) -> Option<(TextToken, usize)> {
     None
 }
 
-fn parse_escape(s: &str, start: usize, depth: u8) -> Option<(TextToken, usize)> {
+/// Matching `]` position for every `[` in one string, built with a single stack
+/// pass. A trailing unclosed bracket maps to `None`, so an escape can never
+/// rescan the rest of a long message for a close that is not there.
+struct BracketIndex {
+    close: Vec<usize>,
+}
+
+impl BracketIndex {
+    fn new(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if !bytes.contains(&b'[') {
+            return Self { close: Vec::new() };
+        }
+        let mut close = vec![usize::MAX; bytes.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for (index, &byte) in bytes.iter().enumerate() {
+            match byte {
+                b'[' => stack.push(index),
+                b']' => {
+                    if let Some(open) = stack.pop() {
+                        close[open] = index;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { close }
+    }
+
+    fn close(&self, open: usize) -> Option<usize> {
+        self.close
+            .get(open)
+            .copied()
+            .filter(|&close| close != usize::MAX)
+    }
+}
+
+fn parse_escape(
+    s: &str,
+    start: usize,
+    depth: u8,
+    brackets: &BracketIndex,
+) -> Option<(TextToken, usize)> {
     if depth >= MAX_DEPTH {
         return None;
     }
@@ -723,7 +766,7 @@ fn parse_escape(s: &str, start: usize, depth: u8) -> Option<(TextToken, usize)> 
             (bytes.get(after + 1).copied(), bytes.get(after + 2).copied())
         {
             let open = after + 2;
-            let close = find_close(s, open)?;
+            let close = brackets.close(open)?;
             let inner = s.get(open + 1..close)?;
             let var = VarRef {
                 bank: VarBank::Reserve(bank - b'0'),
@@ -746,7 +789,7 @@ fn parse_escape(s: &str, start: usize, depth: u8) -> Option<(TextToken, usize)> 
     }
     let name = matched?;
     let open = after + name.len();
-    let close = find_close(s, open)?;
+    let close = brackets.close(open)?;
     let body = s.get(open + 1..close)?;
     Some((bracketed(name, body, depth)?, close + 1))
 }
@@ -917,27 +960,6 @@ fn parse_fields(body: &str, depth: u8) -> Vec<Vec<TextToken>> {
     fields
 }
 
-fn find_close(s: &str, open: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.get(open).copied() != Some(b'[') {
-        return None;
-    }
-    let mut nest = 0u32;
-    for (offset, byte) in bytes.get(open..)?.iter().enumerate() {
-        match byte {
-            b'[' => nest += 1,
-            b']' => {
-                nest = nest.checked_sub(1)?;
-                if nest == 0 {
-                    return Some(open + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Parse a canonical decimal integer.
 ///
 /// Canonical means the source spelling is exactly what to_string produces: no
@@ -958,4 +980,27 @@ fn parse_i32(text: &str) -> Option<i32> {
 fn parse_u8(text: &str) -> Option<u8> {
     let value: u8 = text.parse().ok()?;
     (value.to_string() == text).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracket_index_matches_nested_and_stray_brackets() {
+        let index = BracketIndex::new("[a[b]c]d]");
+        assert_eq!(index.close(0), Some(6));
+        assert_eq!(index.close(2), Some(4));
+        assert_eq!(index.close(3), None);
+        assert_eq!(BracketIndex::new("[").close(0), None);
+        assert_eq!(BracketIndex::new("]").close(0), None);
+        assert_eq!(BracketIndex::new("plain").close(0), None);
+    }
+
+    #[test]
+    fn unclosed_escapes_round_trip_without_rescanning_the_tail() {
+        let source = "\\c[".repeat(20_000);
+        let tokens = tokenize(&source);
+        assert_eq!(to_source(&tokens), source);
+    }
 }

@@ -72,10 +72,7 @@ fn the_frame_publishes_the_pinned_clock_into_sys77_to_sys82() {
     }
     let mut game = Game::new(&root).expect("open WOLF data");
     game.set_clock(Clock::Fixed(LocalDateTime::fixed(2026, 6, 15, 12, 34, 56)));
-    if let Err(err) = game.boot() {
-        eprintln!("skipping: boot failed ({err})");
-        return;
-    }
+    game.boot().expect("boot title");
     game.frame();
     assert_eq!(game.vm.vars.get_sys(77), 2026, "Sys77 year");
     assert_eq!(game.vm.vars.get_sys(78), 6, "Sys78 month");

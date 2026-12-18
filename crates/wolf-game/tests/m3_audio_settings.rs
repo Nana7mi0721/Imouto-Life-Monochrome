@@ -315,13 +315,12 @@ fn event_sound_commands_resolve_and_render() {
 
 fn read_system_save() -> Option<(PathBuf, Vec<u8>)> {
     let path = data_root().join("Save").join("System.sav");
-    match std::fs::read(&path) {
-        Ok(bytes) => Some((path, bytes)),
-        Err(err) => {
-            eprintln!("skipping: cannot read {}: {err}", path.display());
-            None
-        }
+    if !path.is_file() {
+        eprintln!("skipping: missing {}", path.display());
+        return None;
     }
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    Some((path, bytes))
 }
 
 #[test]

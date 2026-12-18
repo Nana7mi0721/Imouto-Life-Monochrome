@@ -13,7 +13,7 @@ pub mod mixer;
 
 pub use decode::{decode_bytes, decode_file, AudioSource, DecodedAudio};
 pub use engine::Engine;
-pub use mixer::Mixer;
+pub use mixer::{Mixer, MAX_SE_VOICES};
 
 use std::fmt;
 
@@ -24,6 +24,8 @@ pub enum AudioError {
     Io(String),
     /// The container/codec could not be decoded (missing support or malformed data).
     Unsupported(String),
+    /// The stream exceeded a decoding resource limit (channels, rate, duration or samples).
+    Limit(String),
     /// The file decoded, but contained no usable audio frames.
     Empty(String),
 }
@@ -33,6 +35,7 @@ impl fmt::Display for AudioError {
         match self {
             AudioError::Io(m) => write!(f, "audio io error: {m}"),
             AudioError::Unsupported(m) => write!(f, "unsupported audio: {m}"),
+            AudioError::Limit(m) => write!(f, "audio limit exceeded: {m}"),
             AudioError::Empty(m) => write!(f, "empty audio: {m}"),
         }
     }

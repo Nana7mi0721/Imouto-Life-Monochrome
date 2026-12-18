@@ -289,16 +289,20 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
 		didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+	NSURL *url = urls.firstObject;
+	if (url == nil) {
+		NSString *message = self.mode == WolfFilePickerModeExport
+				? @"没有选择导出位置。"
+				: @"没有选择存档文件。";
+		[self finishWithStatus:2 path:message];
+		return;
+	}
 	if (self.mode == WolfFilePickerModeExport) {
-		[self finishWithStatus:0 path:urls.firstObject.path];
+		[self finishWithStatus:0 path:url.path];
 		return;
 	}
 
-	NSURL *source = urls.firstObject;
-	if (!source) {
-		[self finishWithStatus:2 path:@"没有选择存档文件。"];
-		return;
-	}
+	NSURL *source = url;
 	uint64_t requestId = self.requestId;
 	// Copy off the main thread so a slow provider cannot freeze the UI. The
 	// delegate stays alive through this block (and g_activePicker) until the
@@ -326,6 +330,10 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
 		didPickDocumentAtURL:(NSURL *)url {
+	if (url == nil) {
+		[self finishWithStatus:2 path:@"没有选择存档文件。"];
+		return;
+	}
 	[self documentPicker:controller didPickDocumentsAtURLs:@[url]];
 }
 

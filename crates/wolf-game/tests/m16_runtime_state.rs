@@ -70,24 +70,13 @@ fn read_map(name: &str) -> Option<Map> {
     let path = root.join("MapData").join(name);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!(
-                "skipping m16_runtime_state: cannot read {}: {err}",
-                path.display()
-            );
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping m16_runtime_state: {} is missing", path.display());
             return None;
         }
+        Err(err) => panic!("read {}: {err}", path.display()),
     };
-    match Map::parse(&bytes) {
-        Ok(map) => Some(map),
-        Err(err) => {
-            eprintln!(
-                "skipping m16_runtime_state: cannot parse {}: {err}",
-                path.display()
-            );
-            None
-        }
-    }
+    Some(Map::parse(&bytes).unwrap_or_else(|err| panic!("parse {}: {err}", path.display())))
 }
 
 fn cmd(opcode: u32, args: &[i32], strings: &[&str]) -> Slot {

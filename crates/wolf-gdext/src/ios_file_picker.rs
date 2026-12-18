@@ -103,9 +103,32 @@ fn cleanup_discarded_import_temp(path: &str) {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("ImoutoLife-import-"));
-    if is_import_temp {
-        let _ = std::fs::remove_file(candidate);
+    if !is_import_temp {
+        return;
     }
+    // The picker result travels through UIKit and is therefore untrusted input
+    // on the Rust side. Only delete a direct child of the process temp dir whose
+    // fully resolved parent is that same directory; a crafted path must never
+    // turn a discarded result into an arbitrary file deletion.
+    let Ok(temp_dir) = std::env::temp_dir().canonicalize() else {
+        return;
+    };
+    let Some(parent) = candidate.parent() else {
+        return;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return;
+    };
+    if parent != temp_dir {
+        return;
+    }
+    let Ok(resolved) = candidate.canonicalize() else {
+        return;
+    };
+    if resolved.parent() != Some(temp_dir.as_path()) {
+        return;
+    }
+    let _ = std::fs::remove_file(resolved);
 }
 
 /// Clears the native picker state on iOS. The Rust pending slot is the source
@@ -298,14 +321,8 @@ mod tests {
     fn cancel_pending_clears_buffered_result_and_deletes_import_temp_file() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         cancel_pending();
-        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        dir.pop();
-        dir.pop();
-        dir.push("target");
-        dir.push("test-scratch");
-        dir.push(format!("ios-picker-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        let temp_file = dir.join("ImoutoLife-import-test.sav");
+        let temp_file =
+            std::env::temp_dir().join(format!("ImoutoLife-import-test-{}.sav", std::process::id()));
         std::fs::write(&temp_file, b"temp-save-payload").expect("write temp import file");
         assert!(temp_file.is_file());
 
@@ -318,6 +335,39 @@ mod tests {
         assert!(!poll_result());
         assert!(!temp_file.exists());
         PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn cleanup_refuses_files_outside_the_process_temp_dir() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        dir.pop();
+        dir.pop();
+        dir.push("target");
+        dir.push("test-scratch");
+        dir.push(format!("ios-picker-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let outside = dir.join("ImoutoLife-import-outside.sav");
+        std::fs::write(&outside, b"must survive").expect("write outside file");
+
+        cleanup_discarded_import_temp(outside.to_string_lossy().as_ref());
+
+        assert!(outside.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_refuses_import_temp_nested_below_the_temp_dir() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("ImoutoLife-import-subdir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let nested = dir.join("ImoutoLife-import-nested.sav");
+        std::fs::write(&nested, b"must survive").expect("write nested file");
+
+        cleanup_discarded_import_temp(nested.to_string_lossy().as_ref());
+
+        assert!(nested.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

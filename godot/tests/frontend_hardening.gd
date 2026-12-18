@@ -1,0 +1,237 @@
+extends SceneTree
+
+## Headless regression for the P2-W4 front-end hardening.
+##
+##   godot --headless --path godot --script res://tests/frontend_hardening.gd -- \
+##       --data-root=/absolute/path/to/work/Data
+##
+## Covers the delayed-SE game-frame queue, Up/Down on the six-button save-target
+## grid, `viewport.size_changed` teardown, log path sanitization, the iOS picker
+## game-tick freeze and the read-only diagnostics packet array. The data-root
+## argument is only needed for the diagnostics check (all other checks are pure
+## front-end state), and the script skips that one when it is omitted.
+
+class _Probe extends "res://scripts/GameView.gd":
+	var played: Array[AudioStreamPlayer] = []
+
+	func _ready() -> void:
+		pass
+
+	func _play_pending_se(player: AudioStreamPlayer) -> void:
+		played.append(player)
+
+
+class _CaptureRecorder extends RefCounted:
+	var details: Array[String] = []
+
+	func record(_event: String, detail: String, _flush: bool) -> String:
+		details.append(detail)
+		return detail
+
+
+class _FrameCounterWolf extends RefCounted:
+	var frames := 0
+
+	func set_wheel(_notches: int) -> void:
+		pass
+
+	func set_input(
+		_key_bits: int,
+		_raw_keys: PackedInt32Array,
+		_mouse: Vector2i,
+		_buttons: int
+	) -> void:
+		pass
+
+	func frame() -> Dictionary:
+		frames += 1
+		return {}
+
+
+var failures := 0
+var data_root := ""
+
+
+func _init() -> void:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--data-root="):
+			data_root = arg.substr("--data-root=".length())
+
+	# Node.get_viewport() is only available once the SceneTree has started.
+	await process_frame
+	_check_pending_se_queue()
+	_check_modal_grid_navigation()
+	_check_viewport_signal_disconnect()
+	_check_log_sanitization()
+	_check_ios_picker_pause()
+	if data_root.is_empty():
+		print("frontend_hardening: skip diagnostics (no --data-root)")
+	else:
+		_check_diagnostics_read_only()
+
+	if failures == 0:
+		print("frontend_hardening: all checks=ok")
+		quit(0)
+	else:
+		push_error("frontend_hardening: %d check(s) failed" % failures)
+		quit(1)
+
+
+func _check(condition: bool, message: String) -> void:
+	if condition:
+		print("frontend_hardening: ok - ", message)
+	else:
+		failures += 1
+		push_error("frontend_hardening: FAIL - " + message)
+
+
+func _check_pending_se_queue() -> void:
+	var probe := _Probe.new()
+	var player_a := AudioStreamPlayer.new()
+	var player_b := AudioStreamPlayer.new()
+	probe.add_child(player_a)
+	probe.add_child(player_b)
+	root.add_child(probe)
+
+	probe._queue_pending_se(player_a, 2)
+	probe._queue_pending_se(player_b, 2)
+	_check(probe._pending_se.size() == 2, "two delayed SE voices are queued")
+	probe._advance_pending_se()
+	_check(probe.played.is_empty(), "nothing plays before the first delay elapses")
+	probe._advance_pending_se()
+	_check(
+		probe.played.size() == 2 and probe.played.has(player_a) and probe.played.has(player_b),
+		"delayed SE voices play on their due game frame"
+	)
+
+	probe._queue_pending_se(player_a, 5)
+	probe._queue_pending_se(player_a, 1)
+	_check(
+		probe._pending_se.size() == 1 and int(probe._pending_se[0].get("frames", 0)) == 1,
+		"reusing a voice replaces its old pending countdown"
+	)
+	probe._advance_pending_se()
+	_check(probe.played.size() == 3, "the replacement countdown plays on time")
+
+	probe._queue_pending_se(player_b, 4)
+	probe._apply_sounds([{"channel": "se", "action": "stop"}])
+	_check(probe._pending_se.is_empty(), "an SE stop clears every pending voice")
+
+	probe._queue_pending_se(player_b, 4)
+	probe._pause_audio_for_background()
+	_check(probe._pending_se.is_empty(), "background pause clears pending SE voices")
+	probe._resume_audio_after_background()
+
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_modal_grid_navigation() -> void:
+	var probe := _Probe.new()
+	root.add_child(probe)
+	probe._ensure_modal_layer()
+	probe._modal_kind = "save_transfer_target"
+	probe._modal_layer.labels = ["系统", "槽 1", "槽 2", "槽 3", "槽 4", "取消"]
+	probe._modal_layer.focus_index = 5
+
+	var up := InputEventKey.new()
+	up.pressed = true
+	up.physical_keycode = KEY_UP
+	probe._handle_modal_event(up)
+	_check(probe._modal_layer.focus_index == 2, "KEY_UP moves the six-button grid up one row")
+
+	var down := InputEventKey.new()
+	down.pressed = true
+	down.physical_keycode = KEY_DOWN
+	probe._handle_modal_event(down)
+	_check(probe._modal_layer.focus_index == 5, "KEY_DOWN moves the six-button grid down one row")
+
+	var pad_up := InputEventJoypadButton.new()
+	pad_up.pressed = true
+	pad_up.button_index = JOY_BUTTON_DPAD_UP
+	probe._handle_modal_event(pad_up)
+	_check(probe._modal_layer.focus_index == 2, "DPAD_UP moves the six-button grid up one row")
+
+	var pad_down := InputEventJoypadButton.new()
+	pad_down.pressed = true
+	pad_down.button_index = JOY_BUTTON_DPAD_DOWN
+	probe._handle_modal_event(pad_down)
+	_check(probe._modal_layer.focus_index == 5, "DPAD_DOWN moves the six-button grid down one row")
+
+	probe._modal_layer.labels = ["确定", "取消"]
+	probe._modal_layer.focus_index = 1
+	probe._handle_modal_event(up)
+	_check(probe._modal_layer.focus_index == 1, "two-button dialogs ignore vertical navigation")
+
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_viewport_signal_disconnect() -> void:
+	var probe := _Probe.new()
+	root.add_child(probe)
+	var viewport := probe.get_viewport()
+	if viewport == null:
+		_check(false, "probe has a viewport")
+		return
+	if not viewport.size_changed.is_connected(probe._update_safe_insets):
+		viewport.size_changed.connect(probe._update_safe_insets)
+	_check(
+		viewport.size_changed.is_connected(probe._update_safe_insets),
+		"viewport.size_changed is connected before teardown"
+	)
+	probe._exit_tree()
+	_check(
+		not viewport.size_changed.is_connected(probe._update_safe_insets),
+		"_exit_tree disconnects viewport.size_changed"
+	)
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_log_sanitization() -> void:
+	var probe := _Probe.new()
+	var raw := "C:\\Users\\alice\\AppData\\Roaming\\Godot\\app_userdata\\save.sav"
+	var clean: String = probe._sanitize_log_text(raw)
+	_check(
+		clean.contains("<HOME>") and not clean.contains("alice"),
+		"_sanitize_log_text removes the Windows home directory"
+	)
+
+	var recorder := _CaptureRecorder.new()
+	probe._flight_recorder = recorder
+	probe._record_flight("load", raw)
+	_check(
+		recorder.details.size() == 1
+		and recorder.details[0].contains("<HOME>")
+		and not recorder.details[0].contains("alice"),
+		"_record_flight sanitizes path details"
+	)
+	probe.free()
+
+
+func _check_ios_picker_pause() -> void:
+	var probe := _Probe.new()
+	root.add_child(probe)
+	var fake := _FrameCounterWolf.new()
+	probe.wolf = fake
+	probe._ios_picker_mode = "import"
+	probe._physics_process(1.0 / 60.0)
+	_check(fake.frames == 0, "the iOS picker freezes the game tick")
+	probe._ios_picker_mode = ""
+	probe.wolf = null
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_diagnostics_read_only() -> void:
+	var wolf := WolfGame.new()
+	if not wolf.open(data_root):
+		_check(false, "WolfGame.open for diagnostics (" + data_root + ")")
+		return
+	var packet: Dictionary = wolf.frame()
+	var diagnostics: Variant = packet.get("diagnostics", null)
+	_check(
+		diagnostics is Array and (diagnostics as Array).is_read_only(),
+		"packet diagnostics array is read-only"
+	)

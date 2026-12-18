@@ -33,10 +33,8 @@ fn the_opening_script_runs_and_draws_its_pictures() {
     // wait (measured: 103 million instructions over 600 frames). Holding it is what the
     // retail player sees at the end of the cutscene and what `wolf-cli capture` photographs.
     game.auto_advance = true;
-    if let Err(err) = game.start_map_event_by_name("SampleMapA", 0) {
-        eprintln!("skipping: cannot start the opening: {err}");
-        return;
-    }
+    game.start_map_event_by_name("SampleMapA", 0)
+        .expect("start the opening");
     for _ in 0..600 {
         let _ = game.frame();
     }
@@ -175,10 +173,8 @@ fn the_new_game_processing_map_teleports_into_the_opening() {
     }
     let mut game = Game::new(&root).expect("open WOLF data");
     game.auto_advance = true;
-    if let Err(err) = game.start_map_event_by_name("Map003", 1) {
-        eprintln!("skipping: cannot start new-game processing: {err}");
-        return;
-    }
+    game.start_map_event_by_name("Map003", 1)
+        .expect("start new-game processing");
     for _ in 0..600 {
         let _ = game.frame();
     }
@@ -220,10 +216,7 @@ fn the_title_menu_starts_a_new_game() {
         return;
     }
     let mut game = Game::new(&root).expect("open WOLF data");
-    if let Err(err) = game.boot() {
-        eprintln!("skipping: cannot boot: {err}");
-        return;
-    }
+    game.boot().expect("boot title");
     for _ in 0..800 {
         game.frame();
     }
@@ -306,10 +299,7 @@ fn a_title_new_game_can_be_saved_and_reloaded_after_the_opening() {
 
     // The full PLAN.md chain starts at the title screen: boot, confirm, title menu,
     // first option (new game), then let the opening dialogue and prompts run.
-    if let Err(err) = game.boot() {
-        eprintln!("skipping: cannot boot: {err}");
-        return;
-    }
+    game.boot().expect("boot title");
     for _ in 0..800 {
         game.frame();
     }

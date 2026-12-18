@@ -80,7 +80,13 @@ def path_parts(rel: str) -> tuple[str, ...]:
 
 
 def resolve_source(root: Path, rel: str) -> Path:
-    source = root.joinpath(*path_parts(rel))
+    parts = path_parts(rel)
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            fail(f"manifest entry traverses a symbolic link: {rel}")
+    source = root.joinpath(*parts)
     try:
         resolved = source.resolve(strict=True)
     except OSError as error:
@@ -108,6 +114,9 @@ def manifest_files(root: Path, entries: list[str]) -> tuple[dict[str, int], int]
 
 def iter_data_files(root: Path) -> collections.Iterator[tuple[str, int]]:
     for directory, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            if Path(directory, name).is_symlink():
+                fail(f"data root contains a symbolic link directory: {Path(directory, name)}")
         dirnames[:] = sorted(name for name in dirnames if name != "Save")
         for name in sorted(filenames):
             path = Path(directory, name)
@@ -285,9 +294,14 @@ def expected_for_stage(entries: list[str], extras: list[str] | tuple[str, ...] =
 
 def actual_stage_files(dest: Path) -> set[str]:
     actual: set[str] = set()
+    if dest.is_symlink():
+        fail(f"staged data directory must not be a symbolic link: {dest}")
     if not dest.is_dir():
         fail(f"staged data directory does not exist: {dest}")
     for directory, dirnames, filenames in os.walk(dest):
+        for name in dirnames:
+            if Path(directory, name).is_symlink():
+                fail(f"staged data contains a symbolic link directory: {Path(directory, name)}")
         dirnames[:] = sorted(dirnames)
         for name in sorted(filenames):
             path = Path(directory, name)
@@ -309,6 +323,8 @@ def stage(
     sizes, total = manifest_files(root, entries)
     system_save = validate_system_save(system_save)
 
+    if dest.is_symlink():
+        fail(f"staging destination must not be a symbolic link: {dest}")
     if dest.exists() and any(dest.iterdir()):
         fail(f"staging destination is not empty: {dest}")
     dest.mkdir(parents=True, exist_ok=True)

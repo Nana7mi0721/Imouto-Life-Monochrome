@@ -594,8 +594,8 @@ fn normal_variable_block_does_not_spill_into_later_rows() {
 /// M3-K cross-version / SaveData09 coverage. work/Data/Save ships only SaveData01/02 and
 /// System today, so this is an explicit skip; when SaveData09.sav is dropped in (the task
 /// names a 171051-byte file) it is parsed, checksummed, loaded and its key values are
-/// printed and checked. A malformed or above-HIGHEST_SUPPORTED_VERSION file is reported as
-/// a skip rather than silently treated as an empty game.
+/// printed and checked. A malformed or above-HIGHEST_SUPPORTED_VERSION file fails the
+/// test instead of being silently treated as an empty game or skipped.
 #[test]
 fn save_data_09_parses_and_loads_if_present() {
     let path = save_file(9);
@@ -607,13 +607,7 @@ fn save_data_09_parses_and_loads_if_present() {
         return;
     }
     let bytes = std::fs::read(&path).expect("read SaveData09.sav");
-    let save = match wolf_save::SaveFile::parse(&bytes) {
-        Ok(save) => save,
-        Err(err) => {
-            eprintln!("skipping SaveData09: unsupported or undecodable format: {err}");
-            return;
-        }
-    };
+    let save = wolf_save::SaveFile::parse(&bytes).expect("parse SaveData09.sav");
     assert!(save.checksum_ok(), "SaveData09 checksum validates");
     let stored = save.part3.row_counts.first().copied().unwrap_or(0) as usize;
     let vardb_len = save

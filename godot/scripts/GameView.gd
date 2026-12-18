@@ -521,6 +521,9 @@ var bgm_player: AudioStreamPlayer
 ## must not stop the music.
 var bgs_player: AudioStreamPlayer
 var se_players: Array[AudioStreamPlayer] = []
+## Delayed SE commands count down in game frames, not wall-clock timers: a
+## stopped or reused voice must never fire a stale `play` later.
+var _pending_se: Array[Dictionary] = []
 var audio_cache: Dictionary = {}
 ## LRU order for [member audio_cache]. The cache is capped at 64 streams; a hit
 ## moves its path to the back, and eviction prefers entries that are not still
@@ -863,7 +866,7 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	if not staged_media_path.is_empty() and wolf.has_method("open_with_media_file"):
 		media_file = FileAccess.open(staged_media_path, FileAccess.READ)
 		if media_file == null:
-			print("android: cannot open packaged media pack: ", staged_media_path)
+			print("android: cannot open packaged media pack: ", _sanitize_log_text(staged_media_path))
 		else:
 			opened = bool(wolf.open_with_media_file(root, save_dir_override, media_file))
 	if not opened:
@@ -1817,7 +1820,11 @@ func _open_load_recovery_modal(path: String) -> void:
 	_modal_layer.open = true
 	_modal_layer.queue_redraw()
 	_reset_modal_input()
-	print("ui: save recovery dialog for ", path, " (backup=", has_previous, ")")
+	print(
+		"ui: save recovery dialog for ",
+		_sanitize_log_text(path),
+		" (backup=", has_previous, ")"
+	)
 
 
 func _try_startup_load_with_recovery(path: String) -> bool:
@@ -1829,7 +1836,7 @@ func _try_startup_load_with_recovery(path: String) -> bool:
 		and wolf.recover_previous_save(path)
 		and wolf.load_save(path)
 	):
-		print("wolf: recovered startup save from .prev: ", path)
+		print("wolf: recovered startup save from .prev: ", _sanitize_log_text(path))
 		return true
 	return false
 
@@ -1846,7 +1853,7 @@ func _fail_startup(reason: String, path: String) -> void:
 	var log_detail := "startup failed: " + reason
 	if not path.is_empty():
 		log_detail += " (path: " + path + ")"
-	push_error(log_detail)
+	push_error(_sanitize_log_text(log_detail))
 	if DisplayServer.get_name() == "headless":
 		get_tree().quit(1)
 		return
@@ -1912,6 +1919,12 @@ func _physics_process(_delta: float) -> void:
 	_prune_orphan_touches()
 	_step_joy_trigger_stuck()
 	_update_joy_keep_screen_on()
+	if not _ios_picker_mode.is_empty():
+		# The system file picker owns the app while it is up. Keep the idle
+		# throttle awake for the poll loop, but freeze the game clock so a long
+		# import/export selection cannot advance time or fire delayed sounds.
+		_wake_idle_throttle()
+		return
 	if wolf == null:
 		return
 	var frame_started := Time.get_ticks_usec()
@@ -1984,6 +1997,7 @@ func _physics_process(_delta: float) -> void:
 		_pending_click = Vector2i(-1, -1)
 	if release_guard:
 		buttons = 0
+	_advance_pending_se()
 	mouse_latch = 0
 	if buttons & 1 != 0 and _last_runtime_buttons & 1 == 0:
 		runtime_left_clicks += 1
@@ -2067,7 +2081,7 @@ func _physics_process(_delta: float) -> void:
 			" pictures=", packet.get("pictures", 0),
 		)
 		for line in packet.get("diagnostics", []):
-			print("wolf: ", line)
+			print("wolf: ", _sanitize_log_text(str(line)))
 		for sprite in packet.get("sprites", []):
 			var rect: Rect2 = sprite["rect"]
 			if rect.size.x * rect.size.y > 200000.0:
@@ -2582,6 +2596,10 @@ func _handle_modal_event(event: InputEvent) -> void:
 			# including Escape, may dismiss it into a half-initialised runtime.
 			return
 		var count := maxi(1, _modal_layer.labels.size())
+		# The six target choices (System + four slots + cancel) are laid out as
+		# a 3-column, 2-row grid. Up/Down move by one row so keyboard users can
+		# reach both rows without tabbing through every button.
+		var grid_columns := 3 if count > 4 else 0
 		match identity:
 			KEY_ESCAPE:
 				_close_modal()
@@ -2589,6 +2607,12 @@ func _handle_modal_event(event: InputEvent) -> void:
 				_set_modal_focus((_modal_layer.focus_index - 1 + count) % count)
 			KEY_RIGHT, KEY_D:
 				_set_modal_focus((_modal_layer.focus_index + 1) % count)
+			KEY_UP:
+				if grid_columns > 0:
+					_set_modal_focus((_modal_layer.focus_index - grid_columns + count) % count)
+			KEY_DOWN:
+				if grid_columns > 0:
+					_set_modal_focus((_modal_layer.focus_index + grid_columns) % count)
 			KEY_TAB:
 				_set_modal_focus((_modal_layer.focus_index + 1) % count)
 			KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
@@ -2606,6 +2630,7 @@ func _handle_modal_event(event: InputEvent) -> void:
 		if _modal_kind == "android_staging":
 			return
 		var joy_count := maxi(1, _modal_layer.labels.size())
+		var joy_columns := 3 if joy_count > 4 else 0
 		match joy_event.button_index:
 			JOY_BUTTON_B:
 				_last_joy_cancel_msec = Time.get_ticks_msec()
@@ -2614,6 +2639,12 @@ func _handle_modal_event(event: InputEvent) -> void:
 				_set_modal_focus((_modal_layer.focus_index - 1 + joy_count) % joy_count)
 			JOY_BUTTON_DPAD_RIGHT:
 				_set_modal_focus((_modal_layer.focus_index + 1) % joy_count)
+			JOY_BUTTON_DPAD_UP:
+				if joy_columns > 0:
+					_set_modal_focus((_modal_layer.focus_index - joy_columns + joy_count) % joy_count)
+			JOY_BUTTON_DPAD_DOWN:
+				if joy_columns > 0:
+					_set_modal_focus((_modal_layer.focus_index + joy_columns) % joy_count)
 			JOY_BUTTON_A:
 				_activate_modal_focus()
 		return
@@ -2893,7 +2924,10 @@ func _activate_modal_focus() -> void:
 				if not bool(wolf.request_load(bg_path)):
 					_pending_delete_bg_resume = false
 					_delete_bg_resume_snapshot()
-					push_warning("ui: could not queue background resume snapshot ", bg_path)
+					push_warning(
+						"ui: could not queue background resume snapshot ",
+						_sanitize_log_text(bg_path)
+					)
 			else:
 				_pending_delete_bg_resume = false
 				_close_modal()
@@ -2911,9 +2945,15 @@ func _activate_modal_focus() -> void:
 				_record_flight("load", "recover:" + path)
 				if wolf.recover_previous_save(path):
 					if not bool(wolf.request_load(path)):
-						push_warning("ui: could not queue the recovered save ", path)
+						push_warning(
+							"ui: could not queue the recovered save ",
+							_sanitize_log_text(path)
+						)
 				else:
-					push_warning("ui: could not recover previous save for ", path)
+					push_warning(
+						"ui: could not recover previous save for ",
+						_sanitize_log_text(path)
+					)
 		"save_transfer_target":
 			_choose_sav_import_target(action)
 		"save_transfer_import_confirm":
@@ -2953,7 +2993,7 @@ func _activate_save_slot(action: String) -> void:
 			if wolf != null and not path.is_empty():
 				_record_flight("load", path)
 				if not bool(wolf.request_load(path)):
-					push_warning("ui: could not queue the load of ", path)
+					push_warning("ui: could not queue the load of ", _sanitize_log_text(path))
 			else:
 				push_warning("ui: no save file to load")
 		_:
@@ -3515,7 +3555,7 @@ func _begin_save_import(path: String) -> void:
 		+ "压缩包中不存在的 .sav 会被移除。\n"
 		+ "导入前会自动备份到同级 Save-backup-* 目录。是否继续？"
 	)
-	print("ui: save import zip confirmation opened for ", path)
+	print("ui: save import zip confirmation opened for ", _sanitize_log_text(path))
 
 
 func _show_sav_target_picker() -> void:
@@ -3613,7 +3653,10 @@ func _run_save_export(path: String) -> void:
 			"已导出 %d 个存档文件。" % int(result.get("count", 0)),
 			false
 		)
-		print("ui: save backup exported to ", result.get("path", path))
+		print(
+			"ui: save backup exported to ",
+			_sanitize_log_text(str(result.get("path", path)))
+		)
 	else:
 		_show_save_transfer_result(
 			false,
@@ -3634,7 +3677,7 @@ func _run_save_import(
 	if bool(result.get("ok", false)):
 		var backup := str(result.get("backup", ""))
 		if not backup.is_empty():
-			print("ui: save import backup at ", backup)
+			print("ui: save import backup at ", _sanitize_log_text(backup))
 		_show_save_transfer_result(
 			true,
 			"导入完成",
@@ -3646,7 +3689,7 @@ func _run_save_import(
 		var backup := str(result.get("backup", ""))
 		if not backup.is_empty():
 			message += "\n原存档备份：%s" % backup
-			print("ui: failed save import backup at ", backup)
+			print("ui: failed save import backup at ", _sanitize_log_text(backup))
 		_show_save_transfer_result(false, "导入失败", message, false)
 
 
@@ -4393,9 +4436,13 @@ func _notification(what: int) -> void:
 
 
 func _exit_tree() -> void:
+	var viewport := get_viewport()
+	if viewport != null and viewport.size_changed.is_connected(_update_safe_insets):
+		viewport.size_changed.disconnect(_update_safe_insets)
 	_delete_bg_resume_snapshot()
 	_clear_joy_keep_screen_on()
 	_wake_idle_throttle()
+	_clear_pending_se()
 	_join_android_stage_thread()
 	if wolf != null and wolf.has_method("ios_cancel_picker"):
 		wolf.ios_cancel_picker()
@@ -4441,7 +4488,10 @@ func _save_bg_resume_snapshot() -> void:
 	var base_dir := final_path.get_base_dir()
 	var dir_err := DirAccess.make_dir_recursive_absolute(base_dir)
 	if dir_err != OK and not DirAccess.dir_exists_absolute(base_dir):
-		push_warning("bg_resume: cannot create save directory %s (error %d)" % [base_dir, dir_err])
+		push_warning(
+			"bg_resume: cannot create save directory %s (error %d)"
+			% [_sanitize_log_text(base_dir), dir_err]
+		)
 		return
 	var tmp_path := final_path + ".tmp"
 	if FileAccess.file_exists(tmp_path):
@@ -4575,9 +4625,16 @@ func _update_idle_throttle(frame_dict: Dictionary) -> void:
 				OS.low_processor_usage_mode = true
 
 
+## Console-safe form of a path or free-form detail. The flight recorder also
+## sanitizes internally, but console prints bypass it, so call this helper at
+## every log site that can carry a user/home directory.
+func _sanitize_log_text(text: String) -> String:
+	return CrashFlightRecorderScript.sanitize_text(text)
+
+
 func _record_flight(event_name: String, detail := "") -> void:
 	if _flight_recorder != null:
-		_flight_recorder.call("record", event_name, detail, true)
+		_flight_recorder.call("record", event_name, _sanitize_log_text(detail), true)
 
 
 func _mark_flight_clean_exit(detail := "graceful") -> void:
@@ -4994,7 +5051,12 @@ func _process(delta: float) -> void:
 		target = ProjectSettings.globalize_path(target)
 	var err := image.save_png(target)
 	var stats: Dictionary = packet.get("stats", {})
-	print("capture: ", target, " err=", err, " size=", image.get_size(), " game_frames=", game_frames, " max_sprites=", max_sprites, " max_texts=", max_texts)
+	print(
+		"capture: ", _sanitize_log_text(target),
+		" err=", err, " size=", image.get_size(),
+		" game_frames=", game_frames,
+		" max_sprites=", max_sprites, " max_texts=", max_texts
+	)
 	print("wolf: last pictures=", packet.get("pictures", 0), " choices=", packet.get("choices", []), " stats=", stats)
 	if log_perf:
 		print(
@@ -5020,9 +5082,12 @@ func _process(delta: float) -> void:
 			)
 		if atlas_texture != null:
 			var atlas_err := atlas_texture.get_image().save_png(target + ".atlas.png")
-			print("capture-atlas: err=", atlas_err, " path=", target + ".atlas.png")
+			print(
+				"capture-atlas: err=", atlas_err,
+				" path=", _sanitize_log_text(target + ".atlas.png")
+			)
 	for line in packet.get("diagnostics", []):
-		print("wolf-diag: ", line)
+		print("wolf-diag: ", _sanitize_log_text(str(line)))
 	get_tree().quit()
 
 
@@ -5359,6 +5424,7 @@ func _pause_audio_for_background() -> void:
 	if _app_audio_paused:
 		return
 	_app_audio_paused = true
+	_clear_pending_se()
 	if AudioServer.get_bus_count() > 0 and not AudioServer.is_bus_mute(0):
 		AudioServer.set_bus_mute(0, true)
 		_bg_master_muted_by_pause = true
@@ -5539,17 +5605,82 @@ func _apply_sounds(sounds: Array) -> void:
 				if stream == null:
 					continue
 				var player := _free_se_player()
+				# A voice reused before its scheduled start must not keep the
+				# old countdown: the later play would otherwise fire on the new
+				# stream (or after an explicit SE stop).
+				_cancel_pending_se_for(player)
 				player.stream = stream
 				player.pitch_scale = pitch
 				var effective := track_vol * master_se_vol
 				player.volume_db = _gain_to_db(effective)
 				if frames > 0:
-					get_tree().create_timer(float(frames) / 60.0).timeout.connect(player.play)
+					_queue_pending_se(player, frames)
 				else:
 					player.play()
 			elif action == "stop":
+				_clear_pending_se()
 				for player in se_players:
 					player.stop()
+
+
+func _queue_pending_se(player: AudioStreamPlayer, frames: int) -> void:
+	if player == null or frames <= 0:
+		return
+	_cancel_pending_se_for(player)
+	_pending_se.append({"player": player, "frames": frames})
+
+
+func _cancel_pending_se_for(player: AudioStreamPlayer) -> void:
+	if _pending_se.is_empty() or player == null:
+		return
+	var kept: Array[Dictionary] = []
+	for item in _pending_se:
+		if item.get("player", null) != player:
+			kept.append(item)
+	_pending_se = kept
+
+
+## Drops every delayed SE voice. Used by an explicit SE stop, app backgrounding
+## and scene teardown; `stop_players` also silences voices that were already due.
+func _clear_pending_se(stop_players := true) -> void:
+	if _pending_se.is_empty():
+		return
+	var players: Array[AudioStreamPlayer] = []
+	for item in _pending_se:
+		var player: AudioStreamPlayer = item.get("player", null)
+		if player != null and is_instance_valid(player) and not players.has(player):
+			players.append(player)
+	_pending_se.clear()
+	if stop_players:
+		for player in players:
+			if is_instance_valid(player):
+				player.stop()
+
+
+## Counts a delayed SE down by one game frame and plays it when due.
+func _advance_pending_se() -> void:
+	if _pending_se.is_empty():
+		return
+	var due: Array[AudioStreamPlayer] = []
+	var kept: Array[Dictionary] = []
+	for item in _pending_se:
+		var player: AudioStreamPlayer = item.get("player", null)
+		if player == null or not is_instance_valid(player):
+			continue
+		var frames := int(item.get("frames", 0)) - 1
+		if frames <= 0:
+			due.append(player)
+		else:
+			item["frames"] = frames
+			kept.append(item)
+	_pending_se = kept
+	for player in due:
+		if is_instance_valid(player):
+			_play_pending_se(player)
+
+
+func _play_pending_se(player: AudioStreamPlayer) -> void:
+	player.play()
 
 
 func _mark_bgm_loop(stream: AudioStream) -> void:
@@ -5606,9 +5737,9 @@ func _load_audio(file: String) -> AudioStream:
 			if stream == null:
 				stream = AudioStreamWAV.load_from_file(path)
 		_:
-			push_warning("audio: unsupported extension " + path)
+			push_warning("audio: unsupported extension " + _sanitize_log_text(path))
 	if stream == null:
-		push_warning("audio: cannot load " + path)
+		push_warning("audio: cannot load " + _sanitize_log_text(path))
 		return null
 	audio_cache[path] = stream
 	audio_cache_sizes[path] = payload_size
@@ -6463,9 +6594,15 @@ func _load_font(is_bold: bool) -> Font:
 			if FileAccess.file_exists(ios_font_path):
 				var ios_font := FontFile.new()
 				if ios_font.load_dynamic_font(ios_font_path) == OK:
-					print("font: %s <- iOS %s" % [kind, ios_font_path])
+					print(
+						"font: %s <- iOS %s"
+						% [kind, _sanitize_log_text(ios_font_path)]
+					)
 					return ios_font
-				push_warning("font: cannot load iOS bundled font %s" % ios_font_path)
+				push_warning(
+					"font: cannot load iOS bundled font %s"
+					% _sanitize_log_text(ios_font_path)
+				)
 		var ios_system := _make_system_ui_font(is_bold)
 		push_warning(
 			"font: no bundled iOS font for %s, using SystemFont %s"
@@ -6482,9 +6619,9 @@ func _load_font(is_bold: bool) -> Font:
 			continue
 		var font := FontFile.new()
 		if font.load_dynamic_font(path) != OK:
-			push_warning("font: cannot load %s" % path)
+			push_warning("font: cannot load %s" % _sanitize_log_text(path))
 			continue
-		print("font: %s <- %s" % [kind, path])
+		print("font: %s <- %s" % [kind, _sanitize_log_text(path)])
 		return font
 	var system := _make_system_ui_font(is_bold)
 	push_warning(

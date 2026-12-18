@@ -3708,3 +3708,44 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     无 SCRIPT ERROR）。清理 `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe`
     与临时探针文件后 `du -sh`：`.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 391 MB。
     未创建 tag / Release 或上传发布资产。
+
+* **2026-12-18 两阶段整改阶段二 P2-W1–P2-W4 落地（基线 `d6093022`，未发版）**：
+  按工单 `docs/reviews/work_order_d6093022_two_phase.md` 完成安全纵深加固与长尾收口；六大引擎契约、
+  `gradle_build/use_gradle_build=false`、桌面选项行高 `27.0 px` 均未动，`work/Data`、`godot/icon_titlebar*.png`
+  与 `tools/package/release-data.manifest` 的红线语义未改：
+  - **P2-W1（wolf-format）**：`DxArchive::read_v8` 先 `checked_add` 校验 body 切片再分配；v8/v6 `Tables::walk`
+    增加目录偏移 visited 集、总条目上限与条目名 `..`/分隔符/盘符拒绝；`lz`/`huffman` 显式 `max_output` 并在每个
+    token 前检查写入上限（Huffman+LZ 的 LZ 流上限按 `dest_size*2+9` 的 worst-case 推导，不再信任目录
+    `press_size`）；`mps`/`display_text` 全改 `checked_mul`、拒绝零宽高非空图块并补截断层负例；`gamedat`
+    按剩余字节限制 `u16_len`；`bytes::Reader` 改 `saturating_sub`/`checked_add`；`database` 加空行预算与
+    `ProjectNames` 容量上限；`tileset` 使用 `decode_wolf_str` 并拒绝 U+FFFD；补齐 `media_pack` Store、
+    `ver6`/`messagetext`/`maptree` 边界。
+  - **P2-W2（wolf-vm / wolf-save）**：公共事件改 `BTreeMap<u32, Arc<Program>>`；Opcode 121 `batch_count`
+    上限 10,000 且按帧预算逐项扣减、跨帧恢复不重复写；Opcode 122/字符串 setter 统一 1 MiB 上限；`sys_strings`
+    改稀疏 `BTreeMap<usize, String>`；实例 id 用 u64 语义安全递增/回绕避碰；存档名 `name_raw` 在未改时逐字节
+    回写；`part1`/`part3` 补哨兵校验，`vardb` 用 `get`/`get_mut`；`set_normal_var` 等先克隆验证再提交。
+  - **P2-W3（wolf-game）**：`save_path`/`read` 拒绝绝对路径、盘符、NUL 与 `..` 并限定根内；`combine_cell`
+    改 `wrapping_div`/`wrapping_rem`；行数上限 10,000；`encode_escape` 与 playtime 改饱和算术；Mod 地图读档
+    去重；`assets` 大小写无关扩展名探测并只接受真实文件；`savegame` 传统 CP932/GBK 编码往返；`patch` 目标
+    限定根内；`media-raw` 解码接入 `image::Limits`。
+  - **P2-W4（render/audio/CLI/launcher/gdext/Godot/工具）**：`draw_text(&[])` 清空文本状态；纹理上传与实例
+    缓冲按 `device.limits()`/`u32::try_from` 校验；音频同曲重放改 per-voice 音量、BGS 不再受 BGM 主音量影响；
+    `Engine::resolve` 拒绝越界与裸 CWD 探测；音频解码限额、32 路 SE 上限、无分配 `render_into` + `try_lock`
+    回调；`wolf-cli`/launcher 改 `args_os`、`verify_wolf` 路径与统计校验、原子写唯一临时名/`create_new`/
+    `sync_all`、修复 `--blob-suffix`/只读目录日志/F12 翻译与 `titles_indexed`；`wolf-gdext` diagnostics 只读
+    快照、资产缓存与图标尺寸校验、`SendMessageW` 前释放锁、临时文件根校验、iOS Simulator/Device 编译分支；
+    `GameView.gd` 延迟 SE 改游戏帧队列、日志统一脱敏、viewport 断开、6 键弹窗上下导航、iOS 选择器暂停 tick；
+    打包工具随机临时名+配置锁、符号链接拦截、Keystore `-storepass:env`、Godot 超时 `killpg`。
+  - **独立审计收口**：补 `mps` 截断层负例、Huffman 推导上限、`assets` 目录同名遮蔽、`m16_old_bug_review`/
+    `m16_runtime_state` 仅 `NotFound` 跳过、`m3_event_inputs`/`m3_event_smoke` 先显式检查数据再跑、`frontend_hardening.gd`
+    接入 `smoke-godot.sh`（27 套）并提交 `.uid`、`package_tui.py` 配置锁超时改 `SystemExit` 并加单测。
+  - **验证与清理**：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+    `WOLF_DATA_ROOT=<不存在路径> cargo test --workspace` 全绿；`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p
+    wolf-format`、`-p wolf-cli -p imouto-launcher`、`m16_old_bug_review`/`m16_runtime_state`/`m3_event_smoke`/
+    `m3_event_inputs` 通过；`wolf-cli verify` PASS 64 / 1 SKIP；`cargo build --profile release-dist -p wolf-cli -p
+    imouto-launcher -p wolf-gdext` 通过；Python `tools` 25/25 + `tools/package` 27/27、`release_audit.py --repo-scan`
+    `leaks=0`、全部 `tools/**/*.sh` `bash -n` 通过；`package-godot.sh --dry-run` 与 `package-android.sh --dry-run`
+    通过；`smoke-godot.sh` 27 套全绿（`pictures=4 sprites=4`、`frontend_hardening all checks=ok`）。带 `work/Data`
+    的 `wolf-save` 仅余已记录的 `SaveData01.sav` 历史覆盖导致 2 条 fixture 断言失败（非本轮回归）。清理
+    `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe` 与临时探针后 `du -sh`：
+    `.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 410 MB。未创建 tag / Release 或上传发布资产。

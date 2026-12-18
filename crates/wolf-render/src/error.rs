@@ -47,6 +47,22 @@ pub enum RenderError {
         /// `rgba.len()`.
         actual: usize,
     },
+    /// `set_atlas` was handed a texture larger than the device supports.
+    AtlasTooLarge {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+        /// `wgpu::Limits::max_texture_dimension_2d` of the device.
+        max: u32,
+    },
+    /// The atlas byte length (or its u32 row pitch) overflowed.
+    AtlasSizeOverflow {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+    },
     /// A zero width or height reached the GPU side (surfaces must be `>= 1x1`).
     ZeroSizedSurface,
     /// Copying the offscreen frame back to CPU memory failed.
@@ -78,6 +94,13 @@ impl fmt::Display for RenderError {
                 f,
                 "atlas buffer is {actual} bytes but width * height * 4 == {expected}"
             ),
+            Self::AtlasTooLarge { width, height, max } => write!(
+                f,
+                "atlas {width}x{height} exceeds the device's max_texture_dimension_2d ({max})"
+            ),
+            Self::AtlasSizeOverflow { width, height } => {
+                write!(f, "atlas {width}x{height} overflows its byte layout")
+            }
             Self::ZeroSizedSurface => write!(f, "surface size must be at least 1x1"),
             Self::ReadbackFailed(e) => write!(f, "failed to read the frame back: {e}"),
             Self::Text(e) => write!(f, "text pass: {e}"),

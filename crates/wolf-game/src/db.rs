@@ -123,6 +123,13 @@ pub const ROW_NAME_COLUMN: i32 = -3;
 /// 100 up are not in any file: the engine keeps them at run time and they start empty.
 pub const EXTENSION_ROW_BASE: i32 = 100;
 
+/// Upper bound for a script-set table height (opcode `250` row [`ROW_COUNT_SET`]).
+///
+/// The count drives row allocation on the next save ([`Databases::write_into`]) and
+/// linear table scans, so a corrupt or hostile operand must not turn into millions of
+/// rows; every shipped table stays far below this cap.
+pub const MAX_ROW_COUNT: i32 = 10_000;
+
 /// Which of the three database files a `250` instruction addresses.
 ///
 /// The value comes from `(flags >> 8) & 3` and is verified on 2,195 labelled sites
@@ -416,9 +423,10 @@ impl Databases {
     ///
     /// Cells the table no longer has are dropped: a row that ceased to exist must not
     /// answer a later read. Negative rows are kept -- they are cell-layer scratch that
-    /// [`Databases::write_into`] reports as a miss rather than addressing.
+    /// [`Databases::write_into`] reports as a miss rather than addressing. The count is
+    /// clamped to `0..=MAX_ROW_COUNT` so a wild operand cannot allocate unbounded rows.
     pub fn set_row_count(&mut self, container: Container, db_type: i32, count: i32) {
-        let count = count.max(0);
+        let count = count.clamp(0, MAX_ROW_COUNT);
         self.row_counts.insert((container, db_type), count);
         let gone = |key: &(Container, i32, i32, i32)| {
             key.0 == container && key.1 == db_type && key.2 >= count && key.2 >= 0
@@ -1401,6 +1409,21 @@ mod tests {
         databases.set_row_count(Container::CData, 22, 0);
         assert_eq!(databases.row_count(Container::CData, 22), Some(0));
         assert_eq!(databases.engine_num(Container::CData, 22, 0, 0), None);
+    }
+
+    #[test]
+    fn a_row_count_write_is_clamped_to_the_row_cap() {
+        let mut databases = Databases::with_engine_defaults(DEFAULT_SCREEN);
+        databases.set_row_count(Container::CData, 22, i32::MAX);
+        assert_eq!(
+            databases.row_count(Container::CData, 22),
+            Some(MAX_ROW_COUNT as usize),
+            "a wild row count must clamp to the cap, not ask for billions of rows"
+        );
+        databases.set_row_count(Container::CData, 22, i32::MIN);
+        assert_eq!(databases.row_count(Container::CData, 22), Some(0));
+        databases.set_row_count(Container::CData, 22, 3);
+        assert_eq!(databases.row_count(Container::CData, 22), Some(3));
     }
 
     #[test]

@@ -61,11 +61,13 @@ fn visible(raw: &str) -> String {
 fn event_one_runs_ce268_and_the_name_reaches_the_balloon_plate() {
     let root = data_root();
     let save = root.join("Save").join("SaveData01.sav");
+    let map_path = root.join("MapData").join("SampleMapA.mps");
     if (!root.join("BasicData").join("CommonEvent.dat").is_file()
         && !root.join("CommonEvent.dat").is_file())
         || !save.is_file()
+        || !map_path.is_file()
     {
-        eprintln!("skipping: no WOLF data or SaveData01 under {root:?}");
+        eprintln!("skipping: no WOLF data, SaveData01 or SampleMapA under {root:?}");
         return;
     }
     let mut game = Game::new(root.clone()).expect("open WOLF data");
@@ -80,13 +82,7 @@ fn event_one_runs_ce268_and_the_name_reaches_the_balloon_plate() {
     game.screen.clear();
     game.messages.clear();
 
-    let bytes = match std::fs::read(root.join("MapData").join("SampleMapA.mps")) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("skipping: cannot read SampleMapA: {err}");
-            return;
-        }
-    };
+    let bytes = std::fs::read(&map_path).unwrap_or_else(|err| panic!("read SampleMapA: {err}"));
     let mut map = Map::parse(&bytes).expect("SampleMapA parses");
     map.events.retain(|event| event.id == 1);
     game.start_pages(&map, None);

@@ -215,6 +215,30 @@ class PackageTuiTests(unittest.TestCase):
             loaded = package_tui.load_config()
             self.assertEqual(loaded["version"], "0.1.4")
             self.assertTrue(loaded["skip_build"])
+            leftovers = sorted(
+                path.name for path in cfg_path.parent.iterdir() if path != cfg_path
+            )
+            self.assertEqual(leftovers, [])
+
+    def test_config_lock_timeout_fails_without_writing(self) -> None:
+        cfg_path = self.root / "work/out/package_tui_config.json"
+        lock_path = cfg_path.with_name(f".{cfg_path.name}.lock")
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text("held", encoding="utf-8")
+        with (
+            mock.patch.object(package_tui, "CONFIG_PATH", cfg_path),
+            mock.patch.object(
+                package_tui.time, "monotonic", side_effect=[0.0, 6.0]
+            ),
+        ):
+            with self.assertRaises(SystemExit):
+                package_tui.save_config(
+                    package_tui.Options(
+                        version="0.1.4", data_root="work/Data", skip_build=True
+                    )
+                )
+        self.assertFalse(cfg_path.exists())
+        self.assertTrue(lock_path.exists())
 
     def test_interactive_loop_does_not_persist_transient_flags(self) -> None:
         cfg_path = self.root / "work/out/package_tui_config.json"

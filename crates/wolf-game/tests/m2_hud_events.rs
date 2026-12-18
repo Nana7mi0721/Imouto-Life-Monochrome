@@ -106,10 +106,7 @@ fn open_loaded_bedroom() -> Option<Game> {
     game.set_choice_cursor(1); // menu2 = load
     game.auto_choice = true;
     game.auto_choice_delay = 2;
-    if let Err(err) = game.boot() {
-        eprintln!("skipping: {err}");
-        return None;
-    }
+    game.boot().expect("boot title");
     for _ in 0..1600 {
         let grid = game.vm.instances().iter().any(|inst| inst.event == 131);
         if grid {

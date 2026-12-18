@@ -985,11 +985,11 @@ if [ "$BUILD_MODE" = "debug" ]; then
         KEYSTORE_PATH="$DEFAULT_DEBUG_KEYSTORE"
         if [ ! -f "$KEYSTORE_PATH" ]; then
             echo "==> generating debug keystore: $KEYSTORE_PATH"
-            "$KEYTOOL_BIN" -genkeypair -v \
+            WOLF_ANDROID_KS_PASS="$KS_PASS" "$KEYTOOL_BIN" -genkeypair -v \
                 -keystore "$(to_win_path "$KEYSTORE_PATH")" \
-                -storepass "$KS_PASS" \
+                -storepass:env WOLF_ANDROID_KS_PASS \
                 -alias "$KS_USER" \
-                -keypass "$KS_PASS" \
+                -keypass:env WOLF_ANDROID_KS_PASS \
                 -keyalg RSA \
                 -keysize 2048 \
                 -validity 10000 \

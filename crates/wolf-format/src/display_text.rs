@@ -206,16 +206,36 @@ pub fn scan_map_strings(data: &[u8]) -> Result<Vec<CommandTextSpan>> {
 
     let first_pixel = r.u32()?;
     if first_pixel != Map::EMPTY_TILE {
-        let pixels = (width as u64) * (height as u64) * (crate::mps::LAYER_COUNT as u64);
-        let remaining_words = pixels.saturating_sub(1);
-        if remaining_words > (r.remaining() / 4) as u64 {
-            return Err(Error::eof(
-                r.pos(),
-                (remaining_words * 4) as usize,
-                r.remaining(),
+        if width == 0 || height == 0 {
+            return Err(Error::field(
+                "map size",
+                r.pos().saturating_sub(16),
+                format!("tile block present but map size is {width}x{height}"),
             ));
         }
-        r.skip((remaining_words * 4) as usize)?;
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|words| words.checked_mul(crate::mps::LAYER_COUNT as u64))
+            .ok_or_else(|| {
+                Error::field(
+                    "map size",
+                    r.pos().saturating_sub(16),
+                    "tile block word count overflows u64",
+                )
+            })?;
+        let remaining_words = pixels.saturating_sub(1);
+        if remaining_words > (r.remaining() / 4) as u64 {
+            let want = usize::try_from(remaining_words)
+                .ok()
+                .and_then(|words| words.checked_mul(4))
+                .unwrap_or(usize::MAX);
+            return Err(Error::eof(r.pos(), want, r.remaining()));
+        }
+        let skip_bytes = usize::try_from(remaining_words)
+            .ok()
+            .and_then(|words| words.checked_mul(4))
+            .ok_or_else(|| Error::field("map size", r.pos(), "tile block size overflows usize"))?;
+        r.skip(skip_bytes)?;
     }
 
     let mut out = Vec::new();
@@ -417,4 +437,44 @@ fn skip_zero_padding(r: &mut Reader<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mps::Map;
+
+    fn minimal_map(width: u32, height: u32, first_pixel: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&Map::MAGIC);
+        bytes.push(0x55);
+        bytes.extend_from_slice(&Map::MAGIC2);
+        bytes.extend_from_slice(&Map::UNKNOWN1.to_le_bytes());
+        bytes.push(0x66);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&first_pixel.to_le_bytes());
+        bytes.push(Map::FOOTER);
+        bytes
+    }
+
+    #[test]
+    fn overflowing_map_dimensions_are_an_error_not_a_panic() {
+        let bytes = minimal_map(u32::MAX, u32::MAX, 1);
+        assert!(scan_map_strings(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_zero_dimension_map_cannot_carry_a_tile_block() {
+        for (width, height) in [(0, 5), (5, 0), (0, 0)] {
+            let bytes = minimal_map(width, height, 1);
+            assert!(
+                scan_map_strings(&bytes).is_err(),
+                "{width}x{height} with a tile block must be rejected"
+            );
+        }
+    }
 }

@@ -13,9 +13,14 @@
 //! Additional play flags are forwarded, so a shortcut may use e.g.
 //!   Imouto Life.exe --load-save "Data\Save\SaveData01.sav"
 
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const GAME_LOG: &str = "game-log.txt";
+const ERROR_LOG: &str = "launcher-error.log";
+const TEMP_GAME_LOG: &str = "imouto-life-game-log.txt";
+const TEMP_ERROR_LOG: &str = "imouto-life-launcher-error.log";
 
 fn main() {
     let dir = executable_dir();
@@ -37,13 +42,7 @@ fn main() {
         return;
     }
 
-    let log_path = dir.join("game-log.txt");
-    let log = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&log_path)
-        .ok();
+    let (log, log_path) = open_game_log(&dir, &std::env::temp_dir());
 
     let mut cmd = Command::new(&game);
     cmd.current_dir(&dir)
@@ -51,7 +50,7 @@ fn main() {
         .arg("--root")
         .arg(&data)
         .arg("--audio");
-    for arg in std::env::args().skip(1) {
+    for arg in std::env::args_os().skip(1) {
         cmd.arg(arg);
     }
 
@@ -86,12 +85,13 @@ fn main() {
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
+            let detail = log_path.as_ref().map_or_else(
+                || "无法写入游戏日志。".to_owned(),
+                |path| format!("详细信息见：{}", path.display()),
+            );
             fail(
                 &dir,
-                &format!(
-                    "游戏进程异常退出（代码 {code}）。\n详细信息见：{}",
-                    log_path.display()
-                ),
+                &format!("游戏进程异常退出（代码 {code}）。\n{detail}"),
             );
         }
         Err(err) => fail(
@@ -99,6 +99,51 @@ fn main() {
             &format!("无法启动游戏引擎：{err}\n引擎路径：{}", game.display()),
         ),
     }
+}
+
+/// Opens the game log in the game directory, falling back to a prefixed file in
+/// `fallback_dir` when the game directory is read-only or otherwise not writable.
+///
+/// A log failure never blocks the launch: the caller only redirects output when a
+/// handle was opened, and otherwise leaves the child's stdio null.
+fn open_game_log(dir: &Path, fallback_dir: &Path) -> (Option<File>, Option<PathBuf>) {
+    let primary = dir.join(GAME_LOG);
+    if let Some(file) = open_log(&primary) {
+        return (Some(file), Some(primary));
+    }
+    let fallback = fallback_dir.join(TEMP_GAME_LOG);
+    match open_log(&fallback) {
+        Some(file) => (Some(file), Some(fallback)),
+        None => (None, None),
+    }
+}
+
+fn open_log(path: &Path) -> Option<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .ok()
+}
+
+/// Writes `launcher-error.log`, falling back to a prefixed file in the temp
+/// directory. Returns the path that was actually written.
+fn write_launcher_error(dir: &Path, message: &str) -> Option<PathBuf> {
+    write_launcher_error_with_fallback(dir, &std::env::temp_dir(), message)
+}
+
+fn write_launcher_error_with_fallback(
+    dir: &Path,
+    fallback_dir: &Path,
+    message: &str,
+) -> Option<PathBuf> {
+    let primary = dir.join(ERROR_LOG);
+    if fs::write(&primary, message).is_ok() {
+        return Some(primary);
+    }
+    let fallback = fallback_dir.join(TEMP_ERROR_LOG);
+    fs::write(&fallback, message).is_ok().then_some(fallback)
 }
 
 fn executable_dir() -> PathBuf {
@@ -119,9 +164,10 @@ fn locate_engine(dir: &Path) -> Option<PathBuf> {
 }
 
 fn fail(dir: &Path, message: &str) {
-    let path = dir.join("launcher-error.log");
-    let _ = std::fs::write(&path, message);
-    let full = format!("{message}\n\n记录文件：{}", path.display());
+    let full = match write_launcher_error(dir, message) {
+        Some(path) => format!("{message}\n\n记录文件：{}", path.display()),
+        None => format!("{message}\n\n（无法写入错误日志）"),
+    };
     message_box("妹！生活 - 启动失败", &full);
 }
 
@@ -163,4 +209,73 @@ fn message_box(title: &str, message: &str) {
 #[cfg(not(windows))]
 fn message_box(_title: &str, message: &str) {
     eprintln!("{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SCRATCH_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch(label: &str) -> PathBuf {
+        let serial = SCRATCH_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/wolf-launcher lives below the repository root")
+            .join("target/test-scratch/launcher")
+            .join(format!("{label}-{}-{serial}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create launcher scratch");
+        path
+    }
+
+    /// A regular file used *as* a directory makes every child open fail without needing
+    /// platform-specific ACLs.
+    fn unwritable_dir(scratch: &Path) -> PathBuf {
+        let blocker = scratch.join("blocked");
+        fs::write(&blocker, b"not a directory").expect("create blocker file");
+        blocker
+    }
+
+    #[test]
+    fn game_log_falls_back_to_a_prefixed_temp_file() {
+        let scratch = scratch("game-log");
+        let blocker = unwritable_dir(&scratch);
+        let fallback_dir = scratch.join("temp");
+        fs::create_dir_all(&fallback_dir).expect("create fallback dir");
+
+        let (file, path) = open_game_log(&blocker, &fallback_dir);
+        let file = file.expect("fallback game log must open");
+        let path = path.expect("fallback game log path");
+
+        assert!(path.starts_with(&fallback_dir), "unexpected path: {path:?}");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(TEMP_GAME_LOG)
+        );
+        drop(file);
+        assert!(path.is_file(), "fallback game log must exist on disk");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn launcher_error_log_falls_back_to_a_prefixed_temp_file() {
+        let scratch = scratch("error-log");
+        let blocker = unwritable_dir(&scratch);
+        let fallback_dir = scratch.join("temp");
+        fs::create_dir_all(&fallback_dir).expect("create fallback dir");
+
+        let path = write_launcher_error_with_fallback(&blocker, &fallback_dir, "boom")
+            .expect("fallback error log must be written");
+
+        assert!(path.starts_with(&fallback_dir), "unexpected path: {path:?}");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(TEMP_ERROR_LOG)
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read error log"), "boom");
+        let _ = fs::remove_dir_all(&scratch);
+    }
 }

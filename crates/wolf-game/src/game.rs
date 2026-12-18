@@ -2086,10 +2086,10 @@ impl Game {
         // A silent session clears the stored BGM so a reload cannot restore the old track.
         if let Some((file, volume)) = &self.current_bgm {
             if let Some(bgm) = part2.bgm.as_mut() {
-                let (current, _bad) =
-                    wolf_format::gbk::decode(crate::savegame::strip_nul(&bgm.path1));
+                let current =
+                    crate::savegame::decode_save_text(crate::savegame::strip_nul(&bgm.path1));
                 if current != *file {
-                    let mut body = wolf_format::gbk::encode(file);
+                    let mut body = crate::savegame::encode_save_text(file);
                     body.push(0);
                     bgm.path1 = body;
                 }
@@ -2132,12 +2132,12 @@ impl Game {
         // bytes while the text is unchanged; only encode when a script wrote a new value.
         for index in 0..part3.mds1.len() {
             let text = self.vm.vars.get_str(index);
-            let (current, _bad) =
-                wolf_format::gbk::decode(crate::savegame::strip_nul(&part3.mds1[index]));
+            let current =
+                crate::savegame::decode_save_text(crate::savegame::strip_nul(&part3.mds1[index]));
             if current == text {
                 continue;
             }
-            let mut body = wolf_format::gbk::encode(text);
+            let mut body = crate::savegame::encode_save_text(text);
             body.push(0);
             part3.mds1[index] = body;
         }
@@ -2153,14 +2153,14 @@ impl Game {
                 let unchanged = part3
                     .self_string_bytes(event as u32, slot)
                     .is_some_and(|bytes| {
-                        let (current, _bad) =
-                            wolf_format::gbk::decode(crate::savegame::strip_nul(bytes));
+                        let current =
+                            crate::savegame::decode_save_text(crate::savegame::strip_nul(bytes));
                         current == text
                     });
                 if unchanged {
                     continue;
                 }
-                let mut body = wolf_format::gbk::encode(text);
+                let mut body = crate::savegame::encode_save_text(text);
                 body.push(0);
                 let _ = part3.set_self_string_bytes(event as u32, slot, &body);
             }
@@ -3299,7 +3299,15 @@ impl Game {
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, GameError> {
-        let relative: std::path::PathBuf = name.split('/').collect();
+        let Some(relative) = relative_path(name) else {
+            return Err(GameError::Io {
+                path: PathBuf::from(name),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path escapes the game data root",
+                ),
+            });
+        };
         let path = self
             .overlays
             .iter()
@@ -4178,7 +4186,14 @@ impl Game {
         }
 
         let map_dir = self.root.join("MapData");
-        let mut names: Vec<PathBuf> = Vec::new();
+        // A mod that overrides a map ships another `MapData/<name>.mps` in its
+        // overlay. Each map name is one candidate: the first overlay that carries it
+        // shadows the lower layers, exactly like `Game::read` and the asset lookup.
+        // Without the dedupe both copies look like two matching maps, the resume
+        // fails as ambiguous, and `resume_loaded_map_with_fallback` reinstalls the
+        // home map through `start_pages` -- replaying the opening autorun on the way.
+        let mut names: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for dir in self
             .overlays
             .iter()
@@ -4189,25 +4204,38 @@ impl Game {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            names.extend(
-                entries
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.extension()
+            let mut found: Vec<(String, PathBuf)> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
                             .and_then(|extension| extension.to_str())
                             .is_some_and(|extension| extension.eq_ignore_ascii_case("mps"))
-                    }),
-            );
+                })
+                .filter_map(|path| {
+                    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+                    Some((stem.to_owned(), path))
+                })
+                .collect();
+            found.sort();
+            for (stem, path) in found {
+                let key = stem.to_ascii_lowercase();
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                names.push((stem, path));
+            }
         }
         if names.is_empty() {
             return Err(format!("cannot list {}: no .mps files", map_dir.display()));
         }
         names.sort();
-        names.dedup();
 
         let mut matches: Vec<(String, Map)> = Vec::new();
-        for path in names {
+        for (name, path) in names {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
@@ -4225,11 +4253,6 @@ impl Game {
             if !same_objects {
                 continue;
             }
-            let name = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or_default()
-                .to_owned();
             matches.push((name, map));
         }
         match matches.len() {
@@ -5842,6 +5865,41 @@ fn read_events(path: &Path) -> Result<CommonEventData, GameError> {
     CommonEventData::parse(&bytes).map_err(GameError::Format)
 }
 
+/// Validates and normalises a script-supplied relative path.
+///
+/// Returns `None` for anything that could escape the directory the caller joins the
+/// result to: NUL bytes, absolute paths (including UNC), Windows drive prefixes or
+/// alternate-data-stream colons, and any `..` component. Empty and `.` segments
+/// collapse, so `./MapData//SampleMapA.mps` and `MapData\SampleMapA.mps` resolve to
+/// the same relative path.
+fn relative_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    let mut components = 0usize;
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return None,
+            other => {
+                // Win32 strips trailing dots and spaces from one component, so `.. `
+                // and `...` must not slip through as an ordinary file name.
+                if other.trim_end_matches([' ', '.']).is_empty() {
+                    return None;
+                }
+                path.push(other);
+                components += 1;
+            }
+        }
+    }
+    (components > 0).then_some(path)
+}
+
 /// One `250` write operator, `(flags >> 4) & 7` (docs/OPCODE_250.md section 3.1).
 ///
 /// 0 assign / 1 add / 2 sub / 3 mul / 4 div / 5 rem / 6 max / 7 min. The money and
@@ -5852,9 +5910,11 @@ fn combine_cell(op: u8, current: i32, operand: i32) -> i32 {
         1 => current.wrapping_add(operand),
         2 => current.wrapping_sub(operand),
         3 => current.wrapping_mul(operand),
-        4 if operand != 0 => current / operand,
+        // `i32::MIN / -1` overflows the quotient; the two's-complement wrap keeps
+        // the operator total instead of panicking on a script-supplied operand.
+        4 if operand != 0 => current.wrapping_div(operand),
         4 => current,
-        5 if operand != 0 => current % operand,
+        5 if operand != 0 => current.wrapping_rem(operand),
         5 => current,
         6 => current.max(operand),
         7 => current.min(operand),
@@ -5932,7 +5992,7 @@ fn write_save_address(save: &mut wolf_save::SaveFile, op: &SaveOp) -> bool {
             let index = (op.address - 9_000_000) as usize;
             match index {
                 29 => save
-                    .set_playtime_frames(op.value.max(0) as u32 * 60)
+                    .set_playtime_frames((op.value.max(0) as u32).saturating_mul(60))
                     .is_ok(),
                 0..=12 => {
                     let mut part2 = save.part2.clone();
@@ -6194,24 +6254,28 @@ impl GameHost<'_> {
     /// Resolve a `220`/`221`/`222` file operand. A slot is one-based and maps to
     /// `<save_dir>/SaveDataNN.sav`; an explicit `Save/...` path maps into `save_dir`,
     /// and any other relative path is relative to the game root.
-    fn save_path(&self, file: &SaveTarget) -> std::path::PathBuf {
+    ///
+    /// `None` means the operand tried to leave those directories (an absolute path,
+    /// a drive/UNC prefix, a NUL byte or a `..` component) and the caller must treat
+    /// it as a missing file instead of resolving it.
+    fn save_path(&self, file: &SaveTarget) -> Option<std::path::PathBuf> {
         match file {
-            SaveTarget::Slot(slot) => self.save_dir.join(format!("SaveData{slot:02}.sav")),
+            SaveTarget::Slot(slot) => Some(self.save_dir.join(format!("SaveData{slot:02}.sav"))),
             SaveTarget::Path(path) => {
                 let normalized = path.replace('\\', "/");
-                if let Some(rest) = normalized
-                    .strip_prefix("Save/")
-                    .or_else(|| normalized.strip_prefix("save/"))
-                {
-                    self.save_dir.join(rest)
+                let (first, rest) = normalized
+                    .split_once('/')
+                    .map_or((normalized.as_str(), ""), |(first, rest)| (first, rest));
+                // The save menu spells its slots `Save/SaveDataNN.sav`. That prefix
+                // names the save directory, not a root-relative folder, so a custom
+                // writable `save_dir` keeps working.
+                let (base, relative) = if first.eq_ignore_ascii_case("save") && !rest.is_empty() {
+                    (&self.save_dir, rest)
                 } else {
-                    let path = std::path::PathBuf::from(path);
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        self.root.join(path)
-                    }
-                }
+                    (&self.root, normalized.as_str())
+                };
+                let relative = relative_path(relative)?;
+                Some(base.join(relative))
             }
         }
     }
@@ -7003,7 +7067,24 @@ impl Host for GameHost<'_> {
     }
 
     fn save_load(&mut self, op: &SaveOp) -> Option<DbValue> {
-        let path = self.save_path(&op.file);
+        let Some(path) = self.save_path(&op.file) else {
+            // A path that leaves the data root or the save directory is treated like
+            // a missing file: probes answer 0, writes record a diagnostic and do
+            // nothing.
+            match op.opcode {
+                221 => return Some(DbValue::Num(0)),
+                220 => self.note(format!(
+                    "220 SaveLoad: rejected file operand outside the data root: {:?}",
+                    op.file
+                )),
+                222 => self.note(format!(
+                    "222 SaveGame: rejected file operand outside the data root: {:?}",
+                    op.file
+                )),
+                _ => {}
+            }
+            return None;
+        };
         match op.opcode {
             220 => {
                 if op.mode == 1 {
@@ -8050,6 +8131,16 @@ mod tests {
             10,
             "remainder by zero keeps the cell"
         );
+        assert_eq!(
+            combine_cell(4, i32::MIN, -1),
+            i32::MIN,
+            "the one overflowing division wraps instead of panicking"
+        );
+        assert_eq!(
+            combine_cell(5, i32::MIN, -1),
+            0,
+            "the matching remainder is zero"
+        );
     }
 
     #[test]
@@ -8157,6 +8248,19 @@ mod tests {
         assert!(write_save_address(&mut save, &playtime));
         assert_eq!(save.playtime_frames(), Some(277 * 60));
         assert!(!write_save_address(&mut save, &save_op(222, 9_000_050, 0)));
+    }
+
+    #[test]
+    fn an_overflowing_playtime_write_saturates() {
+        let mut save = crate::savegame::synthetic_save_for_tests();
+        let mut playtime = save_op(222, 9_000_029, 0);
+        playtime.value = i32::MAX;
+        assert!(write_save_address(&mut save, &playtime));
+        assert_eq!(
+            save.playtime_frames(),
+            Some(u32::MAX),
+            "seconds * 60 must saturate, not wrap or panic"
+        );
     }
 
     #[test]
@@ -9508,6 +9612,230 @@ mod tests {
             }));
         }
         (root, game)
+    }
+
+    /// Writes a minimal `.mps` with no tile layers and one page per event.
+    ///
+    /// Each page carries a single blank slot so the map runtime keeps the event (it
+    /// drops events whose pages have no commands at all).
+    fn synthetic_mps(width: u32, height: u32, events: &[(u32, &str, u8)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&Map::MAGIC);
+        bytes.push(0x55);
+        bytes.extend_from_slice(&Map::MAGIC2);
+        bytes.extend_from_slice(&Map::UNKNOWN1.to_le_bytes());
+        bytes.push(0x66);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // name t_str: empty
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // tileset index
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&(events.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&Map::EMPTY_TILE.to_le_bytes()); // no tile data
+        for (id, name, trigger) in events {
+            bytes.push(Map::EVENT_MAGIC);
+            bytes.extend_from_slice(&Map::EVENT_MAGIC2.to_le_bytes());
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&((name.len() + 1) as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // x
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // y
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // one page
+            bytes.extend_from_slice(&Map::EVENT_SEPARATOR.to_le_bytes());
+            bytes.push(Map::PAGE_MAGIC);
+            bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // graphic chip id
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // graphic t_str: empty
+            bytes.extend_from_slice(&[2, 1, 255, 0]); // direction, frame, opacity, display type
+            bytes.push(*trigger);
+            bytes.extend_from_slice(&[0u8; 4]); // condition flags: none enabled
+            bytes.extend_from_slice(&[0u8; 16]); // condition variables
+            bytes.extend_from_slice(&[0u8; 16]); // condition values
+            bytes.extend_from_slice(&[0u8; 6]); // move route header
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // move route commands
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // page commands
+            bytes.extend_from_slice(&[0u8, 0, 0]); // one blank slot
+            bytes.extend_from_slice(&3u32.to_le_bytes()); // features
+            bytes.extend_from_slice(&[0, 0, 0]); // shadow, collision width/height
+            bytes.push(Map::PAGE_FOOTER);
+            bytes.push(Map::EVENT_FOOTER);
+        }
+        bytes.push(Map::FOOTER);
+        bytes
+    }
+
+    #[test]
+    fn save_target_paths_cannot_leave_the_data_root_or_save_dir() {
+        let (root, mut game) = synthetic_game("save-paths", Vec::new());
+        let save_dir = game.save_dir.clone();
+        for path in [
+            "../outside.sav",
+            "Save/../../outside.sav",
+            "Save/../SaveData01.sav",
+            "..\\outside.sav",
+            "/etc/passwd",
+            "\\\\server\\share\\x.sav",
+            "C:/Windows/win.ini",
+            "C:SaveData01.sav",
+            "Save/ok.sav\0.txt",
+            "Save/.. /SaveData01.sav",
+        ] {
+            assert!(
+                host(&mut game)
+                    .save_path(&SaveTarget::Path(path.to_owned()))
+                    .is_none(),
+                "{path:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            host(&mut game).save_path(&SaveTarget::Path("Save/SaveData01.sav".to_owned())),
+            Some(save_dir.join("SaveData01.sav"))
+        );
+        assert_eq!(
+            host(&mut game).save_path(&SaveTarget::Path("save\\SaveData02.sav".to_owned())),
+            Some(save_dir.join("SaveData02.sav"))
+        );
+        assert_eq!(
+            host(&mut game).save_path(&SaveTarget::Path("MapData/SampleMapA.mps".to_owned())),
+            Some(root.join("MapData").join("SampleMapA.mps"))
+        );
+        assert_eq!(
+            host(&mut game).save_path(&SaveTarget::Slot(3)),
+            Some(save_dir.join("SaveData03.sav"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_a_data_file_stays_inside_the_root() {
+        let (root, game) = synthetic_game("read-paths", Vec::new());
+        let outside = root
+            .parent()
+            .expect("scratch parent")
+            .join(format!("wolf-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, b"secret").expect("write outside");
+        let outside_name = outside
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(game.read("BasicData/CommonEvent.dat").is_ok());
+        for name in [
+            format!("../{outside_name}"),
+            outside.to_string_lossy().into_owned(),
+            "MapData/../../escape.mps".to_owned(),
+            "MapData/ok\0.mps".to_owned(),
+            "C:/Windows/win.ini".to_owned(),
+        ] {
+            assert!(game.read(&name).is_err(), "{name:?} must be rejected");
+        }
+
+        std::fs::create_dir_all(root.join("MapData")).expect("MapData");
+        std::fs::write(root.join("MapData").join("ok.mps"), b"map").expect("write map");
+        assert_eq!(game.read("MapData/ok.mps").expect("map bytes"), b"map");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_mod_overriding_a_map_resumes_without_replaying_the_opening() {
+        let (root, _) = synthetic_game("mod-map-resume", Vec::new());
+        // Both the base install and the mod ship SampleMapA.mps with the same size and
+        // event table; only the mod's event name differs, so the test can tell which
+        // copy the resume installed.
+        let base_bytes = synthetic_mps(64, 36, &[(0, "base", 1)]);
+        let mod_bytes = synthetic_mps(64, 36, &[(0, "mod", 1)]);
+        std::fs::create_dir_all(root.join("MapData")).expect("base MapData");
+        std::fs::write(root.join("MapData").join("SampleMapA.mps"), &base_bytes).expect("base map");
+        let overlay = root
+            .parent()
+            .expect("scratch parent")
+            .join(format!("wolf-mod-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&overlay);
+        std::fs::create_dir_all(overlay.join("MapData")).expect("mod MapData");
+        std::fs::write(overlay.join("MapData").join("SampleMapA.mps"), &mod_bytes)
+            .expect("mod map");
+
+        let mut game = Game::with_overlays(&root, vec![overlay.clone()]).expect("layered game");
+        let base_map = Map::parse(&base_bytes).expect("base map parses");
+        let mut save = crate::savegame::synthetic_save_for_tests();
+        let part1 = crate::savegame::part1_from_map(&base_map, None, save.file_version);
+        save.set_part1(&part1).expect("part1 encodes");
+        game.base_save = Some(save);
+
+        let resumed = game
+            .resume_loaded_map_with_fallback()
+            .expect("the modded snapshot resumes");
+        assert_eq!(resumed, "SampleMapA");
+        assert_eq!(
+            game.current_map_path.as_deref(),
+            Some("MapData/SampleMapA.mps")
+        );
+        assert_eq!(
+            game.current_map.as_ref().expect("installed map").events[0].name,
+            "mod",
+            "the overlay copy must shadow the base map"
+        );
+        // Event 0 is an autorun page: a load selects its page but must not start it.
+        assert_eq!(
+            game.runtime
+                .active_pages(&game.vm)
+                .iter()
+                .find(|(event, _)| *event == 0)
+                .copied(),
+            Some((0, Some(0))),
+            "the autorun page stays selected after the resume"
+        );
+        let live: Vec<u32> = game.vm.instances().iter().map(|inst| inst.event).collect();
+        assert!(
+            !live.contains(&0),
+            "the opening autorun must not be re-triggered: live events {live:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&overlay);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cp932_or_gbk_save_writes_its_strings_back_unchanged() {
+        let (root, mut game) = synthetic_game("legacy-save-strings", Vec::new());
+        // One CP932 template string (`[ｽﾃｰﾀｽ]レベル`) and one GBK fan-translation string
+        // (`早泄`), the two code pages the shipped saves mix.
+        let cp932 = vec![
+            0x5b, 0xbd, 0xc3, 0xb0, 0xc0, 0xbd, 0x5d, 0x83, 0x8c, 0x83, 0x78, 0x83, 0x8b, 0,
+        ];
+        let gbk = vec![0xd4, 0xe7, 0xd0, 0xb9, 0];
+        let mut save = crate::savegame::synthetic_save_for_tests();
+        let mut part3 = save.part3.clone();
+        part3.mds1.push(cp932.clone());
+        part3.mds1.push(gbk.clone());
+        part3.var4 = part3.mds1.len() as u32;
+        save.set_part3(&part3).expect("part3 with strings encodes");
+        crate::savegame::apply(&mut game, &save);
+        assert_eq!(game.vm.vars.get_str(0), "[ｽﾃｰﾀｽ]レベル");
+        assert_eq!(game.vm.vars.get_str(1), "早泄");
+
+        let out = root.join("legacy-write-back.sav");
+        game.save_to(&out).expect("save");
+        let written = crate::savegame::read_save(&out).expect("written save parses");
+        assert_eq!(
+            written.part3.mds1[0], cp932,
+            "an unedited CP932 string must keep its bytes"
+        );
+        assert_eq!(
+            written.part3.mds1[1], gbk,
+            "an unedited GBK string must keep its bytes"
+        );
+
+        // A rewritten string goes into a legacy code page that decodes back to it.
+        game.vm.vars.set_str(1, "新名字");
+        game.save_to(&out).expect("save the edit");
+        let written = crate::savegame::read_save(&out).expect("written save parses");
+        assert_eq!(
+            crate::savegame::decode_save_text(crate::savegame::strip_nul(&written.part3.mds1[1])),
+            "新名字"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

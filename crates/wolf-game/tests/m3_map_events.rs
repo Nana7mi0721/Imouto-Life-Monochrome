@@ -34,14 +34,17 @@ fn data_root() -> PathBuf {
 }
 
 fn read_map(name: &str) -> Option<Map> {
-    let bytes = std::fs::read(data_root().join("MapData").join(name)).ok()?;
-    match Map::parse(&bytes) {
-        Ok(map) => Some(map),
-        Err(err) => {
-            eprintln!("skipping: cannot parse {name}: {err}");
-            None
+    let path = data_root().join("MapData").join(name);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping: missing {}", path.display());
+            return None;
         }
-    }
+        Err(err) => panic!("read {}: {err}", path.display()),
+    };
+    let map = Map::parse(&bytes).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+    Some(map)
 }
 
 fn open_game() -> Option<Game> {

@@ -176,13 +176,13 @@ fn config_total(db: &VariableDatabase) -> u64 {
 /// so every CDataBase cell is present in the file written by the next save_to.
 #[test]
 fn loaded_save_writes_every_cdata_cell_into_the_saved_database() {
-    let shipped = match savegame::read_save(&save_file(1)) {
-        Ok(save) => save,
-        Err(err) => {
-            eprintln!("skipping: SaveData01.sav unreadable: {err}");
-            return;
-        }
-    };
+    let shipped_path = save_file(1);
+    if !shipped_path.is_file() {
+        eprintln!("skipping: missing {}", shipped_path.display());
+        return;
+    }
+    let shipped = savegame::read_save(&shipped_path)
+        .unwrap_or_else(|err| panic!("read SaveData01.sav: {err}"));
     assert_eq!(shipped.vardb.type_count as usize, EXPECTED_VARDB_TYPES);
     assert_eq!(shipped.vardb.types.len(), EXPECTED_VARDB_TYPES);
     assert_eq!(rows_total(&shipped.vardb), EXPECTED_VARDB_ROWS);
@@ -219,13 +219,13 @@ fn loaded_save_writes_every_cdata_cell_into_the_saved_database() {
 /// so the first save carries the full CData schema and every live cell.
 #[test]
 fn new_game_save_template_is_seeded_from_the_static_cdata() {
-    let system = match savegame::read_save(&data_root().join("Save").join("System.sav")) {
-        Ok(save) => save,
-        Err(err) => {
-            eprintln!("skipping: System.sav unreadable: {err}");
-            return;
-        }
-    };
+    let system_path = data_root().join("Save").join("System.sav");
+    if !system_path.is_file() {
+        eprintln!("skipping: missing {}", system_path.display());
+        return;
+    }
+    let system =
+        savegame::read_save(&system_path).unwrap_or_else(|err| panic!("read System.sav: {err}"));
     assert_eq!(
         system.vardb.type_count, 0,
         "System.sav ships an empty template"

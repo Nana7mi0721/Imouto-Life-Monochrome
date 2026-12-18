@@ -15,6 +15,7 @@ REPO_ROOT = PACKAGE_DIR.parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
 import render_nsis  # noqa: E402
+import release_data  # noqa: E402
 
 
 class PackagingHelperTests(unittest.TestCase):
@@ -36,6 +37,23 @@ class PackagingHelperTests(unittest.TestCase):
             render_nsis.version4("0.1.4.5.6")
         with self.assertRaises(SystemExit):
             render_nsis.version4("bad-rc1")
+
+    def test_release_data_rejects_symlinked_directories(self) -> None:
+        data = self.root / "data"
+        (data / "Picture").mkdir(parents=True)
+        (data / "Picture" / "ok.png").write_bytes(b"ok")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.png").write_bytes(b"secret")
+        try:
+            (data / "Linked").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("directory symlinks are unavailable on this host")
+
+        with self.assertRaises(SystemExit):
+            list(release_data.iter_data_files(data))
+        with self.assertRaises(SystemExit):
+            release_data.resolve_source(data, "Linked/secret.png")
 
     def test_render_nsis_field_rejects_nsis_injection_and_controls(self) -> None:
         for bad in (

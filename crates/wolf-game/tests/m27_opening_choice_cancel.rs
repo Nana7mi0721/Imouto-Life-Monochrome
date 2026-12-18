@@ -69,21 +69,18 @@ fn is_opening_prompt(game: &Game) -> bool {
 /// Boots the title, picks "new game" with the headless auto-answer, and stops
 /// the moment the profession prompt is visible. The message above the prompt is
 /// left on screen: autoplay is switched off before the next frame.
-fn drive_to_opening_prompt(game: &mut Game) -> bool {
+fn drive_to_opening_prompt(game: &mut Game) {
     game.auto_advance = true;
     game.auto_choice = true;
     game.auto_choice_delay = 5;
     game.set_choice_cursor(0);
-    if let Err(err) = game.boot() {
-        eprintln!("skipping opening tests: boot failed: {err}");
-        return false;
-    }
+    game.boot().expect("boot opening");
     for _ in 0..2_400 {
         game.frame();
         if is_opening_prompt(game) {
             game.auto_choice = false;
             game.auto_advance = false;
-            return true;
+            return;
         }
     }
     panic!("the opening profession prompt never appeared");
@@ -179,9 +176,7 @@ fn assert_job_roll(money: i32, flags: [i32; 4]) {
 #[test]
 fn escape_right_click_and_outside_click_do_not_skip_the_opening_choice() {
     let Some(mut game) = open_game() else { return };
-    if !drive_to_opening_prompt(&mut game) {
-        return;
-    }
+    drive_to_opening_prompt(&mut game);
     let rows = game
         .choices
         .as_ref()
@@ -343,9 +338,7 @@ fn escape_before_the_job_choice_does_not_change_question_two() {
     let Some(mut control) = open_game() else {
         return;
     };
-    if !drive_to_opening_prompt(&mut control) {
-        return;
-    }
+    drive_to_opening_prompt(&mut control);
     let (control_rows, control_money, control_flags) =
         select_job_and_reach_question_two(&mut control);
     assert_job_roll(control_money, control_flags);
@@ -353,9 +346,7 @@ fn escape_before_the_job_choice_does_not_change_question_two() {
     let Some(mut escaped) = open_game() else {
         return;
     };
-    if !drive_to_opening_prompt(&mut escaped) {
-        return;
-    }
+    drive_to_opening_prompt(&mut escaped);
     press(&mut escaped, key::CANCEL);
     assert!(
         is_opening_prompt(&escaped),
@@ -385,9 +376,7 @@ fn escape_before_the_job_choice_does_not_change_question_two() {
 #[test]
 fn normal_job_roll_plus_allowance_is_the_real_opening_money() {
     let Some(mut game) = open_game() else { return };
-    if !drive_to_opening_prompt(&mut game) {
-        return;
-    }
+    drive_to_opening_prompt(&mut game);
     let (question_two, job_money, flags) = select_job_and_reach_question_two(&mut game);
     assert_job_roll(job_money, flags);
     eprintln!("question 2 {question_two:?}; job money={job_money} flags={flags:?}");
@@ -437,9 +426,7 @@ fn every_profession_row_applies_the_same_opening_money_formula() {
     let mut rolls = Vec::new();
     for row in 0..4 {
         let Some(mut game) = open_game() else { return };
-        if !drive_to_opening_prompt(&mut game) {
-            return;
-        }
+        drive_to_opening_prompt(&mut game);
         let (_, job_money, flags) = select_row_and_reach_question_two(&mut game, row);
         assert_job_roll(job_money, flags);
         let (final_money, first_title, second_title) = drive_to_allowance(&mut game);

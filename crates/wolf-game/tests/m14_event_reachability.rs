@@ -572,15 +572,20 @@ fn every_event_is_reachable_or_explained() {
         );
         return;
     }
+    let save = save_path();
+    if (!root.join("BasicData").join("CommonEvent.dat").is_file()
+        && !root.join("CommonEvent.dat").is_file())
+        || !save.is_file()
+    {
+        eprintln!(
+            "skipping m14_event_reachability: missing WOLF data or save under {}",
+            root.display()
+        );
+        return;
+    }
     let frames = frame_budget();
 
-    let probe = match bedroom() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping m14_event_reachability: {err}");
-            return;
-        }
-    };
+    let probe = bedroom().unwrap_or_else(|err| panic!("load bedroom state: {err}"));
     let mut common_ids: Vec<u32> = Vec::new();
     for id in 0..4096u32 {
         if probe.vm.programs.event(id).is_some() {
@@ -595,13 +600,7 @@ fn every_event_is_reachable_or_explained() {
     }
     drop(probe);
 
-    let seed = match seed() {
-        Ok(seed) => seed,
-        Err(err) => {
-            eprintln!("skipping m14_event_reachability: {err}");
-            return;
-        }
-    };
+    let seed = seed().unwrap_or_else(|err| panic!("read save seed: {err}"));
 
     let mut rows: Vec<Row> = Vec::new();
     for id in &common_ids {
@@ -609,39 +608,28 @@ fn every_event_is_reachable_or_explained() {
             .get(id)
             .cloned()
             .unwrap_or_else(|| format!("common {id}"));
-        match run_common(*id, &name, frames) {
-            Ok(row) => rows.push(row),
-            Err(err) => {
-                eprintln!("skipping m14_event_reachability: {err}");
-                return;
-            }
-        }
+        rows.push(
+            run_common(*id, &name, frames).unwrap_or_else(|err| panic!("common event {id}: {err}")),
+        );
     }
 
     let mut map_rows = 0usize;
     for map_file in REGISTERED_MAPS {
-        let Ok(bytes) = std::fs::read(root.join("MapData").join(map_file)) else {
+        let map_path = root.join("MapData").join(map_file);
+        if !map_path.is_file() {
             eprintln!("skipping m14_event_reachability: no MapData/{map_file}");
             return;
-        };
-        let map = match Map::parse(&bytes) {
-            Ok(map) => map,
-            Err(err) => {
-                eprintln!("skipping m14_event_reachability: cannot parse {map_file}: {err}");
-                return;
-            }
-        };
+        }
+        let bytes =
+            std::fs::read(&map_path).unwrap_or_else(|err| panic!("read MapData/{map_file}: {err}"));
+        let map =
+            Map::parse(&bytes).unwrap_or_else(|err| panic!("parse MapData/{map_file}: {err}"));
         for event in &map.events {
-            match run_map_event(map_file, event, &seed, frames) {
-                Ok(row) => {
-                    map_rows += 1;
-                    rows.push(row);
-                }
-                Err(err) => {
-                    eprintln!("skipping m14_event_reachability: {err}");
-                    return;
-                }
-            }
+            rows.push(
+                run_map_event(map_file, event, &seed, frames)
+                    .unwrap_or_else(|err| panic!("map event {map_file}#{}: {err}", event.id)),
+            );
+            map_rows += 1;
         }
     }
 

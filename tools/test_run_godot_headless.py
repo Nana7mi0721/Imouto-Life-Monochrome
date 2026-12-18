@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
@@ -61,6 +62,30 @@ class RunGodotHeadlessTests(unittest.TestCase):
         fatal = wrapper._fatal_line(["normal", "SCRIPT ERROR: parse failed"])
         self.assertEqual(fatal, "SCRIPT ERROR: parse failed")
         self.assertIsNone(wrapper._fatal_line(["normal"]))
+
+    def test_kill_process_tree_uses_killpg_on_posix(self) -> None:
+        process = mock.Mock()
+        process.pid = 4321
+        process.poll.return_value = None
+        with (
+            mock.patch.object(wrapper.os, "name", "posix"),
+            mock.patch.object(wrapper.os, "killpg", create=True) as killpg,
+        ):
+            wrapper._kill_process_tree(process)
+        expected_signal = getattr(
+            wrapper.signal, "SIGKILL", wrapper.signal.SIGTERM
+        )
+        killpg.assert_called_once_with(4321, expected_signal)
+        process.kill.assert_not_called()
+
+        with (
+            mock.patch.object(wrapper.os, "name", "posix"),
+            mock.patch.object(
+                wrapper.os, "killpg", side_effect=ProcessLookupError, create=True
+            ),
+        ):
+            wrapper._kill_process_tree(process)
+        process.kill.assert_called_once()
 
 
 if __name__ == "__main__":

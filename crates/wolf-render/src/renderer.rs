@@ -69,6 +69,69 @@ const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
 /// 256 covers a title screen and the first map frame without a reallocation.
 const INITIAL_INSTANCE_CAPACITY: u32 = 256;
 
+/// Validate an atlas upload against the device's texture-dimension limit and
+/// return the `bytes_per_row` the copy layout must use.
+///
+/// Pure so the overflow and limit paths are testable without a GPU device.
+fn validate_atlas_upload(
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    max_dim: u32,
+) -> Result<u32, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::ZeroSizedSurface);
+    }
+    if width > max_dim || height > max_dim {
+        return Err(RenderError::AtlasTooLarge {
+            width,
+            height,
+            max: max_dim,
+        });
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or(RenderError::AtlasSizeOverflow { width, height })?;
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or(RenderError::AtlasSizeOverflow { width, height })?;
+    if rgba_len != expected {
+        return Err(RenderError::AtlasSizeMismatch {
+            expected,
+            actual: rgba_len,
+        });
+    }
+    Ok(row_bytes)
+}
+
+/// Smallest power-of-two instance capacity covering `needed` instances while
+/// staying within `max_buffer_size`.
+///
+/// `None` means the batch cannot be queued legally; the caller skips the draw
+/// instead of panicking in `next_power_of_two` or asking wgpu for an oversized
+/// buffer.
+fn instance_buffer_capacity(
+    needed: usize,
+    minimum: u32,
+    instance_size: usize,
+    max_buffer_size: u64,
+) -> Option<u32> {
+    let target = needed.max(minimum as usize);
+    let capacity = u32::try_from(target.checked_next_power_of_two()?).ok()?;
+    let instance_size = u64::try_from(instance_size).ok()?;
+    let bytes = u64::from(capacity).checked_mul(instance_size)?;
+    (bytes <= max_buffer_size).then_some(capacity)
+}
+
+/// Initial buffer capacity, clamped down if the device cannot hold the default.
+fn initial_capacity(requested: u32, instance_size: usize, max_buffer_size: u64) -> u32 {
+    let instance_size = u64::try_from(instance_size).unwrap_or(u64::MAX).max(1);
+    let fits = u32::try_from(max_buffer_size / instance_size).unwrap_or(u32::MAX);
+    requested.min(fits).max(1)
+}
+
 /// Matches `Screen` in `shaders/sprite.wgsl`. 16 bytes because uniform
 /// buffers are addressed in 16-byte units.
 #[repr(C)]
@@ -630,16 +693,27 @@ impl Renderer {
         });
 
         // ---- instance buffer -------------------------------------------------
+        let max_buffer_size = device.limits().max_buffer_size;
+        let instance_capacity = initial_capacity(
+            INITIAL_INSTANCE_CAPACITY,
+            SpriteInstance::SIZE,
+            max_buffer_size,
+        );
+        let overlay_capacity = initial_capacity(
+            u32::try_from(INITIAL_OVERLAY_CAPACITY).unwrap_or(u32::MAX),
+            SpriteInstance::SIZE,
+            max_buffer_size,
+        );
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wolf-render sprite instances"),
-            size: u64::from(INITIAL_INSTANCE_CAPACITY) * SpriteInstance::SIZE as u64,
+            size: u64::from(instance_capacity) * SpriteInstance::SIZE as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let overlay_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wolf-render overlay instances"),
-            size: INITIAL_OVERLAY_CAPACITY as u64 * SpriteInstance::SIZE as u64,
+            size: u64::from(overlay_capacity) * SpriteInstance::SIZE as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -668,11 +742,11 @@ impl Renderer {
             blit_bind_nearest,
             blit_bind_linear,
             instance_buffer,
-            instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            instance_capacity,
             instance_count: 0,
             overlays: Vec::new(),
             overlay_buffer,
-            overlay_capacity: INITIAL_OVERLAY_CAPACITY as u32,
+            overlay_capacity,
             overlay_count: 0,
             overlay_white_bind,
             frozen: None,
@@ -805,6 +879,14 @@ impl Renderer {
     pub fn draw_text(&mut self, items: &[TextItem]) {
         self.text_items.clear();
         self.text_items.extend_from_slice(items);
+        if items.is_empty() {
+            // Do not wait for `present`: an empty list means "no text this frame",
+            // so any layout left over from the previous frame must be dropped now.
+            if let Some(text) = self.text.as_mut() {
+                text.clear();
+            }
+            self.text_stats = TextStats::default();
+        }
     }
 
     /// Text pictures queued by the last `draw_text`.
@@ -877,16 +959,12 @@ impl Renderer {
     /// call is a full replacement, not a patch, because the game's atlas is
     /// rebuilt when a new map loads rather than incrementally filled.
     pub fn set_atlas(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<(), RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::ZeroSizedSurface);
-        }
-        let expected = width as usize * height as usize * 4;
-        if rgba.len() != expected {
-            return Err(RenderError::AtlasSizeMismatch {
-                expected,
-                actual: rgba.len(),
-            });
-        }
+        let row_bytes = validate_atlas_upload(
+            rgba.len(),
+            width,
+            height,
+            self.device.limits().max_texture_dimension_2d,
+        )?;
 
         // `FRAME_FORMAT` (plain UNORM) so textureSample hands the shader the
         // stored bytes and the blend then runs on those bytes: no sRGB decode
@@ -915,7 +993,7 @@ impl Renderer {
             rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
+                bytes_per_row: Some(row_bytes),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -945,15 +1023,35 @@ impl Renderer {
             return;
         }
 
+        let Ok(count) = u32::try_from(sprites.len()) else {
+            // One instanced draw cannot address more than u32::MAX instances.
+            return;
+        };
+        let Some(bytes_len) = u64::try_from(sprites.len())
+            .ok()
+            .and_then(|len| len.checked_mul(SpriteInstance::SIZE as u64))
+        else {
+            return;
+        };
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        if bytes_len > max_buffer_size {
+            // Refuse instead of handing wgpu a buffer descriptor past its limit.
+            return;
+        }
+
         let bytes: &[u8] = bytemuck::cast_slice(sprites);
-        if bytes.len() as u64 > self.instance_buffer.size() {
+        if bytes_len > self.instance_buffer.size() {
             // Power-of-two growth keeps the reallocation amortised over a
             // session; the WOLF layer stack is very lumpy (a map transition can
             // go from 3 sprites to 2000 in one frame).
-            let capacity = sprites
-                .len()
-                .next_power_of_two()
-                .max(INITIAL_INSTANCE_CAPACITY as usize) as u32;
+            let Some(capacity) = instance_buffer_capacity(
+                sprites.len(),
+                self.instance_capacity,
+                SpriteInstance::SIZE,
+                max_buffer_size,
+            ) else {
+                return;
+            };
             self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("wolf-render sprite instances"),
                 size: u64::from(capacity) * SpriteInstance::SIZE as u64,
@@ -964,7 +1062,7 @@ impl Renderer {
         }
 
         self.queue.write_buffer(&self.instance_buffer, 0, bytes);
-        self.instance_count = sprites.len() as u32;
+        self.instance_count = count;
     }
 
     /// Snapshot the current logical frame for [`OverlayKind::Frozen`].
@@ -1047,21 +1145,36 @@ impl Renderer {
     /// `draw` can only sample one.
     pub fn set_overlays(&mut self, overlays: &[ScreenOverlay]) {
         self.overlays.clear();
-        self.overlays.extend_from_slice(overlays);
         self.overlay_count = 0;
         if overlays.is_empty() {
             return;
         }
 
-        let instances = overlay_instances(overlays);
-        let bytes: &[u8] = bytemuck::cast_slice(&instances);
-        if overlays.len() as u32 > self.overlay_capacity {
+        let Ok(count) = u32::try_from(overlays.len()) else {
+            return;
+        };
+        let Some(bytes_len) = u64::try_from(overlays.len())
+            .ok()
+            .and_then(|len| len.checked_mul(SpriteInstance::SIZE as u64))
+        else {
+            return;
+        };
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        if bytes_len > max_buffer_size {
+            return;
+        }
+
+        if overlays.len() > self.overlay_capacity as usize {
             // Same power-of-two growth as the sprite batch; the capacity starts
             // at eight, which already covers every effect the engine has.
-            let capacity = overlays
-                .len()
-                .next_power_of_two()
-                .max(INITIAL_OVERLAY_CAPACITY) as u32;
+            let Some(capacity) = instance_buffer_capacity(
+                overlays.len(),
+                self.overlay_capacity,
+                SpriteInstance::SIZE,
+                max_buffer_size,
+            ) else {
+                return;
+            };
             self.overlay_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("wolf-render overlay instances"),
                 size: u64::from(capacity) * SpriteInstance::SIZE as u64,
@@ -1071,8 +1184,13 @@ impl Renderer {
             self.overlay_capacity = capacity;
         }
 
+        let instances = overlay_instances(overlays);
+        let bytes: &[u8] = bytemuck::cast_slice(&instances);
         self.queue.write_buffer(&self.overlay_buffer, 0, bytes);
-        self.overlay_count = overlays.len() as u32;
+        // Commit only after the upload succeeded, so `present` cannot index the
+        // overlay buffer with entries that were never written.
+        self.overlays.extend_from_slice(overlays);
+        self.overlay_count = count;
     }
 
     /// Overlays queued by the last [`Renderer::set_overlays`].
@@ -1132,7 +1250,11 @@ impl Renderer {
         // glyphs share a single colour attachment (and therefore a single clear).
         self.text_stats = TextStats::default();
         if let Some(text) = self.text.as_mut() {
-            if !self.text_items.is_empty() {
+            if self.text_items.is_empty() {
+                // No text this frame: drop the previous frame's placements so the
+                // text pass below cannot replay stale glyphs.
+                text.clear();
+            } else {
                 match text.prepare(&self.device, &self.queue, &self.text_items) {
                     Ok(stats) => {
                         self.text_stats = stats;
@@ -1141,6 +1263,7 @@ impl Renderer {
                     Err(err) => {
                         // Keep drawing the rest of the frame: a broken font costs
                         // the text, not the whole screen.
+                        text.clear();
                         self.text_error = Some(err.to_string());
                     }
                 }
@@ -1547,6 +1670,60 @@ fn make_atlas_bind(
 mod tests {
     use super::*;
 
+    #[test]
+    fn atlas_uploads_are_validated_against_the_device_limit() {
+        assert_eq!(validate_atlas_upload(64, 4, 4, 8192).unwrap(), 16);
+
+        assert!(matches!(
+            validate_atlas_upload(0, 0, 4, 8192),
+            Err(RenderError::ZeroSizedSurface)
+        ));
+        assert!(matches!(
+            validate_atlas_upload(0, 8193, 1, 8192),
+            Err(RenderError::AtlasTooLarge { max: 8192, .. })
+        ));
+        // width * height * 4 does not fit in u64 for the largest u32 dimensions.
+        assert!(matches!(
+            validate_atlas_upload(0, u32::MAX, u32::MAX, u32::MAX),
+            Err(RenderError::AtlasSizeOverflow { .. })
+        ));
+        // The u32 row pitch (width * 4) is checked as well.
+        assert!(matches!(
+            validate_atlas_upload(0, u32::MAX, 1, u32::MAX),
+            Err(RenderError::AtlasSizeOverflow { .. })
+        ));
+        assert!(matches!(
+            validate_atlas_upload(15, 2, 2, 8192),
+            Err(RenderError::AtlasSizeMismatch {
+                expected: 16,
+                actual: 15
+            })
+        ));
+    }
+
+    #[test]
+    fn instance_buffer_growth_respects_the_buffer_limit() {
+        // 256 instances * 48 bytes = 12,288 bytes.
+        assert_eq!(instance_buffer_capacity(1, 256, 48, 1 << 30), Some(256));
+        assert_eq!(instance_buffer_capacity(300, 256, 48, 1 << 30), Some(512));
+        assert_eq!(instance_buffer_capacity(256, 256, 48, 12_288), Some(256));
+        assert_eq!(instance_buffer_capacity(256, 256, 48, 12_287), None);
+
+        // next_power_of_two / u32 conversion overflow must return None, not panic.
+        assert_eq!(instance_buffer_capacity(usize::MAX, 1, 48, u64::MAX), None);
+        assert_eq!(
+            instance_buffer_capacity((u32::MAX as usize) + 1, 1, 48, u64::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn initial_capacities_are_clamped_to_the_buffer_limit() {
+        assert_eq!(initial_capacity(256, 48, 1 << 30), 256);
+        assert_eq!(initial_capacity(256, 48, 12_288), 256);
+        assert_eq!(initial_capacity(256, 48, 12_287), 255);
+    }
+
     /// Offscreen renderer or skip, the same convention as `tests/offscreen.rs`:
     /// a machine without a driver must not report the renderer as broken.
     fn offscreen_or_skip() -> Option<Renderer> {
@@ -1562,6 +1739,23 @@ mod tests {
     fn frame_pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
         let i = ((y * LOGICAL_W + x) * 4) as usize;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    #[test]
+    fn an_oversized_atlas_is_rejected_before_texture_creation() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        // A real device's max_texture_dimension_2d is far below 100,000; this must
+        // fail on the limit check, not on the (tiny) slice length.
+        assert!(matches!(
+            renderer.set_atlas(&[0u8; 4], 100_000, 100_000),
+            Err(RenderError::AtlasTooLarge { .. })
+        ));
+        assert!(matches!(
+            renderer.set_atlas(&[], 0, 4),
+            Err(RenderError::ZeroSizedSurface)
+        ));
     }
 
     /// End-to-end: an overlay must land in `frame` (and therefore in both the

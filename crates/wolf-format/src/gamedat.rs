@@ -86,7 +86,20 @@ impl GameDat {
         // WolfTL calls this m_unknownSize; this game stores 0.
         let _unknown_size = r.u32()?;
 
+        let u16_len_pos = r.pos();
         let u16_len = r.u32()? as usize;
+        // Every u16 setting occupies two bytes; refuse an implausible count
+        // before it can drive `Vec::with_capacity`.
+        if u16_len > r.remaining() / 2 {
+            return Err(Error::field(
+                "Game.dat u16_settings_len",
+                u16_len_pos,
+                format!(
+                    "{u16_len} u16 setting(s) do not fit in {} remaining byte(s)",
+                    r.remaining()
+                ),
+            ));
+        }
         let mut u16_settings = Vec::with_capacity(u16_len);
         for _ in 0..u16_len {
             u16_settings.push(r.u16()?);
@@ -346,5 +359,59 @@ impl GameDat {
     #[must_use]
     pub fn screen_size(&self) -> (u16, u16) {
         (self.screen_width(), self.screen_height())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_game_dat(u16_len: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&GameDat::MAGIC);
+        bytes.push(0x00); // version_header: 2.00 line
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // u8_settings_len
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // string_count
+        let recorded_pos = bytes.len();
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // recorded_size placeholder
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // unknown_size
+        bytes.extend_from_slice(&u16_len.to_le_bytes());
+        let recorded = (bytes.len() - 1) as u32;
+        bytes[recorded_pos..recorded_pos + 4].copy_from_slice(&recorded.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_huge_u16_setting_count_is_rejected_before_allocating() {
+        let bytes = minimal_game_dat(u32::MAX);
+        let error = GameDat::parse(&bytes).expect_err("oversized u16 count must fail");
+        match error {
+            Error::Field { what, msg, .. } => {
+                assert_eq!(what, "Game.dat u16_settings_len");
+                assert!(msg.contains("u16"), "message names the field: {msg}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_minimal_empty_game_dat_parses() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&GameDat::MAGIC);
+        bytes.push(0x00);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let recorded_pos = bytes.len();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // u16_settings_len
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // random_a
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // random_b
+        bytes.push(0xC2); // 2.00 footer
+        let recorded = (bytes.len() - 1) as u32;
+        bytes[recorded_pos..recorded_pos + 4].copy_from_slice(&recorded.to_le_bytes());
+        let parsed = GameDat::parse(&bytes).expect("minimal Game.dat");
+        assert!(parsed.u16_settings.is_empty());
+        assert_eq!(parsed.footer, 0xC2);
     }
 }

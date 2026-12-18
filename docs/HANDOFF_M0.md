@@ -263,6 +263,24 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-18）
 
+* **2026-12-18 两阶段整改阶段二 P2-W1–P2-W4 落地（基线 `d6093022`，未发版）**：
+  按 `docs/reviews/work_order_d6093022_two_phase.md` 完成安全纵深加固与长尾收口：`wolf-format` 全部解析器
+  补 checked 运算/显式输出上限/路径与 DAG 边界；`wolf-vm` 事件表改 `BTreeMap`、Opcode 121 帧预算恢复、
+  字符串 1 MiB 上限与稀疏 `sys_strings`；`wolf-save` 保留原始名称字节、补哨兵与克隆提交；`wolf-game`
+  存档/补丁路径限定、饱和算术、Mod/编码/扩展名修复；`wolf-render`/`wolf-audio` 完成文本清理、设备限额、
+  同曲音量、BGS、解码限额与无分配回调；CLI/launcher/gdext/Godot 完成 `args_os`、原子写、诊断只读、
+  延迟 SE、日志脱敏与选择器暂停；打包工具补临时名/锁/符号链接/Keystore/超时清理。
+  - 独立审计的阻断项已修复：`frontend_hardening.gd` 已接入 `smoke-godot.sh`（27 套）并提交 `.uid`；
+    `m16_old_bug_review`/`m16_runtime_state` 仅 `NotFound` 跳过；`mps` 截断层负例与 Huffman worst-case
+    上限、`assets` 目录遮蔽、`m3_event_*` 首错吞掉、`package_tui` 锁超时均已收口。
+  - 门禁：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+    `WOLF_DATA_ROOT=<不存在路径> cargo test --workspace` 全绿；`wolf-format`、`wolf-cli`、`imouto-launcher`
+    与 `m16`/`m3_event_*` 实数据用例通过；`wolf-cli verify` PASS 64 / 1 SKIP；release-dist 构建通过；
+    Python `tools` 25/25 + `tools/package` 27/27；`release_audit.py --repo-scan` `leaks=0`；`smoke-godot.sh`
+    27 套全绿（`pictures=4 sprites=4`）。已知 `SaveData01.sav` 历史覆盖仅影响 `wolf-save` 2 条 fixture。
+  - 清理后 `du -sh`：`.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 410 MB。
+    未创建 tag / Release 或上传发布资产。
+
 * **2026-12-18 两阶段整改阶段一 P1-W1–P1-W4 落地（基线 `d6093022`，未发版）**：
   按 `docs/reviews/work_order_d6093022_two_phase.md` 完成 4 个原子提交（`0279147` P1-W1 打包 token 校验、
   manifest 白名单防存档泄漏、离线审计门禁与 CI 最小权限 / `2f63b8f` P1-W2 版本正则、work/out 删除边界、

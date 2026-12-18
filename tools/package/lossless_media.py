@@ -52,6 +52,8 @@ def selected_media(entries: list[str], prefixes: list[str]) -> list[str]:
 
 
 def ensure_safe_dest(dest: Path) -> Path:
+    if dest.is_symlink():
+        fail(f"refusing to use a symbolic link as staging destination: {dest}")
     resolved = dest.resolve()
     repo = Path(__file__).resolve().parents[2]
     allowed = (repo / "work" / "out").resolve()

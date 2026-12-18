@@ -92,7 +92,7 @@ pub(super) fn open(data: &[u8]) -> Result<(Ver6, Vec<ArchiveEntry>)> {
         file_table: super::size_of(head.file_table_start)?,
         directory_table: super::size_of(head.directory_table_start)?,
     }
-    .walk_all(&head, data)?;
+    .walk_all(&head)?;
     Ok((Ver6 { head, key }, entries))
 }
 
@@ -127,7 +127,10 @@ fn parse_header(data: &[u8], key: &[u8; KEY_LEN]) -> Result<HeadVer6> {
     let directory_table_start = reader.u64()?;
     let code_page = reader.u32()?;
 
-    if directory_table_start.saturating_add(DIRECTORY_SIZE_VER6 as u64) > u64::from(head_size) {
+    let directory_end = directory_table_start
+        .checked_add(DIRECTORY_SIZE_VER6 as u64)
+        .ok_or_else(|| Error::field(WHAT, 32, "directory table offset overflows u64"))?;
+    if directory_end > u64::from(head_size) {
         return Err(Error::field(
             WHAT,
             32,
@@ -154,7 +157,8 @@ fn parse_header(data: &[u8], key: &[u8; KEY_LEN]) -> Result<HeadVer6> {
 fn read_head_region(data: &[u8], head: &HeadVer6, key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
     const WHAT: &str = "DXArchive v6 head region";
     let start = super::size_of(head.file_name_table_start)?;
-    let len = head.head_size as usize;
+    let len = usize::try_from(head.head_size)
+        .map_err(|_| Error::field(WHAT, 0, "head size does not fit this platform"))?;
     let mut bytes = super::slice_of(data, start, len, WHAT)?.to_vec();
     key_conv(&mut bytes, key, 0);
     Ok(bytes)
@@ -178,7 +182,12 @@ impl Ver6 {
             let mut coded =
                 super::slice_of(data, offset, super::size_of(entry.press_size)?, WHAT)?.to_vec();
             key_conv(&mut coded, &self.key, entry.size);
-            return super::expect_size(lz::decode(&coded, WHAT)?, dest, WHAT, entry.data_offset);
+            return super::expect_size(
+                lz::decode(&coded, dest, WHAT)?,
+                dest,
+                WHAT,
+                entry.data_offset,
+            );
         }
         let mut raw = super::slice_of(data, offset, dest, WHAT)?.to_vec();
         key_conv(&mut raw, &self.key, entry.size);
@@ -268,23 +277,40 @@ impl<'a> Tables<'a> {
         let rest = super::slice_of(self.head, at, self.head.len().saturating_sub(at), WHAT)?;
         let mut reader = Reader::new(rest);
         let pack = reader.u16()?;
-        let _parity = reader.u16()?;
-        let skip = usize::from(pack)
+        let parity = reader.u16()?;
+        let upper_len = usize::from(pack)
             .checked_mul(4)
             .ok_or_else(|| Error::field(WHAT, at, "name pack count overflows usize"))?;
-        reader.skip(skip)?;
+        let upper_block = reader.take(upper_len)?;
+        let upper_end = upper_block
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(upper_block.len());
+        let sum = upper_block[..upper_end]
+            .iter()
+            .fold(0u16, |acc, &byte| acc.wrapping_add(u16::from(byte)));
+        if sum != parity {
+            return Err(Error::field(
+                WHAT,
+                at,
+                format!("name parity {parity:#06X} does not match the summed bytes {sum:#06X}"),
+            ));
+        }
         let tail = &rest[reader.pos()..];
         let end = tail
             .iter()
             .position(|&byte| byte == 0)
             .ok_or_else(|| Error::field(WHAT, at, "file name is not NUL terminated"))?;
-        Ok(super::decode_cp932(&tail[..end]))
+        let name = super::decode_cp932(&tail[..end]);
+        super::validate_entry_name(&name, WHAT, at)?;
+        Ok(name)
     }
 
     /// Walk the whole tree starting at the archive root (directory offset 0).
-    fn walk_all(&self, head: &HeadVer6, _data: &[u8]) -> Result<Vec<ArchiveEntry>> {
+    fn walk_all(&self, head: &HeadVer6) -> Result<Vec<ArchiveEntry>> {
         let mut out = Vec::new();
-        self.walk(0, "", 0, head.data_start, &mut out)?;
+        let mut state = super::WalkState::new();
+        self.walk(0, "", 0, head.data_start, &mut state, &mut out)?;
         Ok(out)
     }
 
@@ -295,6 +321,7 @@ impl<'a> Tables<'a> {
         prefix: &str,
         depth: usize,
         data_start: u64,
+        state: &mut super::WalkState,
         out: &mut Vec<ArchiveEntry>,
     ) -> Result<()> {
         const WHAT: &str = "DXArchive v6 directory tree";
@@ -306,6 +333,7 @@ impl<'a> Tables<'a> {
             ));
         }
         let directory = self.directory(dir_offset)?;
+        state.enter(dir_offset, directory.file_head_num, WHAT, self.file_table)?;
 
         for index in 0..directory.file_head_num {
             let slot = index
@@ -322,7 +350,7 @@ impl<'a> Tables<'a> {
                 child.push_str(prefix);
                 child.push_str(&name);
                 child.push('/');
-                self.walk(file.data_address, &child, depth + 1, data_start, out)?;
+                self.walk(file.data_address, &child, depth + 1, data_start, state, out)?;
                 continue;
             }
 
@@ -397,7 +425,95 @@ fn key_conv(data: &mut [u8], key: &[u8; KEY_LEN], position: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_conv, key_create, KEY_SRC_V220};
+    use super::*;
+
+    fn push_name(table: &mut Vec<u8>, name: &str) -> u64 {
+        let upper: Vec<u8> = name.bytes().map(|byte| byte.to_ascii_uppercase()).collect();
+        let pack = upper.len().div_ceil(4);
+        let mut padded = vec![0u8; pack * 4];
+        padded[..upper.len()].copy_from_slice(&upper);
+        let parity = upper
+            .iter()
+            .fold(0u16, |acc, &byte| acc.wrapping_add(u16::from(byte)));
+        let at = table.len() as u64;
+        table.extend_from_slice(&(pack as u16).to_le_bytes());
+        table.extend_from_slice(&parity.to_le_bytes());
+        table.extend_from_slice(&padded);
+        table.extend_from_slice(name.as_bytes());
+        table.push(0);
+        at
+    }
+
+    fn push_file_head(
+        heads: &mut Vec<u8>,
+        name_address: u64,
+        attributes: u64,
+        data_address: u64,
+        data_size: u64,
+    ) {
+        heads.extend_from_slice(&name_address.to_le_bytes());
+        heads.extend_from_slice(&attributes.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]); // DARC_FILETIME
+        heads.extend_from_slice(&data_address.to_le_bytes());
+        heads.extend_from_slice(&data_size.to_le_bytes());
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+    }
+
+    fn push_directory(dirs: &mut Vec<u8>, file_head_num: u64, file_head_address: u64) {
+        dirs.extend_from_slice(&NO_COMPRESSION.to_le_bytes()); // directory_address
+        dirs.extend_from_slice(&0u64.to_le_bytes()); // parent_directory_address
+        dirs.extend_from_slice(&file_head_num.to_le_bytes());
+        dirs.extend_from_slice(&file_head_address.to_le_bytes());
+    }
+
+    /// Assemble and encrypt a v6 archive from its raw tables and one stored body.
+    fn assemble_v6(names: &[u8], heads: &[u8], dirs: &[u8], body: &[u8]) -> Vec<u8> {
+        let key = key_create(&KEY_SRC_V220);
+        let file_table_start = names.len() as u64;
+        let directory_table_start = (names.len() + heads.len()) as u64;
+        let head_size = (directory_table_start + dirs.len() as u64) as u32;
+        let data_start = HEAD_SIZE_VER6 as u64 + u64::from(head_size);
+
+        let mut header = Vec::with_capacity(HEAD_SIZE_VER6);
+        header.extend_from_slice(&DXA_HEAD.to_le_bytes());
+        header.extend_from_slice(&6u16.to_le_bytes());
+        header.extend_from_slice(&head_size.to_le_bytes());
+        header.extend_from_slice(&data_start.to_le_bytes());
+        header.extend_from_slice(&(HEAD_SIZE_VER6 as u64).to_le_bytes());
+        header.extend_from_slice(&file_table_start.to_le_bytes());
+        header.extend_from_slice(&directory_table_start.to_le_bytes());
+        header.extend_from_slice(&932u64.to_le_bytes());
+        assert_eq!(header.len(), HEAD_SIZE_VER6);
+        key_conv(&mut header, &key, 0);
+
+        let mut head = Vec::new();
+        head.extend_from_slice(names);
+        head.extend_from_slice(heads);
+        head.extend_from_slice(dirs);
+        key_conv(&mut head, &key, 0);
+
+        let mut stored = body.to_vec();
+        key_conv(&mut stored, &key, body.len() as u64);
+
+        let mut out = header;
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&stored);
+        out
+    }
+
+    /// Root holds directory "A" whose one child is `leaf_name`.
+    fn nested_archive(leaf_name: &str) -> Vec<u8> {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let dir = push_name(&mut names, "A");
+        let leaf = push_name(&mut names, leaf_name);
+        push_file_head(&mut heads, dir, ATTRIBUTE_DIRECTORY, 32, 0);
+        push_file_head(&mut heads, leaf, 0, 0, 5);
+        push_directory(&mut dirs, 1, 0);
+        push_directory(&mut dirs, 1, 64);
+        assemble_v6(&names, &heads, &dirs, b"hello")
+    }
 
     #[test]
     fn key_create_derives_the_measured_v220_key() {
@@ -413,5 +529,79 @@ mod tests {
         let mut data = [0u8; 14];
         key_conv(&mut data, &key, 10);
         assert_eq!(data, [11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn a_nested_v6_archive_walks_and_decodes_its_leaf() {
+        let bytes = nested_archive("leaf.txt");
+        let (state, entries) = open(&bytes).expect("open v6 archive");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "leaf.txt");
+        assert_eq!(entries[0].directory, "A");
+        assert_eq!(
+            state.read(&bytes, &entries[0]).expect("read leaf"),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn a_diamond_directory_dag_is_rejected() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let a = push_name(&mut names, "A");
+        let b = push_name(&mut names, "B");
+        let leaf = push_name(&mut names, "leaf.txt");
+        push_file_head(&mut heads, a, ATTRIBUTE_DIRECTORY, 32, 0);
+        push_file_head(&mut heads, b, ATTRIBUTE_DIRECTORY, 32, 0);
+        push_file_head(&mut heads, leaf, 0, 0, 5);
+        push_directory(&mut dirs, 2, 0);
+        push_directory(&mut dirs, 1, 128);
+        let bytes = assemble_v6(&names, &heads, &dirs, b"hello");
+        let error = open(&bytes).expect_err("diamond DAG must be rejected");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("more than once"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_self_referencing_v6_directory_is_rejected() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let loop_name = push_name(&mut names, "loop");
+        push_file_head(&mut heads, loop_name, ATTRIBUTE_DIRECTORY, 0, 0);
+        push_directory(&mut dirs, 1, 0);
+        let bytes = assemble_v6(&names, &heads, &dirs, b"");
+        assert!(open(&bytes).is_err());
+    }
+
+    #[test]
+    fn v6_entry_names_with_separators_or_dot_segments_are_rejected() {
+        for name in ["../evil.png", "dir/file.png", "C:evil.png", ".."] {
+            let bytes = nested_archive(name);
+            let error = open(&bytes).expect_err("unsafe name must be rejected");
+            assert!(
+                matches!(error, Error::Field { .. }),
+                "name {name:?}: got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v6_archive_cannot_claim_more_entries_than_the_limit() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let leaf = push_name(&mut names, "leaf.txt");
+        push_file_head(&mut heads, leaf, 0, 0, 1);
+        push_directory(&mut dirs, crate::dxarchive::MAX_ENTRIES as u64 + 1, 0);
+        let bytes = assemble_v6(&names, &heads, &dirs, b"x");
+        let error = open(&bytes).expect_err("entry cap must reject");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("entries"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
     }
 }

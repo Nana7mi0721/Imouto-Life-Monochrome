@@ -40,7 +40,9 @@ use crate::magic::{Magic, MagicKind};
 use crate::program::{arg, argc, BlockKind, Control, Program, ProgramSet, NO_RETURN_VALUE};
 use crate::rng::WolfRng;
 use crate::text::{self, EscapeBank, VarLookup};
-use crate::vars::{EventSelfVars, SelfVars, Variables};
+use crate::vars::{
+    append_bounded, clamp_string, replace_bounded, EventSelfVars, SelfVars, Variables,
+};
 
 /// Identifies an event (a `CommonEvent.dat` row).
 pub type EventId = u32;
@@ -52,6 +54,13 @@ pub const PICTURE_UNCHANGED: i32 = -1_000_000;
 
 /// Default instructions per frame across all instances.
 pub const DEFAULT_BUDGET: usize = 200_000;
+
+/// Largest `121` batch range.
+///
+/// The shipped scripts batch at most a few hundred variables. Clamping keeps a
+/// corrupt operand (`arg4 = i32::MAX`) from turning one instruction into a
+/// multi-billion-iteration loop.
+pub const MAX_BATCH_COUNT: i32 = 10_000;
 
 /// How many addresses a hot spot report keeps per coroutine.
 pub const HOT_SPOTS: usize = 5;
@@ -146,6 +155,9 @@ pub struct Instance {
     pub retain_after_finish: bool,
     /// True when this coroutine runs as a parallel background event.
     pub is_parallel: bool,
+    /// In-progress `121` batch when the frame budget ran out mid-range:
+    /// `(pc, next offset, v1, v2)`. Cleared once the batch completes.
+    batch_resume: Option<(usize, usize, i32, i32)>,
 }
 
 impl Instance {
@@ -165,6 +177,7 @@ impl Instance {
             return_to: None,
             retain_after_finish: false,
             is_parallel: false,
+            batch_resume: None,
         }
     }
 
@@ -1079,6 +1092,23 @@ impl Vm {
         vm
     }
 
+    /// Allocate the next coroutine id without ever overflowing.
+    fn alloc_instance_id(&mut self) -> InstanceId {
+        let id = self.next_id.max(1);
+        self.next_id = id.wrapping_add(1).max(1);
+        // Only reachable after 2^32 allocations wrapped back to id 1 while the
+        // first coroutine is still alive: skip the ids that are taken.
+        if id == 1 && self.instances.iter().any(|inst| inst.id == 1) {
+            let mut candidate = 2;
+            while self.instances.iter().any(|inst| inst.id == candidate) {
+                candidate = candidate.wrapping_add(1).max(1);
+            }
+            self.next_id = candidate.wrapping_add(1).max(1);
+            return candidate;
+        }
+        id
+    }
+
     /// Frames elapsed.
     #[must_use]
     pub const fn frame(&self) -> u64 {
@@ -1227,8 +1257,7 @@ impl Vm {
         if self.instances.len() >= MAX_INSTANCES {
             return None;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.alloc_instance_id();
         let mut inst = Instance::new(id, None, program);
         self.seed_common_self(&mut inst);
         inst.return_to = return_to;
@@ -1255,8 +1284,7 @@ impl Vm {
         if self.instances.len() >= MAX_INSTANCES {
             return None;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.alloc_instance_id();
         let mut child = Instance::new(id, None, program);
         self.seed_common_self(&mut child);
         self.bind_call_arguments(event, &mut child, args, strings);
@@ -1300,8 +1328,7 @@ impl Vm {
         if self.instances.len() >= MAX_INSTANCES {
             return None;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.alloc_instance_id();
         let mut instance = Instance::new(id, None, program);
         if let Some(self_vars) = self_vars {
             instance.self_vars = self_vars;
@@ -1633,8 +1660,7 @@ impl Vm {
             host.log(LogLevel::Error, "instance limit reached; call dropped");
             return;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.alloc_instance_id();
         let mut child = Instance::new(id, Some(self.instances[caller].id), program);
         child.is_parallel = self.instances[caller].is_parallel;
         self.seed_common_self(&mut child);
@@ -1987,6 +2013,7 @@ fn store_str(
     value: &str,
     cross_writes: &mut Vec<CrossWrite>,
 ) {
+    let value = clamp_string(value);
     let magic = Magic::decode(raw);
     match magic.kind() {
         MagicKind::StrVar => vars.set_str(magic.index() as usize, value),
@@ -2623,9 +2650,33 @@ fn execute(
                     inst.pc += 1;
                     None
                 } else {
-                    let batch_count = if batch_mode { arg(cmd, 4).max(0) } else { 0 };
-                    for offset in 0..=batch_count {
-                        let lhs_raw = raw_lhs.wrapping_add(offset);
+                    let batch_count = if batch_mode {
+                        arg(cmd, 4).clamp(0, MAX_BATCH_COUNT)
+                    } else {
+                        0
+                    };
+                    let count = batch_count as usize;
+                    let (start, v1, v2) = match inst.batch_resume {
+                        Some((resume_pc, offset, saved_v1, saved_v2))
+                            if resume_pc == pc && offset <= count =>
+                        {
+                            (offset, saved_v1, saved_v2)
+                        }
+                        _ => (0, v1, v2),
+                    };
+                    let mut offset = start;
+                    while offset <= count {
+                        if batch_mode {
+                            if *budget == 0 {
+                                inst.batch_resume = Some((pc, offset, v1, v2));
+                                return BlockResult {
+                                    signal: Signal::Continue,
+                                    steps,
+                                };
+                            }
+                            *budget -= 1;
+                        }
+                        let lhs_raw = raw_lhs.wrapping_add(offset as i32);
                         let target = if (flags & 0x10) != 0 {
                             eval_num(lhs_raw, inst, vars)
                         } else {
@@ -2660,7 +2711,9 @@ fn execute(
                         } else {
                             store_num(inst, vars, target, value, cross_writes);
                         }
+                        offset += 1;
                     }
+                    inst.batch_resume = None;
                     inst.pc += 1;
                     None
                 }
@@ -2722,8 +2775,8 @@ fn execute(
                     // Append (`+=`): the existing destination is kept.
                     0x0100 => {
                         let value = read_source();
-                        let mut combined = eval_str(target, inst, vars);
-                        combined.push_str(&value);
+                        let current = eval_str(target, inst, vars);
+                        let combined = append_bounded(&current, &value);
                         store_str(inst, vars, target, &combined, cross_writes);
                     }
                     // `上1行切り取り`: move the first line to the destination and
@@ -2783,7 +2836,7 @@ fn execute(
                         let replaced = if from.is_empty() {
                             text
                         } else {
-                            text.replace(&from, &to)
+                            replace_bounded(&text, &from, &to)
                         };
                         store_str(inst, vars, target, &replaced, cross_writes);
                     }
@@ -6466,5 +6519,107 @@ two"],
         vm.start_event(1).expect("event");
         vm.step_frame(&mut Recorder::default());
         assert_eq!(vm.vars.get(0), i32::MIN);
+    }
+
+    #[test]
+    fn op121_batch_count_is_clamped() {
+        let ev = event(
+            1,
+            "huge_batch",
+            vec![cmd(121, &[2_000_000, 1, 0, 0x1_0004, i32::MAX], &[])],
+        );
+        let mut vm = vm_with(vec![ev]);
+        vm.start_event(1).expect("event");
+        let report = vm.step_frame(&mut Recorder::default());
+        assert_eq!(vm.vars.get(0), 1);
+        assert_eq!(vm.vars.get(MAX_BATCH_COUNT as usize), 1);
+        assert_eq!(
+            vm.vars.get(MAX_BATCH_COUNT as usize + 1),
+            0,
+            "the batch range is capped"
+        );
+        assert!(report.steps <= DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn op121_batch_stays_within_the_frame_budget_and_resumes() {
+        let ev = event(
+            1,
+            "budgeted_batch",
+            vec![cmd(121, &[2_000_000, 1, 0, 0x1_0104, 100], &[])],
+        );
+        let data = wolf_format::commonevent::CommonEventData {
+            version_header: 0x55,
+            version: 0xC9,
+            events: vec![ev],
+            footer: 0x90,
+        };
+        let mut vm = Vm::with_budget(ProgramSet::from_common_events(&data), 8);
+        vm.start_event(1).expect("event");
+        let mut host = Recorder::default();
+
+        let first = vm.step_frame(&mut host);
+        assert_eq!(first.steps, 8, "the whole frame budget is accounted for");
+        for index in 0..=6 {
+            assert_eq!(vm.vars.get(index), 1, "var {index} applied once");
+        }
+        assert_eq!(vm.vars.get(7), 0, "first frame stops at the budget");
+
+        let second = vm.step_frame(&mut host);
+        assert_eq!(second.steps, 8, "resume also stops at the budget");
+        for index in 0..=13 {
+            assert_eq!(
+                vm.vars.get(index),
+                1,
+                "var {index} must not be written twice by the resumed batch"
+            );
+        }
+        assert_eq!(vm.vars.get(14), 0, "second frame stops at the budget");
+    }
+
+    #[test]
+    fn op122_self_append_is_capped_at_max_string_bytes() {
+        let ev = event(
+            1,
+            "append_self",
+            vec![cmd(122, &[3_000_000, 0x0101, 3_000_000], &[])],
+        );
+        let mut vm = vm_with(vec![ev]);
+        let full = "x".repeat(crate::vars::MAX_STRING_BYTES);
+        vm.vars.set_str(0, &full);
+        vm.start_event(1).expect("event");
+        vm.step_frame(&mut Recorder::default());
+        assert_eq!(
+            vm.vars.get_str(0).len(),
+            crate::vars::MAX_STRING_BYTES,
+            "s += s must be truncated at the byte limit"
+        );
+    }
+
+    #[test]
+    fn op122_assignment_into_a_string_slot_is_capped() {
+        let long = "y".repeat(crate::vars::MAX_STRING_BYTES + 128);
+        let ev = event(
+            1,
+            "long_literal",
+            vec![cmd(122, &[3_000_000], &[long.as_str()])],
+        );
+        let mut vm = vm_with(vec![ev]);
+        vm.start_event(1).expect("event");
+        vm.step_frame(&mut Recorder::default());
+        assert_eq!(vm.vars.get_str(0).len(), crate::vars::MAX_STRING_BYTES);
+    }
+
+    #[test]
+    fn instance_ids_wrap_without_overflow_or_collision() {
+        let ev = event(1, "ids", vec![cmd(180, &[0], &[])]);
+        let mut vm = vm_with(vec![ev]);
+        vm.next_id = u32::MAX;
+        assert_eq!(vm.start_event(1), Some(u32::MAX));
+        let wrapped = vm.start_event(1).expect("after wrap");
+        assert_eq!(wrapped, 1);
+        // Force the counter onto a live id: the allocator must skip it.
+        vm.next_id = 1;
+        assert_eq!(vm.start_event(1), Some(2));
     }
 }

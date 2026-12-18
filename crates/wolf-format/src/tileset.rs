@@ -6,9 +6,9 @@
 //!
 //! Two things the real data forces on the loader:
 //!
-//! * The 31 autotile names of tileset 5 are genuinely corrupt on disk (UTF-8
-//!   text that was double-encoded once already). They are kept as raw bytes in
-//!   [`TileSet::raw_autotile_bytes`] and decoded lossily for display only, so a
+//! * Some autotile names of tileset 5 are stored as GBK bytes rather than
+//!   UTF-8/CP932. They are kept as raw bytes in [`TileSet::raw_autotile_bytes`]
+//!   and run through the shared WOLF string decoder for display only, so a
 //!   re-encode never has to invent characters that were not in the file.
 //! * Bits 8 and 9 of the passability word carry data in this game's tilesets
 //!   (values 1, 2 and 3 occur), so the loader exposes them as
@@ -113,7 +113,8 @@ pub struct TileSet {
     pub name: String,
     /// Base tile image path, relative to the game root.
     pub base_image: String,
-    /// Autotile image paths, decoded lossily from [`Self::raw_autotile_bytes`].
+    /// Autotile image paths, decoded from [`Self::raw_autotile_bytes`] with the
+    /// shared WOLF string heuristic (`decode_wolf_str`).
     pub autotiles: Vec<String>,
     /// Autotile image paths exactly as stored, NUL terminator removed.
     ///
@@ -143,7 +144,7 @@ impl TileSet {
         let mut raw_autotile_bytes = Vec::with_capacity(slots);
         for _ in 0..slots {
             let raw = r.t_str_bytes()?.to_vec();
-            autotiles.push(String::from_utf8_lossy(&raw).into_owned());
+            autotiles.push(crate::bytes::decode_wolf_str(&raw));
             raw_autotile_bytes.push(raw);
         }
 
@@ -318,5 +319,48 @@ mod tests {
         assert!(TilePassability::decode(0xFFFF_0000).upper == 0xFFFF);
         assert!(TilePassability::decode(0x0000_4000).downarrow);
         assert!(TilePassability::decode(0x0000_8000).triangle);
+    }
+
+    fn push_t_str(out: &mut Vec<u8>, payload: &[u8]) {
+        out.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out.push(0);
+    }
+
+    #[test]
+    fn autotile_names_decode_through_the_wolf_string_heuristic() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&TileSetData::MAGIC);
+        bytes.push(0x00); // version_header
+        bytes.extend_from_slice(&TileSetData::MAGIC_TYPE);
+        bytes.push(TileSetData::VERSION_209);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // tileset count
+        push_t_str(&mut bytes, b"");
+        push_t_str(&mut bytes, b"MapChip/base.png");
+        // CP932 "テスト", which is not valid UTF-8.
+        let autotile = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
+        push_t_str(&mut bytes, &autotile);
+        for _ in 1..TileSet::autotile_slots(TileSetData::VERSION_209) {
+            push_t_str(&mut bytes, b"");
+        }
+        bytes.push(TileSetData::SEPARATOR);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // tag count
+        bytes.push(TileSetData::SEPARATOR);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // passability count
+        bytes.push(TileSetData::FOOTER);
+
+        let parsed = TileSetData::parse(&bytes).expect("synthetic tileset parses");
+        let tileset = parsed.get(0).expect("tileset exists");
+        assert_eq!(tileset.autotiles[0], "テスト");
+        assert_eq!(tileset.raw_autotile_bytes[0], autotile);
+    }
+
+    #[test]
+    fn gbk_autotile_names_decode_to_their_hanzi() {
+        // Shipped tileset 5 stores GBK text: `8D 82 8E 52` is "高山".
+        assert_eq!(
+            crate::bytes::decode_wolf_str(b"MapChip/b_02\x8d\x82\x8eR_at"),
+            "MapChip/b_02高山_at"
+        );
     }
 }

@@ -61,18 +61,16 @@ fn visible(raw: &str) -> String {
 }
 
 /// Loads SaveData01 into the bedroom HUD (picture 230 shows 行動力). Returns
-/// `Err` when the data dump is absent so callers can skip.
-fn bedroom() -> Result<Game, String> {
+/// `None` only when the data dump is absent so callers can skip.
+fn bedroom() -> Option<Game> {
     let root = data_root();
     let save = root.join("Save").join("SaveData01.sav");
     if (!root.join("BasicData").join("CommonEvent.dat").is_file()
         && !root.join("CommonEvent.dat").is_file())
         || !save.is_file()
     {
-        return Err(format!(
-            "missing WOLF data or save under {}",
-            root.display()
-        ));
+        eprintln!("missing WOLF data or save under {}", root.display());
+        return None;
     }
     let mut game = Game::new(root).expect("open WOLF data");
     // Load the way the retail menu does: the engine's one-shot initialisers run to
@@ -90,10 +88,8 @@ fn bedroom() -> Result<Game, String> {
         .screen
         .iter()
         .any(|picture| picture.number == 230 && visible(&picture.text).contains("行动力"));
-    if !has_hud {
-        return Err("SaveData01 did not load into the bedroom HUD".to_owned());
-    }
-    Ok(game)
+    assert!(has_hud, "SaveData01 did not load into the bedroom HUD");
+    Some(game)
 }
 
 fn on_screen_texts(game: &Game) -> Vec<(i32, String)> {
@@ -117,12 +113,8 @@ fn on_screen_texts(game: &Game) -> Vec<(i32, String)> {
 // ---------------------------------------------------------------------------
 #[test]
 fn message_window_interface_routes_to_the_balloon_library() {
-    let mut game = match bedroom() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(mut game) = bedroom() else {
+        return;
     };
     let warnings_before = game.stats.warnings;
     game.screen.clear();
@@ -162,12 +154,8 @@ fn message_window_interface_routes_to_the_balloon_library() {
 // ---------------------------------------------------------------------------
 #[test]
 fn story_message_types_out() {
-    let mut game = match bedroom() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(mut game) = bedroom() else {
+        return;
     };
     game.auto_advance = false;
     game.screen.clear();
@@ -239,12 +227,8 @@ fn message_wrap_splits_long_lines() {
 #[test]
 fn word_effect_events_are_inert_without_a_bubble() {
     for id in [231u32, 232, 233, 234, 235] {
-        let mut game = match bedroom() {
-            Ok(game) => game,
-            Err(err) => {
-                eprintln!("skipping: {err}");
-                return;
-            }
+        let Some(mut game) = bedroom() else {
+            return;
         };
         game.auto_advance = false;
         game.screen.clear();
@@ -269,12 +253,8 @@ fn word_effect_events_are_inert_without_a_bubble() {
 #[test]
 fn message_window_sub_events_and_always_events_run() {
     for id in [265u32, 266, 267, 268, 269, 270, 271] {
-        let mut game = match bedroom() {
-            Ok(game) => game,
-            Err(err) => {
-                eprintln!("skipping: {err}");
-                return;
-            }
+        let Some(mut game) = bedroom() else {
+            return;
         };
         game.screen.clear();
         let warnings_before = game.stats.warnings;
@@ -289,12 +269,8 @@ fn message_window_sub_events_and_always_events_run() {
     // save is applied and they finish there (CE271 alone ends after 7 frames; the
     // restored self99 guard ends it in one). What stays resident in a loaded bedroom
     // is the implicit message-window event 63.
-    let game = match bedroom() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(game) = bedroom() else {
+        return;
     };
     let ids: Vec<u32> = game
         .vm
@@ -406,12 +382,8 @@ fn screen_transition_and_tint_state_machines() {
 }
 #[test]
 fn font_metrics_fallback_measures_half_em() {
-    let mut game = match bedroom() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: {err}");
-            return;
-        }
+    let Some(mut game) = bedroom() else {
+        return;
     };
     game.screen.clear();
     let mut picture = Picture::new(6200);

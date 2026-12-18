@@ -45,13 +45,7 @@ fn a_resumed_map_keeps_the_mps_suffix_and_finds_its_scenery() {
     game.load_save(&save_path).expect("the shipping save loads");
     game.frame();
 
-    let name = match game.resume_loaded_map() {
-        Ok(name) => name,
-        Err(err) => {
-            eprintln!("skipping: cannot resume the saved map ({err})");
-            return;
-        }
-    };
+    let name = game.resume_loaded_map().expect("resume the saved map");
     assert_eq!(
         game.current_map_path.as_deref(),
         Some(format!("MapData/{name}.mps").as_str()),

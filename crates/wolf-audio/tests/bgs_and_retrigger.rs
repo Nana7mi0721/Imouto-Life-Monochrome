@@ -45,12 +45,12 @@ fn write_pcm16(path: &Path, rate: u32, samples: &[i16]) {
 }
 
 /// A 1 s, 8 kHz file that is silent for the first half and 0.8 for the second.
-fn step_wav() -> (PathBuf, PathBuf) {
+fn step_wav(name: &str) -> (PathBuf, PathBuf) {
     // Work inside the repository's ignored scratch tree: the Windows system temp
     // directory is not writable in this environment.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../work/out")
-        .join(format!("audio_bug17_{}", std::process::id()));
+        .join(format!("audio_bug17_{}_{}", std::process::id(), name));
     let bgm = root.join("BGM");
     std::fs::create_dir_all(&bgm).expect("create fixture root");
     let path = bgm.join("step.wav");
@@ -90,7 +90,7 @@ fn bgs_mixes_under_the_bgm_on_its_own_bus() {
 
 #[test]
 fn replaying_the_same_bgm_path_does_not_restart_the_voice() {
-    let (root, step) = step_wav();
+    let (root, step) = step_wav("bgm_repeat");
     let mut engine = Engine::null_with_overlays(&root, Vec::new());
     let file = step
         .strip_prefix(&root)
@@ -131,7 +131,7 @@ fn replaying_the_same_bgm_path_does_not_restart_the_voice() {
 
 #[test]
 fn replaying_the_same_bgs_path_updates_volume_without_restarting() {
-    let (root, step) = step_wav();
+    let (root, step) = step_wav("bgs_repeat");
     let mut engine = Engine::null_with_overlays(&root, Vec::new());
     let file = step
         .strip_prefix(&root)

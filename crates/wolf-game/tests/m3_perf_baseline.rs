@@ -62,100 +62,94 @@ fn save_path(root: &Path) -> PathBuf {
     root.join("Save").join("SaveData01.sav")
 }
 
-fn new_game() -> Result<Game, String> {
-    let root = data_root();
-    if !root.join("BasicData").join("CommonEvent.dat").is_file()
-        && !root.join("CommonEvent.dat").is_file()
-    {
-        return Err(format!("missing WOLF data under {}", root.display()));
-    }
-    Ok(Game::new(root).expect("open WOLF data"))
+fn new_game() -> Game {
+    Game::new(data_root()).expect("open WOLF data")
 }
 
 /// A fresh game parked in the loaded-save bedroom, with the engine-owned coroutines
 /// running (the same state `m3_event_smoke` calls `bedroom()`).
-fn loaded_bedroom() -> Result<Game, String> {
-    let mut game = new_game()?;
+fn loaded_bedroom() -> Game {
+    let mut game = new_game();
     game.start_engine_events();
     let save = save_path(&data_root());
-    if !save.is_file() {
-        return Err(format!("missing save at {}", save.display()));
-    }
     game.load_save(&save).expect("load save");
     game.auto_advance = true;
     game.auto_choice = false;
-    Ok(game)
+    game
 }
 
 /// Scenario F setup: a fresh game with only the engine-owned coroutines (no save
 /// load, no map). Isolates the fixed per-frame host overhead -- auto-event sync
 /// over the 97 conditional events, map runtime, screen tick/advance, and the
 /// engine's own per-frame poll scripts -- from any user-visible script work.
-fn engine_floor() -> Result<Game, String> {
-    let mut game = new_game()?;
+fn engine_floor() -> Game {
+    let mut game = new_game();
     game.start_engine_events();
     game.auto_advance = true;
-    Ok(game)
+    game
 }
 
 /// Scenario A setup: the retail boot chain up to the title menu (no frames run).
-fn booted_title() -> Result<Game, String> {
-    let mut game = new_game()?;
+fn booted_title() -> Game {
+    let mut game = new_game();
     game.auto_advance = true;
     game.auto_choice = false;
-    game.boot().map_err(|err| err.to_string())?;
-    Ok(game)
+    game.boot().expect("boot title");
+    game
 }
 
 /// Scenario C setup: CE251 from a clean event state, exactly like the m2 baseline.
-fn sleep_run() -> Result<Game, String> {
-    let mut game = new_game()?;
+fn sleep_run() -> Game {
+    let mut game = new_game();
     game.auto_advance = true;
     game.auto_choice = false;
-    if !game.start_event(251) {
-        return Err("common event 251 is not in this build".to_owned());
-    }
-    Ok(game)
+    assert!(
+        game.start_event(251),
+        "common event 251 is not in this build"
+    );
+    game
 }
 
 /// Scenario D setup: loaded bedroom with the night command menu open. The menu
 /// parks waiting for a key, which is the realistic idle-night UI shape.
-fn night_menu() -> Result<Game, String> {
-    let mut game = loaded_bedroom()?;
-    if !game.start_event(245) {
-        return Err("common event 245 is not in this build".to_owned());
-    }
-    Ok(game)
+fn night_menu() -> Game {
+    let mut game = loaded_bedroom();
+    assert!(
+        game.start_event(245),
+        "common event 245 is not in this build"
+    );
+    game
 }
 
 /// The map's night-interface pages only: ev15/16/17/18/19/20/23/26 (copy of the
 /// m3_night_interaction_e2e helper; the story events are left out so they cannot
 /// answer prompts for us).
-fn ui_map() -> Result<Map, String> {
+fn ui_map() -> Map {
     let path = data_root().join("MapData").join("SampleMapA.mps");
-    let bytes = std::fs::read(&path).map_err(|err| format!("cannot read {path:?}: {err}"))?;
-    let mut map = Map::parse(&bytes).map_err(|err| err.to_string())?;
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {path:?}: {err}"));
+    let mut map = Map::parse(&bytes).unwrap_or_else(|err| panic!("parse {path:?}: {err}"));
     map.events
         .retain(|event| matches!(event.id, 15 | 16 | 17 | 18 | 19 | 20 | 23 | 26));
-    Ok(map)
+    map
 }
 
 /// Scenario E setup: the interface composition (status bar, body layers, item
 /// slots, command buttons) entered through CE230 after the map pages start.
 /// The 260 entry frames are setup, not measured; the 180 measured frames are the
 /// steady interface (ev15/16/18 poll the mouse every frame).
-fn night_interface() -> Result<Game, String> {
-    let mut game = loaded_bedroom()?;
-    let map = ui_map()?;
+fn night_interface() -> Game {
+    let mut game = loaded_bedroom();
+    let map = ui_map();
     game.start_pages(&map, None);
     game.vm.vars.set(100, 1);
-    if !game.start_event(230) {
-        return Err("common event 230 is not in this build".to_owned());
-    }
+    assert!(
+        game.start_event(230),
+        "common event 230 is not in this build"
+    );
     for _ in 0..260 {
         game.frame();
     }
-    Ok(game)
+    game
 }
 
 /// One timed run of one scenario.
@@ -195,38 +189,18 @@ impl Run {
 }
 
 /// Runs one warm-up pass (untimed) and `runs` timed passes of `frames` frames.
-///
-/// Returns `None` when the scenario cannot be built (missing data), which is how
-/// the whole test skips.
-fn measure(
-    name: &str,
-    frames: usize,
-    build: &dyn Fn() -> Result<Game, String>,
-    runs: usize,
-) -> Option<Vec<Run>> {
+fn measure(frames: usize, build: &dyn Fn() -> Game, runs: usize) -> Vec<Run> {
     // Warm-up: decode/parse caches and the OS file cache get their first pass.
-    let mut warm = match build() {
-        Ok(game) => game,
-        Err(err) => {
-            eprintln!("skipping: cannot set up {name}: {err}");
-            return None;
-        }
-    };
+    let mut warm = build();
     for _ in 0..frames {
         warm.frame();
     }
     drop(warm);
 
     let mut results = Vec::new();
-    for run_index in 0..runs {
+    for _ in 0..runs {
         let t_setup = Instant::now();
-        let mut game = match build() {
-            Ok(game) => game,
-            Err(err) => {
-                eprintln!("skipping: cannot set up {name} on run {run_index}: {err}");
-                return None;
-            }
-        };
+        let mut game = build();
         let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
 
         let before_instructions = game.stats.instructions;
@@ -294,7 +268,7 @@ fn measure(
             screen_iter_ms,
         });
     }
-    Some(results)
+    results
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -412,16 +386,22 @@ fn m4_perf_baseline() {
         );
         return;
     }
+    let save = root.join("Save").join("SaveData01.sav");
+    if !save.is_file() {
+        eprintln!("skipping: no SaveData01 at {save:?}");
+        return;
+    }
+    let sample_map = root.join("MapData").join("SampleMapA.mps");
+    if !sample_map.is_file() {
+        eprintln!("skipping: no SampleMapA at {sample_map:?}");
+        return;
+    }
 
     const RUNS: usize = 3;
     let mut scenarios: Vec<Scenario> = Vec::new();
 
-    let mut record = |name: &'static str,
-                      frames: usize,
-                      build: &dyn Fn() -> Result<Game, String>| {
-        let Some(runs) = measure(name, frames, build, RUNS) else {
-            return false;
-        };
+    let mut record = |name: &'static str, frames: usize, build: &dyn Fn() -> Game| {
+        let runs = measure(frames, build, RUNS);
 
         // Correctness-only assertions: the scenario ran, the interpreter executed
         // instructions, and nothing logged a warning. No timing thresholds.
@@ -494,28 +474,15 @@ fn m4_perf_baseline() {
             );
         }
         scenarios.push(Scenario { name, frames, runs });
-        true
     };
 
-    if !record("A boot -> title settle", 300, &booted_title) {
-        return;
-    }
-    if !record("B loaded bedroom", 600, &loaded_bedroom) {
-        return;
-    }
-    if !record("C CE251 sleep run", 400, &sleep_run) {
-        return;
-    }
-    if !record("D night menu CE245", 120, &night_menu) {
-        return;
-    }
-    if !record("E night interaction UI", 180, &night_interface) {
-        return;
-    }
+    record("A boot -> title settle", 300, &booted_title);
+    record("B loaded bedroom", 600, &loaded_bedroom);
+    record("C CE251 sleep run", 400, &sleep_run);
+    record("D night menu CE245", 120, &night_menu);
+    record("E night interaction UI", 180, &night_interface);
     // Last, so its numbers cannot warm anything the scripted scenarios rely on.
-    if !record("F engine floor", 600, &engine_floor) {
-        return;
-    }
+    record("F engine floor", 600, &engine_floor);
 
     // Machine-readable-ish table; docs/milestones/M4_PERF.md is filled from this output.
     // The render columns are per-call costs, not part of the frame-loop time:

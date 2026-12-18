@@ -22,11 +22,13 @@ const INITIAL_CAPACITY: usize = 1 << 24;
 
 /// Decompress one LZ block.
 ///
-/// `what` names the block in error messages. The distance is `index` and the
-/// copy is byte by byte, so a run can overlap the bytes it reads — writing the
-/// copy as a slice operation silently corrupts every run shorter than its
-/// distance.
-pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
+/// `max_output` is the largest output the caller is willing to accept; the
+/// block's own declared size must not exceed it, and no token may expand `out`
+/// past that declared size. `what` names the block in error messages. The
+/// distance is `index` and the copy is byte by byte, so a run can overlap the
+/// bytes it reads — writing the copy as a slice operation silently corrupts
+/// every run shorter than its distance.
+pub(super) fn decode(src: &[u8], max_output: usize, what: &'static str) -> Result<Vec<u8>> {
     if src.len() < HEADER_SIZE {
         return Err(Error::field(
             what,
@@ -55,6 +57,13 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
             format!("LZ block declares {dest_size} byte(s), which does not fit this platform"),
         )
     })?;
+    if dest_size > max_output {
+        return Err(Error::field(
+            what,
+            0,
+            format!("LZ block declares {dest_size} byte(s), above the {max_output}-byte limit"),
+        ));
+    }
     let mut coded_size = coded_size as usize;
     let mut out = Vec::with_capacity(dest_size.min(INITIAL_CAPACITY));
     let mut sp = HEADER_SIZE;
@@ -62,6 +71,7 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
     while coded_size > 0 {
         let byte = *src.get(sp).ok_or_else(|| Error::eof(sp, 1, 0))?;
         if byte != keycode {
+            check_write(&out, 1, dest_size, what, sp)?;
             out.push(byte);
             sp += 1;
             coded_size -= 1;
@@ -69,6 +79,7 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
         }
         let next = *src.get(sp + 1).ok_or_else(|| Error::eof(sp + 1, 1, 0))?;
         if next == keycode {
+            check_write(&out, 1, dest_size, what, sp)?;
             out.push(keycode);
             sp += 2;
             coded_size = coded_size.saturating_sub(2);
@@ -134,6 +145,7 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
                 ),
             ));
         }
+        check_write(&out, length, dest_size, what, sp)?;
         // Byte by byte on purpose: the run may overlap itself.
         for _ in 0..length {
             let byte = out[out.len() - index];
@@ -152,6 +164,25 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+/// Refuse a token that would push the output past the declared block size.
+fn check_write(
+    out: &[u8],
+    len: usize,
+    dest_size: usize,
+    what: &'static str,
+    at: usize,
+) -> Result<()> {
+    let end = out.len().saturating_add(len);
+    if end > dest_size {
+        return Err(Error::field(
+            what,
+            at,
+            format!("LZ token expands the output to {end} byte(s), past the declared {dest_size}"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -174,8 +205,36 @@ mod tests {
         block.push(1);
         assert_eq!(block.len(), 9 + 7);
         assert_eq!(
-            decode(&block, "test").unwrap(),
+            decode(&block, 64, "test").unwrap(),
             b"ab\xFFb\xFFb\xFFb\xFFb\xFF"
         );
+    }
+
+    #[test]
+    fn a_declared_size_above_the_limit_is_rejected_before_allocating() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        block.extend_from_slice(&9u32.to_le_bytes());
+        block.push(0xFF);
+        let error = decode(&block, 1024, "bomb").expect_err("declared size must be bounded");
+        assert!(
+            matches!(error, crate::error::Error::Field { .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn tokens_may_not_expand_past_the_declared_size() {
+        // destsize 5, keycode 0xFF: literals "ab" then a back-reference of
+        // length 8, which would grow the output to 10 bytes.
+        let mut block = Vec::new();
+        block.extend_from_slice(&5u32.to_le_bytes());
+        block.extend_from_slice(&12u32.to_le_bytes()); // 9-byte header + 3 coded bytes
+        block.push(0xFF);
+        block.extend_from_slice(b"ab");
+        block.push(0xFF);
+        block.push(32); // length 8 - MIN_COMPRESS(4) = 4
+        block.push(0); // distance 1
+        assert!(decode(&block, 5, "overflow").is_err());
     }
 }

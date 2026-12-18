@@ -548,10 +548,7 @@ fn save_ui_writes_slot3_then_loads_it_back() {
     let mut loader = Game::new(data_root()).expect("open WOLF data");
     loader.auto_advance = true;
     loader.auto_choice = false;
-    if let Err(err) = loader.boot() {
-        eprintln!("skipping: {err}");
-        return;
-    }
+    loader.boot().expect("boot title");
 
     let mut frames_run = 0usize;
     let mut title_menu: Option<Vec<String>> = None;

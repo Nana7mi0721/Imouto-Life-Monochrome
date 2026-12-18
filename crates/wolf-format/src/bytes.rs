@@ -45,13 +45,13 @@ impl<'a> Reader<'a> {
     /// Bytes left after the cursor.
     #[must_use]
     pub const fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.buf.len().saturating_sub(self.pos)
     }
 
-    /// Whether the cursor sits exactly at the end.
+    /// Whether the cursor sits at or past the end.
     #[must_use]
     pub const fn at_end(&self) -> bool {
-        self.pos == self.buf.len()
+        self.pos >= self.buf.len()
     }
 
     /// The whole underlying buffer.
@@ -62,20 +62,26 @@ impl<'a> Reader<'a> {
 
     /// Borrow `n` bytes and advance.
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.remaining() < n {
+        let Some(end) = self.pos.checked_add(n) else {
+            return Err(Error::eof(self.pos, n, self.remaining()));
+        };
+        if end > self.buf.len() {
             return Err(Error::eof(self.pos, n, self.remaining()));
         }
-        let out = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(out)
     }
 
     /// Borrow the next `n` bytes without advancing.
     pub fn peek(&self, n: usize) -> Result<&'a [u8]> {
-        if self.remaining() < n {
+        let Some(end) = self.pos.checked_add(n) else {
+            return Err(Error::eof(self.pos, n, self.remaining()));
+        };
+        if end > self.buf.len() {
             return Err(Error::eof(self.pos, n, self.remaining()));
         }
-        Ok(&self.buf[self.pos..self.pos + n])
+        Ok(&self.buf[self.pos..end])
     }
 
     /// Advance without looking at the bytes.
@@ -685,5 +691,34 @@ mod tests {
                 have: 0,
             })
         );
+    }
+
+    #[test]
+    fn a_cursor_past_the_end_reports_empty_and_never_panics() {
+        let mut reader = Reader::new(b"abc");
+        reader.set_pos(reader.len() + 10);
+        assert_eq!(reader.remaining(), 0);
+        assert!(reader.at_end());
+        assert!(reader.take(0).is_err());
+        assert!(reader.take(1).is_err());
+        assert!(reader.peek(0).is_err());
+        assert!(reader.peek(1).is_err());
+        assert!(reader.u8().is_err());
+        assert!(reader.skip(1).is_err());
+        assert_eq!(reader.u32_array(0).unwrap(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn take_and_peek_reject_length_overflow() {
+        let mut reader = Reader::new(b"abc");
+        assert!(matches!(reader.take(usize::MAX), Err(Error::Eof { .. })));
+        assert!(matches!(reader.peek(usize::MAX), Err(Error::Eof { .. })));
+        assert_eq!(reader.pos(), 0, "a failed take must not advance");
+
+        reader.set_pos(usize::MAX);
+        assert!(reader.take(1).is_err());
+        assert!(reader.peek(1).is_err());
+        assert_eq!(reader.remaining(), 0);
+        assert!(reader.at_end());
     }
 }

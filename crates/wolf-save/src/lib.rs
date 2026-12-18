@@ -188,7 +188,16 @@ pub struct SaveFile {
     /// Plaintext header.
     pub header: SaveHeader,
     /// Save name (`m_name`), trailing NUL stripped.
+    ///
+    /// Decoded lossily for display only; the exact on-disk bytes live in
+    /// [`SaveFile::name_raw`].
     pub name: String,
+    /// The `MemData<WORD>` body of the save name exactly as parsed, terminator
+    /// included.
+    ///
+    /// Writes back verbatim while [`SaveFile::name`] still matches what these
+    /// bytes decode to, which is what keeps CP932/GBK save names lossless.
+    pub name_raw: Vec<u8>,
     /// Format version (`m_fileVersion`); 0x8C here.
     pub file_version: u16,
     /// Whether strings are UTF-8 (from `header.raw[6] == 0x55`).
@@ -346,6 +355,7 @@ impl SaveFile {
         Ok(SaveFile {
             header: SaveHeader { raw, start_byte },
             name,
+            name_raw,
             file_version,
             is_utf8,
             part1,
@@ -409,21 +419,7 @@ impl SaveFile {
     /// The typed views are not refreshed; they still describe the bytes that were
     /// parsed. Re-run [`SaveFile::parse`] on the output to get matching views.
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let mut name_bytes = self.name.as_bytes().to_vec();
-        name_bytes.push(0);
-        let name_len = match u16::try_from(name_bytes.len()) {
-            Ok(len) => len,
-            Err(_) => {
-                return Err(Error::field(
-                    "save name",
-                    0,
-                    format!(
-                        "{} byte(s) including the terminator; a MemData<WORD> holds at most 65535",
-                        name_bytes.len()
-                    ),
-                ));
-            }
-        };
+        let (name_len, name_bytes) = self.encoded_name()?;
 
         let body_len: usize = self.chunks.iter().map(|chunk| chunk.len).sum();
         let mut out = Vec::with_capacity(CRYPT_START + 1 + 2 + name_bytes.len() + 2 + body_len + 1);
@@ -569,10 +565,10 @@ impl SaveFile {
     ///
     /// Returns false (and changes nothing) when the index is out of range.
     pub fn set_normal_var(&mut self, index: usize, value: i32) -> Result<bool> {
-        if !self.part3.set_normal_var(index, value) {
+        let mut part = self.part3.clone();
+        if !part.set_normal_var(index, value) {
             return Ok(false);
         }
-        let part = self.part3.clone();
         self.set_part3(&part)?;
         Ok(true)
     }
@@ -585,10 +581,10 @@ impl SaveFile {
 
     /// Overwrite one self variable and re-encode the tables.
     pub fn set_self_var(&mut self, event: u32, slot: usize, value: i32) -> Result<bool> {
-        if !self.part3.set_self_var(event, slot, value) {
+        let mut part = self.part3.clone();
+        if !part.set_self_var(event, slot, value) {
             return Ok(false);
         }
-        let part = self.part3.clone();
         self.set_part3(&part)?;
         Ok(true)
     }
@@ -602,10 +598,10 @@ impl SaveFile {
 
     /// Overwrite one self string variable and re-encode the tables.
     pub fn set_self_string(&mut self, event: u32, slot: usize, text: &str) -> Result<bool> {
-        if !self.part3.set_self_string(event, slot, text) {
+        let mut part = self.part3.clone();
+        if !part.set_self_string(event, slot, text) {
             return Ok(false);
         }
-        let part = self.part3.clone();
         self.set_part3(&part)?;
         Ok(true)
     }
@@ -720,21 +716,7 @@ impl SaveFile {
     /// as a little-endian u16. The result is **not** encrypted -- feed it to
     /// [SaveFile::to_bytes_rebuilt] to get something the game can load.
     pub fn rebuild(&self) -> Result<Vec<u8>> {
-        let mut name_bytes = self.name.as_bytes().to_vec();
-        name_bytes.push(0);
-        let name_len = match u16::try_from(name_bytes.len()) {
-            Ok(len) => len,
-            Err(_) => {
-                return Err(Error::field(
-                    "save name",
-                    0,
-                    format!(
-                        "{} byte(s) including the terminator; a MemData<WORD> holds at most 65535",
-                        name_bytes.len()
-                    ),
-                ));
-            }
-        };
+        let (name_len, name_bytes) = self.encoded_name()?;
 
         let part1 = self.part1.to_bytes(self.file_version)?;
         let part2 = self.part2.to_bytes(self.file_version)?;
@@ -780,6 +762,36 @@ impl SaveFile {
             .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
         out[2] = checksum;
         Ok(out)
+    }
+
+    /// Length-prefixed body for the save name field.
+    ///
+    /// The parsed bytes go back untouched while [`SaveFile::name`] still equals
+    /// their lossy decoding; a renamed save writes its new name as UTF-8 plus
+    /// the NUL terminator.
+    fn encoded_name(&self) -> Result<(u16, Vec<u8>)> {
+        let unchanged = String::from_utf8_lossy(strip_nul(&self.name_raw)) == self.name;
+        let name_bytes = if unchanged {
+            self.name_raw.clone()
+        } else {
+            let mut bytes = self.name.as_bytes().to_vec();
+            bytes.push(0);
+            bytes
+        };
+        let len = match u16::try_from(name_bytes.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                return Err(Error::field(
+                    "save name",
+                    0,
+                    format!(
+                        "{} byte(s) including the terminator; a MemData<WORD> holds at most 65535",
+                        name_bytes.len()
+                    ),
+                ));
+            }
+        };
+        Ok((len, name_bytes))
     }
 
     /// Encrypt [SaveFile::rebuild]: the exact bytes to write to disk.
@@ -973,5 +985,138 @@ pub(crate) fn ensure_fits(
                 r.remaining()
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal version-0 save with one normal-variable row, one event list
+    /// and one CSelf5 body, using the caller's raw name bytes.
+    fn synthetic_save_bytes(name: &[u8]) -> Vec<u8> {
+        let mut plain = vec![0u8; HEADER_LEN];
+        plain[6] = 0x55;
+        plain.push(START_BYTE);
+        plain.extend_from_slice(
+            &u16::try_from(name.len())
+                .expect("name length")
+                .to_le_bytes(),
+        );
+        plain.extend_from_slice(name);
+        plain.extend_from_slice(&0u16.to_le_bytes());
+
+        // SavePart1 (version 0): 12 + chip MemData + 7 auto tiles + 3 counts.
+        plain.extend_from_slice(&[0u8; 56]);
+        // SavePart2 (version 0): fixed zero-valued fields.
+        plain.extend_from_slice(&[0u8; 170]);
+
+        // SavePart3: one row (normal vars 10, 20), one event list [5], one
+        // slot holding the CSelf5 body "hi\0".
+        plain.extend_from_slice(&1u32.to_le_bytes()); // var1
+        plain.extend_from_slice(&0u32.to_le_bytes()); // var2 = 0 groups
+        plain.extend_from_slice(&1u32.to_le_bytes()); // var3 = 1 row
+        plain.extend_from_slice(&2u32.to_le_bytes()); // row_counts[0]
+        plain.extend_from_slice(&10u32.to_le_bytes());
+        plain.extend_from_slice(&20u32.to_le_bytes());
+        plain.extend_from_slice(&0u32.to_le_bytes()); // var4 = 0 mds1
+        plain.extend_from_slice(&1u32.to_le_bytes()); // var5 = 1 list
+        plain.push(1); // list_counts[0]
+        plain.extend_from_slice(&5u32.to_le_bytes());
+        plain.extend_from_slice(&1u32.to_le_bytes()); // var6 = 1 slot
+        plain.push(1); // slot_counts[0]
+
+        // file_version 0 uses 2-byte MemData lengths (the width flips at 0x6F).
+        plain.extend_from_slice(&3u16.to_le_bytes());
+        plain.extend_from_slice(&[b'h', b'i', 0]);
+
+        plain.extend_from_slice(&[0u8; 82]); // SavePart4 (version 0)
+        plain.extend_from_slice(&[0u8; 2]); // SavePart5 (version 0, 0 events)
+        plain.extend_from_slice(&[0x6F, 0, 0, 0, 0]); // VariableDatabase, 0 types
+        plain.push(0); // SavePart7 gate
+        plain.push(END_BYTE);
+        plain[2] = plain[CRYPT_START..]
+            .iter()
+            .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+        plain
+    }
+
+    fn parse_synthetic(name: &[u8]) -> SaveFile {
+        let plain = synthetic_save_bytes(name);
+        let encrypted = encrypt(&plain).expect("encrypt");
+        SaveFile::parse(&encrypted).expect("parse synthetic save")
+    }
+
+    #[test]
+    fn legacy_encoded_save_names_survive_serialize_and_rebuild() {
+        // CP932 "妹" and GBK "妹": both invalid UTF-8, so the lossy display
+        // name cannot reproduce the bytes.
+        for raw in [&b"\x96\x85\0"[..], &b"\xC3\xC3\0"[..]] {
+            let plain = synthetic_save_bytes(raw);
+            let encrypted = encrypt(&plain).expect("encrypt");
+            let save = SaveFile::parse(&encrypted).expect("parse");
+            assert_eq!(save.name_raw, raw);
+
+            let serialized = save.serialize().expect("serialize");
+            let len_at = CRYPT_START + 1;
+            let name_len =
+                u16::from_le_bytes([serialized[len_at], serialized[len_at + 1]]) as usize;
+            assert_eq!(
+                &serialized[len_at + 2..len_at + 2 + name_len],
+                raw,
+                "serialize must copy the untouched raw name through"
+            );
+            assert_eq!(
+                save.to_bytes_rebuilt().expect("rebuild"),
+                encrypted,
+                "the typed rebuild must keep the raw name and all other bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_name_is_encoded_as_utf8_with_a_terminator() {
+        let save = parse_synthetic(b"\x96\x85\0");
+        let mut renamed = save;
+        renamed.name = "renamed".to_owned();
+        let bytes = renamed.to_bytes().expect("to_bytes");
+        let fresh = SaveFile::parse(&bytes).expect("reparse");
+        assert_eq!(fresh.name, "renamed");
+        assert_eq!(fresh.name_raw, b"renamed\0");
+    }
+
+    #[test]
+    fn failed_part3_reencode_leaves_the_tables_and_bytes_untouched() {
+        let plain = synthetic_save_bytes(b"ok\0");
+        let encrypted = encrypt(&plain).expect("encrypt");
+        let mut save = SaveFile::parse(&encrypted).expect("parse");
+        assert_eq!(save.normal_var(0), Some(10));
+        assert_eq!(save.self_var(0, 0), Some(5));
+        assert_eq!(save.self_string(0, 0), Some("hi"));
+
+        assert!(save.set_normal_var(0, 99).expect("set_normal_var"));
+        assert!(save.set_self_var(0, 0, -7).expect("set_self_var"));
+        assert!(save
+            .set_self_string(0, 0, "changed")
+            .expect("set_self_string"));
+        let bytes = save.to_bytes().expect("to_bytes");
+        let fresh = SaveFile::parse(&bytes).expect("reparse");
+        assert_eq!(fresh.normal_var(0), Some(99));
+        assert_eq!(fresh.self_var(0, 0), Some(-7));
+        assert_eq!(fresh.self_string(0, 0), Some("changed"));
+
+        // Break SavePart3 so re-encoding fails. An edit that cannot be committed
+        // must not leave the in-memory table half-mutated.
+        let mut broken = fresh;
+        broken.part3.list_counts.push(3);
+        let snapshot = broken.part3.clone();
+        let before = broken.to_bytes().expect("serialize untouched bytes");
+        assert!(broken.set_normal_var(0, 1).is_err());
+        assert_eq!(broken.part3, snapshot);
+        assert!(broken.set_self_var(0, 0, 1).is_err());
+        assert_eq!(broken.part3, snapshot);
+        assert!(broken.set_self_string(0, 0, "nope").is_err());
+        assert_eq!(broken.part3, snapshot);
+        assert_eq!(broken.to_bytes().expect("still untouched"), before);
     }
 }

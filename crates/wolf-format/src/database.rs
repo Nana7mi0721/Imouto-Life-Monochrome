@@ -90,8 +90,9 @@ impl Database {
             ));
         }
         let mut types = Vec::with_capacity(type_count);
+        let mut empty_rows_used = 0usize;
         for _ in 0..type_count {
-            types.push(DatabaseType::read(&mut r)?);
+            types.push(DatabaseType::read(&mut r, &mut empty_rows_used)?);
         }
         let footer = r.u8()?;
         let want_footer = generation.database_footer();
@@ -462,7 +463,7 @@ impl DatabaseType {
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+    fn read(r: &mut Reader<'_>, empty_rows_used: &mut usize) -> Result<Self> {
         r.expect(&Database::TYPE_SEPARATOR, "database type separator")?;
         let data_id_method = r.u32()?;
         let field_count = r.u32()? as usize;
@@ -494,12 +495,26 @@ impl DatabaseType {
         // fields at all stores zero-byte rows — `SysDatabase.dat` type 14 is
         // exactly that: 800 rows of nothing — so only a non-zero row size bounds
         // the count against the remaining bytes.
-        let row_bytes = fields.len() * 4;
+        let row_bytes = fields.len().checked_mul(4).ok_or_else(|| {
+            Error::field(
+                "database field count",
+                r.pos(),
+                "field table size overflows usize",
+            )
+        })?;
         let fits = match r.remaining().checked_div(row_bytes) {
             Some(max_rows) => row_count <= max_rows,
             // A type with no fields stores zero-byte rows, so the remaining
-            // bytes cannot bound the count; only a sanity limit applies.
-            None => row_count <= MAX_EMPTY_ROWS,
+            // bytes cannot bound the count; a whole-database budget does.
+            None => {
+                let budget = MAX_EMPTY_ROWS_TOTAL.saturating_sub(*empty_rows_used);
+                if row_count <= MAX_EMPTY_ROWS && row_count <= budget {
+                    *empty_rows_used += row_count;
+                    true
+                } else {
+                    false
+                }
+            }
         };
         if !fits {
             return Err(Error::field(
@@ -579,6 +594,11 @@ impl DatabaseType {
 /// Upper bound on rows of a type that has no fields, where every row occupies
 /// zero bytes and the remaining-bytes check cannot constrain the count.
 const MAX_EMPTY_ROWS: usize = 1_000_000;
+
+/// Whole-database budget for zero-field rows, shared across every type. A file
+/// with many empty tables would otherwise multiply the per-type allowance; the
+/// shipped databases use far fewer than this (539 in total).
+const MAX_EMPTY_ROWS_TOTAL: usize = 100_000;
 
 /// Number of string columns in a field table.
 fn string_columns(fields: &[FieldKind]) -> usize {
@@ -707,6 +727,9 @@ impl ProjectNames {
     /// hundred bytes. The bound stops a corrupt length word from being followed.
     pub const MAX_NAME_BYTES: usize = 4096;
 
+    /// Hard ceiling on the number of type records a companion may describe.
+    const MAX_TYPES: usize = 100_000;
+
     /// Read the names of a `.project` file belonging to a database with
     /// `type_count` types.
     ///
@@ -715,12 +738,19 @@ impl ProjectNames {
     /// one. Records are then walked in order, and a record that does not parse
     /// stops the walk and leaves every later type unnamed.
     pub fn parse(project: &[u8], type_count: usize) -> Self {
-        if u32_at(project, 0) != Some(type_count as u32) {
+        let Ok(declared) = u32::try_from(type_count) else {
+            return Self::default();
+        };
+        if u32_at(project, 0) != Some(declared) {
             return Self::default();
         }
-        let mut types = Vec::with_capacity(type_count);
+        // A record is far larger than eight bytes; cap the initial reservation
+        // by the bytes actually present so a forged count cannot reserve
+        // gigabytes, and stop the walk at the same hard ceiling.
+        let capacity = type_count.min(project.len() / 8).min(Self::MAX_TYPES);
+        let mut types = Vec::with_capacity(capacity);
         let mut at = 4usize;
-        for _ in 0..type_count {
+        for _ in 0..type_count.min(Self::MAX_TYPES) {
             let Some((record, end)) = project_type_at(project, at) else {
                 break;
             };
@@ -823,7 +853,8 @@ fn non_empty(name: &str) -> Option<&str> {
 
 /// Little-endian `u32` at `at`.
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
-    let bytes = data.get(at..at + 4)?;
+    let end = at.checked_add(4)?;
+    let bytes = data.get(at..end)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -837,13 +868,14 @@ fn name_at(data: &[u8], at: usize) -> Option<(String, usize)> {
     if len == 0 || len > ProjectNames::MAX_NAME_BYTES {
         return None;
     }
-    let start = at + 4;
-    let raw = data.get(start..start + len)?;
+    let start = at.checked_add(4)?;
+    let end = start.checked_add(len)?;
+    let raw = data.get(start..end)?;
     let (terminator, text) = raw.split_last()?;
     if *terminator != 0 {
         return None;
     }
-    Some((decode_project_name(text), start + len))
+    Some((decode_project_name(text), end))
 }
 
 /// Decode one .project name.
@@ -870,7 +902,7 @@ fn decode_project_name(text: &[u8]) -> String {
 fn project_type_at(project: &[u8], at: usize) -> Option<(ProjectTypeNames, usize)> {
     let (name, mut offset) = name_at(project, at)?;
     let field_count = u32_at(project, offset)? as usize;
-    offset += 4;
+    offset = offset.checked_add(4)?;
     // A field name is at least 5 bytes (length word plus terminator), so a count
     // larger than the file cannot be honest; the bound only stops a wild
     // allocation from a corrupt word.
@@ -884,7 +916,7 @@ fn project_type_at(project: &[u8], at: usize) -> Option<(ProjectTypeNames, usize
         offset = next;
     }
     let row_count = u32_at(project, offset)? as usize;
-    offset += 4;
+    offset = offset.checked_add(4)?;
     if row_count > project.len() / 5 {
         return None;
     }
@@ -905,23 +937,23 @@ fn project_type_at(project: &[u8], at: usize) -> Option<(ProjectTypeNames, usize
     }
     // Block 1: one note per field.
     let notes = u32_at(project, offset)? as usize;
-    offset += 4;
+    offset = offset.checked_add(4)?;
     for _ in 0..notes {
         offset = name_at(project, offset)?.1;
     }
     // Block 2: per field, a list of string arguments.
     let entries = u32_at(project, offset)? as usize;
-    offset += 4;
+    offset = offset.checked_add(4)?;
     for _ in 0..entries {
         let arguments = u32_at(project, offset)? as usize;
-        offset += 4;
+        offset = offset.checked_add(4)?;
         for _ in 0..arguments {
             offset = name_at(project, offset)?.1;
         }
     }
     // Block 3: per field, a list of numeric arguments.
     let entries = u32_at(project, offset)? as usize;
-    offset += 4;
+    offset = offset.checked_add(4)?;
     for _ in 0..entries {
         let arguments = u32_at(project, offset)? as usize;
         offset = offset
@@ -1205,5 +1237,44 @@ mod tests {
                 name: "label".to_owned()
             })
         );
+    }
+
+    /// A database whose types all have zero fields, so every row occupies zero
+    /// bytes and only the empty-row budget can bound the count.
+    fn empty_row_database(rows_per_type: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&Database::MAGIC);
+        bytes.push(0x00); // version_header: 2.00 line
+        bytes.extend_from_slice(&Database::MAGIC_TYPE);
+        bytes.push(0xC1); // 2.00 database version
+        bytes.extend_from_slice(&(rows_per_type.len() as u32).to_le_bytes());
+        for &rows in rows_per_type {
+            bytes.extend_from_slice(&Database::TYPE_SEPARATOR);
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // data_id_method
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // field_count
+            bytes.extend_from_slice(&rows.to_le_bytes()); // row_count
+        }
+        bytes.push(0xC1); // footer
+        bytes
+    }
+
+    #[test]
+    fn empty_rows_are_budgeted_across_the_whole_database() {
+        let over = empty_row_database(&[60_000, 60_000]);
+        let error = Database::parse(&over).expect_err("cumulative empty rows exceed the budget");
+        assert!(matches!(error, Error::Field { .. }), "got {error:?}");
+
+        let within = empty_row_database(&[60_000, 40_000]);
+        let parsed = Database::parse(&within).expect("budget is shared, not per type");
+        assert_eq!(parsed.types.len(), 2);
+        assert_eq!(parsed.types[0].rows.len(), 60_000);
+        assert_eq!(parsed.types[1].rows.len(), 40_000);
+    }
+
+    #[test]
+    fn a_forged_project_type_count_does_not_reserve_gigabytes() {
+        let project = u32::MAX.to_le_bytes();
+        let names = ProjectNames::parse(&project, u32::MAX as usize);
+        assert!(names.is_empty());
     }
 }

@@ -18,6 +18,7 @@ game window. Windows executables are only opened for a PE/ZIP magic check.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from importlib import metadata
@@ -277,25 +279,78 @@ def load_config() -> dict[str, object]:
     return raw if isinstance(raw, dict) else {}
 
 
+@contextlib.contextmanager
+def _config_lock() -> Iterable[None]:
+    lock_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise SystemExit(f"error: cannot create config directory for {lock_path}")
+    deadline = time.monotonic() + 5.0
+    handle: int | None = None
+    while handle is None:
+        try:
+            handle = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 30.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"error: timed out waiting for config lock {lock_path}")
+            time.sleep(0.05)
+        except OSError:
+            raise SystemExit(f"error: cannot create config lock {lock_path}")
+    try:
+        yield
+    finally:
+        if handle is not None:
+            try:
+                os.close(handle)
+            finally:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def save_config(opts: Options) -> None:
     payload = {
         "version": opts.version,
         "data_root": opts.data_root,
         "skip_build": opts.skip_build,
     }
-    tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.tmp")
-    try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, CONFIG_PATH)
-    except OSError:
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with _config_lock():
+        descriptor: int | None = None
+        tmp: Path | None = None
         try:
-            tmp.unlink(missing_ok=True)
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, tmp_name = tempfile.mkstemp(
+                prefix=f".{CONFIG_PATH.name}.",
+                suffix=".tmp",
+                dir=CONFIG_PATH.parent,
+            )
+            tmp = Path(tmp_name)
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+                descriptor = None
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, CONFIG_PATH)
         except OSError:
-            pass
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _is_wsl_bash_shim(path_str: str) -> bool:

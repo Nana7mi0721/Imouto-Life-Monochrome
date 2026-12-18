@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -169,6 +171,43 @@ class DeltaMediaTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             delta_media.render_body("Picture/a.png", bodies)
+
+    def test_pack_delta_rejects_unsafe_base_and_out_of_range_geometry(self) -> None:
+        payload = body(rgba_image(1, 1, [(1, 2, 3, 255)]))
+        cases = (
+            (1, (2, 2), (0, 0, 1, 1), "../escape.png"),
+            (1, (2, 2), (0, 0, 1, 1), "/absolute.png"),
+            (1, (2, 2), (1, 1, 2, 2), "Picture/base.png"),
+            (2, (2, 2), (0, 0, 1, 1), "Picture/base.png"),
+            (1, (70_000, 2), (0, 0, 1, 1), "Picture/base.png"),
+            (9, (2, 2), (0, 0, 1, 1), "Picture/base.png"),
+        )
+        for mode, canvas, rect, base in cases:
+            with self.subTest(mode=mode, canvas=canvas, rect=rect, base=base):
+                with self.assertRaises(SystemExit):
+                    delta_media.pack_delta(mode, canvas, rect, base, payload)
+
+    def test_16_bit_png_is_rejected_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "deep.png"
+            Image.new("I;16", (2, 2), 7).save(path, format="PNG")
+            with self.assertRaises(SystemExit) as raised:
+                delta_media.validate_media_inputs({"Picture/deep.png": path})
+            self.assertIn("PNG mode", str(raised.exception))
+            with self.assertRaises(SystemExit):
+                delta_media.load_rgba(path)
+
+    def test_write_report_uses_an_atomic_unique_temporary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / "report.json"
+            delta_media.write_report(report, {"schema": "wolf-lossless-media-v2"})
+            self.assertEqual(
+                json.loads(report.read_text(encoding="utf-8"))["schema"],
+                "wolf-lossless-media-v2",
+            )
+            leftovers = sorted(path.name for path in root.iterdir() if path != report)
+            self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

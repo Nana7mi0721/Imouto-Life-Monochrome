@@ -16,6 +16,7 @@
 //! handles it), audio playback (Godot's own decoders handle ogg/mp3/wav), and the
 //! engine-side debug overlays. Those arrive in later migration phases.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,57 @@ use wolf_game::game::BOOT_MAP;
 use wolf_game::message::{self, Run as MessageRun};
 use wolf_game::{Game, OverlayLayer};
 use wolf_vm::{ChoiceReply, SoundAction, SoundChannel, WaitState};
+
+/// Upper bounds for values crossing the GDScript boundary.
+const MAX_ASSET_CACHE_BYTES: i64 = 1024 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const MAX_TITLEBAR_ICON_DIMENSION: i32 = 1024;
+
+fn asset_cache_limit(bytes: i64) -> Option<usize> {
+    if bytes <= 0 || bytes > MAX_ASSET_CACHE_BYTES {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+#[cfg(any(windows, test))]
+fn titlebar_icon_size_supported(width: i32, height: i32) -> bool {
+    (1..=MAX_TITLEBAR_ICON_DIMENSION).contains(&width)
+        && (1..=MAX_TITLEBAR_ICON_DIMENSION).contains(&height)
+}
+
+/// Builds the diagnostics lines only when `(len, sum)` changed.
+///
+/// The public Godot array is rebuilt from this vector and marked read-only, so
+/// scripts can never mutate the cache that the cheap signature reuse relies on.
+#[derive(Default)]
+struct DiagnosticsSnapshot {
+    signature: (usize, u64),
+    lines: Vec<String>,
+}
+
+impl DiagnosticsSnapshot {
+    fn refresh(&mut self, diagnostics: &BTreeMap<String, u64>) -> bool {
+        let signature = (
+            diagnostics.len(),
+            diagnostics
+                .values()
+                .fold(0u64, |total, count| total.wrapping_add(*count)),
+        );
+        if self.signature == signature {
+            return false;
+        }
+        self.signature = signature;
+        self.lines.clear();
+        self.lines.extend(
+            diagnostics
+                .iter()
+                .take(20)
+                .map(|(text, count)| format!("{count}x {text}")),
+        );
+        true
+    }
+}
 
 struct WolfGdext;
 
@@ -105,7 +157,7 @@ struct WolfGame {
     touch_mode: bool,
     asset_cache_bytes: Option<usize>,
     diagnostics_cache: Array<GString>,
-    diagnostics_signature: (usize, u64),
+    diagnostics_snapshot: DiagnosticsSnapshot,
 }
 
 #[godot_api]
@@ -118,8 +170,8 @@ impl IRefCounted for WolfGame {
             root: None,
             touch_mode: false,
             asset_cache_bytes: None,
-            diagnostics_cache: Array::new(),
-            diagnostics_signature: (0, 0),
+            diagnostics_cache: Array::new().into_read_only(),
+            diagnostics_snapshot: DiagnosticsSnapshot::default(),
         }
     }
 }
@@ -154,8 +206,8 @@ impl WolfGame {
                     env!("CARGO_PKG_VERSION")
                 );
                 self.root = Some(root);
-                self.diagnostics_cache.clear();
-                self.diagnostics_signature = (0, 0);
+                self.diagnostics_cache = Array::new().into_read_only();
+                self.diagnostics_snapshot = DiagnosticsSnapshot::default();
                 self.game = Some(game);
                 true
             }
@@ -314,13 +366,18 @@ impl WolfGame {
         }
     }
 
-    /// Configures the decoded RGBA asset cache limit in bytes (ignores `<= 0`).
+    /// Configures the decoded RGBA asset cache limit in bytes.
+    ///
+    /// The value must be in `1..=MAX_ASSET_CACHE_BYTES`; out-of-range values are
+    /// rejected instead of being silently clamped to the platform `usize` limit.
     #[func]
     fn set_asset_cache_bytes(&mut self, bytes: i64) {
-        if bytes <= 0 {
+        let Some(limit) = asset_cache_limit(bytes) else {
+            godot_warn!(
+                "wolf-gdext: rejected asset cache limit {bytes} bytes (allowed 1..={MAX_ASSET_CACHE_BYTES})"
+            );
             return;
-        }
-        let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
+        };
         self.asset_cache_bytes = Some(limit);
         if let Some(game) = self.game.as_mut() {
             game.set_asset_cache_bytes(limit);
@@ -686,7 +743,7 @@ impl WolfGame {
     /// * `overlays`: array of `{kind: "colour"|"frozen", color: Color, alpha: float}`;
     /// * `sounds`: array of `{channel, action, file, volume, frames}`;
     /// * `freeze`: true when the scene should snapshot the previous frame;
-    /// * `pictures`, `idle`, `diagnostics`.
+    /// * `pictures`, `idle`, and a read-only `diagnostics` array.
     #[func]
     fn frame(&mut self) -> VarDictionary {
         let mut packet = VarDictionary::new();
@@ -694,7 +751,7 @@ impl WolfGame {
             game,
             atlas,
             diagnostics_cache,
-            diagnostics_signature,
+            diagnostics_snapshot,
             ..
         } = self;
         let Some(game) = game.as_mut() else {
@@ -858,19 +915,15 @@ impl WolfGame {
         // their counts only increase. A cheap (len, sum) signature is therefore
         // enough to tell whether the formatted snapshot changed, and it keeps
         // twenty `format!` allocations off every idle frame.
-        let signature = (
-            game.diagnostics.len(),
-            game.diagnostics
-                .values()
-                .fold(0u64, |total, count| total.wrapping_add(*count)),
-        );
-        if *diagnostics_signature != signature {
-            *diagnostics_signature = signature;
-            diagnostics_cache.clear();
-            for (text, count) in game.diagnostics.iter().take(20) {
-                let line = format!("{count}x {text}");
-                diagnostics_cache.push(&GString::from(line.as_str()));
+        if diagnostics_snapshot.refresh(&game.diagnostics) {
+            let mut cache: Array<GString> = Array::new();
+            for line in &diagnostics_snapshot.lines {
+                cache.push(&GString::from(line.as_str()));
             }
+            // GDScript must never clear/append the array it receives: the cache
+            // is only rebuilt when the signature changes. A new array is created
+            // before marking it read-only so the next update stays writable.
+            *diagnostics_cache = cache.into_read_only();
         }
 
         let mut options: Array<GString> = Array::new();
@@ -915,8 +968,6 @@ impl WolfGame {
         // Opcode 175 (title → おわる) asks the process to exit; the front-end owns the
         // window, so it polls this instead of the engine calling exit() mid-frame.
         packet.set("quit", game.quit_requested);
-        // GDScript must treat this as read-only: it aliases the cache, so appending
-        // or clearing it would corrupt the signature-only reuse path.
         packet.set("diagnostics", &*diagnostics_cache);
         let mut stats = VarDictionary::new();
         stats.set("frames", game.stats.frames as i64);
@@ -1121,8 +1172,8 @@ impl WolfGame {
         match std::fs::rename(&source, &destination) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!(
-                    "[wolf-gdext] atomic replace {} -> {} failed: {error}",
+                godot_error!(
+                    "wolf-gdext: atomic replace {} -> {} failed: {error}",
                     source.display(),
                     destination.display()
                 );
@@ -1382,6 +1433,7 @@ mod windows_titlebar_icon {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
+    use crate::titlebar_icon_size_supported;
     use godot::classes::display_server::HandleType;
     use godot::classes::{image, DisplayServer, Image};
     use godot::obj::Singleton;
@@ -1451,19 +1503,23 @@ mod windows_titlebar_icon {
         };
         let key = (u64::from(width) << 32) | u64::from(height);
         let cache = TITLEBAR_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut cached = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let icon = if let Some(icon) = cached.get(&key) {
-            *icon
-        } else {
-            let Some(icon) = create_icon(image) else {
-                return false;
-            };
-            cached.insert(key, icon);
-            icon
+        let icon = {
+            let mut cached = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(icon) = cached.get(&key) {
+                *icon
+            } else {
+                let Some(icon) = create_icon(image) else {
+                    return false;
+                };
+                cached.insert(key, icon);
+                icon
+            }
         };
 
+        // Never hold the cache mutex while calling into user32: a hook or a
+        // synchronous window message may re-enter this function and deadlock.
         let large = unsafe { large_icon(window) };
         unsafe {
             SendMessageW(window, WM_SETICON, ICON_SMALL, icon);
@@ -1522,7 +1578,7 @@ mod windows_titlebar_icon {
     fn create_icon(image: &mut Gd<Image>) -> Option<isize> {
         let width = image.get_width();
         let height = image.get_height();
-        if width <= 0 || height <= 0 {
+        if !titlebar_icon_size_supported(width, height) {
             return None;
         }
         let width = usize::try_from(width).ok()?;
@@ -1814,7 +1870,11 @@ fn install_font_metrics(game: &mut Game, root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{sprite_z, ANDROID_FONT_METRIC_CANDIDATES, UI_Z};
+    use super::{
+        asset_cache_limit, sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot,
+        ANDROID_FONT_METRIC_CANDIDATES, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn shared_status_frames_stay_below_the_sleeping_decoration() {
@@ -1849,5 +1909,63 @@ mod tests {
             .position(|path| *path == "/system/fonts/NotoSansCJKsc-Regular.otf")
             .expect("regular CJK fallback");
         assert!(bold < regular);
+    }
+
+    #[test]
+    fn asset_cache_limit_rejects_values_outside_the_safe_range() {
+        assert_eq!(
+            asset_cache_limit(128 * 1024 * 1024),
+            Some(128 * 1024 * 1024)
+        );
+        assert_eq!(
+            asset_cache_limit(MAX_ASSET_CACHE_BYTES),
+            Some(MAX_ASSET_CACHE_BYTES as usize)
+        );
+        assert_eq!(asset_cache_limit(0), None);
+        assert_eq!(asset_cache_limit(-1), None);
+        assert_eq!(asset_cache_limit(MAX_ASSET_CACHE_BYTES + 1), None);
+        assert_eq!(asset_cache_limit(i64::MAX), None);
+    }
+
+    #[test]
+    fn titlebar_icon_size_rejects_zero_and_oversized_images() {
+        assert!(titlebar_icon_size_supported(16, 16));
+        assert!(titlebar_icon_size_supported(
+            MAX_TITLEBAR_ICON_DIMENSION,
+            MAX_TITLEBAR_ICON_DIMENSION
+        ));
+        assert!(!titlebar_icon_size_supported(0, 16));
+        assert!(!titlebar_icon_size_supported(16, 0));
+        assert!(!titlebar_icon_size_supported(-1, 16));
+        assert!(!titlebar_icon_size_supported(
+            MAX_TITLEBAR_ICON_DIMENSION + 1,
+            16
+        ));
+        assert!(!titlebar_icon_size_supported(
+            16,
+            MAX_TITLEBAR_ICON_DIMENSION + 1
+        ));
+    }
+
+    #[test]
+    fn diagnostics_snapshot_rebuilds_only_when_signature_changes() {
+        let mut snapshot = DiagnosticsSnapshot::default();
+        let mut diagnostics = BTreeMap::new();
+        assert!(!snapshot.refresh(&diagnostics));
+
+        diagnostics.insert("first warning".to_owned(), 1);
+        assert!(snapshot.refresh(&diagnostics));
+        assert_eq!(snapshot.lines, ["1x first warning"]);
+        assert!(!snapshot.refresh(&diagnostics));
+
+        diagnostics.insert("second warning".to_owned(), 2);
+        assert!(snapshot.refresh(&diagnostics));
+        assert_eq!(snapshot.lines, ["1x first warning", "2x second warning"]);
+
+        for index in 0..25 {
+            diagnostics.insert(format!("warning {index}"), 1);
+        }
+        assert!(snapshot.refresh(&diagnostics));
+        assert_eq!(snapshot.lines.len(), 20);
     }
 }

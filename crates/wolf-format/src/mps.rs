@@ -139,13 +139,49 @@ impl Map {
         let (has_tile_data, layers) = if first_pixel == Self::EMPTY_TILE {
             (false, Vec::new())
         } else {
-            let pixels = (width as u64) * (height as u64) * (LAYER_COUNT as u64) * 4;
+            if width == 0 || height == 0 {
+                return Err(Error::field(
+                    "map size",
+                    r.pos().saturating_sub(16),
+                    format!("tile block present but map size is {width}x{height}"),
+                ));
+            }
+            let per_layer_u64 =
+                u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .ok_or_else(|| {
+                        Error::field(
+                            "map size",
+                            r.pos().saturating_sub(16),
+                            "tile layer word count overflows u64",
+                        )
+                    })?;
+            let pixels = per_layer_u64
+                .checked_mul(LAYER_COUNT as u64)
+                .and_then(|words| words.checked_mul(4))
+                .ok_or_else(|| {
+                    Error::field(
+                        "map size",
+                        r.pos().saturating_sub(16),
+                        "tile block byte count overflows u64",
+                    )
+                })?;
             // The first word has already been consumed above.
             let needed = pixels.saturating_sub(4);
             if needed > r.remaining() as u64 {
-                return Err(Error::eof(r.pos(), needed as usize, r.remaining()));
+                return Err(Error::eof(
+                    r.pos(),
+                    usize::try_from(needed).unwrap_or(usize::MAX),
+                    r.remaining(),
+                ));
             }
-            let per_layer = (width as usize) * (height as usize);
+            let per_layer = usize::try_from(per_layer_u64).map_err(|_| {
+                Error::field(
+                    "map size",
+                    r.pos().saturating_sub(16),
+                    "tile layer word count does not fit this platform",
+                )
+            })?;
             let mut layers = Vec::with_capacity(LAYER_COUNT);
             for layer in 0..LAYER_COUNT {
                 let mut values = Vec::with_capacity(per_layer);
@@ -157,6 +193,8 @@ impl Map {
                 }
                 layers.push(values);
             }
+            debug_assert_eq!(layers.len(), LAYER_COUNT);
+            debug_assert!(layers.iter().all(|layer| layer.len() == per_layer));
             (true, layers)
         };
 
@@ -220,7 +258,8 @@ impl Map {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let index = y as usize * self.width as usize + x as usize;
+        let width = usize::try_from(self.width).ok()?;
+        let index = (y as usize).checked_mul(width)?.checked_add(x as usize)?;
         self.layers.get(layer)?.get(index).copied()
     }
 }
@@ -758,5 +797,58 @@ mod tests {
             pages: vec![page([0x21, 0x20, 0x20, 0x20], [100, 0, 0, 0], [1, 0, 0, 0])],
         };
         assert_eq!(conditional.active_page_index(|_| 0), None);
+    }
+
+    /// Minimal `.mps` header up to the tile block's first word, followed by an
+    /// empty event stream and a valid footer.
+    fn minimal_map(width: u32, height: u32, first_pixel: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&Map::MAGIC);
+        bytes.push(0x55); // version_header
+        bytes.extend_from_slice(&Map::MAGIC2);
+        bytes.extend_from_slice(&Map::UNKNOWN1.to_le_bytes());
+        bytes.push(0x66); // map format version
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // empty name t_str
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // tileset index
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // event count
+        bytes.extend_from_slice(&first_pixel.to_le_bytes());
+        bytes.push(Map::FOOTER);
+        bytes
+    }
+
+    #[test]
+    fn overflowing_map_dimensions_are_an_error_not_a_panic() {
+        let bytes = minimal_map(u32::MAX, u32::MAX, 1);
+        let error = Map::parse(&bytes).expect_err("overflowing tile block must fail");
+        assert!(matches!(error, Error::Field { .. }), "got {error:?}");
+    }
+
+    #[test]
+    fn a_zero_dimension_map_cannot_carry_tile_layers() {
+        for (width, height) in [(0, 5), (5, 0), (0, 0)] {
+            let bytes = minimal_map(width, height, 1);
+            assert!(
+                Map::parse(&bytes).is_err(),
+                "{width}x{height} with a tile block must be rejected"
+            );
+        }
+        // Without a tile block, zero dimensions stay accepted.
+        let empty = minimal_map(0, 0, Map::EMPTY_TILE);
+        let map = Map::parse(&empty).expect("empty tile block");
+        assert!(!map.has_tile_data);
+        assert!(map.layers.is_empty());
+    }
+
+    #[test]
+    fn truncated_tile_layers_are_rejected() {
+        // `minimal_map` stops after the first tile word, so a map that advertises
+        // a tile block has only one of the three `width * height` layers.
+        for (width, height) in [(1, 1), (2, 3)] {
+            let bytes = minimal_map(width, height, 1);
+            let error = Map::parse(&bytes).expect_err("missing tile layers must fail");
+            assert!(matches!(error, Error::Eof { .. }), "got {error:?}");
+        }
     }
 }

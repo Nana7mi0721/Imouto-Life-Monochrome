@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use wolf_format::media_pack::validate_path;
-use wolf_game::assets::MAX_DIMENSION;
+use wolf_game::assets::{MAX_DECODE_ALLOC_BYTES, MAX_DECODE_PIXELS, MAX_DIMENSION};
 
 const MAGIC: &[u8; 8] = b"WOLFRAW1";
 const HEADER_LEN: usize = 16;
@@ -210,21 +210,7 @@ fn decode_one(root: &Path, out_dir: &Path, relative: &str) -> Result<(), String>
     }
     let bytes = fs::read(&canonical)
         .map_err(|error| format!("cannot read source {}: {error}", source.display()))?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|error| format!("cannot decode source {}: {error}", source.display()))?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if width == 0 || height == 0 {
-        return Err(format!(
-            "source {} decoded to zero dimensions ({width}x{height})",
-            source.display()
-        ));
-    }
-    if width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(format!(
-            "source {} decoded to {width}x{height}, exceeding the runtime limit of {MAX_DIMENSION}x{MAX_DIMENSION}",
-            source.display()
-        ));
-    }
+    let (width, height, decoded) = decode_image(&source, &bytes)?;
     let rgba = decoded.to_rgba8().into_raw();
     let expected_len = usize::try_from(width)
         .ok()
@@ -267,6 +253,61 @@ fn decode_one(root: &Path, out_dir: &Path, relative: &str) -> Result<(), String>
     write_output(&output, width, height, &rgba)
 }
 
+/// The same dimension and allocation budget the runtime decoder enforces.
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+/// Decodes one image under the runtime's [`image::Limits`].
+///
+/// The header dimensions are probed first so an oversized source is rejected before a
+/// pixel buffer is allocated; the decoder applies the same limits again when decoding.
+fn decode_image(source: &Path, bytes: &[u8]) -> Result<(u32, u32, image::DynamicImage), String> {
+    let read_dimensions = |bytes: &[u8]| -> Result<(u32, u32), image::ImageError> {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+        reader.limits(decode_limits());
+        reader.into_dimensions()
+    };
+    let (width, height) = read_dimensions(bytes).map_err(|error| match error {
+        image::ImageError::Limits(_) => format!(
+            "source {} decoded dimensions exceeding the runtime limit of {MAX_DIMENSION}x{MAX_DIMENSION}: {error}",
+            source.display()
+        ),
+        other => format!("cannot decode source {}: {other}", source.display()),
+    })?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "source {} decoded to zero dimensions ({width}x{height})",
+            source.display()
+        ));
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(format!(
+            "source {} decoded to {width}x{height}, exceeding the runtime limit of {MAX_DIMENSION}x{MAX_DIMENSION}",
+            source.display()
+        ));
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_DECODE_PIXELS {
+        return Err(format!(
+            "source {} decoded to {width}x{height}, exceeding the runtime pixel budget of {MAX_DECODE_PIXELS}",
+            source.display()
+        ));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("cannot decode source {}: {error}", source.display()))?;
+    reader.limits(decode_limits());
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("cannot decode source {}: {error}", source.display()))?;
+    Ok((width, height, decoded))
+}
+
 fn write_output(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     let file = File::create(path)
         .map_err(|error| format!("cannot create output {}: {error}", path.display()))?;
@@ -304,7 +345,9 @@ fn is_within(root: &Path, candidate: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parallelism_with;
+    use super::{decode_one, parallelism_with};
+    use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn worker_count_is_bounded_by_entries_and_cpu_count() {
@@ -313,5 +356,70 @@ mod tests {
         assert_eq!(parallelism_with(100, 4), 4);
         assert_eq!(parallelism_with(100, 0), 1);
         assert_eq!(parallelism_with(100, 64), 8);
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+                crc = (crc >> 1) ^ mask;
+            }
+        }
+        !crc
+    }
+
+    /// A PNG signature and IHDR declaring `width` x `height` RGBA8, plus IEND.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::from(*b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        png
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        dir.pop();
+        dir.pop();
+        dir.push("target");
+        dir.push("test-scratch");
+        dir.push(format!("media-raw-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn an_image_above_the_runtime_limits_is_rejected() {
+        let root = scratch_dir("limits");
+        let images = root.join("images");
+        fs::create_dir_all(&images).expect("images dir");
+        fs::write(images.join("wide.png"), png_header(20_000, 20_000)).expect("write wide");
+        fs::write(images.join("dense.png"), png_header(8_000, 8_000)).expect("write dense");
+        let root = fs::canonicalize(&root).expect("canonical root");
+        let out = root.join("out");
+
+        for relative in ["images/wide.png", "images/dense.png"] {
+            let error = decode_one(&root, &out, relative).expect_err("oversized image rejected");
+            assert!(
+                error.contains("cannot decode source") || error.contains("exceeding the runtime"),
+                "{relative}: unexpected error: {error}"
+            );
+            assert!(
+                !out.join(format!("{relative}.rgba")).exists(),
+                "{relative}: an oversized image must not write an output file"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

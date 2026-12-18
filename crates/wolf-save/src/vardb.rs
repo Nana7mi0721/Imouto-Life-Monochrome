@@ -283,6 +283,22 @@ impl VariableType {
     /// why the four fields below all round-trip, but the other two shapes are
     /// written too so a hand-built database encodes like the game writes it.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let expected_config = match self.unknown {
+            count if count > 0 => count as usize,
+            count if count <= -1 => self.field_count as usize,
+            _ => 0,
+        };
+        if self.config.len() != expected_config {
+            return Err(Error::field(
+                "VariableType config",
+                0,
+                format!(
+                    "m_unknown {:#010X} implies {expected_config} field(s) but {} config word(s) were stored",
+                    self.unknown,
+                    self.config.len()
+                ),
+            ));
+        }
         let mut out = Vec::with_capacity(8 + self.config.len() * 4 + self.rows.len() * 8);
         push_i32(&mut out, self.unknown);
         if self.unknown <= -1 {
@@ -659,5 +675,44 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn bare_type(unknown: i32, field_count: u32, config: Vec<u32>) -> VariableType {
+        VariableType {
+            unknown,
+            dis: 0,
+            field_count,
+            config,
+            row_count: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn config_length_must_match_the_unknown_sentinel() {
+        let positive = bare_type(2, 0, vec![0, 2000]);
+        assert!(positive.to_bytes().is_ok());
+        // Positive m_unknown is the field count, so a short config would shift
+        // m_typeDataCount and corrupt the rest of the segment.
+        let mismatch = bare_type(3, 0, vec![0, 2000]);
+        assert!(matches!(
+            mismatch.to_bytes(),
+            Err(wolf_format::error::Error::Field {
+                what: "VariableType config",
+                ..
+            })
+        ));
+
+        let minus_one = bare_type(-1, 1, vec![2000]);
+        assert!(minus_one.to_bytes().is_ok());
+        let mismatch = bare_type(-1, 2, vec![2000]);
+        assert!(mismatch.to_bytes().is_err());
+        let mismatch = bare_type(-2, 1, Vec::new());
+        assert!(mismatch.to_bytes().is_err());
+
+        // m_unknown == 0 writes no config words, so a non-empty config would be
+        // read back as m_typeDataCount.
+        let mismatch = bare_type(0, 0, vec![2000]);
+        assert!(mismatch.to_bytes().is_err());
     }
 }

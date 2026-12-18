@@ -32,13 +32,90 @@ use std::collections::BTreeMap;
 /// corrupt magic number (say `2_999_999`) cannot allocate 12 MB by accident.
 pub const MAX_SLOTS: usize = 1_000_000;
 
+/// Longest string one variable slot may hold.
+///
+/// The shipped scripts keep every string far below this (the longest message
+/// template is a few kilobytes), so the ceiling only stops a corrupt or
+/// self-referential string operation (`s += s`) from growing without bound.
+pub const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+/// The first `max` bytes of `value`, cut back to a UTF-8 character boundary.
+#[must_use]
+pub fn clamp_prefix(value: &str, max: usize) -> &str {
+    if value.len() <= max {
+        return value;
+    }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// `value` truncated to at most [`MAX_STRING_BYTES`] bytes on a character boundary.
+#[must_use]
+pub fn clamp_string(value: &str) -> &str {
+    clamp_prefix(value, MAX_STRING_BYTES)
+}
+
+/// Concatenate two strings without exceeding [`MAX_STRING_BYTES`].
+#[must_use]
+pub fn append_bounded(existing: &str, addition: &str) -> String {
+    let existing = clamp_string(existing);
+    let capacity = existing
+        .len()
+        .saturating_add(addition.len())
+        .min(MAX_STRING_BYTES);
+    let mut out = String::with_capacity(capacity);
+    out.push_str(existing);
+    let remaining = MAX_STRING_BYTES - out.len();
+    out.push_str(clamp_prefix(addition, remaining));
+    out
+}
+
+/// Replace every occurrence of `from` with `to`, stopping once the result
+/// reaches [`MAX_STRING_BYTES`].
+///
+/// `str::replace` multiplies the output size by the match count, which lets a
+/// short needle and a large replacement allocate gigabytes from a 1 MiB input.
+#[must_use]
+pub fn replace_bounded(text: &str, from: &str, to: &str) -> String {
+    let text = clamp_string(text);
+    if from.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let piece = &rest[..at];
+        if piece.len() > MAX_STRING_BYTES - out.len() {
+            out.push_str(clamp_prefix(piece, MAX_STRING_BYTES - out.len()));
+            return out;
+        }
+        out.push_str(piece);
+        let remaining = MAX_STRING_BYTES - out.len();
+        if to.len() >= remaining {
+            out.push_str(clamp_prefix(to, remaining));
+            return out;
+        }
+        out.push_str(to);
+        rest = &rest[at + from.len()..];
+    }
+    let remaining = MAX_STRING_BYTES - out.len();
+    out.push_str(clamp_prefix(rest, remaining));
+    out
+}
+
 /// The global variable banks.
 #[derive(Clone, Debug)]
 pub struct Variables {
     nums: Vec<i32>,
     strings: Vec<String>,
     sys_nums: Vec<i32>,
-    sys_strings: Vec<String>,
+    /// Sparse: the system string bank starts at index 900_000
+    /// (`9_900_000`), so a dense vector would allocate 900k `String` headers
+    /// (over 20 MB) on the very first write.
+    sys_strings: BTreeMap<usize, String>,
     /// Durable common-event self banks, addressable from any script as
     /// `15_000_000 + 100*event + slot` (manual 06valueget: コモンEv Y の
     /// コモンセルフ変数 X). Keeping them beside the other banks lets the
@@ -61,7 +138,7 @@ impl Variables {
             nums: Vec::new(),
             strings: Vec::new(),
             sys_nums: Vec::new(),
-            sys_strings: Vec::new(),
+            sys_strings: BTreeMap::new(),
             common_self: BTreeMap::new(),
         }
     }
@@ -73,7 +150,7 @@ impl Variables {
             nums: vec![0; nums],
             strings: vec![String::new(); strings],
             sys_nums: vec![0; sys],
-            sys_strings: Vec::new(),
+            sys_strings: BTreeMap::new(),
             common_self: BTreeMap::new(),
         }
     }
@@ -111,7 +188,7 @@ impl Variables {
         }
         let slot = &mut self.strings[index];
         slot.clear();
-        slot.push_str(value);
+        slot.push_str(clamp_string(value));
     }
 
     /// Read a system integer variable.
@@ -134,7 +211,7 @@ impl Variables {
     /// Read a system string variable.
     #[must_use]
     pub fn get_sys_str(&self, index: usize) -> &str {
-        self.sys_strings.get(index).map_or("", String::as_str)
+        self.sys_strings.get(&index).map_or("", String::as_str)
     }
 
     /// Write a system string variable.
@@ -142,12 +219,12 @@ impl Variables {
         if index >= MAX_SLOTS {
             return;
         }
-        if index >= self.sys_strings.len() {
-            self.sys_strings.resize(index + 1, String::new());
+        let value = clamp_string(value);
+        if value.is_empty() {
+            self.sys_strings.remove(&index);
+        } else {
+            self.sys_strings.insert(index, value.to_owned());
         }
-        let slot = &mut self.sys_strings[index];
-        slot.clear();
-        slot.push_str(value);
     }
 
     /// Number of allocated ordinary integer slots (for the trace/save layers).
@@ -220,7 +297,7 @@ impl EventSelfVars {
     pub fn set_str(&mut self, slot: usize, value: &str) {
         if let Some(cell) = self.strings.get_mut(slot) {
             cell.clear();
-            cell.push_str(value);
+            cell.push_str(clamp_string(value));
         }
     }
 }
@@ -279,7 +356,7 @@ impl SelfVars {
     pub fn set_str(&mut self, index: usize, value: &str) {
         if let Some(slot) = self.strings.get_mut(index) {
             slot.clear();
-            slot.push_str(value);
+            slot.push_str(clamp_string(value));
         }
     }
 }
@@ -351,5 +428,74 @@ mod tests {
         assert_eq!(sv.get(5_000), 0);
         sv.set_str(0, "x");
         assert_eq!(sv.get_str(0), "x");
+    }
+
+    #[test]
+    fn system_strings_are_sparse() {
+        let mut v = Variables::new();
+        v.set_sys_str(999_999, "far");
+        assert_eq!(
+            v.sys_strings.len(),
+            1,
+            "a high slot must not grow a dense bank"
+        );
+        assert_eq!(v.get_sys_str(999_999), "far");
+        assert_eq!(v.get_sys_str(0), "");
+        v.set_sys_str(999_999, "");
+        assert!(v.sys_strings.is_empty());
+        assert_eq!(v.get_sys_str(999_999), "");
+        // Out of range is still dropped.
+        v.set_sys_str(MAX_SLOTS, "nope");
+        assert!(v.sys_strings.is_empty());
+    }
+
+    #[test]
+    fn every_string_setter_clamps_to_the_byte_limit() {
+        let mut v = Variables::new();
+        let long = "あ".repeat(MAX_STRING_BYTES / 3 + 10);
+        v.set_str(1, &long);
+        assert!(v.get_str(1).len() <= MAX_STRING_BYTES);
+        assert!(v.get_str(1).is_char_boundary(v.get_str(1).len()));
+        assert_eq!(v.get_str(1), "あ".repeat(MAX_STRING_BYTES / 3));
+
+        v.set_sys_str(900_000, &long);
+        assert_eq!(v.get_sys_str(900_000).len(), MAX_STRING_BYTES / 3 * 3);
+
+        let mut sv = SelfVars::new();
+        sv.set_str(0, &long);
+        assert_eq!(sv.get_str(0).len(), MAX_STRING_BYTES / 3 * 3);
+
+        let mut ev = EventSelfVars::new();
+        ev.set_str(0, &long);
+        assert_eq!(ev.get_str(0).len(), MAX_STRING_BYTES / 3 * 3);
+    }
+
+    #[test]
+    fn append_bounded_stops_at_the_byte_limit() {
+        let first = "x".repeat(MAX_STRING_BYTES - 4);
+        let combined = append_bounded(&first, "abcdef");
+        assert_eq!(combined.len(), MAX_STRING_BYTES);
+        assert!(combined.ends_with("abcd"));
+        // Doubling the same full-size string cannot grow past the limit.
+        let doubled = append_bounded(&combined, &combined);
+        assert_eq!(doubled.len(), MAX_STRING_BYTES);
+        assert_eq!(doubled, combined);
+        // A multi-byte character is never split.
+        let tail = append_bounded("abc", "あいう");
+        assert_eq!(tail, "abcあいう");
+        let edge = append_bounded(&"x".repeat(MAX_STRING_BYTES - 1), "あ");
+        assert_eq!(edge.len(), MAX_STRING_BYTES - 1);
+    }
+
+    #[test]
+    fn replace_bounded_does_not_allocate_past_the_limit() {
+        let text = "a".repeat(MAX_STRING_BYTES);
+        let replaced = replace_bounded(&text, "a", &"b".repeat(64));
+        assert_eq!(replaced.len(), MAX_STRING_BYTES);
+        assert!(replaced.bytes().all(|byte| byte == b'b'));
+        let small = replace_bounded("a,b,c", ",", "Y");
+        assert_eq!(small, "aYbYc");
+        let missing = replace_bounded("abc", "x", "y");
+        assert_eq!(missing, "abc");
     }
 }
