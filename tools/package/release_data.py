@@ -374,22 +374,33 @@ def verify_manifest_only(root: Path, entries: list[str]) -> None:
 
 
 def verify_pck(
-    exe: Path,
+    exe: Path | None,
     forbidden_prefixes: list[str],
     forbidden_exact: list[str],
     required: list[str],
+    forbidden_bytes: list[str] | None = None,
+    pck: Path | None = None,
 ) -> None:
-    data = exe.read_bytes()
-    if len(data) < 16 or data[-4:] != b"GDPC":
-        fail(f"embedded PCK footer not found: {exe}")
-    packed_size = struct.unpack_from("<Q", data, len(data) - 12)[0]
-    start = len(data) - packed_size - 12
-    if start < 0 or data[start : start + 4] != b"GDPC":
-        fail(f"embedded PCK header not found: {exe}")
+    if (exe is None) == (pck is None):
+        fail("verify-pck requires exactly one of --exe or --pck")
+    source = pck if pck is not None else exe
+    assert source is not None
+    data = source.read_bytes()
+    if pck is not None:
+        if len(data) < 40 or data[:4] != b"GDPC":
+            fail(f"standalone PCK header not found: {pck}")
+        start = 0
+    else:
+        if len(data) < 16 or data[-4:] != b"GDPC":
+            fail(f"embedded PCK footer not found: {exe}")
+        packed_size = struct.unpack_from("<Q", data, len(data) - 12)[0]
+        start = len(data) - packed_size - 12
+        if start < 0 or start + 40 > len(data) or data[start : start + 4] != b"GDPC":
+            fail(f"embedded PCK header not found: {exe}")
 
     pack_version = struct.unpack_from("<I", data, start + 4)[0]
     if pack_version not in (2, 3, 4):
-        fail(f"unsupported PCK format version {pack_version}: {exe}")
+        fail(f"unsupported PCK format version {pack_version}: {source}")
     flags = struct.unpack_from("<I", data, start + 20)[0]
     if flags & 1:
         fail("encrypted PCK directories are not supported by the release verifier")
@@ -445,6 +456,13 @@ def verify_pck(
             lines.append("forbidden PCK files:\n  " + "\n  ".join(forbidden))
         fail("\n".join(lines))
 
+    for raw_text in forbidden_bytes or []:
+        if not raw_text:
+            fail("--forbid-bytes must not be empty")
+        needle = raw_text.encode("utf-8")
+        if needle in data:
+            fail(f"forbidden byte sequence found ({raw_text}): {source}")
+
     print(f"verified PCK: {len(actual)} files, no development/test payload")
     for name in sorted(actual):
         print(f"  {name}")
@@ -479,19 +497,24 @@ def main() -> None:
     verify.add_argument("--exclude-prefix", action="append", default=[])
     verify.add_argument("--extra", action="append", default=[])
 
-    pck = sub.add_parser("verify-pck", help="verify the embedded Godot PCK file set")
-    pck.add_argument("--exe", required=True, type=Path)
+    pck = sub.add_parser("verify-pck", help="verify an embedded or standalone Godot PCK file set")
+    pck_source = pck.add_mutually_exclusive_group(required=True)
+    pck_source.add_argument("--exe", type=Path)
+    pck_source.add_argument("--pck", type=Path)
     pck.add_argument("--forbid-prefix", action="append", default=[])
     pck.add_argument("--forbid", action="append", default=[])
+    pck.add_argument("--forbid-bytes", action="append", default=[])
     pck.add_argument("--require", action="append", default=[])
 
     args = parser.parse_args()
     if args.command == "verify-pck":
         verify_pck(
-            args.exe.resolve(strict=True),
+            args.exe.resolve(strict=True) if args.exe is not None else None,
             args.forbid_prefix,
             args.forbid,
             args.require,
+            args.forbid_bytes,
+            args.pck.resolve(strict=True) if args.pck is not None else None,
         )
         return
 

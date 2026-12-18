@@ -411,11 +411,33 @@ PRESET_SECTION="$(awk -v target="$PRESET_NAME" '
 for expected in \
     'platform="Windows Desktop"' \
     'export_filter="all_resources"' \
-    'include_filter="bin/*.gdextension"' \
-    'exclude_filter="addons/godot_ai/*,tests/*,bin/~*,bin/*.dll,icon_windows.png"'
+    'include_filter="bin/*.gdextension"'
 do
     grep -Fq -- "$expected" <<< "$PRESET_SECTION" || \
         die "export preset $PRESET_NAME is missing: $expected"
+done
+PRESET_EXCLUDE_FILTER="$(printf '%s\n' "$PRESET_SECTION" \
+    | sed -n 's/^exclude_filter="\(.*\)"$/\1/p' | head -n 1)"
+[ -n "$PRESET_EXCLUDE_FILTER" ] || \
+    die "export preset $PRESET_NAME is missing: exclude_filter"
+IFS=',' read -r -a PRESET_EXCLUDE_TOKENS <<< "$PRESET_EXCLUDE_FILTER"
+for required_token in \
+    'addons/godot_ai/*' \
+    'tests/*' \
+    'bin/~*' \
+    'bin/*.dll' \
+    'icon_windows.png' \
+    'icon_android.png'
+do
+    token_found=0
+    for token in "${PRESET_EXCLUDE_TOKENS[@]}"; do
+        if [ "$token" = "$required_token" ]; then
+            token_found=1
+            break
+        fi
+    done
+    [ "$token_found" -eq 1 ] || \
+        die "export preset $PRESET_NAME exclude_filter must contain: $required_token"
 done
 grep -Fq 'application/modify_resources=true' "$PRESET_FILE" || \
     die "export preset $PRESET_NAME must enable Windows resource modification"
@@ -742,6 +764,7 @@ grep -aFq 'bin/wolf_gdext.gdextension' "$EXPORT_EXE" || \
     --forbid-prefix "addons/godot_ai/" \
     --forbid-prefix "tests/" \
     --forbid "icon_windows.png" \
+    --forbid-bytes "_mcp_game_helper" \
     --require "bin/wolf_gdext.gdextension" \
     --require "icon_titlebar.png.import" \
     --require "icon_titlebar_16.png.import" \

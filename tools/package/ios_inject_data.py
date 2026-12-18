@@ -2,9 +2,11 @@
 """Inject private game data into an unsigned iOS IPA without external zip tools.
 
 The input IPA is engine-only. This helper finds the single ``Payload/*.app``,
-adds or replaces ``<app>/Data``, optionally places the iOS UI font at
-``<app>/Data/NotoSansCJKsc-Bold.otf``, and writes an IPA that preserves original
-Unix modes (including executable files) through ``ZipInfo.external_attr``.
+adds or replaces ``<app>/Data`` using the ``release-data.manifest`` allowlist
+(plus the staged ``media.pak`` and clean ``Save/System.sav``), optionally places
+the iOS UI font at ``<app>/Data/NotoSansCJKsc-Bold.otf``, and writes an IPA
+that preserves original Unix modes (including executable files) through
+``ZipInfo.external_attr``. Local numbered saves are rejected explicitly.
 
 No filesystem extraction is performed, so archive symlinks from the source IPA
 are copied verbatim rather than relying on Windows symlink privileges.
@@ -17,14 +19,25 @@ import hashlib
 import os
 import re
 import stat
+import subprocess
 import sys
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PACKAGE_DIR.parents[1]
+if str(PACKAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_DIR))
+
+import release_data  # noqa: E402
+
 
 FONT_NAME = "NotoSansCJKsc-Bold.otf"
+MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
+ALLOWED_EXTRA_DATA_FILES = frozenset({"media.pak", "Save/System.sav"})
+SAVEDATA_RE = re.compile(r"^savedata.*\.sav(?:\..*)?$", re.IGNORECASE)
 STORED_EXTENSIONS = {
     ".ipa",
     ".zip",
@@ -123,14 +136,21 @@ def collect_data_entries(
     data_dir: Path,
     app_prefix: str,
     font_path: Path | None,
+    manifest_path: Path = MANIFEST_PATH,
 ) -> tuple[dict[str, Path], set[str]]:
     data_root = data_dir.resolve()
     if not (data_root / "BasicData").is_dir():
         fail(f"data directory has no BasicData: {data_dir}")
 
+    manifest_entries = release_data.read_manifest(manifest_path.resolve())
+    for entry in manifest_entries:
+        if any(SAVEDATA_RE.match(part) for part in PurePosixPath(entry).parts):
+            fail(f"release manifest must not contain player save slots: {entry}")
+    allowed_files = set(manifest_entries) | ALLOWED_EXTRA_DATA_FILES
+
     data_prefix = f"{app_prefix}/Data"
-    directories: set[str] = {data_prefix}
     files: dict[str, Path] = {}
+    directories: set[str] = {data_prefix}
 
     for root, dirs, names in os.walk(data_root, followlinks=False):
         root_path = Path(root)
@@ -143,22 +163,29 @@ def collect_data_entries(
                 fail(f"Data contains a symlink; refusing to package it: {path}")
 
         rel_root = root_path.relative_to(data_root)
-        if rel_root != Path("."):
-            directories.add(data_prefix + "/" + rel_root.as_posix())
-
         for name in names:
             path = root_path / name
             if path.is_symlink():
                 fail(f"Data contains a symlink; refusing to package it: {path}")
             if not path.is_file():
                 fail(f"Data contains a non-regular file: {path}")
-            rel = rel_root / name
-            files[data_prefix + "/" + rel.as_posix()] = path
+            rel = (rel_root / name).as_posix()
+            if SAVEDATA_RE.match(name):
+                fail(f"Data contains a local numbered save; refusing to inject it: {rel}")
+            if rel not in allowed_files:
+                continue
+            arcname = f"{data_prefix}/{rel}"
+            files[arcname] = path
+            parents = PurePosixPath(rel).parts[:-1]
+            for index in range(1, len(parents) + 1):
+                directories.add(data_prefix + "/" + "/".join(parents[:index]))
 
     if font_path is not None:
         font = font_path.resolve()
         if not font.is_file():
             fail(f"font file not found: {font_path}")
+        if SAVEDATA_RE.match(font.name):
+            fail(f"font path looks like a save slot: {font_path}")
         files[f"{data_prefix}/{FONT_NAME}"] = font
 
     return files, directories
@@ -186,7 +213,11 @@ def write_data(
         )
 
 
-def verify_output(path: Path, expected_app: str) -> None:
+def verify_output(
+    path: Path,
+    expected_app: str,
+    expected_files: set[str] | None = None,
+) -> None:
     with zipfile.ZipFile(path, "r") as archive:
         names = [safe_member_name(info.filename) for info in archive.infolist()]
         actual_app = app_prefix_from_names(names)
@@ -195,6 +226,21 @@ def verify_output(path: Path, expected_app: str) -> None:
         basic_prefix = f"{actual_app}/Data/BasicData"
         if not any(name == basic_prefix or name.startswith(basic_prefix + "/") for name in names):
             fail(f"output is missing {basic_prefix}")
+        for name in names:
+            normalized = name.rstrip("/")
+            if normalized.startswith(f"{actual_app}/Data/"):
+                rel = normalized[len(actual_app) + len("/Data/"):]
+                if any(SAVEDATA_RE.match(part) for part in PurePosixPath(rel).parts):
+                    fail(f"output contains a local numbered save: {name}")
+        if expected_files is not None:
+            data_prefix = f"{actual_app}/Data/"
+            actual_files = {
+                name
+                for name in names
+                if name.startswith(data_prefix) and not name.endswith("/")
+            }
+            if actual_files != set(expected_files):
+                fail("output Data file set does not match the release manifest")
         bad = archive.testzip()
         if bad is not None:
             fail(f"output ZIP CRC check failed at: {bad}")
@@ -251,12 +297,33 @@ def inject(
 
                 write_data(output_zip, files, directories)
 
-            verify_output(temp, app_prefix)
+            verify_output(temp, app_prefix, set(files))
             os.replace(temp, destination)
         except BaseException:
             if temp.exists():
                 temp.unlink()
             raise
+
+    audit = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "release_audit.py"),
+            "--dist",
+            str(destination),
+            "--platform",
+            "ios",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if audit.returncode != 0:
+        if audit.stdout:
+            sys.stderr.write(audit.stdout)
+        if audit.stderr:
+            sys.stderr.write(audit.stderr)
+        fail(f"release audit rejected injected IPA: {destination}")
+    print(audit.stdout.strip())
 
     hasher = hashlib.sha256()
     with destination.open("rb") as handle:

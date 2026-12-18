@@ -136,6 +136,43 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertIn("docs/reviews/leak.md", errors[0])
         self.assertIn("personal email", errors[0])
 
+    def test_repo_scan_falls_back_to_safe_walk_without_git(self) -> None:
+        repo = self.root / "nogit"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "docs" / "clean.md").write_text("safe text\n", encoding="utf-8")
+        leak = "person" + "@" + "private.test"
+        (repo / "docs" / "leak.md").write_text(
+            f"author: {leak}\n", encoding="utf-8"
+        )
+        for skipped in (".git", "target", "work", "__pycache__"):
+            directory = repo / skipped
+            directory.mkdir()
+            (directory / "leak.md").write_text(
+                f"author: {leak}\n", encoding="utf-8"
+            )
+
+        files = release_audit._repo_files(repo)
+        self.assertEqual(files, ["docs/clean.md", "docs/leak.md"])
+
+        errors = release_audit._repo_scan(repo)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docs/leak.md", errors[0])
+
+        (repo / "docs" / "leak.md").unlink()
+        self.assertEqual(release_audit._repo_scan(repo), [])
+
+    def test_repo_scan_falls_back_when_git_ls_files_fails(self) -> None:
+        repo = self.root / "broken-git"
+        git_dir = repo / ".git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "clean.md").write_text("safe text\n", encoding="utf-8")
+        failed = mock.Mock(returncode=128, stdout="", stderr="fatal: not a git repository")
+        with mock.patch.object(release_audit.subprocess, "run", return_value=failed):
+            files = release_audit._repo_files(repo)
+        self.assertEqual(files, ["docs/clean.md"])
+
     def test_verify_checksums_rejects_traversal_and_absolute_paths(self) -> None:
         outside = self.root / "escape.txt"
         outside.write_bytes(b"secret")

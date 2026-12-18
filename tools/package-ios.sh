@@ -265,6 +265,7 @@ IOS_ICON="$REPO/godot/icon_android.png"
 PRESET_TEMPLATE_TOOL="$REPO/tools/package/export_preset_template.py"
 GODOT_HEADLESS_TOOL="$REPO/tools/run_godot_headless.py"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
+RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 grep -Fxq 'window/handheld/orientation=4' "$REPO/godot/project.godot" || \
     die "godot/project.godot must set window/handheld/orientation=4 (sensorLandscape)"
 [ -f "$PRESET_FILE" ] || die "missing export preset file: $PRESET_FILE"
@@ -273,13 +274,76 @@ grep -Fxq 'window/handheld/orientation=4' "$REPO/godot/project.godot" || \
     die "Godot headless wrapper missing: $GODOT_HEADLESS_TOOL"
 [ -f "$RELEASE_AUDIT_TOOL" ] || \
     die "release audit helper missing: $RELEASE_AUDIT_TOOL"
+[ -f "$RELEASE_DATA_TOOL" ] || \
+    die "release data helper missing: $RELEASE_DATA_TOOL"
 [ -f "$IOS_ICON" ] || die "missing iOS app icon: $IOS_ICON"
-grep -Fq 'name="iOS"' "$PRESET_FILE" || die "missing iOS export preset in: $PRESET_FILE"
-grep -Fq 'platform="iOS"' "$PRESET_FILE" || die "iOS export preset has no iOS platform"
-grep -Fq 'icons/icon_1024x1024="res://icon_android.png"' "$PRESET_FILE" || \
-    die "iOS export preset must use res://icon_android.png"
-grep -Fq 'application/export_project_only=true' "$PRESET_FILE" || \
-    die "iOS export preset must set application/export_project_only=true"
+PRESET_SECTION="$(awk -v target="iOS" '
+    function emit() {
+        if (matched) {
+            printf "%s", buf
+            found = 1
+        }
+    }
+    /^\[preset\.[0-9]+\]$/ {
+        if (in_preset) emit()
+        in_preset = 1
+        matched = 0
+        buf = ""
+        next
+    }
+    /^\[/ {
+        if (in_preset) {
+            emit()
+            in_preset = 0
+        }
+        next
+    }
+    in_preset {
+        buf = buf $0 "\n"
+        if ($0 == "name=\"" target "\"") matched = 1
+    }
+    END {
+        if (in_preset) emit()
+        if (!found) exit 1
+    }
+' "$PRESET_FILE")" || die "export preset not found: iOS"
+for expected in \
+    'name="iOS"' \
+    'platform="iOS"' \
+    'icons/icon_1024x1024="res://icon_android.png"' \
+    'application/export_project_only=true'
+do
+    grep -Fq -- "$expected" <<< "$PRESET_SECTION" || \
+        die "export preset iOS is missing: $expected"
+done
+PRESET_EXCLUDE_FILTER="$(printf '%s\n' "$PRESET_SECTION" \
+    | sed -n 's/^exclude_filter="\(.*\)"$/\1/p' | head -n 1)"
+[ -n "$PRESET_EXCLUDE_FILTER" ] || \
+    die "export preset iOS is missing: exclude_filter"
+IFS=',' read -r -a PRESET_EXCLUDE_TOKENS <<< "$PRESET_EXCLUDE_FILTER"
+for required_token in \
+    'addons/godot_ai/*' \
+    'tests/*' \
+    'bin/~*' \
+    'bin/*.dll' \
+    'bin/*.pdb' \
+    'bin/android/*.so' \
+    'bin/android/**/*.so' \
+    'icon_titlebar*.png' \
+    'icon_windows.png' \
+    'window_icon.ico' \
+    'icon_android.png'
+do
+    token_found=0
+    for token in "${PRESET_EXCLUDE_TOKENS[@]}"; do
+        if [ "$token" = "$required_token" ]; then
+            token_found=1
+            break
+        fi
+    done
+    [ "$token_found" -eq 1 ] || \
+        die "export preset iOS exclude_filter must contain: $required_token"
+done
 grep -Eq '^ios\.release\.arm64[[:space:]]*=' "$GDEXT_FILE" || \
     die "$GDEXT_FILE does not declare ios.release.arm64"
 verify_custom_template
@@ -427,6 +491,16 @@ if [ -n "$DATA_DIR" ]; then
     ditto "$INJECT_DATA" "$APP_DEST/Data"
     [ -d "$APP_DEST/Data/BasicData" ] || die "injected Data has no BasicData: $APP_DEST/Data"
 fi
+
+IOS_PCK="$(find "$APP_DEST" -type f -name '*.pck' -print -quit 2>/dev/null || true)"
+[ -n "$IOS_PCK" ] || die "exported iOS app is missing its PCK: $APP_DEST"
+"$PYTHON_BIN" "$RELEASE_DATA_TOOL" verify-pck \
+    --pck "$IOS_PCK" \
+    --forbid-prefix "addons/godot_ai/" \
+    --forbid-prefix "tests/" \
+    --forbid-bytes "_mcp_game_helper" \
+    --require "bin/wolf_gdext.gdextension" \
+    --require "project.binary"
 
 IPA_NAME="ImoutoLife-${VERSION}-ios-arm64-unsigned.ipa"
 IPA_PATH="$OUT_DIR/$IPA_NAME"

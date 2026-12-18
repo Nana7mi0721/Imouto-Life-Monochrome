@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -295,16 +296,40 @@ def _audit_path(
                 _verify_checksums(item, errors, stats)
 
 
+REPO_WALK_SKIP_DIRS = frozenset({".git", "target", "work", "__pycache__"})
+
+
+def _walk_repo_files(repo: Path) -> list[str]:
+    files: list[str] = []
+    for directory, dirnames, filenames in os.walk(repo, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in REPO_WALK_SKIP_DIRS
+        )
+        root = Path(directory)
+        for name in sorted(filenames):
+            path = root / name
+            if path.is_symlink():
+                continue
+            files.append(path.relative_to(repo).as_posix())
+    return files
+
+
 def _repo_files(repo: Path) -> list[str]:
-    result = subprocess.run(
-        ["git", "-C", str(repo), "ls-files"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise SystemExit(f"error: git ls-files failed: {result.stderr.strip()}")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    git_dir = repo / ".git"
+    is_git_root = git_dir.is_file() or (git_dir / "HEAD").is_file()
+    if is_git_root:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo), "ls-files"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            result = None
+        if result is not None and result.returncode == 0:
+            return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return _walk_repo_files(repo)
 
 
 def _repo_scan(repo: Path) -> list[str]:

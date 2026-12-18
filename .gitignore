@@ -40,3 +40,12 @@ __pycache__/
 /原版游戏截图.zip
 /重构游戏问题截图.zip
 /重构游戏问题截图/
+
+# Commercial game assets, release artifacts, player saves and signing keys.
+*.wolf
+*.pak
+*.sav
+*.apk
+*.ipa
+*.keystore
+*.jks

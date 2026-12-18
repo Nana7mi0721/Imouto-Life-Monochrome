@@ -25,6 +25,7 @@ cd "$REPO"
 
 VERSION=""
 DATA_ROOT="work/Data"
+MANIFEST="$REPO/tools/package/release-data.manifest"
 OUT_DIR=""
 ZIP_DIR="work/out/dist"
 SYSTEM_SAVE_OPT=""
@@ -72,6 +73,18 @@ abs_path() {
     realpath -m -- "$path"
 }
 
+find_python() {
+    local candidate
+    for candidate in "${PYTHON_BIN:-}" "${PYTHON:-}" python3 python; do
+        [ -n "$candidate" ] || continue
+        if command -v "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)     need_arg "$@"; VERSION="$2"; shift 2 ;;
@@ -95,8 +108,13 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 
+PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || \
+    die "Python 3.8 or newer is required: $PYTHON_BIN"
+
 DATA_ROOT="$(abs_path "$DATA_ROOT")"
 [ -d "$DATA_ROOT/BasicData" ] || die "data root has no BasicData: $DATA_ROOT"
+[ -f "$MANIFEST" ] || die "release manifest not found: $MANIFEST"
 
 if [ -z "$OUT_DIR" ]; then
     OUT_DIR="$REPO/work/out/dist/$VERSION-playable"
@@ -109,44 +127,47 @@ copy_data_without_saves() {
     local root="$1"
     local dest="$2"
     local dry="$3"
-    local files bytes filtered_saves rel
+    local filtered_saves filtered_count rel
 
     filtered_saves="$(find "$root" -type f -iname 'SaveData*.sav' -printf '%P\n' \
-        | LC_ALL=C sort)"
+        | LC_ALL=C sort || true)"
     if [ "$dry" -eq 1 ] && [ -n "$filtered_saves" ]; then
         while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
             echo "  filtered local save: $rel"
         done <<< "$filtered_saves"
     fi
-    filtered_saves="$(printf '%s\n' "$filtered_saves" | sed '/^$/d' | wc -l)"
+    filtered_count="$(printf '%s\n' "$filtered_saves" | sed '/^$/d' | wc -l)"
 
-    files="$(find "$root" -type f ! -ipath 'Save/*' ! -ipath '*/Save/*' ! -iname 'SaveData*.sav' \
-        -printf '.' | wc -c)"
-    bytes="$(find "$root" -type f ! -ipath 'Save/*' ! -ipath '*/Save/*' ! -iname 'SaveData*.sav' \
-        -printf '%s\n' | awk '{ total += $1 } END { printf "%.0f", total }')"
+    "$PYTHON_BIN" - "$REPO" "$root" "$MANIFEST" "$dest" "$SYSTEM_SAVE" "$dry" <<'PY'
+import re
+import sys
+from pathlib import Path, PurePosixPath
 
-    if [ "$dry" -eq 1 ]; then
-        echo "  would copy: $files files / $bytes bytes"
-    else
-        mkdir -p "$dest"
-        (
-            cd "$root"
-            tar -cf - \
-                --ignore-case \
-                --exclude='Save' \
-                --exclude='Save/*' \
-                --exclude='*/Save' \
-                --exclude='*/Save/*' \
-                --exclude='SaveData*.sav' \
-                --exclude='*/SaveData*.sav' \
-                .
-        ) | (
-            cd "$dest"
-            tar -xf -
-        )
-        echo "  copied: $files files / $bytes bytes"
-    fi
-    echo "  filtered numbered saves: $filtered_saves"
+repo, root, manifest, dest, system_save, dry = sys.argv[1:7]
+sys.path.insert(0, str(Path(repo) / "tools" / "package"))
+import release_data
+
+manifest_path = Path(manifest)
+entries = release_data.read_manifest(manifest_path)
+savedata_re = re.compile(r"^savedata.*\.sav(?:\..*)?$", re.IGNORECASE)
+for entry in entries:
+    parts = PurePosixPath(entry).parts
+    if parts and parts[0].casefold() == "save":
+        release_data.fail(f"release manifest must not contain Save entries: {entry}")
+    if any(savedata_re.match(part) for part in parts):
+        release_data.fail(f"release manifest must not contain player saves: {entry}")
+
+sizes, total = release_data.manifest_files(Path(root), entries)
+save = release_data.validate_system_save(Path(system_save))
+total += save.stat().st_size
+if dry == "1":
+    print(f"  would copy: {len(entries) + 1} files / {total} bytes (manifest whitelist)")
+else:
+    release_data.stage(Path(root), manifest_path, Path(dest), save, [], False)
+    print(f"  copied: {len(entries) + 1} files / {total} bytes (manifest whitelist)")
+PY
+    echo "  filtered numbered saves: $filtered_count"
 }
 
 verify_save_layout() {
@@ -277,6 +298,9 @@ if [ "$MAKE_ZIP" -eq 1 ]; then
         /c/Windows/System32/tar.exe -a -c -f "$ZIP_WIN" "$BASE"
     )
 fi
+
+echo "==> auditing playable package payload"
+"$PYTHON_BIN" "$REPO/tools/release_audit.py" --dist "$OUT_DIR"
 
 echo "==> package contents"
 find "$OUT_DIR" -maxdepth 2 -type f -printf '%12s  %P\n' | sort -k2
