@@ -76,6 +76,15 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
    `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
    并更新同目录 `SHA256SUMS.txt`。
 
+定制模板可反复复用：Windows/Android 直接复用
+`work/out/godot-template/out/4.7.2-aggressive/{windows,android}/` 下已有模板，
+每次打包只是通过 `--template` 传给底层脚本，不会重新编译。iOS 在 Actions 上按
+`Godot 版本 + tools/build-godot-template.sh/tools/env.sh 哈希` 恢复模板缓存，
+命中时跳过模板编译；本地 `ios.zip` + `ios.zip.sha256` + `ios.template.json`
+校验通过且模板哈希与本次 run 一致时，`ios_actions.py` 还会跳过模板 artifact 的
+重复下载（只下载约 25 MB 的 engine-only IPA）。只有 Godot 版本变化、模板脚本变化、
+本地模板损坏或 Actions 缓存/artifact 过期时才会重新制作模板。
+
 凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` →
 `gh auth token` → `git credential fill` 顺序自动尝试；helper 只用 Python
 标准库，不依赖本机 `gh`、`jq` 或 `unzip`。`--ios-ref` 指定触发 workflow 的

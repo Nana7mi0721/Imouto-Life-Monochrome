@@ -24,11 +24,14 @@
   `SHA256SUMS.txt`、ZIP CRC、模板必需文件并拒绝含 Data 的 IPA；跨域重定向剥离
   `Authorization`，安全解压并清理临时目录；下载 engine-only IPA 到
   `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`，
-  定制模板到 `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`。
+  定制模板到 `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`；
+  记录 `ios.template.json`，本地模板校验通过且哈希与本次 run 一致时跳过模板 artifact
+  重复下载（Windows/Android 继续复用本地 aggressive 模板，iOS Actions 继续命中
+  模板 cache）。
 - **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
   新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
   版本，打包命令显式透传 `--version`。
-- **验证**：Python `tools` 30/30、`tools/package` 44/44；`py_compile`、全部
+- **验证**：Python `tools` 30/30、`tools/package` 45/45；`py_compile`、全部
   `tools/**/*.sh` 的 `bash -n`、`ios-unsigned.yml` YAML 解析与
   `release_audit.py --repo-scan`（`leaks=0`）通过；`package_tui.py --profile ios
   --dry-run --force` 与 `--profile all --dry-run --force` 均 exit 0 且不联网；

@@ -3776,14 +3776,16 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     等只读认证结果不打印密钥；校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC、模板必需文件并拒绝含
     `Data` 的 IPA；跨域重定向剥离 `Authorization`，安全解压（拒绝 `..`/绝对路径/盘符/反斜杠/符号链接/
     重复条目）并清理临时目录；下载 engine-only IPA 与 `ios.zip` 模板缓存，支持 `--run-id` 复用与
-    `--dry-run`（不联网、不写产物）。
+    `--dry-run`（不联网、不写产物）；记录 `ios.template.json`，本地模板校验通过且哈希与本次
+    artifact 一致时跳过模板 artifact 重复下载。Windows/Android 继续直接复用本地 aggressive 模板，
+    iOS Actions 的 cache key 仅取决于 Godot 版本与模板脚本哈希（与包版本无关）。
   - **`.github/workflows/ios-unsigned.yml`**：`workflow_dispatch` 新增 `version`、`request_id` inputs 与
     `run-name`（含 `inputs.request_id`），安装 Python 3.11、校验版本并透传 `--version` 给
     `tools/package-ios.sh`；artifact 名称与 helper/工作流契约由测试锁定。
   - **文档**：更新 `docs/release/PACKAGE_TUI.md`、`IOS_PRIVATE_BUILD.md`、`README.md`、`PACKAGING.md`、
     `tools/README.md` 与 `CHANGELOG.md`，明确 `tools/package-ios.sh` 仅在 Actions macOS runner 或维护者
     本地诊断时使用。
-  - **验证**：`py_compile` 通过；Python `tools` **30/30**、`tools/package` **44/44**（新增
+  - **验证**：`py_compile` 通过；Python `tools` **30/30**、`tools/package` **45/45**（新增
     `tools/package/test_ios_actions.py` 17 项与 TUI iOS/宏/环境回归）；全部 `tools/**/*.sh` `bash -n` 通过；
     `ios-unsigned.yml` YAML 解析通过；`release_audit.py --repo-scan` `leaks=0`；`package_tui.py --list`
     显示三端工具齐全；`--profile ios --dry-run --force` 与 `--profile all --dry-run --force` exit 0 且不联网；

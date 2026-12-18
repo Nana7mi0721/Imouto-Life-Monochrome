@@ -271,10 +271,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `work/out/github_token.txt`/`gh`/Git Credential Manager，`--run-id` 复用与 `--dry-run` 不联网）、
   `--ios-ref`/`--ios-run-id`、字体自动探测、注入后 `SHA256SUMS.txt` 更新，以及三端环境仪表盘
   （官方导出模板、Rust Android target、GitHub Actions 就绪度、iOS 字体、Android
-  debug/release keystore 存在性）。工作流新增
+  debug/release keystore 存在性）。模板复用：Windows/Android 直接复用本地 aggressive 模板，
+  iOS Actions cache key 与包版本无关，且 `ios_actions.py` 在本地模板哈希匹配时跳过模板 artifact
+  重复下载。工作流新增
   `version`/`request_id` inputs 与 `run-name` 并透传 `--version`；`tools/package-ios.sh` 仅保留为
   Actions runner/本机诊断底层脚本。验证：`py_compile`、`bash -n`、YAML 解析、`release_audit --repo-scan`
-  `leaks=0`、Python `tools` 30/30 + `tools/package` 44/44、`ios`/`all` dry-run exit 0、GitHub 只读认证
+  `leaks=0`、Python `tools` 30/30 + `tools/package` 45/45、`ios`/`all` dry-run exit 0、GitHub 只读认证
   `source=git-credential`。未触发真实 Actions run，未创建 tag/Release 或上传发布资产。
 
 * **2026-12-18 CI 修复（P2 验收后续）**：`.github/workflows/ci.yml` 的 Godot Windows 下载改用

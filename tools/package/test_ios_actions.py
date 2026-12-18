@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -309,8 +310,68 @@ class IosActionsTests(unittest.TestCase):
         self.assertEqual(template_path.read_bytes(), (self.root / "source/ios.zip").read_bytes())
         sums_text = (template_dir / "ios.zip.sha256").read_text(encoding="utf-8")
         self.assertIn(sha256_file(template_path), sums_text)
+        meta = json.loads(
+            (template_dir / "ios.template.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta["template_hash"], "abcdef1234567890")
+        self.assertEqual(meta["sha256"], sha256_file(template_path))
         leftovers = sorted(p.name for p in engine_out.parent.iterdir())
         self.assertEqual(leftovers, [engine_out.name])
+
+    def test_fetch_artifacts_reuses_matching_local_template_cache(self) -> None:
+        version = "0.1.4"
+        artifacts, downloads = self.build_artifact_fixtures(version)
+        engine_out = self.root / "ios-actions" / "engine.ipa"
+        template_dir = self.root / "templates" / "ios"
+        template_url = "https://example.invalid/template-artifact.zip"
+
+        first = FakeGitHubClient([artifacts], downloads)
+        first_result = ios_actions.fetch_artifacts(
+            first, "org/repo", 777, version, engine_out, template_dir
+        )
+        first_template = first_result["template"]
+        assert isinstance(first_template, dict)
+        self.assertFalse(first_template["reused_local"])
+        self.assertIn(template_url, first.download_urls)
+        cached_bytes = (template_dir / "ios.zip").read_bytes()
+
+        second = FakeGitHubClient([artifacts], downloads)
+        second_result = ios_actions.fetch_artifacts(
+            second, "org/repo", 778, version, engine_out, template_dir
+        )
+        second_template = second_result["template"]
+        assert isinstance(second_template, dict)
+        self.assertTrue(second_template["reused_local"])
+        self.assertNotIn(template_url, second.download_urls)
+        self.assertEqual((template_dir / "ios.zip").read_bytes(), cached_bytes)
+
+        (template_dir / "ios.zip").write_bytes(b"corrupt")
+        third = FakeGitHubClient([artifacts], downloads)
+        third_result = ios_actions.fetch_artifacts(
+            third, "org/repo", 779, version, engine_out, template_dir
+        )
+        third_template = third_result["template"]
+        assert isinstance(third_template, dict)
+        self.assertFalse(third_template["reused_local"])
+        self.assertIn(template_url, third.download_urls)
+        self.assertEqual((template_dir / "ios.zip").read_bytes(), cached_bytes)
+
+        changed_artifacts, changed_downloads = self.build_artifact_fixtures(version)
+        items = changed_artifacts["artifacts"]
+        assert isinstance(items, list)
+        items[1]["name"] = f"ImoutoLife-{version}-ios-template-fedcba9876543210"
+        fourth = FakeGitHubClient([changed_artifacts], changed_downloads)
+        fourth_result = ios_actions.fetch_artifacts(
+            fourth, "org/repo", 780, version, engine_out, template_dir
+        )
+        fourth_template = fourth_result["template"]
+        assert isinstance(fourth_template, dict)
+        self.assertFalse(fourth_template["reused_local"])
+        self.assertIn(template_url, fourth.download_urls)
+        meta = json.loads(
+            (template_dir / "ios.template.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta["template_hash"], "fedcba9876543210")
 
     def test_fetch_artifacts_rejects_missing_template_and_digest_mismatch(self) -> None:
         version = "0.1.4"

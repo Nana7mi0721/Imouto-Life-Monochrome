@@ -58,6 +58,14 @@ iOS 不允许应用主动关闭自身，因此 iOS 版标题菜单只保留“�
    - `ImoutoLife-<version>-ios-arm64-unsigned`：engine-only IPA 与 `SHA256SUMS.txt`；
    - `ImoutoLife-<version>-ios-template-<hash>`：`ios.zip` 与 `ios.zip.sha256`。
 
+模板缓存 key 只取决于 `GODOT_VERSION`（4.7.2）与
+`tools/build-godot-template.sh` + `tools/env.sh` 的哈希，与包版本号无关：
+缓存命中时工作流直接跳过 `build-godot-template.sh`，不会重复编译模板。缓存未命中时
+工作流会尝试复用尚未过期的模板 artifact，仍没有再在 macOS runner 上重建。
+TUI 下载阶段若发现本地 `ios.zip`、`ios.zip.sha256`、`ios.template.json` 校验通过且
+模板哈希与本次 run 一致，也会跳过模板 artifact 下载，只下载 engine-only IPA。
+只有 Godot 版本、模板脚本变化、本地模板损坏或 GitHub 缓存/artifact 过期时才会重建。
+
 CI **不包含** `Data/` 或字体，也不会把完整 IPA 上传到公开位置。GitHub Actions 的
 artifact 保留 14 天，下载后请放到本地 `work/out/`，不要把 IPA 提交进 git。
 

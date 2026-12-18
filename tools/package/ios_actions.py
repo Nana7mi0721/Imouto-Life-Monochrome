@@ -40,6 +40,7 @@ DEFAULT_TEMPLATE_DIR = WORK_OUT / "godot-template" / "out" / "4.7.2-aggressive" 
 WORKFLOW_FILE = "ios-unsigned.yml"
 API_ROOT = "https://api.github.com"
 USER_AGENT = "ImoutoLife-PackageTUI/1.0"
+TEMPLATE_META_FILE = "ios.template.json"
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
@@ -742,6 +743,60 @@ def validate_template_zip(path: Path) -> None:
         )
 
 
+def _template_artifact_hash(artifact_name: str, version: str) -> str | None:
+    prefix = f"ImoutoLife-{version}-ios-template-"
+    if not artifact_name.startswith(prefix):
+        return None
+    suffix = artifact_name[len(prefix) :].strip()
+    if re.fullmatch(r"[0-9a-fA-F]{8,64}", suffix):
+        return suffix.lower()
+    return None
+
+
+def local_template_cache_matches(
+    template_dir: Path, template_hash: str | None
+) -> Path | None:
+    if not template_hash:
+        return None
+    meta_path = template_dir / TEMPLATE_META_FILE
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("template_hash") != template_hash:
+        return None
+    zip_path = template_dir / "ios.zip"
+    sums_path = template_dir / "ios.zip.sha256"
+    if not zip_path.is_file() or not sums_path.is_file():
+        return None
+    expected = _checksum_file_expected(sums_path, "ios.zip")
+    if not expected or expected != _sha256_file(zip_path):
+        return None
+    try:
+        validate_template_zip(zip_path)
+    except IosActionsError:
+        return None
+    return zip_path
+
+
+def _write_template_meta(template_dir: Path, payload: dict[str, object]) -> None:
+    meta_path = template_dir / TEMPLATE_META_FILE
+    temp = meta_path.with_name(
+        f".{meta_path.name}.tmp-{os.getpid()}-{time.time_ns()}"
+    )
+    try:
+        temp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp, meta_path)
+    finally:
+        if temp.exists():
+            temp.unlink(missing_ok=True)
+
+
 def _download_artifact(
     client: GitHubClient,
     repo: str,
@@ -800,6 +855,8 @@ def fetch_artifacts(
     template_artifact = max(
         template_candidates, key=lambda item: str(item.get("created_at") or "")
     )
+    template_name = str(template_artifact.get("name"))
+    template_hash = _template_artifact_hash(template_name, version)
 
     engine_out.parent.mkdir(parents=True, exist_ok=True)
     work_dir = Path(
@@ -849,53 +906,77 @@ def fetch_artifacts(
         _atomic_move(engine_ipa, engine_out)
         log(f"engine-only IPA 已保存: {engine_out} ({actual_sum[:16]}…)")
 
-        template_name = str(template_artifact.get("name"))
-        template_zip_path = work_dir / f"{template_name}.zip"
-        log(f"下载 iOS 定制模板 artifact: {template_name}")
-        _download_artifact(client, repo, template_artifact, template_zip_path)
-        template_extract = work_dir / "template"
-        extract_zip_safely(template_zip_path, template_extract)
-        bundles = list(template_extract.rglob("ios.zip"))
-        if not bundles:
-            raise IosActionsError(f"模板 artifact 内未找到 ios.zip: {template_extract}")
-        bundle = bundles[0]
-        checksum_files = list(template_extract.rglob("ios.zip.sha256"))
-        if not checksum_files:
-            raise IosActionsError(
-                f"模板 artifact 内未找到 ios.zip.sha256: {template_extract}"
+        cached_template = local_template_cache_matches(template_dir, template_hash)
+        if cached_template is not None:
+            template_sum = _sha256_file(cached_template)
+            log(
+                f"本地 iOS 定制模板缓存已匹配 hash={template_hash}，"
+                f"跳过 artifact 下载: {cached_template}"
             )
-        expected_template_sum = _checksum_file_expected(
-            checksum_files[0], "ios.zip"
-        )
-        if not expected_template_sum:
-            raise IosActionsError(
-                f"ios.zip.sha256 格式无效: {checksum_files[0]}"
+            template_info = {
+                "artifact": template_name,
+                "path": str(cached_template),
+                "sha256": template_sum,
+                "reused_local": True,
+            }
+        else:
+            template_zip_path = work_dir / f"{template_name}.zip"
+            log(f"下载 iOS 定制模板 artifact: {template_name}")
+            _download_artifact(client, repo, template_artifact, template_zip_path)
+            template_extract = work_dir / "template"
+            extract_zip_safely(template_zip_path, template_extract)
+            bundles = list(template_extract.rglob("ios.zip"))
+            if not bundles:
+                raise IosActionsError(
+                    f"模板 artifact 内未找到 ios.zip: {template_extract}"
+                )
+            bundle = bundles[0]
+            checksum_files = list(template_extract.rglob("ios.zip.sha256"))
+            if not checksum_files:
+                raise IosActionsError(
+                    f"模板 artifact 内未找到 ios.zip.sha256: {template_extract}"
+                )
+            expected_template_sum = _checksum_file_expected(
+                checksum_files[0], "ios.zip"
             )
-        template_sum = _sha256_file(bundle)
-        if expected_template_sum != template_sum:
-            raise IosActionsError(
-                f"ios.zip SHA-256 与 ios.zip.sha256 不一致: expected={expected_template_sum} actual={template_sum}"
+            if not expected_template_sum:
+                raise IosActionsError(
+                    f"ios.zip.sha256 格式无效: {checksum_files[0]}"
+                )
+            template_sum = _sha256_file(bundle)
+            if expected_template_sum != template_sum:
+                raise IosActionsError(
+                    f"ios.zip SHA-256 与 ios.zip.sha256 不一致: expected={expected_template_sum} actual={template_sum}"
+                )
+            validate_template_zip(bundle)
+            template_dir.mkdir(parents=True, exist_ok=True)
+            template_out = template_dir / "ios.zip"
+            _atomic_move(bundle, template_out)
+            sums_out = template_dir / "ios.zip.sha256"
+            temp_sums = sums_out.with_name(
+                f".{sums_out.name}.tmp-{os.getpid()}-{time.time_ns()}"
             )
-        validate_template_zip(bundle)
-        template_dir.mkdir(parents=True, exist_ok=True)
-        template_out = template_dir / "ios.zip"
-        _atomic_move(bundle, template_out)
-        sums_out = template_dir / "ios.zip.sha256"
-        temp_sums = sums_out.with_name(
-            f".{sums_out.name}.tmp-{os.getpid()}-{time.time_ns()}"
-        )
-        try:
-            temp_sums.write_text(f"{template_sum}  ios.zip\n", encoding="utf-8")
-            os.replace(temp_sums, sums_out)
-        finally:
-            if temp_sums.exists():
-                temp_sums.unlink(missing_ok=True)
-        template_info = {
-            "artifact": template_name,
-            "path": str(template_out),
-            "sha256": template_sum,
-        }
-        log(f"iOS 定制模板已保存: {template_out} ({template_sum[:16]}…)")
+            try:
+                temp_sums.write_text(f"{template_sum}  ios.zip\n", encoding="utf-8")
+                os.replace(temp_sums, sums_out)
+            finally:
+                if temp_sums.exists():
+                    temp_sums.unlink(missing_ok=True)
+            _write_template_meta(
+                template_dir,
+                {
+                    "template_hash": template_hash or "",
+                    "artifact": template_name,
+                    "sha256": template_sum,
+                },
+            )
+            template_info = {
+                "artifact": template_name,
+                "path": str(template_out),
+                "sha256": template_sum,
+                "reused_local": False,
+            }
+            log(f"iOS 定制模板已保存: {template_out} ({template_sum[:16]}…)")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
