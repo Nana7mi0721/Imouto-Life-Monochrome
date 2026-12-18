@@ -37,6 +37,122 @@ class PackagingHelperTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             render_nsis.version4("bad-rc1")
 
+    def test_render_nsis_field_rejects_nsis_injection_and_controls(self) -> None:
+        for bad in (
+            "${EXEC}",
+            "name${",
+            "$(calc)",
+            "$!PATH",
+            "trailing\\",
+            "line\nbreak",
+            "line\rbreak",
+            "nul\x00byte",
+            "del\x7fchar",
+            'quote"',
+            "",
+        ):
+            with self.subTest(value=bad), self.assertRaises(SystemExit):
+                render_nsis.field(bad, "app name")
+        self.assertEqual(render_nsis.field("Price $5", "publisher"), "Price $$5")
+
+    def test_render_nsis_substitutes_in_one_pass_and_rejects_bad_cli_fields(self) -> None:
+        template = self.root / "template.nsi"
+        template.write_text(
+            "@APP_NAME@|@PUBLISHER@|@APP_VERSION@|@APP_VERSION4@",
+            encoding="utf-8",
+        )
+        output = self.root / "out.nsi"
+        common = [
+            sys.executable,
+            str(render_nsis.__file__),
+            "--template",
+            str(template),
+            "--source-dir",
+            str(self.root),
+            "--output-file",
+            str(self.root / "setup.exe"),
+            "--setup-icon",
+            str(self.root / "icon.ico"),
+            "--version",
+            "1.2.3",
+        ]
+        result = subprocess.run(
+            common
+            + [
+                "--output",
+                str(output),
+                "--app-name",
+                "@PUBLISHER@",
+                "--publisher",
+                "Real Publisher",
+                "--copyright",
+                "(c)",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(
+            output.read_text(encoding="utf-8-sig"),
+            "@PUBLISHER@|Real Publisher|1.2.3|1.2.3.0",
+        )
+
+        bad_output = self.root / "bad.nsi"
+        result = subprocess.run(
+            common
+            + [
+                "--output",
+                str(bad_output),
+                "--app-name",
+                "${EXEC}",
+                "--publisher",
+                "Publisher",
+                "--copyright",
+                "(c)",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(bad_output.exists())
+
+    def test_packaging_scripts_reject_malformed_versions_before_side_effects(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is not available")
+        bad_versions = ("../../../tmp/x", "1.0/e", "1.0\ncalc", "..")
+        scripts = (
+            "package.sh",
+            "package-godot.sh",
+            "package-playable.sh",
+            "package-ios.sh",
+            "package-android.sh",
+        )
+        for script in scripts:
+            script_path = str(REPO_ROOT / "tools" / script)
+            for bad in bad_versions:
+                with self.subTest(script=script, version=bad):
+                    if "\n" in bad:
+                        argv = [
+                            bash,
+                            "-c",
+                            'exec "$0" --version $\'1.0\\ncalc\'',
+                            script_path,
+                        ]
+                    else:
+                        argv = [bash, script_path, "--version", bad]
+                    result = subprocess.run(
+                        argv,
+                        cwd=REPO_ROOT,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+                    self.assertIn("invalid version", result.stderr)
+
     def test_pick_latest_ndk_glob_handles_spaces_in_base_dir(self) -> None:
         bash = shutil.which("bash")
         if bash is None:

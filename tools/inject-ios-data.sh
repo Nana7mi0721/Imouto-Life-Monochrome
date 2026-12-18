@@ -31,6 +31,20 @@ die() {
     exit 1
 }
 
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+safe_rm_rf_work_out() {
+    local target
+    target="$(realpath -m -- "$1")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing to delete work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            rm -rf -- "$target" ;;
+        *)
+            die "refusing to delete outside work/out: $target" ;;
+    esac
+}
+
 usage() {
     cat <<'USAGE'
 Usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [options]
@@ -147,11 +161,11 @@ if [ "$CLEAN_TEXT" -eq 1 ]; then
 
     mkdir -p "$REPO/work/out"
     CLEAN_DATA_STAGE="$REPO/work/out/ios-inject-clean.$$"
-    rm -rf -- "$CLEAN_DATA_STAGE"
+    safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
     mkdir -p "$CLEAN_DATA_STAGE"
     cleanup() {
         if [ -e "$CLEAN_DATA_STAGE" ]; then
-            rm -rf -- "$CLEAN_DATA_STAGE"
+            safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
         fi
     }
     trap cleanup EXIT

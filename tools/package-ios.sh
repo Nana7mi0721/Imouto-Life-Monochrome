@@ -12,21 +12,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-
 OS="$(uname -s 2>/dev/null || echo unknown)"
-case "$OS" in
-    Darwin) ;;
-    MINGW*|MSYS*|CYGWIN*)
-        echo "error: tools/package-ios.sh requires macOS with Xcode." >&2
-        echo "       On Windows, first build the engine-only IPA in macOS/CI, then run:" >&2
-        echo "         bash tools/inject-ios-data.sh <unsigned.ipa> <Data> [--font FILE]" >&2
-        exit 1
-        ;;
-    *)
-        echo "error: tools/package-ios.sh requires macOS with Xcode; current host is $OS." >&2
-        exit 1
-        ;;
-esac
 
 cd "$REPO"
 source tools/env.sh >/dev/null 2>&1
@@ -84,11 +70,61 @@ need_arg() {
     fi
 }
 
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+}
+
 abs_path() {
     case "$1" in
         /*) printf '%s\n' "$1" ;;
         *) printf '%s/%s\n' "$REPO" "$1" ;;
     esac
+}
+
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing $label at work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                die "refusing $label at work/out root: $target" ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    die "refusing $label outside work/out: $target"
+}
+
+safe_rm_rf() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
 }
 
 restore_export_preset() {
@@ -102,7 +138,7 @@ restore_export_preset() {
 cleanup_temp() {
     restore_export_preset
     if [ -n "$CLEAN_DATA_STAGE" ] && [ -e "$CLEAN_DATA_STAGE" ]; then
-        rm -rf -- "$CLEAN_DATA_STAGE"
+        safe_rm_rf "$CLEAN_DATA_STAGE"
     fi
 }
 trap cleanup_temp EXIT
@@ -159,7 +195,7 @@ clean_data_for_injection() {
     ensure_clean_cli
     mkdir -p "$REPO/work/out"
     CLEAN_DATA_STAGE="$REPO/work/out/ios-data-clean.$$"
-    rm -rf -- "$CLEAN_DATA_STAGE"
+    safe_rm_rf "$CLEAN_DATA_STAGE"
     mkdir -p "$CLEAN_DATA_STAGE"
     echo "==> staging iOS Data for display-text cleanup"
     ditto "$source" "$CLEAN_DATA_STAGE/Data"
@@ -223,6 +259,21 @@ if [ -z "$VERSION" ]; then
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
+validate_version "$VERSION"
+
+case "$OS" in
+    Darwin) ;;
+    MINGW*|MSYS*|CYGWIN*)
+        echo "error: tools/package-ios.sh requires macOS with Xcode." >&2
+        echo "       On Windows, first build the engine-only IPA in macOS/CI, then run:" >&2
+        echo "         bash tools/inject-ios-data.sh <unsigned.ipa> <Data> [--font FILE]" >&2
+        exit 1
+        ;;
+    *)
+        echo "error: tools/package-ios.sh requires macOS with Xcode; current host is $OS." >&2
+        exit 1
+        ;;
+esac
 
 if [ -z "$OUT_DIR" ]; then
     OUT_DIR="$REPO/work/out/dist/ios/$VERSION"
@@ -230,6 +281,8 @@ fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 mkdir -p "$(dirname "$OUT_DIR")"
 OUT_DIR="$(cd "$(dirname "$OUT_DIR")" && pwd -P)/$(basename "$OUT_DIR")"
+OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+require_under_work_out "output directory" "$OUT_DIR"
 
 if [ -n "$DATA_DIR" ]; then
     DATA_DIR="$(abs_path "$DATA_DIR")"
@@ -249,11 +302,7 @@ if [ -e "$OUT_DIR" ]; then
         echo "pass --force to replace it" >&2
         exit 2
     fi
-    case "$OUT_DIR" in
-        "$REPO/work/out/"*) ;;
-        *) die "refusing --force outside work/out: $OUT_DIR" ;;
-    esac
-    rm -rf -- "$OUT_DIR"
+    safe_rm_rf "$OUT_DIR"
 fi
 mkdir -p "$OUT_DIR"
 
@@ -475,7 +524,7 @@ fi
 [ -n "$APP_SRC" ] || die "xcodebuild did not produce an .app under: $DERIVED_DATA/Build/Products"
 
 STAGE_DIR="$OUT_DIR/ipa-stage"
-rm -rf -- "$STAGE_DIR"
+safe_rm_rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/Payload"
 APP_NAME="$(basename "$APP_SRC")"
 APP_DEST="$STAGE_DIR/Payload/$APP_NAME"
@@ -487,7 +536,7 @@ if [ -n "$DATA_DIR" ]; then
     INJECT_DATA="$CLEAN_INJECT_DATA"
     [ -d "$INJECT_DATA/BasicData" ] || die "cleaned Data has no BasicData: $INJECT_DATA"
     echo "==> injecting private Data into $APP_DEST/Data"
-    rm -rf -- "$APP_DEST/Data"
+    safe_rm_rf "$APP_DEST/Data"
     ditto "$INJECT_DATA" "$APP_DEST/Data"
     [ -d "$APP_DEST/Data/BasicData" ] || die "injected Data has no BasicData: $APP_DEST/Data"
 fi
@@ -517,7 +566,8 @@ if [ -n "$DATA_DIR" ]; then
         die "IPA verification failed: missing Data/BasicData in $IPA_PATH"
 fi
 
-rm -rf -- "$STAGE_DIR" "$DERIVED_DATA"
+safe_rm_rf "$STAGE_DIR"
+safe_rm_rf "$DERIVED_DATA"
 (
     cd "$OUT_DIR"
     shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt

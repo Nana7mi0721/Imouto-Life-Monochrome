@@ -110,6 +110,18 @@ need_arg() {
     fi
 }
 
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+}
+
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
@@ -194,6 +206,44 @@ abs_path() {
     realpath -m -- "$path"
 }
 
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing $label at work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                die "refusing $label at work/out root: $target" ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    die "refusing $label outside work/out: $target"
+}
+
+safe_rm_rf() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
+}
+
 restore_export_preset() {
     if [ -n "$TEMPLATE_BACKUP" ] && [ -f "$TEMPLATE_BACKUP" ]; then
         cp -f -- "$TEMPLATE_BACKUP" "$PRESET_FILE"
@@ -257,6 +307,7 @@ if [ -z "$VERSION" ]; then
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
+validate_version "$VERSION"
 PROFILE_LABEL="standard-lossless（统一无损媒体）"
 PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
 DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
@@ -724,14 +775,8 @@ if [ -e "$OUT_DIR" ]; then
         echo "pass --force to replace it" >&2
         exit 2
     fi
-    case "$OUT_DIR" in
-        "$REPO/work/out/"*|/d/program/*|/D/program/*) ;;
-        *)
-            die "refusing to delete unexpected output folder: $OUT_DIR"
-            ;;
-    esac
     echo "==> replacing $OUT_DIR"
-    rm -rf -- "$OUT_DIR"
+    safe_rm_rf "$OUT_DIR"
 fi
 mkdir -p "$OUT_DIR"
 
@@ -890,16 +935,12 @@ echo "==> writing checksums.txt"
 )
 
 if [ "$MAKE_ZIP" -eq 1 ]; then
+    echo "==> creating portable zip: $ZIP_PATH"
     mkdir -p "$ZIP_DIR"
     PORTABLE_STAGE="$REPO/work/out/portable/$VERSION"
     PORTABLE_ROOT="$PORTABLE_STAGE/$GAME_FOLDER_NAME"
-    case "$PORTABLE_STAGE" in
-        "$REPO/work/out/portable/"*) ;;
-        *) die "refusing to replace unexpected portable staging folder: $PORTABLE_STAGE" ;;
-    esac
-    echo "==> creating portable zip: $ZIP_PATH"
     rm -f -- "$ZIP_PATH" "$ZIP_PATH.sha256"
-    rm -rf -- "$PORTABLE_STAGE"
+    safe_rm_rf "$PORTABLE_STAGE"
     mkdir -p "$PORTABLE_ROOT"
     (
         cd "$OUT_DIR"

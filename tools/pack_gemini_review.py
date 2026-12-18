@@ -36,6 +36,7 @@ import sys
 import zipfile
 import zlib
 from datetime import date
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -188,10 +189,33 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
+WORK_OUT_ROOT = Path(REPO_ROOT, "work", "out").resolve()
+
+
+def resolve_under_work_out(path, label):
+    target = Path(path).resolve()
+    try:
+        relative = target.relative_to(WORK_OUT_ROOT)
+    except ValueError:
+        raise SystemExit(
+            f"refusing to delete {label} outside work/out: {target}"
+        )
+    if not relative.parts:
+        raise SystemExit(f"refusing to delete work/out root: {target}")
+    return target
+
+
+def remove_tree(path, label="directory"):
+    target = resolve_under_work_out(path, label)
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def clear_dir(path):
-    if os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
-    os.makedirs(path, exist_ok=True)
+    target = resolve_under_work_out(path, "output directory")
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
 
 
 # --- 各包的内容定义 ------------------------------------------------------
@@ -273,7 +297,7 @@ def build_new_changes(out_dir):
         log(f"  + new untracked: {rel}")
 
     size = write_zip(os.path.join(out_dir, "05_new_changes.zip"), items)
-    shutil.rmtree(staging, ignore_errors=True)
+    remove_tree(staging, "staging directory")
     return size
 
 
@@ -383,7 +407,7 @@ def main():
     out_dir = args.out or os.path.join(
         REPO_ROOT, "work", "out", f"gemini_upload_{args.date}"
     )
-    out_dir = os.path.abspath(out_dir)
+    out_dir = str(resolve_under_work_out(out_dir, "output directory"))
     clear_dir(out_dir)
     log(f"output dir: {out_dir}\n")
 

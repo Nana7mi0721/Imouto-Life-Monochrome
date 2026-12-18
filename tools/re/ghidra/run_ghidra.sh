@@ -68,6 +68,21 @@ die() {
 	exit 2
 }
 
+bat_safe_value() {
+	local label=$1 value=$2
+	case "$value" in
+		*'"'*) die "$label contains a double quote: $value" ;;
+		*[[:cntrl:]]*) die "$label contains a control character" ;;
+	esac
+	printf '%s' "${value//%/%%}"
+}
+
+bat_quote() {
+	local s
+	s="$(bat_safe_value "argument" "$1")" || exit 2
+	printf '"%s"' "$s"
+}
+
 # ---- parse wrapper options -------------------------------------------------
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -87,6 +102,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ $# -ge 1 ] || die "missing script name (try --help)"
+
+if [ -n "$MAX_CPU" ]; then
+	[[ "$MAX_CPU" =~ ^[1-9][0-9]*$ ]] || die "invalid --max-cpu: $MAX_CPU (expected ^[1-9][0-9]*$)"
+fi
 
 SCRIPT_ARG=$1
 shift
@@ -115,29 +134,29 @@ for a in "${SCRIPT_ARGS[@]}"; do
 	esac
 done
 
-mkdir -p "$OUTDIR" "$BAT_DIR" || die "cannot create output/bat directory"
-
 # ---- MSYS -> Windows paths -------------------------------------------------
 w_ghidra=$(cygpath -w "$GHIDRA_HOME")
 w_proj=$(cygpath -w "$PROJECT_DIR")
 w_scripts=$(cygpath -w "$SCRIPT_DIR")
 w_out=$(cygpath -w "$OUTDIR")
 
-# Quote one token for cmd.exe. Percent signs are doubled because the .bat does
-# one percent-expansion pass; double quotes cannot be represented.
-bat_quote() {
-	local s=$1
-	case "$s" in
-		*'"'*) echo "[run_ghidra] ERROR: double quote in argument is not supported: $s" >&2; exit 2 ;;
-	esac
-	s=${s//%/%%}
-	printf '"%s"' "$s"
-}
-
 base_name=$(basename "${SCRIPT_ARG%.java}")
 stamp=$$
 bat_file="$BAT_DIR/_run_${base_name}_${stamp}.bat"
 args_file="$BAT_DIR/_args_${base_name}_${stamp}.txt"
+
+# Quote/validate every value interpolated into the .bat before creating any
+# output. Percent signs are doubled because the .bat does one percent pass.
+java_home_bat="$(bat_safe_value "JAVA_HOME" "$GHIDRA_JAVA_HOME")" || exit 2
+q_headless="$(bat_quote "$w_ghidra/support/analyzeHeadless.bat")" || exit 2
+q_proj="$(bat_quote "$w_proj")" || exit 2
+q_project_name="$(bat_quote "$PROJECT_NAME")" || exit 2
+q_program_name="$(bat_quote "$PROGRAM_NAME")" || exit 2
+q_scripts="$(bat_quote "$w_scripts")" || exit 2
+q_script_arg="$(bat_quote "$SCRIPT_ARG")" || exit 2
+q_argsfile="$(bat_quote "--argsfile=$(cygpath -w "$args_file")")" || exit 2
+
+mkdir -p "$OUTDIR" "$BAT_DIR" || die "cannot create output/bat directory"
 
 # ---- arguments file (UTF-8, one argument per line) -------------------------
 {
@@ -151,7 +170,7 @@ args_file="$BAT_DIR/_args_${base_name}_${stamp}.txt"
 {
 	echo '@echo off'
 	echo 'setlocal'
-	echo "set \"JAVA_HOME=$GHIDRA_JAVA_HOME\""
+	echo "set \"JAVA_HOME=$java_home_bat\""
 	echo 'set "PATH=%JAVA_HOME%\bin;%PATH%"'
 	extra_opts=''
 	if [ "$DO_ANALYSIS" -eq 0 ]; then
@@ -161,14 +180,14 @@ args_file="$BAT_DIR/_args_${base_name}_${stamp}.txt"
 		extra_opts="$extra_opts -max-cpu $MAX_CPU"
 	fi
 	printf 'call %s %s %s -process %s%s -scriptPath %s -postScript %s %s' \
-		"$(bat_quote "$w_ghidra/support/analyzeHeadless.bat")" \
-		"$(bat_quote "$w_proj")" \
-		"$(bat_quote "$PROJECT_NAME")" \
-		"$(bat_quote "$PROGRAM_NAME")" \
+		"$q_headless" \
+		"$q_proj" \
+		"$q_project_name" \
+		"$q_program_name" \
 		"$extra_opts" \
-		"$(bat_quote "$w_scripts")" \
-		"$(bat_quote "$SCRIPT_ARG")" \
-		"$(bat_quote "--argsfile=$(cygpath -w "$args_file")")"
+		"$q_scripts" \
+		"$q_script_arg" \
+		"$q_argsfile"
 	printf '\r\n'
 	echo 'exit /b %ERRORLEVEL%'
 } > "$bat_file" || die "cannot write $bat_file"

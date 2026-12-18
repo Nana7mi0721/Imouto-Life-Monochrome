@@ -64,6 +64,18 @@ need_arg() {
     fi
 }
 
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+}
+
 abs_path() {
     local path
     case "$1" in
@@ -71,6 +83,44 @@ abs_path() {
         *) path="$REPO/$1" ;;
     esac
     realpath -m -- "$path"
+}
+
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing $label at work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                die "refusing $label at work/out root: $target" ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    die "refusing $label outside work/out: $target"
+}
+
+safe_rm_rf() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
 }
 
 find_python() {
@@ -107,6 +157,7 @@ if [ -z "$VERSION" ]; then
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
+validate_version "$VERSION"
 
 PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
 "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || \
@@ -238,14 +289,12 @@ if [ -e "$OUT_DIR" ]; then
     fi
     case "$OUT_DIR" in
         "$REPO/work/out/"*) ;;
-        /d/program/*|/D/program/*) ;;
         *)
-            echo "refusing to delete unexpected output folder: $OUT_DIR" >&2
-            exit 2
+            die "refusing to delete unexpected output folder: $OUT_DIR"
             ;;
     esac
     echo "==> replacing $OUT_DIR"
-    rm -rf -- "$OUT_DIR"
+    safe_rm_rf "$OUT_DIR"
 fi
 
 ENGINE="$REPO/target/release/wolf-cli.exe"
@@ -277,8 +326,16 @@ cp -p -- "$SYSTEM_SAVE" "$OUT_DIR/Data/Save/System.sav"
 verify_save_layout "$OUT_DIR/Data" || die "save payload validation failed"
 
 BUILT="$(date -u +%Y-%m-%d)"
-sed -e "s/{{VERSION}}/$VERSION/g" -e "s/{{BUILT}}/$BUILT/g" \
-    tools/package/PLAYABLE_README.txt | sed 's/$/\r/' > "$OUT_DIR/README.txt"
+"$PYTHON_BIN" - "$REPO/tools/package/PLAYABLE_README.txt" "$OUT_DIR/README.txt" "$VERSION" "$BUILT" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst, version, built = sys.argv[1:5]
+text = Path(src).read_text(encoding="utf-8")
+text = text.replace("{{VERSION}}", version).replace("{{BUILT}}", built)
+normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+Path(dst).write_bytes(normalized.replace("\n", "\r\n").encode("utf-8"))
+PY
 
 echo "==> writing checksums.txt"
 (

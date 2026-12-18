@@ -123,6 +123,65 @@ need_arg() {
     fi
 }
 
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+}
+
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing $label at work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                die "refusing $label at work/out root: $target" ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    die "refusing $label outside work/out: $target"
+}
+
+safe_rm_rf_work_out() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
+}
+
+safe_remove_android_staging() {
+    local expected actual
+    expected="$(realpath -m -- "$GODOT_PROJECT/android_data")"
+    actual="$(realpath -m -- "$1")"
+    [ "$actual" = "$expected" ] || \
+        die "refusing to delete unexpected staging path: $actual"
+    rm -rf -- "$actual"
+}
+
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
@@ -278,6 +337,7 @@ if [ -z "$VERSION" ]; then
         | head -n1)"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
+validate_version "$VERSION"
 PROFILE_LABEL="standard-lossless（统一无损媒体）"
 PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
 DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
@@ -800,7 +860,7 @@ export PATH="$JDK_DIR/bin:$PATH"
 cleanup() {
     restore_export_preset
     if [ -d "$STAGE_DATA_DIR" ] || [ -e "$STAGE_DATA_DIR" ]; then
-        rm -rf -- "$STAGE_DATA_DIR"
+        safe_remove_android_staging "$STAGE_DATA_DIR"
         echo "==> cleaned temporary staging directory: $STAGE_DATA_DIR"
     fi
     rm -f -- \
@@ -967,12 +1027,8 @@ fi
 
 # 6. Prepare output directory safely.
 if [ -e "$OUT_DIR" ]; then
-    case "$OUT_DIR" in
-        "$REPO/work/out/"*) ;;
-        *) die "refusing to delete unexpected output folder: $OUT_DIR" ;;
-    esac
     echo "==> replacing $OUT_DIR"
-    rm -rf -- "$OUT_DIR"
+    safe_rm_rf_work_out "$OUT_DIR"
 fi
 mkdir -p "$OUT_DIR"
 

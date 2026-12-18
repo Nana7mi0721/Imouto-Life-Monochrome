@@ -512,9 +512,9 @@ with zipfile.ZipFile(path) as archive:
 print(f"iOS template bundle verified: {len(names)} entries")
 PY
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$out/ios.zip" > "$out/ios.zip.sha256"
+        ( cd "$out" && sha256sum ios.zip > ios.zip.sha256 )
     else
-        shasum -a 256 "$out/ios.zip" > "$out/ios.zip.sha256"
+        ( cd "$out" && shasum -a 256 ios.zip > ios.zip.sha256 )
     fi
     printf 'ios: %s\n' "$out/ios.zip"
 }

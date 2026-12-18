@@ -40,9 +40,9 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version)    VERSION="$2"; shift 2 ;;
-        --data-root)  DATA_ROOT="$2"; shift 2 ;;
-        --out-root)   OUT_ROOT="$2"; shift 2 ;;
+        --version)    [ "$#" -ge 2 ] || { echo "option requires a value: $1" >&2; exit 2; }; VERSION="$2"; shift 2 ;;
+        --data-root)  [ "$#" -ge 2 ] || { echo "option requires a value: $1" >&2; exit 2; }; DATA_ROOT="$2"; shift 2 ;;
+        --out-root)   [ "$#" -ge 2 ] || { echo "option requires a value: $1" >&2; exit 2; }; OUT_ROOT="$2"; shift 2 ;;
         --verify)     VERIFY=1; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         -h|--help)    usage; exit 0 ;;
@@ -60,6 +60,64 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            echo "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*\$)" >&2
+            exit 2 ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *)
+            echo "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*\$)" >&2
+            exit 2 ;;
+    esac
+}
+
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            echo "error: refusing $label at work/out root: $target" >&2
+            exit 2 ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                echo "error: refusing $label at work/out root: $target" >&2
+                exit 2 ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    echo "error: refusing $label outside work/out: $target" >&2
+    exit 2
+}
+
+safe_rm_rf() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
+}
+
+validate_version "$VERSION"
+
 EXE="target/release/wolf-cli.exe"
 if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "==> cargo build --release -p wolf-cli"
@@ -75,7 +133,7 @@ fi
 DIST="$OUT_ROOT/$VERSION"
 echo "==> version $VERSION"
 echo "==> staging $DIST"
-rm -rf "$DIST"
+safe_rm_rf "$DIST"
 mkdir -p "$DIST"
 cp "$EXE" "$DIST/wolf-cli.exe"
 

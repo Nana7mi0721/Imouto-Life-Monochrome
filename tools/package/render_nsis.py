@@ -4,7 +4,21 @@
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
+
+
+VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
+MARKER_RE = re.compile(r"@[A-Z][A-Z0-9_]*@")
+
+
+def validate_version(version: str) -> str:
+    if ".." in version or not VERSION_RE.fullmatch(version):
+        raise SystemExit(
+            f"error: invalid version: {version!r} "
+            "(expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)"
+        )
+    return version
 
 
 def version4(version: str) -> str:
@@ -16,8 +30,17 @@ def version4(version: str) -> str:
 
 
 def field(value: str, label: str) -> str:
-    if not value or any(char in value for char in ('"', "\r", "\n")):
+    if not value:
         raise SystemExit(f"error: invalid {label}: {value!r}")
+    if '"' in value:
+        raise SystemExit(f"error: invalid {label}: {value!r}")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise SystemExit(f"error: invalid {label} (control character): {value!r}")
+    for token in ("${", "$(", "$!"):
+        if token in value:
+            raise SystemExit(f"error: invalid {label}: {value!r}")
+    if value.endswith("\\"):
+        raise SystemExit(f"error: invalid {label} (trailing backslash): {value!r}")
     return value.replace("$", "$$")
 
 
@@ -34,7 +57,7 @@ def main() -> None:
     parser.add_argument("--copyright", required=True)
 
     args = parser.parse_args()
-    template = args.template.read_text(encoding="utf-8")
+    validate_version(args.version)
     replacements = {
         "@APP_NAME@": field(args.app_name, "app name"),
         "@APP_VERSION@": field(args.version, "version"),
@@ -45,12 +68,12 @@ def main() -> None:
         "@PUBLISHER@": field(args.publisher, "publisher"),
         "@COPYRIGHT@": field(args.copyright, "copyright"),
     }
-    for marker, value in replacements.items():
-        template = template.replace(marker, value)
-
-    for marker in replacements:
-        if marker in template:
-            raise SystemExit(f"error: unresolved template marker: {marker}")
+    template = args.template.read_text(encoding="utf-8")
+    unknown = sorted(set(MARKER_RE.findall(template)) - set(replacements))
+    if unknown:
+        raise SystemExit(f"error: unresolved template marker: {unknown[0]}")
+    pattern = re.compile("|".join(re.escape(marker) for marker in replacements))
+    template = pattern.sub(lambda match: replacements[match.group(0)], template)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(template, encoding="utf-8-sig", newline="\n")
     print(f"rendered: {args.output}")

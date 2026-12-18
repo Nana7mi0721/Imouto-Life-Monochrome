@@ -64,6 +64,24 @@ if (-not $Version) {
     if (-not $m.Success) { throw 'could not read [workspace.package] version from Cargo.toml' }
     $Version = $m.Groups[1].Value
 }
+if ($Version.Contains('..') -or -not [regex]::IsMatch($Version, '^[0-9A-Za-z][0-9A-Za-z._+-]*\z')) {
+    throw "invalid version: $Version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)"
+}
+
+$WorkOutRoot = [System.IO.Path]::GetFullPath((Join-Path $Repo 'work/out'))
+
+function Assert-UnderWorkOut([string]$Target, [string]$Label) {
+    $full = [System.IO.Path]::GetFullPath($Target)
+    $root = $WorkOutRoot.TrimEnd([char[]]@('\', '/'))
+    $fullTrim = $full.TrimEnd([char[]]@('\', '/'))
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $rootWithSep = $root + $separator
+    if ([string]::Equals($fullTrim, $root, [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $full.StartsWith($rootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing to delete $Label outside work/out: $full"
+    }
+    return $full
+}
 
 $Dist = Join-Path $Repo (Join-Path $OutRoot $Version)
 Write-Step "version $Version"
@@ -81,7 +99,10 @@ if ($SkipBuild) {
 }
 
 # --- fresh dist dir ---
-if (Test-Path $Dist) { Remove-Item -LiteralPath $Dist -Recurse -Force }
+if (Test-Path -LiteralPath $Dist) {
+    $Dist = Assert-UnderWorkOut $Dist 'output directory'
+    Remove-Item -LiteralPath $Dist -Recurse -Force
+}
 New-Item -ItemType Directory -Path $Dist -Force | Out-Null
 
 # --- copy exe ---
