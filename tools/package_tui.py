@@ -211,6 +211,7 @@ PROFILES: dict[str, Profile] = {
 }
 
 MACROS: dict[str, tuple[str, ...]] = {
+    "release": ("godot", "android", "ios"),
     "windows-all": ("playable", "godot"),
     "all": (
         "cli",
@@ -486,6 +487,25 @@ def find_makensis() -> str | None:
         if cand.is_file():
             return str(cand)
     return shutil.which("makensis.exe") or shutil.which("makensis")
+
+
+def check_nsis_health(makensis: str | None) -> tuple[bool, str]:
+    """Verify makensis exists and its MUI modern.exe stub is readable."""
+    if not makensis:
+        return False, "未找到 makensis.exe"
+    exe = Path(makensis)
+    if not exe.is_file():
+        return False, f"makensis 不存在: {makensis}"
+    modern_ui = exe.resolve().parent / "Contrib" / "UIs" / "modern.exe"
+    if not modern_ui.is_file():
+        return False, "缺失 Contrib/UIs/modern.exe（可能被杀软隔离）"
+    try:
+        with modern_ui.open("rb") as fh:
+            if not fh.read(1):
+                return False, "Contrib/UIs/modern.exe 为空"
+    except OSError as exc:
+        return False, f"Contrib/UIs/modern.exe 不可读（可能被杀软拦截: {exc.__class__.__name__}）"
+    return True, "OK"
 
 
 def _windows_drive_roots() -> list[Path]:
@@ -980,11 +1000,15 @@ def collect_environment(opts: Options) -> dict[str, Any]:
     pak = inspect_media_pak_status(opts.version, delta)
     ndk_dir, ndk_rev = find_android_ndk()
     godot = find_godot()
+    makensis = find_makensis()
+    nsis_ok, nsis_detail = check_nsis_health(makensis)
     return {
         "git": inspect_git_info(),
         "bash": find_bash(),
         "godot": godot,
-        "makensis": find_makensis(),
+        "makensis": makensis,
+        "nsis_ok": nsis_ok,
+        "nsis_detail": nsis_detail,
         "jdk": find_jdk(),
         "android_sdk": find_android_sdk(),
         "ndk_dir": ndk_dir,
@@ -1136,30 +1160,117 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
 
 
 def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
+    git_info = env["git"]
+    official = env.get("export_templates") or {}
+    tpls = env.get("templates") or {"windows": None, "android": None, "ios": None}
+    nsis_ok = bool(env.get("nsis_ok", bool(env.get("makensis"))))
+    nsis_detail = str(env.get("nsis_detail") or ("OK" if nsis_ok else "缺失"))
+    rust_target = env.get("rust_android_target")
+    android_sdk = env.get("android_sdk")
+    windows_tpl_ok = bool(official.get("windows") or tpls.get("windows"))
+    android_tpl_ok = bool(official.get("android") or tpls.get("android"))
+    delta = env["delta"]
+    pak = env["pak"]
+    github = env.get("github") or {}
+    auth_sources = github.get("auth") or []
+    github_ok = bool(github.get("repo") and auth_sources and github.get("workflow"))
+    rayburst = env.get("rayburst") if isinstance(env.get("rayburst"), dict) else {}
+    rb_enabled = bool(rayburst.get("enabled", True))
+    rb_reachable = bool(rayburst.get("reachable"))
+    ipas: list[Path] = env["ios_ipas"]
+    ios_font = env.get("ios_font")
+
+    # Row 1: 版本与模式
+    ver_issues: list[str] = []
+    if not env["data_ok"]:
+        ver_issues.append(f"数据根缺失({opts.data_root})")
+    if not env["retail_save_ok"]:
+        ver_issues.append("retail System.sav 回退本地")
+    ver_summary = (
+        f"v{opts.version} | {git_info['branch']}@{git_info['commit']}"
+        + (f" ({git_info['dirty']} 未提交)" if git_info["dirty"] else "")
+        + f" | 数据根={'OK' if env['data_ok'] else '缺失'}"
+        + (" | --skip-build 开" if opts.skip_build else "")
+    )
+    if ver_issues:
+        ver_summary += " | " + "; ".join(ver_issues)
+    ver_ok = bool(env["data_ok"])
+    ver_warn = bool(env["data_ok"] and not env["retail_save_ok"])
+
+    # Row 2: 本机环境
+    env_issues: list[str] = []
+    if not env["bash"]:
+        env_issues.append("Bash 缺失")
+    if not env["godot"]:
+        env_issues.append("Godot 缺失")
+    if not nsis_ok:
+        env_issues.append(f"NSIS: {nsis_detail}")
+    if not env["jdk"]:
+        env_issues.append("JDK 缺失")
+    if not android_sdk:
+        env_issues.append("Android SDK 缺失")
+    if not env["ndk_dir"]:
+        env_issues.append("NDK 缺失")
+    if rust_target is False:
+        env_issues.append("Rust 目标 aarch64-linux-android 缺失")
+    if not env["pillow"]:
+        env_issues.append("Pillow 未安装")
+    host_ok = not env_issues
+    host_summary = (
+        "Win/Godot/NSIS/Android/JDK/NDK 全部就绪"
+        if host_ok
+        else " | ".join(env_issues)
+    )
+
+    # Row 3: 资源与模板
+    res_issues: list[str] = []
+    if not windows_tpl_ok:
+        res_issues.append("Windows 导出模板缺失")
+    if not android_tpl_ok:
+        res_issues.append("Android 导出模板缺失")
+    if delta["state"] != "v2":
+        res_issues.append(f"媒体 v2={_delta_summary_text(delta)}")
+    if pak["godot_exists"] and pak["godot_stale_vs_v2"]:
+        res_issues.append("Godot media.pak 早于 v2 staging")
+    tpl_tag = (
+        "定制"
+        if tpls.get("windows") and tpls.get("android")
+        else f"Win={'定制' if tpls.get('windows') else ('官方' if official.get('windows') else '缺失')}/"
+        f"Android={'定制' if tpls.get('android') else ('官方' if official.get('android') else '缺失')}"
+    )
+    pak_tag = fmt_mib(pak["godot_bytes"]) if pak["godot_exists"] else "按需构建"
+    res_ok = bool(windows_tpl_ok and android_tpl_ok and delta["state"] == "v2" and not pak["godot_stale_vs_v2"])
+    res_summary = f"模板={tpl_tag} | 媒体 v2={'OK' if delta['state'] == 'v2' else '待生成'} | pak={pak_tag}"
+    if res_issues:
+        res_summary += " | " + "; ".join(res_issues)
+
+    # Row 4: iOS 云端构建
+    ios_issues: list[str] = []
+    if not github.get("repo"):
+        ios_issues.append(str(github.get("error") or "未解析 GitHub 仓库"))
+    if not auth_sources:
+        ios_issues.append("缺少 GitHub 凭据")
+    if not github.get("workflow"):
+        ios_issues.append("iOS workflow 缺失")
+    rb_tag = "OFF" if not rb_enabled else ("RayBurst" if rb_reachable else "HTTP")
+    ios_summary = (
+        f"Actions={'OK' if github_ok else '异常'} | 下载={rb_tag} | 字体={'OK' if ios_font else '系统字体'}"
+        + (f" | 缓存IPA={len(ipas)}" if ipas else "")
+    )
+    if ios_issues:
+        ios_summary += " | " + "; ".join(ios_issues)
+
     if not ui.console:
         print()
         print("=" * 72)
-        print(" Imouto! Life ～単色～  打包控制台")
-        print(
-            f" 版本 {opts.version} | {env['git']['branch']}@{env['git']['commit']} "
-            f"| 数据根 {opts.data_root} [{'OK' if env['data_ok'] else '缺失'}]"
-        )
-        print(f" Godot: {env['godot'] or '未找到'}")
-        github = env.get("github") or {}
-        auth_text = ",".join(github.get("auth") or []) or "无"
-        print(
-            f" GitHub Actions: {github.get('repo') or github.get('error') or '未解析'}"
-            f" | 凭据={auth_text} | workflow={'OK' if github.get('workflow') else '缺失'}"
-        )
-        rayburst = env.get("rayburst")
-        if isinstance(rayburst, dict):
-            print(f" RayBurst: {_rayburst_summary_text(rayburst)}")
-        print(f" iOS: GitHub Actions 定制模板 + 本地注入（engine IPA {len(env.get('ios_ipas') or [])} 个）")
-        print(f" 媒体 v2: {_delta_summary_text(env['delta'])}")
+        print(" 妹！生活 ～単色～ · 发包控制台")
+        print(f"  版本与模式  : [{'OK' if ver_ok else 'MISSING'}] {ver_summary}")
+        print(f"  本机环境    : [{'OK' if host_ok else 'MISSING'}] {host_summary}")
+        print(f"  资源与模板  : [{'OK' if res_ok else 'WARN'}] {res_summary}")
+        print(f"  iOS 云端构建: [{'OK' if github_ok else 'WARN'}] {ios_summary}")
         print("=" * 72)
         return
 
-    git_info = env["git"]
     dirty = (
         f" [yellow]({git_info['dirty']} 未提交)[/yellow]"
         if git_info["dirty"]
@@ -1174,9 +1285,9 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     table = Table(
         box=box.SIMPLE_HEAVY, expand=True, show_header=True, header_style="bold white"
     )
-    table.add_column("检查项", style="cyan", width=22)
+    table.add_column("项目", style="cyan", width=16)
     table.add_column("状态", width=10)
-    table.add_column("详情", overflow="fold")
+    table.add_column("摘要", overflow="fold")
 
     def badge(ok: bool, warn: bool = False) -> str:
         if ok:
@@ -1185,159 +1296,11 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
             return "[bold yellow]WARN[/bold yellow]"
         return "[bold red]MISSING[/bold red]"
 
-    table.add_row(
-        "Python & Pillow",
-        badge(bool(env["pillow"]), warn=True),
-        f"Python {rich_escape(platform.python_version())} | Pillow {rich_escape(env['pillow'] or '未安装')}",
-    )
-    table.add_row(
-        "Bash & Godot",
-        badge(bool(env["bash"] and env["godot"]), warn=bool(env["bash"] or env["godot"])),
-        f"Bash={rich_escape(str(env['bash'] or '缺失'))} | Godot={rich_escape(str(env['godot'] or '缺失'))}",
-    )
-    official = env.get("export_templates") or {}
-    tpls = env.get("templates") or {"windows": None, "android": None, "ios": None}
-    windows_template_ok = bool(official.get("windows") or tpls.get("windows"))
-    windows_template_detail = (
-        "定制"
-        if tpls.get("windows")
-        else ("官方" if official.get("windows") else "缺失")
-    )
-    table.add_row(
-        "Windows / NSIS",
-        badge(
-            bool(env["makensis"] and windows_template_ok),
-            warn=bool(env["makensis"] or windows_template_ok),
-        ),
-        f"NSIS={rich_escape(str(env['makensis'] or '缺失'))} | "
-        f"模板={windows_template_detail}",
-    )
-    rust_target = env.get("rust_android_target")
-    android_sdk = env.get("android_sdk")
-    android_template_ok = bool(official.get("android") or tpls.get("android"))
-    android_template_detail = (
-        "定制"
-        if tpls.get("android")
-        else ("官方" if official.get("android") else "缺失")
-    )
-    table.add_row(
-        "Android / JDK / NDK",
-        badge(
-            bool(
-                env["jdk"]
-                and android_sdk
-                and env["ndk_dir"]
-                and android_template_ok
-                and rust_target is True
-            ),
-            warn=bool(env["jdk"] or android_sdk or env["ndk_dir"]),
-        ),
-        f"SDK={'OK' if android_sdk else '缺失'} | "
-        f"JDK={'OK' if env['jdk'] else '缺失'} | "
-        f"NDK={rich_escape(str(env['ndk_rev'] or ('OK' if env['ndk_dir'] else '缺失')))} | "
-        f"模板={android_template_detail} | "
-        f"Rust目标={'OK' if rust_target is True else '缺失' if rust_target is False else '未知'}",
-    )
-    release_keystore = env.get("android_release_keystore")
-    table.add_row(
-        "Android 签名",
-        badge(bool(env.get("debug_keystore") or release_keystore), warn=True),
-        f"debug={'OK' if env.get('debug_keystore') else '按需生成'} | "
-        f"release={'OK' if release_keystore else '未发现（--release 手动指定）'}"
-        + (f" ({rich_escape(rel(release_keystore))})" if release_keystore else ""),
-    )
-    github = env.get("github") or {}
-    tpl_desc = (
-        f"Win={'OK' if tpls.get('windows') else '官方回退'} | "
-        f"Android={'OK' if tpls.get('android') else '官方回退'} | "
-        f"iOS={'OK(本地缓存)' if tpls.get('ios') else 'Actions 构建'}"
-    )
-    table.add_row(
-        "定制 Aggressive 模板",
-        badge(bool(tpls.get("windows") and tpls.get("android")), warn=True),
-        tpl_desc,
-    )
-    auth_sources = github.get("auth") or []
-    github_ok = bool(github.get("repo") and auth_sources and github.get("workflow"))
-    table.add_row(
-        "GitHub Actions (iOS)",
-        badge(
-            github_ok,
-            warn=bool(github.get("repo") or auth_sources or github.get("workflow")),
-        ),
-        f"repo={rich_escape(str(github.get('repo') or github.get('error') or '未解析'))} | "
-        f"凭据={rich_escape(','.join(auth_sources) if auth_sources else '无')} | "
-        f"workflow={'OK' if github.get('workflow') else '缺失'}",
-    )
-    rayburst = env.get("rayburst") if isinstance(env.get("rayburst"), dict) else {}
-    rb_enabled = bool(rayburst.get("enabled", True))
-    rb_configured = bool(rayburst.get("configured"))
-    rb_reachable = bool(rayburst.get("reachable"))
-    if not rb_enabled:
-        rb_badge = "[dim]OFF[/dim]"
-    elif rb_reachable:
-        rb_badge = "[bold green]OK[/bold green]"
-    elif rb_configured:
-        rb_badge = "[bold yellow]WARN[/bold yellow]"
-    else:
-        rb_badge = "[dim]HTTP[/dim]"
-    table.add_row(
-        "RayBurst 下载",
-        rb_badge,
-        rich_escape(_rayburst_summary_text(rayburst) if rayburst else "未知"),
-    )
-    table.add_row(
-        "Data 与干净存档",
-        badge(bool(env["data_ok"]), warn=not env["retail_save_ok"]),
-        f"{rich_escape(str(env['data_path']))} | retail System.sav={'OK' if env['retail_save_ok'] else '回退本地'}",
-    )
-    delta = env["delta"]
-    table.add_row(
-        "WOLFDLT1 媒体 v2",
-        badge(delta["state"] == "v2", warn=delta["state"] != "v2"),
-        rich_escape(_delta_summary_text(delta))
-        + f" | media-raw={'OK' if env['media_raw'] else '按需编译'} "
-        + f"| media-pack={'OK' if env['media_pack'] else '按需编译'}",
-    )
-    pak = env["pak"]
-    pak_ok = pak["godot_exists"] and delta["state"] == "v2" and not pak["godot_stale_vs_v2"]
-    if pak["godot_exists"]:
-        pak_note = ""
-        if pak["godot_stale_vs_v2"]:
-            pak_note = " [yellow](早于当前 v2 staging)[/yellow]"
-        elif delta["state"] != "v2":
-            pak_note = " [yellow](未匹配到 v2 staging)[/yellow]"
-        pak_detail = f"Godot={fmt_mib(pak['godot_bytes'])}{pak_note}"
-    else:
-        pak_detail = "Godot media.pak 未生成"
-    if pak["android_exists"]:
-        pak_detail += f" | Android={fmt_mib(pak['android_bytes'])}"
-    table.add_row(
-        "已构建 media.pak",
-        badge(pak_ok, warn=True),
-        pak_detail,
-    )
-    ipas: list[Path] = env["ios_ipas"]
-    ios_font = env.get("ios_font")
-    table.add_row(
-        "iOS 引擎壳 / 字体",
-        badge(bool(ipas), warn=True),
-        (
-            f"发现 {len(ipas)} 个（首选: {rich_escape(rel(ipas[0]))}）"
-            if ipas
-            else "本地未发现（运行 ios 时从 Actions 下载）"
-        )
-        + f" | 字体={'OK' if ios_font else '系统字体'}",
-    )
+    table.add_row("版本与模式", badge(ver_ok and not ver_warn, warn=ver_warn), rich_escape(ver_summary))
+    table.add_row("本机环境", badge(host_ok, warn=bool(env["bash"] and env["godot"] and not host_ok)), rich_escape(host_summary))
+    table.add_row("资源与模板", badge(res_ok, warn=bool(windows_tpl_ok and android_tpl_ok)), rich_escape(res_summary))
+    table.add_row("iOS 云端构建", badge(github_ok, warn=True), rich_escape(ios_summary))
     ui.console.print(table)
-
-    cfg_text = (
-        f"[bold]版本:[/bold] [green]{rich_escape(opts.version)}[/green]   "
-        f"[bold]数据根:[/bold] [cyan]{rich_escape(opts.data_root)}[/cyan]   "
-        f"[bold]--skip-build:[/bold] {'[yellow]开启[/yellow]' if opts.skip_build else '[dim]关闭[/dim]'}   "
-        f"[bold]日志:[/bold] [dim]{rich_escape(rel(LOG_DIR))}[/dim]"
-    )
-    ui.console.print(Panel(cfg_text, title="当前默认配置", border_style="blue", box=box.ROUNDED))
 
 
 def print_profile_table() -> None:
@@ -1772,6 +1735,13 @@ def preflight(
         makensis = find_makensis()
         if makensis:
             print(f"NSIS: {makensis}")
+            nsis_ok, nsis_detail = check_nsis_health(makensis)
+            if not nsis_ok:
+                msg = f"NSIS 环境异常：{nsis_detail}"
+                if for_dry_run:
+                    warnings.append(msg)
+                else:
+                    errors.append(msg)
         else:
             warnings.append("未找到 makensis.exe；实际导出到 NSIS 安装程序阶段会报错。")
 
@@ -1977,6 +1947,66 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             proc.kill()
 
 
+def extract_failure_diagnostics(log_text: str, max_lines: int = 12) -> list[str]:
+    """Extract the most actionable root-cause lines from a failed build log."""
+    raw_lines = [line.rstrip() for line in log_text.splitlines()]
+    non_empty = [line for line in raw_lines if line.strip()]
+    if not non_empty:
+        return []
+
+    # Priority 1: Gradle failure blocks often precede noisy trailing logs.
+    for idx, line in enumerate(raw_lines):
+        if "FAILURE: Build failed with an exception." in line or "* What went wrong:" in line:
+            block = [ln for ln in raw_lines[idx : idx + 12] if ln.strip()]
+            return block[:max_lines]
+
+    # Priority 2: Direct root-cause markers (NSIS, Cargo, Python, AV access denied, NDK).
+    patterns = (
+        r"\bError:\s",
+        r"\berror:\s",
+        r"\berror\[E\d+\]",
+        r"\bERROR:\s",
+        r"Can't read",
+        r"Access (?:is )?denied",
+        r"PermissionError",
+        r"Android NDK was not found",
+        r"not found",
+        r"\bFAILED\b",
+        r"FAIL\b",
+    )
+    compiled = re.compile("|".join(patterns), re.IGNORECASE)
+    matched = [line for line in non_empty if compiled.search(line)]
+    if matched:
+        return matched[-max_lines:]
+    return non_empty[-max_lines:]
+
+
+def _pending_ios_run_path(version: str) -> Path:
+    return WORK_OUT / "ios-actions" / f"pending-run-{version}.json"
+
+
+def _build_ios_dispatch_command(opts: Options, run_id_out: Path) -> Command:
+    args = [
+        sys.executable,
+        str(REPO_ROOT / "tools/package/ios_actions.py"),
+        "--version",
+        opts.version,
+        "--dispatch-only",
+        "--run-id-out",
+        str(run_id_out),
+    ]
+    if opts.ios_ref:
+        args.extend(["--ref", opts.ios_ref])
+    if opts.dry_run:
+        args.append("--dry-run")
+    return Command(
+        "ios-actions-dispatch",
+        "提前并行触发 GitHub Actions iOS 构建",
+        args,
+        native_dry_run=bool(opts.dry_run),
+    )
+
+
 def run_command(command: Command, session: str) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"{session}-{command.profile}.log"
@@ -2005,6 +2035,7 @@ def run_command(command: Command, session: str) -> int:
         popen_kwargs["start_new_session"] = True
 
     process: subprocess.Popen[str] | None = None
+    captured_lines: list[str] = []
     try:
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             log.write(f"$ {format_command(command.argv)}\n")
@@ -2025,6 +2056,7 @@ def run_command(command: Command, session: str) -> int:
             for line in process.stdout:
                 print(line, end="")
                 log.write(line)
+                captured_lines.append(line)
             code = process.wait()
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}")
@@ -2042,6 +2074,12 @@ def run_command(command: Command, session: str) -> int:
         print(f"==> [{command.profile}] 完成")
     else:
         print(f"==> [{command.profile}] 失败，退出码 {code}")
+        diag = extract_failure_diagnostics("".join(captured_lines))
+        if diag:
+            print("---- 失败摘要 ----")
+            for line in diag:
+                print(f"  {line}")
+            print("------------------")
         print(f"    日志: {rel(log_path)}")
     return code
 
@@ -2124,10 +2162,31 @@ def run_profile(name: str, opts: Options) -> int:
 
     save_config(opts)
     session = time.strftime("%Y%m%d-%H%M%S")
+    run_opts = replace(opts)
+    if (
+        len(profile_names) > 1
+        and "ios" in profile_names
+        and not run_opts.ios_run_id
+    ):
+        run_id_out = _pending_ios_run_path(run_opts.version)
+        run_id_out.unlink(missing_ok=True)
+        dispatch_cmd = _build_ios_dispatch_command(run_opts, run_id_out)
+        code = run_command(dispatch_cmd, session)
+        if code != 0:
+            return code
+        if run_id_out.is_file():
+            try:
+                payload = json.loads(run_id_out.read_text(encoding="utf-8"))
+                dispatched_id = int(payload.get("run_id") or 0)
+                if dispatched_id > 0:
+                    run_opts.ios_run_id = str(dispatched_id)
+                    print(f"==> 已并行触发 iOS Actions run_id={dispatched_id}，继续本地构建。")
+            except (OSError, ValueError, TypeError):
+                pass
     # Rebuild per-profile commands dynamically so a v2 media-src generated by
     # an earlier step (e.g. godot) is picked up via --delta-src by android.
     for profile_name in profile_names:
-        step_commands = build_commands(profile_name, opts, bash)
+        step_commands = build_commands(profile_name, run_opts, bash)
         if step_commands is None:
             return 2
         for command in step_commands:
@@ -2135,13 +2194,13 @@ def run_profile(name: str, opts: Options) -> int:
             if code != 0:
                 return code
         if profile_name == "ios":
-            output = expected_ios_output(opts, "ios")
+            output = expected_ios_output(run_opts, "ios")
             if output.is_file():
                 sums = write_ios_checksums(output)
                 print(f"==> [ios] 校验和已更新: {rel(sums)}")
 
-    if opts.verify:
-        failures = verify_many(profile_names, opts, strict=True)
+    if run_opts.verify:
+        failures = verify_many(profile_names, run_opts, strict=True)
         if failures:
             return 1
     return 0
@@ -2714,26 +2773,7 @@ def edit_config_interactive(opts: Options) -> Options:
     return updated
 
 
-def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
-    render_dashboard(ui, opts, env_info)
-    items = [
-        ("1", "cli           诊断 CLI 包（不含 Data）", "cyan"),
-        ("2", "playable      Windows 可双击完整包（含 Data）", "cyan"),
-        ("3", "godot         Godot Windows 统一无损媒体版（VP8L + WOLFDLT1 v2 + zstd 9）", "bold green"),
-        ("4", "android       Android arm64 统一无损媒体版（VP8L + WOLFDLT1 v2 + zstd 9）", "bold green"),
-        ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入完整包（无需 macOS）", "bold green"),
-        ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data（兜底）", "cyan"),
-        ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),
-        ("a", "all           全部 Windows/Android/iOS（godot→android 复用；iOS 走 Actions + 本地注入）", "bold cyan"),
-        ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
-        ("v", "verify        校验已构建产物（PE/ZIP + SHA-256 + release_audit）", "white"),
-        ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
-        ("n", "integrity     检测并修复 Windows Low Integrity 可执行文件", "dim"),
-        ("r", "rayburst     配置/检测本地 RayBurst 下载加速（Actions 产物优先走本地）", "cyan"),
-        ("c", "config        修改并保存默认版本 / 数据根 / skip-build", "yellow"),
-        ("l", "list          查看 profile 详情", "dim"),
-        ("q", "退出", "dim"),
-    ]
+def _print_menu_items(ui: UI, items: Sequence[tuple[str, str, str]]) -> None:
     if ui.console:
         table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
         table.add_column("Key", style="bold", width=5)
@@ -2747,9 +2787,50 @@ def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
         print("=" * 72)
 
 
-def interactive_loop(base: Options) -> int:
-    ui = UI()
-    config = load_config()
+def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
+    render_dashboard(ui, opts, env_info)
+    items = [
+        ("1", "一键三端发包（Win + Android + 并行 iOS CI + 自动验真，回车默认）", "bold green"),
+        ("2", "修改版本号（直接输入新版本号并保存）", "yellow"),
+        ("3", "校验已有 dist/ 产物", "cyan"),
+        ("4", "高级菜单（单端 / CLI / playable / 媒体缓存 / 体检 / 权限修复 / 详细配置）", "white"),
+        ("0", "退出", "dim"),
+    ]
+    _print_menu_items(ui, items)
+
+
+def _print_advanced_menu(ui: UI) -> None:
+    print()
+    print("---- 高级菜单 ----")
+    items = [
+        ("1", "cli           诊断 CLI 包（不含 Data）", "cyan"),
+        ("2", "playable      Windows 可双击完整包（含 Data）", "cyan"),
+        ("3", "godot         Godot Windows 统一无损媒体版", "green"),
+        ("4", "android       Android arm64 统一无损媒体版（debug）", "green"),
+        ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入", "green"),
+        ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data", "cyan"),
+        ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),
+        ("a", "all           五项全打（cli + playable + godot + android + ios）", "bold cyan"),
+        ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
+        ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
+        ("n", "integrity     检测并修复 Windows Low Integrity 可执行文件", "dim"),
+        ("r", "rayburst      配置/检测本地 RayBurst 下载加速", "cyan"),
+        ("c", "config        修改并保存默认版本 / 数据根 / skip-build", "yellow"),
+        ("l", "list          查看 profile 详情", "dim"),
+        ("0", "返回主菜单", "dim"),
+    ]
+    _print_menu_items(ui, items)
+
+
+def _pause_return() -> bool:
+    try:
+        input("按 Enter 返回菜单（Ctrl+C 退出）...")
+        return True
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def _advanced_menu_loop(ui: UI, base: Options, opts: Options, config: dict[str, object]) -> tuple[Options, dict[str, object]]:
     menu_map = {
         "1": "cli",
         "2": "playable",
@@ -2760,22 +2841,15 @@ def interactive_loop(base: Options) -> int:
         "7": "windows-all",
         "a": "all",
         "m": "media-stage",
-        "v": "verify",
     }
-    opts = replace(base)
     while True:
-        env_info = collect_environment(opts)
-        print_menu(ui, opts, env_info)
+        _print_advanced_menu(ui)
         try:
-            choice = input("选择> ").strip().lower()
-        except EOFError:
-            print()
-            return 0
-        except KeyboardInterrupt:
-            print("\n已取消。")
-            return 130
-        if choice in ("q", "quit", "exit", "0"):
-            return 0
+            choice = input("高级> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return opts, config
+        if choice in ("0", "b", "back", "q", "quit", "exit"):
+            return opts, config
         if choice in ("l", "list"):
             print_profile_table()
             continue
@@ -2786,35 +2860,21 @@ def interactive_loop(base: Options) -> int:
         if choice in ("d", "diagnose"):
             code = run_deep_diagnostics(opts)
             print(f"体检退出码: {code}")
-            try:
-                input("按 Enter 返回菜单（Ctrl+C 退出）...")
-            except (EOFError, KeyboardInterrupt):
-                return 0
+            if not _pause_return():
+                return opts, config
             continue
         if choice in ("n", "integrity"):
             code = run_integrity_repair(opts)
             print(f"修复退出码: {code}")
-            try:
-                input("按 Enter 返回菜单（Ctrl+C 退出）...")
-            except (EOFError, KeyboardInterrupt):
-                return 0
+            if not _pause_return():
+                return opts, config
             continue
         if choice in ("r", "rayburst"):
             configure_rayburst_interactive()
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-7、a、m、v、d、n、r、c、l 或 q。")
-            continue
-        if profile_name == "verify":
-            code = run_verify_all(opts)
-            print(f"校验退出码: {code}")
-            if (
-                platform.system() == "Windows"
-                and (WORK_OUT / "dist").is_dir()
-                and prompt_yes("是否在资源管理器中打开 work/out/dist？", False)
-            ):
-                os.startfile(str(WORK_OUT / "dist"))  # type: ignore[attr-defined]
+            print("无效选择，请输入 1-7、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:
@@ -2843,9 +2903,86 @@ def interactive_loop(base: Options) -> int:
             )
         else:
             print(f"失败，退出码 {code}。日志在 {rel(LOG_DIR)}。")
+        if not _pause_return():
+            return opts, config
+
+
+def interactive_loop(base: Options) -> int:
+    ui = UI()
+    config = load_config()
+    opts = replace(base)
+    while True:
+        env_info = collect_environment(opts)
+        print_menu(ui, opts, env_info)
         try:
-            input("按 Enter 返回菜单（Ctrl+C 退出）...")
-        except (EOFError, KeyboardInterrupt):
+            choice = input("选择 [1]> ").strip().lower()
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return 130
+        if choice == "":
+            choice = "1"
+        if choice in ("0", "q", "quit", "exit"):
+            return 0
+        if choice == "2":
+            ver = prompt("新版本号", opts.version)
+            if is_valid_version(ver):
+                opts = replace(opts, version=ver)
+                save_config(opts)
+                config = load_config()
+                print(f"版本号已更新并保存: {ver}")
+            else:
+                print(f"WARN: 忽略无效版本号 {ver!r}")
+            continue
+        if choice == "3":
+            code = run_verify_all(opts)
+            print(f"校验退出码: {code}")
+            if (
+                platform.system() == "Windows"
+                and (WORK_OUT / "dist").is_dir()
+                and prompt_yes("是否在资源管理器中打开 work/out/dist？", False)
+            ):
+                os.startfile(str(WORK_OUT / "dist"))  # type: ignore[attr-defined]
+            continue
+        if choice == "4":
+            opts, config = _advanced_menu_loop(ui, base, opts, config)
+            continue
+        if choice != "1":
+            print("无效选择，请输入 1（默认）、2、3、4 或 0。")
+            continue
+        local = replace(
+            opts,
+            force=True,
+            dry_run=False,
+            verify=True,
+            yes=False,
+        )
+        print()
+        print(f"即将一键三端发包 v{local.version}: {', '.join(expand_profile('release'))}（提前并行触发 iOS CI，完成后自动验真）")
+        code = run_profile("release", local)
+        if code == 0:
+            print("三端发包与自动验真完成。")
+            config = {
+                "version": local.version,
+                "data_root": local.data_root,
+                "skip_build": local.skip_build,
+            }
+            save_config(local)
+            opts = replace(
+                base,
+                version=local.version,
+                data_root=local.data_root,
+                skip_build=local.skip_build,
+                ios_ipa=local.ios_ipa,
+                ios_out=local.ios_out,
+                ios_font=local.ios_font,
+                ios_ref=local.ios_ref,
+            )
+        else:
+            print(f"失败，退出码 {code}。日志在 {rel(LOG_DIR)}。")
+        if not _pause_return():
             return 0
 
 

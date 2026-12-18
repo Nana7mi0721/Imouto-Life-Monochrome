@@ -1784,6 +1784,8 @@ def fetch(
     poll_seconds: float,
     request_id: str,
     dry_run: bool,
+    dispatch_only: bool = False,
+    run_id_out: Path | None = None,
     client: GitHubClient | None = None,
     rayburst: RayBurstDownloader | None = None,
 ) -> dict[str, object]:
@@ -1794,6 +1796,8 @@ def fetch(
         raise IosActionsError(f"无效的 Actions run id: {run_id}")
     engine_out = _ensure_under_work_out(engine_out)
     template_dir = _ensure_under_work_out(template_dir)
+    if run_id_out is not None:
+        run_id_out = _ensure_under_work_out(run_id_out)
     request_id = request_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     engine_name = f"ImoutoLife-{version}-ios-arm64-unsigned"
     template_prefix = f"ImoutoLife-{version}-ios-template-"
@@ -1806,6 +1810,11 @@ def fetch(
             log(
                 f"将触发 workflow={WORKFLOW_FILE} inputs={{version: {version}, request_id: {request_id}}}"
             )
+        if dispatch_only:
+            log("dispatch-only: 触发后立即返回 run id，不等待或下载产物")
+            if run_id_out is not None:
+                log(f"run-id-out={run_id_out}")
+            return {"dry_run": True, "dispatch_only": True}
         log(f"将下载 artifacts: {engine_name} (+ {template_prefix}*)")
         log(f"engine-out={engine_out}")
         log(f"template-dir={template_dir}")
@@ -1824,7 +1833,7 @@ def fetch(
                 f"ext={rayburst.cfg.host}:{rayburst.cfg.port})，实际运行将优先使用"
             )
         return {"dry_run": True}
-    if rayburst is not None:
+    if not dispatch_only and rayburst is not None:
         if not rayburst.cfg.enabled:
             log("RayBurst: 已禁用，使用内置 HTTP 下载")
         elif not rayburst.cfg.has_credentials:
@@ -1835,10 +1844,11 @@ def fetch(
                 f"将优先通过 {rayburst.cfg.host}:{rayburst.cfg.port} 下载"
             )
     if client is None:
-        client = resolve_client(repo, rayburst=rayburst)
+        client = resolve_client(repo, rayburst=None if dispatch_only else rayburst)
         log(f"GitHub Actions 认证通过: {client.auth.source} ({repo})")
-    elif rayburst is not None and hasattr(client, "rayburst"):
+    elif not dispatch_only and rayburst is not None and hasattr(client, "rayburst"):
         client.rayburst = rayburst
+    run_url = ""
     if run_id is None:
         run = dispatch_and_find_run(
             client,
@@ -1851,6 +1861,22 @@ def fetch(
         run_id = int(run.get("id") or 0)
         if not run_id:
             raise IosActionsError("GitHub API 返回的 run 缺少 id")
+        run_url = str(run.get("html_url") or "")
+        log(f"已触发 iOS Actions run #{run.get('run_number', run_id)} (id={run_id}): {run_url}")
+    if dispatch_only:
+        payload = {
+            "run_id": run_id,
+            "run_url": run_url,
+            "version": version,
+            "request_id": request_id,
+            "dispatch_only": True,
+        }
+        if run_id_out is not None:
+            run_id_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = run_id_out.with_name(f".{run_id_out.name}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, run_id_out)
+        return payload
     run = wait_for_run(
         client,
         repo,
@@ -1883,6 +1909,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--poll", type=float, default=15.0, help="轮询间隔秒数")
     parser.add_argument("--request-id", default="", help="用于识别本次 run 的唯一请求 id")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划，不访问网络或写文件")
+    parser.add_argument(
+        "--dispatch-only",
+        action="store_true",
+        help="触发 Actions 并立即返回 run id，不等待完成或下载产物",
+    )
+    parser.add_argument(
+        "--run-id-out",
+        default="",
+        help="将触发后的 run id JSON 写入 work/out/ 下的指定路径",
+    )
     parser.add_argument(
         "--no-rayburst",
         action="store_true",
@@ -1934,6 +1970,8 @@ def main(argv: list[str] | None = None) -> int:
             poll_seconds=args.poll,
             request_id=args.request_id,
             dry_run=args.dry_run,
+            dispatch_only=args.dispatch_only,
+            run_id_out=Path(args.run_id_out) if args.run_id_out else None,
             rayburst=rayburst,
         )
     except KeyboardInterrupt:
@@ -1946,6 +1984,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.dry_run:
+        return 0
+    if args.dispatch_only:
+        print(
+            "IOS_ACTIONS_DISPATCHED "
+            f"run_id={result.get('run_id')} "
+            f"url={result.get('run_url') or ''}"
+        )
         return 0
     template = result.get("template")
     template_note = template.get("path") if isinstance(template, dict) else "(未下载)"

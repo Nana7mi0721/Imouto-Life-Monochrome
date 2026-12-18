@@ -1346,6 +1346,52 @@ class IosActionsTests(unittest.TestCase):
         self.assertFalse(info["reachable"])
         self.assertEqual(info["detail"], "not probed (dry-run)")
 
+    def test_dispatch_only_writes_run_id_without_waiting(self) -> None:
+        run_id_out = self.root / "work/out/ios-actions/pending.json"
+        engine_out = self.root / "work/out/ios-actions/engine.ipa"
+        template_dir = self.root / "work/out/godot-template/out/4.7.2-aggressive/ios"
+        fake_client = mock.MagicMock()
+        fake_client.auth.source = "test-token"
+        with (
+            mock.patch.object(ios_actions, "REPO_ROOT", self.root),
+            mock.patch.object(
+                ios_actions,
+                "dispatch_and_find_run",
+                return_value={"id": 424242, "run_number": 9, "html_url": "https://example.invalid/run/9"},
+            ) as mock_dispatch,
+            mock.patch.object(
+                ios_actions,
+                "wait_for_run",
+                side_effect=AssertionError("dispatch-only must not wait"),
+            ),
+            mock.patch.object(
+                ios_actions,
+                "fetch_artifacts",
+                side_effect=AssertionError("dispatch-only must not download"),
+            ),
+        ):
+            result = ios_actions.fetch(
+                version="0.1.5",
+                ref="master",
+                repo="org/repo",
+                engine_out=engine_out,
+                template_dir=template_dir,
+                run_id=None,
+                timeout=60.0,
+                poll_seconds=1.0,
+                request_id="req-test",
+                dry_run=False,
+                dispatch_only=True,
+                run_id_out=run_id_out,
+                client=fake_client,
+            )
+        self.assertTrue(result["dispatch_only"])
+        self.assertEqual(result["run_id"], 424242)
+        mock_dispatch.assert_called_once()
+        saved = json.loads(run_id_out.read_text(encoding="utf-8"))
+        self.assertEqual(saved["run_id"], 424242)
+        self.assertEqual(saved["version"], "0.1.5")
+
     def test_workflow_matches_helper_contract(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
             encoding="utf-8"

@@ -222,6 +222,10 @@ class PackageTuiTests(unittest.TestCase):
 
         def fake_run(cmd: package_tui.Command, _session: str) -> int:
             recorded.append(cmd)
+            if cmd.profile == "ios-actions-dispatch":
+                out_path = Path(cmd.argv[cmd.argv.index("--run-id-out") + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps({"run_id": 778899}), encoding="utf-8")
             if cmd.profile == "godot":
                 delta_dir = self.root / "work/out/delta" / ver
                 (delta_dir / "media-src").mkdir(parents=True, exist_ok=True)
@@ -259,6 +263,9 @@ class PackageTuiTests(unittest.TestCase):
                 },
             ),
             mock.patch.object(package_tui, "find_makensis", return_value="makensis"),
+            mock.patch.object(
+                package_tui, "check_nsis_health", return_value=(True, "OK")
+            ),
             mock.patch.object(package_tui, "find_jdk", return_value=Path("jdk")),
             mock.patch.object(
                 package_tui,
@@ -284,7 +291,15 @@ class PackageTuiTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(
             [cmd.profile for cmd in recorded],
-            ["cli", "playable", "godot", "android", "ios-actions", "ios-inject"],
+            [
+                "ios-actions-dispatch",
+                "cli",
+                "playable",
+                "godot",
+                "android",
+                "ios-actions",
+                "ios-inject",
+            ],
         )
         by_profile = {cmd.profile: cmd.argv for cmd in recorded}
         self.assertIn("godot", by_profile)
@@ -292,6 +307,11 @@ class PackageTuiTests(unittest.TestCase):
         self.assertNotIn("--delta-src", by_profile["godot"])
         self.assertIn("--delta-src", by_profile["android"])
         self.assertTrue(any("ios_actions.py" in arg for arg in by_profile["ios-actions"]))
+        self.assertIn("--run-id", by_profile["ios-actions"])
+        self.assertEqual(
+            by_profile["ios-actions"][by_profile["ios-actions"].index("--run-id") + 1],
+            "778899",
+        )
         packaged_data = self.root / "work/out/dist/godot" / ver / "Data"
         self.assertIn(package_tui.shell_path(packaged_data), by_profile["ios-inject"])
         sums = self.root / "work/out/dist/ios" / ver / "SHA256SUMS.txt"
@@ -570,6 +590,9 @@ class PackageTuiTests(unittest.TestCase):
                 package_tui, "find_custom_template", side_effect=custom.get
             ),
             mock.patch.object(package_tui, "find_makensis", return_value="makensis"),
+            mock.patch.object(
+                package_tui, "check_nsis_health", return_value=(True, "OK")
+            ),
             mock.patch.object(package_tui, "find_jdk", return_value=Path("jdk")),
             mock.patch.object(
                 package_tui, "find_android_ndk", return_value=(Path("ndk"), "30")
@@ -598,6 +621,57 @@ class PackageTuiTests(unittest.TestCase):
             package_tui.expand_profile("all"),
             ["cli", "playable", "godot", "android", "ios"],
         )
+        self.assertEqual(
+            package_tui.expand_profile("release"),
+            ["godot", "android", "ios"],
+        )
+
+    def test_check_nsis_health_detects_missing_and_unreadable_modern_exe(self) -> None:
+        nsis_dir = self.root / "nsis"
+        exe = nsis_dir / "makensis.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+        ok, detail = package_tui.check_nsis_health(str(exe))
+        self.assertFalse(ok)
+        self.assertIn("modern.exe", detail)
+
+        modern = nsis_dir / "Contrib/UIs/modern.exe"
+        modern.parent.mkdir(parents=True)
+        modern.write_bytes(b"MZ")
+        ok, detail = package_tui.check_nsis_health(str(exe))
+        self.assertTrue(ok)
+        self.assertEqual(detail, "OK")
+
+        with mock.patch.object(Path, "open", side_effect=PermissionError("denied")):
+            ok, detail = package_tui.check_nsis_health(str(exe))
+        self.assertFalse(ok)
+        self.assertIn("不可读", detail)
+
+    def test_extract_failure_diagnostics_prioritizes_gradle_and_root_cause(self) -> None:
+        gradle_log = "\n".join(
+            [
+                "Copying dll...",
+                "FAILURE: Build failed with an exception.",
+                "* What went wrong:",
+                "Execution failed for task ':app:signReleaseBundle'.",
+                "> Keystore was tampered with, or password was incorrect",
+                "Run with --stacktrace option.",
+            ]
+            + [f"noisy line {i}" for i in range(40)]
+        )
+        diag = package_tui.extract_failure_diagnostics(gradle_log, max_lines=6)
+        self.assertTrue(any("FAILURE: Build failed" in line for line in diag))
+        self.assertTrue(any("Keystore" in line for line in diag))
+
+        nsis_log = "\n".join(
+            [
+                "step 1",
+                "Error: Can't read \"E:\\nsis\\Contrib\\UIs\\modern.exe\"!",
+                "Error in macro MUI_INTERFACE on macroline 77",
+            ]
+        )
+        nsis_diag = package_tui.extract_failure_diagnostics(nsis_log)
+        self.assertTrue(any("modern.exe" in line for line in nsis_diag))
 
     def test_find_android_release_keystore_detects_private_dir_and_env(self) -> None:
         private = self.root / "android/private"
@@ -725,7 +799,7 @@ class PackageTuiTests(unittest.TestCase):
                 dry_run=True,
             )
 
-        inputs = iter(["1", "", "1", "", "q"])
+        inputs = iter(["4", "1", "", "1", "", "0", "0"])
         with (
             mock.patch.object(package_tui, "CONFIG_PATH", cfg_path),
             mock.patch.object(package_tui, "collect_environment", return_value={
@@ -773,6 +847,64 @@ class PackageTuiTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(seen_defaults, [(False, False), (False, False)])
+
+    def test_main_menu_enter_runs_release_with_auto_verify_and_4_row_dashboard(self) -> None:
+        cfg_path = self.root / "work/out/package_tui_config.json"
+        seen: list[tuple[str, bool, bool]] = []
+
+        def fake_run_profile(name: str, opts: package_tui.Options) -> int:
+            seen.append((name, opts.verify, opts.force))
+            return 0
+
+        env_stub = {
+            "git": {"branch": "master", "commit": "abc1234", "dirty": 0},
+            "pillow": "12",
+            "bash": "bash",
+            "godot": "godot",
+            "makensis": "makensis",
+            "nsis_ok": True,
+            "nsis_detail": "OK",
+            "jdk": "jdk",
+            "ndk_dir": "ndk",
+            "ndk_rev": "30",
+            "android_sdk": "sdk",
+            "templates": {"windows": "w", "android": "a", "ios": None},
+            "export_templates": {"dir": None, "key": "", "windows": False, "android": False, "ios": False},
+            "rust_android_target": True,
+            "debug_keystore": True,
+            "android_release_keystore": None,
+            "github": {"repo": "org/repo", "error": "", "auth": ["GITHUB_TOKEN"], "workflow": True},
+            "rayburst": {"enabled": True, "reachable": True},
+            "ios_font": "font.otf",
+            "data_path": self.root,
+            "data_ok": True,
+            "retail_save_ok": True,
+            "delta": {"state": "v2"},
+            "media_raw": None,
+            "media_pack": None,
+            "pak": {"godot_exists": True, "godot_bytes": 1024, "android_exists": False, "godot_stale_vs_v2": False},
+            "ios_ipas": [],
+        }
+        buf = io.StringIO()
+        ui = package_tui.UI()
+        ui.console = None
+        with redirect_stdout(buf):
+            package_tui.render_dashboard(ui, package_tui.Options(version="0.1.5"), env_stub)
+        rendered = buf.getvalue()
+        for label in ("版本与模式", "本机环境", "资源与模板", "iOS 云端构建"):
+            self.assertIn(label, rendered)
+
+        inputs = iter(["", "", "0"])
+        with (
+            mock.patch.object(package_tui, "CONFIG_PATH", cfg_path),
+            mock.patch.object(package_tui, "collect_environment", return_value=env_stub),
+            mock.patch.object(package_tui, "print_menu"),
+            mock.patch.object(package_tui, "run_profile", side_effect=fake_run_profile),
+            mock.patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+        ):
+            rc = package_tui.interactive_loop(package_tui.Options(version="0.1.5"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("release", True, True)])
 
 
 if __name__ == "__main__":
