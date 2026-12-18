@@ -263,6 +263,23 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-18）
 
+* **2026-12-18 三端默认使用 aggressive 定制模板与 Android SDK 探测（未发版）**：
+  新增 `tools/package/custom_template_lookup.sh`，`package-godot.sh` /
+  `package-android.sh` / `package-ios.sh` 默认自动发现
+  `work/out/godot-template/out/*-aggressive/` 下最新且非空的对应模板，优先级为
+  显式 `--template` → `GODOT_TEMPLATE_*` → 最新 aggressive → 官方模板回退；
+  找到定制模板后不再要求同版本官方 `export_templates`。Android debug/release
+  分别写入 `custom_template/debug` / `custom_template/release`；
+  `package-android.sh` 自动探测并导出 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，
+  TUI 仪表盘/预检同步显示 Android SDK 与“定制/官方回退/缺失”模板状态。
+  模板编译一次即可复用，每次打包只临时修改并恢复 `godot/export_presets.cfg`，
+  不重编模板。验证：Python `tools` 37/37 + `tools/package` 59/59、全部 Shell
+  `bash -n`、`py_compile`、`release_audit --repo-scan` `leaks=0`；
+  在官方模板目录为空的隔离环境下，Windows 与 Android debug 均未传 `--template`
+  真实导出成功（exe `0.1.5.0`、APK `versionCode=105`/`versionName=0.1.5`），
+  预设自动恢复、Android staging 自动清理。未触发 Actions run，未创建 tag /
+  Release 或上传发布资产。
+
 * **2026-12-18 RayBurst 优先下载与导出预设版本同步（未发版）**：`tools/package/ios_actions.py`
   的 Actions artifact 下载在 RayBurst 配置可用且可达时优先走本地下载（先 Aria2 JSON-RPC
   `127.0.0.1:29100`，再 Extension API `127.0.0.1:29110`），任何缺失/不可达/取消/超时/失败

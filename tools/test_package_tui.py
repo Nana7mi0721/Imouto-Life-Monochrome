@@ -43,6 +43,96 @@ class PackageTuiTests(unittest.TestCase):
         self.assertFalse(package_tui.is_valid_version("../0.1.3"))
         self.assertFalse(package_tui.is_valid_version("0.1.3/test"))
 
+    def test_find_custom_template_prefers_newest_aggressive_version(self) -> None:
+        out = self.root / "work/out/godot-template/out"
+        relative = {
+            "windows": "windows/godot_windows_template_release_x86_64.exe",
+            "android": "android/android_release.apk",
+            "ios": "ios/ios.zip",
+        }
+        for version in ("4.9.0-aggressive", "4.10.0-aggressive", "4.12.0-aggressive"):
+            for rel in relative.values():
+                target = out / version / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(
+                    b"" if version.startswith("4.12") else b"template"
+                )
+        with mock.patch.object(package_tui, "REPO_ROOT", self.root):
+            for kind, rel in relative.items():
+                found = package_tui.find_custom_template(kind)
+                assert found is not None
+                self.assertIn("4.10.0-aggressive", found.as_posix())
+                self.assertTrue(found.as_posix().endswith(rel))
+
+    def test_find_android_sdk_requires_platform_and_build_tools(self) -> None:
+        sdk = self.root / "Android SDK With Spaces"
+        (sdk / "platform-tools").mkdir(parents=True)
+        (sdk / "build-tools/36.0.0").mkdir(parents=True)
+        with (
+            mock.patch.object(package_tui.platform, "system", return_value="Windows"),
+            mock.patch.object(package_tui, "_windows_drive_roots", return_value=[]),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ANDROID_HOME": str(sdk),
+                    "ANDROID_SDK_ROOT": "",
+                    "PROGRAMDATA": str(self.root / "empty-program-data"),
+                    "LOCALAPPDATA": str(self.root / "empty-local-app-data"),
+                },
+                clear=True,
+            ),
+        ):
+            self.assertEqual(package_tui.find_android_sdk(), sdk)
+
+        invalid = self.root / "Incomplete SDK"
+        (invalid / "platform-tools").mkdir(parents=True)
+        with (
+            mock.patch.object(package_tui.platform, "system", return_value="Windows"),
+            mock.patch.object(package_tui, "_windows_drive_roots", return_value=[]),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ANDROID_HOME": str(invalid),
+                    "ANDROID_SDK_ROOT": "",
+                    "PROGRAMDATA": str(self.root / "empty-program-data"),
+                    "LOCALAPPDATA": str(self.root / "empty-local-app-data"),
+                },
+                clear=True,
+            ),
+        ):
+            self.assertIsNone(package_tui.find_android_sdk())
+
+    def test_template_status_and_custom_template_commands(self) -> None:
+        self.assertEqual(package_tui._template_status(True, Path("custom.exe")), "定制")
+        self.assertEqual(package_tui._template_status(True, None), "官方")
+        self.assertEqual(package_tui._template_status(False, None), "缺失")
+
+        opts = package_tui.Options(
+            version="0.1.5", data_root=str(self.root / "Data"), dry_run=True
+        )
+        templates = {
+            "windows": Path("work/out/windows.exe"),
+            "android": Path("work/out/android.apk"),
+        }
+        with (
+            mock.patch.object(
+                package_tui, "find_custom_template", side_effect=templates.get
+            ),
+            mock.patch.object(package_tui, "find_delta_source", return_value=None),
+        ):
+            godot = package_tui.build_commands("godot", opts, "bash")
+            android = package_tui.build_commands("android", opts, "bash")
+        assert godot is not None and android is not None
+        for commands, expected in (
+            (godot, templates["windows"]),
+            (android, templates["android"]),
+        ):
+            argv = commands[0].argv
+            self.assertIn("--template", argv)
+            self.assertEqual(
+                argv[argv.index("--template") + 1], expected.as_posix()
+            )
+
     def test_wsl_bash_shim_filter(self) -> None:
         with mock.patch.object(package_tui.platform, "system", return_value="Windows"):
             self.assertTrue(
@@ -443,6 +533,65 @@ class PackageTuiTests(unittest.TestCase):
         ):
             errors, _ = package_tui.preflight(["ios"], opts, for_dry_run=False)
         self.assertTrue(any("GitHub" in message for message in errors))
+
+    def test_preflight_prefers_custom_templates_over_official(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "Save").mkdir()
+        (data / "Save/System.sav").write_bytes(b"System")
+        (self.root / "tools/package").mkdir(parents=True)
+        (self.root / "tools/package/text_cleanup_map.toml").write_text(
+            "", encoding="utf-8"
+        )
+        opts = package_tui.Options(version="0.1.5", data_root=str(data))
+        custom = {
+            "windows": self.root / "windows-template.exe",
+            "android": self.root / "android-template.apk",
+        }
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui, "WORK_OUT", self.root / "work/out"),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "pillow_version", return_value="12.2.0"),
+            mock.patch.object(package_tui, "find_godot", return_value="godot"),
+            mock.patch.object(
+                package_tui,
+                "inspect_export_templates",
+                return_value={
+                    "dir": None,
+                    "key": "",
+                    "windows": False,
+                    "android": False,
+                    "ios": False,
+                },
+            ),
+            mock.patch.object(
+                package_tui, "find_custom_template", side_effect=custom.get
+            ),
+            mock.patch.object(package_tui, "find_makensis", return_value="makensis"),
+            mock.patch.object(package_tui, "find_jdk", return_value=Path("jdk")),
+            mock.patch.object(
+                package_tui, "find_android_ndk", return_value=(Path("ndk"), "30")
+            ),
+            mock.patch.object(
+                package_tui, "find_android_sdk", return_value=Path("sdk")
+            ),
+            mock.patch.object(package_tui, "rust_target_installed", return_value=True),
+            mock.patch.object(
+                package_tui, "inspect_delta_status", return_value={"state": "missing"}
+            ),
+            redirect_stdout(out),
+        ):
+            errors, warnings = package_tui.preflight(
+                ["godot", "android"], opts, for_dry_run=True
+            )
+        self.assertEqual(errors, [])
+        self.assertFalse(any("导出模板" in warning for warning in warnings))
+        rendered = out.getvalue()
+        self.assertIn("Windows 模板: 定制 aggressive", rendered)
+        self.assertIn("Android 模板: 定制 aggressive", rendered)
+        self.assertIn("Android SDK: sdk", rendered)
 
     def test_all_macro_includes_ios_last(self) -> None:
         self.assertEqual(

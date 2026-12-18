@@ -186,16 +186,20 @@ iOS 模板使用以下验证：
 
 ## 接入发布脚本
 
-发布脚本应通过环境变量选择模板，而不是修改 `export_presets.cfg` 的默认值：
+三端打包脚本默认自动发现 `work/out/godot-template/out/*-aggressive/` 下最新且非空的
+定制模板，不再要求先安装同版本官方 `export_templates`：
 
-```bash
-export GODOT_TEMPLATE_WINDOWS="$PWD/work/out/godot-template/out/4.7.2-aggressive/windows/godot_windows_template_release_x86_64.exe"
-export GODOT_TEMPLATE_ANDROID="$PWD/work/out/godot-template/out/4.7.2-aggressive/android/android_release.apk"
-export GODOT_TEMPLATE_IOS="$PWD/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
-```
+- Windows：`windows/godot_windows_template_release_x86_64.exe`
+- Android：`android/android_release.apk`（debug/release 导出分别写入
+  `custom_template/debug` / `custom_template/release`）
+- iOS：`ios/ios.zip`
 
-导出前把对应 preset 的 `custom_template/release` 指向该路径即可。所有平台共用
-同一份模板，只有 `media.pak` 的无损媒体源随平台容器调整。
+选择优先级固定为：显式 `--template FILE` → 环境变量
+`GODOT_TEMPLATE_WINDOWS` / `GODOT_TEMPLATE_ANDROID` / `GODOT_TEMPLATE_IOS`
+→ 自动发现最新 aggressive 定制模板 → 官方导出模板回退。定制模板只需编译一次；
+每次打包只临时写入 preset 的模板路径与版本字段，退出（含失败）后自动恢复
+`godot/export_presets.cfg`，不会重新编译模板。TUI 会把自动发现的路径显式传给
+底层脚本，直接调用底层脚本也获得相同的默认定制模板行为。
 
 ## 清理
 

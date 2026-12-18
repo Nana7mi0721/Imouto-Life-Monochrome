@@ -3,9 +3,10 @@
 #
 # macOS only. The unsigned IPA contains only the engine/exported project
 # resources; private game data can be injected later on Windows with
-# tools/inject-ios-data.sh (or locally with --data-dir). Passing --template
-# selects a Godot iOS custom template bundle produced by
-# tools/build-godot-template.sh --ios.
+# tools/inject-ios-data.sh (or locally with --data-dir). By default it uses the
+# newest aggressive iOS custom template bundle under
+# work/out/godot-template/out/*-aggressive/ios/; official templates are only a
+# fallback when no custom bundle is present.
 #
 # Usage:
 #   tools/package-ios.sh --unsigned
@@ -16,6 +17,7 @@ OS="$(uname -s 2>/dev/null || echo unknown)"
 
 cd "$REPO"
 source tools/env.sh >/dev/null 2>&1
+source tools/package/custom_template_lookup.sh
 
 VERSION=""
 OUT_DIR=""
@@ -45,7 +47,8 @@ Usage: tools/package-ios.sh [options]
   --skip-build       reuse godot/bin/ios/libwolf_gdext.a and
                      target/release/wolf-cli(.exe)
   --template FILE    custom iOS release template zip (default:
-                     GODOT_TEMPLATE_IOS; empty uses the official ios.zip)
+                     GODOT_TEMPLATE_IOS, else newest local aggressive
+                     template; official ios.zip is the final fallback)
   --no-clean-text    keep the staged display strings byte-for-byte
   --unsigned         build without code signing (the only supported mode;
                      kept explicit for CI and release scripts)
@@ -290,6 +293,14 @@ case "$OS" in
         exit 1
         ;;
 esac
+
+if [ -z "$TEMPLATE_OPT" ]; then
+    if TEMPLATE_OPT="$(find_latest_aggressive_template "$REPO" ios)"; then
+        echo "==> using default aggressive custom iOS template: $TEMPLATE_OPT"
+    else
+        echo "warning: no aggressive custom iOS template found; falling back to official ios.zip" >&2
+    fi
+fi
 
 BASE_VERSION="${VERSION%%-*}"
 VERSION_CODE="$("$PYTHON_BIN" - "$BASE_VERSION" <<'PY'

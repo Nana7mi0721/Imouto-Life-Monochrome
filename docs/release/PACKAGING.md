@@ -314,7 +314,11 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
 
 ### 8.3 自动校验
 
-脚本在构建前检查本机 Godot 导出模板：
+脚本在构建前优先自动发现 `work/out/godot-template/out/*-aggressive/windows/` 下最新且
+非空的 aggressive 定制模板，并临时写入 Windows preset 的 `custom_template/release`。
+模板只需编译一次，后续打包直接复用，不会重新编译。
+
+只有找不到定制模板时才回退检查本机官方 Godot 导出模板：
 
 ```text
 %APPDATA%\Godot\export_templates\<godot-version>\
@@ -322,9 +326,11 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
   windows_debug_x86_64.exe
 ```
 
-`GODOT_EXPORT_TEMPLATES` 可覆盖模板根目录，`GODOT_BIN` 或 `--godot` 可覆盖 Godot
-可执行文件。模板缺失时脚本给出目标目录和安装方式并失败；**不会自动下载约 1.2 GB
-的模板包**。Godot 4.7.2 模板本机已安装，可直接导出。
+`--template FILE` 或 `GODOT_TEMPLATE_WINDOWS` 可显式覆盖默认模板；
+`GODOT_EXPORT_TEMPLATES` 可覆盖官方模板根目录，`GODOT_BIN` 或 `--godot` 可覆盖
+Godot 可执行文件。定制模板与官方模板都缺失时脚本给出目标目录和安装方式并失败；
+**不会自动下载约 1.2 GB 的模板包**。官方模板回退时仍要求匹配版本的 release/debug
+Windows 模板均存在。
 
 导出后脚本会：
 
@@ -449,11 +455,12 @@ GDExtension 与 media packer 默认使用 `[profile.release-dist]`：fat LTO、
 `tools/build-android.sh --dist` 是发布专用入口。
 
 定制 2D/GLES3 导出模板见
-[GODOT_TEMPLATE.md](GODOT_TEMPLATE.md)。打包时可用
-`GODOT_TEMPLATE_WINDOWS=/abs/template.exe` 与
-`GODOT_TEMPLATE_ANDROID=/abs/android_release.apk`（或
-`--template PATH`）让脚本临时写入对应 preset 的
-`custom_template/release`；同时 `tools/package/export_preset_template.py`
+[GODOT_TEMPLATE.md](GODOT_TEMPLATE.md)。Windows、Android、iOS 底层脚本默认自动发现
+`work/out/godot-template/out/*-aggressive/{windows,android,ios}/` 下最新且非空的
+定制模板；显式 `--template PATH` 或 `GODOT_TEMPLATE_WINDOWS` /
+`GODOT_TEMPLATE_ANDROID` / `GODOT_TEMPLATE_IOS` 优先，官方模板只作最后回退。
+Android debug/release 导出分别写入 `custom_template/debug` /
+`custom_template/release`。同时 `tools/package/export_preset_template.py`
 会按 `--version` 临时写入版本字段：Windows `application/file_version` /
 `product_version`，Android `version/name` / `version/code`，iOS
 `application/short_version` / `application/version`。Android versionCode 与

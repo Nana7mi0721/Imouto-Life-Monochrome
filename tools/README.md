@@ -33,8 +33,8 @@
 | `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一覆盖 Windows/Android/iOS：iOS `ios` profile 触发 GitHub Actions 下载定制模板与 engine-only IPA 后在本地注入 Data；写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
 | `package/ios_actions.py` | iOS Actions 引擎壳/模板下载器 | 仅用 Python 标准库触发/轮询 `ios-unsigned.yml`，校验并下载 engine-only IPA 与 aggressive iOS 模板 artifact；下载优先经本机 RayBurst（29100/29110）并自动回退 HTTP；供 TUI `ios` profile 调用 |
 | `package/export_preset_template.py` | 导出预设临时补丁辅助 | 打包前按 `--version` 原子写入 `godot/export_presets.cfg` 的版本/构建号或定制模板路径，脚本退出时恢复原文件 |
-| `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认执行 VP8L + WOLFDLT1 Modes 1–3 统一无损媒体 stage，`GODOT_TEMPLATE_WINDOWS` 可指定定制 2D 模板 |
-| `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，`GODOT_TEMPLATE_ANDROID` 可指定定制模板 |
+| `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认执行 VP8L + WOLFDLT1 Modes 1–3 统一无损媒体 stage，并自动发现最新 aggressive Windows 定制模板（官方模板仅回退，`--template` / `GODOT_TEMPLATE_WINDOWS` 可覆盖） |
+| `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，并自动发现最新 aggressive Android 定制模板（官方模板仅回退，`--template` / `GODOT_TEMPLATE_ANDROID` 可覆盖）；自动探测 Android SDK |
 | `package/delta_media.py` | `WOLFDLT1` 统一无损媒体 staging 树 | 完整 VP8L、JPG 元数据剥离、Modes 1–3 有界深度差分自动择优，并递归验证全部图像 T=0；三端打包默认调用 |
 | `package/lossless_media.py` | 单图像无损编码/择优库 | 提供 PNG/JPG 的 VP8L 与 JPG 纯元数据剥离候选，供 delta staging、测试与诊断复用 |
 | `run_godot_headless.py` | Godot headless 运行包装 | 隔离编辑器设置，链接或复制模板与 keystore，检测 import/export 产物，超时或 teardown 挂起时回收进程树；三端打包与 smoke 自动调用 |

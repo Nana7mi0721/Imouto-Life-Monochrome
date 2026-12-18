@@ -36,9 +36,10 @@ py -3 tools/package_tui.py --list
 ```
 
 无参数进入交互菜单；菜单会显示 Git 分支/状态、Python/Pillow、Bash、
-Godot、NSIS、官方导出模板（Windows/Android/iOS）、Android JDK/NDK 与
-`aarch64-linux-android` Rust 目标、Android debug/release keystore 状态、
-定制 aggressive 模板、GitHub Actions 就绪度（repo / 凭据候选 / workflow）、
+Godot、NSIS、导出模板状态（Windows/Android 显示定制/官方/缺失，iOS 走
+Actions 构建）、Android SDK/JDK/NDK 与 `aarch64-linux-android` Rust 目标、
+Android debug/release keystore 状态、定制 aggressive 模板、GitHub Actions
+就绪度（repo / 凭据候选 / workflow）、
 RayBurst 下载器状态、iOS 字体、数据根、`WOLFDLT1` 媒体 v2
 staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
@@ -51,8 +52,8 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 | --- | --- | --- |
 | `cli` | `work/out/dist/<version>/` 诊断 CLI 包 | Rust 工具链 |
 | `playable` | `work/out/dist/<version>-playable/` 可双击完整包 | `work/Data`、Rust |
-| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-lossless） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
-| `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-lossless，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
+| `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-lossless） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板（默认自动发现） |
+| `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-lossless，debug 签名） | aggressive Android 模板（默认自动发现）、JDK、Android SDK、NDK、Pillow、`work/Data` |
 | `ios` | `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa` + `SHA256SUMS.txt` | GitHub 仓库 + Actions 写权限凭据 + 网络；`work/Data`（或已打包 Data）；可选 iOS 字体；**不需要 macOS/Xcode** |
 | `ios-inject` | 指定输出 IPA（手动兜底） | engine-only IPA（自动探测本地候选）、含 `media.pak` 的 Data |
 | `media-stage` | `work/out/delta/<version>/media-src` + `delta-report.json` | `media-raw`、Pillow、`work/Data` |
@@ -78,9 +79,10 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
    `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
    并更新同目录 `SHA256SUMS.txt`。
 
-定制模板可反复复用：Windows/Android 直接复用
-`work/out/godot-template/out/4.7.2-aggressive/{windows,android}/` 下已有模板，
-每次打包只是通过 `--template` 传给底层脚本，不会重新编译。iOS 在 Actions 上按
+定制模板可反复复用：Windows/Android 默认自动发现并复用
+`work/out/godot-template/out/*-aggressive/{windows,android}/` 下最新且非空的模板，
+每次打包只临时写入 `godot/export_presets.cfg` 并在退出时恢复，不会重新编译；
+官方 `export_templates` 只在找不到定制模板时作为回退。iOS 在 Actions 上按
 `Godot 版本 + tools/build-godot-template.sh/tools/env.sh 哈希` 恢复模板缓存，
 命中时跳过模板编译；本地 `ios.zip` + `ios.zip.sha256` + `ios.template.json`
 校验通过且模板哈希与本次 run 一致时，`ios_actions.py` 还会跳过模板 artifact 的
@@ -137,14 +139,20 @@ Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适�
 
 Android 预检会在 `JAVA_HOME` / `JAVA21_HOME`、常见 Windows JDK 安装根、
 `ANDROID_NDK_HOME` / `ANDROID_SDK_ROOT`、Android SDK 的 `ndk/` 目录与
-已挂载盘符的 `ProgramData/android-sdk` 中探测 JDK 与 NDK；显式环境变量
-仍优先。NDK 预检读取 `source.properties` 的 `Pkg.Revision`，不依赖目录名。
+已挂载盘符的 `ProgramData/android-sdk` 中探测 JDK 与 NDK；Android SDK 按
+`ANDROID_HOME` / `ANDROID_SDK_ROOT`、`ProgramData/android-sdk`、
+`LOCALAPPDATA/Android/Sdk` 探测并校验 `platform-tools` 与 `build-tools`，
+底层脚本会自动导出 `ANDROID_HOME` / `ANDROID_SDK_ROOT`。显式环境变量仍优先。
+NDK 预检读取 `source.properties` 的 `Pkg.Revision`，不依赖目录名。
 
 Windows/Android 标准 profile 会优先复用
 `work/out/delta/<version>/media-src`，并把已构建的
 `work/out/godot-template/out/*-aggressive/` 模板通过 `--template` 传给
-底层脚本。若模板或 delta 源不存在，底层脚本仍可按其默认路径生成，CLI
-会显示实际命令。Windows NSIS 自动选择
+底层脚本；直接调用底层脚本且未传 `--template` 时也会默认自动发现最新
+aggressive 定制模板，官方模板仅回退。显式 `--template` 或
+`GODOT_TEMPLATE_WINDOWS` / `GODOT_TEMPLATE_ANDROID` / `GODOT_TEMPLATE_IOS`
+始终优先。若 delta 源不存在，底层脚本仍可按其默认路径生成，CLI 会显示实际命令。
+Windows NSIS 自动选择
 `work/out/tools/nsis-*/nsis-*/makensis.exe` 中版本最高者；也可用
 `MAKENSIS_BIN` 或 `--makensis PATH` 显式覆盖。
 

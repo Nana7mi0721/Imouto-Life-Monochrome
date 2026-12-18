@@ -3823,3 +3823,32 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `versionName=0.1.5` 且预设恢复；
     `package_tui.py --list` 与 `--profile ios --dry-run --force` exit 0。未触发真实 Actions run，
     未创建 tag / Release 或上传发布资产。
+
+* **2026-12-18 三端默认使用 aggressive 定制模板与 Android SDK 探测（未发版）**：
+  - **默认模板发现**：新增 `tools/package/custom_template_lookup.sh`，Windows / Android /
+    iOS 三端打包脚本默认选择 `work/out/godot-template/out/*-aggressive/` 下最新且非空的
+    对应模板（Windows `godot_windows_template_release_x86_64.exe`、Android
+    `android_release.apk`、iOS `ios.zip`）。优先级固定为显式 `--template` →
+    `GODOT_TEMPLATE_*` → 最新 aggressive 定制模板 → 官方 `export_templates` 回退；
+    `check_export_templates` / `check_android_templates` 在找到定制模板后直接通过，
+    不再要求官方模板存在。Android 通过 `--template-key "custom_template/$BUILD_MODE"`
+    把 aggressive APK 分别写入 debug/release 项；模板只需编译一次，每次打包只临时修改
+    `godot/export_presets.cfg` 并由 trap 恢复，不会重编模板。
+  - **Android SDK 与 TUI**：`package-android.sh` 新增 Android SDK 自动探测（显式
+    `ANDROID_HOME` / `ANDROID_SDK_ROOT` → `ProgramData/android-sdk` → 挂载盘符 →
+    `LOCALAPPDATA/Android/Sdk`，校验 `platform-tools` / `build-tools`）并在导出前导出
+    `ANDROID_HOME` / `ANDROID_SDK_ROOT`；`package_tui.py` 同步探测 SDK、仪表盘与预检显示
+    Android SDK 和模板状态（定制 / 官方回退 / 缺失），custom 模板按版本自然排序。
+  - **测试与文档**：新增 shell 模板自然排序（含空格路径与非空过滤）、TUI 模板优先级、
+    Android SDK 校验、定制模板预检、Android `custom_template/debug` 单测；同步
+    `GODOT_TEMPLATE.md`、`PACKAGE_TUI.md`、`PACKAGING.md`、`IOS_PRIVATE_BUILD.md`、
+    `tools/README.md` 与 `CHANGELOG.md`。
+  - **验证**：`py_compile` 通过；Python `tools` **37/37**、`tools/package` **59/59**；
+    全部 `tools/**/*.sh` `bash -n` 通过；`release_audit.py --repo-scan` `leaks=0`；
+    `package_tui.py --list` 显示 Windows/Android 模板均为“定制”、Android SDK 已探测；
+    未传 `--template` 且 `APPDATA` / `LOCALAPPDATA` / `GODOT_EXPORT_TEMPLATES` 指向空目录时，
+    Windows 与 Android debug 真实导出均成功：`Imouto Life.exe` 的
+    `FileVersion`/`ProductVersion` 为 `0.1.5.0`，APK `aapt` 读取
+    `versionCode=105` / `versionName=0.1.5`；导出后 `godot/export_presets.cfg` 恢复为
+    `0.1.4.0` / `0.1.4` / `9` / `8`，Android `godot/android_data` 与临时验证目录均已清理。
+    未触发真实 Actions run，未创建 tag / Release 或上传发布资产。

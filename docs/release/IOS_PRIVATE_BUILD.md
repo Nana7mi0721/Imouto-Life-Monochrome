@@ -119,7 +119,11 @@ python tools/package/ios_actions.py --version 0.1.4 --ref master
 > 离线诊断或验证 CI 变更时才使用本节流程。
 
 前置条件：macOS、Xcode（命令行工具已选好）、Rust 的
-`aarch64-apple-ios` target、Godot 4.7.2 及对应 iOS export templates。
+`aarch64-apple-ios` target、Godot 4.7.2。默认自动发现
+`work/out/godot-template/out/*-aggressive/ios/ios.zip` 下最新且非空的 aggressive
+定制模板；只有本地没有定制模板时才回退官方 iOS export templates。也可用
+`--template FILE` 或 `GODOT_TEMPLATE_IOS` 显式覆盖。模板只需制作一次，后续
+打包直接复用，不会在每次发包时重新编译。
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"

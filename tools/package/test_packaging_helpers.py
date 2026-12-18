@@ -115,6 +115,26 @@ class PackagingHelperTests(unittest.TestCase):
         self.assertIn("version/code=105\n", text)
         self.assertIn(f'custom_template/release="{template.as_posix()}"', text)
 
+        debug_template = self.root / "custom debug template.apk"
+        debug_template.write_bytes(b"x")
+        rc = export_preset_template.main(
+            [
+                "--preset-file",
+                str(cfg),
+                "--preset",
+                "Android",
+                "--template",
+                str(debug_template),
+                "--template-key",
+                "custom_template/debug",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            f'custom_template/debug="{debug_template.as_posix()}"',
+            cfg.read_text(encoding="utf-8"),
+        )
+
         quoted_value = r'C:\Godot\tpl "mono".apk'
         export_preset_template.patch_option(
             cfg,
@@ -171,8 +191,62 @@ class PackagingHelperTests(unittest.TestCase):
         self.assertIn('--set "application/short_version=$BASE_VERSION"', ios)
         self.assertIn('--set "application/version=$VERSION_CODE"', ios)
         self.assertIn("apply_preset_overrides", ios)
+        self.assertIn(
+            'find_latest_aggressive_template "$REPO" windows', godot
+        )
+        self.assertIn(
+            'find_latest_aggressive_template "$REPO" android', android
+        )
+        self.assertIn('find_latest_aggressive_template "$REPO" ios', ios)
+        self.assertIn(
+            '--template-key "custom_template/$BUILD_MODE"', android
+        )
         for script in (godot, android, ios):
+            self.assertIn("source tools/package/custom_template_lookup.sh", script)
             self.assertIn("restore_export_preset", script)
+
+    def test_custom_template_lookup_prefers_newest_aggressive_build(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required for shell template lookup tests")
+
+        lookup_root = self.root / "Repo With Spaces"
+        older = lookup_root / "work/out/godot-template/out/4.9.0-aggressive"
+        newer = lookup_root / "work/out/godot-template/out/4.10.0-aggressive"
+        empty_newest = lookup_root / "work/out/godot-template/out/4.12.0-aggressive"
+        non_aggressive = lookup_root / "work/out/godot-template/out/4.13.0"
+        files = {
+            "windows": "windows/godot_windows_template_release_x86_64.exe",
+            "android": "android/android_release.apk",
+            "ios": "ios/ios.zip",
+        }
+        for root in (older, newer, empty_newest, non_aggressive):
+            for relative in files.values():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(
+                    b"" if root == empty_newest else relative.encode("utf-8")
+                )
+
+        helper = REPO_ROOT / "tools/package/custom_template_lookup.sh"
+        snippet = f"""
+set -euo pipefail
+source "{helper.as_posix()}"
+for kind in windows android ios; do
+    find_latest_aggressive_template "{lookup_root.as_posix()}" "$kind"
+done
+"""
+        result = subprocess.run(
+            [bash, "-c", snippet],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 3, msg=result.stdout)
+        for line in lines:
+            self.assertIn("/4.10.0-aggressive/", line)
 
     def test_render_nsis_substitutes_in_one_pass_and_rejects_bad_cli_fields(self) -> None:
         template = self.root / "template.nsi"

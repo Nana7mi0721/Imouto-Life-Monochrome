@@ -12,8 +12,9 @@
 #     SHA256SUMS.txt                   checksums for current-version APKs
 #
 # Packaging pipeline:
-#   1. Preflight Godot 4.7.x Android export templates, JDK (keytool), preset,
-#      GDExtension manifest, and data manifest.
+#   1. Preflight the newest local aggressive Android custom template (falling
+#      back to official 4.7.x templates only when absent), JDK, SDK, NDK,
+#      preset, GDExtension manifest, and data manifest.
 #   2. Build libwolf_gdext.so (arm64-v8a) via tools/build-android.sh (unless
 #      --skip-build) and ensure target/release-dist/media-pack.exe is built.
 #   3. Pack media assets into work/out/android/media.pak (zstd auto level 9).
@@ -34,6 +35,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 source tools/env.sh >/dev/null 2>&1
+source tools/package/custom_template_lookup.sh
 
 VERSION=""
 DATA_ROOT="work/Data"
@@ -86,8 +88,9 @@ Usage: tools/package-android.sh [options]
   --system-save FILE   clean System.sav to ship (default: retail template,
                        then <data-root>/Save/System.sav)
   --godot PATH         Godot editor executable (default: GODOT_BIN or PATH)
-  --template FILE      custom Android release template APK (default:
-                       GODOT_TEMPLATE_ANDROID; empty uses the official one)
+  --template FILE      custom Android template APK (default:
+                       GODOT_TEMPLATE_ANDROID, else newest local aggressive
+                       template; official templates are the final fallback)
   --preset NAME        export preset (default: "Android")
   --no-clean-text      keep the staged display strings byte-for-byte
   --ndk PATH           Android NDK path (forwarded to tools/build-android.sh)
@@ -305,7 +308,10 @@ apply_preset_overrides() {
         --set-raw "version/code=$VERSION_CODE"
     )
     if [ -n "$TEMPLATE_OPT" ]; then
-        patch_args+=(--template "$TEMPLATE_OPT")
+        patch_args+=(
+            --template "$TEMPLATE_OPT"
+            --template-key "custom_template/$BUILD_MODE"
+        )
     fi
     "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
         "${patch_args[@]}"
@@ -315,7 +321,7 @@ apply_preset_overrides() {
         die "failed to apply version/code=$VERSION_CODE to Android export preset"
     echo "==> Android preset version: $VERSION (code=$VERSION_CODE)"
     if [ -n "$TEMPLATE_OPT" ]; then
-        echo "==> custom Android template: $TEMPLATE_OPT"
+        echo "==> custom Android $BUILD_MODE template: $TEMPLATE_OPT"
     fi
 }
 
@@ -353,6 +359,11 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
+if [ -z "$TEMPLATE_OPT" ]; then
+    if TEMPLATE_OPT="$(find_latest_aggressive_template "$REPO" android)"; then
+        echo "==> using default aggressive custom Android template: $TEMPLATE_OPT"
+    fi
+fi
 BASE_VERSION="${VERSION%%-*}"
 VERSION_CODE="$("$PYTHON_BIN" - "$BASE_VERSION" <<'PY'
 import re
@@ -529,6 +540,15 @@ check_android_templates() {
     local missing=0
     local name
 
+    if [ -n "$TEMPLATE_OPT" ]; then
+        if [ ! -f "$TEMPLATE_OPT" ]; then
+            echo "error: custom Android template not found: $TEMPLATE_OPT" >&2
+            return 1
+        fi
+        echo "==> Android export template: custom $BUILD_MODE template ($TEMPLATE_OPT)"
+        return 0
+    fi
+
     version_line="$("$GODOT" --version 2>/dev/null | head -n1 | tr -d '\r')"
     template_key="$(printf '%s\n' "$version_line" \
         | sed -E 's/^([0-9]+\.[0-9]+(\.[0-9]+)?)\.(stable|beta[0-9]+|rc[0-9]+).*/\1.\3/')"
@@ -658,6 +678,7 @@ pick_latest_ndk_glob() {
 }
 
 NDK_DIR=""
+SDK_DIR=""
 find_ndk() {
     local candidate raw sdk_dir found
 
@@ -716,6 +737,49 @@ find_ndk() {
         return 0
     fi
 
+    return 1
+}
+
+is_valid_android_sdk_dir() {
+    local dir="$1"
+    [ -d "$dir/platform-tools" ] || return 1
+    [ -d "$dir/build-tools" ] || return 1
+    return 0
+}
+
+find_android_sdk() {
+    local raw candidate
+
+    for raw in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+        [ -n "$raw" ] || continue
+        candidate="$(to_posix_path "$raw")"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+    for raw in "${PROGRAMDATA:-}"; do
+        [ -n "$raw" ] || continue
+        candidate="$(to_posix_path "$raw")/android-sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+    for raw in $(windows_drive_roots); do
+        candidate="$raw/ProgramData/android-sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+    if [ -n "${LOCALAPPDATA:-}" ]; then
+        candidate="$(to_posix_path "$LOCALAPPDATA")/Android/Sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    fi
     return 1
 }
 
@@ -828,6 +892,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         echo "==> dry run: Android NDK not detected (real build needs ANDROID_NDK_HOME or --ndk <PATH>, unless --skip-build)"
     fi
+    if find_android_sdk; then
+        echo "==> dry run: Android SDK available: $SDK_DIR"
+    else
+        echo "warning: Android SDK not detected; Godot export needs ANDROID_HOME/ANDROID_SDK_ROOT or editor settings" >&2
+    fi
 
     if [ -f "$SO_FILE" ]; then
         SO_SIZE="$(stat -c%s "$SO_FILE")"
@@ -885,6 +954,13 @@ fi
 echo "==> JDK: $JDK_DIR"
 export JAVA_HOME="$(to_win_path "$JDK_DIR")"
 export PATH="$JDK_DIR/bin:$PATH"
+if find_android_sdk; then
+    export ANDROID_HOME="$(to_win_path "$SDK_DIR")"
+    export ANDROID_SDK_ROOT="$ANDROID_HOME"
+    echo "==> Android SDK: $SDK_DIR"
+else
+    echo "warning: Android SDK not detected; Godot export will rely on editor settings" >&2
+fi
 
 # Always clean up temporary godot/android_data and staged launcher icons on exit so Windows export stays spotless.
 cleanup() {

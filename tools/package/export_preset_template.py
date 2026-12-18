@@ -106,10 +106,15 @@ def patch_option(
     _write_lines_atomic(path, lines)
 
 
-def patch_preset(path: Path, preset_name: str, template: Path) -> None:
+def patch_preset(
+    path: Path,
+    preset_name: str,
+    template: Path,
+    key: str = "custom_template/release",
+) -> None:
     if not template.is_file():
         fail(f"custom template does not exist: {template}")
-    patch_option(path, preset_name, "custom_template/release", template.as_posix())
+    patch_option(path, preset_name, key, template.as_posix())
 
 
 def _apply_assignments(
@@ -129,7 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--template",
         type=Path,
-        help="compatibility shorthand for custom_template/release",
+        help="write --template-key (default: custom_template/release)",
+    )
+    parser.add_argument(
+        "--template-key",
+        default="custom_template/release",
+        help="preset option written by --template",
     )
     parser.add_argument(
         "--set",
@@ -150,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         fail("at least one --template, --set, or --set-raw operation is required")
     target = args.preset_file.resolve()
     if args.template is not None:
-        patch_preset(target, args.preset, args.template)
+        patch_preset(target, args.preset, args.template, args.template_key)
     _apply_assignments(target, args.preset, args.assignments, raw=False)
     _apply_assignments(target, args.preset, args.raw_assignments, raw=True)
     return 0

@@ -24,8 +24,9 @@
 # media-pack binary; BasicData/MapData/Save/font stay plaintext.  The helper
 # validates every path, rejects symlink escapes, and checks the final file set
 # exactly (plaintext whitelist + System.sav + media.pak).
-# The script does not download Godot export templates; it stops with a clear
-# error when the matching 4.7.x templates are missing.
+# By default it uses the newest locally built aggressive custom template under
+# work/out/godot-template/out/*-aggressive/windows/ and only falls back to the
+# official Godot export templates when no custom template is present.
 #
 # Usage:
 #   tools/package-godot.sh [options]
@@ -34,6 +35,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 source tools/env.sh >/dev/null 2>&1
+source tools/package/custom_template_lookup.sh
 
 VERSION=""
 DATA_ROOT="work/Data"
@@ -81,7 +83,8 @@ Usage: tools/package-godot.sh [options]
                        then <data-root>/Save/System.sav)
   --godot PATH         Godot editor executable (default: GODOT_BIN or PATH)
   --template FILE      custom Windows release template (default:
-                       GODOT_TEMPLATE_WINDOWS; empty uses the official one)
+                       GODOT_TEMPLATE_WINDOWS, else newest local aggressive
+                       template; official templates are the final fallback)
   --preset NAME        export preset (default: "Windows Desktop")
   --no-clean-text      keep the staged display strings byte-for-byte
   --no-zip             do not create the zip archive
@@ -323,6 +326,11 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
+if [ -z "$TEMPLATE_OPT" ]; then
+    if TEMPLATE_OPT="$(find_latest_aggressive_template "$REPO" windows)"; then
+        echo "==> using default aggressive custom Windows template: $TEMPLATE_OPT"
+    fi
+fi
 PROFILE_LABEL="standard-lossless（统一无损媒体）"
 PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
 DEFAULT_OUT_ROOT="$REPO/work/out/dist/godot"
@@ -535,6 +543,15 @@ check_export_templates() {
     local version_line template_key template_root
     local missing=0
     local name
+
+    if [ -n "$TEMPLATE_OPT" ]; then
+        if [ ! -f "$TEMPLATE_OPT" ]; then
+            echo "error: custom Windows template not found: $TEMPLATE_OPT" >&2
+            return 1
+        fi
+        echo "==> export template: custom Windows release template ($TEMPLATE_OPT)"
+        return 0
+    fi
 
     version_line="$("$GODOT" --version 2>/dev/null | head -n1 | tr -d '\r')"
     template_key="$(printf '%s\n' "$version_line" \

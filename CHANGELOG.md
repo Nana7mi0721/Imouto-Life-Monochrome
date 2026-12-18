@@ -7,6 +7,15 @@
 ## [未发布]
 
 ### 三端发布工具链与 iOS Actions 改造
+- **三端默认使用 aggressive 定制模板**：`package-godot.sh`、`package-android.sh`、
+  `package-ios.sh` 统一通过 `tools/package/custom_template_lookup.sh` 自动发现
+  `work/out/godot-template/out/*-aggressive/{windows,android,ios}/` 下最新且非空的
+  模板；显式 `--template` / `GODOT_TEMPLATE_*` 仍最高优先，官方 `export_templates`
+  仅在找不到定制模板时回退。Android debug/release 分别写入
+  `custom_template/debug` / `custom_template/release`；模板编译一次后可重复复用，
+  每次打包不重编模板。`package-android.sh` 与 TUI 同时补齐 Android SDK 自动探测
+  （校验 `platform-tools` / `build-tools`，自动导出 `ANDROID_HOME` /
+  `ANDROID_SDK_ROOT`），仪表盘与预检显示“定制/官方回退/缺失”。
 - **TUI iOS 链路（`tools/package_tui.py`）**：`ios` profile 改为“GitHub Actions
   构建 aggressive iOS 定制模板 + engine-only IPA → 本地 `inject-ios-data.sh`
   注入 Data 生成 full IPA”，不再要求本机 macOS/Xcode；`all` 宏纳入 iOS
@@ -47,14 +56,17 @@
 - **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
   新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
   版本，打包命令显式透传 `--version`。
-- **验证**：Python `tools` 33/33、`tools/package` 58/58；`py_compile`、全部
+- **验证**：Python `tools` 37/37、`tools/package` 59/59；`py_compile`、全部
   `tools/**/*.sh` 的 `bash -n`、`ios-unsigned.yml` YAML 解析与
   `release_audit.py --repo-scan`（`leaks=0`）通过；`package_tui.py --profile ios
   --dry-run --force` 与 `--profile all --dry-run --force` 均 exit 0 且不联网；
-  `package-godot.sh --version 0.1.5 --skip-build --no-setup` 真实导出通过，
-  exe `FileVersion`/`ProductVersion` 为 `0.1.5.0` 且 `export_presets.cfg` 自动
-  恢复为 `0.1.4.0`；Android debug 真实导出通过，`aapt` 读取
-  `versionCode=105`/`versionName=0.1.5` 且预设恢复为 `0.1.4`/`9`；本机 RayBurst
+  在 `APPDATA` / `LOCALAPPDATA` / `GODOT_EXPORT_TEMPLATES` 均指向空目录且未传
+  `--template` 的隔离环境下，`package-godot.sh --version 0.1.5 --skip-build
+  --no-setup` 与 `package-android.sh --version 0.1.5 --debug --skip-build`
+  均通过默认定制模板真实导出：Windows exe `FileVersion`/`ProductVersion` 为
+  `0.1.5.0`，Android `aapt` 读取 `versionCode=105` / `versionName=0.1.5`，
+  两端导出后 `export_presets.cfg` 均恢复为 `0.1.4.0` / `0.1.4` / `9` / `8`，
+  Android 临时 `godot/android_data` 自动清理；本机 RayBurst
   探测可达（`rpc:29100`）；GitHub Actions 只读
   认证解析成功（`source=git-credential`）。未创建 tag / Release、未上传发布资产、
   未触发真实 Actions 运行。

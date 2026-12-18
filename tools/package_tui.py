@@ -444,6 +444,7 @@ def shell_path(value: str | Path) -> str:
 def find_custom_template(kind: str) -> Path | None:
     roots = sorted(
         (REPO_ROOT / "work/out/godot-template/out").glob("*-aggressive"),
+        key=lambda path: _version_sort_key(path.name),
         reverse=True,
     )
     relative = {
@@ -453,8 +454,11 @@ def find_custom_template(kind: str) -> Path | None:
     }[kind]
     for root in roots:
         candidate = root / relative
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            return candidate
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
     return None
 
 
@@ -548,14 +552,7 @@ def _ndk_revision(path: Path) -> str:
     return ""
 
 
-def find_android_ndk() -> tuple[Path | None, str]:
-    for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
-        raw = os.environ.get(var, "").strip()
-        if raw:
-            cand = Path(_msys_to_native(raw))
-            if _is_valid_ndk_dir(cand):
-                return cand, _ndk_revision(cand)
-
+def _android_sdk_roots() -> list[Path]:
     sdk_roots: list[Path] = []
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         raw = os.environ.get(var, "").strip()
@@ -569,9 +566,30 @@ def find_android_ndk() -> tuple[Path | None, str]:
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:
         sdk_roots.append(Path(local_app) / "Android/Sdk")
+    return sdk_roots
+
+
+def _is_valid_android_sdk_dir(path: Path) -> bool:
+    return (path / "platform-tools").is_dir() and (path / "build-tools").is_dir()
+
+
+def find_android_sdk() -> Path | None:
+    for sdk in _android_sdk_roots():
+        if _is_valid_android_sdk_dir(sdk):
+            return sdk
+    return None
+
+
+def find_android_ndk() -> tuple[Path | None, str]:
+    for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            cand = Path(_msys_to_native(raw))
+            if _is_valid_ndk_dir(cand):
+                return cand, _ndk_revision(cand)
 
     ndk_candidates: list[Path] = []
-    for sdk in sdk_roots:
+    for sdk in _android_sdk_roots():
         try:
             ndk_candidates.extend(sdk.glob("ndk/*"))
         except OSError:
@@ -968,6 +986,7 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "godot": godot,
         "makensis": find_makensis(),
         "jdk": find_jdk(),
+        "android_sdk": find_android_sdk(),
         "ndk_dir": ndk_dir,
         "ndk_rev": ndk_rev,
         "export_templates": inspect_export_templates(godot),
@@ -1037,11 +1056,18 @@ def _rayburst_summary_text(info: dict[str, Any]) -> str:
     return f"不可用（{info.get('detail') or 'unknown'}）→ 回退内置 HTTP"
 
 
+def _template_status(official: bool, custom: object) -> str:
+    if custom:
+        return "定制"
+    return "官方" if official else "缺失"
+
+
 def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> None:
     env = env_info or collect_environment(opts)
     delta = env["delta"]
     pak = env["pak"]
     templates = env.get("export_templates") or {}
+    custom_templates = env.get("templates") or {}
     github = env.get("github") or {}
     auth_sources = github.get("auth") or []
     github_text = (
@@ -1059,17 +1085,18 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     print(f"NSIS      : {env['makensis'] or '未找到（生成安装包需要）'}")
     print(
         "导出模板  : "
-        f"Windows={'OK' if templates.get('windows') else '缺失'} | "
-        f"Android={'OK' if templates.get('android') else '缺失'} | "
-        f"iOS={'OK' if templates.get('ios') else '缺失'}"
-        + (f" ({templates.get('dir')})" if templates.get("dir") else "")
+        f"Windows={_template_status(bool(templates.get('windows')), custom_templates.get('windows'))} | "
+        f"Android={_template_status(bool(templates.get('android')), custom_templates.get('android'))} | "
+        "iOS=Actions 构建"
+        + (f" | 官方目录={templates.get('dir')}" if templates.get("dir") else "")
     )
     ndk_text = (
         f"{env['ndk_dir']} ({env['ndk_rev'] or 'unknown'})"
         if env["ndk_dir"]
         else "未检测到（Android 非 --skip-build 需要）"
     )
-    print(f"Android   : JDK={env['jdk'] or '未找到'} | NDK={ndk_text}")
+    sdk_text = str(env.get("android_sdk") or "未检测到")
+    print(f"Android   : SDK={sdk_text} | JDK={env['jdk'] or '未找到'} | NDK={ndk_text}")
     release_keystore = env.get("android_release_keystore")
     print(
         "Android 签名: debug keystore="
@@ -1169,30 +1196,46 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         f"Bash={rich_escape(str(env['bash'] or '缺失'))} | Godot={rich_escape(str(env['godot'] or '缺失'))}",
     )
     official = env.get("export_templates") or {}
+    tpls = env.get("templates") or {"windows": None, "android": None, "ios": None}
+    windows_template_ok = bool(official.get("windows") or tpls.get("windows"))
+    windows_template_detail = (
+        "定制"
+        if tpls.get("windows")
+        else ("官方" if official.get("windows") else "缺失")
+    )
     table.add_row(
         "Windows / NSIS",
         badge(
-            bool(env["makensis"] and official.get("windows")),
-            warn=bool(env["makensis"] or official.get("windows")),
+            bool(env["makensis"] and windows_template_ok),
+            warn=bool(env["makensis"] or windows_template_ok),
         ),
         f"NSIS={rich_escape(str(env['makensis'] or '缺失'))} | "
-        f"官方模板={'OK' if official.get('windows') else '缺失'}",
+        f"模板={windows_template_detail}",
     )
     rust_target = env.get("rust_android_target")
+    android_sdk = env.get("android_sdk")
+    android_template_ok = bool(official.get("android") or tpls.get("android"))
+    android_template_detail = (
+        "定制"
+        if tpls.get("android")
+        else ("官方" if official.get("android") else "缺失")
+    )
     table.add_row(
         "Android / JDK / NDK",
         badge(
             bool(
                 env["jdk"]
+                and android_sdk
                 and env["ndk_dir"]
-                and official.get("android")
+                and android_template_ok
                 and rust_target is True
             ),
-            warn=bool(env["jdk"] or env["ndk_dir"]),
+            warn=bool(env["jdk"] or android_sdk or env["ndk_dir"]),
         ),
+        f"SDK={'OK' if android_sdk else '缺失'} | "
         f"JDK={'OK' if env['jdk'] else '缺失'} | "
         f"NDK={rich_escape(str(env['ndk_rev'] or ('OK' if env['ndk_dir'] else '缺失')))} | "
-        f"官方模板={'OK' if official.get('android') else '缺失'} | "
+        f"模板={android_template_detail} | "
         f"Rust目标={'OK' if rust_target is True else '缺失' if rust_target is False else '未知'}",
     )
     release_keystore = env.get("android_release_keystore")
@@ -1203,16 +1246,15 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         f"release={'OK' if release_keystore else '未发现（--release 手动指定）'}"
         + (f" ({rich_escape(rel(release_keystore))})" if release_keystore else ""),
     )
-    tpls = env["templates"]
     github = env.get("github") or {}
     tpl_desc = (
-        f"Win={'OK' if tpls['windows'] else '官方'} | "
-        f"Android={'OK' if tpls['android'] else '官方'} | "
-        f"iOS={'OK(本地缓存)' if tpls['ios'] else 'Actions 构建'}"
+        f"Win={'OK' if tpls.get('windows') else '官方回退'} | "
+        f"Android={'OK' if tpls.get('android') else '官方回退'} | "
+        f"iOS={'OK(本地缓存)' if tpls.get('ios') else 'Actions 构建'}"
     )
     table.add_row(
         "定制 Aggressive 模板",
-        badge(bool(tpls["windows"] and tpls["android"]), warn=True),
+        badge(bool(tpls.get("windows") and tpls.get("android")), warn=True),
         tpl_desc,
     )
     auth_sources = github.get("auth") or []
@@ -1705,14 +1747,26 @@ def preflight(
 
         if godot:
             templates = inspect_export_templates(godot)
-            if "godot" in profile_names and not templates.get("windows"):
-                warnings.append(
-                    "未探测到官方 Godot Windows 导出模板（export_templates）；Godot 导出可能失败。"
-                )
-            if "android" in profile_names and not templates.get("android"):
-                warnings.append(
-                    "未探测到官方 Godot Android 导出模板（export_templates）；Android 导出可能失败。"
-                )
+            custom_windows = find_custom_template("windows")
+            custom_android = find_custom_template("android")
+            if "godot" in profile_names:
+                if custom_windows:
+                    print(f"Windows 模板: 定制 aggressive ({rel(custom_windows)})")
+                elif templates.get("windows"):
+                    print("Windows 模板: 官方回退")
+                else:
+                    warnings.append(
+                        "未探测到官方或定制 Godot Windows 导出模板；Godot 导出可能失败。"
+                    )
+            if "android" in profile_names:
+                if custom_android:
+                    print(f"Android 模板: 定制 aggressive ({rel(custom_android)})")
+                elif templates.get("android"):
+                    print("Android 模板: 官方回退")
+                else:
+                    warnings.append(
+                        "未探测到官方或定制 Godot Android 导出模板；Android 导出可能失败。"
+                    )
 
     if "godot" in profile_names:
         makensis = find_makensis()
@@ -1732,6 +1786,14 @@ def preflight(
             print(f"NDK: {ndk_dir} ({ndk_rev or 'unknown'})")
         elif not opts.skip_build:
             warnings.append("未探测到 Android NDK；非 --skip-build 需要 ANDROID_NDK_HOME。")
+        sdk_dir = find_android_sdk()
+        if sdk_dir:
+            print(f"Android SDK: {sdk_dir}")
+        else:
+            warnings.append(
+                "未探测到 Android SDK（platform-tools/build-tools）；"
+                "请设置 ANDROID_HOME/ANDROID_SDK_ROOT 或在 Godot 中配置 Android SDK。"
+            )
         rust_target = rust_target_installed("aarch64-linux-android")
         if rust_target is True:
             print("Rust 目标: aarch64-linux-android [OK]")
