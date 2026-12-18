@@ -180,7 +180,7 @@ PROFILES: dict[str, Profile] = {
         "android",
         "Android arm64 统一无损媒体版",
         "完整 VP8L + JPG 元数据剥离 + WOLFDLT1 Modes 1-3 有界差分：Godot Android 导出，"
-        "默认 debug 签名并隔离到 android-debug",
+        "默认 release 签名并输出到 dist/android",
         "tools/package-android.sh",
         needs_data=True,
         native_dry_run=True,
@@ -978,6 +978,49 @@ def find_android_release_keystore() -> Path | None:
     return candidates[0]
 
 
+def load_android_release_signing() -> dict[str, str] | None:
+    env_path = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
+    env_user = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_USER", "").strip()
+    env_pass = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD", "")
+    if env_path and env_user and env_pass:
+        candidate = user_path(env_path)
+        if candidate.is_file():
+            return {
+                "path": str(candidate),
+                "user": env_user,
+                "password": env_pass,
+                "source": "env",
+            }
+    keystore = find_android_release_keystore()
+    if keystore is None:
+        return None
+    meta_path = keystore.parent / "release-keystore.txt"
+    if not meta_path.is_file():
+        return None
+    parsed: dict[str, str] = {}
+    try:
+        for line in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if key in {"alias", "password"} and value:
+                parsed[key] = value
+    except OSError:
+        return None
+    alias = env_user or parsed.get("alias", "")
+    password = env_pass or parsed.get("password", "")
+    if not alias or not password:
+        return None
+    return {
+        "path": str(keystore),
+        "user": alias,
+        "password": password,
+        "source": rel(meta_path),
+    }
+
+
 def rel(path: Path) -> str:
     try:
         return str(path.relative_to(REPO_ROOT))
@@ -1597,13 +1640,13 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         delta_source = find_delta_source(version)
         if delta_source is not None:
             args.extend(["--delta-src", shell_path(delta_source)])
-        debug_out = f"work/out/dist/android-debug/{version}"
+        release_out = f"work/out/dist/android/{version}"
         template = find_custom_template("android")
         if template is not None:
             args.extend(["--template", shell_path(template)])
         if opts.no_clean_text:
             args.append("--no-clean-text")
-        args.extend(["--debug", "--out-dir", debug_out])
+        args.extend(["--release", "--out-dir", release_out])
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -1772,6 +1815,21 @@ def preflight(
                 "未安装 Rust 目标 aarch64-linux-android；非 --skip-build 需要执行 "
                 "rustup target add aarch64-linux-android。"
             )
+        signing = load_android_release_signing()
+        if signing is not None:
+            print(
+                f"Android 签名: release ({rel(Path(signing['path']))}, alias={signing['user']})"
+            )
+        else:
+            msg = (
+                "未找到完整的 Android release 签名材料；需要 "
+                "work/out/android/private/*.keystore + release-keystore.txt，"
+                "或设置 GODOT_ANDROID_KEYSTORE_RELEASE_PATH/_USER/_PASSWORD。"
+            )
+            if for_dry_run:
+                warnings.append(msg)
+            else:
+                errors.append(msg)
 
     def check_injection_data(
         data: Path, label: str, *, godot_will_build: bool
@@ -2029,6 +2087,12 @@ def run_command(command: Command, session: str) -> int:
     ndk_dir, _ = find_android_ndk()
     if ndk_dir:
         env.setdefault("ANDROID_NDK_HOME", str(ndk_dir))
+    if command.profile == "android":
+        signing = load_android_release_signing()
+        if signing is not None:
+            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", signing["path"])
+            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_USER", signing["user"])
+            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD", signing["password"])
 
     popen_kwargs: dict[str, Any] = {}
     if platform.system() != "Windows":
@@ -2255,14 +2319,14 @@ def archive_specs(profile_name: str, version: str) -> list[Artifact]:
             ]
         )
     elif profile_name == "android":
-        folders = ["android-debug", "android"]
+        folders = ["android", "android-debug"]
         apk_name = f"ImoutoLife-{version}-android-arm64.apk"
         present = [
             folder
             for folder in folders
             if (dist / folder / version / apk_name).is_file()
         ]
-        for folder in present or [folders[1]]:
+        for folder in present or [folders[0]]:
             base = dist / folder / version
             specs.extend(
                 [
@@ -2481,7 +2545,7 @@ def run_release_audit_for_profiles(
             audit_jobs.append(("windows-archive", args))
 
     if "android" in profile_names:
-        for folder in ("android-debug", "android"):
+        for folder in ("android", "android-debug"):
             and_dir = dist / folder / version
             if and_dir.is_dir():
                 audit_jobs.append(
@@ -2806,7 +2870,7 @@ def _print_advanced_menu(ui: UI) -> None:
         ("1", "cli           诊断 CLI 包（不含 Data）", "cyan"),
         ("2", "playable      Windows 可双击完整包（含 Data）", "cyan"),
         ("3", "godot         Godot Windows 统一无损媒体版", "green"),
-        ("4", "android       Android arm64 统一无损媒体版（debug）", "green"),
+        ("4", "android       Android arm64 统一无损媒体版（release）", "green"),
         ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入", "green"),
         ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data", "cyan"),
         ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),

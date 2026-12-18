@@ -272,6 +272,16 @@ class PackageTuiTests(unittest.TestCase):
                 "find_android_ndk",
                 return_value=(Path("ndk"), "30"),
             ),
+            mock.patch.object(
+                package_tui,
+                "load_android_release_signing",
+                return_value={
+                    "path": str(self.root / "work/out/android/private/release.keystore"),
+                    "user": "imoutolife",
+                    "password": "dummy-password",
+                    "source": "test",
+                },
+            ),
             mock.patch.object(package_tui, "rust_target_installed", return_value=True),
             mock.patch.object(
                 package_tui,
@@ -306,6 +316,9 @@ class PackageTuiTests(unittest.TestCase):
         self.assertIn("android", by_profile)
         self.assertNotIn("--delta-src", by_profile["godot"])
         self.assertIn("--delta-src", by_profile["android"])
+        self.assertIn("--release", by_profile["android"])
+        self.assertNotIn("--debug", by_profile["android"])
+        self.assertIn(f"work/out/dist/android/{ver}", by_profile["android"])
         self.assertTrue(any("ios_actions.py" in arg for arg in by_profile["ios-actions"]))
         self.assertIn("--run-id", by_profile["ios-actions"])
         self.assertEqual(
@@ -694,6 +707,52 @@ class PackageTuiTests(unittest.TestCase):
             ),
         ):
             self.assertEqual(package_tui.find_android_release_keystore(), explicit)
+
+    def test_load_android_release_signing_reads_meta_and_prefers_env(self) -> None:
+        private = self.root / "android/private"
+        private.mkdir(parents=True)
+        ks = private / "release.keystore"
+        ks.write_bytes(b"keystore")
+        (private / "release-keystore.txt").write_text(
+            "alias=imoutolife\npassword=file-secret\n",
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(package_tui, "WORK_OUT", self.root),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            for key in (
+                "GODOT_ANDROID_KEYSTORE_RELEASE_PATH",
+                "GODOT_ANDROID_KEYSTORE_RELEASE_USER",
+                "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD",
+            ):
+                os.environ.pop(key, None)
+            loaded = package_tui.load_android_release_signing()
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["path"], str(ks))
+            self.assertEqual(loaded["user"], "imoutolife")
+            self.assertEqual(loaded["password"], "file-secret")
+
+        explicit = self.root / "explicit.jks"
+        explicit.write_bytes(b"keystore")
+        with (
+            mock.patch.object(package_tui, "WORK_OUT", self.root),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GODOT_ANDROID_KEYSTORE_RELEASE_PATH": str(explicit),
+                    "GODOT_ANDROID_KEYSTORE_RELEASE_USER": "env-alias",
+                    "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD": "env-secret",
+                },
+            ),
+        ):
+            loaded = package_tui.load_android_release_signing()
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["path"], str(explicit))
+            self.assertEqual(loaded["user"], "env-alias")
+            self.assertEqual(loaded["password"], "env-secret")
 
     def test_media_stage_command_uses_verify_only_when_v2_ready(self) -> None:
         ver = "9.9.6-test"
