@@ -3756,3 +3756,36 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   `exec bash "$0" --version $'1.0\ncalc'`，避免 Linux 下打包脚本 0644 权限触发 `Permission denied`，
   同时保留 Windows 下对换行参数的稳定传递。验证：Python `tools` 25/25、`tools/package` 27/27 通过。
   未创建 tag / Release 或上传发布资产。
+
+* **2026-12-18 三端发布工具链与 iOS Actions 改造（未发版）**：检查并补齐 Windows / Android / iOS
+  三端发布工具与环境反馈，将 TUI `ios` 从本机 macOS 编译改为 **GitHub Actions 构建 aggressive iOS
+  定制模板 + engine-only IPA，再在本地注入 Data 生成 full IPA**：
+  - **`tools/package_tui.py`**：`PROFILES["ios"]` 去掉 `macos_only`，`build_commands("ios")` 依次生成
+    `tools/package/ios_actions.py --version V ... --engine-out work/out/ios-actions/ImoutoLife-V-ios-arm64-unsigned-engine.ipa
+    --template-dir work/out/godot-template/out/4.7.2-aggressive/ios` 与 `bash tools/inject-ios-data.sh
+    <engine-ipa> <Data> --out work/out/dist/ios/V/ImoutoLife-V-ios-arm64-unsigned.ipa [--font ...]`；
+    `all` 宏纳入 iOS 且顺序为 `cli → playable → godot → android → ios`，`ios` 注入阶段动态复用同轮
+    `godot` 生成的 packaged Data；新增 `--ios-ref`/`--ios-run-id`、`ios-inject` 的 `--skip-build` 透传、
+    默认字体 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 自动探测、`media.pak` 自动回退、注入完成后写入
+    `SHA256SUMS.txt`；环境仪表盘新增官方导出模板、Rust `aarch64-linux-android` 目标、GitHub Actions
+    就绪度、iOS 字体与 Android debug/release keystore 存在性（不读取口令），并拆分
+    Windows/NSIS 与 Android/JDK/NDK 状态行。
+  - **`tools/package/ios_actions.py`（新增）**：仅用 Python 标准库触发/轮询
+    `.github/workflows/ios-unsigned.yml`（`version`/`request_id`），凭据按 `GH_TOKEN` → `GITHUB_TOKEN` →
+    `work/out/github_token.txt` → `gh auth token` → `git credential fill` 尝试，优先 `git-credential`
+    等只读认证结果不打印密钥；校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC、模板必需文件并拒绝含
+    `Data` 的 IPA；跨域重定向剥离 `Authorization`，安全解压（拒绝 `..`/绝对路径/盘符/反斜杠/符号链接/
+    重复条目）并清理临时目录；下载 engine-only IPA 与 `ios.zip` 模板缓存，支持 `--run-id` 复用与
+    `--dry-run`（不联网、不写产物）。
+  - **`.github/workflows/ios-unsigned.yml`**：`workflow_dispatch` 新增 `version`、`request_id` inputs 与
+    `run-name`（含 `inputs.request_id`），安装 Python 3.11、校验版本并透传 `--version` 给
+    `tools/package-ios.sh`；artifact 名称与 helper/工作流契约由测试锁定。
+  - **文档**：更新 `docs/release/PACKAGE_TUI.md`、`IOS_PRIVATE_BUILD.md`、`README.md`、`PACKAGING.md`、
+    `tools/README.md` 与 `CHANGELOG.md`，明确 `tools/package-ios.sh` 仅在 Actions macOS runner 或维护者
+    本地诊断时使用。
+  - **验证**：`py_compile` 通过；Python `tools` **30/30**、`tools/package` **44/44**（新增
+    `tools/package/test_ios_actions.py` 17 项与 TUI iOS/宏/环境回归）；全部 `tools/**/*.sh` `bash -n` 通过；
+    `ios-unsigned.yml` YAML 解析通过；`release_audit.py --repo-scan` `leaks=0`；`package_tui.py --list`
+    显示三端工具齐全；`--profile ios --dry-run --force` 与 `--profile all --dry-run --force` exit 0 且不联网；
+    只读 GitHub API 认证解析成功（`GITHUB_AUTH_OK source=git-credential`，未触发真实 Actions run）。
+    未创建 tag / Release 或上传发布资产。

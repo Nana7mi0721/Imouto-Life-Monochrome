@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -115,6 +116,10 @@ class PackageTuiTests(unittest.TestCase):
         (data_root / "BasicData").mkdir(parents=True)
         (self.root / "tools/package").mkdir(parents=True)
         (self.root / "tools/package/text_cleanup_map.toml").write_text("", encoding="utf-8")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        (self.root / ".github/workflows/ios-unsigned.yml").write_text(
+            "name: test\n", encoding="utf-8"
+        )
 
         opts = package_tui.Options(
             version=ver,
@@ -132,6 +137,15 @@ class PackageTuiTests(unittest.TestCase):
                     json.dumps({"schema": package_tui.DELTA_REPORT_SCHEMA}),
                     encoding="utf-8",
                 )
+                packaged = self.root / "work/out/dist/godot" / ver / "Data"
+                (packaged / "BasicData").mkdir(parents=True, exist_ok=True)
+                (packaged / "media.pak").write_bytes(b"PAK")
+                (packaged / "Save").mkdir(parents=True, exist_ok=True)
+                (packaged / "Save" / "System.sav").write_bytes(b"System")
+            if cmd.profile == "ios-inject":
+                output = package_tui.expected_ios_output(opts, "ios")
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"full-ios-ipa")
             return 0
 
         with (
@@ -141,16 +155,197 @@ class PackageTuiTests(unittest.TestCase):
             mock.patch.object(package_tui, "find_bash", return_value="bash"),
             mock.patch.object(package_tui, "find_godot", return_value="godot"),
             mock.patch.object(package_tui, "pillow_version", return_value="12.2.0"),
+            mock.patch.object(package_tui, "print_environment"),
+            mock.patch.object(
+                package_tui,
+                "inspect_github_env",
+                return_value={
+                    "repo": "org/repo",
+                    "error": "",
+                    "auth": ["GITHUB_TOKEN"],
+                    "workflow": True,
+                },
+            ),
+            mock.patch.object(package_tui, "find_makensis", return_value="makensis"),
+            mock.patch.object(package_tui, "find_jdk", return_value=Path("jdk")),
+            mock.patch.object(
+                package_tui,
+                "find_android_ndk",
+                return_value=(Path("ndk"), "30"),
+            ),
+            mock.patch.object(package_tui, "rust_target_installed", return_value=True),
+            mock.patch.object(
+                package_tui,
+                "inspect_export_templates",
+                return_value={
+                    "dir": "templates",
+                    "key": "4.7.2.stable",
+                    "windows": True,
+                    "android": True,
+                    "ios": True,
+                },
+            ),
             mock.patch.object(package_tui, "run_command", side_effect=fake_run),
         ):
             rc = package_tui.run_profile("all", opts)
 
         self.assertEqual(rc, 0)
+        self.assertEqual(
+            [cmd.profile for cmd in recorded],
+            ["cli", "playable", "godot", "android", "ios-actions", "ios-inject"],
+        )
         by_profile = {cmd.profile: cmd.argv for cmd in recorded}
         self.assertIn("godot", by_profile)
         self.assertIn("android", by_profile)
         self.assertNotIn("--delta-src", by_profile["godot"])
         self.assertIn("--delta-src", by_profile["android"])
+        self.assertTrue(any("ios_actions.py" in arg for arg in by_profile["ios-actions"]))
+        packaged_data = self.root / "work/out/dist/godot" / ver / "Data"
+        self.assertIn(package_tui.shell_path(packaged_data), by_profile["ios-inject"])
+        sums = self.root / "work/out/dist/ios" / ver / "SHA256SUMS.txt"
+        self.assertTrue(sums.is_file())
+        self.assertIn(
+            hashlib.sha256(b"full-ios-ipa").hexdigest(),
+            sums.read_text(encoding="utf-8"),
+        )
+
+    def test_ios_profile_commands_use_actions_then_local_inject(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"PAK")
+        (data / "Save").mkdir()
+        (data / "Save" / "System.sav").write_bytes(b"System")
+        opts = package_tui.Options(
+            version="0.1.4",
+            data_root=str(data),
+            dry_run=True,
+            ios_ref="release",
+        )
+        commands = package_tui.build_commands("ios", opts, "bash")
+        assert commands is not None
+        self.assertEqual([cmd.profile for cmd in commands], ["ios-actions", "ios-inject"])
+        actions, inject = commands
+        self.assertTrue(actions.native_dry_run)
+        self.assertTrue(any("ios_actions.py" in arg for arg in actions.argv))
+        self.assertIn("--dry-run", actions.argv)
+        self.assertIn("--ref", actions.argv)
+        self.assertIn("release", actions.argv)
+        self.assertNotIn("--run-id", actions.argv)
+        self.assertFalse(inject.native_dry_run)
+        self.assertTrue(any("inject-ios-data.sh" in arg for arg in inject.argv))
+        self.assertIn("--out", inject.argv)
+        expected_out = package_tui.shell_path(
+            package_tui.REPO_ROOT
+            / "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa"
+        )
+        self.assertIn(expected_out, inject.argv)
+
+        with_run_id = package_tui.Options(
+            version="0.1.4",
+            data_root=str(data),
+            dry_run=True,
+            ios_run_id="12345",
+        )
+        commands2 = package_tui.build_commands("ios", with_run_id, "bash")
+        assert commands2 is not None
+        self.assertIn("--run-id", commands2[0].argv)
+        self.assertIn("12345", commands2[0].argv)
+
+    def test_discover_ios_engine_ipas_skips_full_ipa(self) -> None:
+        actions_dir = self.root / "ios-actions"
+        actions_dir.mkdir(parents=True)
+        engine = actions_dir / "engine.ipa"
+        with zipfile.ZipFile(engine, "w") as archive:
+            archive.writestr("Payload/Test.app/Info.plist", b"plist")
+        full = self.root / "dist/ios/0.1.4/full.ipa"
+        full.parent.mkdir(parents=True)
+        with zipfile.ZipFile(full, "w") as archive:
+            archive.writestr("Payload/Test.app/Info.plist", b"plist")
+            archive.writestr("Payload/Test.app/Data/BasicData/x", b"data")
+        other_engine = full.parent / "other-engine.ipa"
+        with zipfile.ZipFile(other_engine, "w") as archive:
+            archive.writestr("Payload/Test.app/Info.plist", b"plist")
+
+        with mock.patch.object(package_tui, "WORK_OUT", self.root):
+            found = package_tui.discover_ios_engine_ipas("0.1.4")
+        names = {path.name for path in found}
+        self.assertEqual(names, {"engine.ipa", "other-engine.ipa"})
+        self.assertNotIn("full.ipa", names)
+
+    def test_preflight_ios_requires_actions_readiness_not_macos(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"PAK")
+        (data / "Save").mkdir()
+        (data / "Save" / "System.sav").write_bytes(b"System")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        (self.root / ".github/workflows/ios-unsigned.yml").write_text(
+            "name: test\n", encoding="utf-8"
+        )
+        (self.root / "tools/package").mkdir(parents=True)
+        (self.root / "tools/package/text_cleanup_map.toml").write_text(
+            "", encoding="utf-8"
+        )
+        opts = package_tui.Options(version="0.1.4", data_root=str(data))
+        healthy = {
+            "repo": "org/repo",
+            "error": "",
+            "auth": ["GITHUB_TOKEN"],
+            "workflow": True,
+        }
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui.platform, "system", return_value="Windows"),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "inspect_github_env", return_value=healthy),
+            mock.patch.object(package_tui, "find_ios_font", return_value=Path("font.otf")),
+        ):
+            errors, warnings = package_tui.preflight(["ios"], opts, for_dry_run=False)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+        broken = {
+            "repo": "",
+            "error": "no remote",
+            "auth": [],
+            "workflow": False,
+        }
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "inspect_github_env", return_value=broken),
+            mock.patch.object(package_tui, "find_ios_font", return_value=Path("font.otf")),
+        ):
+            errors, _ = package_tui.preflight(["ios"], opts, for_dry_run=False)
+        self.assertTrue(any("GitHub" in message for message in errors))
+
+    def test_all_macro_includes_ios_last(self) -> None:
+        self.assertEqual(
+            package_tui.expand_profile("all"),
+            ["cli", "playable", "godot", "android", "ios"],
+        )
+
+    def test_find_android_release_keystore_detects_private_dir_and_env(self) -> None:
+        private = self.root / "android/private"
+        private.mkdir(parents=True)
+        auto = private / "release.keystore"
+        auto.write_bytes(b"keystore")
+        with (
+            mock.patch.object(package_tui, "WORK_OUT", self.root),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", None)
+            self.assertEqual(package_tui.find_android_release_keystore(), auto)
+
+        explicit = self.root / "explicit.jks"
+        explicit.write_bytes(b"keystore")
+        with (
+            mock.patch.object(package_tui, "WORK_OUT", self.root),
+            mock.patch.dict(
+                os.environ, {"GODOT_ANDROID_KEYSTORE_RELEASE_PATH": str(explicit)}
+            ),
+        ):
+            self.assertEqual(package_tui.find_android_release_keystore(), explicit)
 
     def test_media_stage_command_uses_verify_only_when_v2_ready(self) -> None:
         ver = "9.9.6-test"
@@ -269,6 +464,23 @@ class PackageTuiTests(unittest.TestCase):
                 "ndk_dir": "ndk",
                 "ndk_rev": "30",
                 "templates": {"windows": None, "android": None, "ios": None},
+                "export_templates": {
+                    "dir": None,
+                    "key": "",
+                    "windows": False,
+                    "android": False,
+                    "ios": False,
+                },
+                "rust_android_target": True,
+                "debug_keystore": False,
+                "android_release_keystore": None,
+                "github": {
+                    "repo": "org/repo",
+                    "error": "",
+                    "auth": ["GITHUB_TOKEN"],
+                    "workflow": True,
+                },
+                "ios_font": None,
                 "data_path": self.root,
                 "data_ok": True,
                 "retail_save_ok": True,

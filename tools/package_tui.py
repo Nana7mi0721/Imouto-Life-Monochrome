@@ -36,6 +36,12 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+_PACKAGE_DIR = Path(__file__).resolve().parent / "package"
+if str(_PACKAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(_PACKAGE_DIR))
+
+import ios_actions  # noqa: E402
+
 
 if sys.version_info < (3, 9):
     print("error: Python 3.9 or newer is required for tools/package_tui.py")
@@ -178,10 +184,11 @@ PROFILES: dict[str, Profile] = {
     ),
     "ios": Profile(
         "ios",
-        "iOS unsigned 引擎壳",
-        "仅 macOS/Xcode；生成 engine-only IPA，随后用 ios-inject 注入 Data",
-        "tools/package-ios.sh --unsigned",
-        macos_only=True,
+        "iOS GitHub Actions + 本地注入完整包",
+        "GitHub Actions 用 aggressive iOS 定制模板构建 engine-only IPA；"
+        "下载后在本地注入 Data 生成 full IPA（无需本机 Xcode）",
+        "tools/package/ios_actions.py + tools/inject-ios-data.sh",
+        needs_data=True,
     ),
     "ios-inject": Profile(
         "ios-inject",
@@ -207,6 +214,7 @@ MACROS: dict[str, tuple[str, ...]] = {
         "playable",
         "godot",
         "android",
+        "ios",
     ),
 }
 
@@ -225,6 +233,8 @@ class Options:
     ios_ipa: str = ""
     ios_out: str = ""
     ios_font: str = ""
+    ios_ref: str = ""
+    ios_run_id: str = ""
     no_clean_text: bool = False
 
 
@@ -606,6 +616,90 @@ def find_godot() -> str | None:
     return None
 
 
+def inspect_export_templates(godot: str | None) -> dict[str, Any]:
+    key = ""
+    if godot:
+        try:
+            proc = subprocess.run(
+                [godot, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                first = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
+                line = first[0].strip() if first else ""
+                match = re.match(
+                    r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.(stable|beta[0-9]+|rc[0-9]+)",
+                    line,
+                )
+                if match:
+                    key = f"{match.group(1)}.{match.group(2)}"
+        except (OSError, subprocess.TimeoutExpired):
+            key = ""
+    roots: list[Path] = []
+    raw_root = os.environ.get("GODOT_EXPORT_TEMPLATES", "").strip()
+    if raw_root:
+        roots.append(Path(raw_root))
+    if platform.system() == "Windows":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData/Roaming")
+        roots.append(Path(appdata) / "Godot" / "export_templates")
+    elif platform.system() == "Darwin":
+        roots.append(
+            Path.home() / "Library" / "Application Support" / "Godot" / "export_templates"
+        )
+    else:
+        roots.append(Path.home() / ".local" / "share" / "godot" / "export_templates")
+    for root in roots:
+        if not key:
+            continue
+        directory = root / key
+        if directory.is_dir():
+            return {
+                "dir": str(directory),
+                "key": key,
+                "windows": all(
+                    (directory / name).is_file()
+                    for name in (
+                        "windows_release_x86_64.exe",
+                        "windows_debug_x86_64.exe",
+                    )
+                ),
+                "android": all(
+                    (directory / name).is_file()
+                    for name in ("android_debug.apk", "android_release.apk")
+                ),
+                "ios": (directory / "ios.zip").is_file(),
+            }
+    return {
+        "dir": None,
+        "key": key,
+        "windows": False,
+        "android": False,
+        "ios": False,
+    }
+
+
+def rust_target_installed(target: str) -> bool | None:
+    rustc = shutil.which("rustc")
+    if not rustc:
+        return None
+    try:
+        sysroot = subprocess.check_output(
+            [rustc, "--print", "sysroot"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (Path(sysroot) / "lib" / "rustlib" / target / "lib").is_dir()
+
+
 def find_media_raw() -> Path | None:
     for name in ("media-raw.exe", "media-raw"):
         cand = REPO_ROOT / "target/debug" / name
@@ -718,6 +812,8 @@ def discover_ios_engine_ipas(version: str) -> list[Path]:
                 name_low = item.name.lower()
                 if name_low.endswith("-full.ipa"):
                     continue
+                if ios_actions.is_full_ipa(item):
+                    continue
                 resolved = item.resolve()
                 if resolved not in seen:
                     seen.add(resolved)
@@ -732,6 +828,25 @@ def discover_ios_engine_ipas(version: str) -> list[Path]:
         )
     )
     return candidates
+
+
+def inspect_github_env() -> dict[str, Any]:
+    repo = ""
+    error = ""
+    try:
+        repo = ios_actions.parse_repo_slug()
+    except ios_actions.IosActionsError as exc:
+        error = str(exc)
+    try:
+        auth_sources = ios_actions.available_auth_sources()
+    except Exception:
+        auth_sources = []
+    return {
+        "repo": repo,
+        "error": error,
+        "auth": auth_sources,
+        "workflow": (REPO_ROOT / ".github/workflows/ios-unsigned.yml").is_file(),
+    }
 
 
 def inspect_git_info() -> dict[str, Any]:
@@ -781,6 +896,46 @@ def data_root_ok(raw: str) -> bool:
     return (resolve_data_root(raw) / "BasicData").is_dir()
 
 
+def injection_data_root(opts: Options) -> Path:
+    data = resolve_data_root(opts.data_root)
+    if (data / "media.pak").is_file():
+        return data
+    packaged = packaged_data_root(opts.version)
+    if packaged is not None:
+        return packaged
+    return data
+
+
+def find_ios_font(opts: Options) -> Path | None:
+    if opts.ios_font:
+        candidate = user_path(opts.ios_font)
+        return candidate if candidate.is_file() else None
+    default = WORK_OUT / "ios-fonts" / "NotoSansCJKsc-Bold.otf"
+    if default.is_file():
+        return default
+    return None
+
+
+def find_android_release_keystore() -> Path | None:
+    raw = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
+    if raw:
+        candidate = user_path(raw)
+        if candidate.is_file():
+            return candidate
+    private = WORK_OUT / "android" / "private"
+    if not private.is_dir():
+        return None
+    candidates = [
+        path
+        for path in private.iterdir()
+        if path.is_file() and path.suffix.lower() in {".keystore", ".jks"}
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
 def rel(path: Path) -> str:
     try:
         return str(path.relative_to(REPO_ROOT))
@@ -802,15 +957,19 @@ def collect_environment(opts: Options) -> dict[str, Any]:
     delta = inspect_delta_status(opts.version)
     pak = inspect_media_pak_status(opts.version, delta)
     ndk_dir, ndk_rev = find_android_ndk()
+    godot = find_godot()
     return {
         "git": inspect_git_info(),
         "bash": find_bash(),
-        "godot": find_godot(),
+        "godot": godot,
         "makensis": find_makensis(),
         "jdk": find_jdk(),
         "ndk_dir": ndk_dir,
         "ndk_rev": ndk_rev,
+        "export_templates": inspect_export_templates(godot),
+        "rust_android_target": rust_target_installed("aarch64-linux-android"),
         "debug_keystore": (WORK_OUT / "android/debug.keystore").is_file(),
+        "android_release_keystore": find_android_release_keystore(),
         "pillow": pillow_version(),
         "data_path": resolve_data_root(opts.data_root),
         "data_ok": data_root_ok(opts.data_root),
@@ -824,7 +983,9 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "media_pack": find_media_pack(),
         "delta": delta,
         "pak": pak,
+        "github": inspect_github_env(),
         "ios_ipas": discover_ios_engine_ipas(opts.version),
+        "ios_font": find_ios_font(opts),
     }
 
 
@@ -851,6 +1012,14 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     env = env_info or collect_environment(opts)
     delta = env["delta"]
     pak = env["pak"]
+    templates = env.get("export_templates") or {}
+    github = env.get("github") or {}
+    auth_sources = github.get("auth") or []
+    github_text = (
+        f"{github.get('repo') or github.get('error') or '未解析'} | "
+        f"凭据候选={','.join(auth_sources) if auth_sources else '无'} | "
+        f"workflow={'OK' if github.get('workflow') else '缺失'}"
+    )
     print(f"仓库      : {REPO_ROOT}")
     print(f"版本      : {opts.version}")
     print(f"主机      : {platform.system()} {platform.machine()}")
@@ -859,12 +1028,40 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     print(f"Bash      : {env['bash'] or '未找到（Windows 需 Git Bash）'}")
     print(f"Godot     : {env['godot'] or '未找到（Godot/Android 打包需要）'}")
     print(f"NSIS      : {env['makensis'] or '未找到（生成安装包需要）'}")
+    print(
+        "导出模板  : "
+        f"Windows={'OK' if templates.get('windows') else '缺失'} | "
+        f"Android={'OK' if templates.get('android') else '缺失'} | "
+        f"iOS={'OK' if templates.get('ios') else '缺失'}"
+        + (f" ({templates.get('dir')})" if templates.get("dir") else "")
+    )
     ndk_text = (
         f"{env['ndk_dir']} ({env['ndk_rev'] or 'unknown'})"
         if env["ndk_dir"]
         else "未检测到（Android 非 --skip-build 需要）"
     )
     print(f"Android   : JDK={env['jdk'] or '未找到'} | NDK={ndk_text}")
+    release_keystore = env.get("android_release_keystore")
+    print(
+        "Android 签名: debug keystore="
+        + ("OK" if env.get("debug_keystore") else "按需生成")
+        + " | release keystore="
+        + (str(release_keystore) if release_keystore else "未发现（--release 手动指定）")
+    )
+    print(
+        "Rust 目标 : aarch64-linux-android="
+        + (
+            "OK"
+            if env.get("rust_android_target") is True
+            else "未安装"
+            if env.get("rust_android_target") is False
+            else "未知（rustc 未找到）"
+        )
+    )
+    print(f"iOS 链路  : GitHub Actions + 本地注入 | {github_text}")
+    print(
+        f"iOS 字体  : {env.get('ios_font') or '未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf（可使用系统字体）'}"
+    )
     print(f"数据根    : {env['data_path']} [{'OK' if env['data_ok'] else '缺失 BasicData'}]")
     print(f"媒体 v2   : {_delta_summary_text(delta)}")
     if pak["godot_exists"]:
@@ -883,6 +1080,13 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
             f"| 数据根 {opts.data_root} [{'OK' if env['data_ok'] else '缺失'}]"
         )
         print(f" Godot: {env['godot'] or '未找到'}")
+        github = env.get("github") or {}
+        auth_text = ",".join(github.get("auth") or []) or "无"
+        print(
+            f" GitHub Actions: {github.get('repo') or github.get('error') or '未解析'}"
+            f" | 凭据={auth_text} | workflow={'OK' if github.get('workflow') else '缺失'}"
+        )
+        print(f" iOS: GitHub Actions 定制模板 + 本地注入（engine IPA {len(env.get('ios_ipas') or [])} 个）")
         print(f" 媒体 v2: {_delta_summary_text(env['delta'])}")
         print("=" * 72)
         return
@@ -923,22 +1127,64 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         badge(bool(env["bash"] and env["godot"]), warn=bool(env["bash"] or env["godot"])),
         f"Bash={rich_escape(str(env['bash'] or '缺失'))} | Godot={rich_escape(str(env['godot'] or '缺失'))}",
     )
+    official = env.get("export_templates") or {}
     table.add_row(
-        "NSIS & Android",
-        badge(bool(env["makensis"] and env["jdk"] and env["ndk_dir"]), warn=bool(env["makensis"] or env["jdk"])),
-        f"NSIS={rich_escape(str(env['makensis'] or '缺失'))} | JDK={'OK' if env['jdk'] else '缺失'} | "
-        f"NDK={rich_escape(str(env['ndk_rev'] or ('OK' if env['ndk_dir'] else '缺失')))}",
+        "Windows / NSIS",
+        badge(
+            bool(env["makensis"] and official.get("windows")),
+            warn=bool(env["makensis"] or official.get("windows")),
+        ),
+        f"NSIS={rich_escape(str(env['makensis'] or '缺失'))} | "
+        f"官方模板={'OK' if official.get('windows') else '缺失'}",
+    )
+    rust_target = env.get("rust_android_target")
+    table.add_row(
+        "Android / JDK / NDK",
+        badge(
+            bool(
+                env["jdk"]
+                and env["ndk_dir"]
+                and official.get("android")
+                and rust_target is True
+            ),
+            warn=bool(env["jdk"] or env["ndk_dir"]),
+        ),
+        f"JDK={'OK' if env['jdk'] else '缺失'} | "
+        f"NDK={rich_escape(str(env['ndk_rev'] or ('OK' if env['ndk_dir'] else '缺失')))} | "
+        f"官方模板={'OK' if official.get('android') else '缺失'} | "
+        f"Rust目标={'OK' if rust_target is True else '缺失' if rust_target is False else '未知'}",
+    )
+    release_keystore = env.get("android_release_keystore")
+    table.add_row(
+        "Android 签名",
+        badge(bool(env.get("debug_keystore") or release_keystore), warn=True),
+        f"debug={'OK' if env.get('debug_keystore') else '按需生成'} | "
+        f"release={'OK' if release_keystore else '未发现（--release 手动指定）'}"
+        + (f" ({rich_escape(rel(release_keystore))})" if release_keystore else ""),
     )
     tpls = env["templates"]
+    github = env.get("github") or {}
     tpl_desc = (
         f"Win={'OK' if tpls['windows'] else '官方'} | "
         f"Android={'OK' if tpls['android'] else '官方'} | "
-        f"iOS={'OK' if tpls['ios'] else '官方'}"
+        f"iOS={'OK(本地缓存)' if tpls['ios'] else 'Actions 构建'}"
     )
     table.add_row(
         "定制 Aggressive 模板",
         badge(bool(tpls["windows"] and tpls["android"]), warn=True),
         tpl_desc,
+    )
+    auth_sources = github.get("auth") or []
+    github_ok = bool(github.get("repo") and auth_sources and github.get("workflow"))
+    table.add_row(
+        "GitHub Actions (iOS)",
+        badge(
+            github_ok,
+            warn=bool(github.get("repo") or auth_sources or github.get("workflow")),
+        ),
+        f"repo={rich_escape(str(github.get('repo') or github.get('error') or '未解析'))} | "
+        f"凭据={rich_escape(','.join(auth_sources) if auth_sources else '无')} | "
+        f"workflow={'OK' if github.get('workflow') else '缺失'}",
     )
     table.add_row(
         "Data 与干净存档",
@@ -972,12 +1218,16 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         pak_detail,
     )
     ipas: list[Path] = env["ios_ipas"]
+    ios_font = env.get("ios_font")
     table.add_row(
-        "iOS 引擎壳 (.ipa)",
+        "iOS 引擎壳 / 字体",
         badge(bool(ipas), warn=True),
-        f"发现 {len(ipas)} 个（首选: {rich_escape(rel(ipas[0]))}）"
-        if ipas
-        else "本地未发现（可从 Actions 下载 engine-only IPA）",
+        (
+            f"发现 {len(ipas)} 个（首选: {rich_escape(rel(ipas[0]))}）"
+            if ipas
+            else "本地未发现（运行 ios 时从 Actions 下载）"
+        )
+        + f" | 字体={'OK' if ios_font else '系统字体'}",
     )
     ui.console.print(table)
 
@@ -1006,10 +1256,7 @@ def print_profile_table() -> None:
         print()
     print("宏与检查：")
     print("  windows-all   playable + godot")
-    on_macos = platform.system() == "Darwin"
-    all_items = "cli + Windows 全套 + Android"
-    if on_macos:
-        all_items += " + iOS 引擎壳"
+    all_items = "cli + Windows 全套 + Android + iOS (GitHub Actions + 本地注入)"
     print(f"  all           {all_items}")
     print("  verify        检查已存在产物的结构、大小、SHA-256 与 release_audit")
 
@@ -1022,10 +1269,7 @@ def profile_available(profile: Profile) -> tuple[bool, str]:
 
 def expand_profile(name: str) -> list[str]:
     if name in MACROS:
-        items = list(MACROS[name])
-        if name == "all" and platform.system() == "Darwin":
-            items.append("ios")
-        return items
+        return list(MACROS[name])
     if name == "verify":
         return []
     return [name]
@@ -1037,13 +1281,41 @@ def append_option(args: list[str], flag: str, value: str | None = None) -> None:
         args.append(value)
 
 
-def expected_ios_output(opts: Options) -> Path:
+def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path:
     if opts.ios_out:
         return user_path(opts.ios_out)
+    if profile_name == "ios":
+        return (
+            REPO_ROOT
+            / "work/out/dist/ios"
+            / opts.version
+            / f"ImoutoLife-{opts.version}-ios-arm64-unsigned.ipa"
+        )
     if not opts.ios_ipa:
         return REPO_ROOT / "work/out/dist/ios/ios-inject-output.ipa"
     path = user_path(opts.ios_ipa)
     return path.with_name(path.stem + "-full.ipa")
+
+
+def expected_ios_engine_ipa(opts: Options) -> Path:
+    return (
+        WORK_OUT
+        / "ios-actions"
+        / f"ImoutoLife-{opts.version}-ios-arm64-unsigned-engine.ipa"
+    )
+
+
+def write_ios_checksums(output: Path) -> Path:
+    sums = output.parent / "SHA256SUMS.txt"
+    temp = sums.with_name(f".{sums.name}.tmp-{os.getpid()}-{time.time_ns()}")
+    sums.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        temp.write_text(f"{hash_file(output)}  {output.name}\n", encoding="utf-8")
+        os.replace(temp, sums)
+    finally:
+        if temp.exists():
+            temp.unlink(missing_ok=True)
+    return sums
 
 
 def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command] | None:
@@ -1130,12 +1402,67 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
         return commands
 
+    if profile_name == "ios":
+        engine_out = expected_ios_engine_ipa(opts)
+        actions_args = [
+            sys.executable,
+            str(REPO_ROOT / "tools/package/ios_actions.py"),
+            "--version",
+            version,
+            "--engine-out",
+            str(engine_out),
+            "--template-dir",
+            str(WORK_OUT / "godot-template" / "out" / "4.7.2-aggressive" / "ios"),
+        ]
+        if opts.ios_ref:
+            actions_args.extend(["--ref", opts.ios_ref])
+        if opts.ios_run_id:
+            actions_args.extend(["--run-id", opts.ios_run_id])
+        if opts.dry_run:
+            actions_args.append("--dry-run")
+        commands.append(
+            Command(
+                "ios-actions",
+                "GitHub Actions 构建 iOS 定制模板 + engine-only IPA",
+                actions_args,
+                native_dry_run=bool(opts.dry_run),
+            )
+        )
+
+        inject_script = to_posix_path(REPO_ROOT / "tools/inject-ios-data.sh")
+        output = expected_ios_output(opts, "ios")
+        inject_args = [
+            bash,
+            inject_script,
+            shell_path(engine_out),
+            shell_path(injection_data_root(opts)),
+            "--out",
+            shell_path(output),
+        ]
+        font = find_ios_font(opts)
+        if font is not None:
+            inject_args.extend(["--font", shell_path(font)])
+        if opts.no_clean_text:
+            inject_args.append("--no-clean-text")
+        if opts.skip_build:
+            inject_args.append("--skip-build")
+        if opts.force:
+            inject_args.append("--force")
+        commands.append(
+            Command(
+                "ios-inject",
+                "本地注入 Data 生成完整 iOS IPA",
+                inject_args,
+                native_dry_run=False,
+            )
+        )
+        return commands
+
     script = {
         "cli": "tools/package.sh",
         "playable": "tools/package-playable.sh",
         "godot": "tools/package-godot.sh",
         "android": "tools/package-android.sh",
-        "ios": "tools/package-ios.sh",
         "ios-inject": "tools/inject-ios-data.sh",
     }[profile_name]
     script_path = to_posix_path(REPO_ROOT / script)
@@ -1217,14 +1544,6 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         commands.append(
             Command(profile_name, profile.title, args, native_dry_run=profile.native_dry_run)
         )
-    elif profile_name == "ios":
-        args = [bash, script_path, "--unsigned", *common()]
-        template = find_custom_template("ios")
-        if template is not None:
-            args.extend(["--template", shell_path(template)])
-        if opts.no_clean_text:
-            args.append("--no-clean-text")
-        commands.append(Command("ios", profile.title, args, native_dry_run=False))
     elif profile_name == "ios-inject":
         if not opts.ios_ipa:
             return None
@@ -1233,14 +1552,17 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             bash,
             script_path,
             shell_path(opts.ios_ipa),
-            data_root,
+            shell_path(injection_data_root(opts)),
             "--out",
             shell_path(output),
         ]
-        if opts.ios_font:
-            args.extend(["--font", shell_path(opts.ios_font)])
+        font = find_ios_font(opts)
+        if font is not None:
+            args.extend(["--font", shell_path(font)])
         if opts.no_clean_text:
             args.append("--no-clean-text")
+        if opts.skip_build:
+            args.append("--skip-build")
         if opts.force:
             args.append("--force")
         commands.append(Command("ios-inject", profile.title, args, native_dry_run=False))
@@ -1273,9 +1595,16 @@ def preflight(
         print(f"Bash: {bash}")
 
     profiles = [PROFILES[name] for name in profile_names if name in PROFILES]
-    needs_data = any(profile.needs_data for profile in profiles)
-    if needs_data:
-        data = resolve_data_root(opts.data_root)
+    needs_data_profiles = [profile for profile in profiles if profile.needs_data]
+    if needs_data_profiles:
+        only_injection = all(
+            profile.name in {"ios", "ios-inject"} for profile in needs_data_profiles
+        )
+        data = (
+            injection_data_root(opts)
+            if only_injection
+            else resolve_data_root(opts.data_root)
+        )
         if not (data / "BasicData").is_dir():
             errors.append(f"数据根缺少 BasicData: {data}")
         else:
@@ -1314,6 +1643,17 @@ def preflight(
         elif delta_status["state"] == "v2":
             print(f"媒体 v2 缓存: {_delta_summary_text(delta_status)}")
 
+        if godot:
+            templates = inspect_export_templates(godot)
+            if "godot" in profile_names and not templates.get("windows"):
+                warnings.append(
+                    "未探测到官方 Godot Windows 导出模板（export_templates）；Godot 导出可能失败。"
+                )
+            if "android" in profile_names and not templates.get("android"):
+                warnings.append(
+                    "未探测到官方 Godot Android 导出模板（export_templates）；Android 导出可能失败。"
+                )
+
     if "godot" in profile_names:
         makensis = find_makensis()
         if makensis:
@@ -1332,41 +1672,128 @@ def preflight(
             print(f"NDK: {ndk_dir} ({ndk_rev or 'unknown'})")
         elif not opts.skip_build:
             warnings.append("未探测到 Android NDK；非 --skip-build 需要 ANDROID_NDK_HOME。")
+        rust_target = rust_target_installed("aarch64-linux-android")
+        if rust_target is True:
+            print("Rust 目标: aarch64-linux-android [OK]")
+        elif rust_target is False and not opts.skip_build:
+            warnings.append(
+                "未安装 Rust 目标 aarch64-linux-android；非 --skip-build 需要执行 "
+                "rustup target add aarch64-linux-android。"
+            )
 
-    if "ios" in profile_names and platform.system() != "Darwin":
-        message = "iOS 引擎壳只能在 macOS 上构建；Windows 请用 ios-inject。"
-        if for_dry_run:
-            warnings.append(message)
+    def check_injection_data(
+        data: Path, label: str, *, godot_will_build: bool
+    ) -> None:
+        media = data / "media.pak"
+        if not media.is_file():
+            if godot_will_build:
+                print(
+                    f"{label}: Data/media.pak 将由前序 godot 步骤生成 "
+                    f"({rel(packaged_data_root(opts.version) or (WORK_OUT / 'dist/godot' / opts.version / 'Data'))})"
+                )
+            elif for_dry_run:
+                warnings.append(
+                    f"{label} 需要已打包的 Data/media.pak: {data}"
+                    "（可由 godot/android 生成，或用 --data-root 指定对应 Data）"
+                )
+            else:
+                errors.append(
+                    f"{label} 需要已打包的 Data/media.pak: {data}；请先构建 godot/android "
+                    "标准包，或用 --data-root 指定对应 Data。"
+                )
         else:
-            errors.append(message)
+            delta_status = inspect_delta_status(opts.version)
+            if (
+                delta_status["state"] == "v2"
+                and media.stat().st_mtime < float(delta_status["mtime"] or 0.0)
+            ):
+                warnings.append(
+                    f"{rel(media)} 早于当前 v2 delta 报告；建议先重跑 godot 刷新 media.pak。"
+                )
+            elif delta_status["state"] == "legacy":
+                warnings.append(
+                    f"当前仅发现旧版 Mode 1 delta 缓存，请确认 {rel(media)} 已由新版 v2 流程产出。"
+                )
+        if not (data / "Save/System.sav").is_file():
+            if godot_will_build:
+                warnings.append(
+                    f"{label}: 当前 Data 缺少 Save/System.sav，将使用前序 godot 步骤生成的 packaged Data。"
+                )
+            elif for_dry_run:
+                warnings.append(f"{label} 的 Data 缺少 Save/System.sav: {data}")
+            else:
+                errors.append(f"{label} 的 Data 缺少 Save/System.sav: {data}")
+
+    if "ios" in profile_names:
+        github = inspect_github_env()
+        workflow_path = REPO_ROOT / ".github/workflows/ios-unsigned.yml"
+        if not workflow_path.is_file():
+            errors.append(f"缺少 iOS Actions workflow: {workflow_path}")
+        if not github.get("repo"):
+            message = (
+                "未解析到 GitHub 仓库，无法触发 iOS Actions: "
+                f"{github.get('error') or '未知错误'}"
+            )
+            if for_dry_run:
+                warnings.append(message)
+            else:
+                errors.append(message)
+        elif not github.get("auth"):
+            message = (
+                "未找到 GitHub 凭据；请设置有 Actions 写权限的 GITHUB_TOKEN/GH_TOKEN、"
+                "配置 gh / Git Credential Manager，或写入 work/out/github_token.txt"
+            )
+            if for_dry_run:
+                warnings.append(message)
+            else:
+                errors.append(message)
+        else:
+            print(
+                f"GitHub Actions: {github['repo']} | "
+                f"凭据候选={','.join(github['auth'])} | workflow=OK"
+            )
+        if opts.ios_ref:
+            try:
+                print(f"iOS Actions ref: {ios_actions.resolve_ref(opts.ios_ref)}")
+            except ios_actions.IosActionsError as exc:
+                errors.append(f"--ios-ref 无效: {exc}")
+        if opts.ios_run_id:
+            raw_run_id = str(opts.ios_run_id).strip()
+            if not raw_run_id.isdigit() or int(raw_run_id) <= 0:
+                errors.append(f"--ios-run-id 必须是正整数: {opts.ios_run_id!r}")
+            else:
+                print(f"iOS Actions 复用 run: #{int(raw_run_id)}")
+                if opts.ios_ref:
+                    warnings.append("已指定 --ios-run-id，--ios-ref 不参与本次下载。")
+        check_injection_data(
+            injection_data_root(opts),
+            "ios",
+            godot_will_build="godot" in profile_names,
+        )
+        if opts.ios_font and not user_path(opts.ios_font).is_file():
+            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
+        elif not find_ios_font(opts):
+            warnings.append(
+                "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
+            )
+        output = expected_ios_output(opts, "ios")
+        if output.exists() and not opts.force:
+            errors.append(f"iOS 输出已存在且未加 --force: {output}")
 
     if "ios-inject" in profile_names:
         if not opts.ios_ipa:
             errors.append("ios-inject 需要 --ios-ipa 指定 engine-only IPA。")
         elif not user_path(opts.ios_ipa).is_file():
             errors.append(f"iOS 输入 IPA 不存在: {opts.ios_ipa}")
-        data = resolve_data_root(opts.data_root)
-        if not (data / "media.pak").is_file():
-            errors.append(
-                "ios-inject 需要已打包的 Data/media.pak；请先构建 godot/android "
-                "标准包，或用 --data-root 指定对应 Data。"
+        check_injection_data(
+            injection_data_root(opts), "ios-inject", godot_will_build=False
+        )
+        if opts.ios_font and not user_path(opts.ios_font).is_file():
+            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
+        elif not find_ios_font(opts):
+            warnings.append(
+                "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
             )
-        else:
-            delta_status = inspect_delta_status(opts.version)
-            pak_file = data / "media.pak"
-            if (
-                delta_status["state"] == "v2"
-                and pak_file.stat().st_mtime < float(delta_status["mtime"] or 0.0)
-            ):
-                warnings.append(
-                    f"{rel(pak_file)} 早于当前 v2 delta 报告；建议先重跑 godot 刷新 media.pak。"
-                )
-            elif delta_status["state"] == "legacy":
-                warnings.append(
-                    f"当前仅发现旧版 Mode 1 delta 缓存，请确认 {rel(pak_file)} 已由新版 v2 流程产出。"
-                )
-        if not (data / "Save/System.sav").is_file():
-            errors.append(f"ios-inject 的 Data 缺少 Save/System.sav: {data}")
         output = expected_ios_output(opts)
         if output.exists() and not opts.force:
             errors.append(f"iOS 输出已存在且未加 --force: {output}")
@@ -1387,9 +1814,14 @@ def preflight(
                 errors.append(
                     "--skip-build 但 godot/bin/android/arm64-v8a/libwolf_gdext.so 不存在。"
                 )
-        if "ios" in profile_names:
-            if not (REPO_ROOT / "godot/bin/ios/libwolf_gdext.a").is_file():
-                errors.append("--skip-build 但 godot/bin/ios/libwolf_gdext.a 不存在。")
+        if any(name in profile_names for name in ("ios", "ios-inject")):
+            if not opts.no_clean_text and not (
+                REPO_ROOT / f"target/release/wolf-cli{exe_ext}"
+            ).is_file():
+                errors.append(
+                    f"--skip-build 但 target/release/wolf-cli{exe_ext} 不存在"
+                    "（iOS 注入文本清洗需要）。"
+                )
         if "media-stage" in profile_names and find_media_raw() is None and not for_dry_run:
             warnings.append("--skip-build 但 media-raw 不存在，将自动编译 media-raw。")
 
@@ -1501,12 +1933,6 @@ def run_profile(name: str, opts: Options) -> int:
         if not available and not opts.dry_run:
             print(f"ERROR: {reason}")
             return 2
-    if "ios-inject" in profile_names and not (
-        resolve_data_root(opts.data_root) / "media.pak"
-    ).is_file():
-        packaged = packaged_data_root(opts.version)
-        if packaged is not None:
-            opts.data_root = str(packaged)
     bash = find_bash()
     if bash is None:
         print("ERROR: 未找到 bash。")
@@ -1583,6 +2009,11 @@ def run_profile(name: str, opts: Options) -> int:
             code = run_command(command, session)
             if code != 0:
                 return code
+        if profile_name == "ios":
+            output = expected_ios_output(opts, "ios")
+            if output.is_file():
+                sums = write_ios_checksums(output)
+                print(f"==> [ios] 校验和已更新: {rel(sums)}")
 
     if opts.verify:
         failures = verify_many(profile_names, opts, strict=True)
@@ -1677,6 +2108,10 @@ def specs_for_profiles(
     for name in profile_names:
         if name == "ios-inject":
             specs.append(Artifact(ios_output or expected_ios_output(opts), "zip"))
+        elif name == "ios" and opts.ios_out:
+            output = expected_ios_output(opts, "ios")
+            specs.append(Artifact(output, "zip"))
+            specs.append(Artifact(output.parent / "SHA256SUMS.txt", "checksums"))
         else:
             specs.extend(archive_specs(name, opts.version))
     deduped: dict[Path, Artifact] = {}
@@ -1870,7 +2305,11 @@ def run_release_audit_for_profiles(
                 )
 
     if "ios" in profile_names:
-        ios_dir = dist / "ios" / version
+        ios_dir = (
+            expected_ios_output(opts, "ios").parent
+            if opts.ios_out
+            else dist / "ios" / version
+        )
         if ios_dir.is_dir():
             audit_jobs.append(
                 (f"ios ({rel(ios_dir)})", ["--dist", str(ios_dir), "--platform", "ios"])
@@ -2052,13 +2491,22 @@ def interactive_options(
         profile_name in PROFILES and PROFILES[profile_name].needs_data
     ):
         opts.data_root = prompt("数据根", default_data) or default_data
-    if (profile_name in PROFILES and profile_name not in {"ios-inject"}) or (
-        profile_name in MACROS
-    ):
+    if profile_name in PROFILES or profile_name in MACROS:
         opts.skip_build = prompt_yes(
             "复用已有 release 产物（--skip-build）？", bool(config.get("skip_build", False))
         )
-    if profile_name == "ios-inject":
+    if profile_name == "ios":
+        opts.ios_ref = prompt(
+            "iOS Actions 触发分支/标签（留空=当前分支）", opts.ios_ref
+        )
+        opts.ios_run_id = prompt(
+            "复用已有 Actions run id（留空=新触发构建）", opts.ios_run_id
+        )
+        opts.ios_font = prompt(
+            "可选 CJK 字体路径（留空=自动探测 work/out/ios-fonts）", opts.ios_font
+        )
+        opts.force = prompt_yes("覆盖已存在的输出 IPA（--force）？", False)
+    elif profile_name == "ios-inject":
         opts.ios_ipa = _choose_ios_ipa_interactive(opts)
         if not opts.ios_ipa:
             print("未提供 IPA，返回菜单。")
@@ -2066,7 +2514,9 @@ def interactive_options(
         opts.ios_out = prompt(
             "输出 IPA 路径（留空=<输入>-full.ipa）", opts.ios_out
         )
-        opts.ios_font = prompt("可选 CJK 字体路径（留空跳过）", opts.ios_font)
+        opts.ios_font = prompt(
+            "可选 CJK 字体路径（留空=自动探测 work/out/ios-fonts）", opts.ios_font
+        )
         opts.force = prompt_yes("覆盖已存在的输出 IPA（--force）？", False)
     elif profile_name not in ("verify",):
         opts.force = prompt_yes("覆盖已存在的输出目录/缓存（--force）？", False)
@@ -2099,10 +2549,10 @@ def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
         ("2", "playable      Windows 可双击完整包（含 Data）", "cyan"),
         ("3", "godot         Godot Windows 统一无损媒体版（VP8L + WOLFDLT1 v2 + zstd 9）", "bold green"),
         ("4", "android       Android arm64 统一无损媒体版（VP8L + WOLFDLT1 v2 + zstd 9）", "bold green"),
-        ("5", "ios           iOS engine-only IPA（仅 macOS）", "cyan"),
-        ("6", "ios-inject    向 iOS IPA 注入 Data（自动探测本地候选）", "cyan"),
+        ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入完整包（无需 macOS）", "bold green"),
+        ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data（兜底）", "cyan"),
         ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),
-        ("a", "all           全部 Windows/Android（godot 产出的 v2 staging 自动给 android 复用）", "bold cyan"),
+        ("a", "all           全部 Windows/Android/iOS（godot→android 复用；iOS 走 Actions + 本地注入）", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("v", "verify        校验已构建产物（PE/ZIP + SHA-256 + release_audit）", "white"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
@@ -2213,6 +2663,7 @@ def interactive_loop(base: Options) -> int:
                 ios_ipa=local.ios_ipa,
                 ios_out=local.ios_out,
                 ios_font=local.ios_font,
+                ios_ref=local.ios_ref,
             )
         else:
             print(f"失败，退出码 {code}。日志在 {rel(LOG_DIR)}。")
@@ -2232,6 +2683,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "  python tools/package_tui.py --list\n"
             "  python tools/package_tui.py --profile media-stage --dry-run\n"
             "  python tools/package_tui.py --profile windows-all --yes\n"
+            "  python tools/package_tui.py --profile ios --dry-run\n"
             "  python tools/package_tui.py --profile android --verify --yes"
         ),
     )
@@ -2249,9 +2701,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--yes", action="store_true", help="跳过执行前确认")
     parser.add_argument("--verify", action="store_true", help="构建后校验产物")
     parser.add_argument("--no-pause", action="store_true", help="供 .bat 使用：结束后不暂停")
-    parser.add_argument("--ios-ipa", default="", help="ios-inject 的 engine-only IPA")
-    parser.add_argument("--ios-out", default="", help="ios-inject 的输出 IPA")
-    parser.add_argument("--ios-font", default="", help="ios-inject 可选 CJK 字体")
+    parser.add_argument("--ios-ipa", default="", help="ios-inject 手动兜底的 engine-only IPA")
+    parser.add_argument("--ios-out", default="", help="ios / ios-inject 的输出 IPA")
+    parser.add_argument(
+        "--ios-font",
+        default="",
+        help="iOS 可选 CJK 字体（默认自动探测 work/out/ios-fonts/NotoSansCJKsc-Bold.otf）",
+    )
+    parser.add_argument(
+        "--ios-ref",
+        default="",
+        help="ios profile 触发 GitHub Actions 的分支/标签（默认当前分支）",
+    )
+    parser.add_argument(
+        "--ios-run-id",
+        default="",
+        help="ios profile 复用已有 Actions run id，不触发新构建",
+    )
     parser.add_argument(
         "--no-clean-text",
         action="store_true",
@@ -2276,6 +2742,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ios_ipa=str(args.ios_ipa),
         ios_out=str(args.ios_out),
         ios_font=str(args.ios_font),
+        ios_ref=str(args.ios_ref),
+        ios_run_id=str(args.ios_run_id),
         no_clean_text=bool(args.no_clean_text),
     )
 

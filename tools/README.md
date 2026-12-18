@@ -30,7 +30,8 @@
 
 | 脚本 | 产出物 | 说明 |
 |---|---|---|
-| `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一调用下方各打包脚本、写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
+| `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一覆盖 Windows/Android/iOS：iOS `ios` profile 触发 GitHub Actions 下载定制模板与 engine-only IPA 后在本地注入 Data；写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
+| `package/ios_actions.py` | iOS Actions 引擎壳/模板下载器 | 仅用 Python 标准库触发/轮询 `ios-unsigned.yml`，校验并下载 engine-only IPA 与 aggressive iOS 模板 artifact；供 TUI `ios` profile 调用 |
 | `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认执行 VP8L + WOLFDLT1 Modes 1–3 统一无损媒体 stage，`GODOT_TEMPLATE_WINDOWS` 可指定定制 2D 模板 |
 | `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，`GODOT_TEMPLATE_ANDROID` 可指定定制模板 |
 | `package/delta_media.py` | `WOLFDLT1` 统一无损媒体 staging 树 | 完整 VP8L、JPG 元数据剥离、Modes 1–3 有界深度差分自动择优，并递归验证全部图像 T=0；三端打包默认调用 |

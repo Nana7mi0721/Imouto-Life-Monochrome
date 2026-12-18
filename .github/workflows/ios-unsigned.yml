@@ -1,7 +1,17 @@
 name: iOS Unsigned IPA
+run-name: iOS Unsigned IPA ${{ inputs.request_id || github.run_number }}
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (default: workspace Cargo.toml)"
+        required: false
+        type: string
+      request_id:
+        description: "Unique caller request id shown in the run title"
+        required: false
+        type: string
 
 permissions:
   actions: read
@@ -24,12 +34,31 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Read workspace version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
         run: |
           set -euo pipefail
-          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          VERSION="${INPUT_VERSION}"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          fi
           test -n "$VERSION"
+          case "$VERSION" in
+            ''|*..*|*[!0-9A-Za-z._+-]*)
+              echo "error: invalid version: $VERSION" >&2
+              exit 1 ;;
+          esac
+          case "$VERSION" in
+            [0-9A-Za-z]*) ;;
+            *) echo "error: invalid version: $VERSION" >&2; exit 1 ;;
+          esac
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Compute iOS template cache key
@@ -198,7 +227,8 @@ jobs:
         run: |
           set -euo pipefail
           TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
-          bash tools/package-ios.sh --skip-build --unsigned --force --template "$TEMPLATE_ZIP"
+          bash tools/package-ios.sh --version "${{ steps.version.outputs.version }}" \
+            --skip-build --unsigned --force --template "$TEMPLATE_ZIP"
 
       - name: Upload custom iOS export template
         uses: actions/upload-artifact@v4

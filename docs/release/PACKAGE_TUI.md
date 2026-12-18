@@ -6,6 +6,9 @@
 媒体打包、NSIS 与签名仍由 `tools/package*.sh` 完成。Godot/Android/
 `media-stage` 的统一无损媒体流程（VP8L + WOLFDLT1 v2）会调用 Pillow，
 因此这些 profile 要求当前 Python 解释器已安装 Pillow。
+iOS 的 engine-only IPA 由 GitHub Actions 在 `macos-latest` 上使用
+aggressive iOS 定制模板构建，TUI 只负责触发/下载并在本机注入 Data；
+本机不需要安装 macOS、Xcode 或 iOS 工具链。
 
 本机基准工具链（2026-12-11）：Python 3.14.7（`py -3`）/ 3.10.11
 （`python`）、Pillow 12.2.0+、Rust、NSIS 3.13、Godot 4.7.2。
@@ -33,7 +36,10 @@ py -3 tools/package_tui.py --list
 ```
 
 无参数进入交互菜单；菜单会显示 Git 分支/状态、Python/Pillow、Bash、
-Godot、NSIS、Android JDK/NDK、定制模板、数据根、`WOLFDLT1` 媒体 v2
+Godot、NSIS、官方导出模板（Windows/Android/iOS）、Android JDK/NDK 与
+`aarch64-linux-android` Rust 目标、Android debug/release keystore 状态、
+定制 aggressive 模板、GitHub Actions 就绪度（repo / 凭据候选 / workflow）、
+iOS 字体、数据根、`WOLFDLT1` 媒体 v2
 staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
 `package_tui.bat` 在携带 CLI 参数或非 0 退出时暂停以便查看结果，
@@ -47,19 +53,44 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 | `playable` | `work/out/dist/<version>-playable/` 可双击完整包 | `work/Data`、Rust |
 | `godot` | `work/out/dist/godot/<version>/` + zip/setup（standard-lossless） | Godot 4.7.x、NSIS 3.13、Pillow、`work/Data`、aggressive Windows 模板 |
 | `android` | `work/out/dist/android-debug/<version>/*.apk`（standard-lossless，debug 签名） | aggressive Android 模板、JDK、NDK、Pillow、`work/Data` |
-| `ios` | `work/out/dist/ios/<version>/*.ipa` | macOS + Xcode + aggressive iOS 模板 |
-| `ios-inject` | 指定输出 IPA | engine-only IPA（自动探测本地候选）、`work/Data` |
+| `ios` | `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa` + `SHA256SUMS.txt` | GitHub 仓库 + Actions 写权限凭据 + 网络；`work/Data`（或已打包 Data）；可选 iOS 字体；**不需要 macOS/Xcode** |
+| `ios-inject` | 指定输出 IPA（手动兜底） | engine-only IPA（自动探测本地候选）、含 `media.pak` 的 Data |
 | `media-stage` | `work/out/delta/<version>/media-src` + `delta-report.json` | `media-raw`、Pillow、`work/Data` |
 | `windows-all` | 依次执行 playable、godot | 同各 profile |
-| `all` | 全部 Windows/Android（`godot` 产出 v2 staging 后自动给 `android` 复用）；macOS 追加 iOS | 同各 profile |
+| `all` | 依次执行 cli、playable、godot、android、ios（`godot` 产出 v2 staging 与 packaged Data 后自动给 `android`/`ios` 复用） | 同各 profile |
 | `verify` | 不构建，校验已有产物（含 `release_audit.py`） | Python 标准库 |
+
+`ios` profile 的完整链路：
+
+1. 调用 `tools/package/ios_actions.py` 触发 `.github/workflows/ios-unsigned.yml`
+   （`workflow_dispatch`，inputs 为 `version` 与 `request_id`）；workflow 在
+   `macos-latest` 上以 aggressive iOS 定制模板构建并上传 engine-only IPA 与
+   iOS 导出模板 artifact。
+2. 轮询该 run 直到 `success`（失败时列出失败步骤），按 GitHub artifact digest、
+   `SHA256SUMS.txt`、ZIP CRC 与模板必需文件校验后下载到：
+   - `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`
+   - `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`
+3. 调用 `tools/inject-ios-data.sh`，把 `work/out/dist/godot/<version>/Data`
+   （缺失时回退 `--data-root` 中含 `media.pak` 的 Data）与自动探测到的
+   `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出
+   `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
+   并更新同目录 `SHA256SUMS.txt`。
+
+凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` →
+`gh auth token` → `git credential fill` 顺序自动尝试；helper 只用 Python
+标准库，不依赖本机 `gh`、`jq` 或 `unzip`。`--ios-ref` 指定触发 workflow 的
+分支/标签（默认当前分支），`--ios-run-id N` 复用已有 run 只下载不触发。
+实跑需要 token 具备 Actions 写权限（dispatch）与读取权限；`--dry-run` 会把
+`--dry-run` 传给 helper，仅打印计划，不访问网络、不写产物。
 
 Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适合本地
 安装。为避免覆盖正式 release APK，TUI 会把 debug 产物隔离到
 `android-debug`，并显式传 `--debug --out-dir`；
 `work/out/dist/android/<version>` 只保留底层脚本的正式 release 输出。
 正式 release 签名请直接使用底层脚本的
-`--release --keystore ...`。本工具不保存、不打印任何口令。
+`--release --keystore ...`。本工具不保存、不打印任何口令；环境仪表盘只显示
+`work/out/android/private/*.keystore|*.jks` 或
+`GODOT_ANDROID_KEYSTORE_RELEASE_PATH` 指向文件的存在性。
 
 Android 预检会在 `JAVA_HOME` / `JAVA21_HOME`、常见 Windows JDK 安装根、
 `ANDROID_NDK_HOME` / `ANDROID_SDK_ROOT`、Android SDK 的 `ndk/` 目录与
@@ -83,6 +114,7 @@ py -3 tools/package_tui.py --list
 # 只打印命令并做预检（不会构建或复制大文件）
 py -3 tools/package_tui.py --profile cli --dry-run
 py -3 tools/package_tui.py --profile godot --dry-run
+py -3 tools/package_tui.py --profile ios --dry-run
 py -3 tools/package_tui.py --profile all --dry-run
 
 # 构建单个渠道并在结束后校验
@@ -97,11 +129,18 @@ py -3 tools/package_tui.py --profile godot --skip-build --yes
 # 覆盖已有输出目录
 py -3 tools/package_tui.py --profile godot --force --yes
 
-# Windows 上向 CI 产出的 engine-only IPA 注入私有 Data
+# iOS：触发 GitHub Actions，等待完成并下载，再在本地注入 Data
+py -3 tools/package_tui.py --profile ios --yes
+
+# 复用已完成的 Actions run（不重新触发构建）
+py -3 tools/package_tui.py --profile ios --ios-run-id 123456789 --yes
+
+# 手动兜底：向已有的 engine-only IPA 注入私有 Data
 # 默认自动选择 work/out/dist/godot/<version>/Data；
-# 也可显式传 --data-root 指定已含 media.pak 的 Data。
+# 也可显式传 --data-root 指定已含 media.pak 的 Data；
+# 默认自动探测 work/out/ios-fonts/NotoSansCJKsc-Bold.otf。
 py -3 tools/package_tui.py --profile ios-inject \
-  --ios-ipa work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
+  --ios-ipa work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa \
   --ios-out work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa \
   --ios-font work/out/ios-fonts/NotoSansCJKsc-Bold.otf \
   --yes
@@ -122,6 +161,10 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 ```
 
 日志同时回显到终端，失败时保留完整输出。`work/` 已被 git 忽略。
+
+`ios` profile 注入成功后会把完整 IPA 的 SHA-256 写入
+`work/out/dist/ios/<version>/SHA256SUMS.txt`（engine-only IPA 只保留在
+`work/out/ios-actions/`，禁止作为 Release 资产上传）。
 
 `--verify` / `profile verify` 检查：
 
@@ -157,8 +200,8 @@ TUI 只复用 `work/out/delta/<version>/delta-report.json` 中
 | `playable` | `bash tools/package-playable.sh --version V --data-root DIR ...` |
 | `godot` | `bash tools/package-godot.sh --version V --data-root DIR [--delta-src ...] [--template ...] ...` |
 | `android` | `bash tools/package-android.sh --version V --data-root DIR [--delta-src ...] [--template ...] ...` |
-| `ios` | `bash tools/package-ios.sh --unsigned [--template ...] ...` |
-| `ios-inject` | `bash tools/inject-ios-data.sh <ipa> <Data> --out ...` |
+| `ios` | `python tools/package/ios_actions.py --version V ...` + `bash tools/inject-ios-data.sh <engine-ipa> <Data> --out ... [--font ...] [--skip-build]` |
+| `ios-inject` | `bash tools/inject-ios-data.sh <ipa> <Data> --out ... [--font ...] [--skip-build]` |
 
 因此底层脚本新增选项时，应同步在 `tools/package_tui.py` 的
 `build_commands()` 中透传；产物校验路径集中在 `archive_specs()`。
@@ -169,6 +212,13 @@ TUI 只复用 `work/out/delta/<version>/delta-report.json` 中
   重复扫描 175 MB 数据；需要脚本级预检时请单独运行对应 profile。
 - `windows-all --dry-run` 会依次执行两个底层脚本的原生 dry-run，属于真实
   预检；只想看命令计划时用 `--profile all --dry-run`。
-- `ios` 只在 macOS 上可实际执行；Windows 使用 CI 产出的 engine-only IPA
-  配合 `ios-inject`。
+- `ios` 实跑需要可解析的 GitHub 仓库与具备 Actions 写权限的凭据（或
+  `--ios-run-id` 复用已完成 run）以及网络；不要求本机 macOS/Xcode。
+  无网络/凭据时可 `--dry-run`，或用 `ios-inject` 手动兜底。
+- `tools/package-ios.sh` 只在 Actions 的 `macos-latest` runner（或维护者
+  本机诊断）中作为底层导出脚本使用，不是 TUI `ios` 路径；本工具不创建
+  tag/Release，也不会上传发布资产。
+- `all` 的 iOS 阶段优先复用同轮 `godot` 产出的
+  `work/out/dist/godot/<version>/Data`；单独运行 `ios` 时需该目录已存在，
+  或通过 `--data-root` 指定含 `media.pak` 的 Data。
 - 本工具不管理 GitHub Release、tag 或上传，只负责本地打包与校验。

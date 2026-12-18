@@ -9,13 +9,18 @@
 需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
 
 ```bash
-py -3 tools/package_tui.py            # 交互菜单（Windows）
+py -3 tools/package_tui.py            # 交互菜单（Windows / macOS / Linux）
 py -3 tools/package_tui.py --list     # 查看 profile
 py -3 tools/package_tui.py --profile godot --dry-run
+py -3 tools/package_tui.py --profile ios --dry-run
 ```
 
 它只是现有脚本的统一入口，说明见 `docs/release/PACKAGE_TUI.md`。
 非 Windows 环境把 `py -3` 换成 `python3`。
+iOS 默认由 TUI 触发 GitHub Actions 的 `ios-unsigned.yml`（在 `macos-latest`
+上使用 aggressive 定制模板构建 engine-only IPA），下载后在本地注入 Data；
+不需要本机 macOS/Xcode。`tools/package-ios.sh` 仅作为 Actions runner 或
+维护者本机诊断的底层脚本。
 下面的命令仍可直接单独使用。
 
 msys / git-bash（推荐）：

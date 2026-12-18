@@ -1,8 +1,11 @@
 # iOS 构建与签名安装
 
-本页描述 iOS 构建流程：macOS 或 GitHub Actions 先产出不含游戏数据的
-engine-only unsigned IPA，Windows 再把本作数据注入 IPA，最后由 Sideloadly
-使用自己的 Apple ID 重签名并安装。
+本页描述 iOS 构建流程：默认由 GitHub Actions（`.github/workflows/ios-unsigned.yml`）
+在 `macos-latest` runner 上用 aggressive iOS 定制模板产出不含游戏数据的
+engine-only unsigned IPA；`tools/package_tui.py --profile ios` 可一键触发/
+下载并在本机注入 Data 生成完整 IPA，最后由 Sideloadly 使用自己的 Apple ID
+重签名并安装。`tools/package-ios.sh` 在本机 macOS 上运行仅作为维护兜底，
+不是 TUI 的默认路径。
 
 > **数据权利边界**：`work/Data` 与本作媒体/字体属于原权利方。仓库不提交
 > `Data/`、`NotoSansCJKsc-Bold.otf` 或 IPA 二进制；正式资产只通过 Release
@@ -32,27 +35,70 @@ iOS 不允许应用主动关闭自身，因此 iOS 版标题菜单只保留“�
 不显示桌面版的“退出游戏”。退出第三张按钮图与第三行命中区由游戏层同步移除；
 用户仍按系统方式（底部上滑）离开应用。
 
-## 2. CI：产出 engine-only IPA
+## 2. CI：产出 engine-only IPA 与 iOS 定制模板
 
-手动触发 `.github/workflows/ios-unsigned.yml`（workflow_dispatch）。工作流在
-`macos-latest` 上执行：
+`.github/workflows/ios-unsigned.yml` 支持 `workflow_dispatch`，inputs：
 
-1. 下载 Godot 4.7.2 macOS 编辑器与 iOS export templates；
-2. `bash tools/build-ios.sh` 产出
-   `godot/bin/ios/libwolf_gdext.a`；
-3. `bash tools/package-ios.sh --skip-build --unsigned --force` 导出 Xcode 工程，
-   调用 `xcodebuild` 以无签名方式构建 arm64 `.app`，再压缩成 IPA；
-4. 上传两个文件：
+| input | 说明 |
+| --- | --- |
+| `version` | 可选；留空读取 `Cargo.toml` 的 `[workspace.package].version` |
+| `request_id` | 可选；写入 run 标题，供 `ios_actions.py` 精确定位本次 run |
 
-```text
-work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
-work/out/dist/ios/0.1.4/SHA256SUMS.txt
-```
+工作流在 `macos-latest` 上执行：
+
+1. 校验版本号并安装 Python 3.11、Rust `aarch64-apple-ios` target；
+2. 按 `tools/build-godot-template.sh` + `tools/env.sh` 的哈希恢复/复用 iOS
+   aggressive 定制模板 artifact；未命中时下载 Godot 4.7.2 macOS 编辑器与
+   iOS export templates，执行 `bash tools/build-godot-template.sh --aggressive --ios`；
+3. `bash tools/build-ios.sh` 产出 `godot/bin/ios/libwolf_gdext.a`；
+4. `bash tools/package-ios.sh --version <version> --skip-build --unsigned --force
+   --template "$TEMPLATE_ZIP"` 导出 Xcode 工程，调用 `xcodebuild` 以无签名方式
+   构建 arm64 `.app`，再压缩成 IPA；
+5. 上传两个 artifact：
+   - `ImoutoLife-<version>-ios-arm64-unsigned`：engine-only IPA 与 `SHA256SUMS.txt`；
+   - `ImoutoLife-<version>-ios-template-<hash>`：`ios.zip` 与 `ios.zip.sha256`。
 
 CI **不包含** `Data/` 或字体，也不会把完整 IPA 上传到公开位置。GitHub Actions 的
-artifact 有保留期限，下载后请放到本地 `work/out/`，不要把 IPA 提交进 git。
+artifact 保留 14 天，下载后请放到本地 `work/out/`，不要把 IPA 提交进 git。
 
-## 3. macOS 本地打包
+### 一键触发、下载并在本地注入（推荐）
+
+在 Windows 或 macOS 仓库根目录：
+
+```powershell
+py -3 tools\package_tui.py --profile ios --dry-run
+py -3 tools\package_tui.py --profile ios --yes
+```
+
+TUI 会调用 `tools/package/ios_actions.py`：
+
+1. 触发 `ios-unsigned.yml`（默认当前分支，可用 `--ios-ref` 指定分支/标签），
+   等待 run 成功；中断后可用 `--ios-run-id <id>` 复用仍在运行/已完成的 run，
+   不再触发新构建；
+2. 校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC 与模板必需文件，下载到
+   - `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`
+   - `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`
+3. 调用 `tools/inject-ios-data.sh` 注入 `work/out/dist/godot/<version>/Data`
+   与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf`，写出
+   `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
+   并更新 `SHA256SUMS.txt`。
+
+凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` →
+`gh auth token` → `git credential fill` 自动尝试；dispatch 需要 Actions 写
+权限（classic PAT 需 `repo` + `workflow`，fine-grained PAT 需 Actions
+read/write 与 Contents read）。helper 只用 Python 标准库，不依赖本机
+`gh`、`jq` 或 `unzip`。也可单独运行 helper：
+
+```bash
+python tools/package/ios_actions.py --version 0.1.4 --ref master --dry-run
+python tools/package/ios_actions.py --version 0.1.4 --ref master
+```
+
+## 3. macOS 本地打包（维护兜底）
+
+> `tools/package_tui.py --profile ios` 已改为 GitHub Actions + 本地注入，
+> **不会**在 macOS 本机调用本节的 `tools/package-ios.sh`。仅当维护者需要
+> 离线诊断或验证 CI 变更时才使用本节流程。
 
 前置条件：macOS、Xcode（命令行工具已选好）、Rust 的
 `aarch64-apple-ios` target、Godot 4.7.2 及对应 iOS export templates。
@@ -111,9 +157,21 @@ bash tools/package-ios.sh \
 
 Windows 侧不需要 `zip` 命令，脚本使用 Python 3 的 `zipfile`。输入必须是尚未签名
 的 engine-only IPA；**必须在 Sideloadly 签名之前注入**，否则注入会使已有签名失效。
-CI 产物默认名为 `ImoutoLife-<version>-ios-arm64-unsigned.ipa`；注入标准包前先
-保留一份 engine-only 副本为 `ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`，
-避免输出与输入同名。
+TUI `ios` 会把 Actions 下载的 engine-only IPA 保存为
+`work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`，
+注入输出到 `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
+并更新 `SHA256SUMS.txt`；也可用 `ios-inject` 手动指定输入/输出：
+
+```powershell
+py -3 tools\package_tui.py --profile ios-inject `
+  --ios-ipa work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa `
+  --ios-out work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa `
+  --yes
+```
+
+TUI 会自动探测 `work/out/dist/godot/<version>/Data`（或 `--data-root` 指定的
+含 `media.pak` 的 Data）与 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf`；
+`--skip-build` 可复用已有 `target/release/wolf-cli(.exe)` 做文本清洗。
 
 仓库根目录（Git Bash）：
 
@@ -122,15 +180,16 @@ cd "$(git rev-parse --show-toplevel)"
 source tools/env.sh >/dev/null 2>&1
 
 bash tools/inject-ios-data.sh \
-  "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
+  "work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
   "work/out/dist/godot/0.1.4/Data" \
   --font "path/to/NotoSansCJKsc-Bold.otf" \
   --out "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa"
 ```
 
-如果数据目录中已经有正确的 `NotoSansCJKsc-Bold.otf`，可以省略 `--font`；没有该
-字体时游戏会回退到 iOS 系统字体，但文字度量可能与 Windows 基线不同。字体文件
-不要提交到仓库。
+如果数据目录中已经有正确的 `NotoSansCJKsc-Bold.otf`，可以省略 `--font`；TUI
+会自动使用 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf`（若存在）。没有该字体时
+游戏会回退到 iOS 系统字体，但文字度量可能与 Windows 基线不同。字体文件不要
+提交到仓库。
 
 脚本行为：
 
@@ -139,13 +198,14 @@ bash tools/inject-ios-data.sh \
 - 可选把字体写成 `<app>/Data/NotoSansCJKsc-Bold.otf`；
 - 原 IPA 中的符号链接条目按原字节复制，不依赖 Windows 创建符号链接的权限；
 - 原条目的 Unix mode 通过 `ZipInfo.external_attr` 保留（可执行位不丢失）；
-- 输出前检查 `Payload/*.app`、`Data/BasicData` 和 ZIP CRC。
+- 输出前检查 `Payload/*.app`、`Data/BasicData` 和 ZIP CRC，并运行
+  `tools/release_audit.py --dist <output.ipa> --platform ios`。
 
 不传 `--out` 时，默认输出名是输入名去掉 `.ipa` 后加 `-full.ipa`；Release
 构建应显式传入上面的标准名。成功时会打印 SHA-256。期望文件：
 
 ```text
-work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa
+work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa
 work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa
 ```
 
@@ -162,7 +222,7 @@ Windows、Android、iOS 三端统一使用同一份 `standard-lossless` `media.p
 
 ```bash
 bash tools/inject-ios-data.sh \
-  "work/out/dist/ios/0.1.4/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
+  "work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned-engine.ipa" \
   "work/out/dist/godot/0.1.4/Data" \
   --font "path/to/NotoSansCJKsc-Bold.otf"
 ```
@@ -219,7 +279,12 @@ App”下选择对应 Apple ID/开发者证书 → 信任。随后重新启动�
 
 | 现象 | 处理 |
 | --- | --- |
-| `tools/package-ios.sh requires macOS with Xcode` | 该脚本只能在 macOS 运行；Windows 只运行 `tools/inject-ios-data.sh`。 |
+| `tools/package-ios.sh requires macOS with Xcode` | 手动运行本地兜底脚本时才需要 macOS；默认请用 `tools/package_tui.py --profile ios`（GitHub Actions 构建 + 本地注入）。 |
+| 未找到 GitHub 凭据 / `HTTP 401` | 设置具 Actions 写权限的 `GITHUB_TOKEN` 或 `GH_TOKEN`，或运行 `gh auth login`、配置 Git Credential Manager，或将 token 写入已被 gitignore 的 `work/out/github_token.txt`（helper 只显示来源，不打印值）。 |
+| 触发 workflow 返回 `HTTP 403` / `HTTP 404` | 检查凭据是否有 Actions 写权限与目标仓库可见性；classic PAT 需 `repo` + `workflow`，fine-grained PAT 需 Actions read/write 与 Contents read。 |
+| 触发时提示 `Unexpected inputs provided` | `--ios-ref` 指向的分支/标签还没有支持 `version`/`request_id` 的新版 `ios-unsigned.yml`；改用已更新分支（如 `master`）或省略 `--ios-ref`。 |
+| 等待超时 / 需要继续上一次构建 | Actions 运行不会因本地中断而取消；日志会打印 run id，用 `tools/package_tui.py --profile ios --ios-run-id <id> --yes` 继续等待并下载。 |
+| 未找到 `ImoutoLife-<version>-ios-arm64-unsigned` 或模板 artifact | artifact 保留 14 天且 run 必须成功；确认版本号一致后重新触发，或检查 run 日志中的失败步骤。 |
 | Godot 报 `Export template not found` | 在 Godot 4.7.2 中安装 iOS export templates，确认 `ios.zip` 存在。 |
 | Godot 报 App Store Team ID 为空 | 预设中的 `XXXXXXXXXX` 占位值不得清空；unsigned 导出仍要求非空。 |
 | `xcodebuild: error: ... scheme ... not found` | 删除 `--out-dir` 后重跑，脚本会重新读取 `xcodebuild -list`；也可检查 Xcode 是否能打开生成的 `.xcodeproj`。 |

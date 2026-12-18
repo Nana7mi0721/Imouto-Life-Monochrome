@@ -6,6 +6,35 @@
 
 ## [未发布]
 
+### 三端发布工具链与 iOS Actions 改造
+- **TUI iOS 链路（`tools/package_tui.py`）**：`ios` profile 改为“GitHub Actions
+  构建 aggressive iOS 定制模板 + engine-only IPA → 本地 `inject-ios-data.sh`
+  注入 Data 生成 full IPA”，不再要求本机 macOS/Xcode；`all` 宏纳入 iOS
+  （`cli → playable → godot → android → ios`，自动复用 `godot` 产出的
+  `Data/`）；新增 `--ios-ref` / `--ios-run-id`；`ios-inject` 保留为手动兜底，
+  补齐 `--skip-build`、字体自动探测与含 `media.pak` 的 Data 回退；注入成功后
+  更新 `work/out/dist/ios/<version>/SHA256SUMS.txt`；环境仪表盘新增官方导出模板
+  （Windows/Android/iOS）、Android Rust target、GitHub Actions 就绪度与 iOS 字体
+  状态，显示 Android debug/release keystore 存在性（不读取口令），并拆分
+  Windows/NSIS 与 Android/JDK/NDK 行。
+- **iOS Actions helper（`tools/package/ios_actions.py`）**：仅用 Python 标准库
+  触发并轮询 `ios-unsigned.yml`（传入 `version`/`request_id`），按
+  `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` → `gh auth token`
+  → `git credential fill` 自动尝试凭据；校验 artifact digest、
+  `SHA256SUMS.txt`、ZIP CRC、模板必需文件并拒绝含 Data 的 IPA；跨域重定向剥离
+  `Authorization`，安全解压并清理临时目录；下载 engine-only IPA 到
+  `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`，
+  定制模板到 `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`。
+- **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
+  新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
+  版本，打包命令显式透传 `--version`。
+- **验证**：Python `tools` 30/30、`tools/package` 44/44；`py_compile`、全部
+  `tools/**/*.sh` 的 `bash -n`、`ios-unsigned.yml` YAML 解析与
+  `release_audit.py --repo-scan`（`leaks=0`）通过；`package_tui.py --profile ios
+  --dry-run --force` 与 `--profile all --dry-run --force` 均 exit 0 且不联网；
+  GitHub Actions 只读认证解析成功（`source=git-credential`）。未创建 tag /
+  Release、未上传发布资产、未触发真实 Actions 运行。
+
 ### 安全纵深加固与长尾收口（两阶段整改 P1-W1–P2-W4）
 - **打包与发布（P1-W1/P1-W2）**：`package-godot.sh` 的排除过滤器改为逐 token 校验；
   `package-ios.sh`/`ios_inject_data.py`/`package-playable.sh` 强制 `release-data.manifest`
