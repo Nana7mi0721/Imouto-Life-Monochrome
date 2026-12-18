@@ -3749,3 +3749,10 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     的 `wolf-save` 仅余已记录的 `SaveData01.sav` 历史覆盖导致 2 条 fixture 断言失败（非本轮回归）。清理
     `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe` 与临时探针后 `du -sh`：
     `.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 410 MB。未创建 tag / Release 或上传发布资产。
+
+* **2026-12-18 P2 验收后续 CI 小修**：`.github/workflows/ci.yml` 的 `Download Godot Windows editor`
+  步骤改用 `python -m zipfile -e` 解压（Windows runner 的 Git Bash 未预装 `unzip`）；
+  `tools/package/test_packaging_helpers.py` 对含换行版本号的用例由 `exec "$0"` 改为
+  `exec bash "$0" --version $'1.0\ncalc'`，避免 Linux 下打包脚本 0644 权限触发 `Permission denied`，
+  同时保留 Windows 下对换行参数的稳定传递。验证：Python `tools` 25/25、`tools/package` 27/27 通过。
+  未创建 tag / Release 或上传发布资产。

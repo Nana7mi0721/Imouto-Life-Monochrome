@@ -263,6 +263,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-18）
 
+* **2026-12-18 CI 修复（P2 验收后续）**：`.github/workflows/ci.yml` 的 Godot Windows 下载改用
+  `python -m zipfile -e`（Git Bash 无 `unzip`）；`tools/package/test_packaging_helpers.py`
+  换行版本号用例由 `exec "$0"` 改为 `exec bash "$0"`，避免 Linux 下 0644 脚本 `Permission denied`
+  且兼容 Windows 参数转义。Python `tools` 25/25 + `tools/package` 27/27 通过。
+
 * **2026-12-18 两阶段整改阶段二 P2-W1–P2-W4 落地（基线 `d6093022`，未发版）**：
   按 `docs/reviews/work_order_d6093022_two_phase.md` 完成安全纵深加固与长尾收口：`wolf-format` 全部解析器
   补 checked 运算/显式输出上限/路径与 DAG 边界；`wolf-vm` 事件表改 `BTreeMap`、Opcode 121 帧预算恢复、

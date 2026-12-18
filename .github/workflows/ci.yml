@@ -131,7 +131,7 @@ jobs:
           curl -L --fail --retry 3 \
             -o "$ZIP_PATH" \
             "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_win64.exe.zip"
-          unzip -qo "$ZIP_PATH" -d work/out/ci-godot
+          python -m zipfile -e "$ZIP_PATH" work/out/ci-godot
           rm -f "$ZIP_PATH"
 
       - name: Build GDExtension & import Godot project

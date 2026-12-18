@@ -156,7 +156,7 @@ class PackagingHelperTests(unittest.TestCase):
                         argv = [
                             bash,
                             "-c",
-                            'exec "$0" --version $\'1.0\\ncalc\'',
+                            'exec bash "$0" --version $\'1.0\\ncalc\'',
                             script_path,
                         ]
                     else:
