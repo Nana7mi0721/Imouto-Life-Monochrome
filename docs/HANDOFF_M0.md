@@ -261,7 +261,24 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-16）
+### 11.1 当前状态（2026-12-18）
+
+* **2026-12-18 两阶段整改阶段一 P1-W1–P1-W4 落地（基线 `d6093022`，未发版）**：
+  按 `docs/reviews/work_order_d6093022_two_phase.md` 完成 4 个原子提交（`0279147` P1-W1 打包 token 校验、
+  manifest 白名单防存档泄漏、离线审计门禁与 CI 最小权限 / `2f63b8f` P1-W2 版本正则、work/out 删除边界、
+  NSIS/Ghidra/模板输出加固 / `e37c896` P1-W3 原子 `.prev` 存档、导入 `System.sav` 后防退出覆盖、读档/回标题
+  状态重置、Opcode 222 与全屏缩放 / P1-W4 本提交 iOS 选择器取消与后台 64 MiB 流式拷贝、Android 清单校验、
+  原子替换回退与低内存缓存清理）：
+  - 红线零偏移：`window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、六大引擎契约、
+    桌面选项行高 `27.0 px` 均完好；`work/Data` 与 `godot/icon_titlebar*.png` 未改。
+  - 门禁：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` 通过；
+    `WOLF_DATA_ROOT=<不存在路径> cargo test --workspace` exit 0（带 `work/Data` 实数据仅余历史已记录的
+    `m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover` 期望差异，非本轮回归）；
+    Python `tools` 23/23 + `tools/package` 23/23 通过；`release_audit.py --repo-scan` `leaks=0`；
+    `tools/**/*.sh` `bash -n` 全通过；`smoke-godot.sh` 25 套全绿（`pictures=4 sprites=4`）。
+  - 清理 `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe` 与临时探针后
+    `du -sh`：`.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 391 MB。
+    未创建 tag / Release 或上传发布资产。
 
 * **2026-12-16 `397a3828` 第二轮盲审收口整改 R2-W1–R2-W6 落地（未发版）**：
   按工单 `docs/reviews/work_order_round2_audit_397a3828_remediation.md` 完成 22 项已复核缺陷（12 P1 + 8 P2 + 2 P3）与 5 处互补边界，分 6 个顺序原子提交落地（`7c6966f` R2-W1 存档解析 OOM 预算与导入回滚/规范化 / `ac82637` R2-W2 `_bg_resume` 竞态、显存裁剪与静止降频 / `02b5392` R2-W3 移动端输入状态机、浮层重置与 Android 解包取消 / `91bbe99` R2-W4 iOS 文件选择器 `request_id` 与临时文件闭环 / `55b6f19` R2-W5 隐私脱敏、iOS CI 内容寻址与跨平台打包修复 / R2-W6 假绿测试清理、`smoke-godot.sh` 25 套与 `ci.yml` `godot-headless` 零数据门禁）：

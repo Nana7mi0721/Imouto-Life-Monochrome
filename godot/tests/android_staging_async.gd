@@ -8,6 +8,15 @@ extends SceneTree
 
 class _StagingProbe extends "res://scripts/GameView.gd":
 	var finish_calls: Array = []
+	var wait_for_cancel_in_copy := false
+	var entered_copy := false
+
+	func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
+		if wait_for_cancel_in_copy:
+			entered_copy = true
+			while not _android_stage_cancel:
+				OS.delay_msec(1)
+		return super._copy_file_chunked(src_path, dst_path)
 
 	func _finish_startup(root: String, staged_save_dir: String, staged_media_path := "") -> void:
 		finish_calls.append({
@@ -24,7 +33,9 @@ func _init() -> void:
 	_test_sync_cleanup_and_path_validation()
 	_test_async_startup_defers_runtime_open()
 	_test_media_pack_stays_in_apk()
+	_test_manifest_media_validation()
 	_test_staging_cancel_cleans_tmp_and_skips_version()
+	_test_memory_warning_trims_caches()
 	print("android_staging_async: failures=", failures)
 	quit(0 if failures == 0 else 1)
 
@@ -226,6 +237,122 @@ func _test_media_pack_stays_in_apk() -> void:
 	_remove_dir_recursive(sandbox)
 
 
+func _test_manifest_media_validation() -> void:
+	var sandbox := _sandbox("android_staging_async_media_validation")
+	var src := sandbox.path_join("src")
+	var dest := sandbox.path_join("dest")
+	_write_text(src.path_join("BasicData/Game.dat"), "GAME_DAT_V1")
+	_write_text(src.path_join("Save/System.sav"), "DEFAULT_SYSTEM_SAV")
+	_write_text(src.path_join("media.pak.blob.cfb"), "PACKED_MEDIA_V1")
+	var files := ["BasicData/Game.dat", "Save/System.sav"]
+	for bad_suffix in ["../x", "a/b", "a\\b", "C:x"]:
+		_write_manifest(src, "6.0.0", files, {
+			"media_pak_in_apk": true,
+			"media_pak_blob": "media.pak.blob.cfb",
+			"blob_suffix": bad_suffix,
+		})
+		var probe := _StagingProbe.new()
+		var rejected: Dictionary = probe._prepare_android_storage(src, dest)
+		_check(not bool(rejected.get("ok", true)), "rejects invalid blob_suffix: " + bad_suffix)
+		_check(
+			not DirAccess.dir_exists_absolute(dest.path_join("data")),
+			"invalid blob_suffix leaves destination untouched: " + bad_suffix
+		)
+		probe.free()
+	for bad_blob in ["../escape.cfb", "..\\escape.cfb", "/absolute.cfb", "C:drive.cfb"]:
+		_write_manifest(src, "6.0.0", files, {
+			"media_pak_in_apk": true,
+			"media_pak_blob": bad_blob,
+		})
+		var probe := _StagingProbe.new()
+		var rejected: Dictionary = probe._prepare_android_storage(src, dest)
+		_check(not bool(rejected.get("ok", true)), "rejects invalid media_pak_blob: " + bad_blob)
+		_check(
+			not DirAccess.dir_exists_absolute(dest.path_join("data")),
+			"invalid media_pak_blob leaves destination untouched: " + bad_blob
+		)
+		var invalid_media := {"media_pak_in_apk": true, "media_pak_blob": bad_blob}
+		_check(
+			probe._android_media_path(invalid_media, src, dest.path_join("data")).is_empty(),
+			"_android_media_path refuses invalid blob: " + bad_blob
+		)
+		probe.free()
+
+	_write_manifest(src, "6.0.0", files, {
+		"media_pak_in_apk": true,
+		"media_pak_blob": "media.pak.blob.cfb",
+	})
+	var valid_probe := _StagingProbe.new()
+	var staged: Dictionary = valid_probe._prepare_android_storage(src, dest)
+	_check(bool(staged.get("ok", false)), "valid media_pak_blob manifest still stages")
+	_check(
+		str(staged.get("media_path", "")) == src.path_join("media.pak.blob.cfb"),
+		"valid media_pak_blob reports package media path"
+	)
+	valid_probe.free()
+
+	var suffix_sandbox := sandbox.path_join("suffix")
+	var suffix_src := suffix_sandbox.path_join("src")
+	var suffix_dest := suffix_sandbox.path_join("dest")
+	_write_text(suffix_src.path_join("BasicData/Game.dat.cfb"), "GAME_DAT_CFB")
+	_write_text(suffix_src.path_join("Save/System.sav.cfb"), "DEFAULT_SAV_CFB")
+	_write_manifest(suffix_src, "7.0.0", ["BasicData/Game.dat", "Save/System.sav"], {
+		"blob_suffix": ".cfb",
+	})
+	var suffix_probe := _StagingProbe.new()
+	var suffix_staged: Dictionary = suffix_probe._prepare_android_storage(suffix_src, suffix_dest)
+	_check(bool(suffix_staged.get("ok", false)), "valid blob_suffix stages")
+	_check(
+		_read_text(suffix_dest.path_join("data/BasicData/Game.dat")) == "GAME_DAT_CFB",
+		"valid blob_suffix reads suffixed data source"
+	)
+	_check(
+		_read_text(suffix_dest.path_join("Save/System.sav")) == "DEFAULT_SAV_CFB",
+		"valid blob_suffix reads suffixed save source"
+	)
+	suffix_probe.free()
+	_remove_dir_recursive(sandbox)
+
+
+func _test_memory_warning_trims_caches() -> void:
+	var wolf_text: GDScript = load("res://scripts/WolfText.gd")
+	wolf_text.clear_cache()
+	var font: Font = ThemeDB.fallback_font
+	if font == null:
+		font = SystemFont.new()
+	var height: float = wolf_text.measure_height("memory-warning-cache-probe", font, 20.0, 200.0, false)
+	_check(
+		height > 0.0 and wolf_text._paragraph_cache.size() > 0,
+		"WolfText layout populates paragraph cache"
+	)
+	_check(wolf_text._paragraph_order.size() > 0, "WolfText layout populates paragraph order")
+	wolf_text._yahei_metric_cache["probe-metric"] = true
+
+	var probe := _StagingProbe.new()
+	probe._notification(Node.NOTIFICATION_OS_MEMORY_WARNING)
+	_check(wolf_text._paragraph_cache.is_empty(), "OS memory warning clears WolfText paragraph cache")
+	_check(wolf_text._paragraph_order.is_empty(), "OS memory warning clears WolfText paragraph order")
+	_check(wolf_text._yahei_metric_cache.is_empty(), "OS memory warning clears WolfText metric cache")
+	probe.free()
+
+	var game_view_constants: Dictionary = load("res://scripts/GameView.gd").get_script_constant_map()
+	var warning_id := int(game_view_constants.get("NOTIFICATION_APPLICATION_MEMORY_WARNING", -1))
+	_check(
+		warning_id == Node.NOTIFICATION_OS_MEMORY_WARNING,
+		"application memory warning aliases Godot's OS memory warning"
+	)
+	wolf_text.clear_cache()
+	wolf_text.measure_height("memory-warning-alias-probe", font, 20.0, 200.0, false)
+	_check(wolf_text._paragraph_cache.size() > 0, "second layout repopulates paragraph cache")
+	var alias_probe := _StagingProbe.new()
+	alias_probe._notification(warning_id)
+	_check(
+		wolf_text._paragraph_cache.is_empty(),
+		"application memory warning trims caches outside paused state"
+	)
+	alias_probe.free()
+
+
 func _test_staging_cancel_cleans_tmp_and_skips_version() -> void:
 	var sandbox := _sandbox("android_staging_cancel")
 	var src := sandbox.path_join("src")
@@ -260,7 +387,12 @@ func _test_staging_cancel_cleans_tmp_and_skips_version() -> void:
 	# 2. Cancelling active background staging via _join_android_stage_thread() cleans up and joins.
 	probe.android_data_src = src
 	probe.android_dest_root = dest
+	probe.wait_for_cancel_in_copy = true
 	probe._begin_android_storage_staging()
+	var copy_deadline := Time.get_ticks_msec() + 5000
+	while not probe.entered_copy and Time.get_ticks_msec() < copy_deadline:
+		OS.delay_msec(1)
+	_check(probe.entered_copy, "background staging is active in file copy before cancel")
 	probe._join_android_stage_thread()
 	_check(probe._android_stage_cancel, "_join_android_stage_thread sets _android_stage_cancel")
 	_check(not FileAccess.file_exists(data_dir.path_join(".staged_version")), "joined cancelled staging does not commit .staged_version")

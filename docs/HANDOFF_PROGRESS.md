@@ -3666,3 +3666,45 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `WOLF_DATA_ROOT=no-such-dir cargo test --workspace` 全绿；`m17_ui_regressions` 23/23 通过；`wolf-cli verify`
     PASS 64 / 1 SKIP；Python `tools` 21/21 + `tools/package` 17/17 通过；`release_audit.py --repo-scan` `leaks=0`；
     `build-godot.sh && smoke-godot.sh` 25 套全绿（`pictures=4 sprites=4`）。未创建 tag / Release 或上传资产。
+
+* **2026-12-18 两阶段整改阶段一 P1-W1–P1-W4 落地（基线 `d6093022`，4 个原子提交，未发版）**：
+  按工单 `docs/reviews/work_order_d6093022_two_phase.md` 完成阶段一发版必修 4 项，守住
+  `window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、`mouse_consumed_bits`、
+  `CE279 v90`、Opcode 122 `0xFF00`、CP932 veto `U+FF64`、Balloon `19500..=19503` / `TextQuadKey`
+  与桌面选项行高 `27.0 px` 红线；`work/Data`、`godot/icon_titlebar*.png` 均未改动：
+  - **P1-W1（`0279147`）**：`package-godot.sh` 的 `exclude_filter` 改为逗号切分逐 token 校验（含
+    `addons/godot_ai/*`、`tests/*`、`bin/~*`、`bin/*.dll`、`icon_windows.png`、`icon_android.png`），
+    并检查导出二进制不含 `_mcp_game_helper`；`package-ios.sh` 补齐 iOS 预设 token 校验与独立
+    `verify-pck --pck`（禁 `addons/godot_ai/`、`tests/` 与 `_mcp_game_helper` 字节，要求
+    `bin/wolf_gdext.gdextension`、`project.binary`）；`ios_inject_data.py` 与 `package-playable.sh`
+    强制 `release-data.manifest` 白名单、显式拒绝 `SaveData*.sav` 并调用 `release_audit.py --dist`；
+    `release_audit.py` 无 Git 环境回退安全遍历（跳过 `.git`/`target`/`work`/`__pycache__`）；
+    `.gitignore` 补 `*.wolf`/`*.pak`/`*.sav`/`*.apk`/`*.ipa`/`*.keystore`/`*.jks`；CI 顶层加
+    `permissions: contents: read` 与 `bash -n`；新增 `test_ios_inject_data.py` 验证含
+    `SaveData01.sav` 的目录被拒绝。
+  - **P1-W2（`2f63b8f`）**：全部打包入口统一版本正则 `^[0-9A-Za-z][0-9A-Za-z._+-]*$` 并前置校验；
+    所有 `rm -rf`/`Remove-Item`/`shutil.rmtree` 先 `realpath -m`/`Path.resolve()` 并严格限制在
+    `work/out/` 内且非根，移除个人路径白名单；`package-playable.sh` 改用 Python `str.replace`；
+    `run_ghidra.sh` 校验 `MAX_CPU` 并转义 `.bat` 变量；`render_nsis.py` 单次 `re.sub` 且 `field()`
+    拒绝 `${`/`$(`/`$!`/尾 `\`/控制字符；模板脚本生成相对文件名 `ios.zip.sha256`；回归测试覆盖畸形
+    版本与 NSIS 注入前置拒绝零副作用。
+  - **P1-W3（`e37c896`）**：`savegame.rs` 抽出统一原子写辅助（同目录唯一 `.tmp`、`sync_all()`、
+    rename、`.prev` 备份、父目录校验）并接入 `Game::save_to` / `write_system_settings`；
+    `GameView.gd` 导入含 `System.sav` 备份成功后设 `_skip_wolf_save_settings_on_exit`，阻断退出/暂停
+    回写旧设置；读档与 `reset_to_title()` 全量重置 `databases.reset_runtime()`、`base_save`、画面
+    tint/transition；Opcode 222 写 `Sys0..12` 后 `set_part2`；静音存盘清 `part2.bgm`；修正
+    `_leave_fullscreen` 缩放恢复；`save_transfer.gd` 新增导入后退出不覆写 `System.sav` 的无头用例。
+  - **P1-W4（本提交）**：iOS 文件选择器超时驱逐调用原生取消、ObjC++ 维护单调 `g_minValidRequestId`
+    拦截已取消请求的孤儿展示块、后台 `NSFileCoordinator` 流式拷贝并硬性限制 64 MiB；Android 清单
+    `media_pak_blob`/`blob_suffix` 校验（拒绝分隔符、`..`、盘符）；`_replace_file_atomic` 回退分支
+    改备份-交换-失败恢复；低内存通知裁剪缓存并新增 `WolfText.clear_cache()`；`android_staging_async.gd`
+    覆盖非法 blob 拒绝、低内存清理与后台拷贝取消。
+  - **验证与清理**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+    通过；`WOLF_DATA_ROOT=<不存在路径> cargo test --workspace` exit 0；带 `work/Data` 实数据运行仅余
+    已记录的历史姊妹作期望差异用例 `m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`
+    （非本轮回归）；Python 单测 `tools` 23/23、`tools/package` 23/23 通过；`release_audit.py --repo-scan`
+    `leaks=0`；全部 `tools/**/*.sh` `bash -n` 通过；`smoke-godot.sh` 25 套全绿
+    （`display_hotkeys fullscreen_scale=ok`、`android_staging_async failures=0`、`save_transfer checks=ok`，
+    无 SCRIPT ERROR）。清理 `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe`
+    与临时探针文件后 `du -sh`：`.` **1.5 GB**、`work` 1015 MB、`work/Data` 183 MB、`target` 391 MB。
+    未创建 tag / Release 或上传发布资产。

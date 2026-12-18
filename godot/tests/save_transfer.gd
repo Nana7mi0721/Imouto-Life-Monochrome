@@ -109,6 +109,7 @@ func _init() -> void:
 		and _check_security_hardening(root)
 		and _check_bg_resume_lifecycle_and_mtime(root)
 		and _check_skip_wolf_settings_after_import(root)
+		and _check_replace_file_atomic_fallback(root)
 		and _check_rollback_and_case_canonicalization(root)
 	):
 		print("save_transfer: zip/sav export/import/button checks=ok")
@@ -853,6 +854,53 @@ func _check_skip_wolf_settings_after_import(root: String) -> bool:
 	direct_probe._save_settings_on_exit()
 	_check(direct_mock.save_settings_calls == 0, "direct .sav System import skips wolf.save_settings")
 	direct_probe.free()
+	return failures == 0
+
+
+func _count_wolfbak_files(path: String) -> int:
+	var count := 0
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return 0
+	for file_name in dir.get_files():
+		if file_name.contains(".wolfbak-"):
+			count += 1
+	return count
+
+
+func _check_replace_file_atomic_fallback(root: String) -> bool:
+	var dir := root.path_join("replace_atomic")
+	DirAccess.make_dir_recursive_absolute(dir)
+	var probe := _TransferProbe.new()
+	probe.wolf = null
+
+	var dst_path := dir.path_join("target.sav")
+	var tmp_path := dir.path_join("target.sav.tmp")
+	_write_file(dst_path, "old-target")
+	_write_file(tmp_path, "new-target")
+	_check(probe._replace_file_atomic(tmp_path, dst_path) == OK, "fallback replaces existing target")
+	_check(_read_file(dst_path) == "new-target", "fallback swap commits new target")
+	_check(not FileAccess.file_exists(tmp_path), "fallback swap consumes tmp file")
+	_check(_count_wolfbak_files(dir) == 0, "fallback swap cleans up backup file")
+
+	_write_file(dst_path, "old-preserved")
+	var fail_err := probe._replace_file_atomic(dir.path_join("missing.tmp"), dst_path)
+	_check(fail_err != OK, "fallback swap fails when tmp is missing")
+	_check(_read_file(dst_path) == "old-preserved", "fallback swap failure restores old target")
+	_check(_count_wolfbak_files(dir) == 0, "fallback swap failure leaves no backup file")
+
+	var fresh_dst := dir.path_join("fresh.sav")
+	var fresh_tmp := dir.path_join("fresh.sav.tmp")
+	_write_file(fresh_tmp, "fresh-target")
+	_check(probe._replace_file_atomic(fresh_tmp, fresh_dst) == OK, "fallback succeeds when destination is absent")
+	_check(_read_file(fresh_dst) == "fresh-target", "fallback absent destination receives tmp contents")
+
+	var absent_dst := dir.path_join("absent.sav")
+	var absent_err := probe._replace_file_atomic(dir.path_join("absent.tmp"), absent_dst)
+	_check(absent_err != OK, "fallback reports missing tmp with absent destination")
+	_check(not FileAccess.file_exists(absent_dst), "absent destination is not created on failure")
+	_check(_count_wolfbak_files(dir) == 0, "absent destination failure leaves no backup file")
+	probe.free()
 	return failures == 0
 
 

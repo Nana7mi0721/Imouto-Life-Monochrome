@@ -112,6 +112,14 @@ static var _paragraph_cache: Dictionary = {}
 static var _paragraph_order: Array[String] = []
 static var _yahei_metric_cache: Dictionary = {}
 
+
+## Drops shaped paragraphs and cached face metrics before the host reclaims memory.
+## The next layout reshapes from scratch; no caller holds a cache-owned object.
+static func clear_cache() -> void:
+	_paragraph_cache.clear()
+	_paragraph_order.clear()
+	_yahei_metric_cache.clear()
+
 ## Measured shift `round(size * RUST_BASELINE_RATIO) - Font.get_ascent(size)`
 ## for every size this game uses.  Kept as data so the formula can be audited
 ## against the ruler capture; `baseline_shift()` recomputes it at runtime and

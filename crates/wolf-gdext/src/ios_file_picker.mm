@@ -2,6 +2,8 @@
 #include <UIKit/UIKit.h>
 #include <stdint.h>
 
+#include <atomic>
+
 extern "C" void wolf_gdext_ios_picker_result(uint64_t request_id, const char *path, int status);
 
 typedef NS_ENUM(NSInteger, WolfFilePickerMode) {
@@ -23,6 +25,36 @@ typedef NS_ENUM(NSInteger, WolfFilePickerMode) {
 @end
 
 static WolfFilePickerDelegate *g_activePicker = nil;
+
+// Request ids are issued monotonically by the Rust side. Each presentation
+// records its id before the main-queue block is scheduled; cancelling raises
+// the floor past every id issued so far so a block for a cancelled request
+// exits without presenting or reporting. Ids issued after a cancel stay above
+// the floor and keep working.
+static std::atomic<uint64_t> g_latestRequestId(0);
+static std::atomic<uint64_t> g_minValidRequestId(0);
+
+static void WolfNoteIssuedRequest(uint64_t request_id) {
+	uint64_t current = g_latestRequestId.load(std::memory_order_relaxed);
+	while (current < request_id
+			&& !g_latestRequestId.compare_exchange_weak(current, request_id,
+					std::memory_order_relaxed, std::memory_order_relaxed)) {
+	}
+}
+
+static BOOL WolfRequestIsCurrent(uint64_t request_id) {
+	return request_id >= g_minValidRequestId.load(std::memory_order_acquire);
+}
+
+static void WolfInvalidateIssuedRequests(void) {
+	uint64_t latest = g_latestRequestId.load(std::memory_order_relaxed);
+	uint64_t next = latest == UINT64_MAX ? latest : latest + 1;
+	uint64_t current = g_minValidRequestId.load(std::memory_order_relaxed);
+	while (current < next
+			&& !g_minValidRequestId.compare_exchange_weak(current, next,
+					std::memory_order_acq_rel, std::memory_order_relaxed)) {
+	}
+}
 
 static UIViewController *WolfRootViewController(void) {
 	UIWindow *window = nil;
@@ -59,6 +91,100 @@ static NSError *WolfPickerError(NSString *message) {
 		userInfo:@{ NSLocalizedDescriptionKey: message }];
 }
 
+static const unsigned long long kWolfMaxImportFileBytes = 64ULL * 1024ULL * 1024ULL;
+static const NSUInteger kWolfImportChunkBytes = 256 * 1024;
+
+static dispatch_queue_t WolfImportQueue(void) {
+	static dispatch_queue_t queue = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		queue = dispatch_queue_create("com.imoutolife.file-import", DISPATCH_QUEUE_SERIAL);
+	});
+	return queue;
+}
+
+// Streams `source` into a fresh file at `destination`. The byte counter is the
+// only hard size limit: document providers may report no size or understate it
+// in NSURLFileSizeKey, so the cap is enforced while reading. The partial file
+// is removed on any failure.
+static BOOL WolfStreamCopyFile(NSURL *source, NSString *destination, NSError **error) {
+	NSError *openError = nil;
+	NSFileHandle *input = [NSFileHandle fileHandleForReadingFromURL:source error:&openError];
+	if (!input) {
+		if (error) {
+			*error = openError ?: WolfPickerError(@"无法读取所选文件。");
+		}
+		return NO;
+	}
+	NSFileManager *manager = [NSFileManager defaultManager];
+	if (![manager createFileAtPath:destination contents:nil attributes:nil]) {
+		[input closeFile];
+		if (error) {
+			*error = WolfPickerError(@"无法写入导入临时文件。");
+		}
+		return NO;
+	}
+	openError = nil;
+	NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:[NSURL fileURLWithPath:destination]
+			error:&openError];
+	if (!output) {
+		[input closeFile];
+		[manager removeItemAtPath:destination error:nil];
+		if (error) {
+			*error = openError ?: WolfPickerError(@"无法写入导入临时文件。");
+		}
+		return NO;
+	}
+	BOOL ok = YES;
+	unsigned long long total = 0;
+	while (ok) {
+		@autoreleasepool {
+			NSError *readError = nil;
+			NSData *chunk = [input readDataUpToLength:kWolfImportChunkBytes error:&readError];
+			if (!chunk) {
+				ok = NO;
+				if (error) {
+					*error = readError ?: WolfPickerError(@"无法读取所选文件。");
+				}
+				break;
+			}
+			if (chunk.length == 0) {
+				break;
+			}
+			total += (unsigned long long)chunk.length;
+			if (total > kWolfMaxImportFileBytes) {
+				ok = NO;
+				if (error) {
+					*error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
+				}
+				break;
+			}
+			NSError *writeError = nil;
+			if (![output writeData:chunk error:&writeError]) {
+				ok = NO;
+				if (error) {
+					*error = writeError ?: WolfPickerError(@"无法写入导入临时文件。");
+				}
+				break;
+			}
+		}
+	}
+	if (ok) {
+		NSError *closeError = nil;
+		ok = [output closeAndReturnError:&closeError];
+		if (!ok && error) {
+			*error = closeError ?: WolfPickerError(@"无法写入导入临时文件。");
+		}
+	} else {
+		[output closeFile];
+	}
+	[input closeFile];
+	if (!ok) {
+		[manager removeItemAtPath:destination error:nil];
+	}
+	return ok;
+}
+
 static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
 	BOOL scoped = [source startAccessingSecurityScopedResource];
 	// The directory bit is only reliable inside the security scope: for a
@@ -74,10 +200,11 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
 		}
 		return nil;
 	}
-	static const unsigned long long kMaxImportFileBytes = 64ULL * 1024ULL * 1024ULL;
+	// Fast path only: a provider may omit the size or understate it, so the
+	// streaming copy below enforces the same cap byte by byte.
 	NSNumber *fileSize = nil;
 	[source getResourceValue:&fileSize forKey:NSURLFileSizeKey error:NULL];
-	if (fileSize && fileSize.unsignedLongLongValue > kMaxImportFileBytes) {
+	if (fileSize && fileSize.unsignedLongLongValue > kWolfMaxImportFileBytes) {
 		if (scoped) {
 			[source stopAccessingSecurityScopedResource];
 		}
@@ -89,9 +216,20 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
 	NSString *name = source.lastPathComponent.length ? source.lastPathComponent : @"import.sav";
 	NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
 			[NSString stringWithFormat:@"ImoutoLife-import-%@-%@", NSUUID.UUID.UUIDString, name]];
-	BOOL copied = [[NSFileManager defaultManager] copyItemAtURL:source
-		toURL:[NSURL fileURLWithPath:destination]
-		error:error];
+
+	__block NSError *copyError = nil;
+	__block BOOL copied = NO;
+	NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+	NSError *coordinationError = nil;
+	[coordinator coordinateReadingItemAtURL:source
+			options:NSFileCoordinatorReadingWithoutChanges
+			error:&coordinationError
+			byAccessor:^(NSURL *coordinatedURL) {
+		copied = WolfStreamCopyFile(coordinatedURL, destination, &copyError);
+	}];
+	if (!copied && error) {
+		*error = copyError ?: coordinationError ?: WolfPickerError(@"无法读取所选文件。");
+	}
 	if (scoped) {
 		[source stopAccessingSecurityScopedResource];
 	}
@@ -128,7 +266,7 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
 @implementation WolfFilePickerDelegate
 
 - (void)finishWithStatus:(int)status path:(NSString *)path {
-	if (g_activePicker != self) {
+	if (g_activePicker != self || !WolfRequestIsCurrent(self.requestId)) {
 		return;
 	}
 	g_activePicker = nil;
@@ -161,13 +299,29 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
 		[self finishWithStatus:2 path:@"没有选择存档文件。"];
 		return;
 	}
-	NSError *error = nil;
-	NSString *copied = WolfCopyIntoAppTemp(source, &error);
-	if (!copied) {
-		[self finishWithStatus:2 path:error.localizedDescription ?: @"无法读取所选文件。"];
-		return;
-	}
-	[self finishWithStatus:0 path:copied];
+	uint64_t requestId = self.requestId;
+	// Copy off the main thread so a slow provider cannot freeze the UI. The
+	// delegate stays alive through this block (and g_activePicker) until the
+	// result is delivered; a cancelled request removes the copied file instead
+	// of reporting.
+	dispatch_async(WolfImportQueue(), ^{
+		NSError *error = nil;
+		NSString *copied = WolfCopyIntoAppTemp(source, &error);
+		NSString *message = copied ? nil : (error.localizedDescription ?: @"无法读取所选文件。");
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (g_activePicker != self || !WolfRequestIsCurrent(requestId)) {
+				if (copied) {
+					[[NSFileManager defaultManager] removeItemAtPath:copied error:nil];
+				}
+				return;
+			}
+			if (!copied) {
+				[self finishWithStatus:2 path:message];
+				return;
+			}
+			[self finishWithStatus:0 path:copied];
+		});
+	});
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
@@ -178,7 +332,11 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
 @end
 
 extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
+	WolfNoteIssuedRequest(request_id);
 	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!WolfRequestIsCurrent(request_id)) {
+			return;
+		}
 		if (g_activePicker) {
 			WolfReportError(request_id, @"文件选择器已经在打开。");
 			return;
@@ -223,8 +381,12 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 		uint64_t request_id) {
 	NSString *source = source_path ? [NSString stringWithUTF8String:source_path] : nil;
 	NSString *name = suggested_name ? [NSString stringWithUTF8String:suggested_name] : nil;
+	WolfNoteIssuedRequest(request_id);
 
 	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!WolfRequestIsCurrent(request_id)) {
+			return;
+		}
 		if (g_activePicker) {
 			WolfReportError(request_id, @"文件选择器已经在打开。");
 			return;
@@ -289,6 +451,10 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 }
 
 extern "C" void wolf_ios_cancel_picker(void) {
+	// Raise the floor before anything is dismissed: a presentation block still
+	// queued on the main queue must not pop a sheet for a request the Rust side
+	// has already forgotten.
+	WolfInvalidateIssuedRequests();
 	void (^cancelBlock)(void) = ^{
 		WolfFilePickerDelegate *delegate = g_activePicker;
 		if (!delegate) {

@@ -29,6 +29,11 @@ const PICKER_STALE_AFTER: Duration = Duration::from_secs(600);
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Number of native cancel calls made from tests, so the timeout-eviction path
+/// can be verified without UIKit.
+#[cfg(test)]
+static TEST_NATIVE_CANCEL_COUNT: AtomicU64 = AtomicU64::new(0);
+
 enum CallbackHandle {
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     Godot(Callable),
@@ -103,9 +108,34 @@ fn cleanup_discarded_import_temp(path: &str) {
     }
 }
 
+/// Clears the native picker state on iOS. The Rust pending slot is the source
+/// of truth for callback delivery; UIKit's `g_activePicker` and request floor
+/// must be cleared too, otherwise an abandoned sheet blocks the next request.
+#[cfg(all(target_os = "ios", not(test)))]
+fn cancel_native_picker() {
+    unsafe {
+        wolf_ios_cancel_picker();
+    }
+}
+
+#[cfg(test)]
+fn cancel_native_picker() {
+    TEST_NATIVE_CANCEL_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
 #[cfg(any(target_os = "ios", test))]
 fn arm_handle(callback: CallbackHandle) -> Option<u64> {
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    // Runs on the Godot scene thread. Inspect staleness first, release the
+    // native picker if the previous request timed out, then claim the slot.
+    let evicting_stale = PENDING_CALLBACK.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.armed_at.elapsed() >= PICKER_STALE_AFTER)
+    });
+    if evicting_stale {
+        cancel_native_picker();
+    }
     let armed = PENDING_CALLBACK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(pending) = slot.as_ref() {
@@ -211,10 +241,7 @@ pub fn cancel_pending() {
     if let Some((_, path, _)) = take_result() {
         cleanup_discarded_import_temp(&path);
     }
-    #[cfg(target_os = "ios")]
-    unsafe {
-        wolf_ios_cancel_picker();
-    }
+    cancel_native_picker();
 }
 
 /// Consumes a picker result on the Godot thread.
@@ -314,6 +341,49 @@ mod tests {
         wolf_gdext_ios_picker_result(new_req, fresh_path.as_ptr(), 0);
         assert!(poll_result());
         assert!(called.load(Ordering::SeqCst));
+        PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
+    }
+
+    fn native_cancel_count() -> u64 {
+        TEST_NATIVE_CANCEL_COUNT.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn stale_pending_is_cancelled_natively_before_being_replaced() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        cancel_pending();
+        TEST_NATIVE_CANCEL_COUNT.store(0, Ordering::SeqCst);
+
+        let called = Arc::new(AtomicBool::new(false));
+        let stale_id = arm_handle(CallbackHandle::Test(Arc::clone(&called))).expect("arm stale");
+        PENDING_CALLBACK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let pending = slot.as_mut().expect("stale pending");
+            pending.armed_at = Instant::now()
+                .checked_sub(PICKER_STALE_AFTER + Duration::from_secs(1))
+                .expect("instant before now");
+        });
+
+        let new_id = arm_handle(CallbackHandle::Test(Arc::clone(&called))).expect("evict stale");
+        assert!(new_id > stale_id);
+        assert_eq!(native_cancel_count(), 1);
+        PENDING_CALLBACK.with(|slot| {
+            let slot = slot.borrow();
+            let pending = slot.as_ref().expect("pending replaced");
+            assert_eq!(pending.request_id, new_id);
+        });
+
+        // A fresh pending still refuses a second request and must not touch the
+        // native picker.
+        assert!(arm_handle(CallbackHandle::Test(Arc::clone(&called))).is_none());
+        assert_eq!(native_cancel_count(), 1);
+        PENDING_CALLBACK.with(|slot| {
+            let slot = slot.borrow();
+            let pending = slot.as_ref().expect("pending kept");
+            assert_eq!(pending.request_id, new_id);
+        });
+
+        cancel_pending();
         PENDING_CALLBACK.with(|slot| assert!(slot.borrow().is_none()));
     }
 }

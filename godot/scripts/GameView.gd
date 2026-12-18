@@ -136,6 +136,10 @@ const RESERVED_DOS_FILENAMES := [
 const ZIP_EOCD_SIGNATURE := 0x06054B50
 const ZIP_CENTRAL_SIGNATURE := 0x02014B50
 const SAVE_TRANSFER_COPY_CHUNK_BYTES := 1024 * 1024
+## Godot 4.7 exposes the low-memory notification as
+## `NOTIFICATION_OS_MEMORY_WARNING` (2009); mobile hosts also deliver the same
+## application-level warning to the cache trim path under this name.
+const NOTIFICATION_APPLICATION_MEMORY_WARNING := NOTIFICATION_OS_MEMORY_WARNING
 
 class _SaveTransferUI:
 	## The two title-page buttons share the old return button's footprint.  A
@@ -4308,6 +4312,7 @@ func _without_runtime_cursor(sprites: Array) -> Array:
 ##
 ## Live VM/map/message state stays in Rust. The next frame re-decodes images and
 ## rebuilds the atlas; the active BGM/BGS streams keep their own player references.
+## Also safe from a memory warning while the game stays active outside pause.
 func _trim_memory_caches_for_background() -> void:
 	if wolf != null and wolf.has_method("trim_memory_caches"):
 		wolf.trim_memory_caches()
@@ -4327,6 +4332,7 @@ func _trim_memory_caches_for_background() -> void:
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
 	save_return_texture = null
+	WolfTextScript.clear_cache()
 	_record_flight("trim_cache", "background")
 
 
@@ -4360,6 +4366,11 @@ func _notification(what: int) -> void:
 		_clear_held_input()
 		_trim_memory_caches_for_background()
 		_record_flight("pause", "app_paused")
+	elif (
+		what == NOTIFICATION_OS_MEMORY_WARNING
+		or what == NOTIFICATION_APPLICATION_MEMORY_WARNING
+	):
+		_trim_memory_caches_for_background()
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
 		if _modal_kind != "bg_resume" and not _pending_delete_bg_resume:
 			_delete_bg_resume_snapshot()
@@ -5978,6 +5989,33 @@ func _prepare_android_storage(
 			"reason": "Android 资源清单缺少 version 或 files 字段。",
 			"path": manifest_path,
 		}
+	if manifest.has("media_pak_blob"):
+		var parsed_blob := _normalise_manifest_rel(manifest.get("media_pak_blob", null))
+		if not bool(parsed_blob.get("ok", false)):
+			return {
+				"ok": false,
+				"reason": "Android 资源清单的 media_pak_blob 路径非法。",
+				"path": manifest_path,
+			}
+	var blob_suffix := ""
+	if manifest.has("blob_suffix"):
+		var parsed_suffix := _normalise_manifest_blob_suffix(
+			manifest.get("blob_suffix", null)
+		)
+		if not bool(parsed_suffix.get("ok", false)):
+			return {
+				"ok": false,
+				"reason": "Android 资源清单的 blob_suffix 非法。",
+				"path": manifest_path,
+			}
+		blob_suffix = str(parsed_suffix.get("suffix", ""))
+	if _android_stage_cancel:
+		return {
+			"ok": false,
+			"cancelled": true,
+			"reason": "已取消 Android 资源准备。",
+			"path": src_dir,
+		}
 	if (
 		bool(manifest.get("media_pak_in_apk", false))
 		and not FileAccess.file_exists(_android_media_path(manifest, src_dir, data_dir))
@@ -6061,7 +6099,6 @@ func _prepare_android_storage(
 		}
 	var version_changed := staged_version != expected_version
 	var copied := 0
-	var blob_suffix := str(manifest.get("blob_suffix", ""))
 	for rel in manifest_rels:
 		if _android_stage_cancel:
 			return {
@@ -6094,6 +6131,13 @@ func _prepare_android_storage(
 				"path": str(cleanup.get("path", data_dir)),
 			}
 		removed = int(cleanup.get("removed", 0))
+	if _android_stage_cancel:
+		return {
+			"ok": false,
+			"cancelled": true,
+			"reason": "已取消 Android 资源准备。",
+			"path": src_dir,
+		}
 	var version_tmp := version_path + ".tmp"
 	var wf := FileAccess.open(version_tmp, FileAccess.WRITE)
 	if wf == null:
@@ -6147,8 +6191,11 @@ func _android_media_ready(manifest: Dictionary, src_dir: String, data_dir: Strin
 ## separately from the staged files.
 func _android_media_path(manifest: Dictionary, src_dir: String, data_dir: String) -> String:
 	if bool(manifest.get("media_pak_in_apk", false)):
-		var blob_rel := str(manifest.get("media_pak_blob", "media.pak.blob.cfb"))
-		return src_dir.path_join(blob_rel)
+		var blob_value: Variant = manifest.get("media_pak_blob", "media.pak.blob.cfb")
+		var parsed_blob := _normalise_manifest_rel(blob_value)
+		if not bool(parsed_blob.get("ok", false)):
+			return ""
+		return src_dir.path_join(str(parsed_blob.get("rel", "")))
 	if FileAccess.file_exists(data_dir.path_join("media.pak")):
 		return data_dir.path_join("media.pak")
 	return ""
@@ -6181,6 +6228,26 @@ func _normalise_manifest_rel(value: Variant) -> Dictionary:
 	if segments.is_empty():
 		return {"ok": false}
 	return {"ok": true, "rel": "/".join(segments)}
+
+
+## Optional suffix appended to staged manifest sources. Reject separators,
+## parent segments and drive/ADS colons so `rel + suffix` stays inside `src_dir`.
+func _normalise_manifest_blob_suffix(value: Variant) -> Dictionary:
+	if not (value is String):
+		return {"ok": false}
+	var suffix := str(value)
+	for index in range(suffix.length()):
+		var code := suffix.unicode_at(index)
+		if code < 0x20 or code == 0x7F:
+			return {"ok": false}
+	if (
+		suffix.contains("/")
+		or suffix.contains("\\")
+		or suffix.contains("..")
+		or suffix.contains(":")
+	):
+		return {"ok": false}
+	return {"ok": true, "suffix": suffix}
 
 
 ## Removes files under `data/` that the new manifest no longer lists.
@@ -6288,24 +6355,41 @@ func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
 	return rename_err
 
 
+func _atomic_replace_backup_path(dst_path: String) -> String:
+	var stamp := Time.get_ticks_usec()
+	for attempt in range(1024):
+		var suffix := str(stamp) if attempt == 0 else "%d-%d" % [stamp, attempt]
+		var candidate := "%s.wolfbak-%s" % [dst_path, suffix]
+		if not FileAccess.file_exists(candidate) and not DirAccess.dir_exists_absolute(candidate):
+			return candidate
+	return "%s.wolfbak-%d" % [dst_path, Time.get_ticks_msec()]
+
+
 func _replace_file_atomic(tmp_path: String, dst_path: String) -> Error:
 	# The Rust helper maps to MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows,
 	# so an existing destination is swapped in one step instead of being deleted
-	# first. Do not fall back to delete+rename after a real failure: that is the
-	# window this helper exists to close.
+	# first. Without the helper, move the old target aside, swap the new file in,
+	# and restore the old target if the swap fails.
 	if wolf != null and wolf.has_method("replace_file_atomic"):
 		if int(wolf.replace_file_atomic(tmp_path, dst_path)) == OK:
 			return OK
 		return FAILED
-	var err := DirAccess.rename_absolute(tmp_path, dst_path)
-	if err == OK:
-		return OK
+	var backup_path := ""
 	if FileAccess.file_exists(dst_path):
-		var rm_err := DirAccess.remove_absolute(dst_path)
-		if rm_err != OK:
-			return rm_err
-		err = DirAccess.rename_absolute(tmp_path, dst_path)
-	return err
+		backup_path = _atomic_replace_backup_path(dst_path)
+		var backup_err := DirAccess.rename_absolute(dst_path, backup_path)
+		if backup_err != OK:
+			return backup_err
+	var rename_err := DirAccess.rename_absolute(tmp_path, dst_path)
+	if rename_err != OK:
+		if not backup_path.is_empty():
+			var restore_err := DirAccess.rename_absolute(backup_path, dst_path)
+			if restore_err != OK:
+				return restore_err
+		return rename_err
+	if not backup_path.is_empty():
+		DirAccess.remove_absolute(backup_path)
+	return OK
 
 
 func _resolve_data_root() -> String:
