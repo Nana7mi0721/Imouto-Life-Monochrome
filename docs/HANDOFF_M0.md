@@ -263,6 +263,26 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-18）
 
+* **2026-12-18 RayBurst 优先下载与导出预设版本同步（未发版）**：`tools/package/ios_actions.py`
+  的 Actions artifact 下载在 RayBurst 配置可用且可达时优先走本地下载（先 Aria2 JSON-RPC
+  `127.0.0.1:29100`，再 Extension API `127.0.0.1:29110`），任何缺失/不可达/取消/超时/失败
+  自动回退内置 HTTP；配置优先级：本机 RayBurst `config.json` 自动探测 → 未跟踪
+  `work/out/rayburst.json` → `RAYBURST_*`/`LWSMF_RAYBURST_*` 环境变量 → helper 参数；仅回环地址，
+  密钥不打印。TUI 仪表盘新增 RayBurst 状态、菜单 `[r]` 配置（`save_local_rayburst_config`，
+  Windows 仅当前用户 ACL）与 `--no-rayburst`。`tools/package/export_preset_template.py` 扩展
+  `--set`/`--set-raw`，`package-godot.sh`/`package-android.sh`/`package-ios.sh` 在导出前临时写入
+  本次 `--version` 对应的 Windows `file_version`/`product_version`、Android
+  `version/name`/`version/code`、iOS `application/short_version`/`application/version`
+  （versionCode/build 按 `major*10000+minor*100+patch`，`0.1.5` → `105`），退出时由 trap 恢复
+  `godot/export_presets.cfg`，修复 `--version 0.1.5` 被旧 `0.1.4.0` 预设守卫中止的问题。
+  验证：Python `tools` 33/33 + `tools/package` 58/58、全部 `tools/**/*.sh` `bash -n`、
+  `release_audit --repo-scan` `leaks=0`；本机 RayBurst 探测可达（`rpc:29100`）；
+  `package-godot.sh --version 0.1.5 --skip-build --no-setup` 真实导出成功，exe
+  `FileVersion`/`ProductVersion` 为 `0.1.5.0` 且预设自动恢复为 `0.1.4.0`；
+  `package-android.sh --version 0.1.5 --debug --skip-build` 真实导出成功，`aapt` 读取
+  `versionCode=105`/`versionName=0.1.5` 且预设恢复。未触发真实 Actions run，
+  未创建 tag/Release 或上传发布资产。
+
 * **2026-12-18 三端发布工具链与 iOS Actions 改造（未发版）**：TUI `ios` profile 改为
   **GitHub Actions（`ios-unsigned.yml`，macOS runner + aggressive iOS 定制模板）构建 engine-only IPA
   → 本地 `tools/inject-ios-data.sh` 注入 Data 生成 full IPA**，不再要求本机 macOS/Xcode；

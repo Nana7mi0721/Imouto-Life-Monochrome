@@ -3791,3 +3791,35 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     显示三端工具齐全；`--profile ios --dry-run --force` 与 `--profile all --dry-run --force` exit 0 且不联网；
     只读 GitHub API 认证解析成功（`GITHUB_AUTH_OK source=git-credential`，未触发真实 Actions run）。
     未创建 tag / Release 或上传发布资产。
+
+* **2026-12-18 RayBurst 优先下载与导出预设版本同步（未发版）**：
+  - **RayBurst 下载（`tools/package/ios_actions.py`、`tools/package_tui.py`）**：GitHub Actions
+    artifact 下载改为「配置可用且本机 RayBurst 可达则优先，失败自动回退内置 HTTP」：先探测并走
+    Aria2 JSON-RPC（默认 `127.0.0.1:29100`，RPC 下载用唯一临时文件后原子替换），否则走 Extension
+    API（默认 `127.0.0.1:29110` 的 `/add` + `/tasks`）；仅允许回环 host，拒绝下载目录外文件与
+    符号链接输出，RayBurst 结果同样校验 artifact 大小上限；密钥不打印/不写日志。配置优先级从低到高：
+    本机 RayBurst 桌面端 `config.json` 自动探测（`extensionApiPort`/`extensionApiSecret`/
+    `rpcListenPort`/`rpcSecret`/`dir`）→ 未跟踪的 `work/out/rayburst.json` →
+    `RAYBURST_*`/`LWSMF_RAYBURST_*` 环境变量 → helper 参数（`--rayburst-port`/
+    `--rayburst-rpc-port`/`--rayburst-dir`）；新增 `save_local_rayburst_config`（Windows
+    `icacls` 仅当前用户 ACL、非 Windows `0600`）与 TUI 菜单 `[r]`、仪表盘状态行、`--no-rayburst`；
+    `LWSMF_NO_RAYBURST=1` 亦可禁用。`--dry-run` 只打印配置来源，不探测/不联网。
+  - **导出预设版本同步（`tools/package/export_preset_template.py`、`tools/package-godot.sh`、
+    `package-android.sh`、`package-ios.sh`）**：扩展为通用 `--set`/`--set-raw`（保留 `--template`
+    兼容），三端脚本在导出前备份并按 `--version` 临时写入 `godot/export_presets.cfg` 的版本字段，
+    退出（含失败）由 trap 恢复：Windows `application/file_version`/`product_version` 补足四段；
+    Android `version/name`/`version/code`（`major*10000+minor*100+patch`，如 `0.1.5` → `105`）；
+    iOS `application/short_version`（基础版本）/`application/version`（同一 build 号）。修复直接用
+    `--version 0.1.5` 打包时被 `0.1.4.0` 预设版本守卫中止的问题。
+  - **验证**：`py_compile` 通过；全部 `tools/**/*.sh` `bash -n` 通过；Python `tools` **33/33**、
+    `tools/package` **58/58**（新增 RayBurst 配置/扩展 API/RPC/回退/ACL/防穿越与导出预设补丁回归）；
+    `release_audit.py --repo-scan` `leaks=0`；本机 RayBurst 实测探测可达（`source=rayburst-app-config`,
+    `detail=rpc:29100`, `download_dir=E:\Downloads`）；`package-godot.sh --version 0.1.5
+    --data-root work/Data --skip-build --no-setup --template <aggressive>` 真实导出成功，
+    产物 `work/out/dist/godot/0.1.5/Imouto Life.exe` 的 `FileVersion`/`ProductVersion` 均为
+    `0.1.5.0`，退出后 `godot/export_presets.cfg` 自动恢复为 `0.1.4.0`/`0.1.4`/`8`/`9`；
+    `package-android.sh --version 0.1.5 --debug --skip-build --delta-src
+    work/out/delta/0.1.5/media-src` 真实导出通过，`aapt` 读取 `versionCode=105` /
+    `versionName=0.1.5` 且预设恢复；
+    `package_tui.py --list` 与 `--profile ios --dry-run --force` exit 0。未触发真实 Actions run，
+    未创建 tag / Release 或上传发布资产。

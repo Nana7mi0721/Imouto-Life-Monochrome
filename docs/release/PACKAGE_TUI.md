@@ -39,7 +39,7 @@ py -3 tools/package_tui.py --list
 Godot、NSIS、官方导出模板（Windows/Android/iOS）、Android JDK/NDK 与
 `aarch64-linux-android` Rust 目标、Android debug/release keystore 状态、
 定制 aggressive 模板、GitHub Actions 就绪度（repo / 凭据候选 / workflow）、
-iOS 字体、数据根、`WOLFDLT1` 媒体 v2
+RayBurst 下载器状态、iOS 字体、数据根、`WOLFDLT1` 媒体 v2
 staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 显式指定解释器时可设 `PYTHON_BIN=<python.exe>`。
 `package_tui.bat` 在携带 CLI 参数或非 0 退出时暂停以便查看结果，
@@ -70,6 +70,8 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
    `SHA256SUMS.txt`、ZIP CRC 与模板必需文件校验后下载到：
    - `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`
    - `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`
+   下载时若本机 RayBurst 可用则优先经 RayBurst（RPC 29100 / Extension API
+   29110），不可用或失败时自动回退内置 HTTP（详见 §2.1）。
 3. 调用 `tools/inject-ios-data.sh`，把 `work/out/dist/godot/<version>/Data`
    （缺失时回退 `--data-root` 中含 `media.pak` 的 Data）与自动探测到的
    `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出
@@ -91,6 +93,38 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
 分支/标签（默认当前分支），`--ios-run-id N` 复用已有 run 只下载不触发。
 实跑需要 token 具备 Actions 写权限（dispatch）与读取权限；`--dry-run` 会把
 `--dry-run` 传给 helper，仅打印计划，不访问网络、不写产物。
+
+### 2.1 RayBurst 加速下载
+
+`ios_actions.py` 下载 GitHub Actions artifact 时优先使用本机 RayBurst（只允许
+回环地址 `127.0.0.1` / `localhost` / `::1`）：
+
+1. 若探测到 Aria2 JSON-RPC（默认 `127.0.0.1:29100`）可用，优先通过 RPC 下载；
+2. 否则走 RayBurst Extension API（默认 `127.0.0.1:29110`）的 `/add` + `/tasks`；
+3. 任何配置缺失、不可达、桌面端取消、超时或下载失败都会打印告警并自动回退
+   内置 HTTP 下载，不阻断打包。
+
+配置优先级从低到高：RayBurst 桌面端 `config.json`（自动读取端口/密钥/目录，
+密钥永不打印）→ 仓库未跟踪的 `work/out/rayburst.json` → 环境变量
+（`LWSMF_RAYBURST_*` 或 `RAYBURST_SECRET` / `RAYBURST_RPC_SECRET` /
+`RAYBURST_PORT` / `RAYBURST_RPC_PORT` / `RAYBURST_DOWNLOAD_DIR`）→ helper 参数
+`--rayburst-port` / `--rayburst-rpc-port` / `--rayburst-dir`。
+
+交互菜单 `[r]` 可配置并检测 RayBurst，配置写入 `work/out/rayburst.json`
+（Windows 用 `icacls` 限制为当前用户，非 Windows 为 `0600`）。`--no-rayburst`
+或 `LWSMF_NO_RAYBURST=1` 可强制使用内置 HTTP；仪表盘会显示
+`OK / WARN / OFF / HTTP` 状态。`--dry-run` 只打印 RayBurst 配置来源，不探测、
+不联网。
+
+### 2.2 版本号与导出预设
+
+TUI 的 `--version` 可以直接用于新版本打包：Windows 的
+`application/file_version` / `product_version`、Android 的 `version/name` /
+`version/code`、iOS 的 `application/short_version` / `application/version` 会在
+导出前由 `tools/package/export_preset_template.py` 临时写入对应 preset
+（`version/code` 与 iOS build 统一按 `major*10000 + minor*100 + patch` 计算，
+如 `0.1.5` → `105`），脚本退出（含失败）时通过 trap 恢复
+`godot/export_presets.cfg`，不需要为每次打包手工提交预设版本号。
 
 Android profile 沿用 `tools/package-android.sh` 的默认 debug 签名，适合本地
 安装。为避免覆盖正式 release APK，TUI 会把 debug 产物隔离到
@@ -188,7 +222,8 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 
 校验只读文件，不启动游戏窗口、不模拟按键、不抢前台。交互菜单另提供
 `[m]`（预生成/核验 `media-stage`）、`[d]`（环境与 `release_audit --repo-scan`
-隐私审计）、`[n]`（Windows Low-IL 修复）与 `[c]`（默认配置编辑）。
+隐私审计）、`[n]`（Windows Low-IL 修复）、`[r]`（RayBurst 配置/检测）与
+`[c]`（默认配置编辑）。
 
 底层 Godot 导入/导出经 `tools/run_godot_headless.py` 包装，三端打包完成后
 还会自动运行 `tools/release_audit.py`。因此成功的 Windows/Android/iOS

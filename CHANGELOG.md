@@ -16,7 +16,8 @@
   更新 `work/out/dist/ios/<version>/SHA256SUMS.txt`；环境仪表盘新增官方导出模板
   （Windows/Android/iOS）、Android Rust target、GitHub Actions 就绪度与 iOS 字体
   状态，显示 Android debug/release keystore 存在性（不读取口令），并拆分
-  Windows/NSIS 与 Android/JDK/NDK 行。
+  Windows/NSIS 与 Android/JDK/NDK 行；新增 RayBurst 下载器状态行、交互菜单
+  `[r]` 本地配置/检测入口与 `--no-rayburst` 开关。
 - **iOS Actions helper（`tools/package/ios_actions.py`）**：仅用 Python 标准库
   触发并轮询 `ios-unsigned.yml`（传入 `version`/`request_id`），按
   `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` → `gh auth token`
@@ -28,15 +29,35 @@
   记录 `ios.template.json`，本地模板校验通过且哈希与本次 run 一致时跳过模板 artifact
   重复下载（Windows/Android 继续复用本地 aggressive 模板，iOS Actions 继续命中
   模板 cache）。
+- **RayBurst 优先下载（`tools/package/ios_actions.py`）**：Actions artifact 下载
+  在配置可用且本机 RayBurst 可达时优先走本地下载（先 Aria2 JSON-RPC 29100，
+  再 Extension API 29110），配置缺失、不可达、桌面端取消、超时或失败自动回退
+  内置 HTTP。配置优先级：RayBurst 桌面端 `config.json` 自动探测 →
+  未跟踪的 `work/out/rayburst.json`（TUI 菜单 `[r]` 写入，Windows 仅当前用户
+  ACL）→ `RAYBURST_*`/`LWSMF_RAYBURST_*` 环境变量 → helper 端口/目录参数；
+  仅允许回环地址，密钥不打印；`--no-rayburst` / `LWSMF_NO_RAYBURST=1` 可禁用。
+- **导出预设版本同步（`tools/package/export_preset_template.py` 与三端打包脚本）**：
+  `--version` 打包时在导出前临时写入 `godot/export_presets.cfg` 的版本字段并
+  在退出（含失败）时由 trap 恢复：Windows `file_version`/`product_version`
+  补足四段，Android `version/name`/`version/code`，iOS
+  `application/short_version`/`application/version`；Android versionCode 与
+  iOS build 统一按 `major*10000 + minor*100 + patch` 计算（`0.1.5` → `105`）。
+  修复直接以 `--version 0.1.5` 打包 Godot Windows 时因预设仍为 `0.1.4.0`
+  而中止的问题，无需先手工提交预设版本号。
 - **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
   新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
   版本，打包命令显式透传 `--version`。
-- **验证**：Python `tools` 30/30、`tools/package` 45/45；`py_compile`、全部
+- **验证**：Python `tools` 33/33、`tools/package` 58/58；`py_compile`、全部
   `tools/**/*.sh` 的 `bash -n`、`ios-unsigned.yml` YAML 解析与
   `release_audit.py --repo-scan`（`leaks=0`）通过；`package_tui.py --profile ios
   --dry-run --force` 与 `--profile all --dry-run --force` 均 exit 0 且不联网；
-  GitHub Actions 只读认证解析成功（`source=git-credential`）。未创建 tag /
-  Release、未上传发布资产、未触发真实 Actions 运行。
+  `package-godot.sh --version 0.1.5 --skip-build --no-setup` 真实导出通过，
+  exe `FileVersion`/`ProductVersion` 为 `0.1.5.0` 且 `export_presets.cfg` 自动
+  恢复为 `0.1.4.0`；Android debug 真实导出通过，`aapt` 读取
+  `versionCode=105`/`versionName=0.1.5` 且预设恢复为 `0.1.4`/`9`；本机 RayBurst
+  探测可达（`rpc:29100`）；GitHub Actions 只读
+  认证解析成功（`source=git-credential`）。未创建 tag / Release、未上传发布资产、
+  未触发真实 Actions 运行。
 
 ### 安全纵深加固与长尾收口（两阶段整改 P1-W1–P2-W4）
 - **打包与发布（P1-W1/P1-W2）**：`package-godot.sh` 的排除过滤器改为逐 token 校验；

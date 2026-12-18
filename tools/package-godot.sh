@@ -252,18 +252,33 @@ restore_export_preset() {
     fi
 }
 
-apply_custom_template() {
-    [ -n "$TEMPLATE_OPT" ] || return 0
-    [ -f "$TEMPLATE_OPT" ] || die "custom Windows template not found: $TEMPLATE_OPT"
+apply_preset_overrides() {
+    if [ -n "$TEMPLATE_OPT" ]; then
+        [ -f "$TEMPLATE_OPT" ] || die "custom Windows template not found: $TEMPLATE_OPT"
+    fi
     TEMPLATE_BACKUP="$REPO/work/out/export_presets.godot.$$.cfg"
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
     trap restore_export_preset EXIT
+    local patch_args=(
+        --preset-file "$PRESET_FILE"
+        --preset "$PRESET_NAME"
+        --set "application/file_version=$VERSION4"
+        --set "application/product_version=$VERSION4"
+    )
+    if [ -n "$TEMPLATE_OPT" ]; then
+        patch_args+=(--template "$TEMPLATE_OPT")
+    fi
     "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
-        --preset-file "$PRESET_FILE" \
-        --preset "$PRESET_NAME" \
-        --template "$TEMPLATE_OPT"
-    echo "==> custom Windows template: $TEMPLATE_OPT"
+        "${patch_args[@]}"
+    [ "$(preset_value application/file_version)" = "$VERSION4" ] || \
+        die "failed to apply application/file_version=$VERSION4 to export preset"
+    [ "$(preset_value application/product_version)" = "$VERSION4" ] || \
+        die "failed to apply application/product_version=$VERSION4 to export preset"
+    echo "==> Windows preset version: $VERSION4"
+    if [ -n "$TEMPLATE_OPT" ]; then
+        echo "==> custom Windows template: $TEMPLATE_OPT"
+    fi
 }
 
 preset_value() {
@@ -494,16 +509,14 @@ grep -Fq 'application/modify_resources=true' "$PRESET_FILE" || \
     die "export preset $PRESET_NAME must enable Windows resource modification"
 grep -Fq 'application/icon="res://icon_windows.png"' "$PRESET_FILE" || \
     die "export preset $PRESET_NAME must use res://icon_windows.png"
-PRESET_FILE_VERSION="$(preset_value application/file_version)"
-PRESET_PRODUCT_VERSION="$(preset_value application/product_version)"
+grep -Eq '^application/file_version="' "$PRESET_FILE" || \
+    die "export preset $PRESET_NAME must define application/file_version"
+grep -Eq '^application/product_version="' "$PRESET_FILE" || \
+    die "export preset $PRESET_NAME must define application/product_version"
 APP_PUBLISHER="$(preset_value application/company_name)"
 PRESET_PRODUCT_NAME="$(preset_value application/product_name)"
 PRESET_FILE_DESCRIPTION="$(preset_value application/file_description)"
 APP_COPYRIGHT="$(preset_value application/copyright)"
-[ "$PRESET_FILE_VERSION" = "$VERSION4" ] || \
-    die "export preset $PRESET_NAME must set application/file_version=$VERSION4"
-[ "$PRESET_PRODUCT_VERSION" = "$VERSION4" ] || \
-    die "export preset $PRESET_NAME must set application/product_version=$VERSION4"
 [ -n "$APP_PUBLISHER" ] || die "export preset $PRESET_NAME must set application/company_name"
 [ "$PRESET_PRODUCT_NAME" = "$GAME_FOLDER_NAME" ] || \
     die "export preset $PRESET_NAME must set application/product_name"
@@ -782,7 +795,7 @@ mkdir -p "$OUT_DIR"
 
 EXPORT_EXE_WIN="$(cygpath -w "$EXPORT_EXE")"
 GODOT_PROJECT_WIN="$(cygpath -w "$GODOT_PROJECT")"
-apply_custom_template
+apply_preset_overrides
 echo "==> exporting Godot release"
 "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
     --godot "$(cygpath -w "$GODOT")" \

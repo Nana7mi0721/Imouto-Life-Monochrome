@@ -11,14 +11,17 @@ does not duplicate their staging logic; it provides a unified control surface:
 * post-build ``--verify`` with PE/ZIP magic, SHA-256 checksums, ``release_audit.py``,
   and Windows Low-IL inspection.
 
-It deliberately never stores passwords or signing secrets and never launches a
-game window. Windows executables are only opened for a PE/ZIP magic check.
+It never stores signing passwords and never launches a game window. The
+optional RayBurst API secret is stored only in untracked
+``work/out/rayburst.json`` with current-user-only permissions. Windows
+executables are only opened for a PE/ZIP magic check.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import hashlib
 import json
 import os
@@ -235,6 +238,7 @@ class Options:
     ios_font: str = ""
     ios_ref: str = ""
     ios_run_id: str = ""
+    no_rayburst: bool = False
     no_clean_text: bool = False
 
 
@@ -984,6 +988,7 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "delta": delta,
         "pak": pak,
         "github": inspect_github_env(),
+        "rayburst": ios_actions.inspect_rayburst(REPO_ROOT, probe=not opts.dry_run),
         "ios_ipas": discover_ios_engine_ipas(opts.version),
         "ios_font": find_ios_font(opts),
     }
@@ -1006,6 +1011,30 @@ def _delta_summary_text(delta: dict[str, Any]) -> str:
         extra = f", {fmt_mib(staged)}" if staged else ""
         return f"旧版 Mode 1 缓存{extra}（不复用，构建时按 v2 重建）"
     return "未生成（构建 godot/android 时生成，或执行 media-stage）"
+
+
+def _rayburst_summary_text(info: dict[str, Any]) -> str:
+    if not info.get("enabled", True):
+        return "已禁用（--no-rayburst / LWSMF_NO_RAYBURST）"
+    if info.get("source") == "invalid":
+        return f"配置无效（{info.get('detail') or 'unknown'}）→ 回退内置 HTTP"
+    if not info.get("configured"):
+        return (
+            "未配置密钥（回退内置 HTTP；可设置 RAYBURST_SECRET 或 "
+            "work/out/rayburst.json）"
+        )
+    if str(info.get("detail") or "").startswith("not probed"):
+        return (
+            f"已配置（source={info.get('source') or '-'}；dry-run 未探测，"
+            "实际运行将优先使用）"
+        )
+    if info.get("reachable"):
+        return (
+            f"就绪 ({info.get('detail') or 'ok'}) | "
+            f"source={info.get('source') or '-'} | "
+            f"保存目录={info.get('download_dir') or '-'}"
+        )
+    return f"不可用（{info.get('detail') or 'unknown'}）→ 回退内置 HTTP"
 
 
 def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> None:
@@ -1059,6 +1088,15 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
         )
     )
     print(f"iOS 链路  : GitHub Actions + 本地注入 | {github_text}")
+    rayburst = env.get("rayburst")
+    print(
+        "RayBurst  : "
+        + (
+            _rayburst_summary_text(rayburst)
+            if isinstance(rayburst, dict)
+            else "未知"
+        )
+    )
     print(
         f"iOS 字体  : {env.get('ios_font') or '未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf（可使用系统字体）'}"
     )
@@ -1086,6 +1124,9 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
             f" GitHub Actions: {github.get('repo') or github.get('error') or '未解析'}"
             f" | 凭据={auth_text} | workflow={'OK' if github.get('workflow') else '缺失'}"
         )
+        rayburst = env.get("rayburst")
+        if isinstance(rayburst, dict):
+            print(f" RayBurst: {_rayburst_summary_text(rayburst)}")
         print(f" iOS: GitHub Actions 定制模板 + 本地注入（engine IPA {len(env.get('ios_ipas') or [])} 个）")
         print(f" 媒体 v2: {_delta_summary_text(env['delta'])}")
         print("=" * 72)
@@ -1185,6 +1226,23 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         f"repo={rich_escape(str(github.get('repo') or github.get('error') or '未解析'))} | "
         f"凭据={rich_escape(','.join(auth_sources) if auth_sources else '无')} | "
         f"workflow={'OK' if github.get('workflow') else '缺失'}",
+    )
+    rayburst = env.get("rayburst") if isinstance(env.get("rayburst"), dict) else {}
+    rb_enabled = bool(rayburst.get("enabled", True))
+    rb_configured = bool(rayburst.get("configured"))
+    rb_reachable = bool(rayburst.get("reachable"))
+    if not rb_enabled:
+        rb_badge = "[dim]OFF[/dim]"
+    elif rb_reachable:
+        rb_badge = "[bold green]OK[/bold green]"
+    elif rb_configured:
+        rb_badge = "[bold yellow]WARN[/bold yellow]"
+    else:
+        rb_badge = "[dim]HTTP[/dim]"
+    table.add_row(
+        "RayBurst 下载",
+        rb_badge,
+        rich_escape(_rayburst_summary_text(rayburst) if rayburst else "未知"),
     )
     table.add_row(
         "Data 与干净存档",
@@ -1420,6 +1478,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             actions_args.extend(["--run-id", opts.ios_run_id])
         if opts.dry_run:
             actions_args.append("--dry-run")
+        if opts.no_rayburst:
+            actions_args.append("--no-rayburst")
         commands.append(
             Command(
                 "ios-actions",
@@ -2465,6 +2525,53 @@ def prompt_yes(text: str, default: bool = False) -> bool:
     return value in ("y", "yes")
 
 
+def prompt_secret(text: str) -> str:
+    try:
+        return getpass.getpass(f"{text}: ").strip()
+    except (EOFError, OSError):
+        return ""
+
+
+def configure_rayburst_interactive() -> None:
+    try:
+        cfg = ios_actions.resolve_rayburst_config(REPO_ROOT)
+    except ios_actions.IosActionsError as exc:
+        print(f"WARN: 当前 RayBurst 配置无效: {exc}")
+        return
+    print()
+    print("--- RayBurst 本地下载加速 ---")
+    print(f"当前状态: {_rayburst_summary_text(ios_actions.inspect_rayburst(REPO_ROOT))}")
+    enabled = prompt_yes("启用 RayBurst 优先下载 GitHub Actions 产物？", cfg.enabled)
+    secret = ""
+    rpc_secret = ""
+    download_dir = cfg.download_dir
+    if enabled:
+        secret = prompt_secret(
+            "RayBurst 扩展 API 密钥（端口 29110，留空保持现有设置）"
+        )
+        rpc_secret = prompt_secret(
+            "RayBurst/Aria2 RPC 密钥（端口 29100，可选，留空保持现有设置）"
+        )
+        download_dir = prompt(
+            "RayBurst 默认保存目录（用于定位产物，留空自动识别）", download_dir
+        )
+    try:
+        saved = ios_actions.save_local_rayburst_config(
+            REPO_ROOT,
+            enabled=enabled,
+            port=cfg.port,
+            rpc_port=cfg.rpc_port,
+            secret=secret,
+            rpc_secret=rpc_secret,
+            download_dir=download_dir,
+        )
+    except ios_actions.IosActionsError as exc:
+        print(f"WARN: 保存 RayBurst 配置失败: {exc}")
+        return
+    info = ios_actions.inspect_rayburst(REPO_ROOT)
+    print(f"已保存 {rel(saved)}：{_rayburst_summary_text(info)}")
+
+
 def _choose_ios_ipa_interactive(opts: Options) -> str:
     discovered = discover_ios_engine_ipas(opts.version)
     default_ipa = opts.ios_ipa or (rel(discovered[0]) if discovered else "")
@@ -2557,6 +2664,7 @@ def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
         ("v", "verify        校验已构建产物（PE/ZIP + SHA-256 + release_audit）", "white"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
         ("n", "integrity     检测并修复 Windows Low Integrity 可执行文件", "dim"),
+        ("r", "rayburst     配置/检测本地 RayBurst 下载加速（Actions 产物优先走本地）", "cyan"),
         ("c", "config        修改并保存默认版本 / 数据根 / skip-build", "yellow"),
         ("l", "list          查看 profile 详情", "dim"),
         ("q", "退出", "dim"),
@@ -2626,9 +2734,12 @@ def interactive_loop(base: Options) -> int:
             except (EOFError, KeyboardInterrupt):
                 return 0
             continue
+        if choice in ("r", "rayburst"):
+            configure_rayburst_interactive()
+            continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-7、a、m、v、d、n、c、l 或 q。")
+            print("无效选择，请输入 1-7、a、m、v、d、n、r、c、l 或 q。")
             continue
         if profile_name == "verify":
             code = run_verify_all(opts)
@@ -2719,6 +2830,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="ios profile 复用已有 Actions run id，不触发新构建",
     )
     parser.add_argument(
+        "--no-rayburst",
+        action="store_true",
+        help="iOS Actions artifact 下载禁用 RayBurst，强制使用内置 HTTP",
+    )
+    parser.add_argument(
         "--no-clean-text",
         action="store_true",
         help="跳过打包前的显示文本清洗（仅用于对照排查）",
@@ -2744,6 +2860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ios_font=str(args.ios_font),
         ios_ref=str(args.ios_ref),
         ios_run_id=str(args.ios_run_id),
+        no_rayburst=bool(args.no_rayburst),
         no_clean_text=bool(args.no_clean_text),
     )
 

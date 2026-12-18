@@ -91,6 +91,16 @@ TUI 会调用 `tools/package/ios_actions.py`：
    `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
    并更新 `SHA256SUMS.txt`。
 
+artifact 下载优先使用本机 RayBurst（若已安装/配置且可达）：先尝试
+Aria2 JSON-RPC（默认 `127.0.0.1:29100`），再尝试 Extension API（默认
+`127.0.0.1:29110`）；配置缺失、不可达、桌面端取消、超时或失败时自动回退
+内置 HTTP，不会阻断打包。配置来源从低到高为：RayBurst 桌面端
+`config.json` 自动探测 → 未跟踪的 `work/out/rayburst.json`（TUI 菜单 `[r]`
+可写入，密钥仅当前用户可读）→ `RAYBURST_*` / `LWSMF_RAYBURST_*` 环境变量 →
+helper 的 `--rayburst-port` / `--rayburst-rpc-port` / `--rayburst-dir`。
+`--no-rayburst` 或 `LWSMF_NO_RAYBURST=1` 可强制使用内置 HTTP；密钥不会打印
+到终端或日志。
+
 凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `work/out/github_token.txt` →
 `gh auth token` → `git credential fill` 自动尝试；dispatch 需要 Actions 写
 权限（classic PAT 需 `repo` + `workflow`，fine-grained PAT 需 Actions

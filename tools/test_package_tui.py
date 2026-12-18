@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -250,6 +252,129 @@ class PackageTuiTests(unittest.TestCase):
         assert commands2 is not None
         self.assertIn("--run-id", commands2[0].argv)
         self.assertIn("12345", commands2[0].argv)
+
+    def test_ios_profile_commands_pass_no_rayburst_when_disabled(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"PAK")
+        (data / "Save").mkdir()
+        (data / "Save" / "System.sav").write_bytes(b"System")
+        opts = package_tui.Options(
+            version="0.1.4",
+            data_root=str(data),
+            dry_run=True,
+            no_rayburst=True,
+        )
+        commands = package_tui.build_commands("ios", opts, "bash")
+        assert commands is not None
+        actions, inject = commands
+        self.assertIn("--no-rayburst", actions.argv)
+        self.assertNotIn("--no-rayburst", inject.argv)
+
+    def test_rayburst_summary_text_variants(self) -> None:
+        self.assertIn(
+            "已禁用",
+            package_tui._rayburst_summary_text({"enabled": False}),
+        )
+        not_configured = package_tui._rayburst_summary_text(
+            {"enabled": True, "configured": False}
+        )
+        self.assertIn("回退内置 HTTP", not_configured)
+        invalid = package_tui._rayburst_summary_text(
+            {
+                "enabled": True,
+                "configured": False,
+                "source": "invalid",
+                "detail": "bad host",
+            }
+        )
+        self.assertIn("配置无效", invalid)
+        self.assertIn("bad host", invalid)
+        not_probed = package_tui._rayburst_summary_text(
+            {
+                "enabled": True,
+                "configured": True,
+                "reachable": False,
+                "detail": "not probed (dry-run)",
+                "source": "rayburst-app-config",
+            }
+        )
+        self.assertIn("dry-run 未探测", not_probed)
+        ready = package_tui._rayburst_summary_text(
+            {
+                "enabled": True,
+                "configured": True,
+                "reachable": True,
+                "detail": "ext:29110 (v3)",
+                "source": "work/out/rayburst.json",
+                "download_dir": r"E:\Downloads",
+            }
+        )
+        self.assertIn("就绪", ready)
+        self.assertIn("ext:29110", ready)
+        unreachable = package_tui._rayburst_summary_text(
+            {
+                "enabled": True,
+                "configured": True,
+                "reachable": False,
+                "detail": "connection refused",
+            }
+        )
+        self.assertIn("不可用", unreachable)
+        self.assertIn("回退内置 HTTP", unreachable)
+
+    def test_configure_rayburst_interactive_saves_secret_without_printing(self) -> None:
+        dl_dir = self.root / "dl"
+        cfg = package_tui.ios_actions.RayBurstConfig(
+            enabled=True,
+            port=29110,
+            rpc_port=29100,
+            download_dir=str(dl_dir),
+        )
+        saved = self.root / "work/out/rayburst.json"
+        info = {
+            "enabled": True,
+            "configured": True,
+            "reachable": True,
+            "detail": "ext:29110 (v3)",
+            "source": "work/out/rayburst.json",
+            "download_dir": str(dl_dir),
+        }
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(
+                package_tui.ios_actions,
+                "resolve_rayburst_config",
+                return_value=cfg,
+            ),
+            mock.patch.object(
+                package_tui.ios_actions, "inspect_rayburst", return_value=info
+            ),
+            mock.patch.object(
+                package_tui.ios_actions,
+                "save_local_rayburst_config",
+                return_value=saved,
+            ) as save_mock,
+            mock.patch("builtins.input", side_effect=["", ""]),
+            mock.patch.object(
+                package_tui.getpass, "getpass", side_effect=["top-secret", ""]
+            ),
+            redirect_stdout(out),
+        ):
+            package_tui.configure_rayburst_interactive()
+        save_mock.assert_called_once_with(
+            self.root,
+            enabled=True,
+            port=29110,
+            rpc_port=29100,
+            secret="top-secret",
+            rpc_secret="",
+            download_dir=str(dl_dir),
+        )
+        rendered = out.getvalue()
+        self.assertNotIn("top-secret", rendered)
+        self.assertIn("已保存", rendered)
 
     def test_discover_ios_engine_ipas_skips_full_ipa(self) -> None:
         actions_dir = self.root / "ios-actions"

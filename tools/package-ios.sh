@@ -222,19 +222,35 @@ verify_custom_template() {
     done
 }
 
-apply_custom_template() {
-    [ -n "$TEMPLATE_OPT" ] || return 0
+apply_preset_overrides() {
     [ -n "$PYTHON_BIN" ] || die "Python 3 was not found; set PYTHON"
     [ -f "$PRESET_TEMPLATE_TOOL" ] || \
         die "export-template helper missing: $PRESET_TEMPLATE_TOOL"
+    if [ -n "$TEMPLATE_OPT" ]; then
+        [ -f "$TEMPLATE_OPT" ] || die "custom iOS template not found: $TEMPLATE_OPT"
+    fi
     TEMPLATE_BACKUP="$REPO/work/out/export_presets.ios.$$.cfg"
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
+    local patch_args=(
+        --preset-file "$PRESET_FILE"
+        --preset "iOS"
+        --set "application/short_version=$BASE_VERSION"
+        --set "application/version=$VERSION_CODE"
+    )
+    if [ -n "$TEMPLATE_OPT" ]; then
+        patch_args+=(--template "$TEMPLATE_OPT")
+    fi
     "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
-        --preset-file "$PRESET_FILE" \
-        --preset "iOS" \
-        --template "$TEMPLATE_OPT"
-    echo "==> custom iOS template: $TEMPLATE_OPT"
+        "${patch_args[@]}"
+    grep -Fq "application/short_version=\"$BASE_VERSION\"" "$PRESET_FILE" || \
+        die "failed to apply application/short_version=$BASE_VERSION to iOS export preset"
+    grep -Fq "application/version=\"$VERSION_CODE\"" "$PRESET_FILE" || \
+        die "failed to apply application/version=$VERSION_CODE to iOS export preset"
+    echo "==> iOS preset version: $BASE_VERSION (build=$VERSION_CODE)"
+    if [ -n "$TEMPLATE_OPT" ]; then
+        echo "==> custom iOS template: $TEMPLATE_OPT"
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -274,6 +290,22 @@ case "$OS" in
         exit 1
         ;;
 esac
+
+BASE_VERSION="${VERSION%%-*}"
+VERSION_CODE="$("$PYTHON_BIN" - "$BASE_VERSION" <<'PY'
+import re
+import sys
+
+match = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", sys.argv[1])
+if not match:
+    print(1)
+else:
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    patch = int(match.group(3) or 0)
+    print(major * 10000 + minor * 100 + patch)
+PY
+)"
 
 if [ -z "$OUT_DIR" ]; then
     OUT_DIR="$REPO/work/out/dist/ios/$VERSION"
@@ -423,7 +455,7 @@ fi
 
 EXPORT_TARGET="$OUT_DIR/ImoutoLife.xcodeproj"
 echo "==> exporting Godot iOS project only: $EXPORT_TARGET"
-apply_custom_template
+apply_preset_overrides
 "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
     --godot "$GODOT" \
     --project "$REPO/godot" \

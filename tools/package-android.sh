@@ -291,17 +291,32 @@ restore_export_preset() {
     fi
 }
 
-apply_custom_template() {
-    [ -n "$TEMPLATE_OPT" ] || return 0
-    [ -f "$TEMPLATE_OPT" ] || die "custom Android template not found: $TEMPLATE_OPT"
+apply_preset_overrides() {
+    if [ -n "$TEMPLATE_OPT" ]; then
+        [ -f "$TEMPLATE_OPT" ] || die "custom Android template not found: $TEMPLATE_OPT"
+    fi
     TEMPLATE_BACKUP="$REPO/work/out/export_presets.android.$$.cfg"
     mkdir -p "$REPO/work/out"
     cp -f -- "$PRESET_FILE" "$TEMPLATE_BACKUP"
+    local patch_args=(
+        --preset-file "$PRESET_FILE"
+        --preset "$PRESET_NAME"
+        --set "version/name=$VERSION"
+        --set-raw "version/code=$VERSION_CODE"
+    )
+    if [ -n "$TEMPLATE_OPT" ]; then
+        patch_args+=(--template "$TEMPLATE_OPT")
+    fi
     "$PYTHON_BIN" "$PRESET_TEMPLATE_TOOL" \
-        --preset-file "$PRESET_FILE" \
-        --preset "$PRESET_NAME" \
-        --template "$TEMPLATE_OPT"
-    echo "==> custom Android template: $TEMPLATE_OPT"
+        "${patch_args[@]}"
+    grep -Fq "version/name=\"$VERSION\"" "$PRESET_FILE" || \
+        die "failed to apply version/name=$VERSION to Android export preset"
+    grep -Fq "version/code=$VERSION_CODE" "$PRESET_FILE" || \
+        die "failed to apply version/code=$VERSION_CODE to Android export preset"
+    echo "==> Android preset version: $VERSION (code=$VERSION_CODE)"
+    if [ -n "$TEMPLATE_OPT" ]; then
+        echo "==> custom Android template: $TEMPLATE_OPT"
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -338,6 +353,21 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
+BASE_VERSION="${VERSION%%-*}"
+VERSION_CODE="$("$PYTHON_BIN" - "$BASE_VERSION" <<'PY'
+import re
+import sys
+
+match = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", sys.argv[1])
+if not match:
+    print(1)
+else:
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    patch = int(match.group(3) or 0)
+    print(major * 10000 + minor * 100 + patch)
+PY
+)"
 PROFILE_LABEL="standard-lossless（统一无损媒体）"
 PROFILE_NOTE="standard-lossless：media.pak 由完整 VP8L、JPG 元数据剥离与 WOLFDLT1 Modes 1-3 有界差分自动择优生成。"
 DEFAULT_OUT_ROOT="$REPO/work/out/dist/android"
@@ -1035,7 +1065,7 @@ mkdir -p "$OUT_DIR"
 # 7. Export APK.
 GODOT_PROJECT_WIN="$(to_win_path "$GODOT_PROJECT")"
 APK_PATH_WIN="$(to_win_path "$APK_PATH")"
-apply_custom_template
+apply_preset_overrides
 echo "==> exporting Android APK ($BUILD_MODE): $APK_PATH"
 "$PYTHON_BIN" "$GODOT_HEADLESS_TOOL" \
     --godot "$(to_win_path "$GODOT")" \

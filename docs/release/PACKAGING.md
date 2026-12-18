@@ -290,8 +290,9 @@ Android 传入 `--no-clean-text` 时同时跳过 `refresh-manifest`，保留 sta
   缩放。inusuku 只用于这一层标题栏覆盖；`ICON_BIG` 仍保持
   `icon_windows` ICO 的大帧；F4/F11 切换窗口模式后会重新应用。
   exe 文件图标仍由上面的 `application/icon` 单独控制；
-- Windows 资源字段从 `export_presets.cfg` 读取并同步给 NSIS 安装器：
-  `file_version` / `product_version` 为 Cargo 版本补足四段（当前 `0.1.1.0`），
+- Windows 资源字段由打包脚本在导出前按本次 `--version` 临时写入
+  `export_presets.cfg` 并同步给 NSIS 安装器：
+  `file_version` / `product_version` 补足四段（如 `0.1.5` → `0.1.5.0`），
   `product_name` 与 `file_description` 为 `妹！生活 ～单色～ Godot`，
   公司名和版权使用当前预设中的 `Inusuku` / `Copyright (c) 2026 Inusuku`；
 - Godot 4.7.2 仍会把 Windows 版本资源写成英语（美国，`0x0409`），且
@@ -452,7 +453,13 @@ GDExtension 与 media packer 默认使用 `[profile.release-dist]`：fat LTO、
 `GODOT_TEMPLATE_WINDOWS=/abs/template.exe` 与
 `GODOT_TEMPLATE_ANDROID=/abs/android_release.apk`（或
 `--template PATH`）让脚本临时写入对应 preset 的
-`custom_template/release`，退出时自动恢复 `export_presets.cfg`。
+`custom_template/release`；同时 `tools/package/export_preset_template.py`
+会按 `--version` 临时写入版本字段：Windows `application/file_version` /
+`product_version`，Android `version/name` / `version/code`，iOS
+`application/short_version` / `application/version`。Android versionCode 与
+iOS build 统一按 `major*10000 + minor*100 + patch` 计算（如 `0.1.5` → `105`）。
+所有改动在脚本退出（含失败）时由 trap 自动恢复 `export_presets.cfg`，因此
+`--version` 可以直接打包新版本，不需要先手工提交预设版本号。
 
 ### 8.5 media.pak 的格式边界与图标格式
 

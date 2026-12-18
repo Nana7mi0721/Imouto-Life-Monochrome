@@ -16,6 +16,7 @@ sys.path.insert(0, str(PACKAGE_DIR))
 
 import render_nsis  # noqa: E402
 import release_data  # noqa: E402
+import export_preset_template  # noqa: E402
 
 
 class PackagingHelperTests(unittest.TestCase):
@@ -72,6 +73,106 @@ class PackagingHelperTests(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaises(SystemExit):
                 render_nsis.field(bad, "app name")
         self.assertEqual(render_nsis.field("Price $5", "publisher"), "Price $$5")
+
+    def test_export_preset_patch_options_and_validation(self) -> None:
+        cfg = self.root / "export_presets.cfg"
+        cfg.write_text(
+            '[preset.0]\nname="Windows Desktop"\nplatform="Windows Desktop"\n\n'
+            '[preset.0.options]\napplication/file_version="0.1.4.0"\n\n'
+            '[preset.1]\nname="Android"\nplatform="Android"\n\n'
+            '[preset.1.options]\nversion/name="0.1.4"\nversion/code=9\n',
+            encoding="utf-8",
+        )
+        export_preset_template.patch_option(
+            cfg, "Windows Desktop", "application/file_version", "0.1.5.0"
+        )
+        export_preset_template.patch_option(
+            cfg, "Windows Desktop", "application/product_version", "0.1.5.0"
+        )
+        export_preset_template.patch_option(
+            cfg, "Android", "version/name", "0.1.5"
+        )
+        export_preset_template.patch_option(
+            cfg, "Android", "version/code", "105", raw=True
+        )
+        template = self.root / "custom template.exe"
+        template.write_bytes(b"x")
+        rc = export_preset_template.main(
+            [
+                "--preset-file",
+                str(cfg),
+                "--preset",
+                "Windows Desktop",
+                "--template",
+                str(template),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        text = cfg.read_text(encoding="utf-8")
+        self.assertIn('application/file_version="0.1.5.0"', text)
+        self.assertIn('application/product_version="0.1.5.0"', text)
+        self.assertIn('version/name="0.1.5"', text)
+        self.assertIn("version/code=105\n", text)
+        self.assertIn(f'custom_template/release="{template.as_posix()}"', text)
+
+        quoted_value = r'C:\Godot\tpl "mono".apk'
+        export_preset_template.patch_option(
+            cfg,
+            "Windows Desktop",
+            "custom_template/release",
+            quoted_value,
+        )
+        self.assertIn(
+            r'custom_template/release="C:\\Godot\\tpl \"mono\".apk"',
+            cfg.read_text(encoding="utf-8"),
+        )
+
+        before = cfg.read_bytes()
+        for bad_value in ("line1\nline2", "line1\rline2", "nul\x00byte"):
+            with self.subTest(value=bad_value), self.assertRaises(SystemExit):
+                export_preset_template.patch_option(
+                    cfg, "Android", "version/name", bad_value
+                )
+        with self.assertRaises(SystemExit):
+            export_preset_template.patch_option(cfg, "Android", "bad key", "x")
+        with self.assertRaises(SystemExit):
+            export_preset_template.patch_option(cfg, "Missing", "version/name", "1")
+        with self.assertRaises(SystemExit):
+            export_preset_template.main(
+                ["--preset-file", str(cfg), "--preset", "Android"]
+            )
+        with self.assertRaises(SystemExit):
+            export_preset_template.main(
+                [
+                    "--preset-file",
+                    str(cfg),
+                    "--preset",
+                    "Android",
+                    "--set",
+                    "missing-equals",
+                ]
+            )
+        self.assertEqual(cfg.read_bytes(), before)
+
+    def test_export_scripts_apply_preset_versions_and_restore(self) -> None:
+        godot = (REPO_ROOT / "tools/package-godot.sh").read_text(encoding="utf-8")
+        android = (REPO_ROOT / "tools/package-android.sh").read_text(
+            encoding="utf-8"
+        )
+        ios = (REPO_ROOT / "tools/package-ios.sh").read_text(encoding="utf-8")
+        self.assertIn('--set "application/file_version=$VERSION4"', godot)
+        self.assertIn('--set "application/product_version=$VERSION4"', godot)
+        self.assertIn("apply_preset_overrides", godot)
+        self.assertIn("trap restore_export_preset EXIT", godot)
+        self.assertNotIn("must set application/file_version=", godot)
+        self.assertIn('--set "version/name=$VERSION"', android)
+        self.assertIn('--set-raw "version/code=$VERSION_CODE"', android)
+        self.assertIn("apply_preset_overrides", android)
+        self.assertIn('--set "application/short_version=$BASE_VERSION"', ios)
+        self.assertIn('--set "application/version=$VERSION_CODE"', ios)
+        self.assertIn("apply_preset_overrides", ios)
+        for script in (godot, android, ios):
+            self.assertIn("restore_export_preset", script)
 
     def test_render_nsis_substitutes_in_one_pass_and_rejects_bad_cli_fields(self) -> None:
         template = self.root / "template.nsi"
