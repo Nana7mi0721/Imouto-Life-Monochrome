@@ -564,6 +564,10 @@ var _save_transfer_pending_kind := ""
 var _save_transfer_pending_target := ""
 var _save_transfer_pending_remove_absent := true
 var _save_transfer_result_can_restart := false
+## A successful import containing `System.sav` replaces settings on disk while
+## the live runtime still holds the pre-import values; exiting or pausing must
+## not write those stale values back over the imported file.
+var _skip_wolf_save_settings_on_exit := false
 
 var entry := "boot"
 var load_save_path := ""
@@ -3650,7 +3654,10 @@ func _show_save_transfer_result(
 ) -> void:
 	_ensure_modal_layer()
 	_modal_kind = "save_transfer_result"
-	_modal_actions = ["reload", "cancel"] if can_restart else ["cancel"]
+	if can_restart:
+		_modal_actions = ["reload", "cancel"]
+	else:
+		_modal_actions = ["cancel"]
 	_modal_slot = {}
 	_modal_click = Vector2i(-1, -1)
 	_save_transfer_result_can_restart = can_restart
@@ -3658,7 +3665,10 @@ func _show_save_transfer_result(
 	_modal_layer.title = title
 	_modal_layer.body = body
 	_modal_layer.body_multiline = body.contains("\n")
-	_modal_layer.labels = ["重启游戏", "稍后"] if can_restart else ["知道了"]
+	if can_restart:
+		_modal_layer.labels = ["重启游戏", "稍后"]
+	else:
+		_modal_layer.labels = ["知道了"]
 	_modal_layer.focus_index = _modal_layer.labels.size() - 1
 	_modal_layer.toast = ""
 	_modal_layer.open = true
@@ -4184,6 +4194,10 @@ func _apply_save_import(
 	imported_names.sort()
 	if remove_absent:
 		_remove_other_save_files(save_dir, imported_names)
+	for file_name in imported_names:
+		if file_name.to_lower() == "system.sav":
+			_skip_wolf_save_settings_on_exit = true
+			break
 	return {
 		"ok": true,
 		"count": imported_names.size(),
@@ -4580,7 +4594,7 @@ func _update_mouse_cursor(sprites: Array) -> void:
 
 
 func _save_settings_on_exit() -> void:
-	if wolf != null:
+	if wolf != null and not _skip_wolf_save_settings_on_exit:
 		wolf.save_settings()
 	if _frontend_config != null:
 		_save_window_position()
@@ -4601,7 +4615,6 @@ func _toggle_fullscreen() -> void:
 		return
 	if _is_fullscreen():
 		_leave_fullscreen()
-		_window_scale = _window_scale_for_size(_windowed_size_before_fullscreen)
 	else:
 		_enter_fullscreen()
 	# Godot re-sends its cached 16x16 ICON_SMALL when the window style changes.
@@ -4805,6 +4818,7 @@ func _compute_fullscreen_restore_rect(
 func _leave_fullscreen() -> void:
 	_fullscreen_active = false
 	if DisplayServer.get_name() == "headless":
+		_window_scale = _window_scale_for_size(_windowed_size_before_fullscreen)
 		return
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 	var restore := _compute_fullscreen_restore_rect(
@@ -4812,6 +4826,7 @@ func _leave_fullscreen() -> void:
 		DisplayServer.screen_get_usable_rect(DisplayServer.get_primary_screen())
 	)
 	var rect: Rect2i = restore["rect"]
+	_window_scale = _window_scale_for_size(rect.size)
 	DisplayServer.window_set_size(rect.size)
 	if bool(restore["has_position"]):
 		DisplayServer.window_set_position(rect.position)

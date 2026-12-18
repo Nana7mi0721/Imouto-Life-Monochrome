@@ -16,6 +16,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wolf_format::mps::Map;
 use wolf_format::tileset::TileSet;
@@ -54,42 +55,30 @@ pub fn read_save(path: &Path) -> Result<SaveFile, String> {
     SaveFile::parse(&bytes).map_err(|err| format!("cannot parse {}: {err}", path.display()))
 }
 
+/// Writes `bytes` to `path` atomically, keeping the previous valid save as
+/// the sibling `.prev` file when `keep_previous` is set.
+///
+/// The target must name a file inside a non-empty parent directory, which is
+/// created when missing. The payload goes through a unique sibling `.tmp`
+/// file that is flushed with `sync_all` and renamed over `path`, so an
+/// interrupted write never leaves a torn slot or a stray temp file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], keep_previous: bool) -> std::io::Result<()> {
+    validate_target(path)?;
+    if keep_previous {
+        // A damaged or missing slot is not a useful backup, so an existing
+        // `.prev` survives until a valid save replaces the slot again.
+        let _ = backup_existing_save(path);
+    }
+    replace_file_atomically(path, bytes)
+}
+
 /// Encrypts and writes one save file, creating `Save/` when needed.
 pub fn write_save(path: &Path, save: &SaveFile) -> Result<(), String> {
     let bytes = save
         .to_bytes()
         .map_err(|err| format!("cannot encode {}: {err}", path.display()))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-        }
-    }
-
-    // Keep the last known-good save next to the slot before replacing it. A
-    // damaged file is not a useful backup, so an existing `.prev` survives
-    // until a valid save replaces the slot again.
-    let _ = backup_existing_save(path);
-
-    let temp_path = temp_path(path)?;
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp_path, path)
-    })();
-
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(format!("cannot write {}: {err}", path.display()));
-    }
-    Ok(())
+    write_atomic(path, &bytes, true)
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
 /// The rolling backup next to a save slot.
@@ -107,31 +96,14 @@ pub fn previous_save_path(path: &Path) -> PathBuf {
 ///
 /// The caller keeps writing the new save when this fails: losing the backup is
 /// less harmful than losing the save the player explicitly requested.
-fn backup_existing_save(path: &Path) -> Result<(), String> {
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+fn backup_existing_save(path: &Path) -> std::io::Result<()> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(());
+    };
     if !matches!(SaveFile::parse(&bytes), Ok(save) if save.checksum_ok()) {
         return Ok(());
     }
-    let backup = previous_save_path(path);
-    let temp = temp_path(&backup)?;
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp, &backup)
-    })();
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot back up {}: {err}", path.display()));
-    }
-    Ok(())
+    replace_file_atomically(&previous_save_path(path), &bytes)
 }
 
 /// True when the sibling `.prev` exists, parses as a WOLF save, and passes checksum.
@@ -157,44 +129,69 @@ pub fn recover_previous_save(path: &Path) -> Result<(), String> {
             backup.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-        }
+    write_atomic(path, &bytes, false)
+        .map_err(|err| format!("cannot restore {}: {err}", path.display()))
+}
+
+/// Validates the destination and makes sure its parent directory exists.
+fn validate_target(path: &Path) -> std::io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
     }
-    let temp = temp_path(path)?;
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no parent directory",
+        ));
+    };
+    std::fs::create_dir_all(parent)
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// A unique sibling `.tmp` path in the destination's own directory.
+fn unique_temp_path(path: &Path) -> std::io::Result<PathBuf> {
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".{}.{nanos}.{sequence}.tmp", std::process::id()));
+    Ok(path.with_file_name(name))
+}
+
+/// Writes `bytes` to a fresh temp sibling, flushes it, then renames it over `path`.
+fn replace_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = unique_temp_path(path)?;
     let result = (|| -> std::io::Result<()> {
         {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&temp)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
         }
         std::fs::rename(&temp, path)
     })();
     if let Err(err) = result {
         let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot restore {}: {err}", path.display()));
+        return Err(err);
     }
     Ok(())
-}
-
-/// A sibling path used while `path` is being replaced.
-fn temp_path(path: &Path) -> Result<PathBuf, String> {
-    let Some(file_name) = path.file_name() else {
-        return Err(format!(
-            "cannot write {}: path has no file name",
-            path.display()
-        ));
-    };
-    let mut name = std::ffi::OsString::from(".");
-    name.push(file_name);
-    name.push(".tmp");
-    Ok(path.with_file_name(name))
 }
 
 /// A `220` request that needs the whole `Game`, not just its picture layer.
@@ -216,10 +213,6 @@ pub fn load_into(game: &mut Game, path: &Path) -> Result<LoadedSave, String> {
         std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let save =
         SaveFile::parse(&bytes).map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
-    // A load starts a different conversation; the M5-F transcript belongs to the scene
-    // the player was in, not to the variables the save replaces.
-    game.clear_message_history();
-    game.clear_transient_prompts();
     let loaded = apply(game, &save);
     if !loaded.checksum_valid {
         let message = format!(
@@ -235,6 +228,15 @@ pub fn load_into(game: &mut Game, path: &Path) -> Result<LoadedSave, String> {
 
 /// Applies an already parsed save. Kept separate so tests can build a \`SaveFile\` in memory.
 pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
+    // A load starts a different conversation; the M5-F transcript belongs to the scene
+    // the player was in, not to the variables the save replaces. Transient prompts,
+    // tint and transition belong to the previous scene too.
+    game.clear_message_history();
+    game.clear_transient_prompts();
+    // Runtime database mutations from the previous session must not survive into a
+    // slot that never carried them; the saved database below is the complete overlay.
+    game.reset_runtime_databases();
+
     let mut loaded = LoadedSave {
         checksum_valid: save.checksum_ok(),
         ..LoadedSave::default()
@@ -919,6 +921,31 @@ pub(crate) fn synthetic_save_for_tests() -> SaveFile {
     save
 }
 
+/// A synthetic version-0x8A save carrying a BGM track, for tests that need the
+/// part-2 BGM block encoded on disk.
+#[cfg(test)]
+pub(crate) fn synthetic_save_with_bgm_for_tests(track: &str, volume: u32) -> SaveFile {
+    use wolf_save::part2::SavePart2Bgm;
+
+    let mut save = synthetic_save_for_tests();
+    save.file_version = 0x8A;
+    save.part1.auto_tiles.resize(31, vec![0]);
+    save.part1.tail_vars = vec![0, 0, 0, 0, 100, 100, 0, 0, 0, 0, 100];
+    let mut path1 = wolf_format::gbk::encode(track);
+    path1.push(0);
+    save.part2.bgm = Some(SavePart2Bgm {
+        path1,
+        vars75_77: [volume, 0, 1],
+        path2: Vec::new(),
+        vars78_80: [0; 3],
+    });
+    let bytes = save.to_bytes_rebuilt().expect("encode synthetic 0x8A save");
+    let parsed = SaveFile::parse(&bytes).expect("reparse synthetic 0x8A save");
+    assert!(parsed.checksum_ok(), "synthetic 0x8A save must checksum");
+    assert_eq!(parsed.file_version, 0x8A);
+    parsed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,6 +986,44 @@ mod tests {
         assert!(has_valid_previous_save(&path));
         assert!(read_save(&previous_save_path(&path)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_synthetic_slot_round_trips_and_keeps_its_previous_bytes() {
+        let save = synthetic_save_for_tests();
+        let dir = scratch_dir("synthetic-roll");
+        let path = dir.join("SaveData01.sav");
+        write_save(&path, &save).expect("first save");
+        assert!(!previous_save_path(&path).exists());
+        let first = std::fs::read(&path).expect("first bytes");
+        write_save(&path, &save).expect("second save");
+        assert!(has_valid_previous_save(&path));
+        assert_eq!(
+            std::fs::read(previous_save_path(&path)).expect("prev"),
+            first
+        );
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect();
+        assert!(temps.is_empty(), "no temp files left: {temps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_without_a_parent_directory_is_rejected() {
+        let save = synthetic_save_for_tests();
+        let err = write_save(Path::new("bare-save.sav"), &save)
+            .expect_err("a bare file name has no parent directory");
+        assert!(err.contains("cannot write"), "unexpected error: {err}");
+        assert!(err.contains("parent"), "unexpected error: {err}");
+        assert!(!Path::new("bare-save.sav").exists());
     }
 
     #[test]

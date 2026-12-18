@@ -1982,7 +1982,8 @@ impl Game {
             || persisted.se_volume != volume_word(self.sys(102))
     }
 
-    /// Persists the live settings to `Save/System.sav`, atomically (`.new` then rename).
+    /// Persists the live settings to `Save/System.sav` atomically (`.prev` backup,
+    /// sibling temp file then rename).
     ///
     /// The retail engine stores settings when the player leaves the settings screen or
     /// the game; this method is that write, exposed for the settings UI and the exit
@@ -1993,7 +1994,8 @@ impl Game {
         self.write_system_settings(&path)
     }
 
-    /// Writes the `System.sav` template's settings to `path` (`.new` then rename).
+    /// Writes the `System.sav` template's settings to `path` atomically (with a
+    /// `.prev` backup of the previous valid copy).
     ///
     /// Split from [`Self::save_system_settings`] so tests can exercise the format on a
     /// temporary copy without touching the data root.
@@ -2003,20 +2005,7 @@ impl Game {
             .as_ref()
             .ok_or(GameError::MissingSettings)?;
         let bytes = save.to_bytes().map_err(GameError::Format)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| GameError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(".new");
-        let temp = std::path::PathBuf::from(temp);
-        std::fs::write(&temp, &bytes).map_err(|source| GameError::Io {
-            path: temp.clone(),
-            source,
-        })?;
-        std::fs::rename(&temp, path).map_err(|source| GameError::Io {
+        crate::savegame::write_atomic(path, &bytes, true).map_err(|source| GameError::Io {
             path: path.to_path_buf(),
             source,
         })
@@ -2094,14 +2083,20 @@ impl Game {
         part2.vars3_21[10] = self.vm.vars.get_sys(4) as u32;
         // SavePart2 carries the running BGM. Leave the template's bytes alone while the
         // track is unchanged (byte fidelity), but record a new track and its volume.
-        if let (Some((file, volume)), Some(bgm)) = (&self.current_bgm, part2.bgm.as_mut()) {
-            let (current, _bad) = wolf_format::gbk::decode(crate::savegame::strip_nul(&bgm.path1));
-            if current != *file {
-                let mut body = wolf_format::gbk::encode(file);
-                body.push(0);
-                bgm.path1 = body;
+        // A silent session clears the stored BGM so a reload cannot restore the old track.
+        if let Some((file, volume)) = &self.current_bgm {
+            if let Some(bgm) = part2.bgm.as_mut() {
+                let (current, _bad) =
+                    wolf_format::gbk::decode(crate::savegame::strip_nul(&bgm.path1));
+                if current != *file {
+                    let mut body = wolf_format::gbk::encode(file);
+                    body.push(0);
+                    bgm.path1 = body;
+                }
+                bgm.vars75_77[0] = (*volume).clamp(0, 100) as u32;
             }
-            bgm.vars75_77[0] = (*volume).clamp(0, 100) as u32;
+        } else {
+            part2.bgm = None;
         }
         save.set_part2(&part2)
             .map_err(|err| format!("220 SaveLoad: cannot encode part2: {err}"))?;
@@ -2197,12 +2192,7 @@ impl Game {
         let bytes = save
             .to_bytes_rebuilt()
             .map_err(|err| format!("220 SaveLoad: cannot rebuild save: {err}"))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                format!("220 SaveLoad: cannot create {}: {err}", parent.display())
-            })?;
-        }
-        std::fs::write(path, &bytes)
+        crate::savegame::write_atomic(path, &bytes, true)
             .map_err(|err| format!("220 SaveLoad: cannot write {}: {err}", path.display()))?;
         self.base_save = Some(save);
         Ok(bytes.len())
@@ -2838,6 +2828,14 @@ impl Game {
         }
     }
 
+    /// Clears runtime database mutations and reapplies the engine defaults.
+    ///
+    /// Called when a save is loaded and when the title resets, so cells written
+    /// by the previous session never leak into the next one.
+    pub(crate) fn reset_runtime_databases(&mut self) {
+        self.databases.reset_runtime(self.screen_size_cached);
+    }
+
     /// Resets runtime state and returns to the initial title screen.
     pub fn reset_to_title(&mut self) {
         self.runtime.stop_all(&mut self.vm);
@@ -2846,6 +2844,7 @@ impl Game {
         self.current_map_path = None;
         self.tilemap = None;
         self.screen.clear();
+        self.base_save = None;
         // The decoded-image cache is only useful while a session is running. Drop it
         // on the way back to the title so a long session cannot keep every viewed CG
         // and HUD frame resident; boot decodes what the title needs again.
@@ -2904,7 +2903,7 @@ impl Game {
         self.vm.vars.set_sys(116, self.screen_size_cached.0 as i32);
         self.vm.vars.set_sys(117, self.screen_size_cached.1 as i32);
 
-        self.databases.reset_runtime(self.screen_size_cached);
+        self.reset_runtime_databases();
         self.auto_events.reset();
         self.engine_events_started = false;
         let _ = self.boot();
@@ -5936,12 +5935,12 @@ fn write_save_address(save: &mut wolf_save::SaveFile, op: &SaveOp) -> bool {
                     .set_playtime_frames(op.value.max(0) as u32 * 60)
                     .is_ok(),
                 0..=12 => {
-                    if let Some(cell) = save.part2.vars3_21.get_mut(index + 6) {
-                        *cell = op.value.max(0) as u32;
-                        true
-                    } else {
-                        false
-                    }
+                    let mut part2 = save.part2.clone();
+                    let Some(cell) = part2.vars3_21.get_mut(index + 6) else {
+                        return false;
+                    };
+                    *cell = op.value.max(0) as u32;
+                    save.set_part2(&part2).is_ok()
                 }
                 _ => false,
             }
@@ -9663,9 +9662,22 @@ mod tests {
         };
 
         seed_transient(&mut game);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        game.databases
+            .set_num(crate::db::Container::Data, 0, 0, 0, 4321);
         let rev_after_msg = game.transcript_revision();
         assert!(rev_after_msg > 0);
         game.reset_to_title();
+        assert!(
+            game.base_save.is_none(),
+            "returning to title drops the save template"
+        );
+        assert_eq!(
+            game.databases
+                .engine_num(crate::db::Container::Data, 0, 0, 0),
+            None,
+            "returning to title clears runtime database mutations"
+        );
         assert!(game.transcript_revision() > rev_after_msg);
         assert!(game.messages.is_empty());
         assert!(game.message_history().is_empty());
@@ -9683,8 +9695,21 @@ mod tests {
         let save = crate::savegame::synthetic_save_for_tests();
         crate::savegame::write_save(&save_path, &save).expect("write synthetic save");
         seed_transient(&mut game);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        game.databases
+            .set_num(crate::db::Container::Data, 0, 0, 0, 4321);
         let rev_before_load = game.transcript_revision();
         game.load_save(&save_path).expect("load synthetic save");
+        assert!(
+            game.base_save.is_some(),
+            "load installs the loaded save template"
+        );
+        assert_eq!(
+            game.databases
+                .engine_num(crate::db::Container::Data, 0, 0, 0),
+            None,
+            "load clears database cells the saved database does not carry"
+        );
         assert!(game.transcript_revision() > rev_before_load);
         assert!(game.messages.is_empty());
         assert!(game.message_history().is_empty());
@@ -9792,6 +9817,154 @@ mod tests {
         game.frame();
         assert!(!game.manual_saved());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_keeps_the_previous_valid_slot_as_prev() {
+        let (root, mut game) = synthetic_game("save-prev", Vec::new());
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = root.join("Save").join("SaveData05.sav");
+        game.save_to(&path).expect("first save");
+        assert!(
+            !crate::savegame::previous_save_path(&path).exists(),
+            "the first save has nothing to back up"
+        );
+        let first = std::fs::read(&path).expect("read first save");
+
+        game.set_playtime_frames(1234);
+        game.save_to(&path).expect("second save");
+        let backup = crate::savegame::previous_save_path(&path);
+        assert!(crate::savegame::has_valid_previous_save(&path));
+        assert_eq!(std::fs::read(&backup).expect("read .prev"), first);
+        assert_ne!(
+            std::fs::read(&path).expect("read second save"),
+            first,
+            "the new save replaced the slot with different bytes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_system_settings_is_atomic_and_keeps_a_previous_valid_copy() {
+        let (root, mut game) = synthetic_game("system-prev", Vec::new());
+        game.system_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = root.join("Save").join("System.sav");
+        game.write_system_settings(&path).expect("first write");
+        assert!(
+            !crate::savegame::previous_save_path(&path).exists(),
+            "nothing to back up before the first overwrite"
+        );
+        let first = std::fs::read(&path).expect("read first System.sav");
+
+        let mut part2 = game.system_save.as_ref().expect("template").part2.clone();
+        part2.vars3_21[0] = 77;
+        game.system_save
+            .as_mut()
+            .expect("template")
+            .set_part2(&part2)
+            .expect("update template");
+        game.write_system_settings(&path).expect("second write");
+
+        assert!(crate::savegame::has_valid_previous_save(&path));
+        assert_eq!(
+            std::fs::read(crate::savegame::previous_save_path(&path)).expect("read .prev"),
+            first
+        );
+        let written = crate::savegame::read_save(&path).expect("read written System.sav");
+        assert!(written.checksum_ok());
+        assert_eq!(written.part2.vars3_21[0], 77);
+        assert!(
+            !path.with_file_name("System.sav.new").exists(),
+            "the legacy .new temp file is gone"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("list save dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opcode_222_writes_sys0_to_sys12_to_disk() {
+        let commands: Vec<_> = (0..=12)
+            .map(|index| cmd(222, &[100 + index, 1, 9_000_000 + index], &[]))
+            .collect();
+        let writer = common_event(1, "write_sys", commands);
+        let (root, mut game) = synthetic_game("opcode-222-sys", vec![writer]);
+        std::fs::create_dir_all(game.save_dir()).expect("save dir");
+        let path = game.save_dir().join("SaveData01.sav");
+        crate::savegame::write_save(&path, &crate::savegame::synthetic_save_for_tests())
+            .expect("seed save slot");
+
+        assert!(game.start_event(1));
+        game.frame();
+        let saved = crate::savegame::read_save(&path).expect("read back save");
+        for index in 0..=12 {
+            let address = 9_000_000 + index;
+            assert_eq!(
+                saved.part2.vars3_21[6 + index as usize],
+                100 + index as u32,
+                "Sys{index} must be encoded on disk"
+            );
+            assert_eq!(
+                save_address(&saved, &save_op(221, address, 0)),
+                Some(DbValue::Num(100 + index)),
+                "Sys{index} must read back"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_without_current_bgm_clears_the_template_track() {
+        let (root, mut game) = synthetic_game("silent-save", Vec::new());
+        let template = crate::savegame::synthetic_save_with_bgm_for_tests("BGM/old_track.mp3", 80);
+        assert!(template
+            .part2
+            .bgm
+            .as_ref()
+            .is_some_and(|bgm| { !crate::savegame::strip_nul(&bgm.path1).is_empty() }));
+        game.base_save = Some(template);
+        game.current_bgm = None;
+
+        let out = root.join("Save").join("SaveData03.sav");
+        game.save_to(&out).expect("save");
+        let written = crate::savegame::read_save(&out).expect("read written save");
+        assert!(
+            written
+                .part2
+                .bgm
+                .as_ref()
+                .is_none_or(|bgm| { crate::savegame::strip_nul(&bgm.path1).is_empty() }),
+            "a silent session must clear the stored BGM path"
+        );
+
+        let mut reloaded = Game::new(&root).expect("reload game");
+        reloaded.load_save(&out).expect("load written save");
+        assert_eq!(
+            reloaded.current_bgm, None,
+            "the old BGM track must not be restored"
+        );
+        assert!(
+            !reloaded.pending_sounds.iter().any(
+                |sound| sound.channel == SoundChannel::Bgm && sound.action == SoundAction::Play
+            ),
+            "a silent save must not queue BGM Play"
+        );
+        assert!(
+            reloaded.pending_sounds.iter().any(
+                |sound| sound.channel == SoundChannel::Bgm && sound.action == SoundAction::Stop
+            ),
+            "a silent save must queue BGM Stop"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

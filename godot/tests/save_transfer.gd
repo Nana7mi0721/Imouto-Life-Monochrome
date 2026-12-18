@@ -20,6 +20,7 @@ class _BgResumeMockWolf:
 	var at_title_flag := false
 	var save_ui_flag := false
 	var last_load_request := ""
+	var save_settings_calls := 0
 
 	func is_open() -> bool:
 		return true
@@ -46,7 +47,14 @@ class _BgResumeMockWolf:
 		return true
 
 	func save_settings() -> void:
-		pass
+		save_settings_calls += 1
+
+
+class _FakeFrontendConfig extends RefCounted:
+	var save_calls := 0
+
+	func save_config() -> void:
+		save_calls += 1
 
 
 class _PartialFailTransferProbe extends _TransferProbe:
@@ -100,6 +108,7 @@ func _init() -> void:
 		and _check_direct_sav(root, data_root)
 		and _check_security_hardening(root)
 		and _check_bg_resume_lifecycle_and_mtime(root)
+		and _check_skip_wolf_settings_after_import(root)
 		and _check_rollback_and_case_canonicalization(root)
 	):
 		print("save_transfer: zip/sav export/import/button checks=ok")
@@ -737,6 +746,113 @@ func _check_bg_resume_lifecycle_and_mtime(root: String) -> bool:
 
 	probe.wolf = null
 	probe.free()
+	return failures == 0
+
+
+func _check_skip_wolf_settings_after_import(root: String) -> bool:
+	var probe := _TransferProbe.new()
+	var mock_wolf := _BgResumeMockWolf.new()
+	var config := _FakeFrontendConfig.new()
+	probe.wolf = mock_wolf
+	probe._frontend_config = config
+	var save_dir := root.path_join("settings_skip/Save")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	probe.save_dir_override = save_dir
+
+	probe._save_settings_on_exit()
+	_check(mock_wolf.save_settings_calls == 1, "before import exit saves wolf settings")
+	_check(config.save_calls == 1, "before import exit saves frontend config")
+
+	var slot_result: Dictionary = probe._apply_save_import(
+		"",
+		[{"name": "SaveData01.sav", "bytes": "slot-only".to_utf8_buffer()}],
+		false
+	)
+	_check(bool(slot_result.get("ok", false)), "slot-only import succeeds")
+	_check(not probe._skip_wolf_save_settings_on_exit, "slot-only import leaves exit save enabled")
+	probe._save_settings_on_exit()
+	_check(mock_wolf.save_settings_calls == 2, "exit after slot-only import saves wolf settings")
+	_check(config.save_calls == 2, "exit after slot-only import saves frontend config")
+
+	var zip_path := root.path_join("settings_skip/system_backup.zip")
+	var packer := ZIPPacker.new()
+	var zip_open_err := packer.open(zip_path)
+	_check(zip_open_err == OK, "create ZIP backup containing System.sav")
+	if zip_open_err == OK:
+		packer.start_file("System.sav")
+		packer.write_file("imported-system".to_utf8_buffer())
+		packer.close_file()
+		packer.start_file("SaveData01.sav")
+		packer.write_file("imported-slot".to_utf8_buffer())
+		packer.close_file()
+		packer.close()
+	var system_result: Dictionary = probe._apply_save_import(zip_path, [])
+	_check(bool(system_result.get("ok", false)), "import containing System.sav succeeds")
+	_check(_read_file(save_dir.path_join("System.sav")) == "imported-system", "import writes System.sav")
+	_check(probe._skip_wolf_save_settings_on_exit, "import containing System.sav sets skip flag")
+	probe._save_settings_on_exit()
+	_check(mock_wolf.save_settings_calls == 2, "exit after System.sav import skips wolf.save_settings")
+	_check(config.save_calls == 3, "exit after System.sav import still saves frontend config")
+	probe._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	_check(mock_wolf.save_settings_calls == 2, "background pause after System.sav import skips wolf.save_settings")
+	_check(config.save_calls == 4, "background pause after System.sav import still saves frontend config")
+	probe._exit_tree()
+	_check(mock_wolf.save_settings_calls == 2, "_exit_tree after System.sav import skips wolf.save_settings")
+	_check(config.save_calls == 5, "_exit_tree after System.sav import still saves frontend config")
+	_check(
+		_read_file(save_dir.path_join("System.sav")) == "imported-system",
+		"System.sav remains imported after pause and exit"
+	)
+	probe.free()
+
+	var fail_probe := _PartialFailTransferProbe.new()
+	var fail_mock := _BgResumeMockWolf.new()
+	fail_probe.wolf = fail_mock
+	var fail_dir := root.path_join("settings_skip/fail_save")
+	DirAccess.make_dir_recursive_absolute(fail_dir)
+	_write_file(fail_dir.path_join("System.sav"), "old-fail-system")
+	fail_probe.save_dir_override = fail_dir
+	fail_probe.fail_import_file = "SaveData02.sav"
+	var fail_result: Dictionary = fail_probe._apply_save_import(
+		"",
+		[
+			{"name": "System.sav", "bytes": "new-fail-system".to_utf8_buffer()},
+			{"name": "SaveData02.sav", "bytes": "new-fail-slot".to_utf8_buffer()},
+		],
+		false
+	)
+	_check(not bool(fail_result.get("ok", true)), "partial import failure returns ok=false")
+	_check(
+		not fail_probe._skip_wolf_save_settings_on_exit,
+		"failed import containing System.sav leaves skip flag false"
+	)
+	_check(
+		_read_file(fail_dir.path_join("System.sav")) == "old-fail-system",
+		"failed import rolls back System.sav"
+	)
+	fail_probe._save_settings_on_exit()
+	_check(fail_mock.save_settings_calls == 1, "failed System.sav import still saves settings on exit")
+	fail_probe.free()
+
+	var direct_probe := _TransferProbe.new()
+	var direct_mock := _BgResumeMockWolf.new()
+	direct_probe.wolf = direct_mock
+	var direct_dir := root.path_join("settings_skip/direct_save")
+	DirAccess.make_dir_recursive_absolute(direct_dir)
+	_write_file(direct_dir.path_join("System.sav"), "old-direct-system")
+	direct_probe.save_dir_override = direct_dir
+	direct_probe._ensure_modal_layer()
+	direct_probe._save_transfer_pending_raw_bytes = "direct-system".to_utf8_buffer()
+	direct_probe._save_transfer_pending_zip = root.path_join("settings_skip/direct.sav")
+	direct_probe._save_transfer_pending_kind = "sav"
+	direct_probe._choose_sav_import_target("system")
+	direct_probe._modal_layer.focus_index = 0
+	direct_probe._activate_modal_focus()
+	_check(direct_probe._skip_wolf_save_settings_on_exit, "direct .sav System import sets skip flag")
+	_check(_read_file(direct_dir.path_join("System.sav")) == "direct-system", "direct .sav import writes System.sav")
+	direct_probe._save_settings_on_exit()
+	_check(direct_mock.save_settings_calls == 0, "direct .sav System import skips wolf.save_settings")
+	direct_probe.free()
 	return failures == 0
 
 

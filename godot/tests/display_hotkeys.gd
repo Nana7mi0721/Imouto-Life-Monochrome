@@ -59,6 +59,10 @@ class _WindowProbe extends "res://scripts/GameView.gd":
 		pass
 
 
+class _WindowFullscreenProbe extends "res://scripts/GameView.gd":
+	pass
+
+
 func _init() -> void:
 	if not _check_input_dispatch():
 		quit(1)
@@ -72,8 +76,31 @@ func _init() -> void:
 	if not _check_titlebar_icons():
 		quit(1)
 		return
-	print("display_hotkeys: f4/f8/f5/w/f11 dispatch=ok display_cycle=ok info_title=ok titlebar_icons=ok")
+	if not _check_fullscreen_restore_scale():
+		quit(1)
+		return
+	print("display_hotkeys: f4/f8/f5/w/f11 dispatch=ok display_cycle=ok info_title=ok titlebar_icons=ok fullscreen_scale=ok")
 	quit(0)
+
+
+func _check_fullscreen_restore_scale() -> bool:
+	var probe := _WindowFullscreenProbe.new()
+	probe._window_scale = 2
+	probe._toggle_fullscreen()
+	if not probe._fullscreen_active or probe._window_scale != -1:
+		push_error("display_hotkeys: F11 did not enter fullscreen from scale 2")
+		probe.free()
+		return false
+	probe._toggle_fullscreen()
+	if probe._fullscreen_active or probe._window_scale != 2:
+		push_error(
+			"display_hotkeys: F11 did not restore window scale 2 (got %d)"
+			% probe._window_scale
+		)
+		probe.free()
+		return false
+	probe.free()
+	return true
 
 
 func _check_input_dispatch() -> bool:
