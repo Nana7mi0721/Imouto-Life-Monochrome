@@ -31,10 +31,23 @@ die() {
     exit 1
 }
 
-WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+HAS_GNU_REALPATH_M=0
+if realpath -m -- / >/dev/null 2>&1; then
+    HAS_GNU_REALPATH_M=1
+fi
+
+resolve_path() {
+    if [ "$HAS_GNU_REALPATH_M" -eq 1 ]; then
+        realpath -m -- "$1"
+    else
+        "$PYTHON" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+    fi
+}
+
+WORK_OUT_ROOT="$(resolve_path "$REPO/work/out")"
 safe_rm_rf_work_out() {
     local target
-    target="$(realpath -m -- "$1")"
+    target="$(resolve_path "$1")"
     case "$target" in
         "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
             die "refusing to delete work/out root: $target" ;;

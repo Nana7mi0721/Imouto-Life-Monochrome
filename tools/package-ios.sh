@@ -92,7 +92,22 @@ abs_path() {
     esac
 }
 
-WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+HAS_GNU_REALPATH_M=0
+if realpath -m -- / >/dev/null 2>&1; then
+    HAS_GNU_REALPATH_M=1
+fi
+
+resolve_path() {
+    if [ "$HAS_GNU_REALPATH_M" -eq 1 ]; then
+        realpath -m -- "$1"
+    elif [ -n "${PYTHON_BIN:-}" ]; then
+        "$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+    else
+        die "neither GNU realpath -m nor Python 3 is available to resolve paths"
+    fi
+}
+
+WORK_OUT_ROOT="$(resolve_path "$REPO/work/out")"
 
 is_windows_host() {
     case "$(uname -s 2>/dev/null || true)" in
@@ -104,7 +119,7 @@ is_windows_host() {
 require_under_work_out() {
     local label="$1"
     local target
-    target="$(realpath -m -- "$2")"
+    target="$(resolve_path "$2")"
     case "$target" in
         "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
             die "refusing $label at work/out root: $target" ;;
@@ -127,7 +142,7 @@ require_under_work_out() {
 
 safe_rm_rf() {
     require_under_work_out "deletion" "$1"
-    rm -rf -- "$(realpath -m -- "$1")"
+    rm -rf -- "$(resolve_path "$1")"
 }
 
 restore_export_preset() {
@@ -324,7 +339,7 @@ fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 mkdir -p "$(dirname "$OUT_DIR")"
 OUT_DIR="$(cd "$(dirname "$OUT_DIR")" && pwd -P)/$(basename "$OUT_DIR")"
-OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+OUT_DIR="$(resolve_path "$OUT_DIR")"
 require_under_work_out "output directory" "$OUT_DIR"
 
 if [ -n "$DATA_DIR" ]; then

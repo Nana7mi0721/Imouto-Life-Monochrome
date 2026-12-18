@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -394,6 +395,62 @@ printf '%s\\n%s\\n' "$a" "$b"
             self.assertEqual(len(lines), 2)
             self.assertTrue(lines[0].endswith("/29.0.14206865"))
             self.assertTrue(lines[1].endswith("/android-ndk-r28"))
+
+    def test_ios_scripts_handle_bsd_realpath_without_m_option(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required for shell realpath compatibility tests")
+
+        stub_dir = self.root / "bsd-bin"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub_realpath = stub_dir / "realpath"
+        stub_realpath.write_text(
+            "#!/usr/bin/env bash\n"
+            "for arg in \"$@\"; do\n"
+            "    if [ \"$arg\" = \"-m\" ]; then\n"
+            "        echo \"realpath: illegal option -- m\" >&2\n"
+            "        echo \"usage: realpath [-q] [path ...]\" >&2\n"
+            "        exit 1\n"
+            "    fi\n"
+            "done\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        stub_realpath.chmod(0o755)
+
+        env = os.environ.copy()
+        stub_posix = stub_dir.as_posix()
+        if len(stub_posix) >= 2 and stub_posix[1] == ":":
+            stub_posix = f"/{stub_posix[0].lower()}{stub_posix[2:]}"
+        env["PATH"] = f"{stub_posix}:{env.get('PATH', '')}"
+        env["PYTHON"] = sys.executable
+        env["PYTHON_BIN"] = sys.executable
+
+        for script_rel in ("tools/package-ios.sh", "tools/inject-ios-data.sh"):
+            script = REPO_ROOT / script_rel
+            result = subprocess.run(
+                [bash, str(script), "--help"],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"{script_rel} failed under BSD realpath stub: {result.stderr}",
+            )
+            self.assertNotIn("illegal option -- m", result.stderr)
+
+        workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("id: ios_template_build", workflow)
+        self.assertIn(
+            "if: ${{ !cancelled() && steps.ios_template_build.outcome == 'success' }}",
+            workflow,
+        )
 
 
 if __name__ == "__main__":

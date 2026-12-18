@@ -197,6 +197,7 @@ jobs:
           echo "installed base iOS template into $TEMPLATE_DIR"
 
       - name: Build aggressive iOS export template
+        id: ios_template_build
         run: |
           set -euo pipefail
           TEMPLATE_ZIP="$GITHUB_WORKSPACE/work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip"
@@ -231,6 +232,7 @@ jobs:
             --skip-build --unsigned --force --template "$TEMPLATE_ZIP"
 
       - name: Upload custom iOS export template
+        if: ${{ !cancelled() && steps.ios_template_build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: ImoutoLife-${{ steps.version.outputs.version }}-ios-template-${{ steps.ios_template.outputs.hash }}
