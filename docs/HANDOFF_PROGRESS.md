@@ -3872,3 +3872,8 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `work/out/package_tui_config.json`。
   - **体积变化**：`du -sh .` **2.8G → 2.2G**（`work` 2.0G / `work/Data` 183M /
     `work/out` 1.9G / `work/out/dist` 1.3G / `target` 18M）。
+  - **补充清理旧版包（用户确认）**：删除 `0.1.4` 全部旧版产物（`work/out/dist/{android,godot,ios}/0.1.4`、
+    `work/out/dist/godot/ImoutoLife-0.1.4-*`、`work/out/dist/SHA256SUMS-0.1.4.txt`、
+    `work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 及对应 `SHA256SUMS.txt`）。
+    清理后 `du -sh .` **2.2G → 1.6G**（`work` 1.5G / `work/Data` 183M / `work/out` 1.3G /
+    `work/out/dist` 775M，仅保留 `0.1.5` / `target` 18M）。
