@@ -23,6 +23,7 @@ REPO_ROOT = PACKAGE_DIR.parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
 import ios_actions  # noqa: E402
+import rayburst_downloader  # noqa: E402
 
 
 TEMPLATE_FILES = (
@@ -305,12 +306,12 @@ class IosActionsTests(unittest.TestCase):
         )
         self.root = Path(self._temporary.name)
         app_patcher = mock.patch.object(
-            ios_actions, "_detect_rayburst_app_config", return_value={}
+            rayburst_downloader, "_detect_rayburst_app_config", return_value={}
         )
         app_patcher.start()
         self.addCleanup(app_patcher.stop)
         dir_patcher = mock.patch.object(
-            ios_actions,
+            rayburst_downloader,
             "_detect_rayburst_default_dir",
             return_value=str(self.root / "empty-default-downloads"),
         )
@@ -929,9 +930,9 @@ class IosActionsTests(unittest.TestCase):
             "[::1]",
         )
         for bad_port in (0, 65536, True, "abc", "-1", ""):
-            self.assertIsNone(ios_actions._valid_port(bad_port))
-        self.assertEqual(ios_actions._valid_port(" 31010 "), 31010)
-        self.assertEqual(ios_actions._valid_port(31011), 31011)
+            self.assertIsNone(rayburst_downloader._valid_port(bad_port))
+        self.assertEqual(rayburst_downloader._valid_port(" 31010 "), 31010)
+        self.assertEqual(rayburst_downloader._valid_port(31011), 31011)
 
         empty_repo = self.root / "repo-empty"
         with mock.patch.dict(os.environ, clean_rayburst_env(), clear=False):
@@ -963,7 +964,7 @@ class IosActionsTests(unittest.TestCase):
         }
         with (
             mock.patch.object(
-                ios_actions, "_detect_rayburst_app_config", return_value=prefs
+                rayburst_downloader, "_detect_rayburst_app_config", return_value=prefs
             ),
             mock.patch.dict(os.environ, clean_rayburst_env(), clear=False),
         ):
@@ -993,7 +994,7 @@ class IosActionsTests(unittest.TestCase):
         repo = self.root / "repo-save"
         dl_dir = self.root / "rb-save-dl"
         run_mock = mock.Mock(return_value=mock.Mock(returncode=0))
-        with mock.patch.object(ios_actions.subprocess, "run", run_mock):
+        with mock.patch.object(rayburst_downloader.subprocess, "run", run_mock):
             saved = ios_actions.save_local_rayburst_config(
                 repo,
                 enabled=True,
@@ -1016,7 +1017,9 @@ class IosActionsTests(unittest.TestCase):
             run_mock.assert_not_called()
             self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
 
-        with mock.patch.object(ios_actions.subprocess, "run", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(
+            rayburst_downloader.subprocess, "run", return_value=mock.Mock(returncode=0)
+        ):
             kept = ios_actions.save_local_rayburst_config(
                 repo,
                 enabled=True,
@@ -1031,7 +1034,9 @@ class IosActionsTests(unittest.TestCase):
 
         if os.name == "nt":
             with mock.patch.object(
-                ios_actions.subprocess, "run", return_value=mock.Mock(returncode=5)
+                rayburst_downloader.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=5),
             ):
                 with self.assertRaises(ios_actions.IosActionsError):
                     ios_actions.save_local_rayburst_config(
@@ -1045,7 +1050,9 @@ class IosActionsTests(unittest.TestCase):
             self.assertEqual(leftovers, [])
 
         empty_repo = self.root / "repo-save-empty"
-        with mock.patch.object(ios_actions.subprocess, "run", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(
+            rayburst_downloader.subprocess, "run", return_value=mock.Mock(returncode=0)
+        ):
             saved2 = ios_actions.save_local_rayburst_config(
                 empty_repo, secret="only-secret"
             )
@@ -1391,6 +1398,25 @@ class IosActionsTests(unittest.TestCase):
         saved = json.loads(run_id_out.read_text(encoding="utf-8"))
         self.assertEqual(saved["run_id"], 424242)
         self.assertEqual(saved["version"], "0.1.5")
+
+    def test_rayburst_error_compat_and_reexports(self) -> None:
+        self.assertEqual(
+            ios_actions.RAYBURST_DEFAULT_PORT,
+            rayburst_downloader.RAYBURST_DEFAULT_PORT,
+        )
+        self.assertEqual(
+            ios_actions.RAYBURST_DEFAULT_RPC_PORT,
+            rayburst_downloader.RAYBURST_DEFAULT_RPC_PORT,
+        )
+        self.assertIs(ios_actions.RayBurstConfig, rayburst_downloader.RayBurstConfig)
+        with self.assertRaises(rayburst_downloader.RayBurstError):
+            rayburst_downloader.RayBurstDownloader(
+                rayburst_downloader.RayBurstConfig(host="192.168.1.50")
+            )
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.RayBurstDownloader(
+                ios_actions.RayBurstConfig(host="192.168.1.50")
+            )
 
     def test_workflow_matches_helper_contract(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
