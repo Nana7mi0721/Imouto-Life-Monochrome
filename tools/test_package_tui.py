@@ -481,22 +481,29 @@ class PackageTuiTests(unittest.TestCase):
             ) as save_mock,
             mock.patch("builtins.input", side_effect=["", ""]),
             mock.patch.object(
-                package_tui.getpass, "getpass", side_effect=["top-secret", ""]
-            ),
+                package_tui, "prompt_secret", side_effect=["rpc-secret-val", ""]
+            ) as secret_mock,
             redirect_stdout(out),
         ):
             package_tui.configure_rayburst_interactive()
+        self.assertEqual(secret_mock.call_count, 2)
+        first_prompt = secret_mock.call_args_list[0].args[0]
+        second_prompt = secret_mock.call_args_list[1].args[0]
+        self.assertIn("29100", first_prompt)
+        self.assertIn("RPC", first_prompt)
+        self.assertIn("29110", second_prompt)
         save_mock.assert_called_once_with(
             self.root,
             enabled=True,
             port=29110,
             rpc_port=29100,
-            secret="top-secret",
-            rpc_secret="",
+            secret="",
+            rpc_secret="rpc-secret-val",
             download_dir=str(dl_dir),
         )
         rendered = out.getvalue()
-        self.assertNotIn("top-secret", rendered)
+        self.assertNotIn("rpc-secret-val", rendered)
+        self.assertIn("29100", rendered)
         self.assertIn("已保存", rendered)
 
     def test_discover_ios_engine_ipas_skips_full_ipa(self) -> None:
@@ -964,6 +971,148 @@ class PackageTuiTests(unittest.TestCase):
             rc = package_tui.interactive_loop(package_tui.Options(version="0.1.5"))
         self.assertEqual(rc, 0)
         self.assertEqual(seen, [("release", True, True)])
+
+    def test_read_masked_secret_win32_behaviors(self) -> None:
+        import types
+
+        def run_sequence(keys: list[str]) -> tuple[str, str]:
+            it = iter(keys)
+            fake_msvcrt = types.SimpleNamespace(getwch=lambda: next(it))
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
+                redirect_stdout(buf),
+            ):
+                result = package_tui._read_masked_secret_win32("Secret")
+            return result, buf.getvalue()
+
+        # Normal chars, backspace, extended keys (\x00 / \xe0 + scancode), control chars
+        value, shown = run_sequence(
+            ["a", "b", "\x08", "c", "\x00", "H", "\xe0", "P", "\x07", "d", "\r"]
+        )
+        self.assertEqual(value, "acd")
+        self.assertEqual(shown, "Secret: **\b \b**\n")
+
+        # Ctrl+Z cancels to empty string
+        value, _ = run_sequence(["x", "y", "\x1a"])
+        self.assertEqual(value, "")
+
+        # Ctrl+C raises KeyboardInterrupt
+        seq = iter(["x", "\x03"])
+        fake_ctrl_c = types.SimpleNamespace(getwch=lambda: next(seq))
+        with (
+            mock.patch.dict(sys.modules, {"msvcrt": fake_ctrl_c}),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                package_tui._read_masked_secret_win32("Secret")
+
+    def test_extract_failure_diagnostics_android_and_python_markers(self) -> None:
+        apksigner_log = "step 1\napksigner: error: invalid keystore\nfooter ok\n"
+        diag = package_tui.extract_failure_diagnostics(apksigner_log)
+        self.assertTrue(any("apksigner" in line for line in diag))
+
+        keystore_log = "building\nKeystore was tampered with, or password was incorrect\nend\n"
+        diag = package_tui.extract_failure_diagnostics(keystore_log)
+        self.assertTrue(any("Keystore was tampered with" in line for line in diag))
+
+        py_log = "start\nTraceback (most recent call last):\n  File 'a.py', line 1\n"
+        diag = package_tui.extract_failure_diagnostics(py_log)
+        self.assertTrue(any("Traceback" in line for line in diag))
+
+        gd_log = "init\nSCRIPT ERROR: Invalid call\nParse Error: Unexpected token\n"
+        diag = package_tui.extract_failure_diagnostics(gd_log)
+        self.assertTrue(any("SCRIPT ERROR:" in line for line in diag))
+        self.assertTrue(any("Parse Error:" in line for line in diag))
+
+    def test_multi_platform_failure_continue_and_fail_fast(self) -> None:
+        ver = "9.9.5-test"
+        data_root = self.root / "work/Data"
+        (data_root / "BasicData").mkdir(parents=True)
+        (self.root / "tools/package").mkdir(parents=True)
+        (self.root / "tools/package/text_cleanup_map.toml").write_text("", encoding="utf-8")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        (self.root / ".github/workflows/ios-unsigned.yml").write_text("name: test\n", encoding="utf-8")
+
+        def run_case(*, yes: bool, prompt_continue: bool) -> tuple[int, list[str], list[list[str]]]:
+            executed: list[str] = []
+            verified: list[list[str]] = []
+
+            def fake_run(cmd: package_tui.Command, _session: str) -> int:
+                executed.append(cmd.profile)
+                if cmd.profile == "ios-actions-dispatch":
+                    return 0
+                if cmd.profile == "godot":
+                    return 0
+                if cmd.profile == "android":
+                    return 17
+                return 0
+
+            def fake_verify(profiles: list[str], _opts: package_tui.Options, strict: bool = False) -> int:
+                verified.append(list(profiles))
+                return 0
+
+            opts = package_tui.Options(
+                version=ver, data_root=str(data_root), yes=yes, verify=True
+            )
+            fake_stdin = mock.MagicMock()
+            fake_stdin.isatty.return_value = True
+            from contextlib import ExitStack
+
+            with ExitStack() as stack:
+                for target, attr, kwargs in (
+                    (package_tui, "REPO_ROOT", {"new": self.root}),
+                    (package_tui, "WORK_OUT", {"new": self.root / "work/out"}),
+                    (package_tui, "CONFIG_PATH", {"new": self.root / "work/out/cfg.json"}),
+                    (package_tui, "find_bash", {"return_value": "bash"}),
+                    (package_tui, "find_godot", {"return_value": "godot"}),
+                    (package_tui, "pillow_version", {"return_value": "12.2.0"}),
+                    (package_tui, "print_environment", {}),
+                    (
+                        package_tui,
+                        "inspect_github_env",
+                        {"return_value": {"repo": "org/repo", "error": "", "auth": ["GITHUB_TOKEN"], "workflow": True}},
+                    ),
+                    (package_tui, "find_makensis", {"return_value": "makensis"}),
+                    (package_tui, "check_nsis_health", {"return_value": (True, "OK")}),
+                    (package_tui, "find_jdk", {"return_value": Path("jdk")}),
+                    (package_tui, "find_android_ndk", {"return_value": (Path("ndk"), "30")}),
+                    (
+                        package_tui,
+                        "load_android_release_signing",
+                        {"return_value": {"path": "ks", "user": "u", "password": "p", "source": "test"}},
+                    ),
+                    (package_tui, "rust_target_installed", {"return_value": True}),
+                    (
+                        package_tui,
+                        "inspect_export_templates",
+                        {"return_value": {"dir": "t", "key": "4.7.2.stable", "windows": True, "android": True, "ios": True}},
+                    ),
+                    (package_tui, "run_command", {"side_effect": fake_run}),
+                    (package_tui, "verify_many", {"side_effect": fake_verify}),
+                    (package_tui.sys, "stdin", {"new": fake_stdin}),
+                    (package_tui, "prompt_yes", {"return_value": prompt_continue}),
+                ):
+                    stack.enter_context(mock.patch.object(target, attr, **kwargs))
+                stack.enter_context(mock.patch("builtins.input", return_value="y"))
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                rc = package_tui.run_profile("release", opts)
+            return rc, executed, verified
+
+        # Interactive + continue=True: runs ios after android failure, verifies only succeeded profiles, returns non-zero
+        rc, executed, verified = run_case(yes=False, prompt_continue=True)
+        self.assertEqual(rc, 17)
+        self.assertIn("godot", executed)
+        self.assertIn("android", executed)
+        self.assertIn("ios-actions", executed)
+        self.assertEqual(verified, [["godot", "ios"]])
+
+        # Non-interactive --yes: fail-fast on android
+        rc, executed, verified = run_case(yes=True, prompt_continue=True)
+        self.assertEqual(rc, 17)
+        self.assertIn("android", executed)
+        self.assertNotIn("ios-actions", executed)
+        self.assertEqual(verified, [])
 
 
 if __name__ == "__main__":

@@ -239,7 +239,7 @@ jobs:
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip
             work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip.sha256
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
       - name: Build GDExtension iOS static library
         run: bash tools/build-ios.sh
