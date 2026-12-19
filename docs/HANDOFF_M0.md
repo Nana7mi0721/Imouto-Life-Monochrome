@@ -261,7 +261,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-18）
+### 11.1 当前状态（2026-12-19）
+
+* **2026-12-19 项目空间清理（AGENTS §7）**：清理 Rust 缓存/符号、临时 zip 暂存
+  `work/out/portable`、历史日志/探针产物、空目录与 `tools/**/__pycache__`；保留
+  `work/Data`、`work/out/dist`（含 0.1.4/0.1.5 产物）、定制模板、Android keystore 与
+  可运行 `target/debug/*.exe`。`du -sh .` 由 **2.8G** 降至 **2.2G**（`work` 2.0G /
+  `work/Data` 183M / `work/out` 1.9G / `work/out/dist` 1.3G / `target` 18M）。
 
 * **2026-12-18 三端默认使用 aggressive 定制模板与 Android SDK 探测（未发版）**：
   新增 `tools/package/custom_template_lookup.sh`，`package-godot.sh` /

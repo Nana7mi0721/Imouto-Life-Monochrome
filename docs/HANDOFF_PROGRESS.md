@@ -3852,3 +3852,23 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `versionCode=105` / `versionName=0.1.5`；导出后 `godot/export_presets.cfg` 恢复为
     `0.1.4.0` / `0.1.4` / `9` / `8`，Android `godot/android_data` 与临时验证目录均已清理。
     未触发真实 Actions run，未创建 tag / Release 或上传发布资产。
+
+* **2026-12-19 项目空间清理（AGENTS §7）**：
+  - **删除项**：`target/` 下的 `debug/incremental`、`debug/examples`、`debug/*.pdb`、
+    `release`、`release-dist`、`godot`、`aarch64-linux-android`、`test-scratch`、
+    `tmp`、`doc`（保留可运行 `target/debug/{wolf-cli,media-pack,media-raw}.exe`）；
+    临时打包暂存 `work/out/portable`（268M，由 `package-godot.sh` 每次重建）；
+    `work/out/` 下的历史日志 `*.log`、`package-logs`、`nsis`、`m14_visual`、
+    `event_reach`、`media-v2`、`m3_*_backup`、`release-0.1.3`、`review-20261209`、
+    `godot_roundtrip.sav*`、`parser_block.txt`、`0.1.3_signer.p7b`、
+    `release-v0.1.3-payload.json`、`TODO_*.md`、`ios-actions/pending-0.1.5-run.json`；
+    `work/opt1_zoom.png`；空目录 `out/`、`work/out/out/`、
+    `work/out/dist/android-debug/`、`work/out/media-pack-tests/`；以及
+    `tools/**/__pycache__`。
+  - **保留项**：`work/Data`（183M）、`work/out/dist`（1.3G，含 0.1.4 与 0.1.5 产物）、
+    `work/out/godot-template`（359M）、`work/out/delta`（70M）、`work/out/android`（67M，
+    含签名 keystore）、`work/out/ios-actions`（50M）、`work/out/ios-fonts`（17M）、
+    `work/out/tools`（9.6M，NSIS）、`work/out/retail_saves`（152K）、
+    `work/out/package_tui_config.json`。
+  - **体积变化**：`du -sh .` **2.8G → 2.2G**（`work` 2.0G / `work/Data` 183M /
+    `work/out` 1.9G / `work/out/dist` 1.3G / `target` 18M）。
