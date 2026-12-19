@@ -31,7 +31,10 @@
 | 脚本 | 产出物 | 说明 |
 |---|---|---|
 | `package_tui.py` / `package_tui.bat` | 统一打包控制台 | 交互菜单与 `--profile` CLI，统一覆盖 Windows/Android/iOS：iOS `ios` profile 触发 GitHub Actions 下载定制模板与 engine-only IPA 后在本地注入 Data；写日志并校验产物；见 `docs/release/PACKAGE_TUI.md` |
-| `package/ios_actions.py` | iOS Actions 引擎壳/模板下载器 | 仅用 Python 标准库触发/轮询 `ios-unsigned.yml`，校验并下载 engine-only IPA 与 aggressive iOS 模板 artifact；下载优先经本机 RayBurst（29100/29110）并自动回退 HTTP；供 TUI `ios` profile 调用 |
+| `package/ios_actions.py` | iOS Actions 引擎壳/模板下载器 | 仅用 Python 标准库触发/轮询 `ios-unsigned.yml`，校验并下载 engine-only IPA 与 aggressive iOS 模板 artifact；通过 `rayburst_downloader.py` 优先经本机 RayBurst（29100/29110）下载并自动回退 HTTP；供 TUI `ios` profile 调用 |
+| `package/rayburst_downloader.py` | RayBurst/Aria2 本地下载器 | 管理本机 RayBurst 配置解析、受限权限保存、端口探测与产物下载，供 `ios_actions.py` 复用并保持兼容导出 |
+| `package/env_probe.py` | 只读环境探测模块 | 提供 Android SDK/NDK、Godot、模板、Rust 目标、媒体 staging、Git/GitHub 与 Android 发布签名配置的只读探测，供 `package_tui.py` 调用 |
+| `package/artifact_verify.py` | 产物验真与审计模块 | 提供发布产物清单、PE/ZIP 魔数、Low IL 检查、SHA-256 校验及 `release_audit.py` 调度，供 `package_tui.py` 调用 |
 | `package/export_preset_template.py` | 导出预设临时补丁辅助 | 打包前按 `--version` 原子写入 `godot/export_presets.cfg` 的版本/构建号或定制模板路径，脚本退出时恢复原文件 |
 | `package-godot.sh` | Windows 便携版 ZIP + NSIS 安装程序 | 完整发布包流水线，自动嵌入 PCK 与必要运行时；默认执行 VP8L + WOLFDLT1 Modes 1–3 统一无损媒体 stage，并自动发现最新 aggressive Windows 定制模板（官方模板仅回退，`--template` / `GODOT_TEMPLATE_WINDOWS` 可覆盖） |
 | `package-android.sh` | Android APK (`.apk`) | Android 安装包构建、资源打包与对齐签名；`media.pak` 留在 APK 内直读，并自动发现最新 aggressive Android 定制模板（官方模板仅回退，`--template` / `GODOT_TEMPLATE_ANDROID` 可覆盖）；自动探测 Android SDK |

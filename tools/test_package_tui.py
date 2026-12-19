@@ -70,7 +70,7 @@ class PackageTuiTests(unittest.TestCase):
         (sdk / "build-tools/36.0.0").mkdir(parents=True)
         with (
             mock.patch.object(package_tui.platform, "system", return_value="Windows"),
-            mock.patch.object(package_tui, "_windows_drive_roots", return_value=[]),
+            mock.patch.object(package_tui.env_probe, "_windows_drive_roots", return_value=[]),
             mock.patch.dict(
                 os.environ,
                 {
@@ -88,7 +88,7 @@ class PackageTuiTests(unittest.TestCase):
         (invalid / "platform-tools").mkdir(parents=True)
         with (
             mock.patch.object(package_tui.platform, "system", return_value="Windows"),
-            mock.patch.object(package_tui, "_windows_drive_roots", return_value=[]),
+            mock.patch.object(package_tui.env_probe, "_windows_drive_roots", return_value=[]),
             mock.patch.dict(
                 os.environ,
                 {

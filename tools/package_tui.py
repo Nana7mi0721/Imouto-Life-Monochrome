@@ -43,6 +43,8 @@ _PACKAGE_DIR = Path(__file__).resolve().parent / "package"
 if str(_PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_DIR))
 
+import artifact_verify  # noqa: E402
+import env_probe  # noqa: E402
 import ios_actions  # noqa: E402
 
 
@@ -251,19 +253,8 @@ class Command:
     native_dry_run: bool
 
 
-@dataclass(frozen=True)
-class Artifact:
-    path: Path
-    kind: str
-    required: bool = True
-
-
-@dataclass
-class CheckSummary:
-    checked: int = 0
-    missing: int = 0
-    failed: int = 0
-    hashed: int = 0
+Artifact = artifact_verify.Artifact
+CheckSummary = artifact_verify.CheckSummary
 
 
 def workspace_version() -> str:
@@ -372,13 +363,9 @@ def _is_wsl_bash_shim(path_str: str) -> bool:
     return platform.system() == "Windows" and bool(_WSL_BASH_RE.search(path_str.strip()))
 
 
-def _msys_to_native(value: str) -> str:
-    if platform.system() != "Windows":
-        return value
-    match = re.match(r"^/([A-Za-z])/(.*)$", value.strip())
-    if match:
-        return f"{match.group(1).upper()}:/{match.group(2)}"
-    return value
+_msys_to_native = env_probe._msys_to_native
+_version_sort_key = env_probe._version_sort_key
+_windows_drive_roots = env_probe._windows_drive_roots
 
 
 def find_bash() -> str | None:
@@ -463,9 +450,7 @@ def find_custom_template(kind: str) -> Path | None:
     return None
 
 
-def _version_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
-    parts = re.findall(r"\d+|[A-Za-z]+", text)
-    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts)
+# _version_sort_key is re-exported from env_probe above.
 
 
 def find_makensis() -> str | None:
@@ -508,15 +493,7 @@ def check_nsis_health(makensis: str | None) -> tuple[bool, str]:
     return True, "OK"
 
 
-def _windows_drive_roots() -> list[Path]:
-    roots: list[Path] = []
-    if platform.system() != "Windows":
-        return roots
-    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-        cand = Path(f"{letter}:/")
-        if cand.is_dir():
-            roots.append(cand)
-    return roots
+# _windows_drive_roots is re-exported from env_probe above.
 
 
 def find_jdk() -> Path | None:
@@ -552,370 +529,59 @@ def find_jdk() -> Path | None:
     return None
 
 
-def _is_valid_ndk_dir(path: Path) -> bool:
-    if platform.system() == "Windows":
-        return (path / "toolchains/llvm/prebuilt/windows-x86_64/bin").is_dir()
-    return (path / "toolchains/llvm/prebuilt").is_dir()
-
-
-def _ndk_revision(path: Path) -> str:
-    props = path / "source.properties"
-    if not props.is_file():
-        return ""
-    try:
-        for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.strip().startswith("Pkg.Revision"):
-                _, _, rhs = line.partition("=")
-                return rhs.strip()
-    except OSError:
-        pass
-    return ""
-
-
-def _android_sdk_roots() -> list[Path]:
-    sdk_roots: list[Path] = []
-    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        raw = os.environ.get(var, "").strip()
-        if raw:
-            sdk_roots.append(Path(_msys_to_native(raw)))
-    prog_data = os.environ.get("PROGRAMDATA", "").strip()
-    if prog_data:
-        sdk_roots.append(Path(prog_data) / "android-sdk")
-    for drive in _windows_drive_roots():
-        sdk_roots.append(drive / "ProgramData/android-sdk")
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        sdk_roots.append(Path(local_app) / "Android/Sdk")
-    return sdk_roots
-
-
-def _is_valid_android_sdk_dir(path: Path) -> bool:
-    return (path / "platform-tools").is_dir() and (path / "build-tools").is_dir()
-
-
-def find_android_sdk() -> Path | None:
-    for sdk in _android_sdk_roots():
-        if _is_valid_android_sdk_dir(sdk):
-            return sdk
-    return None
+_is_valid_ndk_dir = env_probe._is_valid_ndk_dir
+_ndk_revision = env_probe._ndk_revision
+_android_sdk_roots = env_probe._android_sdk_roots
+_is_valid_android_sdk_dir = env_probe._is_valid_android_sdk_dir
+find_android_sdk = env_probe.find_android_sdk
+inspect_export_templates = env_probe.inspect_export_templates
+rust_target_installed = env_probe.rust_target_installed
 
 
 def find_android_ndk() -> tuple[Path | None, str]:
-    for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
-        raw = os.environ.get(var, "").strip()
-        if raw:
-            cand = Path(_msys_to_native(raw))
-            if _is_valid_ndk_dir(cand):
-                return cand, _ndk_revision(cand)
-
-    ndk_candidates: list[Path] = []
-    for sdk in _android_sdk_roots():
-        try:
-            ndk_candidates.extend(sdk.glob("ndk/*"))
-        except OSError:
-            continue
-    try:
-        ndk_candidates.extend((REPO_ROOT / "work/out/tools").glob("android-ndk*"))
-    except OSError:
-        pass
-
-    valid = [p for p in ndk_candidates if _is_valid_ndk_dir(p)]
-    if not valid:
-        return None, ""
-    best = max(valid, key=lambda p: _version_sort_key(_ndk_revision(p) or p.name))
-    return best, _ndk_revision(best)
+    return env_probe.find_android_ndk(repo_root=REPO_ROOT)
 
 
 def find_godot() -> str | None:
-    for var in ("GODOT_BIN", "GODOT"):
-        raw = os.environ.get(var, "").strip()
-        if raw:
-            native = _msys_to_native(raw)
-            if Path(native).is_file():
-                return native
-    found = shutil.which("godot") or shutil.which("Godot")
-    if found:
-        return found
-    guesses = [
-        REPO_ROOT.parent
-        / "Godot_v4.7.2-stable"
-        / "Godot_v4.7.2-stable_win64.exe",
-        REPO_ROOT.parent.parent
-        / "tools"
-        / "Godot_v4.7.2-stable"
-        / "Godot_v4.7.2-stable_win64.exe",
-    ]
-    for guess in guesses:
-        if guess.is_file():
-            return str(guess)
-    for parent in (REPO_ROOT.parent, Path.home() / "Downloads"):
-        try:
-            for candidate in sorted(parent.glob("Godot_v4.*"), reverse=True):
-                for exe in candidate.glob("Godot*_win64.exe"):
-                    return str(exe)
-        except OSError:
-            continue
-    return None
-
-
-def inspect_export_templates(godot: str | None) -> dict[str, Any]:
-    key = ""
-    if godot:
-        try:
-            proc = subprocess.run(
-                [godot, "--version"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                first = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
-                line = first[0].strip() if first else ""
-                match = re.match(
-                    r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.(stable|beta[0-9]+|rc[0-9]+)",
-                    line,
-                )
-                if match:
-                    key = f"{match.group(1)}.{match.group(2)}"
-        except (OSError, subprocess.TimeoutExpired):
-            key = ""
-    roots: list[Path] = []
-    raw_root = os.environ.get("GODOT_EXPORT_TEMPLATES", "").strip()
-    if raw_root:
-        roots.append(Path(raw_root))
-    if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData/Roaming")
-        roots.append(Path(appdata) / "Godot" / "export_templates")
-    elif platform.system() == "Darwin":
-        roots.append(
-            Path.home() / "Library" / "Application Support" / "Godot" / "export_templates"
-        )
-    else:
-        roots.append(Path.home() / ".local" / "share" / "godot" / "export_templates")
-    for root in roots:
-        if not key:
-            continue
-        directory = root / key
-        if directory.is_dir():
-            return {
-                "dir": str(directory),
-                "key": key,
-                "windows": all(
-                    (directory / name).is_file()
-                    for name in (
-                        "windows_release_x86_64.exe",
-                        "windows_debug_x86_64.exe",
-                    )
-                ),
-                "android": all(
-                    (directory / name).is_file()
-                    for name in ("android_debug.apk", "android_release.apk")
-                ),
-                "ios": (directory / "ios.zip").is_file(),
-            }
-    return {
-        "dir": None,
-        "key": key,
-        "windows": False,
-        "android": False,
-        "ios": False,
-    }
-
-
-def rust_target_installed(target: str) -> bool | None:
-    rustc = shutil.which("rustc")
-    if not rustc:
-        return None
-    try:
-        sysroot = subprocess.check_output(
-            [rustc, "--print", "sysroot"],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        ).strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return (Path(sysroot) / "lib" / "rustlib" / target / "lib").is_dir()
+    return env_probe.find_godot(repo_root=REPO_ROOT)
 
 
 def find_media_raw() -> Path | None:
-    for name in ("media-raw.exe", "media-raw"):
-        cand = REPO_ROOT / "target/debug" / name
-        if cand.is_file():
-            return cand
-    return None
+    return env_probe.find_media_raw(repo_root=REPO_ROOT)
 
 
 def find_media_pack() -> Path | None:
-    for name in ("media-pack.exe", "media-pack"):
-        cand = REPO_ROOT / "target/release-dist" / name
-        if cand.is_file():
-            return cand
-    return None
+    return env_probe.find_media_pack(repo_root=REPO_ROOT)
 
 
 def inspect_delta_status(version: str) -> dict[str, Any]:
-    root = REPO_ROOT / "work/out/delta" / version
-    media_src = root / "media-src"
-    report = root / "delta-report.json"
-    info: dict[str, Any] = {
-        "state": "missing",
-        "root": root,
-        "media_src": media_src,
-        "report": report,
-        "schema": "",
-        "entries": 0,
-        "source_bytes": 0,
-        "staged_bytes": 0,
-        "modes": {},
-        "max_depth": 0,
-        "cross_dir": 0,
-        "mtime": 0.0,
-    }
-    if not report.is_file():
-        if media_src.is_dir():
-            info["state"] = "legacy"
-        return info
-    try:
-        payload = json.loads(report.read_text(encoding="utf-8"))
-        info["mtime"] = report.stat().st_mtime
-    except (OSError, ValueError):
-        return info
-    if not isinstance(payload, dict):
-        return info
-    schema = str(payload.get("schema") or "")
-    info["schema"] = schema
-    info["entries"] = int(payload.get("entries") or 0)
-    info["source_bytes"] = int(payload.get("source_bytes") or 0)
-    info["staged_bytes"] = int(payload.get("staged_bytes") or 0)
-    info["max_depth"] = int(payload.get("max_depth") or 0)
-    info["cross_dir"] = int(payload.get("cross_directory_patches") or 0)
-    modes = payload.get("modes")
-    if isinstance(modes, dict):
-        info["modes"] = dict(modes)
-    if schema == DELTA_REPORT_SCHEMA and media_src.is_dir():
-        info["state"] = "v2"
-    else:
-        info["state"] = "legacy"
-    return info
+    return env_probe.inspect_delta_status(
+        version, repo_root=REPO_ROOT, schema_name=DELTA_REPORT_SCHEMA
+    )
 
 
 def inspect_media_pak_status(
     version: str, delta_info: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    delta = delta_info or inspect_delta_status(version)
-    godot_pak = REPO_ROOT / "work/out/dist/godot" / version / "Data/media.pak"
-    android_pak = REPO_ROOT / "work/out/android/media.pak"
-    res: dict[str, Any] = {
-        "godot_pak": godot_pak,
-        "godot_exists": godot_pak.is_file(),
-        "godot_bytes": godot_pak.stat().st_size if godot_pak.is_file() else 0,
-        "godot_mtime": godot_pak.stat().st_mtime if godot_pak.is_file() else 0.0,
-        "android_pak": android_pak,
-        "android_exists": android_pak.is_file(),
-        "android_bytes": android_pak.stat().st_size if android_pak.is_file() else 0,
-        "godot_stale_vs_v2": False,
-    }
-    if (
-        res["godot_exists"]
-        and delta.get("state") == "v2"
-        and res["godot_mtime"] < float(delta.get("mtime") or 0.0)
-    ):
-        res["godot_stale_vs_v2"] = True
-    return res
+    return env_probe.inspect_media_pak_status(
+        version, delta_info=delta_info, repo_root=REPO_ROOT
+    )
 
 
 def find_delta_source(version: str) -> Path | None:
-    info = inspect_delta_status(version)
-    if info["state"] == "v2":
-        return info["media_src"]
-    return None
+    return env_probe.find_delta_source(version, repo_root=REPO_ROOT)
 
 
 def discover_ios_engine_ipas(version: str) -> list[Path]:
-    candidates: list[Path] = []
-    search_dirs = [
-        WORK_OUT / "ios-actions",
-        WORK_OUT / "dist/ios" / version,
-        WORK_OUT / "dist/ios",
-    ]
-    seen: set[Path] = set()
-    for directory in search_dirs:
-        if not directory.is_dir():
-            continue
-        try:
-            for item in sorted(directory.rglob("*.ipa")):
-                if not item.is_file():
-                    continue
-                name_low = item.name.lower()
-                if name_low.endswith("-full.ipa"):
-                    continue
-                if ios_actions.is_full_ipa(item):
-                    continue
-                resolved = item.resolve()
-                if resolved not in seen:
-                    seen.add(resolved)
-                    candidates.append(item)
-        except OSError:
-            continue
-    candidates.sort(
-        key=lambda p: (
-            0 if "engine" in p.name.lower() else 1,
-            0 if version in p.name else 1,
-            -p.stat().st_mtime,
-        )
-    )
-    return candidates
+    return env_probe.discover_ios_engine_ipas(version, work_out=WORK_OUT)
 
 
 def inspect_github_env() -> dict[str, Any]:
-    repo = ""
-    error = ""
-    try:
-        repo = ios_actions.parse_repo_slug()
-    except ios_actions.IosActionsError as exc:
-        error = str(exc)
-    try:
-        auth_sources = ios_actions.available_auth_sources()
-    except Exception:
-        auth_sources = []
-    return {
-        "repo": repo,
-        "error": error,
-        "auth": auth_sources,
-        "workflow": (REPO_ROOT / ".github/workflows/ios-unsigned.yml").is_file(),
-    }
+    return env_probe.inspect_github_env(repo_root=REPO_ROOT)
 
 
 def inspect_git_info() -> dict[str, Any]:
-    info: dict[str, Any] = {"branch": "?", "commit": "?", "dirty": 0}
-    try:
-        info["branch"] = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "--abbrev-ref", "HEAD"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).strip()
-        info["commit"] = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).strip()
-        status = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-        info["dirty"] = len([line for line in status.splitlines() if line.strip()])
-    except Exception:
-        pass
-    return info
+    return env_probe.inspect_git_info(repo_root=REPO_ROOT)
 
 
 def user_path(raw: str | Path) -> Path:
@@ -959,66 +625,15 @@ def find_ios_font(opts: Options) -> Path | None:
 
 
 def find_android_release_keystore() -> Path | None:
-    raw = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
-    if raw:
-        candidate = user_path(raw)
-        if candidate.is_file():
-            return candidate
-    private = WORK_OUT / "android" / "private"
-    if not private.is_dir():
-        return None
-    candidates = [
-        path
-        for path in private.iterdir()
-        if path.is_file() and path.suffix.lower() in {".keystore", ".jks"}
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    return candidates[0]
+    return env_probe.find_android_release_keystore(
+        repo_root=REPO_ROOT, work_out=WORK_OUT
+    )
 
 
 def load_android_release_signing() -> dict[str, str] | None:
-    env_path = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
-    env_user = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_USER", "").strip()
-    env_pass = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD", "")
-    if env_path and env_user and env_pass:
-        candidate = user_path(env_path)
-        if candidate.is_file():
-            return {
-                "path": str(candidate),
-                "user": env_user,
-                "password": env_pass,
-                "source": "env",
-            }
-    keystore = find_android_release_keystore()
-    if keystore is None:
-        return None
-    meta_path = keystore.parent / "release-keystore.txt"
-    if not meta_path.is_file():
-        return None
-    parsed: dict[str, str] = {}
-    try:
-        for line in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if key in {"alias", "password"} and value:
-                parsed[key] = value
-    except OSError:
-        return None
-    alias = env_user or parsed.get("alias", "")
-    password = env_pass or parsed.get("password", "")
-    if not alias or not password:
-        return None
-    return {
-        "path": str(keystore),
-        "user": alias,
-        "password": password,
-        "source": rel(meta_path),
-    }
+    return env_probe.load_android_release_signing(
+        repo_root=REPO_ROOT, work_out=WORK_OUT, rel_fn=rel
+    )
 
 
 def rel(path: Path) -> str:
@@ -2302,369 +1917,73 @@ def run_profile(name: str, opts: Options) -> int:
     return 0
 
 
+check_magic = artifact_verify.check_magic
+hash_file = artifact_verify.hash_file
+check_low_integrity = artifact_verify.check_low_integrity
+
+
 def archive_specs(profile_name: str, version: str) -> list[Artifact]:
-    dist = REPO_ROOT / "work/out/dist"
-    specs: list[Artifact] = []
-    if profile_name == "cli":
-        base = dist / version
-        specs.extend(
-            [
-                Artifact(base / "wolf-cli.exe", "pe"),
-                Artifact(base / "README.txt", "text"),
-                Artifact(base / "Play-ImoutoLife.cmd", "text"),
-                Artifact(base / "checksums.txt", "checksums"),
-            ]
-        )
-    elif profile_name == "playable":
-        base = dist / f"{version}-playable"
-        specs.extend(
-            [
-                Artifact(base / "Imouto Life.exe", "pe"),
-                Artifact(base / "runtime/wolf-cli.exe", "pe"),
-                Artifact(base / "README.txt", "text"),
-                Artifact(base / "checksums.txt", "checksums"),
-                Artifact(
-                    dist / f"Imouto Life-{version}-playable.zip",
-                    "zip",
-                    required=False,
-                ),
-            ]
-        )
-    elif profile_name == "godot":
-        base = dist / "godot" / version
-        stem = f"ImoutoLife-{version}-windows-amd64"
-        specs.extend(
-            [
-                Artifact(base / "Imouto Life.exe", "pe"),
-                Artifact(base / "bin/wolf_gdext.dll", "pe"),
-                Artifact(base / "Data/media.pak", "any"),
-                Artifact(base / "README.txt", "text"),
-                Artifact(base / "按键功能指引.txt", "text"),
-                Artifact(base / "checksums.txt", "checksums"),
-                Artifact(dist / "godot" / "SHA256SUMS.txt", "checksums"),
-                Artifact(dist / "godot" / f"{stem}.zip", "zip", required=False),
-                Artifact(
-                    dist / "godot" / f"{stem}-setup.exe",
-                    "pe",
-                    required=False,
-                ),
-            ]
-        )
-    elif profile_name == "android":
-        folders = ["android", "android-debug"]
-        apk_name = f"ImoutoLife-{version}-android-arm64.apk"
-        present = [
-            folder
-            for folder in folders
-            if (dist / folder / version / apk_name).is_file()
-        ]
-        for folder in present or [folders[0]]:
-            base = dist / folder / version
-            specs.extend(
-                [
-                    Artifact(base / apk_name, "zip"),
-                    Artifact(base / "checksums.txt", "checksums"),
-                    Artifact(base / "SHA256SUMS.txt", "checksums"),
-                ]
-            )
-    elif profile_name == "ios":
-        base = dist / "ios" / version
-        specs.extend(
-            [
-                Artifact(
-                    base / f"ImoutoLife-{version}-ios-arm64-unsigned.ipa",
-                    "zip",
-                ),
-                Artifact(base / "SHA256SUMS.txt", "checksums"),
-            ]
-        )
-    return specs
+    return artifact_verify.archive_specs(profile_name, version, repo_root=REPO_ROOT)
 
 
 def specs_for_profiles(
     profile_names: Iterable[str], opts: Options, ios_output: Path | None = None
 ) -> list[Artifact]:
-    specs: list[Artifact] = []
-    for name in profile_names:
-        if name == "ios-inject":
-            specs.append(Artifact(ios_output or expected_ios_output(opts), "zip"))
-        elif name == "ios" and opts.ios_out:
-            output = expected_ios_output(opts, "ios")
-            specs.append(Artifact(output, "zip"))
-            specs.append(Artifact(output.parent / "SHA256SUMS.txt", "checksums"))
-        else:
-            specs.extend(archive_specs(name, opts.version))
-    deduped: dict[Path, Artifact] = {}
-    for spec in specs:
-        deduped.setdefault(spec.path, spec)
-    return list(deduped.values())
-
-
-def check_magic(path: Path, kind: str) -> tuple[bool, str]:
-    try:
-        with path.open("rb") as handle:
-            head = handle.read(4)
-    except OSError as exc:
-        return False, f"无法读取: {exc}"
-    if head == b"":
-        return False, "空文件"
-    if kind in ("pe", "dll"):
-        if head[:2] != b"MZ":
-            return False, "不是 PE 文件（缺少 MZ 头）"
-    elif kind in ("zip", "apk", "ipa"):
-        if not head.startswith(b"PK"):
-            return False, "不是 ZIP 容器（缺少 PK 头）"
-    return True, ""
-
-
-def hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def check_low_integrity(path: Path) -> bool:
-    if platform.system() != "Windows" or not path.is_file():
-        return False
-    icacls = shutil.which("icacls.exe") or shutil.which("icacls")
-    if not icacls:
-        return False
-    try:
-        proc = subprocess.run(
-            [icacls, str(path)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-        )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        return bool(
-            re.search(r"Low Mandatory Level|低强制级别|低完整性", out)
-        )
-    except Exception:
-        return False
+    return artifact_verify.specs_for_profiles(
+        profile_names,
+        opts,
+        ios_output=ios_output,
+        repo_root=REPO_ROOT,
+        expected_ios_output_fn=expected_ios_output,
+    )
 
 
 def verify_checksums(path: Path, summary: CheckSummary) -> bool:
-    base = path.parent.resolve()
-    ok = True
-    try:
-        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError as exc:
-        print(f"  FAIL {rel(path)}: 无法读取校验和文件: {exc}")
-        summary.failed += 1
-        return False
-    entries = 0
-    for line_no, line in enumerate(lines, 1):
-        line = line.rstrip()
-        if not line or line.lstrip().startswith("#"):
-            continue
-        match = CHECKSUM_RE.match(line)
-        if not match:
-            print(f"  FAIL {rel(path)}:{line_no}: 无法解析校验和行")
-            summary.failed += 1
-            ok = False
-            continue
-        expected, name = match.groups()
-        name = name.strip()
-        if not name or Path(name).is_absolute() or ".." in Path(name).parts:
-            print(f"  FAIL {rel(path)}:{line_no}: 非法路径 {name!r}")
-            summary.failed += 1
-            ok = False
-            continue
-        target = (base / name).resolve()
-        if base != target and base not in target.parents:
-            print(f"  FAIL {rel(path)}:{line_no}: 路径逃逸 {name!r}")
-            summary.failed += 1
-            ok = False
-            continue
-        if not target.is_file():
-            print(f"  FAIL {rel(path)}:{line_no}: 缺少 {name}")
-            summary.failed += 1
-            ok = False
-            continue
-        try:
-            actual = hash_file(target)
-        except OSError as exc:
-            print(f"  FAIL {rel(target)}: 无法读取: {exc}")
-            summary.failed += 1
-            ok = False
-            continue
-        summary.hashed += 1
-        if actual.lower() != expected.lower():
-            print(f"  FAIL {rel(target)}: SHA-256 不匹配")
-            summary.failed += 1
-            ok = False
-        entries += 1
-    if entries == 0:
-        print(f"  WARN {rel(path)}: 没有校验和条目")
-    else:
-        print(f"  OK   {rel(path)} ({entries} 条)")
-    return ok
+    return artifact_verify.verify_checksums(
+        path, summary, repo_root=REPO_ROOT, rel_fn=rel
+    )
 
 
 def verify_specs(specs: Sequence[Artifact], strict: bool) -> CheckSummary:
-    summary = CheckSummary()
-    checksum_files: list[Path] = []
-    for spec in specs:
-        if spec.kind == "checksums":
-            checksum_files.append(spec.path)
-            continue
-        summary.checked += 1
-        if not spec.path.exists():
-            summary.missing += 1
-            label = "FAIL" if spec.required and strict else "MISS"
-            print(f"  {label} {rel(spec.path)}: 不存在")
-            if spec.required and strict:
-                summary.failed += 1
-            continue
-        if not spec.path.is_file():
-            print(f"  FAIL {rel(spec.path)}: 不是普通文件")
-            summary.failed += 1
-            continue
-        okay, detail = check_magic(spec.path, spec.kind)
-        size_mib = spec.path.stat().st_size / MB
-        if okay:
-            il_note = ""
-            if spec.kind == "pe" and spec.path.name.endswith("-setup.exe"):
-                if check_low_integrity(spec.path):
-                    il_note = " [WARN: Low IL]"
-            print(f"  OK   {rel(spec.path)} ({size_mib:.1f} MiB){il_note}")
-        else:
-            print(f"  FAIL {rel(spec.path)} ({size_mib:.1f} MiB): {detail}")
-            summary.failed += 1
-    for path in checksum_files:
-        if not path.exists():
-            print(f"  MISS {rel(path)}: 校验和文件不存在")
-            if strict:
-                summary.failed += 1
-            continue
-        verify_checksums(path, summary)
-    return summary
+    return artifact_verify.verify_specs(
+        specs, strict, repo_root=REPO_ROOT, rel_fn=rel
+    )
 
 
 def run_release_audit_for_profiles(
     profile_names: Sequence[str], opts: Options, *, strict: bool
 ) -> int:
-    audit_tool = REPO_ROOT / "tools/release_audit.py"
-    if not audit_tool.is_file():
-        return 0
-    dist = REPO_ROOT / "work/out/dist"
-    version = opts.version
-    audit_jobs: list[tuple[str, list[str]]] = []
-
-    if "godot" in profile_names:
-        win_dir = dist / "godot" / version
-        if win_dir.is_dir():
-            audit_jobs.append(
-                (f"windows ({rel(win_dir)})", ["--dist", str(win_dir), "--platform", "windows"])
-            )
-        stem = f"ImoutoLife-{version}-windows-amd64"
-        win_archives = [
-            dist / "godot" / f"{stem}.zip",
-            dist / "godot" / f"{stem}-setup.exe",
-            dist / "godot" / "SHA256SUMS.txt",
-        ]
-        existing_archives = [str(p) for p in win_archives if p.exists()]
-        if existing_archives:
-            args = ["--platform", "windows-archive"]
-            for item in existing_archives:
-                args.extend(["--dist", item])
-            audit_jobs.append(("windows-archive", args))
-
-    if "android" in profile_names:
-        for folder in ("android", "android-debug"):
-            and_dir = dist / folder / version
-            if and_dir.is_dir():
-                audit_jobs.append(
-                    (f"android ({rel(and_dir)})", ["--dist", str(and_dir), "--platform", "android"])
-                )
-
-    if "ios" in profile_names:
-        ios_dir = (
-            expected_ios_output(opts, "ios").parent
-            if opts.ios_out
-            else dist / "ios" / version
-        )
-        if ios_dir.is_dir():
-            audit_jobs.append(
-                (f"ios ({rel(ios_dir)})", ["--dist", str(ios_dir), "--platform", "ios"])
-            )
-
-    if "ios-inject" in profile_names:
-        out_ipa = expected_ios_output(opts)
-        if out_ipa.is_file():
-            audit_jobs.append(
-                (f"ios-inject ({rel(out_ipa)})", ["--dist", str(out_ipa), "--platform", "generic"])
-            )
-
-    if not audit_jobs:
-        return 0
-
-    print()
-    print("==> release_audit 载荷审计")
-    failures = 0
-    for label, job_args in audit_jobs:
-        proc = subprocess.run(
-            [sys.executable, str(audit_tool), *job_args],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
-        head = lines[0] if lines else f"exit={proc.returncode}"
-        if proc.returncode == 0:
-            print(f"  OK   {label}: {head}")
-        else:
-            print(f"  FAIL {label}: {head}")
-            for extra in lines[1:]:
-                print(f"       {extra}")
-            if strict or proc.returncode != 0:
-                failures += 1
-    return failures
+    return artifact_verify.run_release_audit_for_profiles(
+        profile_names,
+        opts,
+        strict=strict,
+        repo_root=REPO_ROOT,
+        rel_fn=rel,
+        expected_ios_output_fn=expected_ios_output,
+    )
 
 
 def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> int:
-    print()
-    print("==> 产物校验")
-    print_environment(opts)
-    specs = specs_for_profiles(profile_names, opts)
-    summary = verify_specs(specs, strict=strict)
-    audit_failures = run_release_audit_for_profiles(profile_names, opts, strict=strict)
-    print()
-    print(
-        f"校验汇总: checked={summary.checked} missing={summary.missing} "
-        f"failed={summary.failed} hashed={summary.hashed} audit_failed={audit_failures}"
+    return artifact_verify.verify_many(
+        profile_names,
+        opts,
+        strict,
+        repo_root=REPO_ROOT,
+        rel_fn=rel,
+        expected_ios_output_fn=expected_ios_output,
+        print_environment_fn=print_environment,
     )
-    return 1 if (summary.failed or audit_failures) else 0
 
 
 def run_verify_all(opts: Options) -> int:
-    names = [name for name in PROFILES if name not in {"ios-inject", "media-stage"}]
-    if opts.ios_ipa or opts.ios_out:
-        names.append("ios-inject")
-    specs = specs_for_profiles(names, opts)
-    print("==> 检查所有已知产物的结构、大小、SHA-256 与 release_audit")
-    print_environment(opts)
-    existing = [spec for spec in specs if spec.path.exists()]
-    if not existing:
-        print("当前没有任何已构建产物；请先运行 --profile <name>。")
-        return 0
-    summary = verify_specs(specs, strict=False)
-    audit_failures = run_release_audit_for_profiles(names, opts, strict=False)
-    print()
-    print(
-        f"校验汇总: checked={summary.checked} missing={summary.missing} "
-        f"failed={summary.failed} hashed={summary.hashed} audit_failed={audit_failures}"
+    return artifact_verify.run_verify_all(
+        opts,
+        profile_names=tuple(PROFILES),
+        repo_root=REPO_ROOT,
+        rel_fn=rel,
+        expected_ios_output_fn=expected_ios_output,
+        print_environment_fn=print_environment,
     )
-    return 1 if (summary.failed or audit_failures) else 0
 
 
 def run_deep_diagnostics(opts: Options) -> int:
