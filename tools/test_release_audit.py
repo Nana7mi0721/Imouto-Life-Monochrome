@@ -227,6 +227,65 @@ class ReleaseAuditTests(unittest.TestCase):
 
         self.assertLess(elapsed, 0.1)
 
+    def test_export_pck_and_text_reject_dev_addon_markers(self) -> None:
+        release = self.make_windows_release()
+        padding = b"A" * (1024 * 1024 - 6)
+        (release / "Imouto Life.pck").write_bytes(
+            padding + b"addons/godot_ai" + b"B" * 16 + b"_mcp_game_helper"
+        )
+        (release / "project.godot").write_text(
+            'name="_mcp_game_helper"\n', encoding="utf-8"
+        )
+        with zipfile.ZipFile(release / "extra.zip", "w") as archive:
+            archive.writestr("nested.pck", b"GDPC\x00res://addons/godot_ai/plugin.cfg")
+
+        errors, _stats = self.audit(release, "windows")
+
+        self.assertTrue(any("Imouto Life.pck" in e and "addons/godot_ai" in e for e in errors))
+        self.assertTrue(any("Imouto Life.pck" in e and "_mcp_game_helper" in e for e in errors))
+        self.assertTrue(any("project.godot" in e and "_mcp_game_helper" in e for e in errors))
+        self.assertTrue(any("nested.pck" in e and "addons/godot_ai" in e for e in errors))
+
+    def test_ios_platform_requires_unique_app_with_basic_data(self) -> None:
+        ios_dir = self.root / "ios"
+        ios_dir.mkdir()
+        good_ipa = ios_dir / "ImoutoLife-0.1.5-ios-arm64-unsigned.ipa"
+        with zipfile.ZipFile(good_ipa, "w") as archive:
+            archive.writestr("Payload/ImoutoLife.app/Info.plist", b"<plist/>")
+            archive.writestr("Payload/ImoutoLife.app/Data/BasicData/Game.dat", b"dat")
+        sums = ios_dir / "SHA256SUMS.txt"
+        sums.write_text(f"{sha256(good_ipa)}  {good_ipa.name}\n", encoding="utf-8")
+
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertEqual(errors, [])
+
+        # Renamed engine-only IPA must fail.
+        with zipfile.ZipFile(good_ipa, "w") as archive:
+            archive.writestr("Payload/ImoutoLife.app/Info.plist", b"<plist/>")
+        sums.write_text(f"{sha256(good_ipa)}  {good_ipa.name}\n", encoding="utf-8")
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertTrue(any("BasicData" in e for e in errors))
+
+        # Two .app bundles must fail.
+        with zipfile.ZipFile(good_ipa, "w") as archive:
+            archive.writestr("Payload/A.app/Data/BasicData/Game.dat", b"dat")
+            archive.writestr("Payload/B.app/Data/BasicData/Game.dat", b"dat")
+        sums.write_text(f"{sha256(good_ipa)}  {good_ipa.name}\n", encoding="utf-8")
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertTrue(any("exactly one Payload/*.app" in e for e in errors))
+
+    def test_large_text_archive_member_is_stream_scanned(self) -> None:
+        release = self.make_windows_release()
+        leak = "person" + "@" + "large.test"
+        body = ("ok line\n" * 300_000) + f"contact {leak}\n"
+        self.assertGreater(len(body.encode("utf-8")), 2 * 1024 * 1024)
+        with zipfile.ZipFile(release / "big.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("big.txt", body)
+
+        errors, _stats = self.audit(release, "windows")
+
+        self.assertTrue(any("big.txt" in e and "personal email" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

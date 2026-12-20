@@ -140,6 +140,31 @@ def should_skip_file(rel_path: str, name: str) -> bool:
     return False
 
 
+def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
+    """Extract tar archive safely, supporting Python <3.12 without data filter."""
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest, filter="data")
+        return
+    dest_real = os.path.realpath(dest)
+    for member in tf.getmembers():
+        if member.issym() or member.islnk():
+            raise SystemExit(f"refusing symlink/hardlink in tar: {member.name!r}")
+        if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+            raise SystemExit(f"refusing special file in tar: {member.name!r}")
+        name = member.name.replace("\\", "/")
+        if name.startswith("/") or os.path.isabs(member.name):
+            raise SystemExit(f"refusing absolute path in tar: {member.name!r}")
+        if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+            raise SystemExit(f"refusing drive path in tar: {member.name!r}")
+        parts = name.split("/")
+        if ".." in parts:
+            raise SystemExit(f"refusing path traversal in tar: {member.name!r}")
+        target = os.path.realpath(os.path.join(dest_real, *parts))
+        if os.path.commonpath([dest_real, target]) != dest_real:
+            raise SystemExit(f"refusing tar member escaping root: {member.name!r}")
+        tf.extract(member, dest_real, set_attrs=False)
+
+
 def snapshot_head():
     """导出 HEAD 的一个自洽快照。
 
@@ -156,8 +181,8 @@ def snapshot_head():
     )
     if archive.returncode != 0:
         raise SystemExit(f"git archive failed: {archive.stderr[:400]!r}")
-    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r|") as tf:
-        tf.extractall(tmp)
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+        _safe_extract_tar(tf, tmp)
     print(f"  snapshot of HEAD -> {tmp}")
     return tmp
 

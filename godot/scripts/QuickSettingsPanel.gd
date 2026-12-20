@@ -107,6 +107,7 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 	var result := {"consumed": false, "changed": "", "value": 0}
 	if not _open:
 		return result
+	result["consumed"] = true
 	if event is InputEventMouseMotion:
 		var close_hover := _close_rect().has_point(local)
 		var row := _row_at(local)
@@ -120,13 +121,11 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 	if event is InputEventMouseButton:
 		var mouse_event := event as InputEventMouseButton
 		if mouse_event.button_index == MOUSE_BUTTON_RIGHT:
-			result["consumed"] = true
 			if mouse_event.pressed:
 				close()
 			return result
 		if mouse_event.button_index != MOUSE_BUTTON_LEFT or not mouse_event.pressed:
 			return result
-		result["consumed"] = true
 		if _close_rect().has_point(local) or not PANEL.has_point(local):
 			close()
 			return result
@@ -140,13 +139,11 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 		return result
 	if event is InputEventScreenTouch:
 		var touch_event := event as InputEventScreenTouch
-		result["consumed"] = true
 		var touch_result := _handle_touch(touch_event, local)
 		result["changed"] = touch_result.get("changed", "")
 		result["value"] = touch_result.get("value", 0)
 		return result
 	if event is InputEventScreenDrag:
-		result["consumed"] = _touch_active
 		var drag_event := event as InputEventScreenDrag
 		if _touch_points.has(drag_event.index):
 			_touch_points[drag_event.index] = local
@@ -157,7 +154,6 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 		var joy_event := event as InputEventJoypadButton
 		if not joy_event.pressed:
 			return result
-		result["consumed"] = true
 		match joy_event.button_index:
 			JOY_BUTTON_B, JOY_BUTTON_BACK:
 				close()
@@ -177,7 +173,6 @@ func handle_event(event: InputEvent, local: Vector2) -> Dictionary:
 		var identity := key_event.physical_keycode
 		if identity == 0:
 			identity = key_event.keycode
-		result["consumed"] = true
 		match identity:
 			KEY_ESCAPE:
 				close()

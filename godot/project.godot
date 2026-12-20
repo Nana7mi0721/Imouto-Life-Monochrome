@@ -25,10 +25,6 @@ boot_splash/use_filter=true
 boot_splash/show_image=true
 boot_splash/minimum_display_time=0
 
-[autoload]
-
-_mcp_game_helper="*res://addons/godot_ai/runtime/game_helper.gd"
-
 [display]
 
 window/size/viewport_width=1024
@@ -42,10 +38,6 @@ window/dpi/allow_hidpi=true
 [dotnet]
 
 project/assembly_name="Imouto Life (Godot)"
-
-[editor_plugins]
-
-enabled=PackedStringArray("res://addons/godot_ai/plugin.cfg")
 
 [input_devices]
 

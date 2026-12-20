@@ -397,6 +397,51 @@ def save_local_rayburst_config(
     return path
 
 
+def _sanitize_error_detail(
+    detail: object, secrets: tuple[str, ...] | list[str] = (), *, max_len: int = 240
+) -> str:
+    """Redact credentials and URL query strings from error details."""
+    text = re.sub(r"[\r\n]+", " ", str(detail)).strip()
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)\bBearer\s+[^\s\"',;]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(?i)\btoken:[^\s\"',;]+", "token:[REDACTED]", text)
+    text = re.sub(
+        r"([A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>?#]+)\?[^\s\"'<>#]*",
+        r"\1?[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?<=[A-Za-z0-9._~/-])\?(?:[A-Za-z0-9._~%-]+=[A-Za-z0-9._~%&=+-]*)",
+        "?[REDACTED]",
+        text,
+    )
+    if len(text) > max_len:
+        text = text[: max_len - 3] + "..."
+    return text
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all 3xx redirects so loopback secrets are never replayed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect disallowed ({msg})",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+
 class RayBurstDownloader:
     """Download pre-signed artifact URLs via local RayBurst RPC or Extension API."""
 
@@ -411,6 +456,14 @@ class RayBurstDownloader:
         self._log = log_fn
         cfg.host = _validate_loopback_host(cfg.host, error_cls=error_cls)
         self.cfg = cfg
+        # Loopback-only client: bypass system proxies and never follow redirects.
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
+
+    def _secrets(self) -> tuple[str, str]:
+        return (self.cfg.secret, self.cfg.rpc_secret)
 
     @property
     def base_url(self) -> str:
@@ -440,17 +493,22 @@ class RayBurstDownloader:
             f"{self.base_url}{path}", data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
+            detail = _sanitize_error_detail(
+                exc.read().decode("utf-8", errors="replace").strip(),
+                self._secrets(),
+            )
+            exc.close()
             raise self._error_cls(
                 f"RayBurst Extension API {method} {path} 失败 (HTTP {exc.code}): {detail}"
             ) from None
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            detail = _sanitize_error_detail(exc, self._secrets())
             raise self._error_cls(
-                f"RayBurst Extension API {method} {path} 错误: {exc}"
+                f"RayBurst Extension API {method} {path} 错误: {detail}"
             ) from None
 
     def _rpc_call(
@@ -476,12 +534,23 @@ class RayBurstDownloader:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 parsed = json.loads(response.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = _sanitize_error_detail(
+                exc.read().decode("utf-8", errors="replace").strip(),
+                self._secrets(),
+            )
+            exc.close()
+            raise self._error_cls(
+                f"RayBurst RPC {method} 失败 (HTTP {exc.code}): {detail}"
+            ) from None
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-            raise self._error_cls(f"RayBurst RPC {method} 错误: {exc}") from None
+            detail = _sanitize_error_detail(exc, self._secrets())
+            raise self._error_cls(f"RayBurst RPC {method} 错误: {detail}") from None
         if isinstance(parsed, dict) and parsed.get("error"):
-            raise self._error_cls(f"RayBurst RPC {method} 错误: {parsed['error']}")
+            detail = _sanitize_error_detail(parsed["error"], self._secrets())
+            raise self._error_cls(f"RayBurst RPC {method} 错误: {detail}")
         return parsed.get("result") if isinstance(parsed, dict) else parsed
 
     def check_capabilities(self) -> dict[str, object]:

@@ -522,8 +522,12 @@ class GitHubClient:
                             )
                         return
                 except (IosActionsError, RayBurstError) as exc:
+                    safe_exc = _rayburst._sanitize_error_detail(
+                        exc,
+                        (self.rayburst.cfg.secret, self.rayburst.cfg.rpc_secret),
+                    )
                     print(
-                        f"WARNING: RayBurst 下载失败（{exc}），回退内置 HTTP 下载。",
+                        f"WARNING: RayBurst 下载失败（{safe_exc}），回退内置 HTTP 下载。",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -810,9 +814,13 @@ def extract_zip_safely(zip_path: Path, destination: Path) -> None:
             shutil.rmtree(temp, ignore_errors=True)
 
 
-def verify_file_digest(path: Path, digest: str | None) -> None:
-    if not digest:
-        return
+def verify_file_digest(
+    path: Path, digest: str | None, *, allow_missing: bool = False
+) -> None:
+    if not digest or not digest.strip():
+        if allow_missing:
+            return
+        raise IosActionsError(f"artifact 缺少 SHA-256 digest: {path.name}")
     if not digest.startswith("sha256:"):
         raise IosActionsError(f"不支持的 artifact digest: {digest!r}")
     expected = digest.split(":", 1)[1].lower()

@@ -45,6 +45,12 @@ TEXT_SUFFIXES = {
     ".yml",
 }
 ARCHIVE_SUFFIXES = {".apk", ".ipa", ".zip"}
+EXPORT_PACK_SUFFIXES = {".pck"}
+LARGE_TEXT_THRESHOLD = 2 * 1024 * 1024
+FORBIDDEN_EXPORT_MARKERS = (b"addons/godot_ai", b"_mcp_game_helper")
+FORBIDDEN_EXPORT_TEXT_MARKERS = tuple(
+    marker.decode("ascii") for marker in FORBIDDEN_EXPORT_MARKERS
+)
 FORBIDDEN_SEGMENTS = {
     "tests",
     "addons/godot_ai",
@@ -53,6 +59,7 @@ FORBIDDEN_PATTERNS = (
     ("slim package name", re.compile(r"(?:^|[-_/])slim(?:[-_/.]|$)", re.IGNORECASE)),
     ("debug symbols", re.compile(r"\.pdb$", re.IGNORECASE)),
     ("development addon", re.compile(r"addons/godot_ai", re.IGNORECASE)),
+    ("MCP dev helper", re.compile(r"_mcp_game_helper", re.IGNORECASE)),
     ("test payload", re.compile(r"(?:^|/)tests?/|(?:^|/)test_[^/]*$", re.IGNORECASE)),
     (
         "engine-only IPA",
@@ -114,16 +121,124 @@ def _scan_name(relative: str, errors: list[str], label: str) -> None:
             break
 
 
-def _scan_text(text: str, relative: str, errors: list[str], *, repo: bool) -> None:
+def _scan_text_line(
+    line: str,
+    lineno: int,
+    relative: str,
+    errors: list[str],
+    *,
+    repo: bool,
+    seen: set[tuple[int, str]] | None = None,
+) -> None:
     patterns = REPO_PATH_PATTERNS if repo else RELEASE_PATH_PATTERNS
-    for lineno, line in enumerate(text.splitlines(), 1):
-        for label, pattern in patterns:
-            if pattern.search(line):
+    for label, pattern in patterns:
+        if pattern.search(line):
+            key = (lineno, label)
+            if seen is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            errors.append(f"{relative}:{lineno}: {label}: {line.strip()[:160]}")
+    if not repo:
+        lowered = line.lower()
+        for marker in FORBIDDEN_EXPORT_TEXT_MARKERS:
+            if marker in lowered:
+                label = f"forbidden export reference ({marker})"
+                key = (lineno, label)
+                if seen is not None:
+                    if key in seen:
+                        continue
+                    seen.add(key)
                 errors.append(f"{relative}:{lineno}: {label}: {line.strip()[:160]}")
+
+
+def _scan_text(text: str, relative: str, errors: list[str], *, repo: bool) -> None:
+    for lineno, line in enumerate(text.splitlines(), 1):
+        _scan_text_line(line, lineno, relative, errors, repo=repo)
+
+
+def _scan_text_stream(
+    stream,
+    relative: str,
+    errors: list[str],
+    *,
+    repo: bool,
+    chunk_size: int = 1024 * 1024,
+    overlap_bytes: int = 4096,
+) -> None:
+    carry = b""
+    lineno = 1
+    seen: set[tuple[int, str]] = set()
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            break
+        data = carry + chunk
+        lines = data.split(b"\n")
+        carry = lines.pop()
+        for raw_line in lines:
+            _scan_text_line(
+                raw_line.decode("utf-8", errors="ignore"),
+                lineno,
+                relative,
+                errors,
+                repo=repo,
+                seen=seen,
+            )
+            lineno += 1
+        if len(carry) > chunk_size:
+            _scan_text_line(
+                carry.decode("utf-8", errors="ignore"),
+                lineno,
+                relative,
+                errors,
+                repo=repo,
+                seen=seen,
+            )
+            carry = carry[-overlap_bytes:]
+    if carry:
+        _scan_text_line(
+            carry.decode("utf-8", errors="ignore"),
+            lineno,
+            relative,
+            errors,
+            repo=repo,
+            seen=seen,
+        )
+
+
+def _scan_binary_markers(
+    stream,
+    relative: str,
+    errors: list[str],
+    *,
+    chunk_size: int = 1024 * 1024,
+) -> None:
+    overlap = max(len(marker) for marker in FORBIDDEN_EXPORT_MARKERS) - 1
+    tail = b""
+    found: set[bytes] = set()
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            break
+        window = (tail + chunk).lower()
+        for marker in FORBIDDEN_EXPORT_MARKERS:
+            if marker not in found and marker in window:
+                found.add(marker)
+                errors.append(
+                    f"{relative}: forbidden export reference ({marker.decode('ascii')})"
+                )
+        if len(found) == len(FORBIDDEN_EXPORT_MARKERS):
+            return
+        tail = window[-overlap:] if overlap else b""
 
 
 def _scan_text_file(path: Path, relative: str, errors: list[str], *, repo: bool) -> None:
     try:
+        if path.stat().st_size > LARGE_TEXT_THRESHOLD:
+            with path.open("rb") as handle:
+                _scan_text_stream(handle, relative, errors, repo=repo)
+            return
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError as error:
         errors.append(f"{relative}: cannot read text file: {error}")
@@ -197,34 +312,87 @@ def _verify_checksums(
         stats["hashed"] += 1
 
 
+def _verify_ios_ipa_has_data(
+    names: list[str], relative: str, errors: list[str]
+) -> None:
+    all_apps: set[str] = set()
+    basic_data_apps: set[str] = set()
+    for raw_name in names:
+        name = raw_name.replace("\\", "/")
+        app_match = re.match(r"^Payload/([^/]+\.app)(?:/|$)", name)
+        if app_match:
+            all_apps.add(app_match.group(1))
+        data_match = re.match(r"^Payload/([^/]+\.app)/Data/BasicData(?:/|$)", name)
+        if data_match:
+            basic_data_apps.add(data_match.group(1))
+    if len(all_apps) != 1:
+        errors.append(
+            f"{relative}: iOS IPA must contain exactly one Payload/*.app bundle "
+            f"(found {len(all_apps)})"
+        )
+        return
+    if len(basic_data_apps) != 1 or basic_data_apps != all_apps:
+        errors.append(
+            f"{relative}: iOS IPA missing unique Payload/*.app/Data/BasicData "
+            "(engine-only IPA rejected)"
+        )
+
+
 def _audit_archive(
     path: Path,
     relative: str,
     errors: list[str],
     stats: dict[str, int],
+    *,
+    platform: str = "generic",
 ) -> None:
     try:
         with zipfile.ZipFile(path) as archive:
             bad = archive.testzip()
             if bad is not None:
                 errors.append(f"{relative}: corrupt ZIP entry: {bad}")
-            for info in archive.infolist():
+            infos = archive.infolist()
+            if platform == "ios" and path.suffix.lower() == ".ipa":
+                _verify_ios_ipa_has_data(
+                    [info.filename for info in infos], relative, errors
+                )
+            for info in infos:
                 name = info.filename.replace("\\", "/")
                 _scan_name(name, errors, f"{relative}!")
                 suffix = PurePosixPath(name).suffix.lower()
-                if suffix not in TEXT_SUFFIXES or info.file_size > 2 * 1024 * 1024:
+                if suffix in EXPORT_PACK_SUFFIXES:
+                    try:
+                        with archive.open(info) as stream:
+                            _scan_binary_markers(
+                                stream, f"{relative}!{name}", errors
+                            )
+                    except (KeyError, OSError, RuntimeError) as error:
+                        errors.append(
+                            f"{relative}: cannot read pack entry {name}: {error}"
+                        )
+                    continue
+                if suffix not in TEXT_SUFFIXES:
                     continue
                 try:
-                    data = archive.read(info)
+                    if info.file_size > LARGE_TEXT_THRESHOLD:
+                        with archive.open(info) as stream:
+                            _scan_text_stream(
+                                stream,
+                                f"{relative}!{name}",
+                                errors,
+                                repo=False,
+                            )
+                    else:
+                        data = archive.read(info)
+                        _scan_text(
+                            data.decode("utf-8", errors="ignore"),
+                            f"{relative}!{name}",
+                            errors,
+                            repo=False,
+                        )
                 except (KeyError, OSError, RuntimeError) as error:
                     errors.append(f"{relative}: cannot read text entry {name}: {error}")
                     continue
-                _scan_text(
-                    data.decode("utf-8", errors="ignore"),
-                    f"{relative}!{name}",
-                    errors,
-                    repo=False,
-                )
             stats["archives"] += 1
     except (OSError, zipfile.BadZipFile) as error:
         errors.append(f"{relative}: invalid archive: {error}")
@@ -244,7 +412,13 @@ def _audit_path(
         _scan_name(relative, errors, "payload")
         suffix = path.suffix.lower()
         if suffix in ARCHIVE_SUFFIXES:
-            _audit_archive(path, relative, errors, stats)
+            _audit_archive(path, relative, errors, stats, platform=platform)
+        elif suffix in EXPORT_PACK_SUFFIXES:
+            try:
+                with path.open("rb") as handle:
+                    _scan_binary_markers(handle, relative, errors)
+            except OSError as error:
+                errors.append(f"{relative}: cannot read pack file: {error}")
         elif suffix in TEXT_SUFFIXES or path.name.endswith((".sha256", "checksums.txt")):
             _scan_text_file(path, relative, errors, repo=False)
             if path.name in ("checksums.txt", "SHA256SUMS.txt"):
@@ -289,7 +463,13 @@ def _audit_path(
         _scan_name(relative, errors, "payload")
         suffix = item.suffix.lower()
         if suffix in ARCHIVE_SUFFIXES:
-            _audit_archive(item, relative, errors, stats)
+            _audit_archive(item, relative, errors, stats, platform=platform)
+        elif suffix in EXPORT_PACK_SUFFIXES:
+            try:
+                with item.open("rb") as handle:
+                    _scan_binary_markers(handle, relative, errors)
+            except OSError as error:
+                errors.append(f"{relative}: cannot read pack file: {error}")
         elif suffix in TEXT_SUFFIXES or item.name in ("checksums.txt", "SHA256SUMS.txt"):
             _scan_text_file(item, relative, errors, repo=False)
             if item.name in ("checksums.txt", "SHA256SUMS.txt"):

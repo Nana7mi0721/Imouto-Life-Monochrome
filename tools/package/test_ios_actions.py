@@ -441,6 +441,14 @@ class IosActionsTests(unittest.TestCase):
             ios_actions.verify_file_digest(target, "sha256:" + "0" * 64)
         with self.assertRaises(ios_actions.IosActionsError):
             ios_actions.verify_file_digest(target, "md5:deadbeef")
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.verify_file_digest(target, None)
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.verify_file_digest(target, "")
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.verify_file_digest(target, "   ")
+        ios_actions.verify_file_digest(target, None, allow_missing=True)
+        ios_actions.verify_file_digest(target, "", allow_missing=True)
 
     def test_validate_engine_ipa_and_is_full_ipa(self) -> None:
         engine = self.make_engine_ipa()
@@ -1418,6 +1426,159 @@ class IosActionsTests(unittest.TestCase):
                 ios_actions.RayBurstConfig(host="192.168.1.50")
             )
 
+    def test_rayburst_bypasses_proxy_and_rejects_redirect(self) -> None:
+        leak_hits: list[dict[str, str]] = []
+
+        class LeakHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def _record(self) -> None:
+                leak_hits.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization") or "",
+                    }
+                )
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._record()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._record()
+
+        leak_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LeakHandler)
+        leak_port = int(leak_server.server_address[1])
+        leak_thread = threading.Thread(target=leak_server.serve_forever, daemon=True)
+        leak_thread.start()
+        self.addCleanup(lambda: (leak_server.shutdown(), leak_server.server_close(), leak_thread.join(timeout=5)))
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/downloads/capabilities":
+                    raw = json.dumps({"product": "rayburst", "protocolVersion": "1.0"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{leak_port}/stolen")
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{leak_port}/rpc-stolen")
+                self.end_headers()
+
+        stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        stub_port = int(stub.server_address[1])
+        stub_thread = threading.Thread(target=stub.serve_forever, daemon=True)
+        stub_thread.start()
+        self.addCleanup(lambda: (stub.shutdown(), stub.server_close(), stub_thread.join(timeout=5)))
+
+        proxy_env = {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "http_proxy": "http://127.0.0.1:9",
+            "https_proxy": "http://127.0.0.1:9",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }
+        cfg = rayburst_downloader.RayBurstConfig(
+            secret="top-ext-secret-value",
+            rpc_secret="top-rpc-secret-value",
+            port=stub_port,
+            rpc_port=stub_port,
+        )
+        downloader = rayburst_downloader.RayBurstDownloader(cfg)
+        with mock.patch.dict(os.environ, proxy_env, clear=False):
+            caps = downloader.check_capabilities()
+            self.assertEqual(caps.get("product"), "rayburst")
+            with self.assertRaises(rayburst_downloader.RayBurstError) as ext_err:
+                downloader._ext_request("GET", "/redirect")
+            self.assertIn("307", str(ext_err.exception))
+            with self.assertRaises(rayburst_downloader.RayBurstError) as rpc_err:
+                downloader._rpc_call("aria2.getVersion", [])
+            self.assertIn("307", str(rpc_err.exception))
+
+        self.assertEqual(leak_hits, [])
+
+    def test_rayburst_error_detail_redaction(self) -> None:
+        ext_secret = "EXT_SECRET_123456"
+        rpc_secret = "RPC_SECRET_987654"
+        raw = (
+            f"bad auth {ext_secret} rpc={rpc_secret} "
+            "Authorization: Bearer abcDEF.123 "
+            "params=token:xyz999 "
+            "url=https://example.invalid/artifact?sig=secret&token=more "
+            "rel=/add?secret=inline "
+            + ("x" * 300)
+        )
+        sanitized = rayburst_downloader._sanitize_error_detail(
+            raw, (ext_secret, rpc_secret)
+        )
+        self.assertLessEqual(len(sanitized), 240)
+        self.assertNotIn(ext_secret, sanitized)
+        self.assertNotIn(rpc_secret, sanitized)
+        self.assertNotIn("abcDEF.123", sanitized)
+        self.assertNotIn("xyz999", sanitized)
+        self.assertNotIn("sig=secret", sanitized)
+        self.assertNotIn("secret=inline", sanitized)
+        self.assertIn("Bearer [REDACTED]", sanitized)
+        self.assertIn("token:[REDACTED]", sanitized)
+        self.assertIn("https://example.invalid/artifact?[REDACTED]", sanitized)
+
+        cfg = ios_actions.RayBurstConfig(
+            secret=ext_secret,
+            rpc_secret=rpc_secret,
+            port=unused_loopback_port(),
+        )
+        downloader = ios_actions.RayBurstDownloader(cfg)
+        client = ios_actions.GitHubClient(
+            "org/repo",
+            ios_actions.Auth("test", "Bearer test-gh"),
+            rayburst=downloader,
+        )
+        static = StaticFileServer(b"ok").start()
+        self.addCleanup(static.stop)
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                downloader, "probe_available", return_value=(True, "ext:test")
+            ),
+            mock.patch.object(
+                client,
+                "resolve_redirect_url",
+                return_value=f"http://127.0.0.1:{static.port}/a.zip",
+            ),
+            mock.patch.object(
+                downloader,
+                "download_to",
+                side_effect=ios_actions.IosActionsError(
+                    f"boom {ext_secret} Bearer secretTok token:rpcTok "
+                    "https://example.invalid/file?X-Amz-Signature=deadbeef"
+                ),
+            ),
+            mock.patch("sys.stderr", err_buf),
+        ):
+            client.download(
+                f"http://127.0.0.1:{static.port}/a.zip",
+                self.root / "out/redacted.zip",
+            )
+        warning = err_buf.getvalue()
+        self.assertNotIn(ext_secret, warning)
+        self.assertNotIn("secretTok", warning)
+        self.assertNotIn("rpcTok", warning)
+        self.assertNotIn("deadbeef", warning)
+        self.assertIn("[REDACTED]", warning)
+
     def test_workflow_matches_helper_contract(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
             encoding="utf-8"
@@ -1426,7 +1587,12 @@ class IosActionsTests(unittest.TestCase):
         self.assertIn("inputs.request_id", workflow)
         self.assertIn("request_id:", workflow)
         self.assertIn("version:", workflow)
-        self.assertIn("actions/setup-python@v5", workflow)
+        self.assertRegex(
+            workflow,
+            r"actions/setup-python@[0-9a-f]{40}\s+#\s*v5",
+        )
+        self.assertIn('select((.workflow_run.conclusion // "") == "success")', workflow)
+        self.assertNotIn("continue-on-error: true", workflow)
         self.assertIn(
             "name: ImoutoLife-${{ steps.version.outputs.version }}-ios-arm64-unsigned",
             workflow,

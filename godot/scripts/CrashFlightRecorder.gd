@@ -21,6 +21,7 @@ var _start_msec: int = 0
 var _clean_exit_recorded: bool = false
 
 static var _cached_rules: Array[Dictionary] = []
+static var _cached_clean_exit_regex: RegEx = null
 
 
 func _init(
@@ -167,9 +168,19 @@ func get_entry_count() -> int:
 	return _entries.size()
 
 
+static func _clean_exit_regex() -> RegEx:
+	if _cached_clean_exit_regex != null:
+		return _cached_clean_exit_regex
+	var rx := RegEx.new()
+	var pattern := "(?i)^\\S+\\s+\\+[0-9]+(?:\\.[0-9]+)?\\s*s\\s+\\[%s\\](?:\\s|$)" % CLEAN_EXIT_MARKER
+	if rx.compile(pattern) == OK:
+		_cached_clean_exit_regex = rx
+	return _cached_clean_exit_regex
+
+
 static func _line_has_clean_exit(line: String) -> bool:
-	var lower := line.to_lower()
-	return lower.contains("[%s]" % CLEAN_EXIT_MARKER)
+	var rx := _clean_exit_regex()
+	return rx != null and rx.search(line) != null
 
 
 static func _last_non_empty_line(raw: String) -> String:

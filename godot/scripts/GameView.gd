@@ -2460,6 +2460,7 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 	var start: Vector2 = _touch_starts.get(idx, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	_touch_points.erase(idx)
+	_touch_starts.erase(idx)
 	_touch_last_msec.erase(idx)
 	if not _touch_points.is_empty():
 		return
@@ -3903,7 +3904,7 @@ func _export_save_archive(target_path: String) -> Dictionary:
 			"count": names.size(),
 			"entries": names.size(),
 		}
-	var replace_err := _replace_file_atomic(tmp_path, target)
+	var replace_err := _replace_file_atomic(tmp_path, target, false)
 	if replace_err != OK:
 		DirAccess.remove_absolute(tmp_path)
 		return {
@@ -6496,12 +6497,11 @@ func _atomic_replace_backup_path(dst_path: String) -> String:
 	return "%s.wolfbak-%d" % [dst_path, Time.get_ticks_msec()]
 
 
-func _replace_file_atomic(tmp_path: String, dst_path: String) -> Error:
-	# The Rust helper maps to MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows,
-	# so an existing destination is swapped in one step instead of being deleted
-	# first. Without the helper, move the old target aside, swap the new file in,
-	# and restore the old target if the swap fails.
-	if wolf != null and wolf.has_method("replace_file_atomic"):
+func _replace_file_atomic(tmp_path: String, dst_path: String, sandboxed: bool = true) -> Error:
+	# The Rust helper maps to MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows
+	# and is sandboxed to save_dir / user://. User-picked desktop archive exports
+	# pass sandboxed=false to use the backup/swap fallback directly.
+	if sandboxed and wolf != null and wolf.has_method("replace_file_atomic"):
 		if int(wolf.replace_file_atomic(tmp_path, dst_path)) == OK:
 			return OK
 		return FAILED

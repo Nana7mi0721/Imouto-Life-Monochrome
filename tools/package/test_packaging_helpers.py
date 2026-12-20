@@ -249,6 +249,21 @@ done
         for line in lines:
             self.assertIn("/4.10.0-aggressive/", line)
 
+    def test_render_nsis_app_name_rejects_path_characters(self) -> None:
+        for bad in (
+            "Imouto/Life",
+            "Imouto\\Life",
+            "C:Imouto",
+            "Imouto..Life",
+            "..",
+        ):
+            with self.subTest(app_name=bad), self.assertRaises(SystemExit):
+                render_nsis.validate_app_name(bad)
+        self.assertEqual(
+            render_nsis.validate_app_name("Imouto Life Monochrome"),
+            "Imouto Life Monochrome",
+        )
+
     def test_render_nsis_substitutes_in_one_pass_and_rejects_bad_cli_fields(self) -> None:
         template = self.root / "template.nsi"
         template.write_text(
@@ -446,8 +461,12 @@ printf '%s\\n%s\\n' "$a" "$b"
         workflow = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("uses: actions/cache/restore@v4", workflow)
-        self.assertIn("uses: actions/cache/save@v4", workflow)
+        self.assertRegex(
+            workflow, r"uses:\s+actions/cache/restore@[0-9a-f]{40}\s+#\s*v4"
+        )
+        self.assertRegex(
+            workflow, r"uses:\s+actions/cache/save@[0-9a-f]{40}\s+#\s*v4"
+        )
         self.assertIn("id: ios_template_build", workflow)
         self.assertIn(
             "if: steps.ios_template_build.outcome == 'success'",

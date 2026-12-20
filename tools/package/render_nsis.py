@@ -44,6 +44,14 @@ def field(value: str, label: str) -> str:
     return value.replace("$", "$$")
 
 
+def validate_app_name(value: str) -> str:
+    if "/" in value or "\\" in value or ":" in value or ".." in value:
+        raise SystemExit(
+            f"error: invalid app name (path characters forbidden): {value!r}"
+        )
+    return field(value, "app name")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--template", required=True, type=Path)
@@ -59,7 +67,7 @@ def main() -> None:
     args = parser.parse_args()
     validate_version(args.version)
     replacements = {
-        "@APP_NAME@": field(args.app_name, "app name"),
+        "@APP_NAME@": validate_app_name(args.app_name),
         "@APP_VERSION@": field(args.version, "version"),
         "@APP_VERSION4@": field(version4(args.version), "version (4-part)"),
         "@SOURCE_DIR@": field(str(args.source_dir.resolve()), "source directory"),
