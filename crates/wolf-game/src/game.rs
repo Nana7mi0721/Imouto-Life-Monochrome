@@ -1306,7 +1306,15 @@ impl Game {
         } else {
             root.clone()
         };
-        let events = read_events(&layered_path(&root, &basic, &overlays, "CommonEvent.dat"))?;
+        let events_path = layered_path_checked(&root, &basic, &overlays, "CommonEvent.dat")
+            .ok_or_else(|| GameError::Io {
+                path: basic.join("CommonEvent.dat"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "CommonEvent.dat not found within data root or overlays",
+                ),
+            })?;
+        let events = read_events(&events_path)?;
         let programs = ProgramSet::from_common_events(&events);
         // Common event 63 multiplies every message-window measurement by the
         // coordinate scale, which is one 32nd of the screen width and one 24th of
@@ -3308,13 +3316,40 @@ impl Game {
                 ),
             });
         };
-        let path = self
+        let mut escaped = false;
+        for (base, candidate) in self
             .overlays
             .iter()
             .rev()
-            .map(|overlay| overlay.join(&relative))
-            .find(|candidate| candidate.is_file())
-            .unwrap_or_else(|| self.root.join(&relative));
+            .map(|overlay| (overlay.as_path(), overlay.join(&relative)))
+            .chain(std::iter::once((
+                self.root.as_path(),
+                self.root.join(&relative),
+            )))
+        {
+            if !candidate.is_file() {
+                continue;
+            }
+            match contained_file(base, &candidate) {
+                Some(canonical) => {
+                    return std::fs::read(&canonical).map_err(|source| GameError::Io {
+                        path: canonical,
+                        source,
+                    });
+                }
+                None => escaped = true,
+            }
+        }
+        let path = self.root.join(&relative);
+        if escaped {
+            return Err(GameError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path escapes the game data root",
+                ),
+            });
+        }
         std::fs::read(&path).map_err(|source| GameError::Io { path, source })
     }
 
@@ -5823,24 +5858,44 @@ impl Game {
 /// root directly (`overlay/Game.dat`) or the `BasicData` folder (`overlay/BasicData/
 /// Game.dat`, which is convenient when a mod was laid out like a data root). The base
 /// `BasicData` (or the root itself when it has no `BasicData`) is the final fallback.
-fn layered_path(root: &Path, basic: &Path, overlays: &[PathBuf], name: &str) -> PathBuf {
+fn contained_file(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_file() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_root)
+        .then_some(canonical_candidate)
+}
+
+fn layered_path_checked(
+    root: &Path,
+    basic: &Path,
+    overlays: &[PathBuf],
+    name: &str,
+) -> Option<PathBuf> {
     for overlay in overlays.iter().rev() {
         for candidate in [overlay.join("BasicData").join(name), overlay.join(name)] {
-            if candidate.is_file() {
-                return candidate;
+            if let Some(contained) = contained_file(overlay, &candidate) {
+                return Some(contained);
             }
         }
     }
-    for candidate in [basic.join(name), root.join(name)] {
-        if candidate.is_file() {
-            return candidate;
+    for (base, candidate) in [(basic, basic.join(name)), (root, root.join(name))] {
+        if let Some(contained) = contained_file(base, &candidate) {
+            return Some(contained);
         }
     }
-    basic.join(name)
+    None
+}
+
+fn layered_path(root: &Path, basic: &Path, overlays: &[PathBuf], name: &str) -> PathBuf {
+    layered_path_checked(root, basic, overlays, name).unwrap_or_else(|| basic.join(name))
 }
 
 fn layered_read(root: &Path, basic: &Path, overlays: &[PathBuf], name: &str) -> Option<Vec<u8>> {
-    std::fs::read(layered_path(root, basic, overlays, name)).ok()
+    std::fs::read(layered_path_checked(root, basic, overlays, name)?).ok()
 }
 
 /// Resolves one `BasicData` file through the mod overlays.

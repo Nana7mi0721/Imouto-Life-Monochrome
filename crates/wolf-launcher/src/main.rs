@@ -14,13 +14,17 @@
 //!   Imouto Life.exe --load-save "Data\Save\SaveData01.sav"
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GAME_LOG: &str = "game-log.txt";
 const ERROR_LOG: &str = "launcher-error.log";
-const TEMP_GAME_LOG: &str = "imouto-life-game-log.txt";
-const TEMP_ERROR_LOG: &str = "imouto-life-launcher-error.log";
+const TEMP_GAME_LOG_PREFIX: &str = "imouto-life-game-log-";
+const TEMP_ERROR_LOG_PREFIX: &str = "imouto-life-launcher-error-";
+static FALLBACK_LOG_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     let dir = executable_dir();
@@ -111,9 +115,8 @@ fn open_game_log(dir: &Path, fallback_dir: &Path) -> (Option<File>, Option<PathB
     if let Some(file) = open_log(&primary) {
         return (Some(file), Some(primary));
     }
-    let fallback = fallback_dir.join(TEMP_GAME_LOG);
-    match open_log(&fallback) {
-        Some(file) => (Some(file), Some(fallback)),
+    match open_unique_fallback_log(fallback_dir, TEMP_GAME_LOG_PREFIX, ".txt") {
+        Some((file, path)) => (Some(file), Some(path)),
         None => (None, None),
     }
 }
@@ -127,7 +130,32 @@ fn open_log(path: &Path) -> Option<File> {
         .ok()
 }
 
-/// Writes `launcher-error.log`, falling back to a prefixed file in the temp
+/// Creates a uniquely named file in `fallback_dir` without truncating or
+/// following an existing entry or symlink (`create_new` maps to
+/// `CREATE_NEW` on Windows and `O_CREAT | O_EXCL` on Unix).
+fn open_unique_fallback_log(
+    fallback_dir: &Path,
+    prefix: &str,
+    extension: &str,
+) -> Option<(File, PathBuf)> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..64 {
+        let serial = FALLBACK_LOG_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = fallback_dir.join(format!("{prefix}{pid}-{nanos}-{serial}{extension}"));
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => return Some((file, path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Writes `launcher-error.log`, falling back to a unique prefixed file in the temp
 /// directory. Returns the path that was actually written.
 fn write_launcher_error(dir: &Path, message: &str) -> Option<PathBuf> {
     write_launcher_error_with_fallback(dir, &std::env::temp_dir(), message)
@@ -142,8 +170,15 @@ fn write_launcher_error_with_fallback(
     if fs::write(&primary, message).is_ok() {
         return Some(primary);
     }
-    let fallback = fallback_dir.join(TEMP_ERROR_LOG);
-    fs::write(&fallback, message).is_ok().then_some(fallback)
+    let (mut file, fallback) =
+        open_unique_fallback_log(fallback_dir, TEMP_ERROR_LOG_PREFIX, ".log")?;
+    if file.write_all(message.as_bytes()).is_ok() {
+        Some(fallback)
+    } else {
+        drop(file);
+        let _ = fs::remove_file(&fallback);
+        None
+    }
 }
 
 fn executable_dir() -> PathBuf {
@@ -251,9 +286,13 @@ mod tests {
         let path = path.expect("fallback game log path");
 
         assert!(path.starts_with(&fallback_dir), "unexpected path: {path:?}");
-        assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some(TEMP_GAME_LOG)
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf-8 fallback game log name");
+        assert!(
+            name.starts_with(TEMP_GAME_LOG_PREFIX) && name.ends_with(".txt"),
+            "unexpected game log name: {name}"
         );
         drop(file);
         assert!(path.is_file(), "fallback game log must exist on disk");
@@ -271,11 +310,47 @@ mod tests {
             .expect("fallback error log must be written");
 
         assert!(path.starts_with(&fallback_dir), "unexpected path: {path:?}");
-        assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some(TEMP_ERROR_LOG)
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf-8 fallback error log name");
+        assert!(
+            name.starts_with(TEMP_ERROR_LOG_PREFIX) && name.ends_with(".log"),
+            "unexpected error log name: {name}"
         );
         assert_eq!(fs::read_to_string(&path).expect("read error log"), "boom");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn fallback_logs_use_distinct_names_and_never_truncate_existing_files() {
+        let scratch = scratch("unique-fallback");
+        let blocker = unwritable_dir(&scratch);
+        let fallback_dir = scratch.join("temp");
+        fs::create_dir_all(&fallback_dir).expect("create fallback dir");
+
+        let (first_file, first_path) = open_game_log(&blocker, &fallback_dir);
+        let first_path = first_path.expect("first game log path");
+        drop(first_file);
+        fs::write(&first_path, b"keep-me").expect("seed first log");
+
+        let (second_file, second_path) = open_game_log(&blocker, &fallback_dir);
+        let second_path = second_path.expect("second game log path");
+        drop(second_file);
+
+        assert_ne!(first_path, second_path);
+        assert_eq!(
+            fs::read_to_string(&first_path).expect("read first log"),
+            "keep-me"
+        );
+
+        let err_one = write_launcher_error_with_fallback(&blocker, &fallback_dir, "one")
+            .expect("first error log");
+        let err_two = write_launcher_error_with_fallback(&blocker, &fallback_dir, "two")
+            .expect("second error log");
+        assert_ne!(err_one, err_two);
+        assert_eq!(fs::read_to_string(&err_one).expect("read err_one"), "one");
+        assert_eq!(fs::read_to_string(&err_two).expect("read err_two"), "two");
         let _ = fs::remove_dir_all(&scratch);
     }
 }

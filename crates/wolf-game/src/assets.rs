@@ -59,6 +59,10 @@ pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
 /// decode it again on every frame. All other images are evicted first.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum entry count for negative and metadata caches (`missing`,
+/// `alpha_bounds_cache`, `delta_depths`, and `asset_sources`).
+const MAX_METADATA_CACHE_ENTRIES: usize = 2_048;
+
 /// One decoded image, ready to be uploaded as a texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageData {
@@ -326,6 +330,8 @@ pub struct Assets {
     /// `clear()` drops the decoded images it was derived from. Two levels rather
     /// than one flat key so a hit borrows the name instead of allocating it.
     alpha_bounds_cache: AlphaBoundsCache,
+    /// Total `(region, threshold)` entries across `alpha_bounds_cache`.
+    alpha_bounds_entries: usize,
     /// Dependency depth of `WOLFDLT1` bodies, in delta nodes. The map survives
     /// LRU eviction so a cached nested base still enforces `MAX_DELTA_DEPTH`.
     delta_depths: HashMap<String, u8>,
@@ -391,6 +397,7 @@ impl Assets {
             fallbacks: Vec::new(),
             patches,
             alpha_bounds_cache: HashMap::new(),
+            alpha_bounds_entries: 0,
             delta_depths: HashMap::new(),
             asset_sources: HashMap::new(),
         }
@@ -461,7 +468,9 @@ impl Assets {
         self.cache.clear();
         self.cache_bytes = 0;
         self.cache_clock = 0;
+        self.missing.clear();
         self.alpha_bounds_cache.clear();
+        self.alpha_bounds_entries = 0;
         self.delta_depths.clear();
         self.asset_sources.clear();
     }
@@ -495,10 +504,14 @@ impl Assets {
             .load(name)
             .ok()
             .and_then(|image| image.alpha_bounds_in(region, key.1));
-        self.alpha_bounds_cache
-            .entry(name.to_owned())
-            .or_default()
-            .insert(key, bounds);
+        if self.alpha_bounds_entries >= MAX_METADATA_CACHE_ENTRIES {
+            self.alpha_bounds_cache.clear();
+            self.alpha_bounds_entries = 0;
+        }
+        let regions = self.alpha_bounds_cache.entry(name.to_owned()).or_default();
+        if regions.insert(key, bounds).is_none() {
+            self.alpha_bounds_entries += 1;
+        }
         bounds
     }
 
@@ -680,10 +693,10 @@ impl Assets {
             return Ok(hit);
         }
         let (bytes, alias, source) = self.read_bytes(name)?;
-        self.asset_sources.insert(normalized_key.clone(), source);
+        self.record_asset_source(normalized_key.clone(), source);
         if let Some(alias) = &alias {
             if let Some(alias_key) = normalize(alias).map(|value| value.to_ascii_lowercase()) {
-                self.asset_sources.insert(alias_key, source);
+                self.record_asset_source(alias_key, source);
             }
             let message = format!("asset fallback: {name} -> {alias}");
             if !self.fallbacks.iter().any(|existing| existing == &message) {
@@ -722,7 +735,7 @@ impl Assets {
             chain.truncate(chain_len);
             let (composed, delta_depth) = composed?;
             for key in identity_keys {
-                self.delta_depths.insert(key, delta_depth);
+                self.record_delta_depth(key, delta_depth);
             }
             return Ok(self.cache_decoded(name, composed));
         }
@@ -891,6 +904,24 @@ impl Assets {
         shared
     }
 
+    fn record_asset_source(&mut self, key: String, source: AssetSource) {
+        if !self.asset_sources.contains_key(&key)
+            && self.asset_sources.len() >= MAX_METADATA_CACHE_ENTRIES
+        {
+            self.asset_sources.clear();
+        }
+        self.asset_sources.insert(key, source);
+    }
+
+    fn record_delta_depth(&mut self, key: String, depth: u8) {
+        if !self.delta_depths.contains_key(&key)
+            && self.delta_depths.len() >= MAX_METADATA_CACHE_ENTRIES
+        {
+            self.delta_depths.clear();
+        }
+        self.delta_depths.insert(key, depth);
+    }
+
     fn touch_cache(&mut self, name: &str) {
         self.cache_clock = self.cache_clock.wrapping_add(1);
         if let Some(entry) = self.cache.get_mut(name) {
@@ -911,7 +942,10 @@ impl Assets {
             };
             if let Some(entry) = self.cache.remove(&name) {
                 self.cache_bytes = self.cache_bytes.saturating_sub(entry.image.rgba.len());
-                self.alpha_bounds_cache.remove(&name);
+                if let Some(removed) = self.alpha_bounds_cache.remove(&name) {
+                    self.alpha_bounds_entries =
+                        self.alpha_bounds_entries.saturating_sub(removed.len());
+                }
             }
         }
     }
@@ -939,6 +973,10 @@ impl Assets {
                 // same missing background would bury the log. Remember the miss so the
                 // next frame does not repeat the filesystem probe.
                 let _ = err;
+                if !self.missing.contains(name) && self.missing.len() >= MAX_METADATA_CACHE_ENTRIES
+                {
+                    self.missing.clear();
+                }
                 self.missing.insert(name.to_owned());
                 None
             }
@@ -976,22 +1014,41 @@ fn normalize(name: &str) -> Option<String> {
 
 /// Resolves one already-normalised name under a single root, applying the same
 /// extension probe and case-insensitive walk the public lookup uses.
+///
+/// Canonicalises the root and resolved path so symlinks cannot escape `root`, and
+/// returns the canonical path to avoid re-resolving on open.
 fn resolve_in(root: &Path, relative: &str) -> Option<PathBuf> {
+    let canonical_root = std::fs::canonicalize(root).ok()?;
     let direct = root.join(relative);
     if direct.is_file() {
-        return Some(direct);
+        return contained_file(&canonical_root, &direct);
     }
     // Case-insensitive walk, one path segment at a time. The last segment also
     // probes the codec extensions case-insensitively, so a bare stem still resolves
     // on a case-sensitive filesystem when the file on disk is `kagura/BG.PNG`.
     let segments: Vec<&str> = relative.split('/').collect();
     let (last, directories) = segments.split_last()?;
-    let mut current = root.to_path_buf();
+    let mut current = canonical_root.clone();
     for segment in directories {
         current = find_entry(&current, segment, false)?;
+        let canonical_dir = std::fs::canonicalize(&current).ok()?;
+        if !canonical_dir.starts_with(&canonical_root) {
+            return None;
+        }
+        current = canonical_dir;
     }
     let found = find_entry(&current, last, true)?;
-    found.is_file().then_some(found)
+    contained_file(&canonical_root, &found)
+}
+
+fn contained_file(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_file() {
+        return None;
+    }
+    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
+    canonical_candidate
+        .starts_with(canonical_root)
+        .then_some(canonical_candidate)
 }
 
 /// Finds one entry of `dir` whose name equals `segment` case-insensitively.
@@ -1797,5 +1854,40 @@ mod tests {
             Err(AssetError::Delta { .. })
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_and_missing_caches_stay_capped_and_clear_completely() {
+        let mut assets = Assets::new("no-such-root");
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES + 16) {
+            let name = format!("Picture/missing_{index}.png");
+            assert_eq!(assets.texture_size(&name), None);
+            assert!(assets.missing.len() <= MAX_METADATA_CACHE_ENTRIES);
+
+            let _ = assets.alpha_bounds_in(&name, [0, 0, 1, 1], 1);
+            assert!(assets.alpha_bounds_entries <= MAX_METADATA_CACHE_ENTRIES);
+
+            assets.record_asset_source(format!("src_{index}"), AssetSource::External);
+            assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
+
+            assets.record_delta_depth(format!("dlt_{index}"), 1);
+            assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
+        }
+
+        assert!(assets.missing.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert!(!assets.missing.is_empty());
+        assert!(assets.alpha_bounds_entries <= MAX_METADATA_CACHE_ENTRIES);
+        assert!(!assets.alpha_bounds_cache.is_empty());
+        assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert!(!assets.asset_sources.is_empty());
+        assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert!(!assets.delta_depths.is_empty());
+
+        assets.clear();
+        assert!(assets.missing.is_empty());
+        assert!(assets.alpha_bounds_cache.is_empty());
+        assert_eq!(assets.alpha_bounds_entries, 0);
+        assert!(assets.asset_sources.is_empty());
+        assert!(assets.delta_depths.is_empty());
     }
 }

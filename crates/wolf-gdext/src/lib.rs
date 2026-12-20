@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use godot::builtin::VarDictionary;
@@ -40,6 +40,133 @@ use wolf_vm::{ChoiceReply, SoundAction, SoundChannel, WaitState};
 const MAX_ASSET_CACHE_BYTES: i64 = 1024 * 1024 * 1024;
 #[cfg(any(windows, test))]
 const MAX_TITLEBAR_ICON_DIMENSION: i32 = 1024;
+#[cfg(any(windows, test))]
+const MAX_TITLEBAR_ICON_CACHE_ENTRIES: usize = 16;
+
+#[cfg(any(windows, test))]
+struct TitlebarIconCache {
+    entries: Vec<(u64, isize)>,
+}
+
+#[cfg(any(windows, test))]
+impl TitlebarIconCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<isize> {
+        let index = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(index);
+        let icon = entry.1;
+        self.entries.push(entry);
+        Some(icon)
+    }
+
+    fn insert(&mut self, key: u64, icon: isize) -> Option<isize> {
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old_icon) = self.entries.remove(index);
+            self.entries.push((key, icon));
+            return (old_icon != icon).then_some(old_icon);
+        }
+        let evicted = (self.entries.len() >= MAX_TITLEBAR_ICON_CACHE_ENTRIES)
+            .then(|| self.entries.remove(0).1);
+        self.entries.push((key, icon));
+        evicted
+    }
+}
+
+fn contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+/// Validates that `source` and `destination` are non-symlink regular files (or
+/// absent for `destination`) whose canonical parent directories share one of
+/// `allowed_roots`, then performs an atomic `rename`.
+fn replace_file_atomic_in_roots(
+    source: &Path,
+    destination: &Path,
+    allowed_roots: &[PathBuf],
+) -> io::Result<()> {
+    if source.as_os_str().is_empty() || destination.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source or destination path is empty",
+        ));
+    }
+    if contains_parent_dir(source) || contains_parent_dir(destination) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "parent traversal components are not allowed",
+        ));
+    }
+    let Some(source_name) = source.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path has no file name",
+        ));
+    };
+    let Some(dest_name) = destination.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path has no file name",
+        ));
+    };
+    let Some(source_parent) = source.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path has no parent directory",
+        ));
+    };
+    let Some(dest_parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path has no parent directory",
+        ));
+    };
+
+    let source_parent = source_parent.canonicalize()?;
+    let dest_parent = dest_parent.canonicalize()?;
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if !canonical_roots
+        .iter()
+        .any(|root| source_parent.starts_with(root) && dest_parent.starts_with(root))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "atomic replace paths must lie within the same allowed root",
+        ));
+    }
+
+    let safe_source = source_parent.join(source_name);
+    let safe_dest = dest_parent.join(dest_name);
+    let source_meta = std::fs::symlink_metadata(&safe_source)?;
+    if source_meta.file_type().is_symlink() || !source_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path must be a regular file and not a symlink",
+        ));
+    }
+    match std::fs::symlink_metadata(&safe_dest) {
+        Ok(dest_meta) => {
+            if dest_meta.file_type().is_symlink() || !dest_meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination path must be a regular file and not a symlink",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    std::fs::rename(&safe_source, &safe_dest)
+}
 
 fn asset_cache_limit(bytes: i64) -> Option<usize> {
     if bytes <= 0 || bytes > MAX_ASSET_CACHE_BYTES {
@@ -154,6 +281,7 @@ struct WolfGame {
     game: Option<Game>,
     atlas: Atlas,
     root: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
     touch_mode: bool,
     asset_cache_bytes: Option<usize>,
     diagnostics_cache: Array<GString>,
@@ -168,6 +296,7 @@ impl IRefCounted for WolfGame {
             game: None,
             atlas: Atlas::new(),
             root: None,
+            save_dir: None,
             touch_mode: false,
             asset_cache_bytes: None,
             diagnostics_cache: Array::new().into_read_only(),
@@ -206,6 +335,7 @@ impl WolfGame {
                     env!("CARGO_PKG_VERSION")
                 );
                 self.root = Some(root);
+                self.save_dir = Some(save_dir);
                 self.diagnostics_cache = Array::new().into_read_only();
                 self.diagnostics_snapshot = DiagnosticsSnapshot::default();
                 self.game = Some(game);
@@ -1161,15 +1291,25 @@ impl WolfGame {
 
     /// Replaces `destination_path` with `source_path` in one filesystem step.
     ///
-    /// `std::fs::rename` is `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows
-    /// and `rename(2)` elsewhere, so an existing destination is swapped without
-    /// the delete-then-rename window the GDScript fallback has. Returns 0
-    /// (`OK`) on success and 1 (`FAILED`) otherwise.
+    /// Only paths inside the configured save directory or Godot's `user://`
+    /// root are allowed. `std::fs::rename` maps to
+    /// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows and `rename(2)`
+    /// elsewhere, so an existing destination is swapped without a
+    /// delete-then-rename window. Returns 0 (`OK`) on success and 1 (`FAILED`)
+    /// otherwise.
     #[func]
     fn replace_file_atomic(&self, source_path: GString, destination_path: GString) -> i32 {
         let source = globalize_path(&source_path.to_string());
         let destination = globalize_path(&destination_path.to_string());
-        match std::fs::rename(&source, &destination) {
+        let mut allowed_roots = Vec::with_capacity(2);
+        if let Some(save_dir) = &self.save_dir {
+            allowed_roots.push(save_dir.clone());
+        }
+        let user_root = globalize_path("user://");
+        if !user_root.as_os_str().is_empty() {
+            allowed_roots.push(user_root);
+        }
+        match replace_file_atomic_in_roots(&source, &destination, &allowed_roots) {
             Ok(()) => 0,
             Err(error) => {
                 godot_error!(
@@ -1430,10 +1570,9 @@ impl WolfGame {
 
 #[cfg(windows)]
 mod windows_titlebar_icon {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
-    use crate::titlebar_icon_size_supported;
+    use crate::{titlebar_icon_size_supported, TitlebarIconCache};
     use godot::classes::display_server::HandleType;
     use godot::classes::{image, DisplayServer, Image};
     use godot::obj::Singleton;
@@ -1473,12 +1612,12 @@ mod windows_titlebar_icon {
             height: i32,
             flags: u32,
         ) -> isize;
+        fn DestroyIcon(icon: isize) -> i32;
     }
 
-    // HICONs are referenced by the live window until the process exits. Cache one
-    // per physical size so a DPI or window-mode change can re-send the matching
-    // handle without recreating it.
-    static TITLEBAR_ICONS: OnceLock<Mutex<HashMap<u64, isize>>> = OnceLock::new();
+    // Cache up to MAX_TITLEBAR_ICON_CACHE_ENTRIES HICONs per physical size so
+    // DPI or window-mode changes reuse handles without leaking USER objects.
+    static TITLEBAR_ICONS: Mutex<TitlebarIconCache> = Mutex::new(TitlebarIconCache::new());
 
     pub(super) fn small_icon_size() -> Option<i32> {
         let window = window_handle()?;
@@ -1502,24 +1641,33 @@ mod windows_titlebar_icon {
             return false;
         };
         let key = (u64::from(width) << 32) | u64::from(height);
-        let cache = TITLEBAR_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
-        let icon = {
-            let mut cached = cache
+        let (icon, evicted) = {
+            let mut cached = TITLEBAR_ICONS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(icon) = cached.get(&key) {
-                *icon
+            if let Some(icon) = cached.get(key) {
+                (icon, None)
             } else {
+                drop(cached);
                 let Some(icon) = create_icon(image) else {
                     return false;
                 };
-                cached.insert(key, icon);
-                icon
+                let mut cached = TITLEBAR_ICONS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = cached.get(key) {
+                    (existing, Some(icon))
+                } else {
+                    let evicted = cached.insert(key, icon);
+                    (icon, evicted)
+                }
             }
         };
 
         // Never hold the cache mutex while calling into user32: a hook or a
         // synchronous window message may re-enter this function and deadlock.
+        // Install the replacement icon before destroying any evicted handle so
+        // the live window never holds a dangling HICON.
         let large = unsafe { large_icon(window) };
         unsafe {
             SendMessageW(window, WM_SETICON, ICON_SMALL, icon);
@@ -1530,6 +1678,13 @@ mod windows_titlebar_icon {
             set_class_icon(window, GCLP_HICONSM, icon);
             if large != 0 {
                 set_class_icon(window, GCLP_HICON, large);
+            }
+        }
+        if let Some(evicted) = evicted {
+            if evicted != 0 && evicted != icon {
+                unsafe {
+                    DestroyIcon(evicted);
+                }
             }
         }
         true
@@ -1871,10 +2026,13 @@ fn install_font_metrics(game: &mut Game, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_cache_limit, sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot,
-        ANDROID_FONT_METRIC_CANDIDATES, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
+        asset_cache_limit, replace_file_atomic_in_roots, sprite_z, titlebar_icon_size_supported,
+        DiagnosticsSnapshot, TitlebarIconCache, ANDROID_FONT_METRIC_CANDIDATES,
+        MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES, MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
     };
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn shared_status_frames_stay_below_the_sleeping_decoration() {
@@ -1967,5 +2125,154 @@ mod tests {
         }
         assert!(snapshot.refresh(&diagnostics));
         assert_eq!(snapshot.lines.len(), 20);
+    }
+
+    static ATOMIC_TEST_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    fn atomic_scratch(label: &str) -> PathBuf {
+        let serial = ATOMIC_TEST_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/wolf-gdext lives below the repository root")
+            .join("target/test-scratch/gdext-atomic")
+            .join(format!("{label}-{}-{serial}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create atomic scratch dir");
+        path
+    }
+
+    #[test]
+    fn replace_file_atomic_allows_renames_inside_allowed_root() {
+        let base = atomic_scratch("ok");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        let src = root.join("new.sav");
+        let dst = root.join("slot1.sav");
+        std::fs::write(&src, b"new-data").expect("write src");
+        std::fs::write(&dst, b"old-data").expect("write dst");
+
+        replace_file_atomic_in_roots(&src, &dst, std::slice::from_ref(&root))
+            .expect("rename within allowed root");
+
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-data");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replace_file_atomic_rejects_parent_dir_components() {
+        let base = atomic_scratch("dotdot");
+        let root = base.join("root");
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        let src = nested.join("a.sav");
+        let dst = root.join("b.sav");
+        std::fs::write(&src, b"a").expect("write src");
+
+        let traversal_src = nested.join("..").join("sub").join("a.sav");
+        let traversal_dst = nested.join("..").join("b.sav");
+        assert!(
+            replace_file_atomic_in_roots(&traversal_src, &dst, std::slice::from_ref(&root))
+                .is_err()
+        );
+        assert!(
+            replace_file_atomic_in_roots(&src, &traversal_dst, std::slice::from_ref(&root))
+                .is_err()
+        );
+        assert!(src.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replace_file_atomic_rejects_paths_outside_allowed_roots_and_cross_root_moves() {
+        let base = atomic_scratch("outside");
+        let root_a = base.join("root_a");
+        let root_b = base.join("root_b");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root_a).expect("create root_a");
+        std::fs::create_dir_all(&root_b).expect("create root_b");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        let in_a = root_a.join("a.sav");
+        let in_b = root_b.join("b.sav");
+        let out_file = outside.join("out.sav");
+        std::fs::write(&in_a, b"a").expect("write a");
+        std::fs::write(&out_file, b"out").expect("write out");
+
+        let roots = vec![root_a.clone(), root_b.clone()];
+        assert!(replace_file_atomic_in_roots(&in_a, &out_file, &roots).is_err());
+        assert!(replace_file_atomic_in_roots(&out_file, &root_a.join("x.sav"), &roots).is_err());
+        assert!(replace_file_atomic_in_roots(&in_a, &in_b, &roots).is_err());
+        assert!(in_a.is_file());
+        assert!(out_file.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replace_file_atomic_rejects_symlink_source_and_destination() {
+        let base = atomic_scratch("symlink");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        let real_file = root.join("real.sav");
+        let dst_file = root.join("dst.sav");
+        let link_src = root.join("link_src.sav");
+        let link_dst = root.join("link_dst.sav");
+        std::fs::write(&real_file, b"real").expect("write real");
+        std::fs::write(&dst_file, b"dst").expect("write dst");
+
+        #[cfg(unix)]
+        let created_src = std::os::unix::fs::symlink(&real_file, &link_src);
+        #[cfg(windows)]
+        let created_src = std::os::windows::fs::symlink_file(&real_file, &link_src);
+
+        if created_src.is_ok() {
+            assert!(replace_file_atomic_in_roots(
+                &link_src,
+                &dst_file,
+                std::slice::from_ref(&root)
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&dst_file).expect("read dst"), b"dst");
+        }
+
+        #[cfg(unix)]
+        let created_dst = std::os::unix::fs::symlink(&real_file, &link_dst);
+        #[cfg(windows)]
+        let created_dst = std::os::windows::fs::symlink_file(&real_file, &link_dst);
+
+        if created_dst.is_ok() {
+            assert!(replace_file_atomic_in_roots(
+                &dst_file,
+                &link_dst,
+                std::slice::from_ref(&root)
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&real_file).expect("read real"), b"real");
+            assert_eq!(std::fs::read(&dst_file).expect("read dst"), b"dst");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn titlebar_icon_cache_caps_entries_and_evicts_oldest() {
+        let mut cache = TitlebarIconCache::new();
+        for i in 1..=MAX_TITLEBAR_ICON_CACHE_ENTRIES {
+            assert_eq!(cache.insert(i as u64, (i * 10) as isize), None);
+        }
+        // Touch entry 1 so entry 2 becomes the oldest untouched item.
+        assert_eq!(cache.get(1), Some(10));
+        assert_eq!(
+            cache.insert((MAX_TITLEBAR_ICON_CACHE_ENTRIES + 1) as u64, 999),
+            Some(20)
+        );
+        assert_eq!(cache.get(2), None);
+        assert_eq!(cache.get(1), Some(10));
+        assert_eq!(
+            cache.get((MAX_TITLEBAR_ICON_CACHE_ENTRIES + 1) as u64),
+            Some(999)
+        );
+        assert_eq!(cache.insert(1, 100), Some(10));
+        assert_eq!(cache.get(1), Some(100));
     }
 }

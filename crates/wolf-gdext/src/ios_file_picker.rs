@@ -107,9 +107,8 @@ fn cleanup_discarded_import_temp(path: &str) {
         return;
     }
     // The picker result travels through UIKit and is therefore untrusted input
-    // on the Rust side. Only delete a direct child of the process temp dir whose
-    // fully resolved parent is that same directory; a crafted path must never
-    // turn a discarded result into an arbitrary file deletion.
+    // on the Rust side. Only delete a direct regular-file child of the process
+    // temp dir without following symlinks on the target path.
     let Ok(temp_dir) = std::env::temp_dir().canonicalize() else {
         return;
     };
@@ -122,13 +121,17 @@ fn cleanup_discarded_import_temp(path: &str) {
     if parent != temp_dir {
         return;
     }
-    let Ok(resolved) = candidate.canonicalize() else {
+    let Some(file_name) = candidate.file_name() else {
         return;
     };
-    if resolved.parent() != Some(temp_dir.as_path()) {
+    let target = parent.join(file_name);
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
         return;
     }
-    let _ = std::fs::remove_file(resolved);
+    let _ = std::fs::remove_file(&target);
 }
 
 /// Clears the native picker state on iOS. The Rust pending slot is the source
@@ -369,6 +372,39 @@ mod tests {
 
         assert!(nested.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_refuses_symlinks_without_deleting_the_target() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let target = std::env::temp_dir().join(format!(
+            "ImoutoLife-import-target-{}.sav",
+            std::process::id()
+        ));
+        let link = std::env::temp_dir().join(format!(
+            "ImoutoLife-import-symlink-{}.sav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&target, b"must survive").expect("write target file");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+
+        if linked.is_ok() {
+            cleanup_discarded_import_temp(link.to_string_lossy().as_ref());
+            assert!(target.is_file(), "symlink target must not be deleted");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false),
+                "symlink must not be removed"
+            );
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_file(&target);
     }
 
     #[test]

@@ -98,10 +98,15 @@ pub fn integer_scale(win_w: u32, win_h: u32) -> Scaler {
     let by_w = win_w / LOGICAL_W;
     let by_h = win_h / LOGICAL_H;
     let scale = by_w.min(by_h).max(1);
-    let used = [LOGICAL_W * scale, LOGICAL_H * scale];
+    let used = [
+        LOGICAL_W.saturating_mul(scale),
+        LOGICAL_H.saturating_mul(scale),
+    ];
+    let offset_x = (i64::from(win_w) - i64::from(used[0])) / 2;
+    let offset_y = (i64::from(win_h) - i64::from(used[1])) / 2;
     let offset = [
-        (win_w as i32 - used[0] as i32) / 2,
-        (win_h as i32 - used[1] as i32) / 2,
+        offset_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        offset_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     ];
     Scaler {
         scale,
@@ -335,5 +340,24 @@ mod tests {
         assert_eq!(ScaleMode::FitNearest.next(), ScaleMode::FitLinear);
         assert_eq!(ScaleMode::FitLinear.next(), ScaleMode::Integer);
         assert!(!ScaleMode::Integer.is_fit() && ScaleMode::FitLinear.is_fit());
+    }
+
+    #[test]
+    fn integer_scale_handles_large_u32_dimensions_without_overflow() {
+        let wide = integer_scale(u32::MAX, LOGICAL_H);
+        assert_eq!(wide.scale, 1);
+        assert_eq!(wide.used, [LOGICAL_W, LOGICAL_H]);
+        assert_eq!(wide.offset[0], ((i64::from(u32::MAX) - 1024) / 2) as i32);
+        assert_eq!(wide.offset[1], 0);
+
+        let max = integer_scale(u32::MAX, u32::MAX);
+        assert_eq!(max.scale, u32::MAX / LOGICAL_W);
+        assert_eq!(max.used, [max.scale * LOGICAL_W, max.scale * LOGICAL_H]);
+        assert!(max.offset[0] >= 0 && max.offset[1] >= 0);
+
+        let tiny_h = integer_scale(u32::MAX, 1);
+        assert_eq!(tiny_h.scale, 1);
+        assert!(tiny_h.offset[0] > 0);
+        assert_eq!(tiny_h.offset[1], -287);
     }
 }

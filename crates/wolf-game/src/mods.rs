@@ -25,11 +25,14 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// The manifest file a mod directory may contain.
 pub const MANIFEST_FILE: &str = "mod.ini";
+
+/// Maximum accepted size of `mod.ini` in bytes (64 KiB).
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// Reserved dependency name for the unmodified game data.
 pub const BASE_NAME: &str = "base";
@@ -198,12 +201,68 @@ impl ModManifest {
     /// ModError::Syntax for malformed lines.
     pub fn read(dir: &Path) -> Result<Option<Self>, ModError> {
         let path = dir.join(MANIFEST_FILE);
-        if !path.is_file() {
-            return Ok(None);
+        if let Err(source) = fs::symlink_metadata(&path) {
+            if source.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(ModError::Io { path, source });
         }
-        let text = fs::read_to_string(&path).map_err(|source| ModError::Io {
+        let canonical_dir = fs::canonicalize(dir).map_err(|source| ModError::Io {
             path: path.clone(),
             source,
+        })?;
+        let canonical_path = fs::canonicalize(&path).map_err(|source| ModError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !canonical_path.starts_with(&canonical_dir) {
+            return Err(ModError::Io {
+                path,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "manifest path escapes the mod directory",
+                ),
+            });
+        }
+        let file = fs::File::open(&canonical_path).map_err(|source| ModError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let metadata = file.metadata().map_err(|source| ModError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        if metadata.len() > MAX_MANIFEST_BYTES {
+            return Err(ModError::Io {
+                path,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"),
+                ),
+            });
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ModError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(ModError::Io {
+                path,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"),
+                ),
+            });
+        }
+        let text = String::from_utf8(bytes).map_err(|source| ModError::Io {
+            path,
+            source: io::Error::new(io::ErrorKind::InvalidData, source),
         })?;
         Self::parse(dir, &text).map(Some)
     }
@@ -403,5 +462,24 @@ mod tests {
         let dir = mod_dir(&root, "x", "name=base\n");
         let error = validate(&[dir]).expect_err("reserved");
         assert!(error.to_string().contains("reserved mod name 'base'"));
+    }
+
+    #[test]
+    fn manifest_read_rejects_files_over_64_kib() {
+        let root = scratch_dir("oversized");
+        let limit = super::MAX_MANIFEST_BYTES as usize;
+        let oversized = format!("name={}", "a".repeat(limit));
+        let dir = mod_dir(&root, "big", &oversized);
+        let error = ModManifest::read(&dir).expect_err("oversized manifest must fail");
+        assert!(matches!(error, ModError::Io { .. }));
+        assert!(error.to_string().contains("exceeds"));
+
+        let exact = format!("#{}\nname=ok\n", "x".repeat(limit - 10));
+        assert_eq!(exact.len(), limit);
+        let ok_dir = mod_dir(&root, "exact", &exact);
+        let parsed = ModManifest::read(&ok_dir)
+            .expect("manifest at exact limit should succeed")
+            .expect("manifest present");
+        assert_eq!(parsed.name, "ok");
     }
 }

@@ -749,8 +749,9 @@ fn span_payload<'a>(data: &'a [u8], span: &CommandTextSpan) -> CleanResult<&'a [
         length_bytes[2],
         length_bytes[3],
     ]) as usize;
+    let payload_end = end.checked_add(length).ok_or("span payload overflow")?;
     let payload = data
-        .get(end..end + length)
+        .get(end..payload_end)
         .ok_or("span payload is out of bounds")?;
     let end = payload
         .iter()

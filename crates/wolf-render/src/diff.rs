@@ -23,6 +23,9 @@ pub const WORST_LIMIT: usize = 16;
 /// 64/255, which is plainly visible without clipping the whole image to white.
 pub const DIFF_GAIN: u8 = 8;
 
+/// Maximum pixel count accepted by [`diff_image`] (32M pixels = 128 MiB RGBA8).
+pub const MAX_DIFF_PIXELS: usize = 32 * 1024 * 1024;
+
 /// One pixel where the two frames disagree most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorstPixel {
@@ -286,12 +289,28 @@ fn push_worst(worst: &mut Vec<WorstPixel>, candidate: WorstPixel) {
 pub fn diff_image(a: &[u8], a_size: [u32; 2], b: &[u8], b_size: [u32; 2]) -> (Vec<u8>, [u32; 2]) {
     let width = a_size[0].max(b_size[0]);
     let height = a_size[1].max(b_size[1]);
-    let mut out = vec![0_u8; (width as usize) * (height as usize) * 4];
+    let Some(pixels) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .filter(|&count| count <= MAX_DIFF_PIXELS)
+    else {
+        return (Vec::new(), [0, 0]);
+    };
+    let Some(byte_len) = pixels.checked_mul(4) else {
+        return (Vec::new(), [0, 0]);
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(byte_len).is_err() {
+        return (Vec::new(), [0, 0]);
+    }
+    out.resize(byte_len, 0_u8);
+    let width_usize = width as usize;
     for y in 0..height {
+        let row_offset = (y as usize) * width_usize;
         for x in 0..width {
             let pa = rgba_at(a, a_size, x, y);
             let pb = rgba_at(b, b_size, x, y);
-            let index = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            let index = (row_offset + (x as usize)) * 4;
             for channel in 0..3 {
                 out[index + channel] = pa[channel].abs_diff(pb[channel]).saturating_mul(DIFF_GAIN);
             }
@@ -299,4 +318,21 @@ pub fn diff_image(a: &[u8], a_size: [u32; 2], b: &[u8], b_size: [u32; 2]) -> (Ve
         }
     }
     (out, [width, height])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_image_rejects_overflowing_or_oversized_dimensions() {
+        assert_eq!(
+            diff_image(&[], [u32::MAX, u32::MAX], &[], [0, 0]),
+            (Vec::new(), [0, 0])
+        );
+        assert_eq!(
+            diff_image(&[], [16_384, 4_096], &[], [1, 1]),
+            (Vec::new(), [0, 0])
+        );
+    }
 }

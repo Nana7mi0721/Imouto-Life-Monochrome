@@ -1,6 +1,9 @@
 #include <Foundation/Foundation.h>
 #include <UIKit/UIKit.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 
@@ -103,6 +106,84 @@ static dispatch_queue_t WolfImportQueue(void) {
 	return queue;
 }
 
+// Streams `input` into a fresh file at `destination`, enforcing the hard byte
+// limit while reading and removing any partial output on failure. Takes
+// ownership of closing `input`.
+static BOOL WolfStreamCopyHandle(NSFileHandle *input,
+		NSString *destination,
+		NSString *readErrorMessage,
+		NSString *writeErrorMessage,
+		NSString *sizeLimitMessage,
+		NSError **error) {
+	NSFileManager *manager = [NSFileManager defaultManager];
+	if (![manager createFileAtPath:destination contents:nil attributes:nil]) {
+		[input closeFile];
+		if (error) {
+			*error = WolfPickerError(writeErrorMessage);
+		}
+		return NO;
+	}
+	NSError *openError = nil;
+	NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:[NSURL fileURLWithPath:destination]
+			error:&openError];
+	if (!output) {
+		[input closeFile];
+		[manager removeItemAtPath:destination error:nil];
+		if (error) {
+			*error = openError ?: WolfPickerError(writeErrorMessage);
+		}
+		return NO;
+	}
+	BOOL ok = YES;
+	unsigned long long total = 0;
+	while (ok) {
+		@autoreleasepool {
+			NSError *readError = nil;
+			NSData *chunk = [input readDataUpToLength:kWolfImportChunkBytes error:&readError];
+			if (!chunk) {
+				ok = NO;
+				if (error) {
+					*error = readError ?: WolfPickerError(readErrorMessage);
+				}
+				break;
+			}
+			if (chunk.length == 0) {
+				break;
+			}
+			total += (unsigned long long)chunk.length;
+			if (total > kWolfMaxImportFileBytes) {
+				ok = NO;
+				if (error) {
+					*error = WolfPickerError(sizeLimitMessage);
+				}
+				break;
+			}
+			NSError *writeError = nil;
+			if (![output writeData:chunk error:&writeError]) {
+				ok = NO;
+				if (error) {
+					*error = writeError ?: WolfPickerError(writeErrorMessage);
+				}
+				break;
+			}
+		}
+	}
+	if (ok) {
+		NSError *closeError = nil;
+		ok = [output closeAndReturnError:&closeError];
+		if (!ok && error) {
+			*error = closeError ?: WolfPickerError(writeErrorMessage);
+		}
+	} else {
+		[output closeFile];
+	}
+	[input closeFile];
+	if (!ok) {
+		[manager removeItemAtPath:destination error:nil];
+	}
+	return ok;
+}
+
 // Streams `source` into a fresh file at `destination`. The byte counter is the
 // only hard size limit: document providers may report no size or understate it
 // in NSURLFileSizeKey, so the cap is enforced while reading. The partial file
@@ -116,73 +197,12 @@ static BOOL WolfStreamCopyFile(NSURL *source, NSString *destination, NSError **e
 		}
 		return NO;
 	}
-	NSFileManager *manager = [NSFileManager defaultManager];
-	if (![manager createFileAtPath:destination contents:nil attributes:nil]) {
-		[input closeFile];
-		if (error) {
-			*error = WolfPickerError(@"无法写入导入临时文件。");
-		}
-		return NO;
-	}
-	openError = nil;
-	NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:[NSURL fileURLWithPath:destination]
-			error:&openError];
-	if (!output) {
-		[input closeFile];
-		[manager removeItemAtPath:destination error:nil];
-		if (error) {
-			*error = openError ?: WolfPickerError(@"无法写入导入临时文件。");
-		}
-		return NO;
-	}
-	BOOL ok = YES;
-	unsigned long long total = 0;
-	while (ok) {
-		@autoreleasepool {
-			NSError *readError = nil;
-			NSData *chunk = [input readDataUpToLength:kWolfImportChunkBytes error:&readError];
-			if (!chunk) {
-				ok = NO;
-				if (error) {
-					*error = readError ?: WolfPickerError(@"无法读取所选文件。");
-				}
-				break;
-			}
-			if (chunk.length == 0) {
-				break;
-			}
-			total += (unsigned long long)chunk.length;
-			if (total > kWolfMaxImportFileBytes) {
-				ok = NO;
-				if (error) {
-					*error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
-				}
-				break;
-			}
-			NSError *writeError = nil;
-			if (![output writeData:chunk error:&writeError]) {
-				ok = NO;
-				if (error) {
-					*error = writeError ?: WolfPickerError(@"无法写入导入临时文件。");
-				}
-				break;
-			}
-		}
-	}
-	if (ok) {
-		NSError *closeError = nil;
-		ok = [output closeAndReturnError:&closeError];
-		if (!ok && error) {
-			*error = closeError ?: WolfPickerError(@"无法写入导入临时文件。");
-		}
-	} else {
-		[output closeFile];
-	}
-	[input closeFile];
-	if (!ok) {
-		[manager removeItemAtPath:destination error:nil];
-	}
-	return ok;
+	return WolfStreamCopyHandle(input,
+			destination,
+			@"无法读取所选文件。",
+			@"无法写入导入临时文件。",
+			@"所选文件超过 64 MiB 上限，无法导入。",
+			error);
 }
 
 static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
@@ -399,8 +419,27 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 			WolfReportError(request_id, @"文件选择器已经在打开。");
 			return;
 		}
-		if (!source.length || ![[NSFileManager defaultManager] fileExistsAtPath:source]) {
+		if (!source.length) {
 			WolfReportError(request_id, @"找不到待导出的存档备份。");
+			return;
+		}
+		// Open with O_NOFOLLOW and verify regular-file type and size via fstat
+		// so symlinks, special files, and oversized backups cannot be exported.
+		int sourceFd = open(source.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (sourceFd < 0) {
+			WolfReportError(request_id, @"找不到待导出的存档备份。");
+			return;
+		}
+		struct stat sourceStat;
+		if (fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
+			close(sourceFd);
+			WolfReportError(request_id, @"待导出的路径不是普通文件。");
+			return;
+		}
+		if (sourceStat.st_size < 0
+				|| (unsigned long long)sourceStat.st_size > kWolfMaxImportFileBytes) {
+			close(sourceFd);
+			WolfReportError(request_id, @"待导出的存档备份超过 64 MiB 上限。");
 			return;
 		}
 		NSString *fileName = name.lastPathComponent;
@@ -414,13 +453,25 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 				withIntermediateDirectories:YES
 				attributes:nil
 				error:&error]) {
+			close(sourceFd);
 			WolfReportError(request_id, error.localizedDescription ?: @"无法创建导出临时目录。");
 			return;
 		}
+		NSFileHandle *input = [[NSFileHandle alloc] initWithFileDescriptor:sourceFd
+				closeOnDealloc:YES];
+		if (!input) {
+			close(sourceFd);
+			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+			WolfReportError(request_id, @"无法读取待导出的存档备份。");
+			return;
+		}
 		NSString *destination = [tempDir stringByAppendingPathComponent:fileName];
-		if (![[NSFileManager defaultManager] copyItemAtPath:source
-				toPath:destination
-				error:&error]) {
+		if (!WolfStreamCopyHandle(input,
+				destination,
+				@"无法读取待导出的存档备份。",
+				@"无法准备导出文件。",
+				@"待导出的存档备份超过 64 MiB 上限。",
+				&error)) {
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
 			WolfReportError(request_id, error.localizedDescription ?: @"无法准备导出文件。");
 			return;
