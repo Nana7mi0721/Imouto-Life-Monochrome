@@ -345,6 +345,17 @@ run_scons() {
     (cd "$SRC" && cmd //c "..\\win-env.bat ..\\pyenv\\bin\\scons.exe $*")
 }
 
+aggressive_flags() {
+    cat <<'EOF'
+disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes
+disable_physics_2d=yes disable_navigation_2d=yes
+module_text_server_adv_enabled=no module_text_server_fb_enabled=yes
+module_openxr_enabled=no module_webxr_enabled=no
+module_mbedtls_enabled=no module_websocket_enabled=no module_webrtc_enabled=no module_enet_enabled=no module_multiplayer_enabled=no module_upnp_enabled=no
+module_svg_enabled=no module_theora_enabled=no module_noise_enabled=no module_csg_enabled=no module_gridmap_enabled=no module_gltf_enabled=no module_fbx_enabled=no module_meshoptimizer_enabled=no module_vhacd_enabled=no module_xatlas_unwrap_enabled=no
+EOF
+}
+
 windows_flags() {
     cat <<'EOF'
 platform=windows target=template_release arch=x86_64 production=yes lto=full
@@ -352,7 +363,7 @@ vulkan=no d3d12=no metal=no accesskit=no sdl=no angle=no opengl3=yes
 silence_msvc=no
 EOF
     if [ "$AGGRESSIVE" -eq 1 ]; then
-        printf '%s\n' 'disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes'
+        aggressive_flags
     fi
 }
 
@@ -363,7 +374,7 @@ production=yes lto=thin vulkan=no d3d12=no metal=no accesskit=no sdl=no
 angle=no opengl3=yes swappy=no module_raycast_enabled=no silence_msvc=no
 EOF
     if [ "$AGGRESSIVE" -eq 1 ]; then
-        printf '%s\n' 'disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes'
+        aggressive_flags
     fi
 }
 
@@ -373,7 +384,7 @@ platform=ios target=template_release arch=arm64 generate_bundle=yes
 production=yes lto=thin vulkan=no metal=no opengl3=yes
 EOF
     if [ "$AGGRESSIVE" -eq 1 ]; then
-        printf '%s\n' 'disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes'
+        aggressive_flags
     fi
 }
 

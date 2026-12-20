@@ -3877,3 +3877,19 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     `work/out/ios-actions/ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 及对应 `SHA256SUMS.txt`）。
     清理后 `du -sh .` **2.2G → 1.6G**（`work` 1.5G / `work/Data` 183M / `work/out` 1.3G /
     `work/out/dist` 775M，仅保留 `0.1.5` / `target` 18M）。
+
+* **2026-12-20 `v0.1.5` 终极收口：全量安全加固（8 P1 + 25 P2）与 Godot 性能/内存优化（`PERF-01`～`PERF-06`）**：
+  - **提交序列（基线 `f38f645`）**：
+    - `e0b2891`（Batch A：`S1-01`～`S1-11`）：VM 转义展开 `MAX_EXPAND_BYTES`（1 MiB）、DXArchive 头部上限 64 MiB/256x 膨胀比与根目录裸名优先、`MediaPackWriter::write` 原子落盘、`wolf-audio` 声道/采样率突变拒绝与 `warned` 512 上限及 `canonicalize` 去 TOCTOU、解析器 `Vec::with_capacity` 收紧（`.min(4_096)`）、`Magic::self_slot` 越界归 `Opaque`、存档/混音 checked 算术、`database.rs` 新增 `try_to_bytes()` 与 `u32::try_from`。
+    - `48b9f2c`（Batch B：`S2-01`～`S2-10`）：`WolfGame::replace_file_atomic` 沙箱化（限定 `save_dir`/`user://`、拒 `..`/符号链接）、`cleanup_discarded_import_temp` 与 iOS 导出 `O_NOFOLLOW`/`fstat`/64 MiB 流式校验、Win32 `TITLEBAR_ICONS` 16 项上限 + `DestroyIcon`、`imouto-launcher` 回退日志唯一文件 `create_new(true)`、资产/Mod 符号链接包含校验与 `mod.ini` 64 KiB 上限、`diff_image`/`integer_scale`/`span_payload` checked 运算、`AssetCache` 四类元数据/负缓存各 2,048 条封顶。
+    - `27123ce`（Batch C：`S3-01`～`S3-12`）：`RayBurstDownloader` 禁系统代理/重定向与错误脱敏、`ios-unsigned.yml` 复用模板强校验 `conclusion == "success"` 与白名单解压、`godot/project.godot` 移除 `_mcp_game_helper`/`godot_ai`（`orientation=4` 保留于 L35）、`release_audit.py` 硬阻断 dev addon 与改名 engine-only IPA 并流式扫大文本、`verify_file_digest` 默认 fail-closed、`pack_review_bundle.py` `filter="data"` 安全解压、`CrashFlightRecorder` 锚定正则、`GameView.gd` 多指抬手清 `_touch_starts`、`QuickSettingsPanel` 统一模态消费、双 workflow 所有 Action 固定 40 位 Commit SHA、`render_nsis.py` 拒绝 `app_name` 路径字符。
+    - `ced588d`（Batch D：`PERF-01`～`PERF-05`）：新增 `PagedAtlas`（`1024×1024`/页、256px 对齐、超大独立页、上限 16 页、单页独立 `revision`、共享 `AtlasPacker` 零布局重复）；`wolf-gdext` 暴露分页接口与 `asset_cache_bytes()`，并实现 `draw_revision` + 只读缓存返包；`GameView.gd` 桌面端启用 `64 MiB` `AssetCache`（支持 `--asset-cache-mb`/`WOLF_ASSET_CACHE_MB`）、`audio_cache` `24 MiB` 总字节上限、分页增量上传与 `(blend, page)` 合批、静止帧跳过重绘、`_print_perf_window()` 扩展 5 项指标。同步更新 `frontend_integration.gd`、`android_staging_async.gd` 与 `save_transfer.gd` 适配沙箱与新签名。
+    - `PERF-06`：`tools/build-godot-template.sh` 抽取 `aggressive_flags()`，为三端追加 `text_server_fb` 与无用 2D 物理/寻路/XR/网络/媒体模块裁剪（保留全部图像/音频/核心模块）。因本地 `work/out/godot-template/src/` 与 `pyenv/` 已在先前清理中移除，**尚未**执行三端模板重编（现有 `out/4.7.2-aggressive/` 保留可用），待用户按需触发冷构建后复核中日文标点换行视觉与 S1/S2/S3a/S3b 实测基准。
+  - **门禁验证**：
+    - `cargo fmt --check` / `cargo clippy --workspace --all-targets -- -D warnings`：零警告通过。
+    - Rust 单测：8 个非数据差异 crate 全绿（含 `wolf-game --lib` **433/433**、`wolf-gdext --lib` **19/19**、`wolf-format --lib` **86/86**、`wolf-save --lib` **15/15**、`wolf-vm --lib` **152/152**、`wolf-audio` 全目标、`wolf-render --lib` **51/51**、`wolf-cli` **53/53**、`imouto-launcher` **3/3**）；`wolf-game` 整套集成测试仅余文档已记录的历史差异 `m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`。
+    - `WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`：**PASS 64 / 1 SKIP**。
+    - `bash tools/build-godot.sh && bash tools/smoke-godot.sh`：**全绿 exit 0**（全部 24 套无头冒烟/回归脚本）。
+    - 无头 `--log-perf`（`SaveData01.sav` 120 帧）：`atlas_pages=3`、`sync_uploads=3`（8.3 MiB）、`upload_max_ms=0.965`、`draw_calls=1`、`wolf_avg_ms=0.358`、`asset_cache_bytes=6395136`、`audio_cache_bytes=6960227`。
+    - Python / Shell / 隐私审计：`bash -n` `SHELL_SYNTAX_OK`、`compileall` exit 0、`release_audit.py --repo-scan` `REPO_AUDIT_OK leaks=0`、`tools` **49/49**、`tools/package` **66/66**。
+    - 红线：`use_gradle_build=false`（L82）、`window/handheld/orientation=4`（L35）、`godot/project.godot` `_mcp_game_helper|godot_ai` **0 命中**。未创建 tag/Release，未上传发布资产。

@@ -261,7 +261,18 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-19）
+### 11.1 当前状态（2026-12-20）
+
+* **2026-12-20 `v0.1.5` 终极收口（安全加固 + 性能/内存优化，未发版）**：
+  三分片全部 **8 P1 + 25 P2** 安全加固已分批合入并推送（`e0b2891` Batch A / `48b9f2c` Batch B /
+  `27123ce` Batch C），**`PERF-01`～`PERF-05`** 已合入并推送（`ced588d` Batch D：`PagedAtlas`
+  `1024×1024`/页 + 桌面 `64 MiB` `AssetCache` + `24 MiB` `audio_cache` + `draw_revision` + 性能埋点）。
+  验证全绿：`fmt`/`clippy` 零警告、`wolf-cli verify` **PASS 64 / 1 SKIP**、`smoke-godot.sh` 24 套全过、
+  `tools` **49/49**、`tools/package` **66/66**、`release_audit --repo-scan` `leaks=0`；无头 `SaveData01`
+  120 帧实测 `atlas_pages=3`、`sync_MiB=8.3`、`upload_max_ms=0.965`、`draw_calls=1`、
+  `wolf_avg_ms=0.358`。`PERF-06`（`tools/build-godot-template.sh` `aggressive_flags()` 切
+  `text_server_fb` 与裁剪无用模块）脚本已就绪，本地 `out/4.7.2-aggressive/` 保留现有模板未覆盖，
+  待按需触发三端模板冷构建并复核中日文换行视觉与 S1/S2/S3a/S3b 桌面基准。未创建 tag/Release。
 
 * **2026-12-19 项目空间清理（AGENTS §7）**：清理 Rust 缓存/符号、临时 zip 暂存
   `work/out/portable`、历史日志/探针产物、空目录与 `tools/**/__pycache__`，并按用户
