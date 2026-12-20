@@ -232,7 +232,10 @@ fn classify(body: i32) -> (MagicKind, u32) {
         0..=999_999 => (MagicKind::Literal, body as u32),
         // These three banks are adjacent, so every arm must stop at the next
         // base: a 2_000_007 is a *variable*, not a self slot at 1_000_007.
-        SELF_BASE..VAR_BASE => (MagicKind::SelfVar, self_slot(body)),
+        SELF_BASE..VAR_BASE => match try_self_slot(body) {
+            Some(slot) => (MagicKind::SelfVar, slot),
+            None => (MagicKind::Opaque, 0),
+        },
         VAR_BASE..STR_BASE => (MagicKind::Var, (body - VAR_BASE) as u32),
         STR_BASE..4_000_000 => (MagicKind::StrVar, (body - STR_BASE) as u32),
         SYS_BASE..=9_999_999 => (MagicKind::SysVar, (body - SYS_BASE) as u32),
@@ -248,18 +251,22 @@ fn classify(body: i32) -> (MagicKind, u32) {
 /// Docs/OPCODE_SPEC.md §2.2 quotes WolfTL's comment: `V1-0 - V9-0 = (id / 100000)`.
 /// This game only ever uses groups 0, 1 and 6, but the formula is applied
 /// uniformly so a different WOLF build cannot surprise us.
-#[must_use]
-pub fn self_slot(value: i32) -> u32 {
-    let id = (value - SELF_BASE).max(0);
+fn try_self_slot(value: i32) -> Option<u32> {
+    let id = value.checked_sub(SELF_BASE)?;
+    if id < 0 {
+        return None;
+    }
     let group = (id / SELF_GROUP_STRIDE as i32) as usize;
     let slot = (id % SELF_GROUP_STRIDE as i32) as usize;
-    if group == 0 {
-        // Group 0 is the flat 0..=99 window (`1_000_000` alone is slot 0, and
-        // `1_100_004` starts at 100): a bare `1_000_0nn` is slot nn directly.
-        (slot % SELF_SLOTS_PER_GROUP) as u32
-    } else {
-        (group.min(SELF_GROUPS - 1) * SELF_SLOTS_PER_GROUP + slot) as u32
+    if group >= SELF_GROUPS || slot >= SELF_SLOTS_PER_GROUP {
+        return None;
     }
+    Some((group * SELF_SLOTS_PER_GROUP + slot) as u32)
+}
+
+#[must_use]
+pub fn self_slot(value: i32) -> u32 {
+    try_self_slot(value).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -288,6 +295,18 @@ mod tests {
         // Group 6: the most frequent self bank in this game (1_600_000..1_600_099).
         assert_eq!(Magic::decode(1_600_000).index(), 600);
         assert_eq!(Magic::decode(1_600_099).index(), 699);
+    }
+
+    #[test]
+    fn out_of_range_self_slots_become_opaque() {
+        for raw in [1_000_100, 1_100_100, 1_600_100, 1_999_999] {
+            let m = Magic::decode(raw);
+            assert_eq!(m.kind(), MagicKind::Opaque, "raw {raw}");
+            assert!(!m.is_storage(), "raw {raw}");
+        }
+        // Flagged out-of-range self operands must also stay opaque.
+        let flagged = 0x3000_0000 | 1_100_100;
+        assert_eq!(Magic::decode(flagged).kind(), MagicKind::Opaque);
     }
 
     #[test]

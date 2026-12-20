@@ -84,6 +84,15 @@ const COPY_CHUNK: usize = 0x1000_0000;
 /// Deepest directory nesting accepted, as a guard against a cyclic tree.
 const MAX_DEPTH: usize = 32;
 
+/// Hard ceiling on the uncompressed size of a DXArchive head region.
+const MAX_HEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Minimum allowed floor for compressed head expansion checks.
+const HEAD_RATIO_FLOOR: usize = 64 * 1024;
+
+/// Maximum decompression ratio allowed for a compressed head region.
+const MAX_HEAD_EXPANSION_RATIO: usize = 256;
+
 /// Hard ceiling on the number of file-head records a single archive may expand
 /// to. A real title stays far below this; the bound stops a crafted directory
 /// table from driving an unbounded walk.
@@ -459,7 +468,11 @@ impl DxArchive {
     /// Find an entry by root-level name, or failing that by its full path.
     #[must_use]
     pub fn entry(&self, name: &str) -> Option<&ArchiveEntry> {
-        if let Some(found) = self.entries.iter().find(|entry| entry.name == name) {
+        if let Some(found) = self
+            .entries
+            .iter()
+            .find(|entry| entry.directory.is_empty() && entry.name == name)
+        {
             return Some(found);
         }
         self.entries.iter().find(|entry| entry.path() == name)
@@ -670,6 +683,13 @@ fn read_head_region(
     let start = size_of(head.file_name_table_start_address)?;
     let expected = usize::try_from(head.head_size)
         .map_err(|_| Error::field(WHAT, 0, "head size does not fit this platform"))?;
+    if expected > MAX_HEAD_BYTES {
+        return Err(Error::field(
+            WHAT,
+            start,
+            format!("head size {expected} exceeds the {MAX_HEAD_BYTES}-byte limit"),
+        ));
+    }
 
     let mut bytes = if head.flags & FLAG_NO_HEAD_PRESS != 0 {
         // Uncompressed head: exactly HeadSize bytes follow the name table start.
@@ -683,6 +703,20 @@ fn read_head_region(
         // so it is never safe to stop at the header's own HeadSize -- the
         // compressed form is usually shorter, but can also be longer.
         let mut raw = slice_of(data, start, data.len().saturating_sub(start), WHAT)?.to_vec();
+        let max_expected = raw
+            .len()
+            .saturating_mul(MAX_HEAD_EXPANSION_RATIO)
+            .max(HEAD_RATIO_FLOOR);
+        if expected > max_expected {
+            return Err(Error::field(
+                WHAT,
+                start,
+                format!(
+                    "head size {expected} exceeds max expansion bound {max_expected} for {} compressed byte(s)",
+                    raw.len()
+                ),
+            ));
+        }
         if encrypted {
             key_conv(&mut raw, &key_create(key_string), 0);
         }
@@ -1132,5 +1166,73 @@ mod tests {
             Error::Field { msg, .. } => assert!(msg.contains("entries"), "{msg}"),
             other => panic!("expected a field error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn oversized_head_size_is_rejected_before_allocating() {
+        let head_size = (MAX_HEAD_BYTES as u64) + (DIRECTORY_SIZE as u64);
+        let dir_start = MAX_HEAD_BYTES as u64;
+        let mut out = vec![0u8; HEADER_SIZE];
+        out[0..2].copy_from_slice(&DXA_HEAD.to_le_bytes());
+        out[2..4].copy_from_slice(&VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&(head_size as u32).to_le_bytes());
+        out[8..16].copy_from_slice(&(HEADER_SIZE as u64 + head_size).to_le_bytes());
+        out[16..24].copy_from_slice(&(HEADER_SIZE as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&0u64.to_le_bytes());
+        out[32..40].copy_from_slice(&dir_start.to_le_bytes());
+        out[40..44].copy_from_slice(&932u32.to_le_bytes());
+        out[44..48].copy_from_slice(&(FLAG_NO_KEY | FLAG_NO_HEAD_PRESS).to_le_bytes());
+        out[48] = HUFFMAN_KB_WHOLE;
+
+        let error = DxArchive::open(&out).expect_err("oversized head must be rejected");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("limit"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compressed_head_exceeding_expansion_ratio_is_rejected() {
+        let head_size = 128 * 1024u64;
+        let dir_start = head_size - DIRECTORY_SIZE as u64;
+        let mut out = vec![0u8; HEADER_SIZE + 16];
+        out[0..2].copy_from_slice(&DXA_HEAD.to_le_bytes());
+        out[2..4].copy_from_slice(&VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&(head_size as u32).to_le_bytes());
+        out[8..16].copy_from_slice(&(HEADER_SIZE as u64 + head_size).to_le_bytes());
+        out[16..24].copy_from_slice(&(HEADER_SIZE as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&0u64.to_le_bytes());
+        out[32..40].copy_from_slice(&dir_start.to_le_bytes());
+        out[40..44].copy_from_slice(&932u32.to_le_bytes());
+        out[44..48].copy_from_slice(&FLAG_NO_KEY.to_le_bytes());
+        out[48] = HUFFMAN_KB_WHOLE;
+
+        let error = DxArchive::open(&out).expect_err("excessive ratio must be rejected");
+        match error {
+            Error::Field { msg, .. } => assert!(msg.contains("expansion bound"), "{msg}"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entry_prefers_root_file_over_same_named_subdirectory_entry() {
+        let bytes = v8_archive(&[("foo.png", b"root")]);
+        let mut archive = DxArchive::open(&bytes).expect("open base archive");
+        let root_entry = archive.entries[0].clone();
+        let mut sub_entry = root_entry.clone();
+        sub_entry.directory = "sub".to_owned();
+        archive.entries = vec![sub_entry, root_entry];
+
+        assert_eq!(archive.entries()[0].path(), "sub/foo.png");
+        assert_eq!(archive.entries()[1].path(), "foo.png");
+
+        let found_root = archive.entry("foo.png").expect("root entry must be found");
+        assert_eq!(found_root.directory, "");
+        assert_eq!(found_root.name, "foo.png");
+
+        let found_sub = archive
+            .entry("sub/foo.png")
+            .expect("subdirectory entry must be found");
+        assert_eq!(found_sub.directory, "sub");
     }
 }

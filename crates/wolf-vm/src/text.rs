@@ -22,6 +22,10 @@
 //! the lookup would fail. We therefore re-scan after each substitution.
 
 use crate::magic::{Magic, MagicKind};
+use crate::vars::MAX_STRING_BYTES;
+
+/// Upper bound on total expanded byte length to stop exponential growth.
+const MAX_EXPAND_BYTES: usize = MAX_STRING_BYTES;
 
 /// Which bank an escape reads from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +153,15 @@ fn expand_once<L: VarLookup + ?Sized>(text: &str, lookup: &mut L) -> Option<Stri
             continue;
         }
         if let Some((end, replacement)) = parse_escape(text, i, lookup) {
-            let mut out = String::with_capacity(text.len() + replacement.len());
+            let span_len = end - i;
+            let new_len = text
+                .len()
+                .checked_sub(span_len)?
+                .checked_add(replacement.len())?;
+            if new_len > MAX_EXPAND_BYTES {
+                return None;
+            }
+            let mut out = String::with_capacity(new_len);
             out.push_str(&text[..i]);
             out.push_str(&replacement);
             out.push_str(&text[end..]);
@@ -457,6 +469,39 @@ mod tests {
         let mut lookup = Loop;
         let out = expand("\\s[0]", &mut lookup);
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn doubling_self_referential_escape_is_capped() {
+        struct Doubler;
+        impl VarLookup for Doubler {
+            fn lookup_num(&mut self, _bank: EscapeBank, _index: usize) -> i32 {
+                0
+            }
+            fn lookup_str(&mut self, _bank: EscapeBank, _index: usize) -> String {
+                "\\s[0]\\s[0]".into()
+            }
+        }
+        let mut lookup = Doubler;
+        let out = expand("\\s[0]", &mut lookup);
+        assert!(!out.is_empty());
+        assert!(out.len() <= MAX_EXPAND_BYTES);
+
+        struct LargeDoubler;
+        impl VarLookup for LargeDoubler {
+            fn lookup_num(&mut self, _bank: EscapeBank, _index: usize) -> i32 {
+                0
+            }
+            fn lookup_str(&mut self, _bank: EscapeBank, _index: usize) -> String {
+                let mut value = "a".repeat(32 * 1024);
+                value.push_str("\\s[0]\\s[0]");
+                value
+            }
+        }
+        let mut large = LargeDoubler;
+        let out = expand("\\s[0]", &mut large);
+        assert!(out.len() <= MAX_EXPAND_BYTES);
+        assert!(out.len() > 32 * 1024);
     }
 
     #[test]

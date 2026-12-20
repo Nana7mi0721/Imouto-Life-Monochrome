@@ -130,7 +130,9 @@ impl CommonEventData {
         let version = r.u8()?;
 
         let count = r.u32()? as usize;
-        if count > r.remaining() / 8 {
+        // Minimum event record size: fixed headers, separators, 100 self-variable
+        // names and empty title/memo/return strings (4-byte length word each).
+        if count > r.remaining() / 475 {
             return Err(Error::field(
                 "CommonEvent.dat event count",
                 r.pos() - 4,
@@ -138,7 +140,7 @@ impl CommonEventData {
             ));
         }
 
-        let mut events = Vec::with_capacity(count);
+        let mut events = Vec::with_capacity(count.min(4_096));
         for _ in 0..count {
             events.push(Self::parse_event(&mut r)?);
         }
@@ -188,7 +190,7 @@ impl CommonEventData {
                 ),
             ));
         }
-        let mut commands = Vec::with_capacity(line_count);
+        let mut commands = Vec::with_capacity(line_count.min(4_096));
         for _ in 0..line_count {
             commands.push(Slot::read(r)?);
         }

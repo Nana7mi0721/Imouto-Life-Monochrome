@@ -388,8 +388,10 @@ impl SaveFile {
     /// The decrypted bytes of a segment.
     #[must_use]
     pub fn chunk_bytes(&self, id: u32) -> Option<&[u8]> {
-        self.chunk(id)
-            .map(|chunk| &self.data[chunk.offset..chunk.offset + chunk.len])
+        self.chunk(id).and_then(|chunk| {
+            let end = chunk.offset.checked_add(chunk.len)?;
+            self.data.get(chunk.offset..end)
+        })
     }
 
     /// The whole decrypted file.
@@ -421,15 +423,36 @@ impl SaveFile {
     pub fn serialize(&self) -> Result<Vec<u8>> {
         let (name_len, name_bytes) = self.encoded_name()?;
 
-        let body_len: usize = self.chunks.iter().map(|chunk| chunk.len).sum();
-        let mut out = Vec::with_capacity(CRYPT_START + 1 + 2 + name_bytes.len() + 2 + body_len + 1);
+        let mut body_len = 0usize;
+        for chunk in &self.chunks {
+            body_len = body_len.checked_add(chunk.len).ok_or_else(|| {
+                Error::field(
+                    chunk.name,
+                    chunk.offset,
+                    "segment total length overflows usize",
+                )
+            })?;
+        }
+        let capacity = (CRYPT_START + 1 + 2)
+            .checked_add(name_bytes.len())
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_add(body_len))
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Error::field("save buffer", 0, "serialized size overflows usize"))?;
+        let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(&self.header.raw);
         out.push(self.header.start_byte);
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&name_bytes);
         out.extend_from_slice(&self.file_version.to_le_bytes());
         for chunk in &self.chunks {
-            let end = chunk.offset + chunk.len;
+            let end = chunk.offset.checked_add(chunk.len).ok_or_else(|| {
+                Error::field(
+                    chunk.name,
+                    chunk.offset,
+                    "segment offset + length overflows usize",
+                )
+            })?;
             if end > self.data.len() {
                 return Err(Error::field(
                     chunk.name,
@@ -488,13 +511,51 @@ impl SaveFile {
 
         let offset = self.chunks[index].offset;
         let old_len = self.chunks[index].len;
-        self.data
-            .splice(offset..offset + old_len, bytes.iter().copied());
-        self.chunks[index].len = bytes.len();
+        let old_end = offset.checked_add(old_len).ok_or_else(|| {
+            Error::field(
+                self.chunks[index].name,
+                offset,
+                "segment offset + length overflows usize",
+            )
+        })?;
+        if old_end > self.data.len() {
+            return Err(Error::field(
+                self.chunks[index].name,
+                offset,
+                format!(
+                    "segment ends at {old_end} but only {} byte(s) are buffered",
+                    self.data.len()
+                ),
+            ));
+        }
 
-        let delta = bytes.len() as i64 - old_len as i64;
-        for later in &mut self.chunks[index + 1..] {
-            later.offset = (later.offset as i64 + delta).max(0) as usize;
+        let delta = i128::try_from(bytes.len())
+            .ok()
+            .zip(i128::try_from(old_len).ok())
+            .and_then(|(new_len, prev_len)| new_len.checked_sub(prev_len))
+            .ok_or_else(|| {
+                Error::field("segment delta", offset, "segment length delta overflows")
+            })?;
+        let mut next_offsets = Vec::with_capacity(self.chunks.len() - index - 1);
+        for later in &self.chunks[index + 1..] {
+            let later_offset = i128::try_from(later.offset)
+                .ok()
+                .and_then(|o| o.checked_add(delta))
+                .and_then(|o| usize::try_from(o).ok())
+                .ok_or_else(|| {
+                    Error::field(
+                        later.name,
+                        later.offset,
+                        "shifted segment offset overflows usize or becomes negative",
+                    )
+                })?;
+            next_offsets.push(later_offset);
+        }
+
+        self.data.splice(offset..old_end, bytes.iter().copied());
+        self.chunks[index].len = bytes.len();
+        for (later, next_offset) in self.chunks[index + 1..].iter_mut().zip(next_offsets) {
+            later.offset = next_offset;
         }
 
         self.computed_checksum = self.data[CRYPT_START..]
@@ -1118,5 +1179,21 @@ mod tests {
         assert!(broken.set_self_string(0, 0, "nope").is_err());
         assert_eq!(broken.part3, snapshot);
         assert_eq!(broken.to_bytes().expect("still untouched"), before);
+    }
+
+    #[test]
+    fn overflowing_chunk_offsets_return_errors_instead_of_panicking() {
+        let mut save = parse_synthetic(b"ok\0");
+        save.chunks[0].offset = usize::MAX - 2;
+        save.chunks[0].len = 8;
+        assert!(save.chunk_bytes(save.chunks[0].id).is_none());
+        assert!(save.serialize().is_err());
+        assert!(save.replace_part(save.chunks[0].id, b"x").is_err());
+
+        let mut save = parse_synthetic(b"ok\0");
+        let last_idx = save.chunks.len() - 1;
+        save.chunks[last_idx].offset = 0;
+        let first_id = save.chunks[0].id;
+        assert!(save.replace_part(first_id, b"").is_err());
     }
 }

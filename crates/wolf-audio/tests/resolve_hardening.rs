@@ -29,7 +29,10 @@ fn relative_traversal_empty_names_and_nul_are_rejected() {
     write_file(&root.join("../outside.ogg"), b"outside");
 
     let engine = Engine::null_with_overlays(&root, Vec::new());
-    assert_eq!(engine.resolve("BGM/ok.ogg"), Some(root.join("BGM/ok.ogg")));
+    assert_eq!(
+        engine.resolve("BGM/ok.ogg"),
+        Some(std::fs::canonicalize(root.join("BGM/ok.ogg")).expect("canonical"))
+    );
     assert_eq!(engine.resolve("../outside.ogg"), None);
     assert_eq!(engine.resolve("BGM/../../outside.ogg"), None);
     assert_eq!(engine.resolve("..\\outside.ogg"), None);
@@ -54,7 +57,7 @@ fn absolute_paths_outside_the_roots_are_rejected_but_inside_paths_survive() {
     let engine = Engine::null_with_overlays(&root, Vec::new());
     assert_eq!(
         engine.resolve(&inside.to_string_lossy()),
-        Some(inside),
+        Some(std::fs::canonicalize(&inside).expect("canonical")),
         "an absolute path inside the asset root is still valid"
     );
     assert_eq!(
@@ -74,7 +77,10 @@ fn absolute_paths_inside_an_overlay_are_accepted() {
     write_file(&file, b"click");
 
     let engine = Engine::null_with_overlays(&base, vec![overlay.clone()]);
-    assert_eq!(engine.resolve(&file.to_string_lossy()), Some(file));
+    assert_eq!(
+        engine.resolve(&file.to_string_lossy()),
+        Some(std::fs::canonicalize(&file).expect("canonical"))
+    );
 
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&overlay);
@@ -93,12 +99,12 @@ fn overlays_and_the_data_fallback_keep_their_priority() {
     let engine = Engine::null_with_overlays(&base, vec![first.clone(), second.clone()]);
     assert_eq!(
         engine.resolve("BGM/theme.ogg"),
-        Some(second.join("BGM/theme.ogg")),
+        Some(std::fs::canonicalize(second.join("BGM/theme.ogg")).expect("canonical")),
         "the later overlay wins"
     );
     assert_eq!(
         engine.resolve("BGM/root-only.ogg"),
-        Some(base.join("Data/BGM/root-only.ogg")),
+        Some(std::fs::canonicalize(base.join("Data/BGM/root-only.ogg")).expect("canonical")),
         "the Data/ fallback remains available"
     );
 

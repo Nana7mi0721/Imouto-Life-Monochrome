@@ -232,20 +232,39 @@ impl Database {
     /// original encoded string chunk are replayed verbatim. A string changed through
     /// [`Database::set_text`] (or any other edit) is re-encoded with a fresh length
     /// word, so a longer replacement needs no separate size fixup pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any length prefix exceeds `u32::MAX`; prefer [`Database::try_to_bytes`]
+    /// when encoding untrusted or unbounded data.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("database length prefix exceeds u32::MAX")
+    }
+
+    /// Rebuilds the whole container, returning an error if any length prefix
+    /// overflows `u32`.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(&Self::MAGIC);
         out.push(self.version_header);
         out.extend_from_slice(&Self::MAGIC_TYPE);
         out.push(self.version);
-        out.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
+        let type_count = u32::try_from(self.types.len()).map_err(|_| {
+            Error::field(
+                "database type count",
+                out.len(),
+                format!("type count {} exceeds u32::MAX", self.types.len()),
+            )
+        })?;
+        out.extend_from_slice(&type_count.to_le_bytes());
         for table in &self.types {
-            table.write(&mut out);
+            table.write(&mut out)?;
         }
         out.push(self.footer);
         out.extend_from_slice(&self.trailing);
-        out
+        Ok(out)
     }
 
     /// Sets one numeric cell, addressed by logical column index or editor name.
@@ -555,20 +574,34 @@ impl DatabaseType {
     }
 
     /// Writes this type back in the on-disk layout [`DatabaseType::read`] parses.
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&Database::TYPE_SEPARATOR);
         out.extend_from_slice(&self.data_id_method.to_le_bytes());
-        out.extend_from_slice(&(self.fields.len() as u32).to_le_bytes());
+        let field_count = u32::try_from(self.fields.len()).map_err(|_| {
+            Error::field(
+                "database field count",
+                out.len(),
+                format!("field count {} exceeds u32::MAX", self.fields.len()),
+            )
+        })?;
+        out.extend_from_slice(&field_count.to_le_bytes());
         if self.data_id_method == Database::STRING_INDICATOR {
             match &self.raw_extra_name {
                 Some(chunk) => out.extend_from_slice(chunk),
-                None => encode_t_str(out, ""),
+                None => encode_t_str(out, "")?,
             }
         }
         for field in &self.fields {
             out.extend_from_slice(&field.raw().to_le_bytes());
         }
-        out.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
+        let row_count = u32::try_from(self.rows.len()).map_err(|_| {
+            Error::field(
+                "database row count",
+                out.len(),
+                format!("row count {} exceeds u32::MAX", self.rows.len()),
+            )
+        })?;
+        out.extend_from_slice(&row_count.to_le_bytes());
         let numeric = self.numeric_columns();
         let string_count = self.string_columns();
         for (row_index, row) in self.rows.iter().enumerate() {
@@ -584,10 +617,11 @@ impl DatabaseType {
                     .and_then(|cells| cells.get(slot));
                 match raw {
                     Some(cell) if cell.text.as_str() == text => out.extend_from_slice(&cell.chunk),
-                    _ => encode_t_str(out, text),
+                    _ => encode_t_str(out, text)?,
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1071,12 +1105,23 @@ impl std::error::Error for PatchError {}
 
 /// Appends one `t_str`: a `u32` length (payload plus NUL) then the UTF-8 bytes
 /// and the NUL terminator.
-fn encode_t_str(out: &mut Vec<u8>, text: &str) {
+fn encode_t_str(out: &mut Vec<u8>, text: &str) -> Result<()> {
     let bytes = text.as_bytes();
-    let length = bytes.len() + 1;
-    out.extend_from_slice(&(length as u32).to_le_bytes());
+    let length = bytes
+        .len()
+        .checked_add(1)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            Error::field(
+                "database string length",
+                out.len(),
+                format!("string length {} + 1 exceeds u32::MAX", bytes.len()),
+            )
+        })?;
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(bytes);
     out.push(0);
+    Ok(())
 }
 
 #[cfg(test)]

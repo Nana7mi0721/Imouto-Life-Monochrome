@@ -17,6 +17,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::dxarchive::crc32_for_pack as crc32;
@@ -785,6 +786,29 @@ impl Default for MediaPackWriter {
     }
 }
 
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(output: &Path) -> Result<PathBuf, MediaPackError> {
+    let Some(file_name) = output.file_name() else {
+        return Err(io_error(
+            output,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
+        ));
+    };
+    let parent = match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".{}.{nanos}.{nonce}.tmp", std::process::id()));
+    Ok(parent.join(name))
+}
+
 impl MediaPackWriter {
     /// An empty builder.
     #[must_use]
@@ -860,126 +884,134 @@ impl MediaPackWriter {
         if files.len() > u32::MAX as usize {
             return Err(corrupt("more than 4,294,967,295 files"));
         }
-        let mut out = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(output)
-            .map_err(|source| io_error(output, source))?;
-        out.write_all(&[0u8; HEADER_SIZE as usize])
-            .map_err(|source| io_error(output, source))?;
+        let temp = unique_temp_path(output)?;
+        let result = (|| -> Result<PackStats, MediaPackError> {
+            let mut out = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&temp)
+                .map_err(|source| io_error(&temp, source))?;
+            out.write_all(&[0u8; HEADER_SIZE as usize])
+                .map_err(|source| io_error(&temp, source))?;
 
-        let mut entries = Vec::with_capacity(files.len());
-        let mut offset = HEADER_SIZE;
-        let mut source_bytes = 0u64;
-        let mut compressed_files = 0usize;
-        for file in &files {
-            check_source(&file.source)?;
-            let bytes =
-                std::fs::read(&file.source).map_err(|source| io_error(&file.source, source))?;
-            let raw_size = u64::try_from(bytes.len())
-                .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
-            if raw_size > MAX_ENTRY_RAW_BYTES {
+            let mut entries = Vec::with_capacity(files.len());
+            let mut offset = HEADER_SIZE;
+            let mut source_bytes = 0u64;
+            let mut compressed_files = 0usize;
+            for file in &files {
+                check_source(&file.source)?;
+                let bytes =
+                    std::fs::read(&file.source).map_err(|source| io_error(&file.source, source))?;
+                let raw_size = u64::try_from(bytes.len())
+                    .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
+                if raw_size > MAX_ENTRY_RAW_BYTES {
+                    return Err(corrupt(format!(
+                        "{} is {raw_size} byte(s), above the {MAX_ENTRY_RAW_BYTES}-byte limit",
+                        file.path
+                    )));
+                }
+                source_bytes = source_bytes
+                    .checked_add(raw_size)
+                    .ok_or_else(|| corrupt("total source size overflow"))?;
+                let crc = crc32(&bytes);
+                let (codec, mut stored) =
+                    match self.compression {
+                        CompressionPolicy::Store => (BodyCodec::Store, bytes),
+                        CompressionPolicy::Auto if bytes.len() >= ZSTD_MIN_BYTES => {
+                            let compressed = rusty_zstd::compress(&bytes, self.zstd_level)
+                                .map_err(|error| MediaPackError::Source {
+                                    path: file.source.clone(),
+                                    detail: format!("zstd compression failed: {error}"),
+                                })?;
+                            if compressed.len() < bytes.len() {
+                                compressed_files += 1;
+                                (BodyCodec::Zstd, compressed)
+                            } else {
+                                (BodyCodec::Store, bytes)
+                            }
+                        }
+                        CompressionPolicy::Auto => (BodyCodec::Store, bytes),
+                    };
+                let size = u64::try_from(stored.len())
+                    .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
+                out.seek(SeekFrom::Start(offset))
+                    .map_err(|source| io_error(&temp, source))?;
+                xor_bytes(&mut stored, offset);
+                out.write_all(&stored)
+                    .map_err(|source| io_error(&temp, source))?;
+                entries.push(Entry {
+                    path: file.path.clone(),
+                    offset,
+                    size,
+                    raw_size,
+                    crc,
+                    codec,
+                });
+                let body_end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| corrupt("data offset overflow"))?;
+                let next = align_up(body_end, DATA_ALIGNMENT)?;
+                if next > body_end {
+                    let padding = usize::try_from(next - body_end)
+                        .map_err(|_| corrupt("padding does not fit this platform"))?;
+                    out.write_all(&[0u8; DATA_ALIGNMENT as usize][..padding])
+                        .map_err(|source| io_error(&temp, source))?;
+                }
+                offset = next;
+            }
+
+            let index_offset = align_up(offset, DATA_ALIGNMENT)?;
+            if index_offset > offset {
+                let padding = usize::try_from(index_offset - offset)
+                    .map_err(|_| corrupt("index padding does not fit this platform"))?;
+                out.write_all(&[0u8; DATA_ALIGNMENT as usize][..padding])
+                    .map_err(|source| io_error(&temp, source))?;
+            }
+            let mut index = encode_index(&entries)?;
+            if index.len() as u64 > MAX_INDEX_BYTES {
                 return Err(corrupt(format!(
-                    "{} is {raw_size} byte(s), above the {MAX_ENTRY_RAW_BYTES}-byte limit",
-                    file.path
+                    "index would be {} byte(s), above the {MAX_INDEX_BYTES}-byte limit",
+                    index.len()
                 )));
             }
-            source_bytes = source_bytes
-                .checked_add(raw_size)
-                .ok_or_else(|| corrupt("total source size overflow"))?;
-            let crc = crc32(&bytes);
-            let (codec, mut stored) = match self.compression {
-                CompressionPolicy::Store => (BodyCodec::Store, bytes),
-                CompressionPolicy::Auto if bytes.len() >= ZSTD_MIN_BYTES => {
-                    let compressed =
-                        rusty_zstd::compress(&bytes, self.zstd_level).map_err(|error| {
-                            MediaPackError::Source {
-                                path: file.source.clone(),
-                                detail: format!("zstd compression failed: {error}"),
-                            }
-                        })?;
-                    if compressed.len() < bytes.len() {
-                        compressed_files += 1;
-                        (BodyCodec::Zstd, compressed)
-                    } else {
-                        (BodyCodec::Store, bytes)
-                    }
-                }
-                CompressionPolicy::Auto => (BodyCodec::Store, bytes),
+            let index_size = u64::try_from(index.len())
+                .map_err(|_| corrupt("index size does not fit in u64"))?;
+            xor_bytes(&mut index, index_offset);
+            out.seek(SeekFrom::Start(index_offset))
+                .map_err(|source| io_error(&temp, source))?;
+            out.write_all(&index)
+                .map_err(|source| io_error(&temp, source))?;
+
+            let count = u32::try_from(entries.len())
+                .map_err(|_| corrupt("more than 4,294,967,295 files"))?;
+            let header = Header {
+                version: VERSION,
+                count,
+                index_offset,
+                index_size,
             };
-            let size = u64::try_from(stored.len())
-                .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
-            out.seek(SeekFrom::Start(offset))
-                .map_err(|source| io_error(output, source))?;
-            xor_bytes(&mut stored, offset);
-            out.write_all(&stored)
-                .map_err(|source| io_error(output, source))?;
-            entries.push(Entry {
-                path: file.path.clone(),
-                offset,
-                size,
-                raw_size,
-                crc,
-                codec,
-            });
-            let body_end = offset
-                .checked_add(size)
-                .ok_or_else(|| corrupt("data offset overflow"))?;
-            let next = align_up(body_end, DATA_ALIGNMENT)?;
-            if next > body_end {
-                let padding = usize::try_from(next - body_end)
-                    .map_err(|_| corrupt("padding does not fit this platform"))?;
-                out.write_all(&[0u8; DATA_ALIGNMENT as usize][..padding])
-                    .map_err(|source| io_error(output, source))?;
-            }
-            offset = next;
+            out.seek(SeekFrom::Start(0))
+                .map_err(|source| io_error(&temp, source))?;
+            out.write_all(&header.encode())
+                .map_err(|source| io_error(&temp, source))?;
+            out.sync_all().map_err(|source| io_error(&temp, source))?;
+            // Close the handle before renaming so Windows does not reject the swap.
+            drop(out);
+            std::fs::rename(&temp, output).map_err(|source| io_error(output, source))?;
+            Ok(PackStats {
+                files: entries.len(),
+                compressed_files,
+                bytes: source_bytes,
+                output_bytes: index_offset
+                    .checked_add(index_size)
+                    .ok_or_else(|| corrupt("output size overflow"))?,
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-
-        let index_offset = align_up(offset, DATA_ALIGNMENT)?;
-        if index_offset > offset {
-            let padding = usize::try_from(index_offset - offset)
-                .map_err(|_| corrupt("index padding does not fit this platform"))?;
-            out.write_all(&[0u8; DATA_ALIGNMENT as usize][..padding])
-                .map_err(|source| io_error(output, source))?;
-        }
-        let mut index = encode_index(&entries)?;
-        if index.len() as u64 > MAX_INDEX_BYTES {
-            return Err(corrupt(format!(
-                "index would be {} byte(s), above the {MAX_INDEX_BYTES}-byte limit",
-                index.len()
-            )));
-        }
-        let index_size =
-            u64::try_from(index.len()).map_err(|_| corrupt("index size does not fit in u64"))?;
-        xor_bytes(&mut index, index_offset);
-        out.seek(SeekFrom::Start(index_offset))
-            .map_err(|source| io_error(output, source))?;
-        out.write_all(&index)
-            .map_err(|source| io_error(output, source))?;
-
-        let count =
-            u32::try_from(entries.len()).map_err(|_| corrupt("more than 4,294,967,295 files"))?;
-        let header = Header {
-            version: VERSION,
-            count,
-            index_offset,
-            index_size,
-        };
-        out.seek(SeekFrom::Start(0))
-            .map_err(|source| io_error(output, source))?;
-        out.write_all(&header.encode())
-            .map_err(|source| io_error(output, source))?;
-        out.flush().map_err(|source| io_error(output, source))?;
-        Ok(PackStats {
-            files: entries.len(),
-            compressed_files,
-            bytes: source_bytes,
-            output_bytes: index_offset
-                .checked_add(index_size)
-                .ok_or_else(|| corrupt("output size overflow"))?,
-        })
+        result
     }
 }
 
@@ -1297,5 +1329,66 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].size, 64);
         assert_eq!(entries[0].raw_size, 64);
+    }
+
+    #[test]
+    fn unique_temp_path_handles_bare_filename() {
+        let temp = unique_temp_path(Path::new("media.pak")).expect("temp path");
+        assert_eq!(temp.parent(), Some(Path::new(".")));
+        let name = temp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("utf-8 temp name");
+        assert!(name.starts_with(".media.pak."));
+        assert!(name.ends_with(".tmp"));
+    }
+
+    #[test]
+    fn write_replaces_existing_pack_atomically_and_preserves_on_error() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch/media-pack-atomic");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        let source = root.join("item.bin");
+        let destination = root.join("media.pak");
+
+        // Write initial pack.
+        std::fs::write(&source, b"first").expect("write first source");
+        let mut writer = MediaPackWriter::new();
+        writer.add_file("Picture/item.bin", &source).expect("add");
+        writer.write(&destination).expect("initial write");
+
+        // Overwrite existing pack atomically.
+        std::fs::write(&source, b"second").expect("write second source");
+        let mut writer = MediaPackWriter::new();
+        writer.add_file("Picture/item.bin", &source).expect("add");
+        writer.write(&destination).expect("overwrite");
+        let reader = MediaPack::open(&destination).expect("reopen overwritten");
+        assert_eq!(
+            reader
+                .read("Picture/item.bin")
+                .expect("read")
+                .expect("present"),
+            b"second"
+        );
+        let original_bytes = std::fs::read(&destination).expect("read original");
+
+        // Delete source before write to trigger an error mid-write.
+        std::fs::remove_file(&source).expect("remove source");
+        assert!(writer.write(&destination).is_err());
+
+        // Existing pack must remain intact and no temp files left behind.
+        assert_eq!(
+            std::fs::read(&destination).expect("read after failure"),
+            original_bytes
+        );
+        let leftover_temps = std::fs::read_dir(&root)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

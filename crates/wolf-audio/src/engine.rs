@@ -22,6 +22,9 @@ enum Backend {
     Null,
 }
 
+/// Maximum distinct missing-audio warnings tracked per engine instance.
+const MAX_WARNED_PATHS: usize = 512;
+
 /// The M4 audio engine.
 pub struct Engine {
     mixer: Arc<Mutex<Mixer>>,
@@ -33,6 +36,7 @@ pub struct Engine {
     overlays: Vec<PathBuf>,
     _stream: Option<Stream>,
     warned: HashSet<String>,
+    warned_suppressed: bool,
     /// Path of the track currently on the BGM bus (for same-track no-restart).
     bgm_file: Option<String>,
     /// Path of the track currently on the BGS bus.
@@ -99,6 +103,7 @@ impl Engine {
             overlays,
             _stream: None,
             warned: HashSet::new(),
+            warned_suppressed: false,
             bgm_file: None,
             bgs_file: None,
         }
@@ -130,6 +135,7 @@ impl Engine {
             overlays,
             _stream: Some(stream),
             warned: HashSet::new(),
+            warned_suppressed: false,
             bgm_file: None,
             bgs_file: None,
         })
@@ -396,9 +402,20 @@ impl Engine {
     }
 
     fn warn_once(&mut self, file: &str, err: &AudioError) {
-        if self.warned.insert(file.to_string()) {
-            eprintln!("[wolf-audio] cannot play {file}: {err}");
+        if self.warned.contains(file) {
+            return;
         }
+        if self.warned.len() >= MAX_WARNED_PATHS {
+            if !self.warned_suppressed {
+                self.warned_suppressed = true;
+                eprintln!(
+                    "[wolf-audio] warning limit reached ({MAX_WARNED_PATHS}); suppressing further missing-audio warnings"
+                );
+            }
+            return;
+        }
+        self.warned.insert(file.to_string());
+        eprintln!("[wolf-audio] cannot play {file}: {err}");
     }
 
     /// Resolve a WOLF-relative audio path against the mod overlays and the asset root.
@@ -450,10 +467,10 @@ impl Engine {
 
     /// Accept an absolute path only when it canonicalises inside a configured root.
     fn resolve_absolute(&self, path: &Path) -> Option<PathBuf> {
-        if !path.is_file() {
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if !canonical.is_file() {
             return None;
         }
-        let canonical = std::fs::canonicalize(path).ok()?;
         let roots = self
             .overlays
             .iter()
@@ -462,7 +479,7 @@ impl Engine {
         for root in roots {
             if let Ok(root) = std::fs::canonicalize(root) {
                 if canonical.starts_with(root) {
-                    return Some(path.to_path_buf());
+                    return Some(canonical);
                 }
             }
         }
@@ -493,14 +510,14 @@ impl Default for Engine {
 /// relative.
 fn contained_relative(root: &Path, relative: &Path) -> Option<PathBuf> {
     let candidate = root.join(relative);
-    if !candidate.is_file() {
-        return None;
-    }
     let canonical_root = std::fs::canonicalize(root).ok()?;
     let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_candidate.is_file() {
+        return None;
+    }
     canonical_candidate
         .starts_with(&canonical_root)
-        .then_some(candidate)
+        .then_some(canonical_candidate)
 }
 
 fn build_stream(
@@ -633,5 +650,16 @@ mod tests {
         assert_eq!(&data[..4], &[0.25f32; 4]);
         assert_eq!(data[4], 0.0);
         assert_eq!(scratch.len(), 4);
+    }
+
+    #[test]
+    fn warned_paths_are_capped_at_max_warned_paths() {
+        let mut engine = Engine::null();
+        let err = AudioError::Io("missing".into());
+        for i in 0..(MAX_WARNED_PATHS + 10) {
+            engine.warn_once(&format!("BGM/missing_{i}.ogg"), &err);
+        }
+        assert_eq!(engine.warned.len(), MAX_WARNED_PATHS);
+        assert!(engine.warned_suppressed);
     }
 }

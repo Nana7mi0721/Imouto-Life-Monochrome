@@ -65,17 +65,17 @@ impl TileSetData {
         }
         let _ = version_header;
         let count = r.u32()? as usize;
-        // A tileset record is at least 142 bytes (two names, 31 autotile slots,
-        // two separators and two list counts), so this loose bound rejects a
-        // corrupt count without risking a false rejection.
-        if count > r.remaining() / 8 {
+        // Minimum tileset record: two names, autotile slots (4-byte empty t_str
+        // each), two separators, and two 4-byte list counts.
+        let min_tileset_bytes = TileSet::autotile_slots(version) * 4 + 18;
+        if count > r.remaining() / min_tileset_bytes {
             return Err(Error::field(
                 "tileset count",
                 r.pos() - 4,
                 format!("{count} tilesets do not fit in {} bytes", r.remaining()),
             ));
         }
-        let mut tilesets = Vec::with_capacity(count);
+        let mut tilesets = Vec::with_capacity(count.min(4_096));
         for _ in 0..count {
             tilesets.push(TileSet::read(&mut r, version)?);
         }

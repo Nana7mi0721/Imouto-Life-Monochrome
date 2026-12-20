@@ -384,12 +384,20 @@ impl Mixer {
     /// [-1.0, 1.0].
     pub fn render_into(&mut self, out: &mut [f32]) {
         let ch = self.out_channels as usize;
+        if ch == 0 {
+            out.fill(0.0);
+            return;
+        }
         let frames = out.len() / ch;
+        let Some(used) = frames.checked_mul(ch) else {
+            out.fill(0.0);
+            return;
+        };
         let out_rate = self.out_rate;
         let bgm_volume = self.bgm_volume;
         let se_volume = self.se_volume;
 
-        for frame in out[..frames * ch].chunks_exact_mut(ch) {
+        for frame in out[..used].chunks_exact_mut(ch) {
             frame.fill(0.0);
             if let Some(voice) = self.bgm.as_mut() {
                 mix_voice(voice, bgm_volume, frame, out_rate);
@@ -405,7 +413,7 @@ impl Mixer {
                 *sample = sample.clamp(-1.0, 1.0);
             }
         }
-        for sample in out[frames * ch..].iter_mut() {
+        for sample in out[used..].iter_mut() {
             *sample = 0.0;
         }
 
@@ -418,11 +426,15 @@ impl Mixer {
         self.ses.retain(|voice| !voice.done);
     }
 
-    /// Render the next `frames` frames of interleaved output. Length is exactly
-    /// `frames * out_channels`. Mixed samples are clamped to [-1.0, 1.0].
+    /// Render the next `frames` frames of interleaved output. Length is
+    /// `frames * out_channels`, or empty if the sample count overflows `usize`.
+    /// Mixed samples are clamped to [-1.0, 1.0].
     pub fn render(&mut self, frames: usize) -> Vec<f32> {
         let ch = self.out_channels as usize;
-        let mut out = vec![0.0f32; frames * ch];
+        let Some(total) = frames.checked_mul(ch) else {
+            return Vec::new();
+        };
+        let mut out = vec![0.0f32; total];
         self.render_into(&mut out);
         out
     }
@@ -482,5 +494,11 @@ mod tests {
         assert_eq!(wrap_loop_position(9.0, None, None, 4.0), 1.0);
         assert_eq!(wrap_loop_position(5.0, Some(1), Some(3), 4.0), 1.0);
         assert_eq!(wrap_loop_position(2.5, Some(1), Some(3), 4.0), 2.5);
+    }
+
+    #[test]
+    fn render_overflow_returns_empty_without_panicking() {
+        let mut mixer = Mixer::new(48_000, 2);
+        assert!(mixer.render(usize::MAX).is_empty());
     }
 }

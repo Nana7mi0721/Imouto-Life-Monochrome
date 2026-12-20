@@ -212,6 +212,7 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
     if channels != 0 {
         validate_channel_count(channels)?;
     }
+    let mut fixed_format: Option<(u32, usize)> = None;
     let mut frames_decoded: u64 = 0;
 
     loop {
@@ -236,9 +237,8 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
                 validate_sample_rate(spec.rate())?;
                 let packet_channels = spec.channels().count();
                 validate_channel_count(packet_channels)?;
-                if sample_rate == 0 {
-                    sample_rate = spec.rate();
-                }
+                check_stream_format(&mut fixed_format, spec.rate(), packet_channels)?;
+                sample_rate = spec.rate();
                 channels = packet_channels;
                 let packet_samples = buf.samples_interleaved();
                 frames_decoded = check_decode_budget(
@@ -287,6 +287,32 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
         loop_start: ls,
         loop_end: le,
     })
+}
+
+fn check_stream_format(
+    fixed: &mut Option<(u32, usize)>,
+    packet_rate: u32,
+    packet_channels: usize,
+) -> Result<(), AudioError> {
+    match *fixed {
+        None => {
+            *fixed = Some((packet_rate, packet_channels));
+            Ok(())
+        }
+        Some((rate, channels)) => {
+            if packet_rate != rate {
+                return Err(AudioError::Unsupported(format!(
+                    "sample rate changed mid-stream from {rate} to {packet_rate}"
+                )));
+            }
+            if packet_channels != channels {
+                return Err(AudioError::Unsupported(format!(
+                    "channel count changed mid-stream from {channels} to {packet_channels}"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Read `LOOPSTART` / `LOOPLENGTH` Vorbis-comment tags (in frames) from the container metadata.
@@ -422,6 +448,21 @@ mod tests {
         assert!(matches!(
             check_decode_budget(0, 0, 3, 48_000, 2),
             Err(AudioError::Limit(_))
+        ));
+    }
+
+    #[test]
+    fn mid_stream_format_changes_are_rejected() {
+        let mut fixed = None;
+        assert!(check_stream_format(&mut fixed, 48_000, 2).is_ok());
+        assert!(check_stream_format(&mut fixed, 48_000, 2).is_ok());
+        assert!(matches!(
+            check_stream_format(&mut fixed, 44_100, 2),
+            Err(AudioError::Unsupported(_))
+        ));
+        assert!(matches!(
+            check_stream_format(&mut fixed, 48_000, 1),
+            Err(AudioError::Unsupported(_))
         ));
     }
 }

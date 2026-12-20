@@ -36,28 +36,28 @@ fn audio_overlays_replace_base_files_and_later_roots_win() {
     // A later overlay wins over an earlier one, and both win over the base.
     assert_eq!(
         engine.resolve("BGM/theme.ogg"),
-        Some(second.join("BGM/theme.ogg"))
+        Some(std::fs::canonicalize(second.join("BGM/theme.ogg")).expect("canonical"))
     );
     assert_eq!(
         engine.resolve("BGM\\theme.ogg"),
-        Some(second.join("BGM/theme.ogg"))
+        Some(std::fs::canonicalize(second.join("BGM/theme.ogg")).expect("canonical"))
     );
     // A file only carried by an earlier overlay is still found.
     assert_eq!(
         engine.resolve("SE/click.ogg"),
-        Some(first.join("SE/click.ogg"))
+        Some(std::fs::canonicalize(first.join("SE/click.ogg")).expect("canonical"))
     );
     // A file no overlay carries falls back to the base root.
     assert_eq!(
         engine.resolve("BGM/root-only.ogg"),
-        Some(base.join("BGM/root-only.ogg"))
+        Some(std::fs::canonicalize(base.join("BGM/root-only.ogg")).expect("canonical"))
     );
     assert_eq!(engine.resolve("BGM/missing.ogg"), None);
 
     let absolute = base.join("BGM/root-only.ogg");
     assert_eq!(
         engine.resolve(&absolute.to_string_lossy()),
-        Some(absolute.clone())
+        Some(std::fs::canonicalize(&absolute).expect("canonical"))
     );
 
     let _ = std::fs::remove_dir_all(&base);

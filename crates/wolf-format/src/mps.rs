@@ -306,16 +306,16 @@ impl MapEvent {
                 format!("expected {}, got {separator}", Map::EVENT_SEPARATOR),
             ));
         }
-        // A page record is at least 72 bytes, so this loose bound rejects a
-        // corrupt count without risking a false rejection.
-        if page_count > r.remaining() / 8 {
+        // A page record is at least 72 bytes (fixed fields, 10-byte RouteData,
+        // empty 4-byte graphic string, and footer).
+        if page_count > r.remaining() / 72 {
             return Err(Error::field(
                 "map event page count",
                 r.pos() - 8,
                 format!("{page_count} pages do not fit in {} bytes", r.remaining()),
             ));
         }
-        let mut pages = Vec::with_capacity(page_count);
+        let mut pages = Vec::with_capacity(page_count.min(4_096));
         for _ in 0..page_count {
             pages.push(MapEventPage::read(r)?);
         }
@@ -445,7 +445,7 @@ impl MapEventPage {
                 ),
             ));
         }
-        let mut commands = Vec::with_capacity(command_count);
+        let mut commands = Vec::with_capacity(command_count.min(4_096));
         for _ in 0..command_count {
             commands.push(Slot::read(r)?);
         }
