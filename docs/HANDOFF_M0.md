@@ -263,6 +263,18 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-20）
 
+* **2026-12-20 修复 iOS 注入遇到本地存档失败（发布 Data 自动干净 staging，未发版）**：
+  `tools/inject-ios-data.sh` 与 `tools/package-ios.sh --data-dir` 现在先调用
+  `tools/package/release_data.py stage-ios`，按 `release-data.manifest` 只复制
+  发行明文文件，使用 `work/out/retail_saves/System.sav` 覆盖本地 `System.sav`，
+  并复制 `media.pak`；本地 `SaveData*.sav` 不再阻断打包，也不会进入 IPA。
+  回归：`tools/package` **68/68**、`tools` **49/49**、Shell `bash -n`、
+  `compileall`、`release_audit --repo-scan` `leaks=0`；污染 Data 端到端注入后
+  `SaveData` 成员为 0，`System.sav` SHA-256 与零售模板一致；
+  `work/out/dist/ios/0.1.5/ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`
+  `110,987,807 B` / `sha256=204f0706…` 已重建并更新 `SHA256SUMS.txt`。
+  未创建 tag/Release。
+
 * **2026-12-20 修复存档导入重启后文本空白（WolfText 静态段落缓存跨场景持有失效字体 RID，未发版）**：
   `WolfText._shape()` 缓存键加入 `font.get_instance_id()`；`GameView._reload_after_save_transfer()`
   （`reload_current_scene()` 前）与 `_exit_tree()` 开头调用 `WolfTextScript.clear_cache()`。

@@ -86,8 +86,10 @@ TUI 会调用 `tools/package/ios_actions.py`：
 2. 校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC 与模板必需文件，下载到
    - `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`
    - `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`
-3. 调用 `tools/inject-ios-data.sh` 注入 `work/out/dist/godot/<version>/Data`
-   与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf`，写出
+3. 调用 `tools/inject-ios-data.sh`：先从 `work/out/dist/godot/<version>/Data`
+   按发行清单重新 staging 干净 Data（干净 `System.sav`、`media.pak`，
+   忽略本地编号存档），再注入该 staging 与自动探测的
+   `work/out/ios-fonts/NotoSansCJKsc-Bold.otf`，写出
    `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
    并更新 `SHA256SUMS.txt`。
 
@@ -216,7 +218,8 @@ bash tools/inject-ios-data.sh \
 脚本行为：
 
 - 拒绝绝对路径、反斜杠、盘符、`..` 路径穿越和多个 `Payload/*.app`；
-- 用输入 `Data/` 完整替换 `<app>/Data`，避免旧数据残留；
+- 按 `release-data.manifest` 从输入 `Data/` 重新 staging（干净 `System.sav` +
+  `media.pak`，忽略本地编号存档），再用 staging 替换 `<app>/Data`，避免旧数据残留；
 - 可选把字体写成 `<app>/Data/NotoSansCJKsc-Bold.otf`；
 - 原 IPA 中的符号链接条目按原字节复制，不依赖 Windows 创建符号链接的权限；
 - 原条目的 Unix mode 通过 `ZipInfo.external_attr` 保留（可执行位不丢失）；

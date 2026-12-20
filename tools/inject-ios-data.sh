@@ -7,6 +7,10 @@
 # Usage:
 #   tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE]
 #                                  [--force] [--no-clean-text] [--skip-build]
+#
+# The Data argument may be a release package output that was played locally.
+# Before injection it is restaged from release-data.manifest with a clean
+# System.sav and the existing media.pak, so local saves never enter the IPA.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,6 +81,8 @@ SKIP_BUILD=0
 CLEAN_DATA_STAGE=""
 CLEAN_CLI="${WOLF_CLI_BIN:-}"
 TEXT_MAP="$REPO/tools/package/text_cleanup_map.toml"
+RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
+RELEASE_MANIFEST="$REPO/tools/package/release-data.manifest"
 POSITIONALS=()
 PASSTHROUGH=()
 while [ "$#" -gt 0 ]; do
@@ -127,6 +133,41 @@ for media in Picture cg BGM SE CharaChip SystemFile BalloonBase_CafeLatte; do
 done
 [ -f "$IPA" ] || die "iOS input IPA does not exist: $IPA"
 
+cleanup() {
+    if [ -n "$CLEAN_DATA_STAGE" ] && [ -e "$CLEAN_DATA_STAGE" ]; then
+        safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
+    fi
+}
+trap cleanup EXIT
+
+SOURCE_DATA="$INJECT_DATA"
+SYSTEM_SAVE="$REPO/work/out/retail_saves/System.sav"
+if [ -f "$SYSTEM_SAVE" ]; then
+    echo "==> clean System.sav template: work/out/retail_saves/System.sav"
+else
+    SYSTEM_SAVE="$SOURCE_DATA/Save/System.sav"
+    [ -f "$SYSTEM_SAVE" ] || \
+        die "no clean System.sav template found (checked work/out/retail_saves/System.sav and $SOURCE_DATA/Save/System.sav)"
+    echo "warning: clean retail template not found; using $SYSTEM_SAVE" >&2
+    echo "warning: source System.sav may contain local settings; prefer work/out/retail_saves/System.sav" >&2
+fi
+if find "$SOURCE_DATA/Save" -maxdepth 1 -type f -iname 'savedata*.sav*' -print -quit 2>/dev/null | grep -q .; then
+    echo "warning: ignoring local save files under $SOURCE_DATA/Save while staging release Data" >&2
+fi
+
+mkdir -p "$REPO/work/out"
+CLEAN_DATA_STAGE="$REPO/work/out/ios-inject-data.$$"
+safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
+mkdir -p "$CLEAN_DATA_STAGE"
+echo "==> staging clean release Data for iOS injection"
+"$PYTHON" "$RELEASE_DATA_TOOL" stage-ios \
+    --root "$SOURCE_DATA" \
+    --manifest "$RELEASE_MANIFEST" \
+    --dest "$CLEAN_DATA_STAGE/Data" \
+    --system-save "$SYSTEM_SAVE" \
+    --media-pak "$SOURCE_DATA/media.pak"
+INJECT_DATA="$CLEAN_DATA_STAGE/Data"
+
 ensure_clean_cli() {
     [ "$CLEAN_TEXT" -eq 1 ] || return 0
     [ -f "$TEXT_MAP" ] || die "text cleanup map is missing: $TEXT_MAP"
@@ -172,21 +213,8 @@ ensure_clean_cli() {
 if [ "$CLEAN_TEXT" -eq 1 ]; then
     ensure_clean_cli
 
-    mkdir -p "$REPO/work/out"
-    CLEAN_DATA_STAGE="$REPO/work/out/ios-inject-clean.$$"
-    safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
-    mkdir -p "$CLEAN_DATA_STAGE"
-    cleanup() {
-        if [ -e "$CLEAN_DATA_STAGE" ]; then
-            safe_rm_rf_work_out "$CLEAN_DATA_STAGE"
-        fi
-    }
-    trap cleanup EXIT
-    echo "==> staging iOS Data for display-text cleanup"
-    cp -a "$INJECT_DATA" "$CLEAN_DATA_STAGE/Data"
     echo "==> cleaning display text in $CLEAN_DATA_STAGE/Data"
     "$CLEAN_CLI" clean-data --in "$CLEAN_DATA_STAGE/Data" --map "$TEXT_MAP"
-    INJECT_DATA="$CLEAN_DATA_STAGE/Data"
 else
     echo "==> display-text cleanup skipped (--no-clean-text)"
 fi

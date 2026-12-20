@@ -73,8 +73,10 @@ staging 与 `media.pak` 新旧状态、以及本地候选 iOS engine-only IPA。
    - `work/out/godot-template/out/4.7.2-aggressive/ios/ios.zip`
    下载时若本机 RayBurst 可用则优先经 RayBurst（RPC 29100 / Extension API
    29110），不可用或失败时自动回退内置 HTTP（详见 §2.1）。
-3. 调用 `tools/inject-ios-data.sh`，把 `work/out/dist/godot/<version>/Data`
-   （缺失时回退 `--data-root` 中含 `media.pak` 的 Data）与自动探测到的
+3. 调用 `tools/inject-ios-data.sh`，先按 `release-data.manifest` 从
+   `work/out/dist/godot/<version>/Data`（缺失时回退 `--data-root` 中含
+   `media.pak` 的 Data）重新 staging 一份干净 Data：只复制发行清单文件、
+   `media.pak` 与干净的 `Save/System.sav`，忽略本地编号存档；再与自动探测到的
    `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出
    `work/out/dist/ios/<version>/ImoutoLife-<version>-ios-arm64-unsigned.ipa`
    并更新同目录 `SHA256SUMS.txt`。

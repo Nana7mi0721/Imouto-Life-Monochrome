@@ -57,6 +57,38 @@ class PackagingHelperTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             release_data.resolve_source(data, "Linked/secret.png")
 
+    def test_release_data_stage_ios_excludes_local_saves_and_uses_clean_system_save(self) -> None:
+        source = self.root / "source"
+        (source / "BasicData").mkdir(parents=True)
+        (source / "BasicData" / "Game.dat").write_bytes(b"game")
+        (source / "Picture").mkdir()
+        (source / "Picture" / "bg.png").write_bytes(b"media")
+        (source / "Save").mkdir()
+        (source / "Save" / "System.sav").write_bytes(b"local-system")
+        (source / "Save" / "SaveData01.sav").write_bytes(b"local-save")
+        media_pak = source / "media.pak"
+        media_pak.write_bytes(b"media-pack")
+
+        clean_system = self.root / "retail" / "System.sav"
+        clean_system.parent.mkdir(parents=True)
+        clean_system.write_bytes(b"clean-system")
+        manifest = self.root / "release.manifest"
+        manifest.write_text(
+            "BasicData/Game.dat\nPicture/bg.png\n", encoding="utf-8"
+        )
+        dest = self.root / "stage" / "Data"
+
+        release_data.stage_ios(source, manifest, dest, clean_system, media_pak)
+
+        actual = release_data.actual_stage_files(dest)
+        self.assertEqual(
+            actual,
+            {"BasicData/Game.dat", "Save/System.sav", "media.pak"},
+        )
+        self.assertEqual((dest / "Save" / "System.sav").read_bytes(), b"clean-system")
+        self.assertEqual((dest / "media.pak").read_bytes(), b"media-pack")
+        self.assertFalse((dest / "Save" / "SaveData01.sav").exists())
+
     def test_render_nsis_field_rejects_nsis_injection_and_controls(self) -> None:
         for bad in (
             "${EXEC}",

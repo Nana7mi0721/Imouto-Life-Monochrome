@@ -19,6 +19,15 @@ from pathlib import Path, PurePosixPath
 
 
 SYSTEM_SAVE_REL = "Save/System.sav"
+MEDIA_PREFIXES = (
+    "Picture",
+    "cg",
+    "BGM",
+    "SE",
+    "CharaChip",
+    "SystemFile",
+    "BalloonBase_CafeLatte",
+)
 
 
 def fail(message: str) -> "NoReturn":
@@ -350,6 +359,35 @@ def stage(
         print(message)
 
 
+def stage_ios(
+    root: Path,
+    manifest: Path,
+    dest: Path,
+    system_save: Path,
+    media_pak: Path,
+) -> None:
+    """Stage a clean iOS Data tree from a packaged Data source.
+
+    ``root`` may be a package output directory that was played locally, so only
+    manifest files outside the media prefixes are copied.  The caller-supplied
+    clean System.sav replaces any local System.sav, and the existing media.pak
+    is copied as-is.  Local numbered saves are never copied.
+    """
+    entries = filter_entries(read_manifest(manifest), list(MEDIA_PREFIXES))
+    stage(root, manifest, dest, system_save, list(MEDIA_PREFIXES), True)
+
+    try:
+        media = media_pak.resolve(strict=True)
+    except OSError as error:
+        fail(f"media.pak is missing or unreadable: {media_pak}: {error}")
+    if not media.is_file():
+        fail(f"media.pak is not a regular file: {media_pak}")
+    target = dest.joinpath("media.pak")
+    shutil.copy2(media, target)
+
+    verify_stage(dest, entries, ("media.pak",), list(MEDIA_PREFIXES))
+
+
 def verify_stage(
     dest: Path,
     entries: list[str],
@@ -507,6 +545,15 @@ def main() -> None:
     stage_parser.add_argument("--exclude-prefix", action="append", default=[])
     stage_parser.add_argument("--defer-verify", action="store_true")
 
+    stage_ios_parser = sub.add_parser(
+        "stage-ios", help="stage manifest files + media.pak + a clean System.sav"
+    )
+    stage_ios_parser.add_argument("--root", required=True, type=Path)
+    stage_ios_parser.add_argument("--manifest", required=True, type=Path)
+    stage_ios_parser.add_argument("--dest", required=True, type=Path)
+    stage_ios_parser.add_argument("--system-save", required=True, type=Path)
+    stage_ios_parser.add_argument("--media-pak", required=True, type=Path)
+
     verify = sub.add_parser("verify", help="verify an already staged Data directory")
     verify.add_argument("--manifest", required=True, type=Path)
     verify.add_argument("--dest", required=True, type=Path)
@@ -556,6 +603,14 @@ def main() -> None:
             args.system_save,
             excludes,
             args.defer_verify,
+        )
+    elif args.command == "stage-ios":
+        stage_ios(
+            root,
+            args.manifest.resolve(),
+            args.dest.resolve(),
+            args.system_save,
+            args.media_pak,
         )
     elif args.command == "verify":
         extras = [normalize_extra(value) for value in args.extra]

@@ -205,21 +205,33 @@ ensure_clean_cli() {
 
 clean_data_for_injection() {
     local source="$1"
-    CLEAN_INJECT_DATA="$source"
-    if [ "$CLEAN_TEXT" -eq 0 ]; then
-        echo "==> display-text cleanup skipped (--no-clean-text)"
-        return 0
+    local system_save="$REPO/work/out/retail_saves/System.sav"
+    if [ ! -f "$system_save" ]; then
+        system_save="$source/Save/System.sav"
+        [ -f "$system_save" ] || \
+            die "no clean System.sav template found (checked work/out/retail_saves/System.sav and $source/Save/System.sav)"
+        echo "warning: clean retail template not found; using $system_save" >&2
+        echo "warning: source System.sav may contain local settings" >&2
     fi
-    ensure_clean_cli
     mkdir -p "$REPO/work/out"
     CLEAN_DATA_STAGE="$REPO/work/out/ios-data-clean.$$"
     safe_rm_rf "$CLEAN_DATA_STAGE"
     mkdir -p "$CLEAN_DATA_STAGE"
-    echo "==> staging iOS Data for display-text cleanup"
-    ditto "$source" "$CLEAN_DATA_STAGE/Data"
-    echo "==> cleaning display text in $CLEAN_DATA_STAGE/Data"
-    "$CLEAN_CLI" clean-data --in "$CLEAN_DATA_STAGE/Data" --map "$TEXT_MAP"
+    echo "==> staging clean release Data for iOS injection"
+    "$PYTHON_BIN" "$RELEASE_DATA_TOOL" stage-ios \
+        --root "$source" \
+        --manifest "$REPO/tools/package/release-data.manifest" \
+        --dest "$CLEAN_DATA_STAGE/Data" \
+        --system-save "$system_save" \
+        --media-pak "$source/media.pak"
     CLEAN_INJECT_DATA="$CLEAN_DATA_STAGE/Data"
+    if [ "$CLEAN_TEXT" -eq 1 ]; then
+        ensure_clean_cli
+        echo "==> cleaning display text in $CLEAN_DATA_STAGE/Data"
+        "$CLEAN_CLI" clean-data --in "$CLEAN_DATA_STAGE/Data" --map "$TEXT_MAP"
+    else
+        echo "==> display-text cleanup skipped (--no-clean-text)"
+    fi
 }
 
 verify_custom_template() {
