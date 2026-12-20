@@ -174,6 +174,16 @@ func _check_viewport_signal_disconnect() -> void:
 	if viewport == null:
 		_check(false, "probe has a viewport")
 		return
+	var wolf_text: GDScript = load("res://scripts/WolfText.gd")
+	var font: Font = ThemeDB.fallback_font
+	if font == null:
+		font = SystemFont.new()
+	wolf_text.clear_cache()
+	wolf_text.measure_height("scene-exit-cache-probe", font, 20.0, 200.0, false)
+	_check(
+		wolf_text._paragraph_cache.size() > 0,
+		"WolfText paragraph cache is populated before teardown"
+	)
 	if not viewport.size_changed.is_connected(probe._update_safe_insets):
 		viewport.size_changed.connect(probe._update_safe_insets)
 	_check(
@@ -184,6 +194,10 @@ func _check_viewport_signal_disconnect() -> void:
 	_check(
 		not viewport.size_changed.is_connected(probe._update_safe_insets),
 		"_exit_tree disconnects viewport.size_changed"
+	)
+	_check(
+		wolf_text._paragraph_cache.is_empty(),
+		"_exit_tree clears WolfText paragraph cache"
 	)
 	root.remove_child(probe)
 	probe.queue_free()

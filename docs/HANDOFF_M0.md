@@ -263,6 +263,16 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-20）
 
+* **2026-12-20 修复存档导入重启后文本空白（WolfText 静态段落缓存跨场景持有失效字体 RID，未发版）**：
+  `WolfText._shape()` 缓存键加入 `font.get_instance_id()`；`GameView._reload_after_save_transfer()`
+  （`reload_current_scene()` 前）与 `_exit_tree()` 开头调用 `WolfTextScript.clear_cache()`。
+  回归覆盖新增于 `text_probe --mode=check`（两个字体实例必须产生两条缓存）与
+  `frontend_hardening`（`_exit_tree` 清空段落缓存）。门禁：smoke 24 套全绿；离线
+  `cargo test --workspace` 全绿；`wolf-cli verify` PASS 64 / 1 SKIP；`tools` 49/49、
+  `tools/package` 67/67、`release_audit --repo-scan` leaks=0；实数据仅余既有
+  `m18_t18_regressions` 历史差异。清理后 `du -sh .` 8.1G（`work` 7.7G / `work/Data`
+  183M / `target` 377M；`work/out/godot-template` 6.5G 既有构建产物未动）。
+
 * **2026-12-20 三端 `4.7.2-aggressive` 定制模板重编完成（基于 `f9fea8f`，含 `PERF-06` + 13 项 2D 零依赖模块裁剪，未发版）**：
   - **Windows**（本地 MSVC `lto=full`）：`godot_windows_template_release_x86_64.exe` `52,120,576 B` → **`40,628,224 B`**（**-11.5 MB / -22.1%**），PE `x86_64` 校验通过（`sha256=dda43c18…`）。
   - **Android**（本地 NDK `29.0.14206865` `lto=thin` + Gradle 复用 `D:\Dev\Cache\gradle`）：`android_release.apk` `21,775,866 B` → **`17,673,150 B`**（**-4.1 MB / -18.8%**，ZIP 115 条目通过，`sha256=360233e8…`），`libgodot_android.arm64.so` `56,326,888 B` → **`46,363,296 B`**（**-10.0 MB / -17.7%**，`sha256=166a99cb…`）。

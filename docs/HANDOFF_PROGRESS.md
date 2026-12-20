@@ -3926,3 +3926,11 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   - `tools/package-ios.sh:630-643` 改为带 `--data-dir` 时 `--platform ios`、无 `--data-dir` 时 `--platform generic`（保留 ZIP/违禁路径/泄露/校验和审计）；`tools/package/test_packaging_helpers.py` 新增两条分支回归测试。
   - 门禁：`bash -n`、`py_compile`、`tools/package` **67/67**、`release_audit.py --repo-scan` `leaks=0`。
   - Actions run **#19**（`50591517847`）直接命中模板缓存 `af388a94f2f9a257`，8m12s 全绿并通过 `ios_actions.py` 拉回新 engine-only IPA `work/out/ios-actions/ImoutoLife-0.1.5-ios-arm64-unsigned-engine.ipa`（**`20,873,770 B`**，较 `0.1.4` `26,647,365 B` **-5.8 MB / -21.7%**，`sha256=29549f012096c02ddea8ea02910eea45b88bef2da9863ac9f04ffcac7a8305f4`）。未创建 tag/Release，未上传发布资产。
+
+* **2026-12-20 修复存档导入后「重启游戏」文本空白（WolfText 静态缓存跨场景持有旧字体 RID，未发版）**：
+  - **根因**：`godot/scripts/WolfText.gd` 的 `_paragraph_cache` 是类级 `static var`，`GameView` 场景重载释放 `bold_font` / `regular_font` 后，旧 `TextParagraph` 仍留在缓存中；`_shape()` 的键只含粗体标志、字号、宽度和文本，重载后同文本命中指向已释放字体 RID 的段落，导致存档页标题、提示、导入/导出与旧槽位文字空白（图集精灵底图不受影响，彻底退出重开恢复）。
+  - **修复**：`WolfText._shape()` 缓存键加入 `str(font.get_instance_id()) + "|"`；`GameView._reload_after_save_transfer()` 在 `get_tree().reload_current_scene()` 前调用 `WolfTextScript.clear_cache()`，`GameView._exit_tree()` 开头再调用一次（同时释放 `_paragraph_order` 与 `_yahei_metric_cache`）。
+  - **回归**：`godot/tests/text_probe.gd --mode=check` 新增断言——同一文本/字号/宽度/粗体下两个 `Font` 实例必须产生 2 条段落缓存（旧键只能得到 1 条）；`godot/tests/frontend_hardening.gd` 新增 `_exit_tree()` 清空 `_paragraph_cache` 的断言。
+  - **验证**：`text_probe --mode=check` 与 `frontend_hardening` 单跑全绿；`bash tools/smoke-godot.sh` **24 套全绿 exit 0**；`WOLF_DATA_ROOT="$PWD/work/out/no-data-for-tests" cargo test -q --workspace` 全绿（`wolf-game --lib` 449/449、`wolf-gdext` 22/22、`wolf-format` 89/89、`wolf-vm` 155/155 等）；`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify` **PASS 64 / 1 SKIP**；`release_audit.py --repo-scan` `leaks=0`；Python `tools` **49/49**、`tools/package` **67/67**。
+  - **既有差异**：实数据 `cargo test -q --workspace` 仍仅命中文档长期记录的 `m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`（1 vs 0），非本轮回归。
+  - **清理**：常规清理目标 `target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe` 均不存在，`work/out` 下无 `*.pdb` / `*_probe.exe` / `*probe*.pdb`；`du -sh .` **8.1G**（`work` 7.7G，其中 `work/out/godot-template` 6.5G 为既有模板构建产物，未动；`work/Data` 183M、`target` 377M）。

@@ -106,9 +106,9 @@ const WIDTH_SLACK_PX := 2.0
 const DEFAULT_FONT_PX := 20.0
 ## Shaped paragraphs are reusable across frames. Creating a `TextParagraph` and
 ## re-shaping every string through HarfBuzz even when only a counter changed wastes
-## frame time. The cache is keyed by face, size, width and text; 256 entries covers
-## a full scene plus the message history without pinning every typewriter prefix
-## ever drawn.
+## frame time. The cache is keyed by font instance, weight, size, width and text;
+## 256 entries covers a full scene plus the message history without pinning every
+## typewriter prefix ever drawn.
 const PARAGRAPH_CACHE_LIMIT := 256
 ## Probe size for checking whether a loaded face matches Microsoft YaHei's
 ## vertical metrics (1 px quantization at 64 px is ~0.0156, well within tolerance).
@@ -223,8 +223,9 @@ static func measure_height(
 
 ## Shape one run, reusing the cached paragraph when the key is unchanged.
 ##
-## The key assumes the caller's two faces are the ones GameView loads (bold for
-## weight >= 600, regular otherwise); that is the only pair any caller passes.
+## The font instance id belongs in the key because this cache is static and
+## outlives a scene reload, while the GameView-owned Font resources do not.  A key
+## without it would return a TextParagraph shaped from a freed font RID.
 static func _shape(
 	text: String,
 	font: Font,
@@ -235,7 +236,10 @@ static func _shape(
 	allow_wrap: bool = false
 ) -> TextParagraph:
 	var key := (
-		("b|" if bold else "r|")
+		str(font.get_instance_id())
+		+ "|"
+		+ ("b" if bold else "r")
+		+ "|"
 		+ str(px)
 		+ "|"
 		+ ("w" + str(width) if allow_wrap else "n")

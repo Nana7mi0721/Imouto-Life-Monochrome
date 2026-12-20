@@ -3903,6 +3903,9 @@ func _show_save_transfer_result(
 
 
 func _reload_after_save_transfer() -> void:
+	# Static paragraph cache outlives this scene, but its TextParagraphs reference
+	# the old font RIDs.  Drop them before the reload frees bold_font/regular_font.
+	WolfTextScript.clear_cache()
 	_clear_held_input()
 	var err := get_tree().reload_current_scene()
 	if err != OK:
@@ -4638,6 +4641,7 @@ func _notification(what: int) -> void:
 
 
 func _exit_tree() -> void:
+	WolfTextScript.clear_cache()
 	_exiting_tree = true
 	_bgm_load_gen += 1
 	_bgs_load_gen += 1

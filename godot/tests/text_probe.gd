@@ -197,6 +197,20 @@ func _run_check() -> bool:
 		push_error("check: cannot load WolfText.gd")
 		return false
 	var ok := true
+	var second_bold := _load_font(FONT_BOLD)
+	if second_bold == null:
+		return false
+	script.clear_cache()
+	var cache_probe := "font-instance-cache-probe"
+	script.measure_height(cache_probe, bold_font, 20.0, 200.0, true)
+	script.measure_height(cache_probe, second_bold, 20.0, 200.0, true)
+	if script._paragraph_cache.size() != 2:
+		push_error(
+			"check: paragraph cache does not distinguish font instances (size=%d)"
+			% script._paragraph_cache.size()
+		)
+		ok = false
+	script.clear_cache()
 	var table: Dictionary = script.BASELINE_SHIFT
 	for size in range(4, 65):
 		var expect: int = table.get(size, 2147483647)
