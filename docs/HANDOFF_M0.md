@@ -263,6 +263,12 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-20）
 
+* **2026-12-20 三端 `4.7.2-aggressive` 定制模板重编完成（基于 `f9fea8f`，含 `PERF-06` + 13 项 2D 零依赖模块裁剪，未发版）**：
+  - **Windows**（本地 MSVC `lto=full`）：`godot_windows_template_release_x86_64.exe` `52,120,576 B` → **`40,628,224 B`**（**-11.5 MB / -22.1%**），PE `x86_64` 校验通过（`sha256=dda43c18…`）。
+  - **Android**（本地 NDK `29.0.14206865` `lto=thin` + Gradle 复用 `D:\Dev\Cache\gradle`）：`android_release.apk` `21,775,866 B` → **`17,673,150 B`**（**-4.1 MB / -18.8%**，ZIP 115 条目通过，`sha256=360233e8…`），`libgodot_android.arm64.so` `56,326,888 B` → **`46,363,296 B`**（**-10.0 MB / -17.7%**，`sha256=166a99cb…`）。
+  - **iOS**（GitHub Actions `ios-unsigned.yml` run **#18** `50586839072`，模板哈希 `af388a94f2f9a257`）：`ios.zip` `245,850,610 B` → **`226,600,724 B`**（**-19.2 MB / -7.8%**，ZIP 76 条目通过，`libgodot.a` 原始 `176,961,840 B` / 压缩 `70,748,264 B`，`sha256=8bc658ff…`），已校验落盘至 `work/out/godot-template/out/4.7.2-aggressive/ios/` 并同步 `ios.template.json`。
+  - **iOS Actions 顺带验证与发现**：`Build GDExtension iOS static library`（含 `ios_file_picker.mm`）与 Xcode 编译/打包均**通过**；run #18 仅在末尾 `tools/package-ios.sh` 第 631 行对无 `--data-dir` 的 engine-only 产物调用了 `release_audit.py --platform ios` 被误拦（待修，且不影响模板哈希）。另 `tools/build-godot-template.sh` 覆写 `GRADLE_USER_HOME` 到空目录导致首次下载 Gradle 超时，本次手动复用 `D:\Dev\Cache\gradle` 完成装配。未创建 tag/Release。
+
 * **2026-12-20 全链路深度性能优化 Phase 1–3 与 CI 修复（基线 `80aaa46`，未发版）**：
   已完成 `work_order_80aaa46_perf_overhaul_p1_p3.md` 全部代码项与 Python 3.11+ `pack_review_bundle.py` CI 修复：
   - **Phase 1（1% Low 止血）**：`PagedAtlas` 单页 LRU + HUD 小图 1–2 页 pinned tier + 全宽背景独立只读页；`Atlas` 增量 `content_extent` / Best-Fit / 直接子矩形 blit；`wolf-gdext` `atlas_scratch` 复用；`Assets` 单次 `into_decoder`、单遍掩码拷贝、安全 O(1) LRU（差分命中 touch 底座）、`media.pak` 顶层松散快照与元数据 25% 淘汰；`GameView.gd` `WorkerThreadPool` 异步 BGM/BGS 解码（带代际校验）、WAV PCM 真实记账、7 个高频 UI SE 延迟预热与 VSync 58–62 Hz 安全解除双 60 Hz 拍频。
