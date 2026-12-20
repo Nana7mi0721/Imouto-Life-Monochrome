@@ -506,6 +506,42 @@ eval "$(sed -n '/^PRESET_INDEX=/,/^grep -Eq /p' "{script.as_posix()}")
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
+    def test_package_ios_audit_uses_generic_for_engine_only_and_ios_for_full(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required for shell audit mode tests")
+
+        script = (REPO_ROOT / "tools/package-ios.sh").read_text(encoding="utf-8")
+        self.assertIn('--platform ios', script)
+        self.assertIn('--platform generic', script)
+        start = script.index('if [ -n "$DATA_DIR" ]; then\n    echo "==> auditing iOS release payload"')
+        end = script.index('echo "==> unsigned iOS IPA ready"', start)
+        block = script[start:end]
+
+        for data_dir, expected in (("", "generic"), ("/tmp/Data", "ios")):
+            snippet = f"""
+set -euo pipefail
+DATA_DIR="{data_dir}"
+PYTHON_BIN="{sys.executable}"
+RELEASE_AUDIT_TOOL="audit.py"
+IPA_PATH="app.ipa"
+OUT_DIR="out"
+python_stub() {{ printf '%s\\n' "$*"; }}
+PYTHON_BIN="python_stub"
+{block}
+"""
+            result = subprocess.run(
+                [bash, "-c", snippet],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn(f"--platform {expected}", result.stdout)
+            other = "ios" if expected == "generic" else "generic"
+            self.assertNotIn(f"--platform {other}", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

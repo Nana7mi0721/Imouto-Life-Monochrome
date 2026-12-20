@@ -627,11 +627,20 @@ safe_rm_rf "$DERIVED_DATA"
     shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt
 )
 
-echo "==> auditing iOS release payload"
-"$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" \
-    --dist "$IPA_PATH" \
-    --dist "$OUT_DIR/SHA256SUMS.txt" \
-    --platform ios
+if [ -n "$DATA_DIR" ]; then
+    echo "==> auditing iOS release payload"
+    "$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" \
+        --dist "$IPA_PATH" \
+        --dist "$OUT_DIR/SHA256SUMS.txt" \
+        --platform ios
+else
+    # Internal engine-only IPA omits Data; full Data enforcement runs after local injection.
+    echo "==> auditing iOS engine-only payload"
+    "$PYTHON_BIN" "$RELEASE_AUDIT_TOOL" \
+        --dist "$IPA_PATH" \
+        --dist "$OUT_DIR/SHA256SUMS.txt" \
+        --platform generic
+fi
 
 echo "==> unsigned iOS IPA ready"
 echo "    IPA: $IPA_PATH"
