@@ -265,7 +265,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 * **2026-12-20 图集内存回收、Android 中文字体回退与 Lolita.ttf 子集（未发版）**：
   `Assets` 差分底座引用计数/`load_for_atlas()`/`evict_non_base()`、`PagedAtlas` 12 活跃页阈值与 300 帧空闲回收、空槽复用及 `scene_epoch` 读档/切图回收已落地；桌面资产缓存 64→24 MiB。Android 优先使用数据目录 `Lolita.ttf`（粗体共享 `FontFile` + `embolden=0.22`，保留系统 fallback），iOS/Windows CJK 校验同步加强。字体子集 11,949,844→772,332 B（2,248 字符、2,254 glyphs，约 -93.5%），原字体备份在 `work/out/font_subset_backup/`。
-  门禁：fmt/clippy/离线 workspace test 全绿；`smoke-godot.sh` **27 套**全绿 exit 0；子集下 `text_probe --mode=check` 的 bundled Lolita gate PASS；`release_audit --repo-scan` leaks=0。**未完成**：当前 dist 与手机 0.1.5 包仍是旧全量字体包，Android 正式批次结束后需重打包、安装并复验截图与 TTI/PSS，不能把旧包数字当作子集最终结果。清理 `godot/.godot` 与 Python 缓存后约 **8.1 GiB**。未创建 tag/Release。
+  门禁：fmt/clippy/离线 workspace test 全绿；`smoke-godot.sh` **27 套**全绿 exit 0；子集下 `text_probe --mode=check` 的 bundled Lolita gate PASS；`release_audit --repo-scan` leaks=0。子集包已单独落在 `work/out/dist/android/0.1.5-fontsubset`（APK 91,713,408 B，旧包 98,905,984 B；内嵌 `Lolita.ttf.blob=772,332 B`）与 `work/out/dist/godot/0.1.5-fontsubset`（基准存档已恢复）。**未完成**：手机与默认 0.1.5 目录仍为全量字体包，Android 正式批次结束后需安装子集 APK 并复验截图与 TTI/PSS，不能把旧包数字当作子集最终结果。清理 `godot/.godot` 与 Python 缓存后约 **8.1 GiB**。未创建 tag/Release。
 
 * **2026-12-20 桌面 S3a/S3b 性能收口 + F1–F3（空闲降帧开关、GPU 冻屏、存档摘要/221 缓存、64 MiB 资产缓存、24 页图集，未发版）**：
   `IDLE_THROTTLE_ENTER_FRAMES=180`，桌面默认关/移动默认开（仅写 `user://frontend.cfg`），
