@@ -161,7 +161,7 @@ fn game_audio_engine_receives_the_same_mod_overlays() {
     assert_eq!(engine.overlays(), std::slice::from_ref(&overlay));
     assert_eq!(
         engine.resolve("BGM/theme.ogg"),
-        Some(overlay.join("BGM/theme.ogg"))
+        Some(std::fs::canonicalize(overlay.join("BGM/theme.ogg")).expect("canonical overlay bgm"))
     );
 
     let _ = std::fs::remove_dir_all(&overlay);

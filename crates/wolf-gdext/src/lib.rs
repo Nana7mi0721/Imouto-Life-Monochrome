@@ -276,6 +276,28 @@ impl PackSource for GodotFileSource {
     }
 }
 
+/// Flat FFI sprite buffer strides shared with `GameView.gd`.
+///
+/// Float layout per sprite: dst rect `[x, y, w, h]`, src rect `[x, y, w, h]`,
+/// tint RGB and alpha `[r, g, b, alpha]`.
+/// Int layout per sprite: `[page, blend, z, number]`.
+const SPRITE_FLOAT_STRIDE: usize = 12;
+const SPRITE_INT_STRIDE: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlatSpriteSummary {
+    count: usize,
+    has_blend_sprites: bool,
+    has_runtime_cursor: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEntrySource {
+    Game(usize),
+    Choice(usize),
+    Message(usize),
+}
+
 /// One live WOLF session, exposed to GDScript as `WolfGame`.
 #[derive(GodotClass)]
 #[class(base = RefCounted)]
@@ -283,6 +305,7 @@ struct WolfGame {
     base: Base<RefCounted>,
     game: Option<Game>,
     atlas: PagedAtlas,
+    atlas_scratch: PackedByteArray,
     root: Option<PathBuf>,
     save_dir: Option<PathBuf>,
     touch_mode: bool,
@@ -292,10 +315,20 @@ struct WolfGame {
     draw_revision: u64,
     last_draw_sig: u64,
     has_draw_cache: bool,
+    flat_sprites: bool,
     cached_sprites: Array<VarDictionary>,
+    cached_sprite_floats: PackedFloat32Array,
+    cached_sprite_ints: PackedInt32Array,
+    cached_sprite_count: i64,
+    cached_has_blend_sprites: bool,
+    cached_has_runtime_cursor: bool,
     cached_texts: Array<VarDictionary>,
     cached_overlays: Array<VarDictionary>,
     cached_options: Array<GString>,
+    empty_sounds: Array<VarDictionary>,
+    scratch_sprites: Vec<(PagedSpriteQuad, i64)>,
+    scratch_pic_quads: Vec<PagedSpriteQuad>,
+    scratch_text_entries: Vec<(i64, TextEntrySource)>,
 }
 
 #[godot_api]
@@ -305,6 +338,7 @@ impl IRefCounted for WolfGame {
             base,
             game: None,
             atlas: PagedAtlas::new(),
+            atlas_scratch: PackedByteArray::new(),
             root: None,
             save_dir: None,
             touch_mode: false,
@@ -314,15 +348,42 @@ impl IRefCounted for WolfGame {
             draw_revision: 0,
             last_draw_sig: 0,
             has_draw_cache: false,
+            flat_sprites: false,
             cached_sprites: Array::new().into_read_only(),
+            cached_sprite_floats: PackedFloat32Array::new(),
+            cached_sprite_ints: PackedInt32Array::new(),
+            cached_sprite_count: 0,
+            cached_has_blend_sprites: false,
+            cached_has_runtime_cursor: false,
             cached_texts: Array::new().into_read_only(),
             cached_overlays: Array::new().into_read_only(),
             cached_options: Array::new().into_read_only(),
+            empty_sounds: Array::new().into_read_only(),
+            scratch_sprites: Vec::new(),
+            scratch_pic_quads: Vec::new(),
+            scratch_text_entries: Vec::new(),
         }
     }
 }
 
 impl WolfGame {
+    fn reset_draw_cache(&mut self) {
+        self.has_draw_cache = false;
+        self.cached_sprites = Array::new().into_read_only();
+        self.cached_sprite_floats.resize(0);
+        self.cached_sprite_ints.resize(0);
+        self.cached_sprite_count = 0;
+        self.cached_has_blend_sprites = false;
+        self.cached_has_runtime_cursor = false;
+        self.cached_texts = Array::new().into_read_only();
+        self.cached_overlays = Array::new().into_read_only();
+        self.cached_options = Array::new().into_read_only();
+        self.atlas_scratch.resize(0);
+        self.scratch_sprites.clear();
+        self.scratch_pic_quads.clear();
+        self.scratch_text_entries.clear();
+    }
+
     fn open_impl(
         &mut self,
         root: PathBuf,
@@ -355,11 +416,7 @@ impl WolfGame {
                 self.save_dir = Some(save_dir);
                 self.diagnostics_cache = Array::new().into_read_only();
                 self.diagnostics_snapshot = DiagnosticsSnapshot::default();
-                self.has_draw_cache = false;
-                self.cached_sprites = Array::new().into_read_only();
-                self.cached_texts = Array::new().into_read_only();
-                self.cached_overlays = Array::new().into_read_only();
-                self.cached_options = Array::new().into_read_only();
+                self.reset_draw_cache();
                 self.game = Some(game);
                 true
             }
@@ -546,11 +603,10 @@ impl WolfGame {
             game.trim_memory_caches();
         }
         self.atlas.clear_preserving_revision();
-        self.has_draw_cache = false;
-        self.cached_sprites = Array::new().into_read_only();
-        self.cached_texts = Array::new().into_read_only();
-        self.cached_overlays = Array::new().into_read_only();
-        self.cached_options = Array::new().into_read_only();
+        self.reset_draw_cache();
+        self.scratch_sprites.shrink_to_fit();
+        self.scratch_pic_quads.shrink_to_fit();
+        self.scratch_text_entries.shrink_to_fit();
     }
 
     /// Enables or disables touch-mode input and UI adaptations.
@@ -892,14 +948,76 @@ impl WolfGame {
         game.mouse_buttons = mouse_buttons;
     }
 
+    /// Switches `frame()` between dictionary sprites and the flat packed sprite buffers.
+    ///
+    /// When enabled, `frame()` omits `"sprites"` and callers read [`Self::sprite_floats`]
+    /// and [`Self::sprite_ints`] instead.
+    #[func]
+    fn set_flat_sprites(&mut self, enabled: bool) {
+        if self.flat_sprites != enabled {
+            self.flat_sprites = enabled;
+            self.has_draw_cache = false;
+            if enabled {
+                self.cached_sprites = Array::new().into_read_only();
+            }
+        }
+    }
+
+    /// Cached flat sprite float payload (`SPRITE_FLOAT_STRIDE` floats per sprite, z-sorted).
+    #[func]
+    fn sprite_floats(&self) -> PackedFloat32Array {
+        self.cached_sprite_floats.clone()
+    }
+
+    /// Cached flat sprite integer payload (`SPRITE_INT_STRIDE` ints per sprite, z-sorted).
+    #[func]
+    fn sprite_ints(&self) -> PackedInt32Array {
+        self.cached_sprite_ints.clone()
+    }
+
+    /// Materializes cached flat sprite buffers into dictionaries for debug/test callers.
+    #[func]
+    fn sprite_dicts(&self) -> Array<VarDictionary> {
+        let mut out: Array<VarDictionary> = Array::new();
+        let floats = self.cached_sprite_floats.as_slice();
+        let ints = self.cached_sprite_ints.as_slice();
+        let count = (floats.len() / SPRITE_FLOAT_STRIDE).min(ints.len() / SPRITE_INT_STRIDE);
+        for index in 0..count {
+            let f = index * SPRITE_FLOAT_STRIDE;
+            let i = index * SPRITE_INT_STRIDE;
+            let mut dict = VarDictionary::new();
+            dict.set("number", i64::from(ints[i + 3]));
+            dict.set("z", i64::from(ints[i + 2]));
+            dict.set("blend", i64::from(ints[i + 1]));
+            dict.set("page", i64::from(ints[i]));
+            dict.set(
+                "rect",
+                rect2([floats[f], floats[f + 1], floats[f + 2], floats[f + 3]]),
+            );
+            dict.set(
+                "src",
+                rect2([floats[f + 4], floats[f + 5], floats[f + 6], floats[f + 7]]),
+            );
+            dict.set("alpha", floats[f + 11]);
+            dict.set(
+                "tint",
+                tint_colour([floats[f + 8], floats[f + 9], floats[f + 10]]),
+            );
+            out.push(&dict);
+        }
+        out
+    }
+
     /// Advances the VM by one 1/60 s frame and returns this frame's draw packet.
     ///
     /// The returned dictionary contains:
-    /// * `sprites`: dynamic picture quads (`{page, rect, src, alpha, tint, blend, number, z}`);
-    /// * `texts`: array of `{text, rect, alpha, font_px, colour, outline, weight}`;
+    /// * `sprites`: z-sorted dynamic picture quads (`{page, rect, src, alpha, tint, blend, number, z}`),
+    ///   omitted when flat sprite mode is enabled via [`Self::set_flat_sprites`];
+    /// * `sprite_count`, `has_blend_sprites`, `has_runtime_cursor`, `sprites_sorted`, `texts_sorted`;
+    /// * `texts`: z-sorted array of `{text, rect, alpha, font_px, colour, outline, weight}`;
     /// * `overlays`: array of `{kind: "colour"|"frozen", color: Color, alpha: float}`;
     /// * `sounds`: array of `{channel, action, file, volume, frames}`;
-    /// * `draw_revision` and `draw_unchanged` (true when cached read-only arrays were reused);
+    /// * `draw_revision` and `draw_unchanged` (true when cached read-only buffers were reused);
     /// * `freeze`: true when the scene should snapshot the previous frame;
     /// * `pictures`, `idle`, and a read-only `diagnostics` array.
     #[func]
@@ -913,10 +1031,20 @@ impl WolfGame {
             draw_revision,
             last_draw_sig,
             has_draw_cache,
+            flat_sprites,
             cached_sprites,
+            cached_sprite_floats,
+            cached_sprite_ints,
+            cached_sprite_count,
+            cached_has_blend_sprites,
+            cached_has_runtime_cursor,
             cached_texts,
             cached_overlays,
             cached_options,
+            empty_sounds,
+            scratch_sprites,
+            scratch_pic_quads,
+            scratch_text_entries,
             ..
         } = self;
         let Some(game) = game.as_mut() else {
@@ -933,18 +1061,20 @@ impl WolfGame {
         let (choice_x, choice_y) = game.choice_anchor();
         let ap = game.hud_action_points();
 
-        let mut sprites: Vec<(PagedSpriteQuad, i64)> = Vec::new();
+        scratch_sprites.clear();
         if let Some(scenery) = game.scenery_quad_paged(atlas) {
             let z = sprite_z(scenery.quad.number);
-            sprites.push((scenery, z));
+            scratch_sprites.push((scenery, z));
         }
-        for entry in game.picture_quads_paged(atlas) {
+        scratch_pic_quads.clear();
+        game.picture_quads_paged_into(atlas, scratch_pic_quads);
+        for entry in scratch_pic_quads.drain(..) {
             let z = sprite_z(entry.quad.number);
-            sprites.push((entry, z));
+            scratch_sprites.push((entry, z));
         }
 
         // The engine paints the choice panel and the pause cursor itself; they are not
-        // picture slots and `picture_quads_paged` cannot reproduce them.
+        // picture slots and `picture_quads_paged_into` cannot reproduce them.
         let choice_data = game.choices.as_ref().map(|_| {
             (
                 game.choice_cursor(),
@@ -971,7 +1101,7 @@ impl WolfGame {
             ) {
                 for entry in panel {
                     // The engine's own menu chrome sits above every picture slot.
-                    sprites.push((entry, UI_Z));
+                    scratch_sprites.push((entry, UI_Z));
                 }
                 choice_texts = rows;
             }
@@ -1007,9 +1137,11 @@ impl WolfGame {
                 dst,
                 1.0,
             ) {
-                sprites.push((entry, UI_Z));
+                scratch_sprites.push((entry, UI_Z));
             }
         }
+
+        scratch_sprites.sort_by_key(|(_, z)| *z);
 
         let game_texts = game.text_quads();
         let overlays_raw = game.screen_overlays();
@@ -1025,7 +1157,7 @@ impl WolfGame {
             save_ui_active,
             choice_cursor,
             ap,
-            &sprites,
+            scratch_sprites.as_slice(),
             &game_texts,
             &choice_texts,
             message_layout.as_ref().map(|layout| layout.runs.as_slice()),
@@ -1035,30 +1167,60 @@ impl WolfGame {
 
         let draw_unchanged = *has_draw_cache && sig == *last_draw_sig;
         if !draw_unchanged {
-            let mut sprites_arr: Array<VarDictionary> = Array::new();
-            for (entry, z) in &sprites {
-                let mut sprite = sprite_dict_paged(entry);
-                if *z != sprite_z(entry.quad.number) {
-                    sprite.set("z", *z);
+            let count = scratch_sprites.len();
+            cached_sprite_floats.resize(count * SPRITE_FLOAT_STRIDE);
+            cached_sprite_ints.resize(count * SPRITE_INT_STRIDE);
+            let summary = if count > 0 {
+                pack_flat_sprites_into(
+                    scratch_sprites.as_slice(),
+                    cached_sprite_floats.as_mut_slice(),
+                    cached_sprite_ints.as_mut_slice(),
+                )
+            } else {
+                FlatSpriteSummary::default()
+            };
+            *cached_sprite_count = summary.count as i64;
+            *cached_has_blend_sprites = summary.has_blend_sprites;
+            *cached_has_runtime_cursor = summary.has_runtime_cursor;
+
+            if !*flat_sprites {
+                let mut sprites_arr: Array<VarDictionary> = Array::new();
+                for (entry, z) in scratch_sprites.iter() {
+                    let mut sprite = sprite_dict_paged(entry);
+                    if *z != sprite_z(entry.quad.number) {
+                        sprite.set("z", *z);
+                    }
+                    sprites_arr.push(&sprite);
                 }
-                sprites_arr.push(&sprite);
+                *cached_sprites = sprites_arr.into_read_only();
             }
 
+            let message_run_count = message_layout
+                .as_ref()
+                .map_or(0, |layout| layout.runs.len());
+            collect_sorted_text_entries(
+                &game_texts,
+                choice_texts.len(),
+                message_run_count,
+                scratch_text_entries,
+            );
             let mut texts_arr: Array<VarDictionary> = Array::new();
-            for text in &game_texts {
-                let text = text_dict(text);
+            for &(_, source) in scratch_text_entries.iter() {
+                let text = match source {
+                    TextEntrySource::Game(index) => text_dict(&game_texts[index]),
+                    TextEntrySource::Choice(index) => {
+                        let mut text = text_dict(&choice_texts[index]);
+                        text.set("z", UI_Z);
+                        text
+                    }
+                    TextEntrySource::Message(index) => {
+                        let layout = message_layout
+                            .as_ref()
+                            .expect("message text entry implies message_layout");
+                        message_run_dict(&layout.runs[index])
+                    }
+                };
                 texts_arr.push(&text);
-            }
-            for text in &choice_texts {
-                let mut text = text_dict(text);
-                text.set("z", UI_Z);
-                texts_arr.push(&text);
-            }
-            if let Some(layout) = &message_layout {
-                for run in &layout.runs {
-                    let text = message_run_dict(run);
-                    texts_arr.push(&text);
-                }
             }
 
             let mut overlays_arr: Array<VarDictionary> = Array::new();
@@ -1086,38 +1248,12 @@ impl WolfGame {
                 }
             }
 
-            *cached_sprites = sprites_arr.into_read_only();
             *cached_texts = texts_arr.into_read_only();
             *cached_overlays = overlays_arr.into_read_only();
             *cached_options = options_arr.into_read_only();
             *draw_revision = draw_revision.wrapping_add(1).max(1);
             *last_draw_sig = sig;
             *has_draw_cache = true;
-        }
-
-        let mut sounds: Array<VarDictionary> = Array::new();
-        for cmd in &game.sounds {
-            let mut dict = VarDictionary::new();
-            dict.set(
-                "channel",
-                match cmd.channel {
-                    SoundChannel::Bgm => "bgm",
-                    SoundChannel::Bgs => "bgs",
-                    SoundChannel::Se => "se",
-                },
-            );
-            dict.set(
-                "action",
-                match cmd.action {
-                    SoundAction::Play => "play",
-                    SoundAction::Stop => "stop",
-                },
-            );
-            dict.set("file", cmd.file.clone());
-            dict.set("volume", cmd.volume as i64);
-            dict.set("pitch", cmd.pitch as i64);
-            dict.set("frames", cmd.frames as i64);
-            sounds.push(&dict);
         }
 
         // Diagnostics only grow during a session: entries are never removed and
@@ -1135,12 +1271,47 @@ impl WolfGame {
             *diagnostics_cache = cache.into_read_only();
         }
 
-        packet.set("sprites", &*cached_sprites);
+        if !*flat_sprites {
+            packet.set("sprites", &*cached_sprites);
+        }
+        packet.set("sprite_count", *cached_sprite_count);
+        packet.set("has_blend_sprites", *cached_has_blend_sprites);
+        packet.set("has_runtime_cursor", *cached_has_runtime_cursor);
+        packet.set("sprites_sorted", true);
+        packet.set("texts_sorted", true);
         packet.set("texts", &*cached_texts);
         packet.set("overlays", &*cached_overlays);
         packet.set("draw_unchanged", draw_unchanged);
         packet.set("draw_revision", *draw_revision as i64);
-        packet.set("sounds", &sounds);
+        if game.sounds.is_empty() {
+            packet.set("sounds", &*empty_sounds);
+        } else {
+            let mut sounds: Array<VarDictionary> = Array::new();
+            for cmd in &game.sounds {
+                let mut dict = VarDictionary::new();
+                dict.set(
+                    "channel",
+                    match cmd.channel {
+                        SoundChannel::Bgm => "bgm",
+                        SoundChannel::Bgs => "bgs",
+                        SoundChannel::Se => "se",
+                    },
+                );
+                dict.set(
+                    "action",
+                    match cmd.action {
+                        SoundAction::Play => "play",
+                        SoundAction::Stop => "stop",
+                    },
+                );
+                dict.set("file", cmd.file.clone());
+                dict.set("volume", cmd.volume as i64);
+                dict.set("pitch", cmd.pitch as i64);
+                dict.set("frames", cmd.frames as i64);
+                sounds.push(&dict);
+            }
+            packet.set("sounds", &sounds);
+        }
         packet.set("bgm_volume", game.bgm_volume() as i64);
         packet.set("se_volume", game.se_volume() as i64);
         packet.set("freeze", freeze);
@@ -1223,25 +1394,52 @@ impl WolfGame {
     }
 
     /// Raw RGBA8 pixels cropped to [`WolfGame::atlas_page_size`] for one page.
+    ///
+    /// Reuses an internal `PackedByteArray` scratch buffer; Godot's copy-on-write
+    /// storage avoids heap reallocation once the caller drops the prior reference.
     #[func]
-    fn atlas_page_pixels(&self, page: i64) -> PackedByteArray {
-        let mut bytes = PackedByteArray::new();
+    fn atlas_page_pixels(&mut self, page: i64) -> PackedByteArray {
         let Ok(index) = usize::try_from(page) else {
-            return bytes;
+            return PackedByteArray::new();
         };
         let [width, height] = self.atlas.page_content_size(index);
         if width == 0 || height == 0 {
-            return bytes;
+            return PackedByteArray::new();
         }
-        let needed = width as usize * height as usize * 4;
-        bytes.resize(needed);
-        if !self
-            .atlas
-            .copy_page_content_pixels(index, [width, height], bytes.as_mut_slice())
-        {
-            bytes.resize(0);
+        let Some(needed) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return PackedByteArray::new();
+        };
+        self.atlas_scratch.resize(needed);
+        if !self.atlas.copy_page_content_pixels(
+            index,
+            [width, height],
+            self.atlas_scratch.as_mut_slice(),
+        ) {
+            self.atlas_scratch.resize(0);
+            return PackedByteArray::new();
         }
-        bytes
+        self.atlas_scratch.clone()
+    }
+
+    /// True when `page` is a dedicated oversized atlas page rather than a shared shelf page.
+    #[func]
+    fn atlas_page_is_oversized(&self, page: i64) -> bool {
+        usize::try_from(page)
+            .ok()
+            .is_some_and(|index| self.atlas.page_is_oversized(index))
+    }
+
+    /// Acknowledges that `page` at `revision` is resident on the GPU so CPU backing pixels
+    /// can be released when safe.
+    #[func]
+    fn ack_atlas_page_uploaded(&mut self, page: i64, revision: i64) -> bool {
+        let (Ok(index), Ok(rev)) = (usize::try_from(page), u64::try_from(revision)) else {
+            return false;
+        };
+        self.atlas.ack_page_uploaded(index, rev)
     }
 
     /// Decoded RGBA bytes currently retained by the asset cache.
@@ -1266,7 +1464,7 @@ impl WolfGame {
 
     /// Raw RGBA8 pixels of atlas page 0 (legacy single-page helper).
     #[func]
-    fn atlas_pixels(&self) -> PackedByteArray {
+    fn atlas_pixels(&mut self) -> PackedByteArray {
         self.atlas_page_pixels(0)
     }
 
@@ -1290,11 +1488,17 @@ impl WolfGame {
     /// can upload the atlas once while still showing its loading state.
     #[func]
     fn prewarm_draw(&mut self) {
-        let Self { game, atlas, .. } = self;
+        let Self {
+            game,
+            atlas,
+            scratch_pic_quads,
+            ..
+        } = self;
         let Some(game) = game.as_mut() else {
             return;
         };
-        let _ = game.picture_quads_paged(atlas);
+        scratch_pic_quads.clear();
+        game.picture_quads_paged_into(atlas, scratch_pic_quads);
         let _ = game.text_quads();
     }
 
@@ -1353,7 +1557,7 @@ impl WolfGame {
                 }
                 match game.resume_loaded_map_with_fallback() {
                     Ok(map) => {
-                        self.has_draw_cache = false;
+                        self.reset_draw_cache();
                         godot_print!("wolf-gdext: loaded save, map {map}");
                         true
                     }
@@ -1939,6 +2143,75 @@ mod windows_titlebar_icon {
     }
 }
 
+fn pack_flat_sprites_into(
+    sprites: &[(PagedSpriteQuad, i64)],
+    floats: &mut [f32],
+    ints: &mut [i32],
+) -> FlatSpriteSummary {
+    debug_assert_eq!(floats.len(), sprites.len() * SPRITE_FLOAT_STRIDE);
+    debug_assert_eq!(ints.len(), sprites.len() * SPRITE_INT_STRIDE);
+
+    let mut has_blend_sprites = false;
+    let mut has_runtime_cursor = false;
+
+    for (index, &(entry, z)) in sprites.iter().enumerate() {
+        let quad = entry.quad;
+        let aw = entry.page_size[0] as f32;
+        let ah = entry.page_size[1] as f32;
+        let f = index * SPRITE_FLOAT_STRIDE;
+        floats[f] = quad.rect[0];
+        floats[f + 1] = quad.rect[1];
+        floats[f + 2] = quad.rect[2];
+        floats[f + 3] = quad.rect[3];
+        floats[f + 4] = quad.uv[0] * aw;
+        floats[f + 5] = quad.uv[1] * ah;
+        floats[f + 6] = (quad.uv[2] - quad.uv[0]) * aw;
+        floats[f + 7] = (quad.uv[3] - quad.uv[1]) * ah;
+        floats[f + 8] = quad.tint[0];
+        floats[f + 9] = quad.tint[1];
+        floats[f + 10] = quad.tint[2];
+        floats[f + 11] = quad.alpha;
+
+        let i = index * SPRITE_INT_STRIDE;
+        ints[i] = entry.page as i32;
+        ints[i + 1] = quad.blend;
+        ints[i + 2] = i32::try_from(z).unwrap_or(i32::MAX);
+        ints[i + 3] = quad.number;
+
+        if quad.blend != 0 {
+            has_blend_sprites = true;
+        }
+        if matches!(quad.number, 2998 | 2999) && quad.alpha > 0.0 {
+            has_runtime_cursor = true;
+        }
+    }
+
+    FlatSpriteSummary {
+        count: sprites.len(),
+        has_blend_sprites,
+        has_runtime_cursor,
+    }
+}
+
+fn collect_sorted_text_entries(
+    game_texts: &[TextQuad],
+    choice_count: usize,
+    message_run_count: usize,
+    out: &mut Vec<(i64, TextEntrySource)>,
+) {
+    out.clear();
+    for (index, text) in game_texts.iter().enumerate() {
+        out.push((i64::from(text.number), TextEntrySource::Game(index)));
+    }
+    for index in 0..choice_count {
+        out.push((UI_Z, TextEntrySource::Choice(index)));
+    }
+    for index in 0..message_run_count {
+        out.push((UI_Z, TextEntrySource::Message(index)));
+    }
+    out.sort_by_key(|(z, _)| *z);
+}
+
 fn sprite_dict_paged(entry: &PagedSpriteQuad) -> VarDictionary {
     let mut dict = sprite_dict(&entry.quad, entry.page_size);
     dict.set("page", i64::from(entry.page));
@@ -2251,10 +2524,11 @@ fn install_font_metrics(game: &mut Game, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_cache_limit, hash_draw_state, replace_file_atomic_in_roots, sprite_z,
-        titlebar_icon_size_supported, DiagnosticsSnapshot, TitlebarIconCache,
-        ANDROID_FONT_METRIC_CANDIDATES, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES,
-        MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
+        asset_cache_limit, collect_sorted_text_entries, hash_draw_state, pack_flat_sprites_into,
+        replace_file_atomic_in_roots, sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot,
+        FlatSpriteSummary, TextEntrySource, TitlebarIconCache, ANDROID_FONT_METRIC_CANDIDATES,
+        MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES, MAX_TITLEBAR_ICON_DIMENSION,
+        SPRITE_FLOAT_STRIDE, SPRITE_INT_STRIDE, UI_Z,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2684,6 +2958,258 @@ mod tests {
                 &[overlay],
                 Some(&opts),
             )
+        );
+    }
+
+    #[test]
+    fn flat_sprite_packing_writes_sorted_stride_layout() {
+        let make_sprite = |page: u32,
+                           page_size: [u32; 2],
+                           number: i32,
+                           rect: [f32; 4],
+                           uv: [f32; 4],
+                           tint: [f32; 3],
+                           alpha: f32,
+                           blend: i32| PagedSpriteQuad {
+            page,
+            page_size,
+            quad: SpriteQuad {
+                number,
+                rect,
+                uv,
+                alpha,
+                tint,
+                blend,
+            },
+        };
+
+        let mut sprites = vec![
+            (
+                make_sprite(
+                    1,
+                    [2048, 1024],
+                    500,
+                    [10.0, 20.0, 300.0, 400.0],
+                    [0.25, 0.5, 0.75, 1.0],
+                    [0.5, 0.6, 0.7],
+                    0.75,
+                    0,
+                ),
+                sprite_z(500),
+            ),
+            (
+                make_sprite(
+                    0,
+                    [1024, 1024],
+                    100,
+                    [1.0, 2.0, 3.0, 4.0],
+                    [0.0, 0.0, 0.5, 0.25],
+                    [1.0, 1.0, 1.0],
+                    1.0,
+                    0,
+                ),
+                100,
+            ),
+            (
+                make_sprite(
+                    2,
+                    [1024, 512],
+                    101,
+                    [5.0, 6.0, 7.0, 8.0],
+                    [0.5, 0.25, 1.0, 0.75],
+                    [0.2, 0.3, 0.4],
+                    0.5,
+                    2,
+                ),
+                100,
+            ),
+            (
+                make_sprite(
+                    0,
+                    [1024, 1024],
+                    2999,
+                    [40.0, 50.0, 32.0, 32.0],
+                    [0.0, 0.0, 0.03125, 0.03125],
+                    [1.0, 1.0, 1.0],
+                    1.0,
+                    0,
+                ),
+                sprite_z(2999),
+            ),
+            (
+                make_sprite(
+                    0,
+                    [1024, 1024],
+                    77,
+                    [100.0, 120.0, 200.0, 60.0],
+                    [0.125, 0.25, 0.375, 0.5],
+                    [0.9, 0.8, 0.7],
+                    0.9,
+                    0,
+                ),
+                UI_Z,
+            ),
+        ];
+
+        sprites.sort_by_key(|(_, z)| *z);
+        let mut floats = vec![0.0_f32; sprites.len() * SPRITE_FLOAT_STRIDE];
+        let mut ints = vec![0_i32; sprites.len() * SPRITE_INT_STRIDE];
+        let summary = pack_flat_sprites_into(&sprites, &mut floats, &mut ints);
+
+        assert_eq!(
+            summary,
+            FlatSpriteSummary {
+                count: 5,
+                has_blend_sprites: true,
+                has_runtime_cursor: true,
+            }
+        );
+
+        // Stable z-order: z=100 (100 then 101), z=500, z=UI_Z (77), z=UI_Z+100 (2999).
+        let numbers: Vec<i32> = (0..5)
+            .map(|idx| ints[idx * SPRITE_INT_STRIDE + 3])
+            .collect();
+        assert_eq!(numbers, vec![100, 101, 500, 77, 2999]);
+
+        // Verify slot 1 (number=101, page=2, blend=2, z=100, page_size=[1024, 512]).
+        assert_eq!(
+            &ints[SPRITE_INT_STRIDE..2 * SPRITE_INT_STRIDE],
+            &[2, 2, 100, 101]
+        );
+        assert_eq!(
+            &floats[SPRITE_FLOAT_STRIDE..2 * SPRITE_FLOAT_STRIDE],
+            &[
+                5.0, 6.0, 7.0, 8.0, // dst rect
+                512.0, 128.0, 512.0, 256.0, // src rect in page pixels
+                0.2, 0.3, 0.4, 0.5, // tint + alpha
+            ]
+        );
+
+        // Verify slot 2 (number=500, page=1, blend=0, z=500, page_size=[2048, 1024]).
+        assert_eq!(
+            &ints[2 * SPRITE_INT_STRIDE..3 * SPRITE_INT_STRIDE],
+            &[1, 0, 500, 500]
+        );
+        assert_eq!(
+            &floats[2 * SPRITE_FLOAT_STRIDE..3 * SPRITE_FLOAT_STRIDE],
+            &[
+                10.0, 20.0, 300.0, 400.0, // dst rect
+                512.0, 512.0, 1024.0, 512.0, // src rect in page pixels
+                0.5, 0.6, 0.7, 0.75, // tint + alpha
+            ]
+        );
+
+        // Verify overridden UI_Z slot (number=77, z=UI_Z) and runtime cursor (number=2999).
+        assert_eq!(
+            &ints[3 * SPRITE_INT_STRIDE..4 * SPRITE_INT_STRIDE],
+            &[0, 0, UI_Z as i32, 77]
+        );
+        assert_eq!(
+            &ints[4 * SPRITE_INT_STRIDE..5 * SPRITE_INT_STRIDE],
+            &[0, 0, (UI_Z + 100) as i32, 2999]
+        );
+    }
+
+    #[test]
+    fn flat_sprite_packing_tracks_blend_and_cursor_flags() {
+        let sprite = |number: i32, alpha: f32, blend: i32| {
+            (
+                PagedSpriteQuad {
+                    page: 0,
+                    page_size: [1024, 1024],
+                    quad: SpriteQuad {
+                        number,
+                        rect: [0.0, 0.0, 16.0, 16.0],
+                        uv: [0.0, 0.0, 0.125, 0.125],
+                        alpha,
+                        tint: [1.0, 1.0, 1.0],
+                        blend,
+                    },
+                },
+                sprite_z(number),
+            )
+        };
+
+        let empty = pack_flat_sprites_into(&[], &mut [], &mut []);
+        assert_eq!(empty, FlatSpriteSummary::default());
+
+        let hidden_cursor = [sprite(10, 1.0, 0), sprite(2998, 0.0, 0)];
+        let mut floats = vec![0.0; 2 * SPRITE_FLOAT_STRIDE];
+        let mut ints = vec![0; 2 * SPRITE_INT_STRIDE];
+        let summary = pack_flat_sprites_into(&hidden_cursor, &mut floats, &mut ints);
+        assert_eq!(
+            summary,
+            FlatSpriteSummary {
+                count: 2,
+                has_blend_sprites: false,
+                has_runtime_cursor: false,
+            }
+        );
+
+        let visible_cursor = [sprite(2998, 0.25, 0)];
+        let summary = pack_flat_sprites_into(
+            &visible_cursor,
+            &mut floats[..SPRITE_FLOAT_STRIDE],
+            &mut ints[..SPRITE_INT_STRIDE],
+        );
+        assert_eq!(
+            summary,
+            FlatSpriteSummary {
+                count: 1,
+                has_blend_sprites: false,
+                has_runtime_cursor: true,
+            }
+        );
+
+        let blended = [sprite(42, 1.0, 3)];
+        let summary = pack_flat_sprites_into(
+            &blended,
+            &mut floats[..SPRITE_FLOAT_STRIDE],
+            &mut ints[..SPRITE_INT_STRIDE],
+        );
+        assert_eq!(
+            summary,
+            FlatSpriteSummary {
+                count: 1,
+                has_blend_sprites: true,
+                has_runtime_cursor: false,
+            }
+        );
+    }
+
+    #[test]
+    fn text_entries_sort_stably_across_layers() {
+        let make_text = |number: i32| TextQuad {
+            number,
+            text: format!("t{number}"),
+            rect: [0.0, 0.0, 10.0, 10.0],
+            alpha: 1.0,
+            font_px: 18.0,
+            colour: [255, 255, 255],
+            outline: false,
+            weight: 700,
+        };
+        let game_texts = [
+            make_text(12000),
+            make_text(200),
+            make_text(200),
+            make_text(UI_Z as i32),
+        ];
+        let mut sorted = Vec::new();
+        collect_sorted_text_entries(&game_texts, 2, 2, &mut sorted);
+
+        assert_eq!(
+            sorted,
+            vec![
+                (200, TextEntrySource::Game(1)),
+                (200, TextEntrySource::Game(2)),
+                (12000, TextEntrySource::Game(0)),
+                (UI_Z, TextEntrySource::Game(3)),
+                (UI_Z, TextEntrySource::Choice(0)),
+                (UI_Z, TextEntrySource::Choice(1)),
+                (UI_Z, TextEntrySource::Message(0)),
+                (UI_Z, TextEntrySource::Message(1)),
+            ]
         );
     }
 }

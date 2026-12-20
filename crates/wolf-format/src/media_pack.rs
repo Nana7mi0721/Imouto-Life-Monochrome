@@ -40,6 +40,11 @@ pub const DATA_ALIGNMENT: u64 = 16;
 /// Extensions probed when a requested name has none.
 pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 
+/// Stack buffer used for ASCII case-folding and extension probing.
+/// Leaves room for `.` plus the longest entry in [`PROBE_EXTENSIONS`].
+const STACK_PROBE_BUF: usize = 512;
+const STACK_PROBE_MAX_PATH: usize = 500;
+
 /// Fixed 32-byte seed for the deterministic XOR stream.
 ///
 /// This is obfuscation for a read-only media package, not authentication or
@@ -277,10 +282,10 @@ fn has_extension(path: &str) -> bool {
 
 /// Lenient lookup-name normalisation: the pack itself is strict, but callers
 /// may pass surrounding whitespace (the game's asset layer already trims it).
-fn lookup_name(name: &str) -> Option<String> {
+fn lookup_name(name: &str) -> Option<&str> {
     let name = name.trim();
     validate_path(name).ok()?;
-    Some(name.to_owned())
+    Some(name)
 }
 
 /// One file recorded in the pack index.
@@ -409,12 +414,14 @@ impl PackSource for File {
 /// A random-access reader for one `media.pak`.
 ///
 /// Opening reads only the header and the index. `read` locks the file, seeks to
-/// one entry, reads exactly that entry and verifies its CRC after decryption.
+/// one entry, reads exactly that entry and verifies its CRC on first read.
 pub struct MediaPack {
     path: PathBuf,
     source: Mutex<Box<dyn PackSource>>,
     entries: Vec<Entry>,
     by_lower_path: HashMap<String, usize>,
+    /// One bit per entry: set after its CRC-32 matches on this read-only pack.
+    verified_crc: Box<[AtomicU64]>,
 }
 
 impl fmt::Debug for MediaPack {
@@ -491,11 +498,15 @@ impl MediaPack {
         for (index, entry) in entries.iter().enumerate() {
             by_lower_path.insert(lower_path(&entry.path), index);
         }
+        let verified_crc = std::iter::repeat_with(|| AtomicU64::new(0))
+            .take(entries.len().div_ceil(64))
+            .collect();
         Ok(Self {
             path,
             source: Mutex::new(source),
             entries,
             by_lower_path,
+            verified_crc,
         })
     }
 
@@ -530,20 +541,53 @@ impl MediaPack {
         let Some(name) = lookup_name(name) else {
             return Ok(None);
         };
-        let Some(index) = self.find(&name) else {
+        let Some(index) = self.find(name) else {
             return Ok(None);
         };
         self.read_entry(index)
     }
 
     fn find(&self, name: &str) -> Option<usize> {
-        let lower = lower_path(name);
-        if let Some(&index) = self.by_lower_path.get(&lower) {
+        if name.is_ascii() && name.len() <= STACK_PROBE_MAX_PATH {
+            let mut buf = [0u8; STACK_PROBE_BUF];
+            let base_len = name.len();
+            for (dst, &src) in buf[..base_len].iter_mut().zip(name.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..base_len]) {
+                if let Some(&index) = self.by_lower_path.get(lower) {
+                    return Some(index);
+                }
+            }
+            if !has_extension(name) {
+                for extension in PROBE_EXTENSIONS {
+                    let ext_bytes = extension.as_bytes();
+                    let total_len = base_len + 1 + ext_bytes.len();
+                    if total_len > buf.len() {
+                        continue;
+                    }
+                    buf[base_len] = b'.';
+                    buf[base_len + 1..total_len].copy_from_slice(ext_bytes);
+                    if let Ok(probe) = std::str::from_utf8(&buf[..total_len]) {
+                        if let Some(&index) = self.by_lower_path.get(probe) {
+                            return Some(index);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        let mut probe = lower_path(name);
+        if let Some(&index) = self.by_lower_path.get(&probe) {
             return Some(index);
         }
         if !has_extension(name) {
+            let base_len = probe.len();
             for extension in PROBE_EXTENSIONS {
-                let probe = format!("{lower}.{extension}");
+                probe.truncate(base_len);
+                probe.push('.');
+                probe.push_str(extension);
                 if let Some(&index) = self.by_lower_path.get(&probe) {
                     return Some(index);
                 }
@@ -606,13 +650,18 @@ impl MediaPack {
                 entry.path, entry.size, entry.raw_size
             )));
         }
-        let actual = crc32(&bytes);
-        if actual != entry.crc {
-            return Err(MediaPackError::CrcMismatch {
-                path: entry.path.clone(),
-                expected: entry.crc,
-                actual,
-            });
+        let word = index / 64;
+        let mask = 1u64 << (index % 64);
+        if self.verified_crc[word].load(Ordering::Relaxed) & mask == 0 {
+            let actual = crc32(&bytes);
+            if actual != entry.crc {
+                return Err(MediaPackError::CrcMismatch {
+                    path: entry.path.clone(),
+                    expected: entry.crc,
+                    actual,
+                });
+            }
+            self.verified_crc[word].fetch_or(mask, Ordering::Relaxed);
         }
         Ok(Some(bytes))
     }
@@ -1072,8 +1121,19 @@ fn xor_bytes(bytes: &mut [u8], absolute_offset: u64) {
         let within = usize::try_from(absolute % STREAM_BLOCK).unwrap_or(0);
         let stream = stream_block(block);
         let take = (STREAM_BLOCK as usize - within).min(bytes.len() - done);
-        for index in 0..take {
-            bytes[done + index] ^= stream[within + index];
+        let mut dst_chunks = bytes[done..done + take].chunks_exact_mut(8);
+        let mut src_chunks = stream[within..within + take].chunks_exact(8);
+        for (dst, src) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+            let a = u64::from_ne_bytes(dst.try_into().expect("8-byte chunk"));
+            let b = u64::from_ne_bytes(src.try_into().expect("8-byte chunk"));
+            dst.copy_from_slice(&(a ^ b).to_ne_bytes());
+        }
+        for (dst, &src) in dst_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(src_chunks.remainder())
+        {
+            *dst ^= src;
         }
         done += take;
     }
@@ -1390,5 +1450,295 @@ mod tests {
         assert_eq!(leftover_temps, 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn xor_bytes_reference(bytes: &mut [u8], absolute_offset: u64) {
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let absolute = absolute_offset.wrapping_add(done as u64);
+            let block = absolute / STREAM_BLOCK;
+            let within = usize::try_from(absolute % STREAM_BLOCK).unwrap_or(0);
+            let stream = stream_block(block);
+            let take = (STREAM_BLOCK as usize - within).min(bytes.len() - done);
+            for index in 0..take {
+                bytes[done + index] ^= stream[within + index];
+            }
+            done += take;
+        }
+    }
+
+    #[test]
+    fn xor_bytes_matches_bytewise_reference_across_unaligned_offsets_and_lengths() {
+        let offsets = [
+            0u64,
+            1,
+            3,
+            7,
+            8,
+            9,
+            15,
+            16,
+            31,
+            32,
+            37,
+            56,
+            57,
+            63,
+            64,
+            65,
+            127,
+            128,
+            u64::MAX - 10,
+        ];
+        let lengths = [
+            0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 137, 257,
+        ];
+        for &offset in &offsets {
+            for &len in &lengths {
+                let original: Vec<u8> = (0..len)
+                    .map(|i| ((i.wrapping_mul(31) ^ (offset as usize)) & 0xFF) as u8)
+                    .collect();
+                let mut fast = original.clone();
+                let mut reference = original.clone();
+                xor_bytes(&mut fast, offset);
+                xor_bytes_reference(&mut reference, offset);
+                assert_eq!(fast, reference, "offset={offset} len={len}");
+                xor_bytes(&mut fast, offset);
+                assert_eq!(fast, original, "round-trip offset={offset} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn find_probes_stack_and_fallback_paths() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch/media-pack-find-probe");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+
+        let boundary_stem = format!("Picture/{}", "a".repeat(STACK_PROBE_MAX_PATH - 8));
+        assert_eq!(boundary_stem.len(), STACK_PROBE_MAX_PATH);
+        let boundary_path = format!("{boundary_stem}.jpeg");
+
+        let long_stem = format!("Picture/{}", "b".repeat(STACK_PROBE_MAX_PATH + 20));
+        let long_path = format!("{long_stem}.webp");
+
+        let items: Vec<(String, &[u8])> = vec![
+            ("Picture/Hero.png".into(), b"hero-png"),
+            ("Picture/Hero.jpg".into(), b"hero-jpg"),
+            ("Picture/Photo.jpg".into(), b"photo-jpg"),
+            ("Picture/Tile.bmp".into(), b"tile-bmp"),
+            ("Picture/Banner.jpeg".into(), b"banner-jpeg"),
+            ("Picture/Sprite.webp".into(), b"sprite-webp"),
+            (boundary_path.clone(), b"boundary-body"),
+            (long_path.clone(), b"long-body"),
+            ("Picture/テスト.png".into(), b"cjk-body"),
+            ("Picture/ÜBER.jpg".into(), b"unicode-case-body"),
+        ];
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        for (idx, (virtual_path, body)) in items.iter().enumerate() {
+            let src = root.join(format!("f_{idx}.bin"));
+            std::fs::write(&src, body).expect("write source");
+            writer.add_file(virtual_path, &src).expect("add");
+        }
+        let destination = root.join("probe.pak");
+        writer.write(&destination).expect("write pack");
+        let bytes = std::fs::read(&destination).expect("read pack bytes");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let pack = MediaPack::open_source(
+            "probe.pak",
+            Box::new(CursorSource(std::io::Cursor::new(bytes))),
+        )
+        .expect("open pack");
+
+        // Stack-buffer exact and case-insensitive matches.
+        assert_eq!(
+            pack.read("  PICTURE/HERO.PNG  ").expect("read").as_deref(),
+            Some(b"hero-png".as_slice())
+        );
+        assert_eq!(
+            pack.read("picture/hero.jpg").expect("read").as_deref(),
+            Some(b"hero-jpg".as_slice())
+        );
+
+        // Extensionless probing follows PROBE_EXTENSIONS priority order.
+        assert_eq!(
+            pack.read("PICTURE/HERO").expect("read").as_deref(),
+            Some(b"hero-png".as_slice())
+        );
+        assert_eq!(
+            pack.read("picture/photo").expect("read").as_deref(),
+            Some(b"photo-jpg".as_slice())
+        );
+        assert_eq!(
+            pack.read("Picture/Tile").expect("read").as_deref(),
+            Some(b"tile-bmp".as_slice())
+        );
+        assert_eq!(
+            pack.read("Picture/Banner").expect("read").as_deref(),
+            Some(b"banner-jpeg".as_slice())
+        );
+        assert_eq!(
+            pack.read("Picture/Sprite").expect("read").as_deref(),
+            Some(b"sprite-webp".as_slice())
+        );
+        assert_eq!(pack.read("Picture/Missing").expect("read"), None);
+        assert_eq!(pack.read("Picture/Missing.png").expect("read"), None);
+
+        // Exact stack boundary (500-byte stem + 5-byte ".jpeg" fits inside 512 bytes).
+        assert_eq!(
+            pack.read(&boundary_stem.to_ascii_uppercase())
+                .expect("read")
+                .as_deref(),
+            Some(b"boundary-body".as_slice())
+        );
+        assert_eq!(
+            pack.read(&boundary_path.to_ascii_uppercase())
+                .expect("read")
+                .as_deref(),
+            Some(b"boundary-body".as_slice())
+        );
+
+        // >500-byte ASCII path exercises the heap fallback path.
+        assert_eq!(
+            pack.read(&long_stem.to_ascii_uppercase())
+                .expect("read")
+                .as_deref(),
+            Some(b"long-body".as_slice())
+        );
+        assert_eq!(
+            pack.read(&long_path.to_ascii_uppercase())
+                .expect("read")
+                .as_deref(),
+            Some(b"long-body".as_slice())
+        );
+
+        // Non-ASCII paths exercise Unicode lowercase fallback.
+        assert_eq!(
+            pack.read("picture/テスト").expect("read").as_deref(),
+            Some(b"cjk-body".as_slice())
+        );
+        assert_eq!(
+            pack.read("PICTURE/テスト.PNG").expect("read").as_deref(),
+            Some(b"cjk-body".as_slice())
+        );
+        assert_eq!(
+            pack.read("picture/über").expect("read").as_deref(),
+            Some(b"unicode-case-body".as_slice())
+        );
+        assert_eq!(
+            pack.read("picture/über.jpg").expect("read").as_deref(),
+            Some(b"unicode-case-body".as_slice())
+        );
+    }
+
+    struct SharedSource(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl PackSource for SharedSource {
+        fn len(&mut self) -> std::io::Result<u64> {
+            Ok(self.0.lock().expect("lock").len() as u64)
+        }
+
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let guard = self.0.lock().expect("lock");
+            let start = usize::try_from(offset)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+            let end = start.checked_add(buf.len()).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "overflow")
+            })?;
+            let slice = guard
+                .get(start..end)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verified_crc_bitset_tracks_entries_across_words_and_skips_recheck() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch/media-pack-crc-bitset");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        // 70 entries span two 64-bit words in verified_crc.
+        for idx in 0..70usize {
+            let src = root.join(format!("entry_{idx:03}.bin"));
+            std::fs::write(&src, format!("payload-{idx:03}")).expect("write source");
+            writer
+                .add_file(format!("Picture/entry_{idx:03}.bin"), &src)
+                .expect("add");
+        }
+        let destination = root.join("crc.pak");
+        writer.write(&destination).expect("write pack");
+        let bytes = std::fs::read(&destination).expect("read pack bytes");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let backing = std::sync::Arc::new(Mutex::new(bytes));
+        let pack = MediaPack::open_source(
+            "crc.pak",
+            Box::new(SharedSource(std::sync::Arc::clone(&backing))),
+        )
+        .expect("open pack");
+        assert_eq!(pack.verified_crc.len(), 2);
+        assert_eq!(pack.verified_crc[0].load(Ordering::Relaxed), 0);
+        assert_eq!(pack.verified_crc[1].load(Ordering::Relaxed), 0);
+
+        // Corrupt entry 1 before its first read: CRC must fail and bit must stay clear.
+        let bad_offset = pack.entries[1].offset as usize;
+        backing.lock().expect("lock")[bad_offset] ^= 0xFF;
+        assert!(matches!(
+            pack.read("Picture/entry_001.bin"),
+            Err(MediaPackError::CrcMismatch { .. })
+        ));
+        assert_eq!(
+            pack.verified_crc[0].load(Ordering::Relaxed) & (1u64 << 1),
+            0
+        );
+        assert!(matches!(
+            pack.read("Picture/entry_001.bin"),
+            Err(MediaPackError::CrcMismatch { .. })
+        ));
+
+        // Verify entry 0 (word 0) and entry 65 (word 1, bit 1).
+        assert_eq!(
+            pack.read("Picture/entry_000.bin")
+                .expect("read 0")
+                .as_deref(),
+            Some(b"payload-000".as_slice())
+        );
+        assert_ne!(pack.verified_crc[0].load(Ordering::Relaxed) & 1u64, 0);
+        assert_eq!(
+            pack.read("Picture/entry_065.bin")
+                .expect("read 65")
+                .as_deref(),
+            Some(b"payload-065".as_slice())
+        );
+        assert_ne!(
+            pack.verified_crc[1].load(Ordering::Relaxed) & (1u64 << 1),
+            0
+        );
+
+        // Flip a byte in entry 65 after verification: cached bit skips CRC recomputation.
+        let cached_offset = pack.entries[65].offset as usize;
+        backing.lock().expect("lock")[cached_offset] ^= 0x01;
+        let second = pack
+            .read("Picture/entry_065.bin")
+            .expect("verified bit skips CRC recheck")
+            .expect("present");
+        assert_ne!(second, b"payload-065");
+
+        // Unverified entry 66 still checks CRC on its first read.
+        let unverified_offset = pack.entries[66].offset as usize;
+        backing.lock().expect("lock")[unverified_offset] ^= 0xFF;
+        assert!(matches!(
+            pack.read("Picture/entry_066.bin"),
+            Err(MediaPackError::CrcMismatch { .. })
+        ));
     }
 }

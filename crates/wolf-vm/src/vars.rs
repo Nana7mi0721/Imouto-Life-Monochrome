@@ -183,12 +183,16 @@ impl Variables {
         if index >= MAX_SLOTS {
             return;
         }
+        let value = clamp_string(value);
+        if self.get_str(index) == value {
+            return;
+        }
         if index >= self.strings.len() {
             self.strings.resize(index + 1, String::new());
         }
         let slot = &mut self.strings[index];
         slot.clear();
-        slot.push_str(clamp_string(value));
+        slot.push_str(value);
     }
 
     /// Read a system integer variable.
@@ -221,7 +225,17 @@ impl Variables {
         }
         let value = clamp_string(value);
         if value.is_empty() {
-            self.sys_strings.remove(&index);
+            if self.sys_strings.contains_key(&index) {
+                self.sys_strings.remove(&index);
+            }
+            return;
+        }
+        if let Some(existing) = self.sys_strings.get_mut(&index) {
+            if existing == value {
+                return;
+            }
+            existing.clear();
+            existing.push_str(value);
         } else {
             self.sys_strings.insert(index, value.to_owned());
         }
@@ -296,8 +310,12 @@ impl EventSelfVars {
     /// Write string slot `slot`; out-of-range slots are ignored.
     pub fn set_str(&mut self, slot: usize, value: &str) {
         if let Some(cell) = self.strings.get_mut(slot) {
+            let value = clamp_string(value);
+            if cell == value {
+                return;
+            }
             cell.clear();
-            cell.push_str(clamp_string(value));
+            cell.push_str(value);
         }
     }
 }
@@ -355,8 +373,12 @@ impl SelfVars {
     /// Write a self string variable.
     pub fn set_str(&mut self, index: usize, value: &str) {
         if let Some(slot) = self.strings.get_mut(index) {
+            let value = clamp_string(value);
+            if slot == value {
+                return;
+            }
             slot.clear();
-            slot.push_str(clamp_string(value));
+            slot.push_str(value);
         }
     }
 }
@@ -497,5 +519,66 @@ mod tests {
         assert_eq!(small, "aYbYc");
         let missing = replace_bounded("abc", "x", "y");
         assert_eq!(missing, "abc");
+    }
+
+    #[test]
+    fn set_sys_str_handles_empty_unchanged_changed_and_clamped() {
+        let mut v = Variables::new();
+        // Empty write to an absent slot stays absent.
+        v.set_sys_str(900_025, "");
+        assert!(v.sys_strings.is_empty());
+        assert_eq!(v.get_sys_str(900_025), "");
+
+        // Initial write inserts once; unchanged write returns early without reallocating.
+        v.set_sys_str(900_025, "hello");
+        assert_eq!(v.get_sys_str(900_025), "hello");
+        let ptr_before = v.get_sys_str(900_025).as_ptr();
+        v.set_sys_str(900_025, "hello");
+        assert_eq!(v.get_sys_str(900_025), "hello");
+        assert_eq!(v.get_sys_str(900_025).as_ptr(), ptr_before);
+
+        // Changed write updates the value.
+        v.set_sys_str(900_025, "world!");
+        assert_eq!(v.get_sys_str(900_025), "world!");
+
+        // Clamped write truncates on a char boundary and repeats are no-ops.
+        let long = "あ".repeat(MAX_STRING_BYTES / 3 + 5);
+        v.set_sys_str(900_025, &long);
+        let clamped_len = MAX_STRING_BYTES / 3 * 3;
+        assert_eq!(v.get_sys_str(900_025).len(), clamped_len);
+        let clamped_ptr = v.get_sys_str(900_025).as_ptr();
+        v.set_sys_str(900_025, &long);
+        assert_eq!(v.get_sys_str(900_025).as_ptr(), clamped_ptr);
+
+        // Clearing removes the entry from the sparse map.
+        v.set_sys_str(900_025, "");
+        assert!(v.sys_strings.is_empty());
+        assert_eq!(v.get_sys_str(900_025), "");
+
+        // Other string setters preserve empty/unchanged/changed semantics too.
+        v.set_str(10, "");
+        assert!(v.strings.is_empty());
+        v.set_str(2, "alpha");
+        let s_ptr = v.get_str(2).as_ptr();
+        v.set_str(2, "alpha");
+        assert_eq!(v.get_str(2).as_ptr(), s_ptr);
+        v.set_str(2, "beta");
+        assert_eq!(v.get_str(2), "beta");
+
+        let mut ev = EventSelfVars::new();
+        ev.set_str(0, "one");
+        let ev_ptr = ev.get_str(0).as_ptr();
+        ev.set_str(0, "one");
+        assert_eq!(ev.get_str(0).as_ptr(), ev_ptr);
+        ev.set_str(0, "two");
+        assert_eq!(ev.get_str(0), "two");
+
+        let mut sv = SelfVars::new();
+        sv.set_str(5, "first");
+        let sv_ptr = sv.get_str(5).as_ptr();
+        sv.set_str(5, "first");
+        assert_eq!(sv.get_str(5).as_ptr(), sv_ptr);
+        sv.set_str(5, "second");
+        assert_eq!(sv.get_str(5), "second");
     }
 }

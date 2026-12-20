@@ -1521,8 +1521,30 @@ impl Vm {
         }
     }
 
+    /// Resolve the active foreground event id for `124` (`0x3000`, field 18).
+    fn compute_foreground_event(instances: &[Instance]) -> Option<i32> {
+        instances
+            .iter()
+            .rev()
+            .find(|other| {
+                !other.is_parallel
+                    && (other.pc < other.program.len() || other.wait != WaitState::None)
+            })
+            .map(|other| {
+                let common = other.program.self_base == crate::program::COMMON_SELF_BASE;
+                if common {
+                    other.event as i32 + 500_000
+                } else {
+                    other.event as i32
+                }
+            })
+    }
+
     /// Run every runnable coroutine until the frame budget is gone.
     fn run_instances(&mut self, host: &mut dyn Host, budget: &mut usize, report: &mut StepReport) {
+        let mut foreground_event = Self::compute_foreground_event(&self.instances);
+        let mut hist: Vec<(usize, u64)> = Vec::new();
+        let mut cross_writes = Vec::new();
         let mut i = 0;
         while i < self.instances.len() {
             if !self.instances[i].is_runnable() {
@@ -1532,24 +1554,10 @@ impl Vm {
             if *budget == 0 {
                 return;
             }
-            let foreground_event = self
-                .instances
-                .iter()
-                .rev()
-                .find(|other| {
-                    !other.is_parallel
-                        && (other.pc < other.program.len() || other.wait != WaitState::None)
-                })
-                .map(|other| {
-                    let common = other.program.self_base == crate::program::COMMON_SELF_BASE;
-                    if common {
-                        other.event as i32 + 500_000
-                    } else {
-                        other.event as i32
-                    }
-                });
-            let mut hist: Vec<(usize, u64)> = Vec::new();
-            let mut cross_writes = Vec::new();
+            hist.clear();
+            cross_writes.clear();
+            let was_parallel = self.instances[i].is_parallel;
+            let prev_len = self.instances.len();
             let result = {
                 let inst = &mut self.instances[i];
                 execute(
@@ -1580,10 +1588,12 @@ impl Vm {
                 }
             }
             report.steps += result.steps;
+            let mut fg_dirty = !was_parallel;
             match result.signal {
                 Signal::Blocked | Signal::Continue => {}
                 Signal::Finished => {
                     report.finished += 1;
+                    fg_dirty = true;
                 }
                 Signal::Call {
                     target,
@@ -1592,6 +1602,7 @@ impl Vm {
                     return_to,
                 } => {
                     self.spawn_child(i, target, args, strings, return_to, host, report);
+                    fg_dirty = true;
                 }
                 Signal::CallByName {
                     name,
@@ -1601,6 +1612,7 @@ impl Vm {
                 } => match self.programs.id_by_name(&name) {
                     Some(target) => {
                         self.spawn_child(i, target, args, strings, return_to, host, report);
+                        fg_dirty = true;
                     }
                     None => {
                         host.log(
@@ -1628,7 +1640,11 @@ impl Vm {
                     report.notes.push(message);
                     // A data error must not wedge the instance forever.
                     self.instances[i].pc += 1;
+                    fg_dirty = true;
                 }
+            }
+            if fg_dirty || self.instances.len() != prev_len {
+                foreground_event = Self::compute_foreground_event(&self.instances);
             }
             i += 1;
         }
@@ -2137,6 +2153,21 @@ fn expand(raw: &str, inst: &Instance, vars: &Variables, host: &mut dyn Host) -> 
     text::expand(raw, &mut lookup)
 }
 
+/// Borrow-preserving escape expansion for call sites that only read `&str`.
+fn expand_cow<'a>(
+    raw: &'a str,
+    inst: &Instance,
+    vars: &Variables,
+    host: &mut dyn Host,
+) -> std::borrow::Cow<'a, str> {
+    let mut lookup = Lookup {
+        inst,
+        vars,
+        host: Some(host),
+    };
+    text::expand_cow(raw, &mut lookup)
+}
+
 /// Expand one opcode 102 option label.
 ///
 /// A bare `\cself[n]` option is an optional action whose label lives in a string
@@ -2443,13 +2474,13 @@ fn execute(
                 continue;
             }
             Control::LabelJump => {
-                let name = expand(
+                let name = expand_cow(
                     cmd.strings.first().map_or("", String::as_str),
                     inst,
                     vars,
                     host,
                 );
-                match program.labels.get(&name) {
+                match program.labels.get(name.as_ref()) {
                     Some(target) => {
                         sync_loops_for_jump(&program, inst, *target);
                         inst.pc = *target;
@@ -2462,8 +2493,9 @@ fn execute(
                         // killed the whole coroutine. Expand the candidates only on a
                         // miss, so the normal path pays nothing.
                         let dynamic = program.label_defs.iter().find_map(|(label, target)| {
-                            (label.contains('\\') && expand(label, inst, vars, host) == name)
-                                .then_some(*target)
+                            (label.contains('\\')
+                                && expand_cow(label, inst, vars, host).as_ref() == name.as_ref())
+                            .then_some(*target)
                         });
                         if let Some(target) = dynamic {
                             sync_loops_for_jump(&program, inst, target);
@@ -2499,7 +2531,7 @@ fn execute(
             }
             101 => {
                 let raw = cmd.strings.first().map_or("", String::as_str);
-                let expanded = expand(raw, inst, vars, host);
+                let expanded = expand_cow(raw, inst, vars, host);
                 let (face, text) = split_face(&expanded);
                 // `@n` is the per-message face override; the message-window coroutine
                 // (common event 63) reads Sys0 to pick the face picture, so publish it
@@ -2563,7 +2595,7 @@ fn execute(
                 None
             }
             106 => {
-                let text = expand(
+                let text = expand_cow(
                     cmd.strings.first().map_or("", String::as_str),
                     inst,
                     vars,
@@ -2729,10 +2761,14 @@ fn execute(
                 let source = arg(cmd, 2);
                 let operation = mode & 0xFF00;
                 let source_kind = mode & 0x0F;
-                let mut literal = |cmd: &Command| {
-                    cmd.strings
-                        .first()
-                        .map_or(String::new(), |raw| expand(raw, inst, vars, host))
+                let literal = |inst: &Instance,
+                               vars: &Variables,
+                               host: &mut dyn Host|
+                 -> std::borrow::Cow<'_, str> {
+                    match cmd.strings.first() {
+                        Some(raw) => expand_cow(raw, inst, vars, host),
+                        None => std::borrow::Cow::Borrowed(""),
+                    }
                 };
                 // A non-literal right-hand side resolves to one string-variable
                 // address. Kind 2 is the manual's "read the position from a
@@ -2750,9 +2786,14 @@ fn execute(
                     _ => None,
                 };
                 // Reads the right-hand operand for the operations that take one.
-                let mut read_source = || match string_source {
-                    Some(address) => eval_str(address, inst, vars),
-                    None => literal(cmd),
+                let read_source = |inst: &Instance,
+                                   vars: &Variables,
+                                   host: &mut dyn Host|
+                 -> std::borrow::Cow<'_, str> {
+                    match string_source {
+                        Some(address) => std::borrow::Cow::Owned(eval_str(address, inst, vars)),
+                        None => literal(inst, vars, host),
+                    }
                 };
                 // Writes the shortened text back into the source variable, which is
                 // what makes the "cut" half of an operation work. A literal or
@@ -2769,12 +2810,12 @@ fn execute(
                 match operation {
                     // Assignment: `=`, `= string var`, `= number`.
                     0x0000 => {
-                        let value = read_source();
+                        let value = read_source(inst, vars, host);
                         store_str(inst, vars, target, &value, cross_writes);
                     }
                     // Append (`+=`): the existing destination is kept.
                     0x0100 => {
-                        let value = read_source();
+                        let value = read_source(inst, vars, host);
                         let current = eval_str(target, inst, vars);
                         let combined = append_bounded(&current, &value);
                         store_str(inst, vars, target, &combined, cross_writes);
@@ -2782,14 +2823,14 @@ fn execute(
                     // `上1行切り取り`: move the first line to the destination and
                     // remove it (plus its newline) from the source.
                     0x0200 => {
-                        let text = read_source();
+                        let text = read_source(inst, vars, host);
                         let (line, rest) = split_first_line(&text);
                         store_str(inst, vars, target, line, cross_writes);
                         write_back(inst, vars, rest, cross_writes);
                     }
                     // `上1行コピー`: same split, source untouched.
                     0x0300 => {
-                        let text = read_source();
+                        let text = read_source(inst, vars, host);
                         let (line, _) = split_first_line(&text);
                         store_str(inst, vars, target, line, cross_writes);
                     }
@@ -2798,7 +2839,7 @@ fn execute(
                     // manual is explicit that the source loses that character; the
                     // typewriter in CE212 cuts the next glyph into self9 this way.
                     0x0400 => {
-                        let text = read_source();
+                        let text = read_source(inst, vars, host);
                         let count = first_unit_len(&text);
                         let (cut, rest) = text.split_at(count);
                         store_str(inst, vars, target, cut, cross_writes);
@@ -2807,7 +2848,7 @@ fn execute(
                     // `に↓から最後1文字切り出し`: move the last character (or escape
                     // unit) into the destination and remove it from the source.
                     0x0500 => {
-                        let text = read_source();
+                        let text = read_source(inst, vars, host);
                         let at = last_unit_start(&text);
                         let (rest, cut) = text.split_at(at);
                         store_str(inst, vars, target, cut, cross_writes);
@@ -2815,10 +2856,10 @@ fn execute(
                     }
                     // `から↓の文字列を全消去`: delete every occurrence.
                     0x0800 => {
-                        let needle = literal(cmd);
+                        let needle = literal(inst, vars, host);
                         let mut text = eval_str(target, inst, vars);
                         if !needle.is_empty() {
-                            text = text.replace(&needle, "");
+                            text = text.replace(needle.as_ref(), "");
                         }
                         store_str(inst, vars, target, &text, cross_writes);
                     }
@@ -2827,11 +2868,15 @@ fn execute(
                         let from = cmd
                             .strings
                             .first()
-                            .map_or(String::new(), |raw| expand(raw, inst, vars, host));
+                            .map_or(std::borrow::Cow::Borrowed(""), |raw| {
+                                expand_cow(raw, inst, vars, host)
+                            });
                         let to = cmd
                             .strings
                             .get(1)
-                            .map_or(String::new(), |raw| expand(raw, inst, vars, host));
+                            .map_or(std::borrow::Cow::Borrowed(""), |raw| {
+                                expand_cow(raw, inst, vars, host)
+                            });
                         let text = eval_str(target, inst, vars);
                         let replaced = if from.is_empty() {
                             text
@@ -2843,9 +2888,9 @@ fn execute(
                     // `から指定文字まで切り出し`: keep the text before the first
                     // marker. The manual specifies `<<NotFound>>` for a miss.
                     0x0A00 => {
-                        let marker = literal(cmd);
+                        let marker = literal(inst, vars, host);
                         let text = eval_str(target, inst, vars);
-                        let value = match text.find(&marker) {
+                        let value = match text.find(marker.as_ref()) {
                             Some(at) if !marker.is_empty() => text[..at].to_owned(),
                             _ => "<<NotFound>>".to_owned(),
                         };
@@ -2853,9 +2898,9 @@ fn execute(
                     }
                     // `の指定文字以降を切り出し`: keep the text after the first marker.
                     0x0B00 => {
-                        let marker = literal(cmd);
+                        let marker = literal(inst, vars, host);
                         let text = eval_str(target, inst, vars);
-                        let value = match text.find(&marker) {
+                        let value = match text.find(marker.as_ref()) {
                             Some(at) if !marker.is_empty() => text[at + marker.len()..].to_owned(),
                             _ => "<<NotFound>>".to_owned(),
                         };
@@ -2864,7 +2909,7 @@ fn execute(
                     // Unknown operation: keep plain-assignment behaviour rather than
                     // silently blanking the destination.
                     _ => {
-                        let value = read_source();
+                        let value = read_source(inst, vars, host);
                         store_str(inst, vars, target, &value, cross_writes);
                     }
                 }
@@ -3110,7 +3155,7 @@ fn execute(
                                 (file, vol, p)
                             }
                             _ => {
-                                let raw = expand(
+                                let raw = expand_cow(
                                     cmd.strings.first().map_or("", String::as_str),
                                     inst,
                                     vars,
@@ -3770,13 +3815,15 @@ fn eval_string_condition(
         let lhs = eval_str(raw & 0x00FF_FFFF, inst, vars);
         let rhs = if rhs_variables {
             let right = arg(cmd, 2 + i * 2);
-            eval_str(right & 0x00FF_FFFF, inst, vars)
+            std::borrow::Cow::Owned(eval_str(right & 0x00FF_FFFF, inst, vars))
         } else {
             cmd.strings
                 .get(i)
-                .map_or(String::new(), |raw| expand(raw, inst, vars, host))
+                .map_or(std::borrow::Cow::Borrowed(""), |raw| {
+                    expand_cow(raw, inst, vars, host)
+                })
         };
-        let equal = lhs == rhs;
+        let equal = lhs == rhs.as_ref();
         // Mode 1 is WOLF's "異なる" (not equal); modes we have not identified keep
         // the equality test rather than inventing a comparison.
         let hit = if mode == 1 { !equal } else { equal };
@@ -3921,10 +3968,9 @@ fn decode_picture(
     };
     let number = eval_num(arg(cmd, 1), inst, vars);
     let raw = cmd.strings.first().map_or("", String::as_str);
-    let expanded = expand(raw, inst, vars, host);
     let (file, text) = match kind {
-        0 | 3 => (expanded, String::new()),
-        2 => (String::new(), expanded),
+        0 | 3 => (expand(raw, inst, vars, host), String::new()),
+        2 => (String::new(), expand(raw, inst, vars, host)),
         // Types 1 and 4 name a string VARIABLE, and the reference rides in the last integer
         // slot (decoded index 9), not in the command's string table: all 54 type-1 and all
         // 53 type-4 draws in this game carry zero string arguments. Common event 63 draws the
@@ -6621,5 +6667,84 @@ two"],
         // Force the counter onto a live id: the allocator must skip it.
         vm.next_id = 1;
         assert_eq!(vm.start_event(1), Some(2));
+    }
+
+    #[test]
+    fn cached_foreground_event_tracks_spawn_finish_and_parallel_readers() {
+        // Parallel observers run before and after a foreground caller and its child so
+        // the cached foreground_event must stay exact across spawn and finish.
+        let bg_before = event(
+            201,
+            "bg_before",
+            vec![
+                cmd(124, &[2_000_000, 0x3000, 18], &[]),
+                cmd(180, &[1], &[]),
+                cmd(124, &[2_000_010, 0x3000, 18], &[]),
+            ],
+        );
+        let fg_parent = event(
+            100,
+            "fg_parent",
+            vec![
+                cmd(210, &[500_101, 0], &[]),
+                cmd(124, &[2_000_003, 0x3000, 18], &[]),
+            ],
+        );
+        let fg_child = event(
+            101,
+            "fg_child",
+            vec![cmd(124, &[2_000_002, 0x3000, 18], &[])],
+        );
+        let bg_after = event(
+            202,
+            "bg_after",
+            vec![
+                cmd(124, &[2_000_001, 0x3000, 18], &[]),
+                cmd(180, &[1], &[]),
+                cmd(124, &[2_000_011, 0x3000, 18], &[]),
+            ],
+        );
+        let bg_last = event(
+            203,
+            "bg_last",
+            vec![
+                cmd(124, &[2_000_004, 0x3000, 18], &[]),
+                cmd(180, &[1], &[]),
+                cmd(124, &[2_000_014, 0x3000, 18], &[]),
+            ],
+        );
+
+        let mut vm = vm_with(vec![bg_before, fg_parent, fg_child, bg_after, bg_last]);
+        let mut host = Recorder::default();
+        let id_bg1 = vm.start_event(201).expect("bg_before");
+        let _id_fg = vm.start_event(100).expect("fg_parent");
+        let id_bg2 = vm.start_event(202).expect("bg_after");
+        let id_bg3 = vm.start_event(203).expect("bg_last");
+        vm.set_instance_parallel(id_bg1, true);
+        vm.set_instance_parallel(id_bg2, true);
+        vm.set_instance_parallel(id_bg3, true);
+
+        // Frame 1:
+        // - bg_before sees fg_parent (500_100)
+        // - fg_parent spawns fg_child (500_101) and waits on child
+        // - bg_after sees fg_child (500_101)
+        // - bg_last sees fg_child (500_101)
+        // - fg_child runs (pushed at end), sees itself (500_101), and finishes
+        vm.step_frame(&mut host);
+        assert_eq!(vm.vars.get(0), 500_100);
+        assert_eq!(vm.vars.get(1), 500_101);
+        assert_eq!(vm.vars.get(2), 500_101);
+        assert_eq!(vm.vars.get(4), 500_101);
+
+        // Frame 2:
+        // - fg_child was reaped at end of frame 1 and woke fg_parent
+        // - bg_before sees fg_parent (500_100)
+        // - fg_parent reads field 18 (500_100) and finishes
+        // - bg_after and bg_last now see no active foreground event, so they fall back to self
+        vm.step_frame(&mut host);
+        assert_eq!(vm.vars.get(10), 500_100);
+        assert_eq!(vm.vars.get(3), 500_100);
+        assert_eq!(vm.vars.get(11), 500_202);
+        assert_eq!(vm.vars.get(14), 500_203);
     }
 }

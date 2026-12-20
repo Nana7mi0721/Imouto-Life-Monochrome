@@ -350,10 +350,31 @@ aggressive_flags() {
 disable_3d=yes disable_physics_3d=yes disable_navigation_3d=yes
 disable_physics_2d=yes disable_navigation_2d=yes
 module_text_server_adv_enabled=no module_text_server_fb_enabled=yes
-module_openxr_enabled=no module_webxr_enabled=no
-module_mbedtls_enabled=no module_websocket_enabled=no module_webrtc_enabled=no module_enet_enabled=no module_multiplayer_enabled=no module_upnp_enabled=no
+module_openxr_enabled=no module_webxr_enabled=no module_mobile_vr_enabled=no
+module_mbedtls_enabled=no module_websocket_enabled=no module_webrtc_enabled=no module_enet_enabled=no module_multiplayer_enabled=no module_upnp_enabled=no module_jsonrpc_enabled=no
 module_svg_enabled=no module_theora_enabled=no module_noise_enabled=no module_csg_enabled=no module_gridmap_enabled=no module_gltf_enabled=no module_fbx_enabled=no module_meshoptimizer_enabled=no module_vhacd_enabled=no module_xatlas_unwrap_enabled=no
+module_raycast_enabled=no module_jolt_physics_enabled=no module_godot_physics_3d_enabled=no module_godot_physics_2d_enabled=no
+module_hdr_enabled=no module_tinyexr_enabled=no module_dds_enabled=no module_basis_universal_enabled=no module_ktx_enabled=no module_tga_enabled=no
+module_camera_enabled=no
 EOF
+}
+
+filter_supported_flags() {
+    local out="" flag mod
+    for flag in $1; do
+        case "$flag" in
+            module_*_enabled=*)
+                mod="${flag#module_}"
+                mod="${mod%_enabled=*}"
+                if [ -d "$SRC/modules" ] && [ ! -d "$SRC/modules/$mod" ]; then
+                    warn "skipping unsupported module flag for Godot $GODOT_VERSION: $flag"
+                    continue
+                fi
+                ;;
+        esac
+        out+=" $flag"
+    done
+    printf '%s' "${out# }"
 }
 
 windows_flags() {
@@ -371,7 +392,7 @@ android_flags() {
     cat <<'EOF'
 platform=android target=template_release arch=arm64 ndk_platform=android-24
 production=yes lto=thin vulkan=no d3d12=no metal=no accesskit=no sdl=no
-angle=no opengl3=yes swappy=no module_raycast_enabled=no silence_msvc=no
+angle=no opengl3=yes swappy=no silence_msvc=no
 EOF
     if [ "$AGGRESSIVE" -eq 1 ]; then
         aggressive_flags
@@ -392,6 +413,7 @@ build_windows() {
     local vcvars="$1"
     local flags
     flags="$(windows_flags | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    flags="$(filter_supported_flags "$flags")"
     make_windows_env "$vcvars"
     info "build trimmed Windows template"
     if [ "$FORCE" -eq 1 ]; then
@@ -411,6 +433,7 @@ build_android() {
     local sdk="$1" ndk="$2" jdk="$3" java_tmp="$4"
     local flags
     flags="$(android_flags | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    flags="$(filter_supported_flags "$flags")"
     [ -n "$VCVARS" ] || die "MSVC vcvars64.bat was not found"
     make_windows_env "$VCVARS"
     export ANDROID_HOME="$(to_win_path "$sdk")"
@@ -467,6 +490,7 @@ build_ios() {
 
     local flags jobs zip out
     flags="$(ios_flags | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    flags="$(filter_supported_flags "$flags")"
     jobs="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
     info "build trimmed iOS arm64 device template"
     if [ "$FORCE" -eq 1 ]; then

@@ -59,8 +59,8 @@ pub struct TileMap {
 ///
 /// The list depends only on the decoded map, the atlas layout and the autotile
 /// animation phase, all of which are stable between frames, so one slot covers the
-/// whole steady state. Every draw is a `clone` of [`Self::quads`]; the screen tint is
-/// never baked in here, it is applied by the caller after the clone.
+/// whole steady state. [`TileMap::quads_slice`] borrows [`Self::quads`] directly;
+/// the screen tint is never baked in here, it is applied by the caller.
 #[derive(Clone, Debug, Default)]
 struct TileQuadCache {
     /// True once [`Self::quads`] holds a build for the current key.
@@ -77,6 +77,10 @@ struct TileQuadCache {
     base: Option<AtlasRect>,
     /// Autotile atlas rects the cached UVs assume, one per slot.
     auto_rects: Vec<Option<AtlasRect>>,
+    /// Reusable scratch buffer for per-call autotile atlas lookups.
+    scratch_auto_rects: Vec<Option<AtlasRect>>,
+    /// Reusable scratch buffer for per-call autotile source sizes.
+    scratch_auto_sizes: Vec<[u32; 2]>,
     /// The cached quad list itself.
     quads: Vec<SpriteQuad>,
     /// Full builds since this map was created (diagnostics / tests).
@@ -139,7 +143,12 @@ impl TileMap {
             base_image: tileset.base_image.clone(),
             autotiles,
             used_autotile_slots: used,
-            cache: TileQuadCache::default(),
+            cache: TileQuadCache {
+                auto_rects: Vec::with_capacity(slots),
+                scratch_auto_rects: Vec::with_capacity(slots),
+                scratch_auto_sizes: Vec::with_capacity(slots),
+                ..TileQuadCache::default()
+            },
         }
     }
 
@@ -163,14 +172,9 @@ impl TileMap {
 
     /// Builds the quads for everything inside the camera window.
     ///
-    /// The list is cached. It only changes when the decoded map (a fresh [`TileMap`]),
-    /// the atlas layout, the camera, or the autotile animation phase changes, so a
-    /// static map pays for exactly one build and every later draw is a `clone`. The
-    /// caller applies the screen tint after the clone; the tint is never cached.
-    ///
-    /// camera is the logical pixel offset of the map origin, i.e. the map pixel shown
-    /// at the top-left of the screen. Cells outside the window are skipped, which is
-    /// what makes the 70x170 map affordable: only about 64x36 cells survive the cull.
+    /// Delegates to [`Self::quads_slice`] and clones the cached list for callers that
+    /// need an owned `Vec`. The caller applies any screen tint afterwards; the tint is
+    /// never cached.
     pub fn quads(
         &mut self,
         atlas: &mut Atlas,
@@ -179,75 +183,92 @@ impl TileMap {
         screen: [u32; 2],
         frame: u32,
     ) -> Vec<SpriteQuad> {
+        self.quads_slice(atlas, assets, camera, screen, frame)
+            .to_vec()
+    }
+
+    /// Borrows the cached quads for everything inside the camera window.
+    ///
+    /// The list is cached and rebuilt only when the decoded map (a fresh [`TileMap`]),
+    /// the atlas layout, the camera, the viewport, or the autotile animation phase
+    /// changes. Steady-state hits reuse internal scratch buffers with zero allocations
+    /// and zero clones. Screen tint is never baked in here.
+    ///
+    /// camera is the logical pixel offset of the map origin, i.e. the map pixel shown
+    /// at the top-left of the screen. Cells outside the window are skipped, which is
+    /// what makes the 70x170 map affordable: only about 64x36 cells survive the cull.
+    pub fn quads_slice(
+        &mut self,
+        atlas: &mut Atlas,
+        assets: &mut Assets,
+        camera: [i32; 2],
+        screen: [u32; 2],
+        frame: u32,
+    ) -> &[SpriteQuad] {
         // Pack (or look up) every layer image first. Both the UVs below and the autotile
         // frame counts need the art to already be in the atlas, so the cache is only
-        // built after this pass (docs/milestones/M4_PERF.md section 7, candidate 2).
+        // built after this pass.
         let base = atlas.add_asset(assets, &self.base_image);
         let base_size = atlas.source_size(&self.base_image).unwrap_or([0, 0]);
-        let auto_rects: Vec<Option<AtlasRect>> = self
-            .autotiles
-            .iter()
-            .map(|name| {
-                if name.is_empty() {
-                    None
-                } else {
-                    atlas.add_asset(assets, name)
-                }
-            })
-            .collect();
-        let auto_sizes: Vec<[u32; 2]> = self
-            .autotiles
-            .iter()
-            .map(|name| {
-                if name.is_empty() {
-                    [0, 0]
-                } else {
-                    atlas.source_size(name).unwrap_or([0, 0])
-                }
-            })
-            .collect();
+        self.cache.scratch_auto_rects.clear();
+        self.cache.scratch_auto_sizes.clear();
+        for name in &self.autotiles {
+            if name.is_empty() {
+                self.cache.scratch_auto_rects.push(None);
+                self.cache.scratch_auto_sizes.push([0, 0]);
+            } else {
+                self.cache
+                    .scratch_auto_rects
+                    .push(atlas.add_asset(assets, name));
+                self.cache
+                    .scratch_auto_sizes
+                    .push(atlas.source_size(name).unwrap_or([0, 0]));
+            }
+        }
 
         // The only frame-to-frame change is the autotile animation phase. The period is
         // the lcm of the frame counts of the slots the map actually uses, so a map with
         // no animated autotile has period 1 and never rebuilds after the first draw.
-        let period = self.animation_period(&auto_sizes);
+        let period = animation_period(&self.used_autotile_slots, &self.cache.scratch_auto_sizes);
         let phase = frame % period;
 
-        if self.cache.valid
+        let cache_hit = self.cache.valid
             && self.cache.phase == phase
             && self.cache.period == period
             && self.cache.camera == camera
             && self.cache.screen == screen
             && self.cache.base == base
-            && self.cache.auto_rects == auto_rects
-        {
+            && self.cache.auto_rects == self.cache.scratch_auto_rects;
+        if cache_hit {
             self.cache.hits += 1;
-            return self.cache.quads.clone();
+        } else {
+            build_quads_into(
+                self.width,
+                self.height,
+                &self.layers,
+                atlas,
+                camera,
+                screen,
+                frame,
+                base,
+                base_size,
+                &self.cache.scratch_auto_rects,
+                &self.cache.scratch_auto_sizes,
+                &mut self.cache.quads,
+            );
+            self.cache.valid = true;
+            self.cache.camera = camera;
+            self.cache.screen = screen;
+            self.cache.phase = phase;
+            self.cache.period = period;
+            self.cache.base = base;
+            std::mem::swap(
+                &mut self.cache.auto_rects,
+                &mut self.cache.scratch_auto_rects,
+            );
+            self.cache.builds += 1;
         }
-
-        let quads = self.build_quads(
-            atlas,
-            camera,
-            screen,
-            frame,
-            base,
-            base_size,
-            &auto_rects,
-            &auto_sizes,
-        );
-        self.cache = TileQuadCache {
-            valid: true,
-            camera,
-            screen,
-            phase,
-            period,
-            base,
-            auto_rects,
-            quads: quads.clone(),
-            builds: self.cache.builds + 1,
-            hits: self.cache.hits,
-        };
-        quads
+        &self.cache.quads
     }
 
     /// Animation phase for the cached quad build, or `None` before the first build.
@@ -260,102 +281,6 @@ impl TileMap {
         self.cache.valid.then(|| frame % self.cache.period.max(1))
     }
 
-    /// Autotile animation period: the lcm of the frame counts of the used slots.
-    ///
-    /// A slot with an absent/empty image counts as one frame, so a map that only uses
-    /// static autotiles (or none at all) gets period 1 and its cache never rebuilds.
-    fn animation_period(&self, sizes: &[[u32; 2]]) -> u32 {
-        let mut period = 1u32;
-        for &slot in &self.used_autotile_slots {
-            let Some([sheet_w, _]) = sizes.get(slot).copied() else {
-                continue;
-            };
-            let frames = (sheet_w / TILE_PX).max(1);
-            period = lcm(period, frames);
-        }
-        period.max(1)
-    }
-
-    /// Uncached quad build; only runs on a cache miss.
-    #[allow(clippy::too_many_arguments)]
-    fn build_quads(
-        &self,
-        atlas: &Atlas,
-        camera: [i32; 2],
-        screen: [u32; 2],
-        frame: u32,
-        base: Option<AtlasRect>,
-        base_size: [u32; 2],
-        autotile_rects: &[Option<AtlasRect>],
-        autotile_sizes: &[[u32; 2]],
-    ) -> Vec<SpriteQuad> {
-        let mut out = Vec::new();
-        let [atlas_w, atlas_h] = atlas.size();
-        let (cols, rows) = cull_range([self.width, self.height], camera, screen, TILE_PX);
-        for (layer_index, layer) in self.layers.iter().enumerate() {
-            let number = TILE_NUMBER + layer_index as i32;
-            for y in rows.clone() {
-                for x in cols.clone() {
-                    let Some(tile) = layer.get((y * self.width + x) as usize) else {
-                        continue;
-                    };
-                    let dst_x = x * TILE_PX as i32 - camera[0];
-                    let dst_y = y * TILE_PX as i32 - camera[1];
-                    match *tile {
-                        Tile::Empty => {}
-                        Tile::Base(index) => {
-                            let (Some(rect), [sheet_w, sheet_h]) = (base, base_size) else {
-                                continue;
-                            };
-                            let Some(src) = base_src(index, [sheet_w, sheet_h]) else {
-                                continue;
-                            };
-                            out.push(SpriteQuad {
-                                number,
-                                rect: [dst_x as f32, dst_y as f32, TILE_PX as f32, TILE_PX as f32],
-                                uv: rect.sub_uv(atlas_w, atlas_h, src),
-                                alpha: 1.0,
-                                tint: [1.0, 1.0, 1.0],
-                                blend: 0,
-                            });
-                        }
-                        Tile::Autotile { id, corners } => {
-                            let slot = (id as usize).saturating_sub(1);
-                            let (Some(rect), [sheet_w, _]) = (
-                                autotile_rects.get(slot).and_then(|value| *value),
-                                autotile_sizes.get(slot).copied().unwrap_or([0, 0]),
-                            ) else {
-                                continue;
-                            };
-                            for (quadrant, code) in corners.iter().enumerate() {
-                                let Some(src) = autotile_src(*code, quadrant, sheet_w, frame)
-                                else {
-                                    continue;
-                                };
-                                let qx = (quadrant % 2) as i32;
-                                let qy = (quadrant / 2) as i32;
-                                out.push(SpriteQuad {
-                                    number,
-                                    rect: [
-                                        dst_x as f32 + (qx * QUADRANT_PX as i32) as f32,
-                                        dst_y as f32 + (qy * QUADRANT_PX as i32) as f32,
-                                        QUADRANT_PX as f32,
-                                        QUADRANT_PX as f32,
-                                    ],
-                                    uv: rect.sub_uv(atlas_w, atlas_h, src),
-                                    alpha: 1.0,
-                                    tint: [1.0, 1.0, 1.0],
-                                    blend: 0,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     /// Snapshot of the quad cache counters (diagnostics and tests).
     #[must_use]
     pub fn cache_stats(&self) -> TileCacheStats {
@@ -365,6 +290,103 @@ impl TileMap {
             phase: self.cache.phase,
             period: self.cache.period,
             quads: self.cache.quads.len(),
+        }
+    }
+}
+
+/// Autotile animation period: the lcm of the frame counts of the used slots.
+///
+/// A slot with an absent/empty image counts as one frame, so a map that only uses
+/// static autotiles (or none at all) gets period 1 and its cache never rebuilds.
+fn animation_period(used_autotile_slots: &[usize], sizes: &[[u32; 2]]) -> u32 {
+    let mut period = 1u32;
+    for &slot in used_autotile_slots {
+        let Some([sheet_w, _]) = sizes.get(slot).copied() else {
+            continue;
+        };
+        let frames = (sheet_w / TILE_PX).max(1);
+        period = lcm(period, frames);
+    }
+    period.max(1)
+}
+
+/// Uncached quad build into `out`; only runs on a cache miss.
+#[allow(clippy::too_many_arguments)]
+fn build_quads_into(
+    width: i32,
+    height: i32,
+    layers: &[Vec<Tile>],
+    atlas: &Atlas,
+    camera: [i32; 2],
+    screen: [u32; 2],
+    frame: u32,
+    base: Option<AtlasRect>,
+    base_size: [u32; 2],
+    autotile_rects: &[Option<AtlasRect>],
+    autotile_sizes: &[[u32; 2]],
+    out: &mut Vec<SpriteQuad>,
+) {
+    out.clear();
+    let [atlas_w, atlas_h] = atlas.size();
+    let (cols, rows) = cull_range([width, height], camera, screen, TILE_PX);
+    for (layer_index, layer) in layers.iter().enumerate() {
+        let number = TILE_NUMBER + layer_index as i32;
+        for y in rows.clone() {
+            for x in cols.clone() {
+                let Some(tile) = layer.get((y * width + x) as usize) else {
+                    continue;
+                };
+                let dst_x = x * TILE_PX as i32 - camera[0];
+                let dst_y = y * TILE_PX as i32 - camera[1];
+                match *tile {
+                    Tile::Empty => {}
+                    Tile::Base(index) => {
+                        let (Some(rect), [sheet_w, sheet_h]) = (base, base_size) else {
+                            continue;
+                        };
+                        let Some(src) = base_src(index, [sheet_w, sheet_h]) else {
+                            continue;
+                        };
+                        out.push(SpriteQuad {
+                            number,
+                            rect: [dst_x as f32, dst_y as f32, TILE_PX as f32, TILE_PX as f32],
+                            uv: rect.sub_uv(atlas_w, atlas_h, src),
+                            alpha: 1.0,
+                            tint: [1.0, 1.0, 1.0],
+                            blend: 0,
+                        });
+                    }
+                    Tile::Autotile { id, corners } => {
+                        let slot = (id as usize).saturating_sub(1);
+                        let (Some(rect), [sheet_w, _]) = (
+                            autotile_rects.get(slot).and_then(|value| *value),
+                            autotile_sizes.get(slot).copied().unwrap_or([0, 0]),
+                        ) else {
+                            continue;
+                        };
+                        for (quadrant, code) in corners.iter().enumerate() {
+                            let Some(src) = autotile_src(*code, quadrant, sheet_w, frame) else {
+                                continue;
+                            };
+                            let qx = (quadrant % 2) as i32;
+                            let qy = (quadrant / 2) as i32;
+                            out.push(SpriteQuad {
+                                number,
+                                rect: [
+                                    dst_x as f32 + (qx * QUADRANT_PX as i32) as f32,
+                                    dst_y as f32 + (qy * QUADRANT_PX as i32) as f32,
+                                    QUADRANT_PX as f32,
+                                    QUADRANT_PX as f32,
+                                ],
+                                uv: rect.sub_uv(atlas_w, atlas_h, src),
+                                alpha: 1.0,
+                                tint: [1.0, 1.0, 1.0],
+                                blend: 0,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -355,6 +355,12 @@ pub fn fingerprint(raw: &str, ctx: &Ctx<'_>) -> u64 {
     let mut hasher = DefaultHasher::new();
     ctx.default_font_px.to_bits().hash(&mut hasher);
     ctx.base_font_px.to_bits().hash(&mut hasher);
+    if !raw.as_bytes().contains(&b'\\') || is_static_no_color(raw) {
+        // Without any `Var`, `Code`, or `Color` token, hashing `raw` directly matches
+        // the `!dynamic` branch below bit-for-bit without allocating a token vector.
+        raw.hash(&mut hasher);
+        return hasher.finish();
+    }
     let tokens = tokenize(raw);
     let dynamic = tokens
         .iter()
@@ -382,6 +388,113 @@ pub fn fingerprint(raw: &str, ctx: &Ctx<'_>) -> u64 {
         rgb(ctx, run.colour).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// Returns `true` only when `tokenize(raw)` is guaranteed to emit neither
+/// `TextToken::Var`, `TextToken::Code`, nor `TextToken::Color`.
+///
+/// Any unknown, unclosed, nested, colour, or variable-like escape returns `false`
+/// so [`fingerprint`] falls back to `tokenize(raw)` with identical output.
+fn is_static_no_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let after = i + 1;
+        let Some(&head) = bytes.get(after) else {
+            return true;
+        };
+        match head {
+            b'\\' | b'E' | b'N' | b'>' | b'<' | b'!' | b'^' | b'.' => {
+                i = after + 1;
+                continue;
+            }
+            b'A' => match bytes.get(after + 1).copied() {
+                Some(b'+' | b'-') => {
+                    i = after + 2;
+                    continue;
+                }
+                _ => return false,
+            },
+            _ => {}
+        }
+        let Some((name_len, signed)) = static_int_code_prefix(&raw[after..]) else {
+            return false;
+        };
+        let body_start = after + name_len + 1;
+        let mut cursor = body_start;
+        while cursor < bytes.len() && bytes[cursor] != b']' {
+            if bytes[cursor] == b'[' {
+                return false;
+            }
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return false;
+        }
+        let body = &raw[body_start..cursor];
+        let valid = if signed {
+            is_canonical_i32(body)
+        } else {
+            is_canonical_u32(body)
+        };
+        if !valid {
+            return false;
+        }
+        i = cursor + 1;
+    }
+    true
+}
+
+/// Matches bracketed integer codes from `wolf_format::messagetext::CODE_NAMES`
+/// whose canonical integer arguments never emit `Var`, `Code`, or `Color`.
+fn static_int_code_prefix(rest: &str) -> Option<(usize, bool)> {
+    const CODES: &[(&str, bool)] = &[
+        ("space", true),
+        ("ax", true),
+        ("ay", true),
+        ("bx", true),
+        ("f+", true),
+        ("mx", true),
+        ("my", true),
+        ("sp", false),
+        ("-", true),
+        ("f", false),
+        ("m", true),
+    ];
+    for &(name, signed) in CODES {
+        if rest.starts_with(name) && rest.as_bytes().get(name.len()).copied() == Some(b'[') {
+            return Some((name.len(), signed));
+        }
+    }
+    None
+}
+
+fn is_canonical_u32(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return false;
+    }
+    bytes.iter().all(u8::is_ascii_digit) && text.parse::<u32>().is_ok()
+}
+
+fn is_canonical_i32(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let bytes = digits.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if text.len() > digits.len() {
+        if bytes[0] == b'0' {
+            return false;
+        }
+    } else if bytes.len() > 1 && bytes[0] == b'0' {
+        return false;
+    }
+    bytes.iter().all(u8::is_ascii_digit) && text.parse::<i32>().is_ok()
 }
 
 /// Size of the block `raw` would occupy, in pixels.
@@ -674,9 +787,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.buf.push_str(&text);
             }
             TextToken::Code { kind, args } => {
-                let kind = *kind;
-                let args = args.clone();
-                self.code(kind, &args);
+                self.code(*kind, args);
             }
             // Ruby, icons, sounds, speed, spacing, absolute positioning: none of them move
             // the glyphs of the runs themselves, and this game barely uses them.
@@ -1583,5 +1694,140 @@ mod tests {
         let raw = r"\\img[Picture\box01.png]";
         assert!(!has_inline_image(raw));
         assert!(!is_inline_image_only(raw));
+    }
+
+    /// Reference implementation of `fingerprint` that always tokenizes.
+    fn fingerprint_tokenized_ref(raw: &str, ctx: &Ctx<'_>) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        ctx.default_font_px.to_bits().hash(&mut hasher);
+        ctx.base_font_px.to_bits().hash(&mut hasher);
+        let tokens = tokenize(raw);
+        let dynamic = tokens
+            .iter()
+            .any(|token| matches!(token, TextToken::Var(_) | TextToken::Code { .. }));
+        if !dynamic {
+            raw.hash(&mut hasher);
+            for token in &tokens {
+                if let TextToken::Color(index) = token {
+                    rgb(ctx, Some(*index as i32)).hash(&mut hasher);
+                }
+            }
+            return hasher.finish();
+        }
+        let zero = |_ch: char, _px: f32| 0.0_f32;
+        let runs = layout_with(raw, 0.0, 0.0, 0, ctx, &zero);
+        runs.len().hash(&mut hasher);
+        for run in &runs {
+            run.text.hash(&mut hasher);
+            run.font_px.to_bits().hash(&mut hasher);
+            run.colour.hash(&mut hasher);
+            run.outline.hash(&mut hasher);
+            run.align_right.hash(&mut hasher);
+            rgb(ctx, run.colour).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    #[test]
+    fn fingerprint_fast_path_matches_tokenized_and_invalidates_on_palette_and_vars() {
+        let colours = FakeColours;
+        let mut nums = vec![0_i32; 8];
+        nums[3] = 42;
+        let mut texts = vec![""; 20];
+        texts[19] = "24";
+        let vars = FakeVars { nums, texts };
+        let ctx = Ctx {
+            vars: &vars,
+            cells: &NO_CELLS,
+            colours: &colours,
+            default_font_px: 20.0,
+            base_font_px: 16.0,
+        };
+
+        let samples = [
+            "",
+            "21:40",
+            "周六",
+            "<R>Label\nSecond",
+            r"\f[18]73\f[14]日",
+            r"\EA\NB",
+            r"\A-AB\A+C",
+            concat!(r"<R>\space[0]\f[0]\-[1]\E\A- 1", "\n", "测试 "),
+            r"\ax[100]\ay[50]A",
+            r"\f+[-4]A",
+            r"A\\B",
+            r"\\v[3]",
+            "trailing\\",
+            r"\f[01]non_canonical",
+            r"\f[-1]negative_u32",
+            r"\f[18",
+            r"\c[1]Red",
+            r"\v[3]",
+            r"\f[\cself[19]]21:40",
+            r"\\\v[3]",
+        ];
+        for raw in samples {
+            assert_eq!(
+                fingerprint(raw, &ctx),
+                fingerprint_tokenized_ref(raw, &ctx),
+                "fingerprint mismatch for {raw:?}"
+            );
+        }
+
+        // Static non-colour markup takes the fast path; colour and variable escapes do not.
+        assert!(is_static_no_color(r"\f[18]73\f[14]日"));
+        assert!(is_static_no_color(concat!(
+            r"<R>\space[0]\f[0]\-[1]\E\A- 1",
+            "\n",
+            "测试 "
+        )));
+        assert!(!is_static_no_color(r"\c[1]Red"));
+        assert!(!is_static_no_color(r"\v[3]"));
+        assert!(!is_static_no_color(r"\f[\cself[19]]21:40"));
+        assert!(!is_static_no_color(r"\f[01]A"));
+
+        // Palette changes must still invalidate `\c[n]` labels.
+        struct AltColours;
+        impl Colours for AltColours {
+            fn colour(&self, index: i32) -> Option<[u8; 3]> {
+                match index {
+                    1 => Some([0, 255, 0]),
+                    _ => None,
+                }
+            }
+        }
+        let alt_colours = AltColours;
+        let ctx_alt_palette = Ctx {
+            vars: &vars,
+            cells: &NO_CELLS,
+            colours: &alt_colours,
+            default_font_px: 20.0,
+            base_font_px: 16.0,
+        };
+        assert_ne!(
+            fingerprint(r"\c[1]Red", &ctx),
+            fingerprint(r"\c[1]Red", &ctx_alt_palette)
+        );
+
+        // Variable changes must still invalidate `\v[n]` labels.
+        let mut nums2 = vec![0_i32; 8];
+        nums2[3] = 99;
+        let vars2 = FakeVars {
+            nums: nums2,
+            texts: vec![""; 20],
+        };
+        let ctx_alt_vars = Ctx {
+            vars: &vars2,
+            cells: &NO_CELLS,
+            colours: &colours,
+            default_font_px: 20.0,
+            base_font_px: 16.0,
+        };
+        assert_ne!(
+            fingerprint(r"\v[3]", &ctx),
+            fingerprint(r"\v[3]", &ctx_alt_vars)
+        );
     }
 }

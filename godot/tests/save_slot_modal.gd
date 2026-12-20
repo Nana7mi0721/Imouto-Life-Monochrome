@@ -312,7 +312,12 @@ func _click(position: Vector2) -> InputEventMouseButton:
 
 
 func _picture_center(number: int) -> Vector2:
-	for sprite in view.packet.get("sprites", []):
+	var sprites: Array = (
+		view.get_packet_sprites()
+		if view.has_method("get_packet_sprites")
+		else view.packet.get("sprites", [])
+	)
+	for sprite in sprites:
 		if int(sprite.get("number", -1)) == number:
 			var rect: Rect2 = sprite.get("rect", Rect2())
 			return rect.get_center()

@@ -28,8 +28,6 @@
 //! [`crate::game::Game::frame`] replays it on a cursor change so the highlight tracks
 //! the player's selection. See docs/milestones/M3_TITLE_UX.md.
 
-use std::collections::BTreeMap;
-
 use wolf_format::commonevent::CommonEventData;
 use wolf_vm::exec::InstanceId;
 use wolf_vm::magic::{SELF_ARG_BASE, VAR_BASE};
@@ -92,14 +90,20 @@ pub struct SyncReport {
 #[derive(Debug, Default)]
 pub struct AutoEvents {
     events: Vec<AutoEvent>,
-    /// Last observed truth value, so a transition can be detected. For event 43 this
+    /// True when `events` is strictly sorted by ascending `id`, allowing binary
+    /// search in `index_of` and preserving sorted `running_ids` without sorting.
+    events_sorted: bool,
+    /// Last observed truth value, aligned 1:1 with `events`. For event 43 this
     /// records the title-menu gate edge rather than the raw header condition.
-    latched: BTreeMap<u32, bool>,
-    /// Instance ids of coroutines this scheduler owns. When a coroutine ends
-    /// naturally while its condition remains true, the scheduler starts a fresh
-    /// copy on the next pass (level-triggered parallel execution). When the condition
-    /// becomes false, the coroutine is stopped and removed.
-    running: BTreeMap<u32, InstanceId>,
+    latched: Vec<bool>,
+    /// Instance ids of coroutines this scheduler owns, aligned 1:1 with `events`.
+    /// When a coroutine ends naturally while its condition remains true, the
+    /// scheduler starts a fresh copy on the next pass (level-triggered parallel
+    /// execution). When the condition becomes false, the coroutine is stopped
+    /// and cleared.
+    running: Vec<Option<InstanceId>>,
+    /// Ownership fallback for an untracked event id started via [`Self::restart`].
+    extra_running: Vec<(u32, InstanceId)>,
     enabled: bool,
     /// Whether a raid scene common event was alive on the previous pass.
     ///
@@ -125,7 +129,7 @@ impl AutoEvents {
     /// Collects every `run_condition == 2` event except [`SKIPPED`].
     #[must_use]
     pub fn from_common_events(data: &CommonEventData) -> Self {
-        let events = data
+        let events: Vec<AutoEvent> = data
             .events
             .iter()
             .filter(|event| {
@@ -150,10 +154,14 @@ impl AutoEvents {
                 }
             })
             .collect();
+        let count = events.len();
+        let events_sorted = events.windows(2).all(|pair| pair[0].id < pair[1].id);
         Self {
             events,
-            latched: BTreeMap::new(),
-            running: BTreeMap::new(),
+            events_sorted,
+            latched: vec![false; count],
+            running: vec![None; count],
+            extra_running: Vec::new(),
             enabled: true,
             raid_scene_active: false,
             raid_gate_mask: 0,
@@ -199,29 +207,57 @@ impl AutoEvents {
         &self.events
     }
 
+    fn index_of(&self, event: u32) -> Option<usize> {
+        if self.events_sorted {
+            self.events
+                .binary_search_by_key(&event, |tracked| tracked.id)
+                .ok()
+        } else {
+            self.events.iter().position(|tracked| tracked.id == event)
+        }
+    }
+
     /// Coroutines currently alive.
     #[must_use]
     pub fn running_count(&self) -> usize {
-        self.running.len()
+        self.running.iter().filter(|slot| slot.is_some()).count() + self.extra_running.len()
     }
 
     /// The instance id of a tracked event, if it was started and has not been
     /// stopped by a failing condition.
     #[must_use]
     pub fn instance(&self, event: u32) -> Option<InstanceId> {
-        self.running.get(&event).copied()
+        if let Some(index) = self.index_of(event) {
+            return self.running[index];
+        }
+        self.extra_running
+            .iter()
+            .find_map(|&(id, instance)| (id == event).then_some(instance))
     }
 
     /// Event ids this scheduler currently owns, for diagnostics.
     #[must_use]
     pub fn running_ids(&self) -> Vec<u32> {
-        self.running.keys().copied().collect()
+        let mut ids: Vec<u32> = self
+            .events
+            .iter()
+            .zip(&self.running)
+            .filter_map(|(event, slot)| slot.is_some().then_some(event.id))
+            .collect();
+        if !self.extra_running.is_empty() {
+            ids.extend(self.extra_running.iter().map(|&(id, _)| id));
+            ids.sort_unstable();
+        } else if !self.events_sorted {
+            ids.sort_unstable();
+        }
+        ids
     }
 
     /// Resets runtime state of the scheduler.
     pub fn reset(&mut self) {
-        self.latched.clear();
-        self.running.clear();
+        self.latched.fill(false);
+        self.running.fill(None);
+        self.extra_running.clear();
         self.raid_scene_active = false;
         self.raid_gate_mask = 0;
         self.title_menu_active = false;
@@ -262,22 +298,32 @@ impl AutoEvents {
         if !self.enabled {
             return false;
         }
-        if let Some(instance) = self.running.remove(&event) {
-            vm.stop_instance(instance);
-        }
-        let defaults: &[i32] = self
-            .events
-            .iter()
-            .find(|tracked| tracked.id == event)
-            .map_or(&[], |tracked| &tracked.default_args);
-        match start_event_with_defaults(vm, event, defaults) {
-            Some(instance) => {
-                vm.set_instance_parallel(instance, true);
-                self.running.insert(event, instance);
-                self.latched.insert(event, true);
-                true
+        if let Some(index) = self.index_of(event) {
+            if let Some(instance) = self.running[index].take() {
+                vm.stop_instance(instance);
             }
-            None => false,
+            match start_event_with_defaults(vm, event, &self.events[index].default_args) {
+                Some(instance) => {
+                    vm.set_instance_parallel(instance, true);
+                    self.running[index] = Some(instance);
+                    self.latched[index] = true;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            if let Some(pos) = self.extra_running.iter().position(|&(id, _)| id == event) {
+                let (_, instance) = self.extra_running.swap_remove(pos);
+                vm.stop_instance(instance);
+            }
+            match start_event_with_defaults(vm, event, &[]) {
+                Some(instance) => {
+                    vm.set_instance_parallel(instance, true);
+                    self.extra_running.push((event, instance));
+                    true
+                }
+                None => false,
+            }
         }
     }
 
@@ -287,16 +333,19 @@ impl AutoEvents {
         if !self.enabled {
             return report;
         }
-        for event in &self.events {
+        let title_menu_active = self.title_menu_active;
+        for ((event, running), latched) in self
+            .events
+            .iter()
+            .zip(&mut self.running)
+            .zip(&mut self.latched)
+        {
             let header_condition = condition_value(vm, event.variable)
                 .is_some_and(|left| condition_met(event.operator, left, event.value));
             // Event 43 is the title menu renderer: only run it while the title menu is up.
-            let now = header_condition && (event.id != 43 || self.title_menu_active);
-            let alive = self
-                .running
-                .get(&event.id)
-                .is_some_and(|id| vm.instance(*id).is_some());
-            let before = self.latched.get(&event.id).copied().unwrap_or(false);
+            let now = header_condition && (event.id != 43 || title_menu_active);
+            let alive = running.is_some_and(|id| vm.instance(id).is_some());
+            let before = *latched;
             if now {
                 // CE43 is a one-shot renderer: it paints the three rows/highlight and
                 // ends. Restart it only when the title menu becomes active (or on the
@@ -308,22 +357,31 @@ impl AutoEvents {
                         start_event_with_defaults(vm, event.id, &event.default_args)
                     {
                         vm.set_instance_parallel(instance, true);
-                        self.running.insert(event.id, instance);
+                        *running = Some(instance);
                         report.started += 1;
                     }
                 }
-            } else if let Some(instance) = self.running.remove(&event.id) {
+            } else if let Some(instance) = running.take() {
                 if vm.stop_instance(instance) {
                     report.stopped += 1;
                 }
             }
-            self.latched.insert(event.id, now);
+            *latched = now;
         }
         report.running = self
             .running
-            .values()
-            .filter(|instance| vm.instance(**instance).is_some())
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|&instance| vm.instance(instance).is_some())
             .count();
+        if !self.extra_running.is_empty() {
+            report.running += self
+                .extra_running
+                .iter()
+                .filter(|(_, instance)| vm.instance(*instance).is_some())
+                .count();
+        }
         report
     }
 }
@@ -772,5 +830,47 @@ mod tests {
         let instance = auto.instance(241).expect("CE241 auto instance");
         assert_default_arg(&vm, instance, 241, 0, 0);
         assert_default_arg(&vm, instance, 241, 1, 0);
+    }
+
+    #[test]
+    fn flat_slots_keep_sorted_running_ids_and_preserve_alignment_after_reset() {
+        let mut data = synthetic_parallel_data(0, Vec::new());
+        data.events[0].id = 30;
+        let mut second = data.events[0].clone();
+        second.id = 10;
+        let mut untracked = data.events[0].clone();
+        untracked.id = 20;
+        untracked.raw_condition = 0x20; // run_condition 0 (not tracked)
+        data.events.push(second);
+        data.events.push(untracked);
+
+        let mut vm = Vm::new(ProgramSet::from_common_events(&data));
+        let mut auto = AutoEvents::from_common_events(&data);
+        assert_eq!(auto.len(), 2);
+
+        vm.vars.set(0, 1);
+        let report = auto.sync(&mut vm);
+        assert_eq!(report.started, 2);
+        assert_eq!(report.running, 2);
+        assert_eq!(auto.running_count(), 2);
+        assert_eq!(auto.running_ids(), vec![10, 30]);
+
+        // Restarting an untracked event still reports it in ascending order.
+        assert!(auto.restart(20, &mut vm));
+        assert_eq!(auto.running_count(), 3);
+        assert_eq!(auto.running_ids(), vec![10, 20, 30]);
+        assert!(auto.instance(20).is_some());
+
+        // Reset clears live state without shrinking the per-event tracking slots.
+        auto.reset();
+        assert_eq!(auto.len(), 2);
+        assert_eq!(auto.running_count(), 0);
+        assert!(auto.running_ids().is_empty());
+        assert!(auto.instance(10).is_none());
+        assert!(auto.instance(20).is_none());
+
+        let report = auto.sync(&mut vm);
+        assert_eq!(report.started, 2);
+        assert_eq!(auto.running_ids(), vec![10, 30]);
     }
 }

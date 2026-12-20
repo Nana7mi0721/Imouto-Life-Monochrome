@@ -41,6 +41,14 @@ const BUNDLED_FONT_NAMES: Array[String] = [
 	"◆GenJyuuGothicX-P-Bold.ttf",
 	"07やさしさゴシックボールド.ttf",
 ]
+const WINDOWS_SYSTEM_FONT_NAMES: Array[String] = [
+	"Microsoft YaHei",
+	"Microsoft YaHei UI",
+	"Noto Sans CJK SC",
+	"Source Han Sans SC",
+	"WenQuanYi Micro Hei",
+	"sans-serif",
+]
 ## Last-resort primary faces.  A SystemFont always exists, so text never vanishes.
 const SYSTEM_FONT_NAMES: Array[String] = [
 	"Microsoft YaHei UI",
@@ -119,7 +127,7 @@ const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
-const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
+const DESKTOP_ASSET_CACHE_BYTES := 32 * 1024 * 1024
 const ASSET_CACHE_MIN_MB := 16
 const ASSET_CACHE_MAX_MB := 512
 ## iPhone XR and similar 3 GB devices can be killed while browsing large CGs if
@@ -143,6 +151,18 @@ const SAVE_TRANSFER_COPY_CHUNK_BYTES := 1024 * 1024
 ## `NOTIFICATION_OS_MEMORY_WARNING` (2009); mobile hosts also deliver the same
 ## application-level warning to the cache trim path under this name.
 const NOTIFICATION_APPLICATION_MEMORY_WARNING := NOTIFICATION_OS_MEMORY_WARNING
+
+const SPRITE_FLOAT_STRIDE := 12
+const SPRITE_INT_STRIDE := 4
+const PREWARM_UI_SE_FILES: Array[String] = [
+	"SE/decision9.mp3",
+	"SE/[System]Cancel02_panop.ogg",
+	"SE/cancel1_b_.mp3",
+	"SE/[System]Cursor01_default.ogg",
+	"SE/[System]Cursor03_panop.ogg",
+	"SE/[System]Cursor06_default.ogg",
+	"SE/decision6.mp3",
+]
 
 class _SaveTransferUI:
 	## The two title-page buttons share the old return button's footprint.  A
@@ -207,9 +227,19 @@ class _BlendBatch extends Node2D:
 	const LOGICAL_SIZE := Vector2(1024.0, 576.0)
 	const SAVE_NOTICE_RECT := Rect2(716.0, 96.0, 276.0, 216.0)
 	const SAVE_RETURN_RECT := Rect2(892.0, 330.0, 90.0, 70.0)
+	const SPRITE_FLOAT_STRIDE := 12
 
 	var items: Array = []
 	var overlays: Array = []
+	var use_flat := false
+	var flat_floats := PackedFloat32Array()
+	var flat_indices := PackedInt32Array()
+	var extra_items: Array = []
+	var ap_data: Dictionary = {}
+	var flat_blend := 0
+	var last_draw_rev := -1
+	var last_atlas_rev := -1
+	var _last_batch_sig: Array = []
 	var atlas: Texture2D
 	var bold_font: Font
 	var regular_font: Font
@@ -222,27 +252,55 @@ class _BlendBatch extends Node2D:
 	var save_transfer_regular_font: Font
 
 	func _draw() -> void:
-		for item in items:
-			if item.has("sprite"):
-				if atlas == null:
-					continue
-				var sprite: Dictionary = item["sprite"]
-				var tint: Color = sprite["tint"]
-				var blend := int(sprite.get("blend", 0))
-				if blend == 3:
+		if use_flat:
+			var flen := flat_floats.size()
+			for entry in flat_indices:
+				if entry >= 0:
+					if atlas == null:
+						continue
+					var fi := entry * SPRITE_FLOAT_STRIDE
+					if fi + 11 >= flen:
+						continue
 					# WOLF manual: Multiply blend ignores picture opacity (alpha = 1.0).
-					tint.a = float(sprite["tint"].a)
+					var alpha := 1.0 if flat_blend == 3 else flat_floats[fi + 11]
+					if alpha <= 0.0:
+						continue
+					draw_texture_rect_region(
+						atlas,
+						Rect2(flat_floats[fi], flat_floats[fi + 1], flat_floats[fi + 2], flat_floats[fi + 3]),
+						Rect2(flat_floats[fi + 4], flat_floats[fi + 5], flat_floats[fi + 6], flat_floats[fi + 7]),
+						Color(flat_floats[fi + 8], flat_floats[fi + 9], flat_floats[fi + 10], alpha)
+					)
+				elif entry == -1:
+					_draw_action_points_dict(ap_data)
+				elif entry == -2:
+					_draw_save_notice()
 				else:
-					tint.a *= float(sprite["alpha"])
-				if tint.a <= 0.0:
-					continue
-				draw_texture_rect_region(atlas, sprite["rect"], sprite["src"], tint)
-			elif item.has("ap"):
-				_draw_action_points_dict(item["ap"])
-			elif item.has("save_notice"):
-				_draw_save_notice()
-			elif item.has("text"):
-				WolfTextScript.draw_text(self, item["text"], bold_font, regular_font)
+					var text_idx := -entry - 3
+					if text_idx >= 0 and text_idx < extra_items.size():
+						WolfTextScript.draw_text(self, extra_items[text_idx], bold_font, regular_font)
+		else:
+			for item in items:
+				if item.has("sprite"):
+					if atlas == null:
+						continue
+					var sprite: Dictionary = item["sprite"]
+					var tint: Color = sprite["tint"]
+					var blend := int(sprite.get("blend", 0))
+					if blend == 3:
+						# WOLF manual: Multiply blend ignores picture opacity (alpha = 1.0).
+						tint.a = float(sprite["tint"].a)
+					else:
+						tint.a *= float(sprite["alpha"])
+					if tint.a <= 0.0:
+						continue
+					draw_texture_rect_region(atlas, sprite["rect"], sprite["src"], tint)
+				elif item.has("ap"):
+					_draw_action_points_dict(item["ap"])
+				elif item.has("save_notice"):
+					_draw_save_notice()
+				elif item.has("text"):
+					WolfTextScript.draw_text(self, item["text"], bold_font, regular_font)
 
 		for overlay in overlays:
 			var colour: Color = overlay["color"]
@@ -515,11 +573,20 @@ var wolf: Object
 var atlas_textures: Array[ImageTexture] = []
 var atlas_revisions: Array[int] = []
 var atlas_pixel_sizes: Array[Vector2i] = []
+var atlas_oversized: Array[bool] = []
 var atlas_texture: ImageTexture
 var atlas_len: int = -1
 var atlas_pixel_size := Vector2i.ZERO
 var _atlas_sync_changed := false
 var packet: Dictionary = {}
+var _flat_sprite_floats := PackedFloat32Array()
+var _flat_sprite_ints := PackedInt32Array()
+var _flat_sprite_count := 0
+var _flat_sprite_rev := -1
+var _flat_hide_cursor := false
+var _active_batch_count := 0
+var _scratch_batch_indices := PackedInt32Array()
+var _scratch_batch_extras: Array = []
 var bold_font: Font
 var regular_font: Font
 var data_root := ""
@@ -560,6 +627,18 @@ var _batch_pool: Array[_BlendBatch] = []
 ## repeated play request only adjusts volume.
 var bgm_file := ""
 var bgs_file := ""
+var _bgm_load_gen := 0
+var _bgs_load_gen := 0
+var _bgm_loading := false
+var _bgs_loading := false
+var _bgm_pending_vol: float = 1.0
+var _bgm_pending_pitch: float = 1.0
+var _bgm_pending_frames: int = 0
+var _bgs_pending_vol: float = 1.0
+var _bgs_pending_pitch: float = 1.0
+var _bgs_pending_frames: int = 0
+var _audio_worker_tasks: Array[int] = []
+var _exiting_tree := false
 var se_cursor := 0
 var frozen_texture: ImageTexture
 var save_return_texture: ImageTexture
@@ -642,10 +721,11 @@ var _joy_triggers: Array[Dictionary] = [
 	{"pressed": false, "raw": 0.0, "saw_full_press": false, "stuck_since_ms": -1, "elevated": false},
 	{"pressed": false, "raw": 0.0, "saw_full_press": false, "stuck_since_ms": -1, "elevated": false},
 ]
+var _empty_raw_keys := PackedInt32Array()
 ## `key_config()` crosses the GDExtension boundary with a fresh PackedInt32Array
 ## every call; the six words only move when CE132 writes Sys52..57, so keep the
-## converted array and refresh it from `key_config_revision()`.
-var key_config_cache: Array = []
+## packed array and refresh it from `key_config_revision()`.
+var key_config_cache := PackedInt32Array()
 var key_config_revision_cache := -2
 
 ## Mouse buttons held as seen by `_input` (1 left / 2 right / 4 middle).
@@ -710,13 +790,18 @@ var _modal_canvas_layer: CanvasLayer
 var _modal_layer: _ModalLayer
 ## Front-end-only display and assist state. It is independent of the WOLF save.
 var _frontend_config: RefCounted
-var _display_filter
-var _backlog
-var _quick_dock
-var _quick_settings
-var _touch_feedback
-var _gamepad_cursor
+var _display_filter: DisplayFilterLayerScript
+var _backlog: BacklogOverlayScript
+var _quick_dock: QuickDockScript
+var _quick_settings: QuickSettingsPanelScript
+var _touch_feedback: TouchFeedbackScript
+var _gamepad_cursor: GamepadCursorOverlayScript
+# Keep untyped so headless tests can inject a duck-typed flight recorder double.
 var _flight_recorder
+var _dock_dirty := true
+var _dock_last_available := -1
+var _dock_last_auto := false
+var _dock_last_skip := false
 var _frontend_layers_ready := false
 var _backlog_mirror: Array[String] = []
 var _backlog_last_count := 0
@@ -848,7 +933,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	# U+266A and other symbols missing from the primary faces are shaped through
 	# Font.fallbacks; TextParagraph passes the whole chain to the shaper.
 	_attach_fallback(bold_font, _make_symbol_font(true))
-	_attach_fallback(regular_font, _make_symbol_font(false))
+	if regular_font != bold_font:
+		_attach_fallback(regular_font, _make_symbol_font(false))
 	_assign_modal_fonts()
 	_ensure_frontend_layers()
 	print("startup: godot_fonts_ms=", "%.1f" % ((Time.get_ticks_usec() - fonts_started) / 1000.0))
@@ -894,6 +980,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 			wolf.set_touch_mode(true)
 	if wolf.has_method("set_asset_cache_bytes"):
 		wolf.set_asset_cache_bytes(_resolve_asset_cache_bytes())
+	if wolf.has_method("set_flat_sprites"):
+		wolf.set_flat_sprites(true)
 	_enable_live_rng_for_play()
 	if not _is_mobile_touch():
 		_apply_window_titlebar_icon()
@@ -967,9 +1055,12 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	_sync_atlas()
 	print("startup: prewarm_upload_ms=", "%.1f" % ((Time.get_ticks_usec() - prewarm_upload_started) / 1000.0))
 
+	_dock_dirty = true
 	set_physics_process(true)
 	print("startup: ready_ms=", "%.1f" % ((Time.get_ticks_usec() - _startup_started_usec) / 1000.0))
 	queue_redraw()
+	if not data_root.is_empty() and DisplayServer.get_name() != "headless" and capture_path.is_empty():
+		call_deferred("_prewarm_ui_se")
 
 
 ## Creates the front-end modal layer once, without touching the runtime.
@@ -1010,25 +1101,27 @@ func _ensure_frontend_layers() -> void:
 		_assign_frontend_fonts()
 		return
 	_display_filter = DisplayFilterLayerScript.new()
-	_display_filter.call("setup", DISPLAY_FILTER_SHADER)
+	_display_filter.setup(DISPLAY_FILTER_SHADER)
 	add_child(_display_filter)
 	_touch_feedback = TouchFeedbackScript.new()
-	_touch_feedback.call("setup", _is_mobile_touch())
+	_touch_feedback.setup(_is_mobile_touch())
 	add_child(_touch_feedback)
 	_quick_dock = QuickDockScript.new()
-	_quick_dock.call("setup", bold_font, regular_font, _is_mobile_touch())
+	_quick_dock.setup(bold_font, regular_font, _is_mobile_touch())
 	add_child(_quick_dock)
 	_backlog = BacklogOverlayScript.new()
-	_backlog.call("setup", bold_font, regular_font)
-	_backlog.set("mobile", _is_mobile_touch())
+	_backlog.setup(bold_font, regular_font)
+	_backlog.mobile = _is_mobile_touch()
 	add_child(_backlog)
 	_quick_settings = QuickSettingsPanelScript.new()
-	_quick_settings.call("setup", bold_font, regular_font, _is_mobile_touch())
+	_quick_settings.setup(bold_font, regular_font, _is_mobile_touch())
 	add_child(_quick_settings)
 	_gamepad_cursor = GamepadCursorOverlayScript.new()
-	_gamepad_cursor.call("set_viewport_rect", Rect2(Vector2.ZERO, LOGICAL_SIZE))
+	_gamepad_cursor.set_viewport_rect(Rect2(Vector2.ZERO, LOGICAL_SIZE))
 	add_child(_gamepad_cursor)
 	_frontend_layers_ready = true
+	_dock_dirty = true
+	_dock_last_available = -1
 	_assign_frontend_fonts()
 	_apply_frontend_config()
 	_update_safe_insets()
@@ -1036,17 +1129,17 @@ func _ensure_frontend_layers() -> void:
 
 func _assign_frontend_fonts() -> void:
 	if _backlog != null:
-		_backlog.set("bold_font", bold_font)
-		_backlog.set("regular_font", regular_font)
+		_backlog.bold_font = bold_font
+		_backlog.regular_font = regular_font
 	if _quick_dock != null:
-		_quick_dock.set("bold_font", bold_font)
-		_quick_dock.set("regular_font", regular_font)
+		_quick_dock.bold_font = bold_font
+		_quick_dock.regular_font = regular_font
 	if _quick_settings != null:
-		_quick_settings.set("bold_font", bold_font)
-		_quick_settings.set("regular_font", regular_font)
+		_quick_settings.bold_font = bold_font
+		_quick_settings.regular_font = regular_font
 	if _touch_feedback != null:
-		_touch_feedback.set("bold_font", bold_font)
-		_touch_feedback.set("regular_font", regular_font)
+		_touch_feedback.bold_font = bold_font
+		_touch_feedback.regular_font = regular_font
 
 
 func _apply_frontend_config() -> void:
@@ -1058,15 +1151,15 @@ func _apply_frontend_config() -> void:
 	var dock_mode := clampi(_frontend_config.get_int("touch_dock", 0), 0, 1)
 	var remember := 1 if _frontend_config.get_bool("remember_window", true) else 0
 	if _display_filter != null:
-		_display_filter.call("set_filter_mode", filter_mode)
+		_display_filter.set_filter_mode(filter_mode)
 	if _quick_dock != null:
-		_quick_dock.call("set_mode", dock_mode)
+		_quick_dock.set_mode(dock_mode)
 	if _quick_settings != null:
-		_quick_settings.set("filter_mode", filter_mode)
-		_quick_settings.set("scale_mode", scale_mode)
-		_quick_settings.set("auto_save_slot", auto_slot)
-		_quick_settings.set("touch_dock", dock_mode)
-		_quick_settings.set("remember_window", remember)
+		_quick_settings.filter_mode = filter_mode
+		_quick_settings.scale_mode = scale_mode
+		_quick_settings.auto_save_slot = auto_slot
+		_quick_settings.touch_dock = dock_mode
+		_quick_settings.remember_window = remember
 	_apply_scale_mode(scale_mode)
 
 
@@ -1139,9 +1232,9 @@ func _update_safe_insets() -> void:
 	_safe_right = float(insets["right"])
 	_safe_bottom = float(insets["bottom"])
 	if _quick_dock != null:
-		_quick_dock.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
+		_quick_dock.set_safe_insets(_safe_left, _safe_top, _safe_right, _safe_bottom)
 	if _touch_feedback != null:
-		_touch_feedback.call("set_safe_insets", _safe_left, _safe_top, _safe_right, _safe_bottom)
+		_touch_feedback.set_safe_insets(_safe_left, _safe_top, _safe_right, _safe_bottom)
 	if _modal_layer != null:
 		_modal_layer.mobile_toast = _is_mobile_touch()
 		_modal_layer.safe_top = _safe_top
@@ -1222,6 +1315,7 @@ func _restore_window_position() -> void:
 		DisplayServer.window_set_size(clamped.size)
 		_window_scale = _window_scale_for_size(clamped.size)
 	DisplayServer.window_set_position(clamped.position)
+	_apply_fps_mode()
 
 
 func _resolve_window_position_for_save(window_mode: int, current_pos: Vector2i) -> Dictionary:
@@ -1263,7 +1357,7 @@ func _can_open_backlog() -> bool:
 		return false
 	if _wolf_choices_active():
 		return false
-	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+	if _quick_settings != null and _quick_settings.is_open():
 		return false
 	if not _wolf_message_active() and _backlog_mirror.is_empty():
 		return false
@@ -1325,10 +1419,11 @@ func _open_backlog() -> bool:
 	if _backlog == null or not _can_open_backlog():
 		return false
 	_refresh_backlog_mirror(true)
-	_backlog.call("open", _backlog_mirror.duplicate())
+	_backlog.open(_backlog_mirror.duplicate())
 	_backlog_was_open = true
+	_dock_dirty = true
 	if _quick_dock != null:
-		_quick_dock.call("collapse")
+		_quick_dock.collapse()
 	if _modal_layer != null:
 		_modal_layer.toast = ""
 		_modal_layer.queue_redraw()
@@ -1344,12 +1439,13 @@ func _open_quick_settings() -> void:
 		return
 	if _hide_ui or _wolf_at_title() or _wolf_save_ui_active() or _wolf_in_submenu():
 		return
-	if _backlog != null and bool(_backlog.call("is_open")):
-		_backlog.call("close")
-	_quick_settings.call("open")
+	if _backlog != null and _backlog.is_open():
+		_backlog.close()
+	_quick_settings.open()
 	_quick_settings_was_open = true
+	_dock_dirty = true
 	if _quick_dock != null:
-		_quick_dock.call("collapse")
+		_quick_dock.collapse()
 	if _modal_layer != null:
 		_modal_layer.toast = ""
 		_modal_layer.queue_redraw()
@@ -1367,7 +1463,8 @@ func _apply_quick_settings_result(result: Dictionary) -> void:
 	match changed:
 		"filter":
 			_frontend_config.set_value("filter_mode", value)
-			_display_filter.call("set_filter_mode", value)
+			if _display_filter != null:
+				_display_filter.set_filter_mode(value)
 		"scale":
 			_frontend_config.set_value("scale_mode", value)
 			_apply_scale_mode(value)
@@ -1380,7 +1477,7 @@ func _apply_quick_settings_result(result: Dictionary) -> void:
 		"dock":
 			_frontend_config.set_value("touch_dock", value)
 			if _quick_dock != null:
-				_quick_dock.call("set_mode", value)
+				_quick_dock.set_mode(value)
 		"window":
 			_frontend_config.set_value("remember_window", value != 0)
 			if value != 0:
@@ -1389,9 +1486,9 @@ func _apply_quick_settings_result(result: Dictionary) -> void:
 
 
 func _frontend_overlay_open() -> bool:
-	if _backlog != null and bool(_backlog.call("is_open")):
+	if _backlog != null and _backlog.is_open():
 		return true
-	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+	if _quick_settings != null and _quick_settings.is_open():
 		return true
 	return false
 
@@ -1402,11 +1499,13 @@ func _enter_hide_ui() -> bool:
 	if wolf == null or _wolf_at_title() or _wolf_save_ui_active() or _wolf_in_submenu():
 		return false
 	_hide_ui = true
+	_dock_last_available = 0
+	_dock_dirty = true
 	if _quick_dock != null:
-		_quick_dock.call("collapse")
-		_quick_dock.call("set_runtime_available", false)
+		_quick_dock.collapse()
+		_quick_dock.set_runtime_available(false)
 	if _touch_feedback != null:
-		_touch_feedback.call("show_hide_hint")
+		_touch_feedback.show_hide_hint()
 	_clear_held_input()
 	queue_redraw()
 	print("ui: hide-ui entered")
@@ -1417,8 +1516,10 @@ func _exit_hide_ui() -> void:
 	if not _hide_ui:
 		return
 	_hide_ui = false
+	_dock_last_available = 1
+	_dock_dirty = true
 	if _quick_dock != null:
-		_quick_dock.call("set_runtime_available", true)
+		_quick_dock.set_runtime_available(true)
 	_clear_held_input()
 	_modal_release_guard = true
 	queue_redraw()
@@ -1429,18 +1530,24 @@ func _handle_dock_action(action: String) -> void:
 	match action:
 		"history":
 			if _open_backlog() and _quick_dock != null:
-				_quick_dock.call("collapse")
+				_quick_dock.collapse()
 		"auto":
 			_auto_mode = not _auto_mode
 			if wolf != null and wolf.has_method("set_auto_advance"):
 				wolf.set_auto_advance(_auto_mode)
+			_dock_last_auto = _auto_mode
+			_dock_last_skip = _skip_mode
+			_dock_dirty = true
 			if _quick_dock != null:
-				_quick_dock.call("set_modes", _auto_mode, _skip_mode)
+				_quick_dock.set_modes(_auto_mode, _skip_mode)
 			print("ui: auto mode ", _auto_mode)
 		"skip":
 			_skip_mode = not _skip_mode
+			_dock_last_auto = _auto_mode
+			_dock_last_skip = _skip_mode
+			_dock_dirty = true
 			if _quick_dock != null:
-				_quick_dock.call("set_modes", _auto_mode, _skip_mode)
+				_quick_dock.set_modes(_auto_mode, _skip_mode)
 			print("ui: skip mode ", _skip_mode)
 		"hide":
 			_enter_hide_ui()
@@ -1465,13 +1572,13 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 					_enter_hide_ui()
 				return true
 			JOY_BUTTON_A:
-				if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+				if _gamepad_cursor != null and _gamepad_cursor.is_cursor_visible():
 					_trigger_gamepad_cursor_click(true)
 				else:
 					_joypad_raw[128] = true
 				return true
 			JOY_BUTTON_RIGHT_SHOULDER:
-				if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+				if _gamepad_cursor != null and _gamepad_cursor.is_cursor_visible():
 					_trigger_gamepad_cursor_click(true)
 					return true
 			JOY_BUTTON_B:
@@ -1495,11 +1602,11 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 			JOY_BUTTON_A:
 				_joypad_raw.erase(128)
 				if _gamepad_cursor != null:
-					_gamepad_cursor.call("set_pressed", false)
+					_gamepad_cursor.set_pressed(false)
 				return true
 			JOY_BUTTON_RIGHT_SHOULDER:
 				if _gamepad_cursor != null:
-					_gamepad_cursor.call("set_pressed", false)
+					_gamepad_cursor.set_pressed(false)
 				return true
 			JOY_BUTTON_B:
 				_joypad_raw.erase(114)
@@ -1520,12 +1627,12 @@ func _handle_joypad_button(event: InputEventJoypadButton) -> bool:
 
 
 func _trigger_gamepad_cursor_click(pressed: bool) -> void:
-	if _gamepad_cursor == null or not bool(_gamepad_cursor.call("is_cursor_visible")):
+	if _gamepad_cursor == null or not _gamepad_cursor.is_cursor_visible():
 		return
-	_gamepad_cursor.call("set_pressed", pressed)
+	_gamepad_cursor.set_pressed(pressed)
 	if not pressed:
 		return
-	var gp_pos: Vector2 = _gamepad_cursor.call("get_cursor_position")
+	var gp_pos := _gamepad_cursor.get_cursor_position()
 	var local_pos := Vector2i(
 		clampi(int(round(gp_pos.x)), 0, int(LOGICAL_SIZE.x) - 1),
 		clampi(int(round(gp_pos.y)), 0, int(LOGICAL_SIZE.y) - 1)
@@ -1555,7 +1662,7 @@ func _handle_joypad_motion(event: InputEventJoypadMotion) -> bool:
 			else:
 				_joypad_right_axis.y = val
 			if _gamepad_cursor != null:
-				_gamepad_cursor.call("set_axis_component", axis, val)
+				_gamepad_cursor.set_axis_component(axis, val)
 			if _joypad_right_axis.length() > 0.18:
 				_mark_joypad_activity()
 				return true
@@ -1611,7 +1718,7 @@ func _update_joy_trigger(trig_idx: int, raw_value: float) -> bool:
 			_mark_joypad_activity()
 		if trig_idx == 1:
 			_joy_rt_skip_held = next_pressed
-		elif trig_idx == 0 and next_pressed and _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
+		elif trig_idx == 0 and next_pressed and _gamepad_cursor != null and _gamepad_cursor.is_cursor_visible():
 			mouse_latch |= 2
 		return true
 	return false
@@ -1674,8 +1781,8 @@ func _reset_joy_motion_state() -> void:
 		trig["saw_full_press"] = false
 		trig["stuck_since_ms"] = -1
 	if _gamepad_cursor != null:
-		_gamepad_cursor.call("set_stick_axis", Vector2.ZERO)
-		_gamepad_cursor.call("set_pressed", false)
+		_gamepad_cursor.set_stick_axis(Vector2.ZERO)
+		_gamepad_cursor.set_pressed(false)
 
 
 func _update_hold_skip(_delta: float) -> void:
@@ -1725,7 +1832,7 @@ func _update_hold_skip(_delta: float) -> void:
 	_hold_skip_no_msg_frames = 0
 	_touch_hold_fired = true
 	if _touch_feedback != null:
-		_touch_feedback.call("set_skip_badge", true)
+		_touch_feedback.set_skip_badge(true)
 	print("ui: hold-to-skip engaged")
 
 
@@ -1734,7 +1841,7 @@ func _stop_hold_skip() -> void:
 	_hold_skip_no_msg_frames = 0
 	_touch_hold_started_usec = 0
 	if _touch_feedback != null:
-		_touch_feedback.call("set_skip_badge", false)
+		_touch_feedback.set_skip_badge(false)
 
 
 func _event_local(event: InputEvent) -> Vector2:
@@ -1763,38 +1870,53 @@ func _is_press_event(event: InputEvent) -> bool:
 
 func _update_frontend_transitions() -> void:
 	if _backlog != null:
-		var backlog_open := bool(_backlog.call("is_open"))
+		var backlog_open := _backlog.is_open()
 		if _backlog_was_open and not backlog_open:
 			_clear_held_input()
 			_modal_release_guard = true
+			_dock_dirty = true
 			queue_redraw()
 		_backlog_was_open = backlog_open
 	if _quick_settings != null:
-		var settings_open := bool(_quick_settings.call("is_open"))
+		var settings_open := _quick_settings.is_open()
 		if _quick_settings_was_open and not settings_open:
 			_clear_held_input()
 			_modal_release_guard = true
+			_dock_dirty = true
 			queue_redraw()
 		_quick_settings_was_open = settings_open
 	if _modal_kind != "":
-		if _backlog != null and bool(_backlog.call("is_open")):
-			_backlog.call("close")
-		if _quick_settings != null and bool(_quick_settings.call("is_open")):
-			_quick_settings.call("close")
+		if _backlog != null and _backlog.is_open():
+			_backlog.close()
+			_dock_dirty = true
+		if _quick_settings != null and _quick_settings.is_open():
+			_quick_settings.close()
+			_dock_dirty = true
+
+
+func _is_hidden_ui_slot(number: int) -> bool:
+	return (
+		number == -100000
+		or (number >= 19500 and number <= 19503)
+		or (number >= 36000 and number <= 36015)
+	)
 
 
 func _filter_hidden_sprites(sprites: Array) -> Array:
 	var kept: Array = []
 	for sprite in sprites:
-		var number := int(sprite.get("number", 0))
-		var message_picture := (
-			(number >= 19500 and number <= 19503)
-			or (number >= 36000 and number <= 36015)
-		)
-		if number == -100000 or message_picture:
+		if _is_hidden_ui_slot(int(sprite.get("number", 0))):
 			continue
 		kept.append(sprite)
 	return kept
+
+
+func get_packet_sprites() -> Array:
+	if packet.has("sprites"):
+		return packet["sprites"]
+	if wolf != null and wolf.has_method("sprite_dicts"):
+		return wolf.sprite_dicts()
+	return []
 
 
 func _open_load_recovery_modal(path: String) -> void:
@@ -1940,8 +2062,8 @@ func _physics_process(_delta: float) -> void:
 	var mouse_pos := Vector2i(int(mouse.x), int(mouse.y))
 	if _is_mobile_touch() and _touch_last_pos.x >= 0 and _touch_last_pos.y >= 0:
 		mouse_pos = _touch_last_pos
-	if _gamepad_cursor != null and bool(_gamepad_cursor.call("is_cursor_visible")):
-		var gp_pos: Vector2 = _gamepad_cursor.call("get_cursor_position")
+	if _gamepad_cursor != null and _gamepad_cursor.is_cursor_visible():
+		var gp_pos := _gamepad_cursor.get_cursor_position()
 		mouse_pos = Vector2i(
 			clampi(int(round(gp_pos.x)), 0, int(LOGICAL_SIZE.x) - 1),
 			clampi(int(round(gp_pos.y)), 0, int(LOGICAL_SIZE.y) - 1)
@@ -1965,10 +2087,14 @@ func _physics_process(_delta: float) -> void:
 		wheel_notches = 0
 		if not _modal_cursor_hidden:
 			_modal_cursor_hidden = true
-			var held_sprites: Array = packet.get("sprites", [])
-			if not held_sprites.is_empty():
-				packet["sprites"] = _without_runtime_cursor(held_sprites)
-			_update_mouse_cursor(packet.get("sprites", []))
+			if packet.has("sprites"):
+				var held_sprites: Array = packet.get("sprites", [])
+				if not held_sprites.is_empty():
+					packet["sprites"] = _without_runtime_cursor(held_sprites)
+				_update_mouse_cursor(packet.get("sprites", []))
+			else:
+				_flat_hide_cursor = true
+				_update_mouse_cursor_flag(false)
 			queue_redraw()
 		return
 	if _frontend_overlay_open():
@@ -1979,6 +2105,7 @@ func _physics_process(_delta: float) -> void:
 		mouse_latch = 0
 		wheel_notches = 0
 		return
+	_flat_hide_cursor = false
 	# Consume the focus-in marker: only the first tick after a focus-in skips the
 	# level query; later ticks trust it again for genuinely held buttons.
 	var skip_level := focus_gained
@@ -2046,7 +2173,17 @@ func _physics_process(_delta: float) -> void:
 		print("wolf: freeze at game frame ", game_frames)
 	_update_frozen_frame(packet)
 	_apply_sounds(packet.get("sounds", []))
-	_update_mouse_cursor(packet.get("sprites", []))
+	var using_flat := packet.has("sprite_count") and not packet.has("sprites")
+	if using_flat:
+		var flat_rev := int(packet.get("draw_revision", -1))
+		if flat_rev != _flat_sprite_rev or flat_rev < 0:
+			_flat_sprite_floats = wolf.sprite_floats()
+			_flat_sprite_ints = wolf.sprite_ints()
+			_flat_sprite_count = int(packet.get("sprite_count", 0))
+			_flat_sprite_rev = flat_rev
+		_update_mouse_cursor_flag(bool(packet.get("has_runtime_cursor", false)))
+	else:
+		_update_mouse_cursor(packet.get("sprites", []))
 	_refresh_backlog_mirror()
 	var load_failed := str(packet.get("load_failed", ""))
 	if not load_failed.is_empty() and load_failed != _last_load_failure_prompt:
@@ -2064,7 +2201,7 @@ func _physics_process(_delta: float) -> void:
 	if pause_triggered:
 		pause_delay_frames += 1
 	_log_frame()
-	max_sprites = maxi(max_sprites, packet.get("sprites", []).size())
+	max_sprites = maxi(max_sprites, _flat_sprite_count if using_flat else packet.get("sprites", []).size())
 	max_texts = maxi(max_texts, packet.get("texts", []).size())
 	if not sounds_logged and packet.get("sounds", []).size() > 0:
 		sounds_logged = true
@@ -2083,14 +2220,15 @@ func _physics_process(_delta: float) -> void:
 		perf_atlas_revision_changes += 1
 	if not diagnostics_printed:
 		diagnostics_printed = true
+		var diag_sprites := get_packet_sprites()
 		print(
-			"wolf: frame sprites=", packet.get("sprites", []).size(),
+			"wolf: frame sprites=", diag_sprites.size(),
 			" texts=", packet.get("texts", []).size(),
 			" pictures=", packet.get("pictures", 0),
 		)
 		for line in packet.get("diagnostics", []):
 			print("wolf: ", _sanitize_log_text(str(line)))
-		for sprite in packet.get("sprites", []):
+		for sprite in diag_sprites:
 			var rect: Rect2 = sprite["rect"]
 			if rect.size.x * rect.size.y > 200000.0:
 				print("wolf:   large sprite #", sprite.get("number", 0), " rect=", rect, " src=", sprite["src"], " alpha=", sprite["alpha"], " tint=", sprite["tint"])
@@ -2104,6 +2242,8 @@ func _physics_process(_delta: float) -> void:
 	if packet.has("draw_revision"):
 		var draw_rev := int(packet.get("draw_revision", -1))
 		var draw_unchanged := bool(packet.get("draw_unchanged", false))
+		if not draw_unchanged or overlay_state != _last_draw_overlay_state:
+			_dock_dirty = true
 		var should_skip := (
 			draw_unchanged
 			and draw_rev == _last_draw_revision
@@ -2119,6 +2259,7 @@ func _physics_process(_delta: float) -> void:
 			_last_redraw_snapshot = []
 			_queue_canvas_redraw()
 	elif _idle_throttle_active:
+		_dock_dirty = true
 		var draw_snapshot := [
 			packet.get("sprites", []),
 			packet.get("texts", []),
@@ -2136,6 +2277,7 @@ func _physics_process(_delta: float) -> void:
 			_last_redraw_snapshot = draw_snapshot
 			_queue_canvas_redraw()
 	else:
+		_dock_dirty = true
 		_last_redraw_snapshot = []
 		_queue_canvas_redraw()
 	if not _bg_resume_checked and _wolf_at_title() and _modal_kind.is_empty():
@@ -2171,11 +2313,11 @@ func _input(event: InputEvent) -> void:
 		if event is InputEventMouseMotion:
 			var gp_motion := event as InputEventMouseMotion
 			var rel_px := gp_motion.relative.length() if gp_motion.relative.length_squared() > 0.0 else -1.0
-			_gamepad_cursor.call("on_mouse_motion", _event_local(event), rel_px)
+			_gamepad_cursor.on_mouse_motion(_event_local(event), rel_px)
 		elif event is InputEventMouseButton and (event as InputEventMouseButton).pressed:
-			_gamepad_cursor.call("hide_cursor")
+			_gamepad_cursor.hide_cursor()
 		elif event is InputEventScreenTouch or event is InputEventScreenDrag:
-			_gamepad_cursor.call("on_touch_event")
+			_gamepad_cursor.on_touch_event()
 	# F11 is a window-level presentation hotkey. Handle it before the modal
 	# branch so a dialog cannot swallow it, and mark the event handled here so
 	# it is never processed a second time at the unhandled-input stage.
@@ -2200,28 +2342,29 @@ func _input(event: InputEvent) -> void:
 		_handle_modal_event(event)
 		_mark_input_handled()
 		return
-	if _backlog != null and bool(_backlog.call("is_open")):
+	if _backlog != null and _backlog.is_open():
 		var was_open := true
-		_backlog.call("handle_event", event, _event_local(event))
-		if was_open and not bool(_backlog.call("is_open")):
+		_backlog.handle_event(event, _event_local(event))
+		if was_open and not _backlog.is_open():
 			_clear_held_input()
 			_modal_release_guard = true
 			_backlog_was_open = false
+			_dock_dirty = true
 			queue_redraw()
 		_mark_input_handled()
 		return
-	if _quick_settings != null and bool(_quick_settings.call("is_open")):
+	if _quick_settings != null and _quick_settings.is_open():
 		var was_open := true
-		var settings_result: Dictionary = _quick_settings.call(
-			"handle_event",
+		var settings_result: Dictionary = _quick_settings.handle_event(
 			event,
 			_event_local(event)
 		)
 		_apply_quick_settings_result(settings_result)
-		if was_open and not bool(_quick_settings.call("is_open")):
+		if was_open and not _quick_settings.is_open():
 			_clear_held_input()
 			_modal_release_guard = true
 			_quick_settings_was_open = false
+			_dock_dirty = true
 			queue_redraw()
 		_mark_input_handled()
 		return
@@ -2256,7 +2399,7 @@ func _input(event: InputEvent) -> void:
 				return
 	if event is InputEventMouseMotion:
 		if _quick_dock != null:
-			_quick_dock.call("handle_event", event, _event_local(event))
+			_quick_dock.handle_event(event, _event_local(event))
 		return
 	if event is InputEventMouseButton:
 		var frontend_mouse := event as InputEventMouseButton
@@ -2276,8 +2419,7 @@ func _input(event: InputEvent) -> void:
 			_mark_input_handled()
 			return
 		if _quick_dock != null:
-			var mouse_dock_action: String = _quick_dock.call(
-				"handle_event",
+			var mouse_dock_action: String = _quick_dock.handle_event(
 				event,
 				_event_local(event)
 			)
@@ -2287,8 +2429,7 @@ func _input(event: InputEvent) -> void:
 				return
 	if event is InputEventScreenTouch or event is InputEventScreenDrag:
 		if _quick_dock != null:
-			var touch_dock_action: String = _quick_dock.call(
-				"handle_event",
+			var touch_dock_action: String = _quick_dock.handle_event(
 				event,
 				_event_local(event)
 			)
@@ -2522,7 +2663,7 @@ func _handle_screen_touch(event: InputEventScreenTouch) -> void:
 		if _open_save_slot_modal_at(local_pos):
 			return
 		if _touch_feedback != null:
-			_touch_feedback.call("add_ripple", tap_point)
+			_touch_feedback.add_ripple(tap_point)
 		mouse_latch |= 1
 		mouse_latch_pos = local_pos
 		if log_input:
@@ -2908,6 +3049,8 @@ func _close_modal() -> void:
 	_modal_slot = {}
 	_modal_click = Vector2i(-1, -1)
 	_modal_cursor_hidden = false
+	_flat_hide_cursor = false
+	_dock_dirty = true
 	if _modal_layer != null:
 		_modal_layer.open = false
 		_modal_layer.body_multiline = false
@@ -3028,6 +3171,7 @@ func _activate_save_slot(action: String) -> void:
 
 ## Hands the pointer and the keyboard to the modal.
 func _reset_modal_input() -> void:
+	_dock_dirty = true
 	mouse_down = 0
 	mouse_latch = 0
 	mouse_latch_pos = Vector2i(-1, -1)
@@ -3036,9 +3180,12 @@ func _reset_modal_input() -> void:
 	held_order.clear()
 	_reset_joy_motion_state()
 	_reset_touch_gesture()
-	for overlay in [_backlog, _quick_settings, _quick_dock]:
-		if overlay != null and overlay.has_method("reset_input"):
-			overlay.call("reset_input")
+	if _backlog != null:
+		_backlog.reset_input()
+	if _quick_settings != null:
+		_quick_settings.reset_input()
+	if _quick_dock != null:
+		_quick_dock.reset_input()
 
 
 func _clear_held_input() -> void:
@@ -3052,9 +3199,12 @@ func _clear_held_input() -> void:
 	_modal_release_guard = false
 	_reset_joy_motion_state()
 	_reset_touch_gesture()
-	for overlay in [_backlog, _quick_settings, _quick_dock]:
-		if overlay != null and overlay.has_method("reset_input"):
-			overlay.call("reset_input")
+	if _backlog != null:
+		_backlog.reset_input()
+	if _quick_settings != null:
+		_quick_settings.reset_input()
+	if _quick_dock != null:
+		_quick_dock.reset_input()
 
 
 func _quit_app() -> void:
@@ -3087,15 +3237,17 @@ func _handle_back_request() -> void:
 	if _hide_ui:
 		_exit_hide_ui()
 		return
-	if _backlog != null and bool(_backlog.call("is_open")):
-		_backlog.call("close")
+	if _backlog != null and _backlog.is_open():
+		_backlog.close()
 		_clear_held_input()
 		_modal_release_guard = true
+		_dock_dirty = true
 		return
-	if _quick_settings != null and bool(_quick_settings.call("is_open")):
-		_quick_settings.call("close")
+	if _quick_settings != null and _quick_settings.is_open():
+		_quick_settings.close()
 		_clear_held_input()
 		_modal_release_guard = true
+		_dock_dirty = true
 		return
 	if _wolf_any_side_panel_open():
 		_wolf_close_side_panels()
@@ -4388,21 +4540,31 @@ func _trim_memory_caches_for_background() -> void:
 	atlas_textures.clear()
 	atlas_revisions.clear()
 	atlas_pixel_sizes.clear()
+	atlas_oversized.clear()
 	atlas_texture = null
 	atlas_len = -1
 	atlas_pixel_size = Vector2i.ZERO
 	_atlas_sync_changed = false
+	_flat_sprite_floats = PackedFloat32Array()
+	_flat_sprite_ints = PackedInt32Array()
+	_flat_sprite_count = 0
+	_flat_sprite_rev = -1
+	_active_batch_count = 0
 	_last_draw_revision = -1
 	_last_draw_overlay_state = []
 	frozen_texture = null
 	for batch in _batch_pool:
-		batch.items.clear()
-		batch.overlays.clear()
-		batch.atlas = null
-		batch.frozen_texture = null
-		batch.save_transfer_texture = null
-		batch.save_transfer_visible = false
-		batch.visible = false
+		_clear_blend_batch(batch)
+	_bgm_load_gen += 1
+	if _bgm_loading:
+		_bgm_loading = false
+		if bgm_player == null or not bgm_player.playing:
+			bgm_file = ""
+	_bgs_load_gen += 1
+	if _bgs_loading:
+		_bgs_loading = false
+		if bgs_player == null or not bgs_player.playing:
+			bgs_file = ""
 	audio_cache.clear()
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
@@ -4418,6 +4580,7 @@ func _notification(what: int) -> void:
 		# back; let the next physics tick ignore that level so it cannot become a
 		# synthetic edge press on a hotspot.
 		focus_gained = true
+		_apply_fps_mode()
 		var was_paused := _app_audio_paused
 		_resume_audio_after_background()
 		if was_paused:
@@ -4456,6 +4619,12 @@ func _notification(what: int) -> void:
 			if wolf.has_method("prewarm_draw"):
 				wolf.prewarm_draw()
 			_sync_atlas()
+			if packet.has("sprite_count") and not packet.has("sprites") and wolf.has_method("sprite_floats"):
+				_flat_sprite_floats = wolf.sprite_floats()
+				_flat_sprite_ints = wolf.sprite_ints()
+				_flat_sprite_count = int(packet.get("sprite_count", 0))
+				# Keep _flat_sprite_rev = -1 so the next physics tick refreshes after wolf.frame().
+				_flat_sprite_rev = -1
 			_queue_canvas_redraw()
 		_record_flight("resume", "app_resumed")
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
@@ -4469,6 +4638,14 @@ func _notification(what: int) -> void:
 
 
 func _exit_tree() -> void:
+	_exiting_tree = true
+	_bgm_load_gen += 1
+	_bgs_load_gen += 1
+	_bgm_loading = false
+	_bgs_loading = false
+	for task_id in _audio_worker_tasks:
+		WorkerThreadPool.wait_for_task_completion(task_id)
+	_audio_worker_tasks.clear()
 	var viewport := get_viewport()
 	if viewport != null and viewport.size_changed.is_connected(_update_safe_insets):
 		viewport.size_changed.disconnect(_update_safe_insets)
@@ -4645,6 +4822,8 @@ func _update_idle_throttle(frame_dict: Dictionary) -> void:
 		and not _hold_skip_active
 		and not bgm_tween_active
 		and not bgs_tween_active
+		and not _bgm_loading
+		and not _bgs_loading
 	)
 	if not can_throttle:
 		_wake_idle_throttle()
@@ -4675,6 +4854,17 @@ func _mark_flight_clean_exit(detail := "graceful") -> void:
 		_flight_recorder.call("mark_clean_exit", detail)
 
 
+func _update_mouse_cursor_flag(has_custom_cursor: bool) -> void:
+	if _is_mobile_touch():
+		return
+	if has_custom_cursor:
+		if Input.mouse_mode != Input.MOUSE_MODE_HIDDEN:
+			Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
+	else:
+		if Input.mouse_mode != Input.MOUSE_MODE_VISIBLE:
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
 func _update_mouse_cursor(sprites: Array) -> void:
 	if _is_mobile_touch():
 		return
@@ -4686,12 +4876,7 @@ func _update_mouse_cursor(sprites: Array) -> void:
 		if sprite.get("alpha", 0.0) > 0.0:
 			has_custom_cursor = true
 			break
-	if has_custom_cursor:
-		if Input.mouse_mode != Input.MOUSE_MODE_HIDDEN:
-			Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
-	else:
-		if Input.mouse_mode != Input.MOUSE_MODE_VISIBLE:
-			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_update_mouse_cursor_flag(has_custom_cursor)
 
 
 func _save_settings_on_exit() -> void:
@@ -4761,7 +4946,17 @@ func _cycle_fps_mode() -> void:
 func _apply_fps_mode() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
-	Engine.max_fps = int(FPS_MODE_CAPS[_fps_mode])
+	var cap := int(FPS_MODE_CAPS[_fps_mode])
+	if cap == 60:
+		var vsync_mode := DisplayServer.window_get_vsync_mode()
+		var screen_idx := DisplayServer.window_get_current_screen()
+		var refresh_hz := DisplayServer.screen_get_refresh_rate(screen_idx)
+		# Avoid software-cap vs hardware-VSync phase beat on ~60 Hz displays while
+		# keeping an explicit cap on 120/144 Hz monitors or when VSync is disabled.
+		if vsync_mode != DisplayServer.VSYNC_DISABLED and refresh_hz >= 58.0 and refresh_hz <= 62.0:
+			Engine.max_fps = 0
+			return
+	Engine.max_fps = cap
 
 
 func _apply_window_title() -> void:
@@ -4880,6 +5075,7 @@ func _apply_windowed_scale(scale: int) -> void:
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 	DisplayServer.window_set_size(target)
 	_center_window(target)
+	_apply_fps_mode()
 
 
 func _enter_fullscreen() -> void:
@@ -4896,6 +5092,7 @@ func _enter_fullscreen() -> void:
 	_fullscreen_active = true
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+		_apply_fps_mode()
 
 
 func _compute_fullscreen_restore_rect(
@@ -4933,6 +5130,7 @@ func _leave_fullscreen() -> void:
 		DisplayServer.window_set_position(rect.position)
 	else:
 		_center_window(rect.size)
+	_apply_fps_mode()
 
 
 func _center_window(size: Vector2i) -> void:
@@ -5024,34 +5222,43 @@ func _mark_input_handled() -> void:
 
 
 func _process(delta: float) -> void:
+	_reap_audio_worker_tasks()
 	_poll_ios_file_picker()
 	if _poll_android_storage_staging():
 		return
 	_update_frontend_transitions()
-	if _quick_dock != null:
-		var available := (
-			wolf != null
-			and not _wolf_at_title()
-			and not _wolf_save_ui_active()
-			and not _wolf_in_submenu()
-			and _modal_kind.is_empty()
-			and not _hide_ui
-			and not _frontend_overlay_open()
-		)
-		_quick_dock.call("set_runtime_available", available)
-		_quick_dock.call("set_modes", _auto_mode, _skip_mode)
-		_quick_dock.call("tick", delta)
+	if _quick_dock != null and _quick_dock.mobile:
+		if _dock_dirty:
+			var available := (
+				wolf != null
+				and not _wolf_at_title()
+				and not _wolf_save_ui_active()
+				and not _wolf_in_submenu()
+				and _modal_kind.is_empty()
+				and not _hide_ui
+				and not _frontend_overlay_open()
+			)
+			var avail_int := 1 if available else 0
+			if avail_int != _dock_last_available:
+				_dock_last_available = avail_int
+				_quick_dock.set_runtime_available(available)
+			if _auto_mode != _dock_last_auto or _skip_mode != _dock_last_skip:
+				_dock_last_auto = _auto_mode
+				_dock_last_skip = _skip_mode
+				_quick_dock.set_modes(_auto_mode, _skip_mode)
+			_dock_dirty = false
+		_quick_dock.tick(delta)
 	if _backlog != null:
-		_backlog.call("tick", delta)
+		_backlog.tick(delta)
 	if _quick_settings != null:
-		_quick_settings.call("tick", delta)
+		_quick_settings.tick(delta)
 	if _touch_feedback != null:
-		_touch_feedback.call("tick", delta)
+		_touch_feedback.tick(delta)
 	if _gamepad_cursor != null:
 		if not _modal_kind.is_empty() or _frontend_overlay_open() or _hide_ui:
-			_gamepad_cursor.call("hide_cursor")
+			_gamepad_cursor.hide_cursor()
 		else:
-			_gamepad_cursor.call("step", delta)
+			_gamepad_cursor.step(delta)
 	_update_hold_skip(delta)
 	if _show_window_info:
 		_info_title_elapsed += delta
@@ -5092,11 +5299,12 @@ func _process(delta: float) -> void:
 	)
 	print("wolf: last pictures=", packet.get("pictures", 0), " choices=", packet.get("choices", []), " stats=", stats)
 	if log_perf:
+		var capture_sprites := get_packet_sprites()
 		print(
 			"capture-layers: overlays=", packet.get("overlays", []),
-			" sprites=", packet.get("sprites", []).size(),
+			" sprites=", capture_sprites.size(),
 		)
-		for sprite in packet.get("sprites", []):
+		for sprite in capture_sprites:
 			print(
 				"capture-sprite: number=", sprite.get("number", 0),
 				" z=", sprite.get("z", sprite.get("number", 0)),
@@ -5136,7 +5344,43 @@ func _draw() -> void:
 	# sprites and then all texts put the HUD (slots 200..252) over the save window
 	# (12000+), which is the "top-bar values bleed through the save menu" bug. Entries
 	# of the engine's own menu chrome carry z = 1_000_000 so they stay above pictures.
-	var sprites: Array = packet.get("sprites", [])
+	var using_flat := (
+		packet.has("sprite_count")
+		and not packet.has("sprites")
+		and bool(packet.get("sprites_sorted", true))
+		and bool(packet.get("texts_sorted", true))
+	)
+	if using_flat:
+		if (
+			_flat_sprite_rev < 0
+			and int(packet.get("sprite_count", 0)) > 0
+			and _flat_sprite_floats.is_empty()
+			and wolf != null
+			and wolf.has_method("sprite_floats")
+		):
+			_flat_sprite_floats = wolf.sprite_floats()
+			_flat_sprite_ints = wolf.sprite_ints()
+			_flat_sprite_count = int(packet.get("sprite_count", 0))
+		var has_blends := bool(packet.get("has_blend_sprites", false))
+		var texts: Array = [] if _hide_ui else packet.get("texts", [])
+		var overlays: Array = packet.get("overlays", [])
+		var ap: Dictionary = {} if _hide_ui else packet.get("ap", {})
+		var draw_save_notice: bool = wolf != null and bool(wolf.save_ui_active()) and not _hide_ui
+		if draw_save_notice:
+			_ensure_save_return_texture()
+		if not has_blends:
+			if _active_batch_count > 0:
+				for i in range(mini(_active_batch_count, _batch_pool.size())):
+					_clear_blend_batch(_batch_pool[i])
+				_active_batch_count = 0
+			_draw_flat_direct(texts, ap, draw_save_notice, overlays)
+			_record_draw_time(draw_started)
+			return
+		_sync_blend_batches_flat(texts, ap, draw_save_notice, overlays)
+		_record_draw_time(draw_started)
+		return
+
+	var sprites: Array = packet["sprites"] if packet.has("sprites") else get_packet_sprites()
 	var texts: Array = packet.get("texts", [])
 	var overlays: Array = packet.get("overlays", [])
 	if _hide_ui:
@@ -5164,14 +5408,10 @@ func _draw() -> void:
 	items.sort_custom(_draw_item_before)
 
 	if not has_blends:
-		for batch in _batch_pool:
-			batch.items.clear()
-			batch.overlays.clear()
-			batch.atlas = null
-			batch.frozen_texture = null
-			batch.save_transfer_texture = null
-			batch.save_transfer_visible = false
-			batch.visible = false
+		if _active_batch_count > 0 or not _batch_pool.is_empty():
+			for batch in _batch_pool:
+				_clear_blend_batch(batch)
+			_active_batch_count = 0
 		for item in items:
 			if item.has("sprite"):
 				var sprite: Dictionary = item["sprite"]
@@ -5204,6 +5444,409 @@ func _draw() -> void:
 	# GameView._draw() draws ONLY the black background.
 	_sync_blend_batches(items, overlays)
 	_record_draw_time(draw_started)
+
+
+func _clear_blend_batch(batch: _BlendBatch) -> void:
+	batch.use_flat = false
+	batch.items = []
+	batch.overlays = []
+	batch.flat_floats = PackedFloat32Array()
+	batch.flat_indices = PackedInt32Array()
+	batch.extra_items = []
+	batch.ap_data = {}
+	batch.flat_blend = 0
+	batch.last_draw_rev = -1
+	batch.last_atlas_rev = -1
+	batch._last_batch_sig = []
+	batch.atlas = null
+	batch.frozen_texture = null
+	batch.save_transfer_texture = null
+	batch.save_transfer_visible = false
+	batch.visible = false
+
+
+func _draw_flat_direct(
+	texts: Array,
+	ap: Dictionary,
+	draw_save_notice: bool,
+	overlays: Array
+) -> void:
+	const INF_Z := 1 << 60
+	var floats := _flat_sprite_floats
+	var ints := _flat_sprite_ints
+	var scount := mini(
+		_flat_sprite_count,
+		mini(
+			floori(float(floats.size()) / float(SPRITE_FLOAT_STRIDE)),
+			floori(float(ints.size()) / float(SPRITE_INT_STRIDE))
+		)
+	)
+	var tcount := texts.size()
+	var hide_cursor := _flat_hide_cursor
+	var hide_ui := _hide_ui
+
+	var si := 0
+	var sz := INF_Z
+	while si < scount:
+		var num := ints[si * SPRITE_INT_STRIDE + 3]
+		if (hide_cursor and (num == 2998 or num == 2999)) or (hide_ui and _is_hidden_ui_slot(num)):
+			si += 1
+			continue
+		sz = ints[si * SPRITE_INT_STRIDE + 2]
+		break
+
+	var ti := 0
+	var tz := INF_Z
+	if ti < tcount:
+		var first_text: Dictionary = texts[0]
+		tz = int(first_text.get("z", first_text.get("number", 0)))
+
+	var ap_z := 230 if not ap.is_empty() else INF_Z
+	var notice_z := SAVE_NOTICE_Z if draw_save_notice else INF_Z
+
+	# Equal-z tie-break order: sprite < ap < save_notice < text.
+	while si < scount or ti < tcount or ap_z < INF_Z or notice_z < INF_Z:
+		var min_z := sz
+		var kind := 0
+		if ap_z < min_z:
+			min_z = ap_z
+			kind = 1
+		if notice_z < min_z:
+			min_z = notice_z
+			kind = 2
+		if tz < min_z:
+			min_z = tz
+			kind = 3
+
+		if kind == 0:
+			var ii := si * SPRITE_INT_STRIDE
+			var fi := si * SPRITE_FLOAT_STRIDE
+			var page := ints[ii]
+			var blend := ints[ii + 1]
+			var alpha := 1.0 if blend == 3 else floats[fi + 11]
+			if alpha > 0.0:
+				var tex := _atlas_texture_for_page(page)
+				if tex != null:
+					draw_texture_rect_region(
+						tex,
+						Rect2(floats[fi], floats[fi + 1], floats[fi + 2], floats[fi + 3]),
+						Rect2(floats[fi + 4], floats[fi + 5], floats[fi + 6], floats[fi + 7]),
+						Color(floats[fi + 8], floats[fi + 9], floats[fi + 10], alpha)
+					)
+			si += 1
+			sz = INF_Z
+			while si < scount:
+				var next_num := ints[si * SPRITE_INT_STRIDE + 3]
+				if (hide_cursor and (next_num == 2998 or next_num == 2999)) or (hide_ui and _is_hidden_ui_slot(next_num)):
+					si += 1
+					continue
+				sz = ints[si * SPRITE_INT_STRIDE + 2]
+				break
+		elif kind == 1:
+			_draw_action_points(ap)
+			ap_z = INF_Z
+		elif kind == 2:
+			_draw_save_notice()
+			notice_z = INF_Z
+		else:
+			_draw_text(texts[ti])
+			ti += 1
+			if ti < tcount:
+				var next_text: Dictionary = texts[ti]
+				tz = int(next_text.get("z", next_text.get("number", 0)))
+			else:
+				tz = INF_Z
+
+	for overlay in overlays:
+		var colour: Color = overlay["color"]
+		colour.a *= float(overlay["alpha"])
+		if overlay["kind"] == "colour" and colour.a > 0.0:
+			draw_rect(Rect2(Vector2.ZERO, LOGICAL_SIZE), colour)
+		elif overlay["kind"] == "frozen" and frozen_texture != null and colour.a > 0.0:
+			draw_texture_rect(frozen_texture, Rect2(Vector2.ZERO, LOGICAL_SIZE), false, colour)
+
+
+func _sync_blend_batches_flat(
+	texts: Array,
+	ap: Dictionary,
+	draw_save_notice: bool,
+	overlays: Array
+) -> void:
+	const INF_Z := 1 << 60
+	var floats := _flat_sprite_floats
+	var ints := _flat_sprite_ints
+	var scount := mini(
+		_flat_sprite_count,
+		mini(
+			floori(float(floats.size()) / float(SPRITE_FLOAT_STRIDE)),
+			floori(float(ints.size()) / float(SPRITE_INT_STRIDE))
+		)
+	)
+	var tcount := texts.size()
+	var hide_cursor := _flat_hide_cursor
+	var hide_ui := _hide_ui
+	var draw_rev := int(packet.get("draw_revision", -1))
+
+	var si := 0
+	var sz := INF_Z
+	while si < scount:
+		var num := ints[si * SPRITE_INT_STRIDE + 3]
+		if (hide_cursor and (num == 2998 or num == 2999)) or (hide_ui and _is_hidden_ui_slot(num)):
+			si += 1
+			continue
+		sz = ints[si * SPRITE_INT_STRIDE + 2]
+		break
+
+	var ti := 0
+	var tz := INF_Z
+	if ti < tcount:
+		var first_text: Dictionary = texts[0]
+		tz = int(first_text.get("z", first_text.get("number", 0)))
+
+	var ap_z := 230 if not ap.is_empty() else INF_Z
+	var notice_z := SAVE_NOTICE_Z if draw_save_notice else INF_Z
+
+	var batch_idx := 0
+	var cur_blend := -1
+	var cur_page := -1
+	var cur_sprite_hash := 2166136261
+	var cur_has_ap := false
+	var cur_has_notice := false
+	_scratch_batch_indices.clear()
+	_scratch_batch_extras.clear()
+	var empty_overlays: Array = []
+
+	while si < scount or ti < tcount or ap_z < INF_Z or notice_z < INF_Z:
+		var min_z := sz
+		var kind := 0
+		if ap_z < min_z:
+			min_z = ap_z
+			kind = 1
+		if notice_z < min_z:
+			min_z = notice_z
+			kind = 2
+		if tz < min_z:
+			min_z = tz
+			kind = 3
+
+		var item_blend := 0
+		var item_page := 0
+		if kind == 0:
+			var ii := si * SPRITE_INT_STRIDE
+			item_page = ints[ii]
+			item_blend = ints[ii + 1]
+		else:
+			item_page = cur_page if cur_blend == 0 and cur_page >= 0 else 0
+
+		if item_blend != cur_blend or item_page != cur_page:
+			if not _scratch_batch_indices.is_empty():
+				_commit_flat_blend_batch(
+					batch_idx,
+					cur_blend,
+					cur_page,
+					cur_sprite_hash,
+					cur_has_ap,
+					cur_has_notice,
+					ap,
+					empty_overlays,
+					draw_rev
+				)
+				batch_idx += 1
+				_scratch_batch_indices.clear()
+				_scratch_batch_extras.clear()
+				cur_sprite_hash = 2166136261
+				cur_has_ap = false
+				cur_has_notice = false
+			cur_blend = item_blend
+			cur_page = item_page
+
+		if kind == 0:
+			_scratch_batch_indices.append(si)
+			var fi := si * SPRITE_FLOAT_STRIDE
+			var h1 := hash(Vector4(floats[fi], floats[fi + 1], floats[fi + 2], floats[fi + 3]))
+			var h2 := hash(Vector4(floats[fi + 4], floats[fi + 5], floats[fi + 6], floats[fi + 7]))
+			var h3 := hash(Vector4(floats[fi + 8], floats[fi + 9], floats[fi + 10], floats[fi + 11]))
+			cur_sprite_hash = ((cur_sprite_hash & 0xFFFFFFFF) * 16777619) ^ h1
+			cur_sprite_hash = ((cur_sprite_hash & 0xFFFFFFFF) * 16777619) ^ h2
+			cur_sprite_hash = ((cur_sprite_hash & 0xFFFFFFFF) * 16777619) ^ h3
+			si += 1
+			sz = INF_Z
+			while si < scount:
+				var next_num := ints[si * SPRITE_INT_STRIDE + 3]
+				if (hide_cursor and (next_num == 2998 or next_num == 2999)) or (hide_ui and _is_hidden_ui_slot(next_num)):
+					si += 1
+					continue
+				sz = ints[si * SPRITE_INT_STRIDE + 2]
+				break
+		elif kind == 1:
+			_scratch_batch_indices.append(-1)
+			cur_has_ap = true
+			ap_z = INF_Z
+		elif kind == 2:
+			_scratch_batch_indices.append(-2)
+			cur_has_notice = true
+			notice_z = INF_Z
+		else:
+			var extra_pos := _scratch_batch_extras.size()
+			_scratch_batch_extras.append(texts[ti])
+			_scratch_batch_indices.append(-3 - extra_pos)
+			ti += 1
+			if ti < tcount:
+				var next_text: Dictionary = texts[ti]
+				tz = int(next_text.get("z", next_text.get("number", 0)))
+			else:
+				tz = INF_Z
+
+	if not _scratch_batch_indices.is_empty():
+		if overlays.is_empty() or cur_blend == 0:
+			_commit_flat_blend_batch(
+				batch_idx,
+				cur_blend,
+				cur_page,
+				cur_sprite_hash,
+				cur_has_ap,
+				cur_has_notice,
+				ap,
+				overlays,
+				draw_rev
+			)
+			batch_idx += 1
+		else:
+			_commit_flat_blend_batch(
+				batch_idx,
+				cur_blend,
+				cur_page,
+				cur_sprite_hash,
+				cur_has_ap,
+				cur_has_notice,
+				ap,
+				empty_overlays,
+				draw_rev
+			)
+			batch_idx += 1
+			_scratch_batch_indices.clear()
+			_scratch_batch_extras.clear()
+			_commit_flat_blend_batch(
+				batch_idx,
+				0,
+				0,
+				2166136261,
+				false,
+				false,
+				ap,
+				overlays,
+				draw_rev
+			)
+			batch_idx += 1
+	elif not overlays.is_empty():
+		_scratch_batch_indices.clear()
+		_scratch_batch_extras.clear()
+		_commit_flat_blend_batch(
+			batch_idx,
+			0,
+			0,
+			2166136261,
+			false,
+			false,
+			ap,
+			overlays,
+			draw_rev
+		)
+		batch_idx += 1
+
+	for i in range(batch_idx, _batch_pool.size()):
+		if _batch_pool[i].visible or i < _active_batch_count:
+			_clear_blend_batch(_batch_pool[i])
+	_active_batch_count = batch_idx
+
+
+func _commit_flat_blend_batch(
+	batch_idx: int,
+	blend: int,
+	page: int,
+	sprite_hash: int,
+	has_ap: bool,
+	has_notice: bool,
+	ap: Dictionary,
+	batch_overlays: Array,
+	draw_rev: int
+) -> void:
+	while _batch_pool.size() <= batch_idx:
+		var new_batch := _BlendBatch.new()
+		new_batch.name = "BatchLayer%d" % _batch_pool.size()
+		new_batch.texture_filter = texture_filter
+		add_child(new_batch)
+		_batch_pool.append(new_batch)
+
+	var batch := _batch_pool[batch_idx]
+	if batch_idx > 0 and batch.get_index() < _batch_pool[batch_idx - 1].get_index():
+		move_child(batch, _batch_pool[batch_idx - 1].get_index() + 1)
+
+	var tex := _atlas_texture_for_page(page)
+	var atlas_rev := atlas_revisions[page] if page >= 0 and page < atlas_revisions.size() else atlas_len
+	var save_transfer_vis := _save_transfer_visible() if has_notice else false
+	var save_tex: Texture2D = save_return_texture if has_notice and not _wolf_at_title() else null
+	var has_overlays := not batch_overlays.is_empty()
+	var tex_id := tex.get_instance_id() if tex != null else 0
+	var save_tex_id := save_tex.get_instance_id() if save_tex != null else 0
+	var frozen_id := (frozen_texture.get_instance_id() if frozen_texture != null else 0) if has_overlays else 0
+	var freeze_gen := perf_freeze_captures if has_overlays else 0
+	var ap_cur := int(ap.get("current", -1)) if has_ap else -1
+	var ap_max := int(ap.get("max", -1)) if has_ap else -1
+	var ap_bar: Rect2 = ap.get("bar", Rect2()) if has_ap else Rect2()
+	var sig := [
+		blend,
+		page,
+		tex_id,
+		atlas_rev,
+		texture_filter,
+		sprite_hash,
+		has_ap,
+		ap_cur,
+		ap_max,
+		ap_bar,
+		has_notice,
+		save_transfer_vis,
+		save_tex_id,
+		frozen_id,
+		freeze_gen,
+	]
+
+	var dirty := (
+		not batch.visible
+		or not batch.use_flat
+		or batch.last_atlas_rev != atlas_rev
+		or batch._last_batch_sig != sig
+		or batch.flat_indices != _scratch_batch_indices
+		or batch.extra_items != _scratch_batch_extras
+		or batch.overlays != batch_overlays
+	)
+	batch.flat_floats = _flat_sprite_floats
+	batch.last_draw_rev = draw_rev
+	if not dirty:
+		return
+
+	batch.use_flat = true
+	batch.items = []
+	batch.flat_blend = blend
+	batch.material = _material_for_blend(blend)
+	batch.texture_filter = texture_filter
+	batch.flat_indices = _scratch_batch_indices.duplicate()
+	batch.extra_items = _scratch_batch_extras.duplicate()
+	batch.ap_data = ap if has_ap else {}
+	batch.overlays = batch_overlays
+	batch.atlas = tex
+	batch.bold_font = bold_font
+	batch.regular_font = regular_font
+	batch.frozen_texture = frozen_texture if has_overlays else null
+	batch.save_transfer_texture = save_tex
+	batch.save_transfer_visible = save_transfer_vis
+	batch.save_transfer_bold_font = bold_font
+	batch.save_transfer_regular_font = regular_font
+	batch.last_atlas_rev = atlas_rev
+	batch._last_batch_sig = sig
+	batch.visible = true
+	batch.queue_redraw()
 
 
 func _sync_blend_batches(items: Array, overlays: Array) -> void:
@@ -5255,6 +5898,12 @@ func _sync_blend_batches(items: Array, overlays: Array) -> void:
 		var batch := _batch_pool[i]
 		if i > 0 and batch.get_index() < _batch_pool[i - 1].get_index():
 			move_child(batch, _batch_pool[i - 1].get_index() + 1)
+		batch.use_flat = false
+		batch.flat_indices = PackedInt32Array()
+		batch.extra_items = []
+		batch.last_draw_rev = -1
+		batch.last_atlas_rev = -1
+		batch._last_batch_sig = []
 		batch.material = _material_for_blend(b_info["blend"])
 		batch.items = b_info["items"]
 		batch.overlays = b_info["overlays"]
@@ -5270,14 +5919,8 @@ func _sync_blend_batches(items: Array, overlays: Array) -> void:
 		batch.queue_redraw()
 
 	for i in range(batches.size(), _batch_pool.size()):
-		var unused := _batch_pool[i]
-		unused.items.clear()
-		unused.overlays.clear()
-		unused.atlas = null
-		unused.frozen_texture = null
-		unused.save_transfer_texture = null
-		unused.save_transfer_visible = false
-		unused.visible = false
+		_clear_blend_batch(_batch_pool[i])
+	_active_batch_count = batches.size()
 
 
 func _record_draw_time(started: int) -> void:
@@ -5469,6 +6112,16 @@ func _pause_audio_for_background() -> void:
 	if _app_audio_paused:
 		return
 	_app_audio_paused = true
+	_bgm_load_gen += 1
+	if _bgm_loading:
+		_bgm_loading = false
+		if bgm_player == null or not bgm_player.playing:
+			bgm_file = ""
+	_bgs_load_gen += 1
+	if _bgs_loading:
+		_bgs_loading = false
+		if bgs_player == null or not bgs_player.playing:
+			bgs_file = ""
 	_clear_pending_se()
 	if AudioServer.get_bus_count() > 0 and not AudioServer.is_bus_mute(0):
 		AudioServer.set_bus_mute(0, true)
@@ -5578,28 +6231,54 @@ func _apply_sounds(sounds: Array) -> void:
 					continue
 				bgm_track_vol = track_vol
 				var effective := bgm_track_vol * master_bgm_vol
-				bgm_player.pitch_scale = pitch
 				# Several events reissue the current track. Restarting it from 0 s was
-				# the audible stutter; keep the running voice and only refresh volume.
-				if file == bgm_file and bgm_player.playing:
+				# the audible stutter; keep the running voice (or in-flight decode) and
+				# only refresh volume/pitch.
+				if file == bgm_file:
+					if _bgm_loading:
+						_bgm_pending_vol = track_vol
+						_bgm_pending_pitch = pitch
+						_bgm_pending_frames = frames
+						continue
+					if bgm_player.playing:
+						bgm_player.pitch_scale = pitch
+						if bgm_tween != null and bgm_tween.is_valid():
+							bgm_tween.kill()
+						bgm_player.volume_db = _gain_to_db(effective)
+						continue
+				var path := data_root.path_join(file) if not data_root.is_empty() else ""
+				var use_sync := (
+					audio_cache.has(path)
+					or DisplayServer.get_name() == "headless"
+					or not capture_path.is_empty()
+					or wolf == null
+					or data_root.is_empty()
+				)
+				if use_sync:
+					_bgm_load_gen += 1
+					_bgm_loading = false
+					var stream := _load_audio(file)
+					if stream == null:
+						continue
+					bgm_file = file
+					_start_looping_stream(bgm_player, true, stream, effective, pitch, frames)
+				else:
+					_bgm_load_gen += 1
+					var gen := _bgm_load_gen
+					bgm_file = file
+					_bgm_loading = true
+					_bgm_pending_vol = track_vol
+					_bgm_pending_pitch = pitch
+					_bgm_pending_frames = frames
 					if bgm_tween != null and bgm_tween.is_valid():
 						bgm_tween.kill()
-					bgm_player.volume_db = _gain_to_db(effective)
-					continue
-				var stream := _load_audio(file)
-				if stream == null:
-					continue
-				_mark_bgm_loop(stream)
-				if bgm_tween != null and bgm_tween.is_valid():
-					bgm_tween.kill()
-				bgm_player.stream = stream
-				bgm_player.volume_db = -80.0 if frames > 0 else _gain_to_db(effective)
-				bgm_player.play()
-				bgm_file = file
-				if frames > 0:
-					bgm_tween = create_tween()
-					bgm_tween.tween_property(bgm_player, "volume_db", _gain_to_db(effective), float(frames) / 60.0)
+						bgm_tween = null
+					if not _start_async_audio_load("bgm", gen, file, path, track_vol, pitch, frames):
+						_bgm_loading = false
+						bgm_file = ""
 			elif action == "stop":
+				_bgm_load_gen += 1
+				_bgm_loading = false
 				bgm_file = ""
 				if bgm_tween != null and bgm_tween.is_valid():
 					bgm_tween.kill()
@@ -5615,26 +6294,51 @@ func _apply_sounds(sounds: Array) -> void:
 					continue
 				bgs_track_vol = track_vol
 				var effective := bgs_track_vol * master_bgm_vol
-				bgs_player.pitch_scale = pitch
-				if file == bgs_file and bgs_player.playing:
+				if file == bgs_file:
+					if _bgs_loading:
+						_bgs_pending_vol = track_vol
+						_bgs_pending_pitch = pitch
+						_bgs_pending_frames = frames
+						continue
+					if bgs_player.playing:
+						bgs_player.pitch_scale = pitch
+						if bgs_tween != null and bgs_tween.is_valid():
+							bgs_tween.kill()
+						bgs_player.volume_db = _gain_to_db(effective)
+						continue
+				var path := data_root.path_join(file) if not data_root.is_empty() else ""
+				var use_sync := (
+					audio_cache.has(path)
+					or DisplayServer.get_name() == "headless"
+					or not capture_path.is_empty()
+					or wolf == null
+					or data_root.is_empty()
+				)
+				if use_sync:
+					_bgs_load_gen += 1
+					_bgs_loading = false
+					var stream := _load_audio(file)
+					if stream == null:
+						continue
+					bgs_file = file
+					_start_looping_stream(bgs_player, false, stream, effective, pitch, frames)
+				else:
+					_bgs_load_gen += 1
+					var gen := _bgs_load_gen
+					bgs_file = file
+					_bgs_loading = true
+					_bgs_pending_vol = track_vol
+					_bgs_pending_pitch = pitch
+					_bgs_pending_frames = frames
 					if bgs_tween != null and bgs_tween.is_valid():
 						bgs_tween.kill()
-					bgs_player.volume_db = _gain_to_db(effective)
-					continue
-				var stream := _load_audio(file)
-				if stream == null:
-					continue
-				_mark_bgm_loop(stream)
-				if bgs_tween != null and bgs_tween.is_valid():
-					bgs_tween.kill()
-				bgs_player.stream = stream
-				bgs_player.volume_db = -80.0 if frames > 0 else _gain_to_db(effective)
-				bgs_player.play()
-				bgs_file = file
-				if frames > 0:
-					bgs_tween = create_tween()
-					bgs_tween.tween_property(bgs_player, "volume_db", _gain_to_db(effective), float(frames) / 60.0)
+						bgs_tween = null
+					if not _start_async_audio_load("bgs", gen, file, path, track_vol, pitch, frames):
+						_bgs_loading = false
+						bgs_file = ""
 			elif action == "stop":
+				_bgs_load_gen += 1
+				_bgs_loading = false
 				bgs_file = ""
 				if bgs_tween != null and bgs_tween.is_valid():
 					bgs_tween.kill()
@@ -5735,6 +6439,252 @@ func _mark_bgm_loop(stream: AudioStream) -> void:
 		(stream as AudioStreamMP3).loop = true
 
 
+func _start_looping_stream(
+	player: AudioStreamPlayer,
+	is_bgm: bool,
+	stream: AudioStream,
+	effective: float,
+	pitch: float,
+	frames: int
+) -> void:
+	_mark_bgm_loop(stream)
+	if is_bgm:
+		if bgm_tween != null and bgm_tween.is_valid():
+			bgm_tween.kill()
+			bgm_tween = null
+	else:
+		if bgs_tween != null and bgs_tween.is_valid():
+			bgs_tween.kill()
+			bgs_tween = null
+	player.pitch_scale = pitch
+	player.stream = stream
+	player.volume_db = -80.0 if frames > 0 else _gain_to_db(effective)
+	player.play()
+	if frames > 0:
+		var tween := create_tween()
+		tween.tween_property(player, "volume_db", _gain_to_db(effective), float(frames) / 60.0)
+		if is_bgm:
+			bgm_tween = tween
+		else:
+			bgs_tween = tween
+
+
+## WolfGame is single-threaded (gdext without experimental-threads), so any
+## media.pak read MUST happen on the main thread before handing decoding to
+## WorkerThreadPool; loose disk files read and decode entirely on the worker.
+func _start_async_audio_load(
+	channel: String,
+	gen: int,
+	file: String,
+	path: String,
+	track_vol: float,
+	pitch: float,
+	frames: int
+) -> bool:
+	if FileAccess.file_exists(path):
+		var task_id := WorkerThreadPool.add_task(func() -> void:
+			var decoded := _decode_audio_from_file(path)
+			call_deferred(
+				"_on_async_audio_loaded",
+				channel,
+				gen,
+				file,
+				path,
+				decoded["stream"],
+				int(decoded["raw_size"]),
+				track_vol,
+				pitch,
+				frames
+			)
+		)
+		_audio_worker_tasks.append(task_id)
+		return true
+	if wolf != null and wolf.has_method("read_media"):
+		var packed: PackedByteArray = wolf.read_media(file)
+		if packed.is_empty():
+			push_warning("audio: cannot load " + _sanitize_log_text(path))
+			return false
+		var task_id := WorkerThreadPool.add_task(func() -> void:
+			var decoded := _decode_audio_from_buffer(path, packed)
+			call_deferred(
+				"_on_async_audio_loaded",
+				channel,
+				gen,
+				file,
+				path,
+				decoded["stream"],
+				int(decoded["raw_size"]),
+				track_vol,
+				pitch,
+				frames
+			)
+		)
+		_audio_worker_tasks.append(task_id)
+		return true
+	push_warning("audio: cannot load " + _sanitize_log_text(path))
+	return false
+
+
+func _on_async_audio_loaded(
+	channel: String,
+	gen: int,
+	file: String,
+	path: String,
+	stream: AudioStream,
+	raw_size: int,
+	track_vol: float,
+	pitch: float,
+	frames: int
+) -> void:
+	if _exiting_tree:
+		return
+	if stream == null:
+		push_warning("audio: cannot load " + _sanitize_log_text(path))
+		if channel == "bgm" and gen == _bgm_load_gen:
+			_bgm_loading = false
+			bgm_file = ""
+		elif channel == "bgs" and gen == _bgs_load_gen:
+			_bgs_loading = false
+			bgs_file = ""
+		return
+	if not _app_audio_paused:
+		_store_audio_cache(path, stream, raw_size)
+	if _app_audio_paused:
+		if channel == "bgm" and gen == _bgm_load_gen:
+			_bgm_loading = false
+		elif channel == "bgs" and gen == _bgs_load_gen:
+			_bgs_loading = false
+		return
+	if channel == "bgm":
+		if gen != _bgm_load_gen:
+			return
+		_bgm_loading = false
+		if bgm_player == null:
+			return
+		var vol := _bgm_pending_vol if file == bgm_file else track_vol
+		var p := _bgm_pending_pitch if file == bgm_file else pitch
+		var f := _bgm_pending_frames if file == bgm_file else frames
+		bgm_track_vol = vol
+		bgm_file = file
+		_start_looping_stream(bgm_player, true, stream, bgm_track_vol * master_bgm_vol, p, f)
+	elif channel == "bgs":
+		if gen != _bgs_load_gen:
+			return
+		_bgs_loading = false
+		if bgs_player == null:
+			return
+		var vol := _bgs_pending_vol if file == bgs_file else track_vol
+		var p := _bgs_pending_pitch if file == bgs_file else pitch
+		var f := _bgs_pending_frames if file == bgs_file else frames
+		bgs_track_vol = vol
+		bgs_file = file
+		_start_looping_stream(bgs_player, false, stream, bgs_track_vol * master_bgm_vol, p, f)
+
+
+func _reap_audio_worker_tasks() -> void:
+	if _audio_worker_tasks.is_empty():
+		return
+	var remaining: Array[int] = []
+	for task_id in _audio_worker_tasks:
+		if WorkerThreadPool.is_task_completed(task_id):
+			WorkerThreadPool.wait_for_task_completion(task_id)
+		else:
+			remaining.append(task_id)
+	_audio_worker_tasks = remaining
+
+
+func _prewarm_ui_se() -> void:
+	if _exiting_tree or data_root.is_empty():
+		return
+	var has_loose_se_dir := DirAccess.dir_exists_absolute(data_root.path_join("SE"))
+	for file in PREWARM_UI_SE_FILES:
+		var path := data_root.path_join(file)
+		if audio_cache.has(path):
+			continue
+		if FileAccess.file_exists(path):
+			var decoded := _decode_audio_from_file(path)
+			var stream: AudioStream = decoded.get("stream", null)
+			if stream != null:
+				_store_audio_cache(path, stream, int(decoded.get("raw_size", 0)))
+		elif not has_loose_se_dir and wolf != null and wolf.has_method("read_media"):
+			var packed: PackedByteArray = wolf.read_media(file)
+			if not packed.is_empty():
+				var decoded := _decode_audio_from_buffer(path, packed)
+				var stream: AudioStream = decoded.get("stream", null)
+				if stream != null:
+					_store_audio_cache(path, stream, int(decoded.get("raw_size", 0)))
+
+
+func _audio_stream_memory_bytes(stream: AudioStream, raw_size: int) -> int:
+	if stream is AudioStreamWAV:
+		return maxi(raw_size, (stream as AudioStreamWAV).data.size())
+	return maxi(0, raw_size)
+
+
+func _store_audio_cache(path: String, stream: AudioStream, raw_size: int) -> void:
+	if path.is_empty() or stream == null:
+		return
+	var mem_bytes := _audio_stream_memory_bytes(stream, raw_size)
+	if audio_cache.has(path):
+		audio_cache_total_bytes = maxi(0, audio_cache_total_bytes - int(audio_cache_sizes.get(path, 0)))
+		_touch_audio_cache(path)
+	else:
+		audio_cache_order.append(path)
+	audio_cache[path] = stream
+	audio_cache_sizes[path] = mem_bytes
+	audio_cache_total_bytes += mem_bytes
+	_prune_audio_cache()
+
+
+static func _sniff_audio_format(path: String, head: PackedByteArray) -> String:
+	if head.size() >= 4 \
+			and head[0] == 0x4F and head[1] == 0x67 \
+			and head[2] == 0x67 and head[3] == 0x53:
+		return "ogg"
+	if head.size() >= 3 \
+			and head[0] == 0x49 and head[1] == 0x44 and head[2] == 0x33:
+		return "mp3"
+	if head.size() >= 12 \
+			and head[0] == 0x52 and head[1] == 0x49 \
+			and head[2] == 0x46 and head[3] == 0x46 \
+			and head[8] == 0x57 and head[9] == 0x41 \
+			and head[10] == 0x56 and head[11] == 0x45:
+		return "wav"
+	return path.get_extension().to_lower()
+
+
+static func _decode_audio_from_file(path: String) -> Dictionary:
+	var file_access := FileAccess.open(path, FileAccess.READ)
+	if file_access == null:
+		return {"stream": null, "raw_size": 0, "format": path.get_extension().to_lower()}
+	var raw_size := file_access.get_length()
+	var head := file_access.get_buffer(mini(12, raw_size))
+	file_access.close()
+	var format := _sniff_audio_format(path, head)
+	var stream: AudioStream = null
+	match format:
+		"ogg":
+			stream = AudioStreamOggVorbis.load_from_file(path)
+		"mp3":
+			stream = AudioStreamMP3.load_from_file(path)
+		"wav":
+			stream = AudioStreamWAV.load_from_file(path)
+	return {"stream": stream, "raw_size": raw_size, "format": format}
+
+
+static func _decode_audio_from_buffer(path: String, packed: PackedByteArray) -> Dictionary:
+	var format := _sniff_audio_format(path, packed)
+	var stream: AudioStream = null
+	match format:
+		"ogg":
+			stream = AudioStreamOggVorbis.load_from_buffer(packed)
+		"mp3":
+			stream = AudioStreamMP3.load_from_buffer(packed)
+		"wav":
+			stream = AudioStreamWAV.load_from_buffer(packed)
+	return {"stream": stream, "raw_size": packed.size(), "format": format}
+
+
 func _load_audio(file: String) -> AudioStream:
 	if file.is_empty() or data_root.is_empty():
 		return null
@@ -5742,60 +6692,22 @@ func _load_audio(file: String) -> AudioStream:
 	if audio_cache.has(path):
 		_touch_audio_cache(path)
 		return audio_cache[path]
-	var packed := PackedByteArray()
-	if wolf != null and wolf.has_method("read_media"):
-		packed = wolf.read_media(file)
-	var payload_size := packed.size()
-	if payload_size == 0:
-		var file_access := FileAccess.open(path, FileAccess.READ)
-		if file_access != null:
-			payload_size = file_access.get_length()
-	var stream: AudioStream = null
-	var format := path.get_extension().to_lower()
-	if packed.size() >= 4 \
-			and packed[0] == 0x4F and packed[1] == 0x67 \
-			and packed[2] == 0x67 and packed[3] == 0x53:
-		format = "ogg"
-	elif packed.size() >= 3 \
-			and packed[0] == 0x49 and packed[1] == 0x44 and packed[2] == 0x33:
-		format = "mp3"
-	elif packed.size() >= 12 \
-			and packed[0] == 0x52 and packed[1] == 0x49 \
-			and packed[2] == 0x46 and packed[3] == 0x46 \
-			and packed[8] == 0x57 and packed[9] == 0x41 \
-			and packed[10] == 0x56 and packed[11] == 0x45:
-		format = "wav"
-	match format:
-		"ogg":
-			if not packed.is_empty():
-				stream = AudioStreamOggVorbis.load_from_buffer(packed)
-			if stream == null:
-				stream = AudioStreamOggVorbis.load_from_file(path)
-		"mp3":
-			if not packed.is_empty():
-				stream = AudioStreamMP3.load_from_buffer(packed)
-			if stream == null:
-				stream = AudioStreamMP3.load_from_file(path)
-		"wav":
-			if not packed.is_empty():
-				stream = AudioStreamWAV.load_from_buffer(packed)
-			if stream == null:
-				stream = AudioStreamWAV.load_from_file(path)
-		_:
-			push_warning("audio: unsupported extension " + _sanitize_log_text(path))
+	var decoded: Dictionary = {}
+	if FileAccess.file_exists(path):
+		decoded = _decode_audio_from_file(path)
+	if decoded.get("stream", null) == null and wolf != null and wolf.has_method("read_media"):
+		var packed: PackedByteArray = wolf.read_media(file)
+		if not packed.is_empty():
+			decoded = _decode_audio_from_buffer(path, packed)
+	var stream: AudioStream = decoded.get("stream", null)
+	var raw_size := int(decoded.get("raw_size", 0))
+	var format := str(decoded.get("format", path.get_extension().to_lower()))
 	if stream == null:
+		if format != "ogg" and format != "mp3" and format != "wav":
+			push_warning("audio: unsupported extension " + _sanitize_log_text(path))
 		push_warning("audio: cannot load " + _sanitize_log_text(path))
 		return null
-	var clamped_size := maxi(0, payload_size)
-	if audio_cache.has(path):
-		audio_cache_total_bytes = maxi(0, audio_cache_total_bytes - int(audio_cache_sizes.get(path, 0)))
-		_touch_audio_cache(path)
-	else:
-		audio_cache_order.append(path)
-	audio_cache[path] = stream
-	audio_cache_sizes[path] = clamped_size
-	audio_cache_total_bytes += clamped_size
-	_prune_audio_cache()
+	_store_audio_cache(path, stream, raw_size)
 	return stream
 
 
@@ -5923,6 +6835,7 @@ func _sync_atlas() -> void:
 			atlas_textures.clear()
 			atlas_revisions.clear()
 			atlas_pixel_sizes.clear()
+			atlas_oversized.clear()
 			atlas_texture = null
 			atlas_len = generation
 			atlas_pixel_size = Vector2i.ZERO
@@ -5933,11 +6846,13 @@ func _sync_atlas() -> void:
 			atlas_textures.resize(page_count)
 			atlas_revisions.resize(page_count)
 			atlas_pixel_sizes.resize(page_count)
+			atlas_oversized.resize(page_count)
 		else:
 			while atlas_textures.size() < page_count:
 				atlas_textures.append(null)
 				atlas_revisions.append(-1)
 				atlas_pixel_sizes.append(Vector2i.ZERO)
+				atlas_oversized.append(false)
 		for page in range(page_count):
 			var rev := int(wolf.atlas_page_revision(page))
 			if rev == atlas_revisions[page] and atlas_textures[page] != null:
@@ -5950,6 +6865,7 @@ func _sync_atlas() -> void:
 				atlas_textures[page] = null
 				atlas_revisions[page] = -1
 				atlas_pixel_sizes[page] = Vector2i.ZERO
+				atlas_oversized[page] = false
 				continue
 			var bytes: PackedByteArray = wolf.atlas_page_pixels(page)
 			var expected: int = size.x * size.y * 4
@@ -5961,16 +6877,26 @@ func _sync_atlas() -> void:
 				atlas_textures[page] = null
 				atlas_revisions[page] = -1
 				atlas_pixel_sizes[page] = Vector2i.ZERO
+				atlas_oversized[page] = false
 				_atlas_sync_changed = true
 				continue
+			var is_oversized := (
+				bool(wolf.atlas_page_is_oversized(page))
+				if wolf.has_method("atlas_page_is_oversized")
+				else false
+			)
 			var image := Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
-			if atlas_textures[page] == null or atlas_pixel_sizes[page] != size:
+			# Oversized pages are immutable once created and must never receive update().
+			if atlas_textures[page] == null or atlas_pixel_sizes[page] != size or is_oversized or atlas_oversized[page]:
 				atlas_textures[page] = ImageTexture.create_from_image(image)
 				atlas_pixel_sizes[page] = size
 			else:
 				# Reuse the GPU texture to avoid a full allocation per page revision.
 				atlas_textures[page].update(image)
+			atlas_oversized[page] = is_oversized
 			atlas_revisions[page] = rev
+			if wolf.has_method("ack_atlas_page_uploaded"):
+				wolf.ack_atlas_page_uploaded(page, rev)
 			_atlas_sync_changed = true
 			perf_sync_uploads += 1
 			perf_sync_bytes += bytes.size()
@@ -5994,6 +6920,7 @@ func _sync_atlas() -> void:
 		atlas_textures.clear()
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
+		atlas_oversized.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -6009,6 +6936,7 @@ func _sync_atlas() -> void:
 		atlas_textures.clear()
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
+		atlas_oversized.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -6026,6 +6954,8 @@ func _sync_atlas() -> void:
 	atlas_revisions.append(generation)
 	atlas_pixel_sizes.clear()
 	atlas_pixel_sizes.append(size)
+	atlas_oversized.clear()
+	atlas_oversized.append(false)
 	_atlas_sync_changed = true
 	perf_sync_uploads += 1
 	perf_sync_bytes += bytes.size()
@@ -6762,6 +7692,9 @@ func _load_font(is_bold: bool) -> Font:
 		)
 		return android
 	if _is_ios_runtime():
+		if not is_bold and bold_font is FontFile:
+			print("font: regular <- reusing iOS bold FontFile")
+			return bold_font
 		if not data_root.is_empty():
 			var ios_font_path := data_root.path_join(IOS_BUNDLED_FONT_NAME)
 			if FileAccess.file_exists(ios_font_path):
@@ -6782,6 +7715,18 @@ func _load_font(is_bold: bool) -> Font:
 			% [kind, str(IOS_SYSTEM_FONT_NAMES)]
 		)
 		return ios_system
+	if OS.has_feature("windows") and OS.get_environment("WOLF_BUNDLED_FONT").strip_edges() != "1":
+		var win_sys := SystemFont.new()
+		# Keep "Microsoft YaHei" first so face 0 metrics match WolfText._uses_yahei_metrics.
+		win_sys.font_names = PackedStringArray(WINDOWS_SYSTEM_FONT_NAMES)
+		win_sys.font_weight = 700 if is_bold else 400
+		win_sys.allow_system_fallback = true
+		if win_sys.get_ascent(64) > 0.0:
+			print(
+				"font: %s <- Windows SystemFont %s"
+				% [kind, str(WINDOWS_SYSTEM_FONT_NAMES)]
+			)
+			return win_sys
 	var candidates: Array[String] = []
 	candidates.append(WINDOWS_FONT_BOLD if is_bold else WINDOWS_FONT_REGULAR)
 	if not data_root.is_empty():
@@ -6810,6 +7755,8 @@ func _make_system_ui_font(is_bold: bool) -> Font:
 		names = ANDROID_SYSTEM_FONT_NAMES
 	elif _is_ios_runtime():
 		names = IOS_SYSTEM_FONT_NAMES
+	elif OS.has_feature("windows"):
+		names = WINDOWS_SYSTEM_FONT_NAMES
 	system.font_names = PackedStringArray(names)
 	system.font_weight = 700 if is_bold else 400
 	system.allow_system_fallback = true
@@ -6846,6 +7793,8 @@ func _release_held(godot_keycode: int) -> void:
 
 ## The WOLF keyboard codes (scancode + 100) held this frame, in press order.
 func _raw_key_codes() -> PackedInt32Array:
+	if held_order.is_empty() and _joypad_raw.is_empty() and not (_skip_mode or _hold_skip_active or _joy_rt_skip_held):
+		return _empty_raw_keys
 	var codes := PackedInt32Array()
 	for godot_keycode in held_order:
 		var code := WolfKeysLib.wolf_code(godot_keycode)
@@ -6861,13 +7810,16 @@ func _raw_key_codes() -> PackedInt32Array:
 
 
 func _key_bits(raw_keys: PackedInt32Array) -> int:
+	if raw_keys.is_empty():
+		return 0
 	# Same rules as `App::bits()` in wolf-cli play: Sys52/54/56 are read live from
 	# the game, so rebinding in CE132 takes effect without a restart.
 	var revision: int = wolf.key_config_revision()
 	if revision != key_config_revision_cache:
 		key_config_revision_cache = revision
-		key_config_cache = Array(wolf.key_config())
-	return WolfKeysLib.bits_for(Array(raw_keys), key_config_cache)
+		var cfg: Variant = wolf.key_config()
+		key_config_cache = cfg if cfg is PackedInt32Array else PackedInt32Array(cfg)
+	return WolfKeysLib.bits_for_packed(raw_keys, key_config_cache)
 
 
 func _mouse_buttons(skip_level: bool = false) -> int:

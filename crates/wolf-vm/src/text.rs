@@ -76,6 +76,34 @@ impl VarLookup for NoVars {
     }
 }
 
+/// Expand every variable escape in `text`, borrowing `text` directly when no
+/// substitution occurs.
+///
+/// Unrecognised escapes are copied through verbatim, so the result can be used
+/// for filename and label lookup without corrupting the name. The loop is
+/// bounded: 64 passes, then we give up and return what we have (a self-referential
+/// label such as `\cself[\cself[0]]` where slot 0 holds text is data-dependent and
+/// must never hang the interpreter).
+#[must_use]
+pub fn expand_cow<'a, L: VarLookup + ?Sized>(
+    text: &'a str,
+    lookup: &mut L,
+) -> std::borrow::Cow<'a, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let Some(mut out) = expand_once(text, lookup) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    for _ in 1..64 {
+        match expand_once(&out, lookup) {
+            Some(next) => out = next,
+            None => break,
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Expand every variable escape in `text`.
 ///
 /// Unrecognised escapes are copied through verbatim, so the result can be used
@@ -85,14 +113,10 @@ impl VarLookup for NoVars {
 /// must never hang the interpreter).
 #[must_use]
 pub fn expand<L: VarLookup + ?Sized>(text: &str, lookup: &mut L) -> String {
-    let mut out = text.to_owned();
-    for _ in 0..64 {
-        match expand_once(&out, lookup) {
-            Some(next) => out = next,
-            None => break,
-        }
+    if !text.contains('\\') {
+        return text.to_owned();
     }
-    out
+    expand_cow(text, lookup).into_owned()
 }
 
 /// True when `text` contains at least one recognisable escape.
@@ -513,5 +537,47 @@ mod tests {
         assert_eq!(eval_magic(Magic::decode(9_000_000), &mut f), 99);
         // Opaque sentinels read as 0, never as a bogus slot.
         assert_eq!(eval_magic(Magic::decode(-1_000_000), &mut f), 0);
+    }
+
+    #[test]
+    fn expand_cow_borrows_when_unchanged_and_owns_when_expanded() {
+        let mut f = fixed();
+        let plain = "plain text without escapes";
+        let out = expand_cow(plain, &mut f);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), plain);
+        assert_eq!(out.as_ptr(), plain.as_ptr());
+
+        for non_var in [
+            r"\c[6]coloured\c[0]",
+            r"line\nbreak",
+            r"\",
+            r"\[0]",
+            r"\cself[x]",
+        ] {
+            let out = expand_cow(non_var, &mut f);
+            assert!(
+                matches!(out, std::borrow::Cow::Borrowed(_)),
+                "expected Borrowed for {non_var:?}"
+            );
+            assert_eq!(out.as_ref(), non_var);
+            assert_eq!(out.as_ptr(), non_var.as_ptr());
+        }
+
+        for (raw, expected) in [
+            (r"front\cself[0]", "front7"),
+            (r"\v[1]", "200"),
+            (r"\s[0]", "sfx"),
+            (r"\cdb[0:12:0]", "英雄"),
+            (r"\cself[\cself[0]]", ""),
+        ] {
+            let out = expand_cow(raw, &mut f);
+            assert!(
+                matches!(out, std::borrow::Cow::Owned(_)),
+                "expected Owned for {raw:?}"
+            );
+            assert_eq!(out.as_ref(), expected);
+            assert_eq!(expand(raw, &mut f), expected);
+        }
     }
 }

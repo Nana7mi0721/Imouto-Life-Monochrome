@@ -34,8 +34,8 @@ use wolf_vm::{
 
 use crate::assets::Assets;
 use crate::atlas::{
-    sprite_from_with, sprites_with_panel_rect_excluding_paged, Atlas, AtlasPacker, PagedSpriteQuad,
-    SpriteQuad,
+    sprite_from_with, sprites_with_panel_rect_excluding_paged,
+    sprites_with_panel_rect_excluding_paged_into, Atlas, AtlasPacker, PagedSpriteQuad, SpriteQuad,
 };
 use crate::auto_events::AutoEvents;
 use crate::db::Databases;
@@ -3013,26 +3013,37 @@ impl Game {
     /// tile data and for a game whose TileSetData.dat is absent, which keeps headless
     /// event-only runs working exactly as before.
     pub fn tile_quads(&mut self, atlas: &mut Atlas) -> Vec<SpriteQuad> {
+        let mut out = Vec::new();
+        self.tile_quads_into(atlas, &mut out);
+        out
+    }
+
+    /// Clears `out` and fills it with the tile-layer quads for the current map.
+    ///
+    /// Reuses the caller's `Vec` and borrows directly from [`TileMap::quads_slice`]
+    /// so steady-state draws avoid intermediate allocations.
+    pub fn tile_quads_into(&mut self, atlas: &mut Atlas, out: &mut Vec<SpriteQuad>) {
+        out.clear();
         let Some(tilemap) = self.tilemap.as_mut() else {
-            return Vec::new();
+            return;
         };
         // The camera is fixed at the map origin: all playable maps in this game fit the
         // 1024x576 viewport at their origin, and Sys 104/105 are engine scroll *outputs*
         // with no script state behind them.
         //
-        // `quads` caches the drawn list against this map plus the autotile animation
-        // phase (playtime_frames % period), so a static map is built once and every later
-        // draw is a clone. The screen tint is applied to the clone, never cached.
-        let mut quads = tilemap.quads(
+        // `quads_slice` caches the drawn list against this map plus the autotile
+        // animation phase (playtime_frames % period). Screen tint is applied into `out`,
+        // never cached on the tilemap.
+        let quads = tilemap.quads_slice(
             atlas,
             &mut self.assets,
             [0, 0],
             [crate::picture::SCREEN_W, crate::picture::SCREEN_H],
             self.playtime_frames,
         );
-        self.apply_screen_tint(&mut quads, false);
+        out.extend_from_slice(quads);
+        self.apply_screen_tint(out, false);
         self.drain_asset_fallbacks();
-        quads
     }
 
     /// Map scenery background quad to draw behind map tiles and pictures, if configured.
@@ -3080,6 +3091,19 @@ impl Game {
 
     /// [`Self::picture_quads`] returning page-tagged quads for multi-page atlases.
     pub fn picture_quads_paged<P: AtlasPacker>(&mut self, atlas: &mut P) -> Vec<PagedSpriteQuad> {
+        let mut out = Vec::new();
+        self.picture_quads_paged_into(atlas, &mut out);
+        out
+    }
+
+    /// Clears `out` and fills it with page-tagged picture quads for this frame.
+    ///
+    /// Reusing a caller-owned `Vec` avoids reallocating the draw list across frames.
+    pub fn picture_quads_paged_into<P: AtlasPacker>(
+        &mut self,
+        atlas: &mut P,
+        out: &mut Vec<PagedSpriteQuad>,
+    ) {
         let balloon_frame = self.balloon_frame_render_rect();
         let balloon_owns_message = self.balloon_owns_message();
         // CE270's picture mode owns the whole message presentation, so the
@@ -3095,79 +3119,62 @@ impl Game {
         } else {
             &[]
         };
-        let mut quads = sprites_with_panel_rect_excluding_paged(
+        sprites_with_panel_rect_excluding_paged_into(
             atlas,
             &self.screen,
             &mut self.assets,
             balloon_frame.map(|rect| (BALLOON_FRAME_PICTURE, rect)),
             excluded,
+            out,
         );
-        // Slot 230 is a window picture, not just the text inside it. During the
-        // black-screen prologue CE242 has not written a valid "行动力 current/max"
-        // readout yet, but the slot can still carry a 1x1 window skin — which the
-        // sprite pass draws as the orphan empty gauge seen in the new-game
-        // screenshot. Suppress the whole picture until the readout is the real one;
-        // the host-drawn bar only appears together with `hud_action_points`.
-        if self.hud_action_points().is_none() {
-            quads.retain(|entry| entry.quad.number != HUD_ACTION_PICTURE);
-        }
-        // Both drawers (`320` status, `2300` item list) are drawn from the save at
-        // full opacity. Retail keeps them at the stuck 2/10 fade-in alpha while
-        // parked; see [`SIDE_PANEL_PARKED_ALPHA`]. Only the settled parked pose gets
-        // the dimmed alpha, so the opening and closing slides stay fully visible.
-        for entry in &mut quads {
-            if (entry.quad.number == 320 || entry.quad.number == 2300)
-                && self.screen.get(entry.quad.number).is_some_and(|picture| {
-                    picture.x <= SIDE_PANEL_PARKED_X && picture.transition.is_none()
-                })
-            {
-                entry.quad.alpha *= SIDE_PANEL_PARKED_ALPHA;
-            }
-        }
+
+        // Single pass over the screen picture quads before pointer append:
+        // - Drop slot 230 until CE242 writes a valid action-point readout (the slot can
+        //   carry a 1x1 window skin during the prologue before the gauge is active).
+        // - Drop native 101 message slots (19500..=19503) while CE270 picture mode owns
+        //   presentation, covering the frames before CE63 erases them.
+        // - Drop nameplate pieces (36008..=36012) when inactive, or shift them upward by
+        //   balloon frame growth so they stay pinned to the top of a grown balloon.
+        // - Dim settled parked side drawers (320, 2300) to the retail 2/10 fade-in alpha;
+        //   sliding drawers keep full opacity.
+        // - Anchor the balloon face avatar (36002) to `BALLOON_FACE_BOTTOM_Y`.
+        let drop_hud_action = self.hud_action_points().is_none();
+        let parked_320 = self.screen.get(320).is_some_and(|picture| {
+            picture.x <= SIDE_PANEL_PARKED_X && picture.transition.is_none()
+        });
+        let parked_2300 = self.screen.get(2300).is_some_and(|picture| {
+            picture.x <= SIDE_PANEL_PARKED_X && picture.transition.is_none()
+        });
         let growth = self.balloon_frame_growth();
-        if growth > 0.0 {
-            // The name plate is pinned to the top of the balloon. CE270's script
-            // shift assumes the one-line 60 px frame, so a grown frame must move the
-            // 36008..36012 plate up by the same amount or it sits on the body text.
-            for entry in &mut quads {
-                if (36_008..=36_012).contains(&entry.quad.number) {
-                    entry.quad.rect[1] -= growth;
-                }
+        let anchor_balloon_face = balloon_owns_message && self.balloon_has_face();
+        let drop_nameplate = !self.balloon_nameplate_active();
+
+        out.retain_mut(|entry| {
+            let number = entry.quad.number;
+            if drop_hud_action && number == HUD_ACTION_PICTURE {
+                return false;
             }
-        }
-        if balloon_owns_message && self.balloon_has_face() {
-            // Anchor the face avatar cleanly inside the expanded balloon frame.
-            // In retail dialogue, the sister's bust
-            // picture sits at logical y = 468..558, with its bottom 8 px above the
-            // balloon's bottom edge (566) and its hair tip 9 px below the balloon's
-            // top edge (459). See `BALLOON_FACE_BOTTOM_Y`.
-            for entry in &mut quads {
-                if entry.quad.number == BALLOON_FACE_PICTURE {
-                    entry.quad.rect[1] = BALLOON_FACE_BOTTOM_Y - entry.quad.rect[3];
-                }
+            if balloon_mode && NATIVE_MESSAGE_PICTURES.contains(&number) {
+                return false;
             }
-        }
-        if balloon_mode {
-            // CE270 picture mode owns the whole message presentation. The native
-            // 101 frame and faces are still live in slots 19500..19503 for input
-            // and pacing, but painting them puts a second grey window and duplicate
-            // faces behind the balloon. 19502 is the large right-side face that
-            // leaked through whenever the message slot had already been cleared
-            // while CE270 was still fading its balloon out: the native slots are
-            // erased a frame or three after the balloon takes over. Suppression
-            // must follow the balloon mode through that gap, not only the message
-            // slot.
-            quads.retain(|entry| !NATIVE_MESSAGE_PICTURES.contains(&entry.quad.number));
-        }
-        if !self.balloon_nameplate_active() {
-            // Suppress the plate pieces when the speaker name is inactive.
-            quads.retain(|entry| !(36_008..=36_012).contains(&entry.quad.number));
-        }
+            if drop_nameplate && (36_008..=36_012).contains(&number) {
+                return false;
+            }
+            if (number == 320 && parked_320) || (number == 2300 && parked_2300) {
+                entry.quad.alpha *= SIDE_PANEL_PARKED_ALPHA;
+            } else if growth > 0.0 && (36_008..=36_012).contains(&number) {
+                entry.quad.rect[1] -= growth;
+            } else if anchor_balloon_face && number == BALLOON_FACE_PICTURE {
+                entry.quad.rect[1] = BALLOON_FACE_BOTTOM_Y - entry.quad.rect[3];
+            }
+            true
+        });
+
         // The engine's own pointer rides on top of the scene, like the system
         // pointer of the retail does. It lives in its own screen, so the game
         // picture layer (and every count that reads it) stays untouched.
         if !self.pointer.is_empty() {
-            quads.extend(sprites_with_panel_rect_excluding_paged(
+            out.extend(sprites_with_panel_rect_excluding_paged(
                 atlas,
                 &self.pointer,
                 &mut self.assets,
@@ -3175,9 +3182,8 @@ impl Game {
                 &[],
             ));
         }
-        self.apply_screen_tint_paged(&mut quads, true);
+        self.apply_screen_tint_paged(out, true);
         self.drain_asset_fallbacks();
-        quads
     }
 
     /// The `151` brightness multiplier as RGB, `[1, 1, 1]` when nothing tints the screen.

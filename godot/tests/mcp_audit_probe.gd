@@ -149,7 +149,7 @@ func targets() -> Array:
 			# choice ids have no text run, so expose their actual click pictures.
 			title_menu_slots[menu_number + 2] = index
 	var emitted_choices: Dictionary = {}
-	var sprites: Array = packet.get("sprites", [])
+	var sprites: Array = _packet_sprites(packet)
 	for value in sprites:
 		if not (value is Dictionary):
 			continue
@@ -508,7 +508,7 @@ func _check_stall(packet: Dictionary, ignore_frame: bool) -> void:
 
 func _sample_flap(packet: Dictionary) -> void:
 	var frame_states: Dictionary = {}
-	var sprites: Array = packet.get("sprites", [])
+	var sprites: Array = _packet_sprites(packet)
 	for value in sprites:
 		if not (value is Dictionary):
 			continue
@@ -685,6 +685,23 @@ func _packet() -> Dictionary:
 	if value is Dictionary:
 		return value
 	return {}
+
+
+func _packet_sprites(packet: Dictionary) -> Array:
+	var sprites: Array = packet.get("sprites", [])
+	if not sprites.is_empty():
+		return sprites
+	if packet.has("sprite_count") and int(packet.get("sprite_count", 0)) > 0:
+		if _view_valid() and view.has_method("get_packet_sprites"):
+			var from_view = view.call("get_packet_sprites")
+			if from_view is Array:
+				return from_view
+		var wolf = _get_wolf()
+		if wolf != null and wolf.has_method("sprite_dicts"):
+			var from_wolf = wolf.call("sprite_dicts")
+			if from_wolf is Array:
+				return from_wolf
+	return sprites
 
 
 func _get_wolf():

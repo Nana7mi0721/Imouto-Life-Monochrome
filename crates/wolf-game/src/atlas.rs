@@ -264,6 +264,7 @@ pub struct Atlas {
     entries: HashMap<String, AtlasRect>,
     sources: HashMap<String, [u32; 2]>,
     used_area: u64,
+    content_extent: [u32; 2],
     /// Pictures that were refused, in the order they were first seen.
     misses: Vec<AtlasMiss>,
     /// Keys already in `misses`, so a picture re-drawn every frame is reported once
@@ -301,6 +302,7 @@ impl Atlas {
             entries: HashMap::new(),
             sources: HashMap::new(),
             used_area: 0,
+            content_extent: [0, 0],
             misses: Vec::new(),
             missed: HashSet::new(),
             reset_pending: false,
@@ -334,13 +336,59 @@ impl Atlas {
     }
 
     fn clear_page(&mut self) {
+        self.clear_page_reusing_buffer();
+    }
+
+    /// Releases the CPU RGBA8 backing buffer while keeping packed metadata intact.
+    pub(crate) fn drop_pixels(&mut self) {
+        self.pixels = Vec::new();
+    }
+
+    /// True while the CPU RGBA8 backing buffer is resident.
+    #[must_use]
+    pub(crate) fn has_pixels(&self) -> bool {
+        !self.pixels.is_empty()
+    }
+
+    /// Resets packed state and clears pixel storage, reusing the existing buffer when
+    /// its length still matches the page size and reallocating only if pixels were dropped.
+    pub(crate) fn clear_page_reusing_buffer(&mut self) {
         self.reset_pending = false;
         self.entries.clear();
         self.sources.clear();
         self.shelves.clear();
-        self.pixels.fill(0);
         self.used_area = 0;
+        self.content_extent = [0, 0];
+        let expected = self.width as usize * self.height as usize * 4;
+        if self.pixels.len() == expected {
+            self.pixels.fill(0);
+        } else {
+            self.pixels = vec![0; expected];
+        }
         self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    /// True when area occupancy reaches 85% or no shelf/tail has at least 32 px of room.
+    #[must_use]
+    pub(crate) fn is_nearly_full(&self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        if self.fill_ratio() >= 0.85 {
+            return true;
+        }
+        let used_height = self
+            .shelves
+            .last()
+            .map_or(0, |shelf| shelf.y.saturating_add(shelf.height));
+        let remaining_height = self.height.saturating_sub(used_height);
+        if remaining_height >= 32 {
+            return false;
+        }
+        !self
+            .shelves
+            .iter()
+            .any(|shelf| self.width.saturating_sub(shelf.used) >= 32)
     }
 
     /// Changes whenever the pixel content changes. Front-ends compare it to decide
@@ -369,13 +417,7 @@ impl Atlas {
     /// content commonly occupies only the top few shelves.
     #[must_use]
     pub fn content_size(&self) -> [u32; 2] {
-        let mut width = 0;
-        let mut height = 0;
-        for rect in self.entries.values() {
-            width = width.max(rect.x.saturating_add(rect.w));
-            height = height.max(rect.y.saturating_add(rect.h));
-        }
-        [width.min(self.width), height.min(self.height)]
+        self.content_extent
     }
 
     /// [`Atlas::content_size`] rounded up to multiples of `height_step` and clamped to the
@@ -403,11 +445,13 @@ impl Atlas {
     #[must_use]
     pub fn content_pixels(&self) -> Vec<u8> {
         let [width, height] = self.content_size();
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !self.has_pixels() {
             return Vec::new();
         }
         let mut out = vec![0; width as usize * height as usize * 4];
-        self.copy_content_pixels(&mut out);
+        if !self.copy_content_pixels(&mut out) {
+            return Vec::new();
+        }
         out
     }
 
@@ -423,13 +467,23 @@ impl Atlas {
     /// Copies the top-left `target[0] x target[1]` RGBA8 rows into `out`.
     ///
     /// Returns `true` when either dimension is zero. Returns `false` if `target` exceeds
-    /// the backing page or `out` is smaller than `target[0] * target[1] * 4`.
+    /// the backing page, CPU pixels have been dropped, or `out` is smaller than
+    /// `target[0] * target[1] * 4`.
     pub fn copy_content_pixels_size(&self, target: [u32; 2], out: &mut [u8]) -> bool {
         let [width, height] = target;
         if width == 0 || height == 0 {
             return true;
         }
         if width > self.width || height > self.height {
+            return false;
+        }
+        let Some(expected_backing) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return false;
+        };
+        if self.pixels.len() < expected_backing {
             return false;
         }
         let row_bytes = width as usize * 4;
@@ -482,6 +536,61 @@ impl Atlas {
         self.sources.get(name).copied()
     }
 
+    /// Picks the existing shelf with the smallest vertical slack that fits `(w, h)`.
+    fn find_shelf(&self, w: u32, h: u32) -> Option<usize> {
+        let mut best: Option<(usize, u32)> = None;
+        for (index, shelf) in self.shelves.iter().enumerate() {
+            if shelf.height >= h && self.width - shelf.used >= w {
+                let slack = shelf.height - h;
+                if slack == 0 {
+                    return Some(index);
+                }
+                if best.is_none_or(|(_, best_slack)| slack < best_slack) {
+                    best = Some((index, slack));
+                }
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    fn allocate_slot(&mut self, w: u32, h: u32) -> Result<(u32, u32), AtlasMissReason> {
+        if let Some(index) = self.find_shelf(w, h) {
+            let shelf = &mut self.shelves[index];
+            let x = shelf.used;
+            let y = shelf.y;
+            shelf.used += w;
+            return Ok((x, y));
+        }
+        let y = self
+            .shelves
+            .last()
+            .map_or(0, |shelf| shelf.y.saturating_add(shelf.height));
+        if y.checked_add(h).is_none_or(|bottom| bottom > self.height) {
+            return Err(AtlasMissReason::Full);
+        }
+        self.shelves.push(Shelf {
+            y,
+            height: h,
+            used: w,
+        });
+        Ok((0, y))
+    }
+
+    fn record_packed(&mut self, name: &str, x: u32, y: u32, w: u32, h: u32) -> AtlasRect {
+        let rect = AtlasRect { x, y, w, h };
+        self.entries.insert(name.to_owned(), rect);
+        self.sources.insert(name.to_owned(), [w, h]);
+        self.used_area += u64::from(w) * u64::from(h);
+        self.content_extent[0] = self.content_extent[0]
+            .max(x.saturating_add(w))
+            .min(self.width);
+        self.content_extent[1] = self.content_extent[1]
+            .max(y.saturating_add(h))
+            .min(self.height);
+        self.revision = self.revision.wrapping_add(1).max(1);
+        rect
+    }
+
     fn try_pack(&mut self, name: &str, image: &ImageData) -> Result<AtlasRect, AtlasMissReason> {
         if let Some(rect) = self.entries.get(name) {
             return Ok(*rect);
@@ -493,48 +602,64 @@ impl Atlas {
         if w > self.width || h > self.height {
             return Err(AtlasMissReason::TooLarge);
         }
-        // First shelf that still fits, else open a new one. Real WOLF frames re-use the
-        // same small UI pieces constantly, so the list stays short in practice.
-        let mut slot = None;
-        for (index, shelf) in self.shelves.iter_mut().enumerate() {
-            if shelf.height >= h && self.width - shelf.used >= w {
-                slot = Some((index, shelf.used, shelf.y));
-                break;
-            }
+        if !self.has_pixels() {
+            return Err(AtlasMissReason::Full);
         }
-        let (x, y) = match slot {
-            Some((index, x, y)) => {
-                self.shelves[index].used += w;
-                (x, y)
-            }
-            None => {
-                let y = self
-                    .shelves
-                    .last()
-                    .map_or(0, |shelf| shelf.y + shelf.height);
-                if y + h > self.height {
-                    return Err(AtlasMissReason::Full);
-                }
-                self.shelves.push(Shelf {
-                    y,
-                    height: h,
-                    used: w,
-                });
-                (0, y)
-            }
-        };
+        let (x, y) = self.allocate_slot(w, h)?;
         self.blit(image, x, y);
-        let rect = AtlasRect { x, y, w, h };
-        self.entries.insert(name.to_owned(), rect);
-        self.sources.insert(name.to_owned(), [w, h]);
-        self.used_area += u64::from(w) * u64::from(h);
-        self.revision = self.revision.wrapping_add(1).max(1);
-        Ok(rect)
+        Ok(self.record_packed(name, x, y, w, h))
+    }
+
+    fn try_pack_region(
+        &mut self,
+        name: &str,
+        image: &ImageData,
+        src: [u32; 4],
+    ) -> Result<AtlasRect, AtlasMissReason> {
+        if let Some(rect) = self.entries.get(name) {
+            return Ok(*rect);
+        }
+        let [src_x, src_y, w, h] = src;
+        let src_valid = w > 0
+            && h > 0
+            && src_x
+                .checked_add(w)
+                .is_some_and(|right| right <= image.width)
+            && src_y
+                .checked_add(h)
+                .is_some_and(|bottom| bottom <= image.height)
+            && (image.width as usize)
+                .checked_mul(image.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .is_some_and(|needed| image.rgba.len() >= needed);
+        if !src_valid {
+            return Err(AtlasMissReason::CropFailed);
+        }
+        if w > self.width || h > self.height {
+            return Err(AtlasMissReason::TooLarge);
+        }
+        if !self.has_pixels() {
+            return Err(AtlasMissReason::Full);
+        }
+        let (x, y) = self.allocate_slot(w, h)?;
+        self.blit_region(image, src, x, y);
+        Ok(self.record_packed(name, x, y, w, h))
     }
 
     /// Packs `image` only if it fits on this page, without recording misses or arming a reset.
     pub(crate) fn add_if_fits(&mut self, name: &str, image: &ImageData) -> Option<AtlasRect> {
         self.try_pack(name, image).ok()
+    }
+
+    /// Packs `src` from `image` directly if it fits on this page, without recording misses
+    /// or arming a reset.
+    pub(crate) fn add_region_if_fits(
+        &mut self,
+        name: &str,
+        image: &ImageData,
+        src: [u32; 4],
+    ) -> Option<AtlasRect> {
+        self.try_pack_region(name, image, src).ok()
     }
 
     /// Packs one image, returning its rectangle. Returns `None` when it cannot fit.
@@ -600,14 +725,16 @@ impl Atlas {
                 return None;
             }
         };
-        let cell = match image.crop(src) {
-            Some(cell) => cell,
-            None => {
-                self.miss(&key, [src[2], src[3]], AtlasMissReason::CropFailed);
-                return None;
+        match self.try_pack_region(&key, &image, src) {
+            Ok(rect) => Some(rect),
+            Err(reason) => {
+                if reason == AtlasMissReason::Full && !self.entries.is_empty() {
+                    self.reset_pending = true;
+                }
+                self.miss(&key, [src[2], src[3]], reason);
+                None
             }
-        };
-        self.add(&key, &cell)
+        }
     }
 
     /// Renders a built-in `<...>` shape at w x h and packs it, caching by atlas key.
@@ -681,12 +808,21 @@ impl Atlas {
     }
 
     fn blit(&mut self, image: &ImageData, x: u32, y: u32) {
-        let stride = self.width as usize * 4;
-        for row in 0..image.height as usize {
-            let src = row * image.width as usize * 4;
-            let dst = (y as usize + row) * stride + x as usize * 4;
-            let len = image.width as usize * 4;
-            self.pixels[dst..dst + len].copy_from_slice(&image.rgba[src..src + len]);
+        self.blit_region(image, [0, 0, image.width, image.height], x, y);
+    }
+
+    fn blit_region(&mut self, image: &ImageData, src: [u32; 4], dst_x: u32, dst_y: u32) {
+        let [src_x, src_y, w, h] = src;
+        let dst_stride = self.width as usize * 4;
+        let src_stride = image.width as usize * 4;
+        let row_bytes = w as usize * 4;
+        let src_col = src_x as usize * 4;
+        let dst_col = dst_x as usize * 4;
+        for row in 0..h as usize {
+            let src_start = (src_y as usize + row) * src_stride + src_col;
+            let dst_start = (dst_y as usize + row) * dst_stride + dst_col;
+            self.pixels[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&image.rgba[src_start..src_start + row_bytes]);
         }
     }
 
@@ -827,6 +963,22 @@ pub fn sprites_with_panel_rect_excluding_paged<P: AtlasPacker>(
     excluded: &[i32],
 ) -> Vec<PagedSpriteQuad> {
     let mut out = Vec::new();
+    sprites_with_panel_rect_excluding_paged_into(
+        atlas, screen, assets, panel_rect, excluded, &mut out,
+    );
+    out
+}
+
+/// Clears `out` and fills it with the sorted paged draw list for `screen`.
+pub fn sprites_with_panel_rect_excluding_paged_into<P: AtlasPacker>(
+    atlas: &mut P,
+    screen: &Screen,
+    assets: &mut Assets,
+    panel_rect: Option<(i32, [f32; 4])>,
+    excluded: &[i32],
+    out: &mut Vec<PagedSpriteQuad>,
+) {
+    out.clear();
     // Window pictures (types 3 and 4) own a UI panel drawn from the 18x18 skin, with
     // their content painted on top. Panels are queued before the content loop and the
     // whole list is stably sorted by picture number afterwards, so a panel sits
@@ -1062,7 +1214,6 @@ pub fn sprites_with_panel_rect_excluding_paged<P: AtlasPacker>(
         }
     }
     out.sort_by_key(|entry| entry.quad.number);
-    out
 }
 
 /// Text pictures on the current screen, for the glyph pass.
@@ -1778,5 +1929,192 @@ mod tests {
             assert_eq!(sq.number, 10 + i as i32);
             assert_eq!(sq.blend, i as i32);
         }
+    }
+
+    #[test]
+    fn incremental_content_extent_matches_full_scan_and_resets_on_clear() {
+        let mut atlas = Atlas::with_size(64, 64);
+        let full_scan = |atlas: &Atlas| -> [u32; 2] {
+            let mut max_w = 0u32;
+            let mut max_h = 0u32;
+            for rect in atlas.entries.values() {
+                max_w = max_w.max(rect.x.saturating_add(rect.w));
+                max_h = max_h.max(rect.y.saturating_add(rect.h));
+            }
+            [max_w.min(atlas.width), max_h.min(atlas.height)]
+        };
+
+        assert_eq!(atlas.content_size(), [0, 0]);
+        assert_eq!(atlas.content_size(), full_scan(&atlas));
+
+        let sheet = ImageData::new(16, 16, (0..16 * 16 * 4).map(|i| (i % 251) as u8).collect())
+            .expect("sheet");
+        for (name, w, h) in [("a", 12, 8), ("b", 20, 6), ("c", 10, 14), ("d", 30, 6)] {
+            atlas.add(name, &image(w, h, 0x22)).expect(name);
+            assert_eq!(atlas.content_size(), full_scan(&atlas));
+        }
+        atlas
+            .add_region_if_fits("sheet#4,4,8,10", &sheet, [4, 4, 8, 10])
+            .expect("region");
+        assert_eq!(atlas.content_size(), full_scan(&atlas));
+
+        atlas.clear_page_reusing_buffer();
+        assert_eq!(atlas.content_size(), [0, 0]);
+        assert_eq!(atlas.content_size(), full_scan(&atlas));
+    }
+
+    #[test]
+    fn best_fit_shelf_packing_packs_tighter_than_first_fit() {
+        let mut atlas = Atlas::with_size(64, 64);
+        // Shelf 0: y=0, h=32, used=32 (32 px wide remaining).
+        let a = atlas.add("tall_a", &image(32, 32, 0x11)).expect("tall_a");
+        assert_eq!(
+            a,
+            AtlasRect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32
+            }
+        );
+        // Too wide for shelf 0; opens shelf 1: y=32, h=16, used=40 (24 px wide remaining).
+        let b = atlas.add("wide_b", &image(40, 16, 0x22)).expect("wide_b");
+        assert_eq!(
+            b,
+            AtlasRect {
+                x: 0,
+                y: 32,
+                w: 40,
+                h: 16
+            }
+        );
+        // Fits shelf 0 (slack 16) and shelf 1 (slack 0); Best-Fit selects shelf 1,
+        // keeping shelf 0's remaining 32x32 slot intact.
+        let c = atlas.add("exact_c", &image(16, 16, 0x33)).expect("exact_c");
+        assert_eq!(
+            c,
+            AtlasRect {
+                x: 40,
+                y: 32,
+                w: 16,
+                h: 16
+            }
+        );
+        // Under First-Fit this second 32x32 image would overflow vertically (48 + 32 > 64).
+        let d = atlas
+            .add("tall_d", &image(32, 32, 0x44))
+            .expect("tall_d fits");
+        assert_eq!(
+            d,
+            AtlasRect {
+                x: 32,
+                y: 0,
+                w: 32,
+                h: 32
+            }
+        );
+    }
+
+    #[test]
+    fn direct_region_blit_matches_crop_and_rejects_out_of_bounds() {
+        let mut rgba = Vec::with_capacity(8 * 6 * 4);
+        for y in 0..6u8 {
+            for x in 0..8u8 {
+                rgba.extend_from_slice(&[x * 17, y * 31, x.wrapping_add(y), 255]);
+            }
+        }
+        let sheet = ImageData::new(8, 6, rgba).expect("sheet");
+        let src = [3, 2, 4, 3];
+        let cropped = sheet.crop(src).expect("crop");
+
+        let mut direct = Atlas::with_size(16, 16);
+        let mut via_crop = Atlas::with_size(16, 16);
+        let r_direct = direct
+            .add_region_if_fits("cell", &sheet, src)
+            .expect("direct region");
+        let r_crop = via_crop.add("cell", &cropped).expect("cropped add");
+        assert_eq!(r_direct, r_crop);
+        assert_eq!(direct.pixels(), via_crop.pixels());
+        assert_eq!(direct.content_size(), via_crop.content_size());
+
+        assert_eq!(
+            direct.try_pack_region("oob_x", &sheet, [6, 0, 3, 2]),
+            Err(AtlasMissReason::CropFailed)
+        );
+        assert_eq!(
+            direct.try_pack_region("oob_y", &sheet, [0, 5, 2, 2]),
+            Err(AtlasMissReason::CropFailed)
+        );
+        assert_eq!(
+            direct.try_pack_region("zero_w", &sheet, [0, 0, 0, 2]),
+            Err(AtlasMissReason::CropFailed)
+        );
+        assert_eq!(
+            direct.try_pack_region("overflow", &sheet, [u32::MAX, 0, 1, 1]),
+            Err(AtlasMissReason::CropFailed)
+        );
+    }
+
+    #[test]
+    fn drop_pixels_and_clear_reusing_buffer_behave_safely() {
+        let mut atlas = Atlas::with_size(64, 64);
+        assert!(atlas.has_pixels());
+        assert!(!atlas.is_nearly_full());
+
+        atlas.add("big", &image(64, 56, 0xAB)).expect("big");
+        assert!(atlas.is_nearly_full());
+        let expected_content = atlas.content_size();
+        assert_eq!(expected_content, [64, 56]);
+
+        atlas.drop_pixels();
+        assert!(!atlas.has_pixels());
+        assert_eq!(atlas.content_size(), expected_content);
+        let mut out = vec![0u8; 64 * 56 * 4];
+        assert!(!atlas.copy_content_pixels_size([64, 56], &mut out));
+        assert!(atlas.content_pixels().is_empty());
+
+        let rev_before = atlas.revision();
+        atlas.clear_page_reusing_buffer();
+        assert!(atlas.has_pixels());
+        assert!(!atlas.is_nearly_full());
+        assert_eq!(atlas.content_size(), [0, 0]);
+        assert!(atlas.revision() > rev_before);
+
+        atlas.add("next", &image(8, 8, 0xCD)).expect("next");
+        let ptr_before = atlas.pixels().as_ptr();
+        atlas.clear_page_reusing_buffer();
+        assert_eq!(atlas.pixels().as_ptr(), ptr_before);
+        assert!(atlas.pixels().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn sprites_with_panel_rect_excluding_paged_into_reuses_output_vec() {
+        let mut screen = Screen::new();
+        screen.apply(&shape_picture(10, "<SQUARE>", (20, 20), (0, 0)));
+        let mut atlas = Atlas::with_size(128, 128);
+        let mut assets = Assets::new("no-such-root");
+        let mut out = Vec::with_capacity(8);
+
+        sprites_with_panel_rect_excluding_paged_into(
+            &mut atlas,
+            &screen,
+            &mut assets,
+            None,
+            &[],
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        let ptr = out.as_ptr();
+
+        sprites_with_panel_rect_excluding_paged_into(
+            &mut atlas,
+            &screen,
+            &mut assets,
+            None,
+            &[],
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.as_ptr(), ptr);
     }
 }

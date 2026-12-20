@@ -18,7 +18,7 @@
 //! Decoding yields premultiplied-free RGBA8 in sRGB space, which is exactly what the
 //! renderer uploads as `Rgba8UnormSrgb`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +63,10 @@ pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// `alpha_bounds_cache`, `delta_depths`, and `asset_sources`).
 const MAX_METADATA_CACHE_ENTRIES: usize = 2_048;
 
+/// Oldest-entry batch evicted when a metadata or negative cache reaches
+/// `MAX_METADATA_CACHE_ENTRIES` (25% keeps the recent working set warm).
+const METADATA_CACHE_EVICT_COUNT: usize = MAX_METADATA_CACHE_ENTRIES / 4;
+
 /// One decoded image, ready to be uploaded as a texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageData {
@@ -75,7 +79,7 @@ pub struct ImageData {
 }
 
 type AlphaBoundsKey = ([u32; 4], u8);
-type AlphaBoundsCache = HashMap<String, HashMap<AlphaBoundsKey, Option<[u32; 4]>>>;
+type AlphaBoundsCache = HashMap<String, HashMap<AlphaBoundsKey, (Option<[u32; 4]>, u64)>>;
 
 /// Where an asset body came from before decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +294,238 @@ impl std::error::Error for AssetError {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RootEntry {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    /// Lowercased top-level entry names (and bare stems for extension-bearing
+    /// entries) snapshotted at construction / `clear()`. Used only when
+    /// `Assets::media` is present to skip loose-file walks for absent roots.
+    top_entries: Option<HashSet<String>>,
+}
+
+impl RootEntry {
+    fn new(path: PathBuf) -> Self {
+        let canonical = std::fs::canonicalize(&path).ok();
+        let top_entries = snapshot_top_entries(&path);
+        Self {
+            path,
+            canonical,
+            top_entries,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.canonical = std::fs::canonicalize(&self.path).ok();
+        self.top_entries = snapshot_top_entries(&self.path);
+    }
+
+    fn might_contain(&self, relative: &str) -> bool {
+        let Some(entries) = &self.top_entries else {
+            return true;
+        };
+        let first_segment = relative.split('/').next().unwrap_or(relative);
+        if first_segment.bytes().all(|byte| !byte.is_ascii_uppercase()) {
+            entries.contains(first_segment)
+        } else {
+            entries.contains(&first_segment.to_ascii_lowercase())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LruNode {
+    key: String,
+    image: Arc<ImageData>,
+    delta_base: Option<String>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Index-backed doubly-linked-list LRU cache for decoded RGBA images.
+///
+/// `head` holds the most recently used entry and `tail` holds the least
+/// recently used entry.
+#[derive(Clone, Debug, Default)]
+struct ImageLruCache {
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+}
+
+impl ImageLruCache {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<ImageData>> {
+        let &slot = self.index.get(key)?;
+        let node = self.nodes[slot].as_ref()?;
+        Some(Arc::clone(&node.image))
+    }
+
+    fn get_and_touch(&mut self, key: &str) -> Option<Arc<ImageData>> {
+        let &slot = self.index.get(key)?;
+        self.move_to_head(slot);
+        let node = self.nodes[slot].as_ref()?;
+        Some(Arc::clone(&node.image))
+    }
+
+    fn get_and_touch_with_bases(&mut self, key: &str) -> Option<Arc<ImageData>> {
+        let &root_slot = self.index.get(key)?;
+        let mut chain_slots = [0usize; MAX_DELTA_DEPTH as usize + 1];
+        let mut count = 0usize;
+        let mut current = root_slot;
+        loop {
+            chain_slots[count] = current;
+            count += 1;
+            if count > MAX_DELTA_DEPTH as usize {
+                break;
+            }
+            let next_slot = self.nodes[current]
+                .as_ref()
+                .and_then(|node| node.delta_base.as_deref())
+                .and_then(|base_key| self.index.get(base_key).copied());
+            match next_slot {
+                Some(slot) if !chain_slots[..count].contains(&slot) => current = slot,
+                _ => break,
+            }
+        }
+        // Touch deepest ancestor first so `key` stays at MRU head while active
+        // delta base images sit immediately behind it.
+        for &slot in chain_slots[..count].iter().rev() {
+            self.move_to_head(slot);
+        }
+        let node = self.nodes[root_slot].as_ref()?;
+        Some(Arc::clone(&node.image))
+    }
+
+    fn insert(&mut self, key: String, image: Arc<ImageData>, delta_base: Option<String>) {
+        let stored_bytes = image.rgba.len();
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(node) = self.nodes[slot].as_mut() {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(node.image.rgba.len())
+                    .saturating_add(stored_bytes);
+                node.image = image;
+                node.delta_base = delta_base;
+            }
+            self.move_to_head(slot);
+            return;
+        }
+        let node = LruNode {
+            key: key.clone(),
+            image,
+            delta_base,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(free) = self.free_slots.pop() {
+            self.nodes[free] = Some(node);
+            free
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, slot);
+        self.bytes = self.bytes.saturating_add(stored_bytes);
+        self.attach_head(slot);
+    }
+
+    fn pop_lru(&mut self, keep: Option<&str>) -> Option<String> {
+        let mut cursor = self.tail;
+        while let Some(slot) = cursor {
+            let is_kept = self.nodes[slot]
+                .as_ref()
+                .is_some_and(|node| Some(node.key.as_str()) == keep);
+            if !is_kept {
+                return self.remove_slot(slot);
+            }
+            cursor = self.nodes[slot].as_ref().and_then(|node| node.prev);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.bytes = 0;
+    }
+
+    fn detach(&mut self, slot: usize) {
+        let (prev, next) = match self.nodes[slot].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        match prev {
+            Some(prev_slot) => {
+                if let Some(prev_node) = self.nodes[prev_slot].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(next_slot) => {
+                if let Some(next_node) = self.nodes[next_slot].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn attach_head(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(head_slot) => {
+                if let Some(head_node) = self.nodes[head_slot].as_mut() {
+                    head_node.prev = Some(slot);
+                }
+            }
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn move_to_head(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.detach(slot);
+        self.attach_head(slot);
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> Option<String> {
+        self.detach(slot);
+        let node = self.nodes[slot].take()?;
+        self.index.remove(&node.key);
+        self.bytes = self.bytes.saturating_sub(node.image.rgba.len());
+        self.free_slots.push(slot);
+        Some(node.key)
+    }
+}
+
 /// The asset database: a data-root path plus a decode cache.
 ///
 /// The cache is keyed by the *requested* name rather than the resolved path (the two are
@@ -298,25 +534,24 @@ impl std::error::Error for AssetError {
 /// keeps loading other pictures.
 #[derive(Clone, Debug)]
 pub struct Assets {
-    root: PathBuf,
+    root_entry: RootEntry,
     /// Optional mod roots, highest priority last (a later overlay wins a name clash).
     /// Empty for a plain data root; see Assets::with_overlays.
     overlays: Vec<PathBuf>,
+    overlay_entries: Vec<RootEntry>,
     /// Optional read-only media pack at `<root>/media.pak`.
     media: Option<Arc<MediaPack>>,
     /// Why an existing pack could not be opened. Kept so a release install with
     /// only media.pak reports corruption instead of pretending the files are
     /// simply absent.
     media_open_error: Option<String>,
-    cache: HashMap<String, CachedImage>,
-    cache_bytes: usize,
+    cache: ImageLruCache,
     cache_byte_limit: usize,
-    cache_clock: u64,
     /// Names that are not files (built-in `<SHAPE>` system graphics) or whose
-    /// resolution failed. The picture layer asks for a size on every draw, and a
-    /// repeated miss costs a case-insensitive directory walk each time; remembering
-    /// it turns the per-frame probe into a hash lookup (see docs/milestones/M4_PERF.md §6.1).
+    /// resolution failed. Remembering misses turns repeated per-frame probes into
+    /// hash lookups.
     missing: HashSet<String>,
+    missing_order: VecDeque<String>,
     /// Asset names that were resolved through a fallback alias (currently the
     /// `Picture/word_effect* -> hword/` author typo). The game layer drains these into
     /// its diagnostics so a silent path fix stays visible.
@@ -325,25 +560,21 @@ pub struct Assets {
     /// before decoding (see [`crate::patch`] and `docs/milestones/M7_PATCH.md`).
     patches: PatchSet,
     /// Memoised alpha bounding boxes: asset name, then `(source rectangle,
-    /// threshold)`. The picture hit test asks for the same box every frame and
-    /// one 330x576 panel scan walks 190,080 pixels, so the answer is kept until
-    /// `clear()` drops the decoded images it was derived from. Two levels rather
-    /// than one flat key so a hit borrows the name instead of allocating it.
+    /// threshold)`. Two levels rather than one flat key so a hit borrows the
+    /// name instead of allocating it.
     alpha_bounds_cache: AlphaBoundsCache,
+    alpha_bounds_order: VecDeque<(String, AlphaBoundsKey, u64)>,
+    alpha_bounds_seq: u64,
     /// Total `(region, threshold)` entries across `alpha_bounds_cache`.
     alpha_bounds_entries: usize,
     /// Dependency depth of `WOLFDLT1` bodies, in delta nodes. The map survives
     /// LRU eviction so a cached nested base still enforces `MAX_DELTA_DEPTH`.
     delta_depths: HashMap<String, u8>,
+    delta_depths_order: VecDeque<String>,
     /// Last source observed for each normalized asset name. Kept across LRU
     /// eviction so a cached delta base still carries its provenance.
     asset_sources: HashMap<String, AssetSource>,
-}
-
-#[derive(Clone, Debug)]
-struct CachedImage {
-    image: Arc<ImageData>,
-    last_used: u64,
+    asset_sources_order: VecDeque<String>,
 }
 
 impl Assets {
@@ -384,22 +615,28 @@ impl Assets {
                 PatchSet::default()
             }
         };
+        let root_entry = RootEntry::new(root);
+        let overlay_entries = overlays.iter().cloned().map(RootEntry::new).collect();
         Self {
-            root,
+            root_entry,
             overlays,
+            overlay_entries,
             media,
             media_open_error,
-            cache: HashMap::new(),
-            cache_bytes: 0,
+            cache: ImageLruCache::default(),
             cache_byte_limit: DEFAULT_CACHE_BYTES,
-            cache_clock: 0,
             missing: HashSet::new(),
+            missing_order: VecDeque::new(),
             fallbacks: Vec::new(),
             patches,
             alpha_bounds_cache: HashMap::new(),
+            alpha_bounds_order: VecDeque::new(),
+            alpha_bounds_seq: 0,
             alpha_bounds_entries: 0,
             delta_depths: HashMap::new(),
+            delta_depths_order: VecDeque::new(),
             asset_sources: HashMap::new(),
+            asset_sources_order: VecDeque::new(),
         }
     }
 
@@ -423,7 +660,7 @@ impl Assets {
     /// The data root this database resolves against.
     #[must_use]
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.root_entry.path
     }
 
     /// The mod overlay roots, lowest priority first.
@@ -447,7 +684,7 @@ impl Assets {
     /// Decoded RGBA bytes currently held.
     #[must_use]
     pub fn cache_bytes(&self) -> usize {
-        self.cache_bytes
+        self.cache.bytes()
     }
 
     /// Current decoded RGBA cache budget in bytes.
@@ -465,14 +702,21 @@ impl Assets {
 
     /// Drops every decoded image. Called when returning to the title.
     pub fn clear(&mut self) {
+        self.root_entry.refresh();
+        for entry in &mut self.overlay_entries {
+            entry.refresh();
+        }
         self.cache.clear();
-        self.cache_bytes = 0;
-        self.cache_clock = 0;
         self.missing.clear();
+        self.missing_order.clear();
         self.alpha_bounds_cache.clear();
+        self.alpha_bounds_order.clear();
+        self.alpha_bounds_seq = 0;
         self.alpha_bounds_entries = 0;
         self.delta_depths.clear();
+        self.delta_depths_order.clear();
         self.asset_sources.clear();
+        self.asset_sources_order.clear();
     }
 
     /// Non-transparent bounding box of `name` inside `region`, memoised.
@@ -493,24 +737,37 @@ impl Assets {
         threshold: u8,
     ) -> Option<[u32; 4]> {
         let key = (region, threshold);
-        if let Some(cached) = self
+        if let Some(&(cached, _)) = self
             .alpha_bounds_cache
             .get(name)
             .and_then(|regions| regions.get(&key))
         {
-            return *cached;
+            return cached;
         }
         let bounds = self
             .load(name)
             .ok()
             .and_then(|image| image.alpha_bounds_in(region, key.1));
         if self.alpha_bounds_entries >= MAX_METADATA_CACHE_ENTRIES {
-            self.alpha_bounds_cache.clear();
-            self.alpha_bounds_entries = 0;
+            self.evict_alpha_bounds_quarter();
         }
+        let seq = self.alpha_bounds_seq;
+        self.alpha_bounds_seq = self.alpha_bounds_seq.wrapping_add(1);
         let regions = self.alpha_bounds_cache.entry(name.to_owned()).or_default();
-        if regions.insert(key, bounds).is_none() {
+        if regions.insert(key, (bounds, seq)).is_none() {
             self.alpha_bounds_entries += 1;
+        }
+        self.alpha_bounds_order
+            .push_back((name.to_owned(), key, seq));
+        if self.alpha_bounds_order.len() > MAX_METADATA_CACHE_ENTRIES * 2 {
+            let cache = &self.alpha_bounds_cache;
+            self.alpha_bounds_order
+                .retain(|(entry_name, entry_key, entry_seq)| {
+                    cache
+                        .get(entry_name)
+                        .and_then(|map| map.get(entry_key))
+                        .is_some_and(|&(_, live_seq)| live_seq == *entry_seq)
+                });
         }
         bounds
     }
@@ -518,7 +775,7 @@ impl Assets {
     /// Returns an already decoded image without touching the disk.
     #[must_use]
     pub fn cached(&self, name: &str) -> Option<Arc<ImageData>> {
-        self.cache.get(name).map(|entry| Arc::clone(&entry.image))
+        self.cache.get(name)
     }
 
     /// Drains the fallback resolutions taken since the last call.
@@ -537,13 +794,17 @@ impl Assets {
     #[must_use]
     pub fn resolve(&self, name: &str) -> Option<PathBuf> {
         let relative = normalize(name)?;
-        for root in self
-            .overlays
+        let skip_absent_loose = self.media.is_some();
+        for entry in self
+            .overlay_entries
             .iter()
             .rev()
-            .chain(std::iter::once(&self.root))
+            .chain(std::iter::once(&self.root_entry))
         {
-            if let Some(path) = resolve_in(root, &relative) {
+            if skip_absent_loose && !entry.might_contain(&relative) {
+                continue;
+            }
+            if let Some(path) = resolve_in_entry(entry, &relative) {
                 return Some(path);
             }
         }
@@ -586,13 +847,13 @@ impl Assets {
                 let Some(fallback) = word_effect_alias(&relative) else {
                     return Err(AssetError::NotFound {
                         name: name.to_owned(),
-                        root: self.root.clone(),
+                        root: self.root_entry.path.clone(),
                     });
                 };
                 let Some((bytes, source)) = self.read_one(&fallback, name)? else {
                     return Err(AssetError::NotFound {
                         name: name.to_owned(),
-                        root: self.root.clone(),
+                        root: self.root_entry.path.clone(),
                     });
                 };
                 alias = Some(fallback);
@@ -618,13 +879,17 @@ impl Assets {
         relative: &str,
         requested: &str,
     ) -> Result<Option<(Vec<u8>, AssetSource)>, AssetError> {
-        for root in self
-            .overlays
+        let skip_absent_loose = self.media.is_some();
+        for entry in self
+            .overlay_entries
             .iter()
             .rev()
-            .chain(std::iter::once(&self.root))
+            .chain(std::iter::once(&self.root_entry))
         {
-            if let Some(path) = resolve_in(root, relative) {
+            if skip_absent_loose && !entry.might_contain(relative) {
+                continue;
+            }
+            if let Some(path) = resolve_in_entry(entry, relative) {
                 let bytes = std::fs::read(&path).map_err(|source| AssetError::Io {
                     name: requested.to_owned(),
                     source,
@@ -673,6 +938,13 @@ impl Assets {
         depth: u8,
         chain: &mut Vec<String>,
     ) -> Result<Arc<ImageData>, AssetError> {
+        // Invalid names are never inserted into the cache, so a top-level raw-name
+        // hit bypasses normalization without weakening path validation.
+        if chain.is_empty() {
+            if let Some(hit) = self.cache.get_and_touch_with_bases(name) {
+                return Ok(hit);
+            }
+        }
         let Some(normalized) = normalize(name) else {
             return Err(AssetError::BadName {
                 name: name.to_owned(),
@@ -688,9 +960,10 @@ impl Assets {
                 ),
             ));
         }
-        if let Some(hit) = self.cached(name) {
-            self.touch_cache(name);
-            return Ok(hit);
+        if !chain.is_empty() {
+            if let Some(hit) = self.cache.get_and_touch(name) {
+                return Ok(hit);
+            }
         }
         let (bytes, alias, source) = self.read_bytes(name)?;
         self.record_asset_source(normalized_key.clone(), source);
@@ -737,7 +1010,8 @@ impl Assets {
             for key in identity_keys {
                 self.record_delta_depth(key, delta_depth);
             }
-            return Ok(self.cache_decoded(name, composed));
+            let delta_base = (!delta.base_path.is_empty()).then(|| delta.base_path.to_owned());
+            return Ok(self.cache_decoded(name, composed, delta_base));
         }
 
         let data = decode_image_bounded(&bytes, MAX_DIMENSION, None).map_err(|err| match err {
@@ -752,7 +1026,7 @@ impl Assets {
                 height,
             },
         })?;
-        Ok(self.cache_decoded(name, data))
+        Ok(self.cache_decoded(name, data, None))
     }
 
     /// Reconstructs one delta body and validates every dimension before allocating.
@@ -888,64 +1162,110 @@ impl Assets {
     }
 
     /// Inserts one fully decoded image into the existing LRU accounting.
-    fn cache_decoded(&mut self, name: &str, data: ImageData) -> Arc<ImageData> {
+    fn cache_decoded(
+        &mut self,
+        name: &str,
+        data: ImageData,
+        delta_base: Option<String>,
+    ) -> Arc<ImageData> {
         let shared = Arc::new(data);
-        let stored_bytes = shared.rgba.len();
-        self.cache_clock = self.cache_clock.wrapping_add(1);
-        self.cache_bytes = self.cache_bytes.saturating_add(stored_bytes);
-        self.cache.insert(
-            name.to_owned(),
-            CachedImage {
-                image: Arc::clone(&shared),
-                last_used: self.cache_clock,
-            },
-        );
+        self.cache
+            .insert(name.to_owned(), Arc::clone(&shared), delta_base);
         self.evict_cache(Some(name));
         shared
     }
 
-    fn record_asset_source(&mut self, key: String, source: AssetSource) {
-        if !self.asset_sources.contains_key(&key)
-            && self.asset_sources.len() >= MAX_METADATA_CACHE_ENTRIES
-        {
-            self.asset_sources.clear();
+    fn record_missing(&mut self, name: &str) {
+        if self.missing.contains(name) {
+            return;
         }
+        if self.missing.len() >= MAX_METADATA_CACHE_ENTRIES {
+            let mut evicted = 0;
+            while evicted < METADATA_CACHE_EVICT_COUNT {
+                let Some(oldest) = self.missing_order.pop_front() else {
+                    break;
+                };
+                if self.missing.remove(&oldest) {
+                    evicted += 1;
+                }
+            }
+        }
+        let owned = name.to_owned();
+        self.missing.insert(owned.clone());
+        self.missing_order.push_back(owned);
+    }
+
+    fn record_asset_source(&mut self, key: String, source: AssetSource) {
+        if let Some(existing) = self.asset_sources.get_mut(&key) {
+            *existing = source;
+            return;
+        }
+        if self.asset_sources.len() >= MAX_METADATA_CACHE_ENTRIES {
+            let mut evicted = 0;
+            while evicted < METADATA_CACHE_EVICT_COUNT {
+                let Some(oldest) = self.asset_sources_order.pop_front() else {
+                    break;
+                };
+                if self.asset_sources.remove(&oldest).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        self.asset_sources_order.push_back(key.clone());
         self.asset_sources.insert(key, source);
     }
 
     fn record_delta_depth(&mut self, key: String, depth: u8) {
-        if !self.delta_depths.contains_key(&key)
-            && self.delta_depths.len() >= MAX_METADATA_CACHE_ENTRIES
-        {
-            self.delta_depths.clear();
+        if let Some(existing) = self.delta_depths.get_mut(&key) {
+            *existing = depth;
+            return;
         }
+        if self.delta_depths.len() >= MAX_METADATA_CACHE_ENTRIES {
+            let mut evicted = 0;
+            while evicted < METADATA_CACHE_EVICT_COUNT {
+                let Some(oldest) = self.delta_depths_order.pop_front() else {
+                    break;
+                };
+                if self.delta_depths.remove(&oldest).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        self.delta_depths_order.push_back(key.clone());
         self.delta_depths.insert(key, depth);
     }
 
-    fn touch_cache(&mut self, name: &str) {
-        self.cache_clock = self.cache_clock.wrapping_add(1);
-        if let Some(entry) = self.cache.get_mut(name) {
-            entry.last_used = self.cache_clock;
+    fn evict_alpha_bounds_quarter(&mut self) {
+        let mut evicted = 0;
+        while evicted < METADATA_CACHE_EVICT_COUNT {
+            let Some((name, key, seq)) = self.alpha_bounds_order.pop_front() else {
+                break;
+            };
+            let mut remove_bucket = false;
+            if let Some(regions) = self.alpha_bounds_cache.get_mut(&name) {
+                if regions
+                    .get(&key)
+                    .is_some_and(|&(_, live_seq)| live_seq == seq)
+                {
+                    regions.remove(&key);
+                    self.alpha_bounds_entries = self.alpha_bounds_entries.saturating_sub(1);
+                    evicted += 1;
+                    remove_bucket = regions.is_empty();
+                }
+            }
+            if remove_bucket {
+                self.alpha_bounds_cache.remove(&name);
+            }
         }
     }
 
     fn evict_cache(&mut self, keep: Option<&str>) {
-        while self.cache_bytes > self.cache_byte_limit {
-            let victim = self
-                .cache
-                .iter()
-                .filter(|(name, _)| Some(name.as_str()) != keep)
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(name, _)| name.clone());
-            let Some(name) = victim else {
+        while self.cache.bytes() > self.cache_byte_limit {
+            let Some(name) = self.cache.pop_lru(keep) else {
                 break;
             };
-            if let Some(entry) = self.cache.remove(&name) {
-                self.cache_bytes = self.cache_bytes.saturating_sub(entry.image.rgba.len());
-                if let Some(removed) = self.alpha_bounds_cache.remove(&name) {
-                    self.alpha_bounds_entries =
-                        self.alpha_bounds_entries.saturating_sub(removed.len());
-                }
+            if let Some(removed) = self.alpha_bounds_cache.remove(&name) {
+                self.alpha_bounds_entries = self.alpha_bounds_entries.saturating_sub(removed.len());
             }
         }
     }
@@ -959,7 +1279,7 @@ impl Assets {
             return None;
         }
         // Built-in system graphics are never files; answering here avoids the
-        // directory walk below on every draw (docs/milestones/M4_PERF.md §6.1).
+        // directory walk below on every draw.
         if crate::sysgraphic::parse(name).is_some() {
             return None;
         }
@@ -969,15 +1289,9 @@ impl Assets {
         match self.load(name) {
             Ok(image) => Some(image.size()),
             Err(err) => {
-                // Not a warning per call: the picture layer re-asks every frame and the
-                // same missing background would bury the log. Remember the miss so the
-                // next frame does not repeat the filesystem probe.
+                // Remember the miss so subsequent frames do not repeat the filesystem probe.
                 let _ = err;
-                if !self.missing.contains(name) && self.missing.len() >= MAX_METADATA_CACHE_ENTRIES
-                {
-                    self.missing.clear();
-                }
-                self.missing.insert(name.to_owned());
+                self.record_missing(name);
                 None
             }
         }
@@ -1012,6 +1326,34 @@ fn normalize(name: &str) -> Option<String> {
     }
 }
 
+fn snapshot_top_entries(path: &Path) -> Option<HashSet<String>> {
+    let read_dir = std::fs::read_dir(path).ok()?;
+    let mut entries = HashSet::new();
+    for entry in read_dir {
+        let entry = entry.ok()?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if Path::new(&lower).extension().is_some() {
+            if let Some(stem) = Path::new(&lower).file_stem().and_then(|s| s.to_str()) {
+                entries.insert(stem.to_owned());
+            }
+        }
+        entries.insert(lower);
+    }
+    Some(entries)
+}
+
+fn resolve_in_entry(entry: &RootEntry, relative: &str) -> Option<PathBuf> {
+    if let Some(canonical_root) = entry.canonical.as_deref() {
+        resolve_in_canonical(&entry.path, canonical_root, relative)
+    } else {
+        resolve_in(&entry.path, relative)
+    }
+}
+
 /// Resolves one already-normalised name under a single root, applying the same
 /// extension probe and case-insensitive walk the public lookup uses.
 ///
@@ -1019,26 +1361,30 @@ fn normalize(name: &str) -> Option<String> {
 /// returns the canonical path to avoid re-resolving on open.
 fn resolve_in(root: &Path, relative: &str) -> Option<PathBuf> {
     let canonical_root = std::fs::canonicalize(root).ok()?;
+    resolve_in_canonical(root, &canonical_root, relative)
+}
+
+fn resolve_in_canonical(root: &Path, canonical_root: &Path, relative: &str) -> Option<PathBuf> {
     let direct = root.join(relative);
     if direct.is_file() {
-        return contained_file(&canonical_root, &direct);
+        return contained_file(canonical_root, &direct);
     }
     // Case-insensitive walk, one path segment at a time. The last segment also
     // probes the codec extensions case-insensitively, so a bare stem still resolves
     // on a case-sensitive filesystem when the file on disk is `kagura/BG.PNG`.
     let segments: Vec<&str> = relative.split('/').collect();
     let (last, directories) = segments.split_last()?;
-    let mut current = canonical_root.clone();
+    let mut current = canonical_root.to_path_buf();
     for segment in directories {
         current = find_entry(&current, segment, false)?;
         let canonical_dir = std::fs::canonicalize(&current).ok()?;
-        if !canonical_dir.starts_with(&canonical_root) {
+        if !canonical_dir.starts_with(canonical_root) {
             return None;
         }
         current = canonical_dir;
     }
     let found = find_entry(&current, last, true)?;
-    contained_file(&canonical_root, &found)
+    contained_file(canonical_root, &found)
 }
 
 fn contained_file(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -1144,18 +1490,19 @@ fn decode_image_bounded(
     max_dim: u32,
     expected_size: Option<(u32, u32)>,
 ) -> Result<ImageData, BoundedDecodeError> {
+    use image::ImageDecoder;
+
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_dim);
     limits.max_image_height = Some(max_dim);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
 
-    let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| BoundedDecodeError::Decode(image::ImageError::IoError(err)))?;
-    probe.limits(limits.clone());
-    let (width, height) = probe
-        .into_dimensions()
-        .map_err(BoundedDecodeError::Decode)?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(BoundedDecodeError::Decode)?;
+    let (width, height) = decoder.dimensions();
 
     let pixel_count = u64::from(width).checked_mul(u64::from(height));
     if width == 0
@@ -1177,11 +1524,14 @@ fn decode_image_bounded(
         }
     }
 
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| BoundedDecodeError::Decode(image::ImageError::IoError(err)))?;
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(BoundedDecodeError::Decode)?;
+    // Reserve output buffer bytes before decoding (mirrors ImageReader::decode).
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(BoundedDecodeError::Decode)?;
+    decoder
+        .set_limits(limits)
+        .map_err(BoundedDecodeError::Decode)?;
+    let decoded = image::DynamicImage::from_decoder(decoder).map_err(BoundedDecodeError::Decode)?;
     let (decoded_w, decoded_h) = (decoded.width(), decoded.height());
     if decoded_w != width || decoded_h != height {
         return Err(BoundedDecodeError::BadSize {
@@ -1189,7 +1539,7 @@ fn decode_image_bounded(
             height: decoded_h,
         });
     }
-    let rgba = decoded.to_rgba8().into_raw();
+    let rgba = decoded.into_rgba8().into_raw();
     ImageData::new(decoded_w, decoded_h, rgba).ok_or(BoundedDecodeError::BadSize {
         width: decoded_w,
         height: decoded_h,
@@ -1413,31 +1763,41 @@ fn blit_masked_rect(
     }
 
     for row in 0..rows {
-        for column in 0..width {
-            let alpha = src[row * row_bytes + column * 4 + 3];
-            if alpha != 0 && alpha != 255 {
-                return Err(delta_error(
-                    name,
-                    format!(
-                        "masked patch alpha must be 0 or 255, got {alpha} at canvas \
-                         ({}, {})",
-                        x as usize + column,
-                        y as usize + row
-                    ),
-                ));
-            }
-        }
-    }
-
-    for row in 0..rows {
         let src_start = row * row_bytes;
         let dst_start = (y_offset + row) * dst_stride + x_offset;
-        for column in 0..width {
-            let src_pixel = src_start + column * 4;
-            if src[src_pixel + 3] == 255 {
-                let dst_pixel = dst_start + column * 4;
-                dst[dst_pixel..dst_pixel + 4].copy_from_slice(&src[src_pixel..src_pixel + 4]);
+        let src_row = &src[src_start..src_start + row_bytes];
+        let dst_row = &mut dst[dst_start..dst_start + row_bytes];
+
+        let mut run_start: Option<usize> = None;
+        for (column, pixel) in src_row.chunks_exact(4).enumerate() {
+            let alpha = pixel[3];
+            match alpha {
+                255 => {
+                    if run_start.is_none() {
+                        run_start = Some(column * 4);
+                    }
+                }
+                0 => {
+                    if let Some(start) = run_start.take() {
+                        let end = column * 4;
+                        dst_row[start..end].copy_from_slice(&src_row[start..end]);
+                    }
+                }
+                _ => {
+                    return Err(delta_error(
+                        name,
+                        format!(
+                            "masked patch alpha must be 0 or 255, got {alpha} at canvas \
+                             ({}, {})",
+                            x as usize + column,
+                            y as usize + row
+                        ),
+                    ));
+                }
             }
+        }
+        if let Some(start) = run_start {
+            dst_row[start..row_bytes].copy_from_slice(&src_row[start..row_bytes]);
         }
     }
     Ok(())
@@ -1874,20 +2234,283 @@ mod tests {
             assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
         }
 
-        assert!(assets.missing.len() <= MAX_METADATA_CACHE_ENTRIES);
-        assert!(!assets.missing.is_empty());
-        assert!(assets.alpha_bounds_entries <= MAX_METADATA_CACHE_ENTRIES);
-        assert!(!assets.alpha_bounds_cache.is_empty());
-        assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
-        assert!(!assets.asset_sources.is_empty());
-        assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
-        assert!(!assets.delta_depths.is_empty());
+        let expected_remaining = MAX_METADATA_CACHE_ENTRIES - METADATA_CACHE_EVICT_COUNT + 16;
+        assert_eq!(assets.missing.len(), expected_remaining);
+        assert_eq!(assets.alpha_bounds_entries, expected_remaining);
+        assert_eq!(assets.asset_sources.len(), expected_remaining);
+        assert_eq!(assets.delta_depths.len(), expected_remaining);
+
+        // Oldest 25% must be evicted while the newest ~75% stay warm.
+        assert!(!assets.missing.contains("Picture/missing_0.png"));
+        assert!(!assets.missing.contains(&format!(
+            "Picture/missing_{}.png",
+            METADATA_CACHE_EVICT_COUNT - 1
+        )));
+        assert!(assets
+            .missing
+            .contains(&format!("Picture/missing_{METADATA_CACHE_EVICT_COUNT}.png")));
+        assert!(assets.missing.contains(&format!(
+            "Picture/missing_{}.png",
+            MAX_METADATA_CACHE_ENTRIES + 15
+        )));
+
+        assert!(!assets
+            .alpha_bounds_cache
+            .contains_key("Picture/missing_0.png"));
+        assert!(assets
+            .alpha_bounds_cache
+            .contains_key(&format!("Picture/missing_{METADATA_CACHE_EVICT_COUNT}.png")));
+
+        assert!(!assets.asset_sources.contains_key("src_0"));
+        assert!(assets
+            .asset_sources
+            .contains_key(&format!("src_{METADATA_CACHE_EVICT_COUNT}")));
+        assert!(!assets.delta_depths.contains_key("dlt_0"));
+        assert!(assets
+            .delta_depths
+            .contains_key(&format!("dlt_{METADATA_CACHE_EVICT_COUNT}")));
 
         assets.clear();
         assert!(assets.missing.is_empty());
+        assert!(assets.missing_order.is_empty());
         assert!(assets.alpha_bounds_cache.is_empty());
+        assert!(assets.alpha_bounds_order.is_empty());
         assert_eq!(assets.alpha_bounds_entries, 0);
         assert!(assets.asset_sources.is_empty());
+        assert!(assets.asset_sources_order.is_empty());
         assert!(assets.delta_depths.is_empty());
+        assert!(assets.delta_depths_order.is_empty());
+    }
+
+    #[test]
+    fn lru_cache_evicts_in_touch_order_and_keeps_oversized_latest() {
+        let root = scratch_dir("lru-order");
+        std::fs::create_dir_all(root.join("Picture")).expect("dir");
+        for (name, rgb) in [
+            ("a.png", [1u8, 0, 0, 255]),
+            ("b.png", [0u8, 2, 0, 255]),
+            ("c.png", [0u8, 0, 3, 255]),
+            ("d.png", [4u8, 4, 4, 255]),
+        ] {
+            image::save_buffer(
+                root.join("Picture").join(name),
+                &rgb,
+                1,
+                1,
+                image::ColorType::Rgba8,
+            )
+            .expect("write 1x1 png");
+        }
+
+        let mut assets = Assets::new(&root);
+        assets.set_cache_byte_limit(12); // Fits 3 images (4 bytes each).
+        assets.load("Picture/a.png").expect("load a");
+        assets.load("Picture/b.png").expect("load b");
+        assets.load("Picture/c.png").expect("load c");
+        // Touch `a` via cache hit so LRU order becomes: b (oldest) -> c -> a (newest).
+        assets.load("Picture/a.png").expect("touch a");
+        // Invalid names still fail normalization instead of slipping past the fast path.
+        assert!(matches!(
+            assets.load("../escape.png"),
+            Err(AssetError::BadName { .. })
+        ));
+
+        assets.load("Picture/d.png").expect("load d evicts b");
+        assert!(assets.cached("Picture/b.png").is_none());
+        assert!(assets.cached("Picture/c.png").is_some());
+        assert!(assets.cached("Picture/a.png").is_some());
+        assert!(assets.cached("Picture/d.png").is_some());
+        assert_eq!(assets.cache_bytes(), 12);
+
+        // Even with a 2-byte budget, the single newly loaded 4-byte image stays cached
+        // after all older entries are evicted.
+        assets.set_cache_byte_limit(2);
+        assert!(assets.is_empty());
+        assets
+            .load("Picture/a.png")
+            .expect("single oversized stays");
+        assert_eq!((assets.len(), assets.cache_bytes()), (1, 4));
+        assert!(assets.cached("Picture/a.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_cache_hit_touches_base_image_to_keep_it_warm() {
+        const PNG_1X1: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let root = scratch_dir("delta-touch-base");
+        std::fs::create_dir_all(root.join("Picture")).expect("dir");
+        let pixels_2x2 = [10u8; 16];
+        for name in ["base.png", "other1.png", "other2.png"] {
+            image::save_buffer(
+                root.join("Picture").join(name),
+                &pixels_2x2,
+                2,
+                2,
+                image::ColorType::Rgba8,
+            )
+            .expect("write 2x2 png");
+        }
+        let base_ref = b"Picture/base.png";
+        let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + PNG_1X1.len());
+        delta.extend_from_slice(DELTA_MAGIC);
+        delta.push(DELTA_MODE_RECT_PATCH);
+        delta.push(0);
+        for val in [2u16, 2u16, 0u16, 0u16, 1u16, 1u16, base_ref.len() as u16] {
+            delta.extend_from_slice(&val.to_le_bytes());
+        }
+        delta.extend_from_slice(base_ref);
+        delta.extend_from_slice(&PNG_1X1);
+        std::fs::write(root.join("Picture/delta.png"), &delta).expect("write delta");
+
+        let mut assets = Assets::new(&root);
+        assets.set_cache_byte_limit(48); // Fits 3 images of 16 bytes each.
+        assets.load("Picture/delta.png").expect("load delta");
+        assets.load("Picture/other1.png").expect("load other1");
+        // Cache hit on delta refreshes both delta and its base ahead of other1.
+        assets.load("Picture/delta.png").expect("hit delta");
+        assets.load("Picture/other2.png").expect("load other2");
+
+        assert!(
+            assets.cached("Picture/other1.png").is_none(),
+            "unused image must be evicted before the active delta's base"
+        );
+        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/delta.png").is_some());
+        assert!(assets.cached("Picture/other2.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blit_masked_rect_batches_opaque_runs_and_rejects_invalid_alpha() {
+        // 5x2 canvas initialized with distinguishable base pixels.
+        let mut dst = Vec::with_capacity(5 * 2 * 4);
+        for index in 0u8..10 {
+            dst.extend_from_slice(&[index, index + 10, index + 20, 255]);
+        }
+        let original = dst.clone();
+
+        // 4x2 masked patch at (x=1, y=0):
+        // row 0: [0, 255, 255, 0] (interior contiguous run)
+        // row 1: [255, 0, 255, 255] (leading single pixel + trailing run to row end)
+        let mut src: Vec<u8> = vec![
+            100, 1, 2, 0, 101, 1, 2, 255, 102, 1, 2, 255, 103, 1, 2, 0, // row 0
+            104, 3, 4, 255, 105, 3, 4, 0, 106, 3, 4, 255, 107, 3, 4, 255, // row 1
+        ];
+        blit_masked_rect("masked.png", &mut dst, 5, &src, [1, 0, 4, 2]).expect("valid mask");
+
+        fn pixel(buf: &[u8], px: usize, py: usize) -> &[u8] {
+            let off = (py * 5 + px) * 4;
+            &buf[off..off + 4]
+        }
+        // Untouched column x=0 and alpha==0 patch positions stay equal to base.
+        assert_eq!(pixel(&dst, 0, 0), pixel(&original, 0, 0));
+        assert_eq!(pixel(&dst, 1, 0), pixel(&original, 1, 0));
+        assert_eq!(pixel(&dst, 4, 0), pixel(&original, 4, 0));
+        assert_eq!(pixel(&dst, 0, 1), pixel(&original, 0, 1));
+        assert_eq!(pixel(&dst, 2, 1), pixel(&original, 2, 1));
+        // Opaque patch runs replace destination pixels.
+        assert_eq!(pixel(&dst, 2, 0), &[101, 1, 2, 255]);
+        assert_eq!(pixel(&dst, 3, 0), &[102, 1, 2, 255]);
+        assert_eq!(pixel(&dst, 1, 1), &[104, 3, 4, 255]);
+        assert_eq!(pixel(&dst, 3, 1), &[106, 3, 4, 255]);
+        assert_eq!(pixel(&dst, 4, 1), &[107, 3, 4, 255]);
+
+        // Semi-transparent pixel at patch (col=2, row=1) -> canvas (3, 1) must fail.
+        src[(4 + 2) * 4 + 3] = 127;
+        let err = blit_masked_rect("masked.png", &mut dst, 5, &src, [1, 0, 4, 2])
+            .expect_err("invalid mask alpha must fail");
+        assert!(
+            matches!(
+                &err,
+                AssetError::Delta { detail, .. }
+                    if detail.contains("127") && detail.contains("(3, 1)")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn media_pack_top_entries_snapshot_handles_bare_stems_and_refreshes_on_clear() {
+        let root = scratch_dir("pack-snapshot");
+        let pack_src = root.join("pack-src.png");
+        image::save_buffer(
+            &pack_src,
+            &[10u8, 20, 30, 255],
+            1,
+            1,
+            image::ColorType::Rgba8,
+        )
+        .expect("pack src");
+        let mut writer = wolf_format::media_pack::MediaPackWriter::new();
+        writer
+            .add_file("Picture/item.png", &pack_src)
+            .expect("add packed item");
+        writer.write(root.join("media.pak")).expect("write pack");
+        let _ = std::fs::remove_file(&pack_src);
+        // Loose top-level file with uppercase name and extension to verify bare-stem snapshot.
+        image::save_buffer(
+            root.join("LooseRoot.PNG"),
+            &[99u8, 88, 77, 255],
+            1,
+            1,
+            image::ColorType::Rgba8,
+        )
+        .expect("loose root png");
+
+        let mut assets = Assets::new(&root);
+        assert!(assets.media_pack().is_some());
+        assert!(
+            !assets.root_entry.might_contain("Picture/item.png"),
+            "absent Picture/ dir should fast-skip loose probing in media.pak mode"
+        );
+        assert!(
+            assets.root_entry.might_contain("looseroot"),
+            "bare stem of top-level loose file must remain discoverable"
+        );
+        assert_eq!(
+            assets
+                .load("Picture/item.png")
+                .expect("packed image")
+                .pixel(0, 0),
+            Some([10, 20, 30, 255])
+        );
+        assert_eq!(
+            assets
+                .load("looseroot")
+                .expect("loose bare stem")
+                .pixel(0, 0),
+            Some([99, 88, 77, 255])
+        );
+
+        // Adding a loose override later is picked up once `clear()` refreshes snapshots.
+        std::fs::create_dir_all(root.join("Picture")).expect("loose Picture dir");
+        image::save_buffer(
+            root.join("Picture/item.png"),
+            &[200u8, 210, 220, 255],
+            1,
+            1,
+            image::ColorType::Rgba8,
+        )
+        .expect("loose override");
+        assets.clear();
+        assert!(assets.root_entry.might_contain("Picture/item.png"));
+        assert_eq!(
+            assets
+                .load("Picture/item.png")
+                .expect("loose override after clear")
+                .pixel(0, 0),
+            Some([200, 210, 220, 255])
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

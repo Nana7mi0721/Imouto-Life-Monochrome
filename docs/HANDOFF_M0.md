@@ -263,6 +263,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-20）
 
+* **2026-12-20 全链路深度性能优化 Phase 1–3 与 CI 修复（基线 `80aaa46`，未发版）**：
+  已完成 `work_order_80aaa46_perf_overhaul_p1_p3.md` 全部代码项与 Python 3.11+ `pack_review_bundle.py` CI 修复：
+  - **Phase 1（1% Low 止血）**：`PagedAtlas` 单页 LRU + HUD 小图 1–2 页 pinned tier + 全宽背景独立只读页；`Atlas` 增量 `content_extent` / Best-Fit / 直接子矩形 blit；`wolf-gdext` `atlas_scratch` 复用；`Assets` 单次 `into_decoder`、单遍掩码拷贝、安全 O(1) LRU（差分命中 touch 底座）、`media.pak` 顶层松散快照与元数据 25% 淘汰；`GameView.gd` `WorkerThreadPool` 异步 BGM/BGS 解码（带代际校验）、WAV PCM 真实记账、7 个高频 UI SE 延迟预热与 VSync 58–62 Hz 安全解除双 60 Hz 拍频。
+  - **Phase 2（RAM 压降）**：`FontMetrics` 解析完 ASCII/Unicode advance 表后立即丢弃 ~20 MiB 原始 TTC；Windows `GameView._load_font()` 改用 `SystemFont`（`Microsoft YaHei` 置顶，与 `msyhbd.ttc`/`msyh.ttc` 14–32px 基线/字宽 100% 一致）；iOS 去重共享字体；桌面 `DESKTOP_ASSET_CACHE_BYTES` 降至 `32 MiB` 且上传后经 `ack_atlas_page_uploaded` 释放 Rust 只读/满页 CPU 像素背板；`tools/build-godot-template.sh` `aggressive_flags()` 补齐 13 项 2D 零依赖模块裁剪（含目录自检过滤）。
+  - **Phase 3（零分配热路径与渲染管线）**：`wolf-gdext` 扁平精灵 FFI 通道（`12` floats / `4` ints）+ Rust 侧稳定 `z` 排序；`GameView.gd` 零分配双指针归并绘制（移除 `sort_custom()`）、`_BlendBatch` 签名脏重绘、前端组件强类型直调、`_quick_dock` 桌面跳过/移动端脏标、零分配按键掩码；`DisplayFilterLayer` 改硬件 `BLEND_MODE_MUL` 消除全屏 `hint_screen_texture` 回拷；`WolfText` 静态描边常量；`wolf-vm`/`wolf-format`/`wolf-game` 完成 `foreground_event` 预计算、`set_sys_str` 相等短路、`expand_cow`、单遍 `picture_quads_paged_into`、`AutoEvents` 扁平向量、`TileMap::quads_slice`、`textpic::fingerprint` 短路、`media_pack` 栈缓冲探测 + `u64` XOR + CRC bitset。
+  - **门禁全绿**：红线全部完好；`cargo fmt --check` / `cargo clippy --workspace --all-targets -- -D warnings` 零警告；离线 `cargo test --workspace` 全绿（`wolf-game --lib` **449/449**、`wolf-gdext` **22/22**、`wolf-format --lib` **89/89**、`wolf-vm --lib` **155/155**）；`wolf-cli verify` **PASS 64 / 1 SKIP**；`smoke-godot.sh` 24 套全绿；无头 `SaveData01` 120 帧实测 `sync_MiB=7.0`、`upload_max_ms=0.852`、`sync_avg_ms=0.011`、`draw_calls=1`、`wolf_avg_ms=0.331`；Shell/Python 双版本（3.10 + 3.14）`tools` **49/49**、`tools/package` **66/66**、`release_audit --repo-scan` `leaks=0`。待按需重编 `4.7.2-aggressive` 模板并复跑 `ImoutoBench` 30 样本基准。未创建 tag/Release。
+
 * **2026-12-20 `v0.1.5` 终极收口（安全加固 + 性能/内存优化，未发版）**：
   三分片全部 **8 P1 + 25 P2** 安全加固已分批合入并推送（`e0b2891` Batch A / `48b9f2c` Batch B /
   `27123ce` Batch C），**`PERF-01`～`PERF-05`** 已合入并推送（`ced588d` Batch D：`PagedAtlas`

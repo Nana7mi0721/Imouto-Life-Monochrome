@@ -94,6 +94,12 @@ const RUST_BASELINE_RATIO := (
 )
 ## WOLF `\E` outline: four copies at this offset (Rust `expand` / `prepare`).
 const OUTLINE_PX := 2
+const OUTLINE_OFFSETS: Array[Vector2] = [
+	Vector2(-float(OUTLINE_PX), 0.0),
+	Vector2(float(OUTLINE_PX), 0.0),
+	Vector2(0.0, -float(OUTLINE_PX)),
+	Vector2(0.0, float(OUTLINE_PX)),
+]
 ## Extra paragraph width so FreeType advance rounding cannot wrap the last glyph.
 const WIDTH_SLACK_PX := 2.0
 ## Fallback font size for an item without `font_px`, matching GameView.
@@ -306,12 +312,7 @@ static func draw_text(
 	)
 	if bool(item.get("outline", false)):
 		var ring := Color(0.0, 0.0, 0.0, colour.a)
-		for offset in [
-			Vector2(-float(OUTLINE_PX), 0.0),
-			Vector2(float(OUTLINE_PX), 0.0),
-			Vector2(0.0, -float(OUTLINE_PX)),
-			Vector2(0.0, float(OUTLINE_PX)),
-		]:
+		for offset in OUTLINE_OFFSETS:
 			paragraph.draw(canvas.get_canvas_item(), origin + offset, ring)
 	paragraph.draw(canvas.get_canvas_item(), origin, colour)
 	return true

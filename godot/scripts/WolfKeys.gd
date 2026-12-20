@@ -264,16 +264,46 @@ static func wolf_code(godot_keycode: int) -> int:
 ##
 ## `config` shorter than six words falls back to the shipped defaults.
 static func bits_for(raw_codes: Array, config: PackedInt32Array) -> int:
-	var bindings: Array = DEFAULT_CONFIG
-	if config.size() >= 6:
-		bindings = [config[0], config[1], config[2], config[3], config[4], config[5]]
-	var decide: int = bindings[0]
-	var cancel: int = bindings[2]
-	var sub: int = bindings[4]
+	if raw_codes.is_empty():
+		return 0
+	var decide: int = config[0] if config.size() >= 6 else int(DEFAULT_CONFIG[0])
+	var cancel: int = config[2] if config.size() >= 6 else int(DEFAULT_CONFIG[2])
+	var sub: int = config[4] if config.size() >= 6 else int(DEFAULT_CONFIG[4])
 
 	var bits := 0
 	for raw in raw_codes:
 		var code := int(raw)
+		match code:
+			WOLF_UP:
+				bits |= UP
+			WOLF_DOWN:
+				bits |= DOWN
+			WOLF_LEFT:
+				bits |= LEFT
+			WOLF_RIGHT:
+				bits |= RIGHT
+			WOLF_ENTER:
+				bits |= OK
+			WOLF_BACKSPACE, WOLF_ESCAPE:
+				bits |= CANCEL
+		if code == decide:
+			bits |= OK
+		if code == cancel:
+			bits |= CANCEL
+		if code == sub:
+			bits |= SUB
+	return bits
+
+
+static func bits_for_packed(raw_codes: PackedInt32Array, config: PackedInt32Array) -> int:
+	if raw_codes.is_empty():
+		return 0
+	var decide: int = config[0] if config.size() >= 6 else int(DEFAULT_CONFIG[0])
+	var cancel: int = config[2] if config.size() >= 6 else int(DEFAULT_CONFIG[2])
+	var sub: int = config[4] if config.size() >= 6 else int(DEFAULT_CONFIG[4])
+
+	var bits := 0
+	for code in raw_codes:
 		match code:
 			WOLF_UP:
 				bits |= UP

@@ -7,49 +7,92 @@
 //! cosmic-text, so both sides then agree on the run width and right-aligned HUD text stops
 //! drifting a few pixels.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use crate::choice;
 
-/// Advances measured from one TTF, cached per character.
+/// Pre-extracted glyph advances measured from one TTF/OTF face.
 ///
-/// The bytes stay owned here because a `ttf_parser::Face` borrows them. Parsing a face is
-/// cheap; the cache means a frame with many text pictures parses each glyph once.
+/// The raw font buffer is parsed once in [`FontMetrics::load`] and dropped immediately
+/// so multi-megabyte CJK fonts/TTCs do not remain resident in memory.
+#[derive(Clone, Debug)]
 pub struct FontMetrics {
-    bytes: Vec<u8>,
     units_per_em: f32,
-    advances: RefCell<HashMap<char, Option<f32>>>,
+    ascii_advances: [Option<u16>; 128],
+    /// Sorted by Unicode scalar value for binary search.
+    non_ascii_advances: Box<[(u32, u16)]>,
 }
 
 impl FontMetrics {
     /// Parses a TTF/OTF blob. Returns `None` when it is not a usable font.
     #[must_use]
     pub fn load(bytes: Vec<u8>) -> Option<Self> {
-        let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
-        let units_per_em = f32::from(face.units_per_em());
-        if units_per_em <= 0.0 {
-            return None;
-        }
+        let (units_per_em, ascii_advances, non_ascii_advances) = {
+            let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
+            let units_per_em = f32::from(face.units_per_em());
+            if units_per_em <= 0.0 {
+                return None;
+            }
+
+            let mut ascii_advances = [None; 128];
+            for byte in 0u8..128 {
+                let ch = char::from(byte);
+                ascii_advances[usize::from(byte)] = face
+                    .glyph_index(ch)
+                    .and_then(|glyph| face.glyph_hor_advance(glyph));
+            }
+
+            let mut codepoints = Vec::new();
+            if let Some(cmap) = face.tables().cmap {
+                for subtable in cmap.subtables {
+                    if !subtable.is_unicode() {
+                        continue;
+                    }
+                    subtable.codepoints(|cp| {
+                        if cp >= 128 && char::from_u32(cp).is_some() {
+                            codepoints.push(cp);
+                        }
+                    });
+                }
+            }
+            // Format-4 cmap iterators treat 0xFFFF as the terminator sentinel even when
+            // `Face::glyph_index('\u{FFFF}')` resolves it, so probe it explicitly.
+            codepoints.push(0xFFFF);
+            codepoints.sort_unstable();
+            codepoints.dedup();
+
+            let non_ascii_advances: Box<[(u32, u16)]> = codepoints
+                .into_iter()
+                .filter_map(|cp| {
+                    let ch = char::from_u32(cp)?;
+                    let glyph = face.glyph_index(ch)?;
+                    let advance = face.glyph_hor_advance(glyph)?;
+                    Some((cp, advance))
+                })
+                .collect();
+
+            (units_per_em, ascii_advances, non_ascii_advances)
+        };
+        drop(bytes);
+
         Some(Self {
-            bytes,
             units_per_em,
-            advances: RefCell::new(HashMap::new()),
+            ascii_advances,
+            non_ascii_advances,
         })
     }
 
     /// The em advance of `ch`, or `None` when the font has no glyph for it.
     fn em_advance(&self, ch: char) -> Option<f32> {
-        if let Some(cached) = self.advances.borrow().get(&ch) {
-            return *cached;
-        }
-        let face = ttf_parser::Face::parse(&self.bytes, 0).ok()?;
-        let value = face
-            .glyph_index(ch)
-            .and_then(|glyph| face.glyph_hor_advance(glyph))
-            .map(|units| f32::from(units) / self.units_per_em);
-        self.advances.borrow_mut().insert(ch, value);
-        value
+        let cp = u32::from(ch);
+        let units = if cp < 128 {
+            self.ascii_advances[cp as usize]?
+        } else {
+            let index = self
+                .non_ascii_advances
+                .binary_search_by_key(&cp, |&(entry_cp, _)| entry_cp)
+                .ok()?;
+            self.non_ascii_advances[index].1
+        };
+        Some(f32::from(units) / self.units_per_em)
     }
 
     /// Advance width of `ch` at `font_px`, falling back to the half-em rule for glyphs
@@ -74,6 +117,24 @@ mod tests {
         path.pop();
         path.push("work/full/Fonts/Lolita.ttf");
         FontMetrics::load(std::fs::read(path).ok()?)
+    }
+
+    fn any_test_font_bytes() -> Option<Vec<u8>> {
+        let mut workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        workspace.pop();
+        workspace.pop();
+        let candidates = [
+            workspace.join("work/full/Fonts/Lolita.ttf"),
+            workspace.join("work/Data/07やさしさゴシックボールド.ttf"),
+            workspace.join("work/Data/◆GenJyuuGothicX-P-Bold.ttf"),
+            std::path::PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
+            std::path::PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            std::path::PathBuf::from("/System/Library/Fonts/Helvetica.ttc"),
+        ];
+        candidates
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok())
     }
 
     #[test]
@@ -107,5 +168,77 @@ mod tests {
             return;
         };
         assert_eq!(metrics.advance('\n', 20.0), 0.0);
+    }
+
+    #[test]
+    fn invalid_font_bytes_return_none() {
+        assert!(FontMetrics::load(Vec::new()).is_none());
+        assert!(FontMetrics::load(b"not a font".to_vec()).is_none());
+    }
+
+    #[test]
+    fn advance_table_matches_ttf_parser_and_drops_raw_bytes() {
+        let Some(bytes) = any_test_font_bytes() else {
+            eprintln!("skipping: no local font available");
+            return;
+        };
+        let raw_len = bytes.len();
+        let metrics = FontMetrics::load(bytes.clone()).expect("valid font loads");
+        let face = ttf_parser::Face::parse(&bytes, 0).expect("reference face parses");
+        let units_per_em = f32::from(face.units_per_em());
+        assert!(units_per_em > 0.0);
+
+        assert!(metrics
+            .non_ascii_advances
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0));
+        if raw_len > 64 * 1024 {
+            let resident_table_bytes =
+                metrics.non_ascii_advances.len() * std::mem::size_of::<(u32, u16)>();
+            assert!(
+                resident_table_bytes < raw_len,
+                "compact advance table ({resident_table_bytes} B) should be smaller than raw font ({raw_len} B)"
+            );
+        }
+
+        const FONT_PX: f32 = 24.0;
+        let expected_for = |ch: char| -> f32 {
+            if ch == '\n' {
+                return 0.0;
+            }
+            face.glyph_index(ch)
+                .and_then(|glyph| face.glyph_hor_advance(glyph))
+                .map_or_else(
+                    || choice::advance_at(ch, FONT_PX),
+                    |units| (f32::from(units) / units_per_em) * FONT_PX,
+                )
+        };
+
+        for cp in 0u32..=0xFFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            assert_eq!(
+                metrics.advance(ch, FONT_PX),
+                expected_for(ch),
+                "advance mismatch at U+{cp:04X}"
+            );
+        }
+        for &(cp, _) in metrics
+            .non_ascii_advances
+            .iter()
+            .filter(|&&(cp, _)| cp > 0xFFFF)
+        {
+            let ch = char::from_u32(cp).expect("stored codepoint is a valid Unicode scalar");
+            assert_eq!(
+                metrics.advance(ch, FONT_PX),
+                expected_for(ch),
+                "advance mismatch at U+{cp:04X}"
+            );
+        }
+        assert_eq!(
+            metrics.advance('\u{10fffd}', FONT_PX),
+            expected_for('\u{10fffd}')
+        );
     }
 }
