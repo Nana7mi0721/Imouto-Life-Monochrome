@@ -354,6 +354,7 @@ struct ImageLruCache {
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
+    delta_base_refs: HashMap<String, usize>,
 }
 
 impl ImageLruCache {
@@ -414,6 +415,13 @@ impl ImageLruCache {
     fn insert(&mut self, key: String, image: Arc<ImageData>, delta_base: Option<String>) {
         let stored_bytes = image.rgba.len();
         if let Some(&slot) = self.index.get(&key) {
+            let old_base = self.nodes[slot]
+                .as_ref()
+                .and_then(|node| node.delta_base.clone());
+            if old_base.as_deref() != delta_base.as_deref() {
+                self.release_delta_base(old_base.as_deref());
+                self.note_delta_base(delta_base.as_deref());
+            }
             if let Some(node) = self.nodes[slot].as_mut() {
                 self.bytes = self
                     .bytes
@@ -425,6 +433,7 @@ impl ImageLruCache {
             self.move_to_head(slot);
             return;
         }
+        self.note_delta_base(delta_base.as_deref());
         let node = LruNode {
             key: key.clone(),
             image,
@@ -452,11 +461,47 @@ impl ImageLruCache {
                 .as_ref()
                 .is_some_and(|node| Some(node.key.as_str()) == keep);
             if !is_kept {
-                return self.remove_slot(slot);
+                return self.remove_slot(slot).map(|node| node.key);
             }
             cursor = self.nodes[slot].as_ref().and_then(|node| node.prev);
         }
         None
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Arc<ImageData>> {
+        let &slot = self.index.get(key)?;
+        self.remove_slot(slot).map(|node| node.image)
+    }
+
+    fn is_delta_base(&self, key: &str) -> bool {
+        self.delta_base_refs
+            .get(key)
+            .is_some_and(|&count| count > 0)
+    }
+
+    fn note_delta_base(&mut self, base: Option<&str>) {
+        let Some(base) = base else {
+            return;
+        };
+        let count = self.delta_base_refs.entry(base.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn release_delta_base(&mut self, base: Option<&str>) {
+        let Some(base) = base else {
+            return;
+        };
+        let remove = match self.delta_base_refs.get_mut(base) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if remove {
+            self.delta_base_refs.remove(base);
+        }
     }
 
     fn clear(&mut self) {
@@ -466,6 +511,7 @@ impl ImageLruCache {
         self.head = None;
         self.tail = None;
         self.bytes = 0;
+        self.delta_base_refs.clear();
     }
 
     fn detach(&mut self, slot: usize) {
@@ -516,13 +562,14 @@ impl ImageLruCache {
         self.attach_head(slot);
     }
 
-    fn remove_slot(&mut self, slot: usize) -> Option<String> {
+    fn remove_slot(&mut self, slot: usize) -> Option<LruNode> {
         self.detach(slot);
         let node = self.nodes[slot].take()?;
         self.index.remove(&node.key);
         self.bytes = self.bytes.saturating_sub(node.image.rgba.len());
         self.free_slots.push(slot);
-        Some(node.key)
+        self.release_delta_base(node.delta_base.as_deref());
+        Some(node)
     }
 }
 
@@ -926,6 +973,33 @@ impl Assets {
     /// dimensions.
     pub fn load(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
         self.load_inner(name, 1, &mut Vec::new())
+    }
+
+    /// Decodes an image for [`crate::paged_atlas::PagedAtlas`].
+    ///
+    /// A cache hit is returned untouched. On a miss, `WOLFDLT1` bases stay cached
+    /// through `load_inner`, while the requested image itself is dropped again
+    /// unless another cached delta names it as its base.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::load`].
+    pub fn load_for_atlas(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
+        if let Some(hit) = self.cache.get_and_touch_with_bases(name) {
+            return Ok(hit);
+        }
+        let image = self.load_inner(name, 1, &mut Vec::new())?;
+        let _ = self.evict_non_base(name);
+        Ok(image)
+    }
+
+    /// Drops a cached whole image unless a cached `WOLFDLT1` delta still uses it
+    /// as its base. Alpha-bounds metadata is intentionally left intact.
+    pub fn evict_non_base(&mut self, name: &str) -> bool {
+        if self.cache.is_delta_base(name) {
+            return false;
+        }
+        self.cache.remove(name).is_some()
     }
 
     /// Decodes an image, following up to `MAX_DELTA_DEPTH` chained bases.
@@ -2384,6 +2458,18 @@ mod tests {
         );
         assert!(assets.cached("Picture/base.png").is_some());
         assert!(assets.cached("Picture/delta.png").is_some());
+        assert!(assets.cached("Picture/other2.png").is_some());
+
+        assert!(
+            !assets.evict_non_base("Picture/base.png"),
+            "a cached delta must protect its base from explicit eviction"
+        );
+        assert!(assets.evict_non_base("Picture/delta.png"));
+        assert!(
+            assets.evict_non_base("Picture/base.png"),
+            "removing the delta must release its base reference"
+        );
+        assert!(assets.cached("Picture/base.png").is_none());
         assert!(assets.cached("Picture/other2.png").is_some());
 
         let _ = std::fs::remove_dir_all(&root);

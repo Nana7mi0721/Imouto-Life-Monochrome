@@ -10,7 +10,8 @@ extends SceneTree
 ##                   integer and fractional baselines) and capture it
 ##   --mode=items    run the game headless and dump packet["texts"] as JSON
 ##   --mode=check    verify WolfText.gd's baseline/line-spacing constants
-##                   against the ruler measurement table (headless)
+##                   against the ruler measurement table and the CJK font
+##                   gate/fallback chain (headless)
 ##   --mode=pair     windowed: run the game to a frame, draw the packet with the
 ##                   old GameView logic and with scripts/WolfText.gd, capture both
 ##
@@ -235,6 +236,104 @@ func _run_check() -> bool:
 		" size16=", script.baseline_shift(bold_font, 16.0),
 		" size24=", script.baseline_shift(bold_font, 24.0),
 		" size32=", script.baseline_shift(bold_font, 32.0)
+	)
+	if not _run_cjk_font_check():
+		ok = false
+	if not _run_bundled_font_check():
+		ok = false
+	return ok
+
+
+## `font_supports_cjk` gate + `Font.fallbacks` wiring used by the Android CJK
+## fallback: `has_char` must reject Latin-only faces and follow the fallback
+## chain once a CJK face is attached.
+func _run_cjk_font_check() -> bool:
+	var game_view = load("res://scripts/GameView.gd")
+	if game_view == null:
+		push_error("check: cannot load GameView.gd")
+		return false
+	var ok := true
+	if game_view._font_supports_cjk(null):
+		push_error("check: _font_supports_cjk(null) must be false")
+		ok = false
+	var latin_only := FontFile.new()
+	if game_view._font_supports_cjk(latin_only):
+		push_error("check: a font without CJK glyphs must fail _font_supports_cjk")
+		ok = false
+	if not game_view._font_supports_cjk(regular_font):
+		push_error("check: Microsoft YaHei regular must pass _font_supports_cjk")
+		ok = false
+	var emboldened := FontVariation.new()
+	emboldened.base_font = regular_font
+	emboldened.variation_embolden = 0.25
+	if not game_view._font_supports_cjk(emboldened):
+		push_error("check: FontVariation over a CJK base must pass _font_supports_cjk")
+		ok = false
+	var view = game_view.new()
+	view._attach_fallback(latin_only, regular_font)
+	view._attach_fallback(latin_only, bold_font)
+	view.free()
+	if latin_only.fallbacks.size() != 2:
+		push_error(
+			"check: _attach_fallback did not preserve the chain (size=%d)"
+			% latin_only.fallbacks.size()
+		)
+		ok = false
+	if not latin_only.has_char(0x6C49) or not latin_only.has_char(0x59B9):
+		push_error(
+			"check: Font.fallbacks did not expose CJK (汉=%s 妹=%s)"
+			% [str(latin_only.has_char(0x6C49)), str(latin_only.has_char(0x59B9))]
+		)
+		ok = false
+	if not game_view._font_supports_cjk(latin_only):
+		push_error("check: fallback-attached font must pass _font_supports_cjk")
+		ok = false
+	print(
+		"check: CJK gate ",
+		("PASS" if ok else "FAIL"),
+		" | fallbacks=", latin_only.fallbacks.size(),
+		" has_汉=", latin_only.has_char(0x6C49),
+		" has_妹=", latin_only.has_char(0x59B9)
+	)
+	return ok
+
+
+## The bundled Android face (LWSMF's `Lolita.ttf` staged in `work/Data`): both
+## weights must pass the CJK gate, share one `FontFile`, and keep a fallback.
+func _run_bundled_font_check() -> bool:
+	var game_view = load("res://scripts/GameView.gd")
+	if game_view == null:
+		push_error("check: cannot load GameView.gd")
+		return false
+	var data_dir := ProjectSettings.globalize_path("res://").path_join("../work/Data").simplify_path()
+	if not FileAccess.file_exists(data_dir.path_join("Lolita.ttf")):
+		print("check: bundled Lolita.ttf skipped (not staged in work/Data)")
+		return true
+	var view = game_view.new()
+	view.data_root = data_dir
+	var regular: Font = view._load_android_bundled_cjk_font(false)
+	var bold: Font = view._load_android_bundled_cjk_font(true)
+	var ok := true
+	if not game_view._font_supports_cjk(regular) or not game_view._font_supports_cjk(bold):
+		push_error("check: bundled Lolita.ttf must pass the CJK gate in both weights")
+		ok = false
+	if not (bold is FontVariation) or not is_equal_approx(
+		(bold as FontVariation).variation_embolden,
+		float(game_view.ANDROID_BUNDLED_EMBOLDEN)
+	):
+		push_error("check: bundled bold face must be an embolden FontVariation")
+		ok = false
+	elif (bold as FontVariation).base_font != regular:
+		push_error("check: bundled bold and regular must share one FontFile")
+		ok = false
+	if regular == null or regular.fallbacks.is_empty():
+		push_error("check: bundled regular face must keep a system fallback")
+		ok = false
+	view.free()
+	print(
+		"check: bundled Lolita.ttf ",
+		("PASS" if ok else "FAIL"),
+		" | regular_fallbacks=", regular.fallbacks.size() if regular != null else -1
 	)
 	return ok
 

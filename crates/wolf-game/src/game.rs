@@ -1246,6 +1246,8 @@ pub struct Game {
     pub auto_events: AutoEvents,
     /// Frames of play time; the save stores this in SavePart2.vars3_21[0].
     pub playtime_frames: u32,
+    /// Monotonic scene generation for host-side atlas reclamation.
+    scene_epoch: u64,
     /// Where the wall clock comes from.
     ///
     /// The retail engine reads the local time, and a regression baseline must not
@@ -1562,6 +1564,7 @@ impl Game {
             last_action_event: None,
             auto_events,
             playtime_frames: 0,
+            scene_epoch: 0,
             clock: Clock::System,
             mouse: [-1, -1],
             mouse_buttons: 0,
@@ -1656,6 +1659,12 @@ impl Game {
     #[must_use]
     pub fn save_dir(&self) -> &Path {
         &self.save_dir
+    }
+
+    /// Monotonic generation bumped when a scene is loaded or the title is reset.
+    #[must_use]
+    pub fn scene_epoch(&self) -> u64 {
+        self.scene_epoch
     }
 
     /// Updates the decoded RGBA asset cache budget and immediately evicts
@@ -3060,6 +3069,7 @@ impl Game {
         self.engine_events_started = false;
         let _ = self.boot();
         crate::raid_cleanup::reset_raid_hud_state(self);
+        self.scene_epoch = self.scene_epoch.saturating_add(1);
     }
 
     /// Asks the game to go back to the title screen at the end of this frame.
@@ -4503,7 +4513,7 @@ impl Game {
     /// ignored (a soft lock). The save snapshot normally identifies SampleMapA,
     /// and that map is also the only persistent gameplay room in this title.
     pub fn resume_loaded_map_with_fallback(&mut self) -> Result<String, String> {
-        match self.resume_loaded_map() {
+        let result = match self.resume_loaded_map() {
             Ok(name) => Ok(name),
             Err(err) => match self.switch_map("MapData/SampleMapA.mps") {
                 Ok(()) => {
@@ -4519,7 +4529,11 @@ impl Game {
                     Err(message)
                 }
             },
+        };
+        if result.is_ok() {
+            self.scene_epoch = self.scene_epoch.saturating_add(1);
         }
+        result
     }
 
     /// Stops the title/save-menu call chain that requested a successful `220` load.
@@ -10023,9 +10037,14 @@ mod tests {
         save.set_part1(&part1).expect("part1 encodes");
         game.base_save = Some(save);
 
+        let epoch_before = game.scene_epoch();
         let resumed = game
             .resume_loaded_map_with_fallback()
             .expect("the modded snapshot resumes");
+        assert!(
+            game.scene_epoch() > epoch_before,
+            "resuming a loaded map must advance the scene epoch"
+        );
         assert_eq!(resumed, "SampleMapA");
         assert_eq!(
             game.current_map_path.as_deref(),
@@ -10255,7 +10274,12 @@ mod tests {
             .set_num(crate::db::Container::Data, 0, 0, 0, 4321);
         let rev_after_msg = game.transcript_revision();
         assert!(rev_after_msg > 0);
+        let epoch_before_title = game.scene_epoch();
         game.reset_to_title();
+        assert!(
+            game.scene_epoch() > epoch_before_title,
+            "returning to title must advance the scene epoch"
+        );
         assert!(
             game.base_save.is_none(),
             "returning to title drops the save template"

@@ -67,6 +67,10 @@ const ANDROID_SYSTEM_FONT_NAMES: Array[String] = [
 	"Noto Sans SC",
 	"sans-serif",
 ]
+## CJK face staged in the Android data root so the fallback text server does not
+## depend on device fonts.  Bold is a zero-copy embolden variation of this face.
+const ANDROID_BUNDLED_FONT_NAME := "Lolita.ttf"
+const ANDROID_BUNDLED_EMBOLDEN := 0.22
 ## CJK face bundled next to the iOS executable.  The Rust metrics path reads
 ## the same file so text rendering and anchor maths share one face.
 const IOS_BUNDLED_FONT_NAME := "NotoSansCJKsc-Bold.otf"
@@ -127,7 +131,7 @@ const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
-const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
+const DESKTOP_ASSET_CACHE_BYTES := 24 * 1024 * 1024
 const DESKTOP_ATLAS_MAX_PAGES := 24
 const ASSET_CACHE_MIN_MB := 16
 const ASSET_CACHE_MAX_MB := 512
@@ -591,6 +595,8 @@ var _scratch_batch_extras: Array = []
 var bold_font: Font
 var regular_font: Font
 var data_root := ""
+var _android_cjk_base_font: FontFile
+var _android_bundled_font: FontFile
 var bgm_player: AudioStreamPlayer
 ## WOLF's BGS (background sound / ambience) is a second looping bus; rain or wind
 ## must not stop the music.
@@ -4675,6 +4681,8 @@ func _notification(what: int) -> void:
 
 func _exit_tree() -> void:
 	WolfTextScript.clear_cache()
+	_android_cjk_base_font = null
+	_android_bundled_font = null
 	_release_freeze_viewport()
 	_exiting_tree = true
 	_bgm_load_gen += 1
@@ -6935,7 +6943,7 @@ func _sync_atlas() -> void:
 				atlas_oversized.append(false)
 		for page in range(page_count):
 			var rev := int(wolf.atlas_page_revision(page))
-			if rev == atlas_revisions[page] and atlas_textures[page] != null:
+			if rev == atlas_revisions[page]:
 				continue
 			var upload_started := Time.get_ticks_usec()
 			var size: Vector2i = wolf.atlas_page_size(page)
@@ -6943,7 +6951,7 @@ func _sync_atlas() -> void:
 				if atlas_textures[page] != null:
 					_atlas_sync_changed = true
 				atlas_textures[page] = null
-				atlas_revisions[page] = -1
+				atlas_revisions[page] = rev
 				atlas_pixel_sizes[page] = Vector2i.ZERO
 				atlas_oversized[page] = false
 				continue
@@ -7786,11 +7794,28 @@ func _parse_args() -> void:
 func _load_font(is_bold: bool) -> Font:
 	var kind := "bold" if is_bold else "regular"
 	if _is_android_runtime():
+		var bundled := _load_android_bundled_cjk_font(is_bold)
+		if bundled != null and _font_supports_cjk(bundled):
+			print(
+				"font: %s <- Android bundled %s (CJK verified)"
+				% [kind, ANDROID_BUNDLED_FONT_NAME]
+			)
+			return bundled
 		var android := _make_system_ui_font(is_bold)
-		print(
-			"font: %s <- Android SystemFont %s"
-			% [kind, str(ANDROID_SYSTEM_FONT_NAMES)]
-		)
+		if not _font_supports_cjk(android):
+			var cjk_fallback := _load_android_cjk_fallback(is_bold)
+			if cjk_fallback != null:
+				_attach_fallback(android, cjk_fallback)
+		if _font_supports_cjk(android):
+			print(
+				"font: %s <- Android SystemFont %s (CJK verified)"
+				% [kind, str(ANDROID_SYSTEM_FONT_NAMES)]
+			)
+		else:
+			push_warning(
+				"font: Android SystemFont %s lacks CJK glyphs and no CJK fallback was found"
+				% str(ANDROID_SYSTEM_FONT_NAMES)
+			)
 		return android
 	if _is_ios_runtime():
 		if not is_bold and bold_font is FontFile:
@@ -7811,6 +7836,10 @@ func _load_font(is_bold: bool) -> Font:
 					% _sanitize_log_text(ios_font_path)
 				)
 		var ios_system := _make_system_ui_font(is_bold)
+		if not _font_supports_cjk(ios_system):
+			var bundled_fallback := _load_data_root_cjk_font("iOS bundled CJK", {})
+			if bundled_fallback != null:
+				return bundled_fallback
 		push_warning(
 			"font: no bundled iOS font for %s, using SystemFont %s"
 			% [kind, str(IOS_SYSTEM_FONT_NAMES)]
@@ -7822,7 +7851,7 @@ func _load_font(is_bold: bool) -> Font:
 		win_sys.font_names = PackedStringArray(WINDOWS_SYSTEM_FONT_NAMES)
 		win_sys.font_weight = 700 if is_bold else 400
 		win_sys.allow_system_fallback = true
-		if win_sys.get_ascent(64) > 0.0:
+		if win_sys.get_ascent(64) > 0.0 and _font_supports_cjk(win_sys):
 			print(
 				"font: %s <- Windows SystemFont %s"
 				% [kind, str(WINDOWS_SYSTEM_FONT_NAMES)]
@@ -7847,6 +7876,137 @@ func _load_font(is_bold: bool) -> Font:
 		"font: no font file for %s, using SystemFont %s" % [kind, str(SYSTEM_FONT_NAMES)]
 	)
 	return system
+
+
+## Both glyphs must resolve so a Latin-only face such as Roboto cannot pass.
+## `Font.has_char` follows `Font.fallbacks`, so an attached CJK face satisfies
+## this for the composed font the shaper receives.
+static func _font_supports_cjk(font: Font) -> bool:
+	return font != null and font.has_char(0x6C49) and font.has_char(0x59B9)
+
+
+## Bundled Android CJK face staged next to the data root.  Returns null when the
+## face is absent or lacks CJK glyphs so `_load_font` can fall back to the system
+## stack.  Both weights share one `FontFile`; bold is a `FontVariation` embolden
+## and every face keeps the system stack as a fallback for missing symbols.
+func _load_android_bundled_cjk_font(is_bold: bool) -> Font:
+	if _android_bundled_font == null:
+		if data_root.is_empty():
+			return null
+		var path := data_root.path_join(ANDROID_BUNDLED_FONT_NAME)
+		if not FileAccess.file_exists(path):
+			return null
+		var font := FontFile.new()
+		if font.load_dynamic_font(path) != OK:
+			push_warning("font: cannot load bundled %s" % _sanitize_log_text(path))
+			return null
+		font.oversampling = 0.0
+		font.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
+		font.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_DISABLED
+		font.hinting = TextServer.HINTING_NORMAL
+		font.generate_mipmaps = false
+		font.multichannel_signed_distance_field = false
+		font.allow_system_fallback = true
+		if not _font_supports_cjk(font):
+			push_warning(
+				"font: bundled %s lacks CJK glyphs" % ANDROID_BUNDLED_FONT_NAME
+			)
+			return null
+		print("font: bundled %s loaded" % _sanitize_log_text(path.get_file()))
+		_android_bundled_font = font
+	if _android_bundled_font.fallbacks.is_empty():
+		_attach_fallback(_android_bundled_font, _make_system_ui_font(false))
+	if not is_bold:
+		return _android_bundled_font
+	var emboldened := FontVariation.new()
+	emboldened.base_font = _android_bundled_font
+	emboldened.variation_embolden = ANDROID_BUNDLED_EMBOLDEN
+	_attach_fallback(emboldened, _make_system_ui_font(true))
+	return emboldened
+
+
+## Shared Android CJK fallback.  `TextServerFallback` does not run the advanced
+## server's per-script system fallback, so an Android `SystemFont` can resolve to
+## a Latin-only face.  Both weights share one `FontFile` so a ~20 MB TTC is
+## resident once; bold is a zero-copy `FontVariation` embolden.
+func _load_android_cjk_fallback(is_bold: bool) -> Font:
+	if _android_cjk_base_font == null:
+		_android_cjk_base_font = _probe_android_cjk_base_font()
+	if _android_cjk_base_font == null:
+		return null
+	if not is_bold:
+		return _android_cjk_base_font
+	var emboldened := FontVariation.new()
+	emboldened.base_font = _android_cjk_base_font
+	emboldened.variation_embolden = 0.25
+	return emboldened
+
+
+func _probe_android_cjk_base_font() -> FontFile:
+	var tried: Dictionary = {}
+	var fixed_paths: Array[String] = [
+		"/system/fonts/NotoSansSC-Regular.otf",
+		"/system/fonts/NotoSansSC-Regular.ttf",
+		"/system/fonts/NotoSansCJK-Regular.ttc",
+		"/system/fonts/MiSansVF.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"/system/fonts/OPPOSans-Regular.ttf",
+		"/system/fonts/SysFont-Regular.ttf",
+		"/system/fonts/DroidSansFallback.ttf",
+	]
+	var found := _load_cjk_font_candidate(fixed_paths, tried, "android CJK fallback")
+	if found != null:
+		return found
+	var scanned: Array[String] = []
+	var font_dir := DirAccess.open("/system/fonts")
+	if font_dir != null:
+		font_dir.list_dir_begin()
+		var entry := font_dir.get_next()
+		while not entry.is_empty():
+			if not font_dir.current_is_dir() and not entry.begins_with("."):
+				var lower := entry.to_lower()
+				var ext_ok := lower.ends_with(".ttc") or lower.ends_with(".otf") or lower.ends_with(".ttf")
+				var name_hint := (
+					lower.contains("cjk")
+					or lower.contains("sc")
+					or lower.contains("han")
+					or lower.contains("fallback")
+				)
+				if ext_ok and name_hint:
+					scanned.append("/system/fonts".path_join(entry))
+			entry = font_dir.get_next()
+		font_dir.list_dir_end()
+	scanned.sort()
+	found = _load_cjk_font_candidate(scanned, tried, "android CJK fallback")
+	if found != null:
+		return found
+	return _load_data_root_cjk_font("android CJK fallback", tried)
+
+
+func _load_data_root_cjk_font(label: String, tried: Dictionary) -> FontFile:
+	if data_root.is_empty():
+		return null
+	var paths: Array[String] = []
+	for name in BUNDLED_FONT_NAMES:
+		paths.append(data_root.path_join(name))
+	return _load_cjk_font_candidate(paths, tried, label)
+
+
+func _load_cjk_font_candidate(paths: Array[String], tried: Dictionary, label: String) -> FontFile:
+	for path in paths:
+		if tried.has(path):
+			continue
+		tried[path] = true
+		if not FileAccess.file_exists(path):
+			continue
+		var candidate := FontFile.new()
+		if candidate.load_dynamic_font(path) != OK:
+			continue
+		if not _font_supports_cjk(candidate):
+			continue
+		print("font: %s <- %s" % [label, _sanitize_log_text(path.get_file())])
+		return candidate
+	return null
 
 
 func _make_system_ui_font(is_bold: bool) -> Font:

@@ -30,6 +30,12 @@ pub const MAX_OVERSIZED_DIM: u32 = ATLAS_SIZE;
 /// Maximum width and height of an asset eligible for the pinned HUD/UI tier.
 pub const PINNED_MAX_DIM: u32 = 256;
 
+/// Only reclaim idle pages once more than this many non-empty pages are resident.
+const IDLE_RECLAIM_MIN_ACTIVE_PAGES: usize = 12;
+
+/// Frames without a hit before a non-pinned page becomes eligible for idle reclaim.
+const IDLE_RECLAIM_AFTER_FRAMES: u64 = 300;
+
 struct PageSlot {
     atlas: Atlas,
     revision: u64,
@@ -164,14 +170,49 @@ impl PagedAtlas {
         }
     }
 
-    /// Advances the frame clock and drops all pages if the previous frame could not
-    /// evict any non-pinned page (all non-pinned pages were active in the same frame).
+    /// Advances the frame clock, drops all pages when a reset is pending, and reclaims
+    /// idle non-pinned pages once more than [`IDLE_RECLAIM_MIN_ACTIVE_PAGES`] are active.
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.saturating_add(1);
-        if !self.reset_pending {
+        if self.reset_pending {
+            self.clear_preserving_revision();
+        }
+        let active_pages = self
+            .pages
+            .iter()
+            .filter(|slot| !slot.atlas.is_empty())
+            .count();
+        if active_pages <= IDLE_RECLAIM_MIN_ACTIVE_PAGES {
             return;
         }
-        self.clear_preserving_revision();
+        for page_idx in 0..self.pages.len() {
+            let reclaim = {
+                let slot = &self.pages[page_idx];
+                !slot.pinned
+                    && !slot.atlas.is_empty()
+                    && self.frame_counter.saturating_sub(slot.last_used_frame)
+                        > IDLE_RECLAIM_AFTER_FRAMES
+            };
+            if reclaim {
+                self.clear_slot_to_empty(page_idx);
+            }
+        }
+    }
+
+    /// Reclaims every non-pinned, non-empty page in place.
+    ///
+    /// Pinned HUD pages stay resident so a scene change does not re-upload them.
+    /// Surviving page indices are preserved for the front-end texture array.
+    pub fn reclaim_non_pinned_pages(&mut self) {
+        for page_idx in 0..self.pages.len() {
+            let reclaim = {
+                let slot = &self.pages[page_idx];
+                !slot.pinned && !slot.atlas.is_empty()
+            };
+            if reclaim {
+                self.clear_slot_to_empty(page_idx);
+            }
+        }
     }
 
     /// Frees every backing page and clears entries while strictly advancing revisions.
@@ -329,7 +370,7 @@ impl PagedAtlas {
         if let Some(slot) = self.lookup_full_and_touch(name) {
             return Some(slot);
         }
-        let image = match assets.load(name) {
+        let image = match assets.load_for_atlas(name) {
             Ok(image) => image,
             Err(_) => {
                 self.miss(name, [0, 0], AtlasMissReason::LoadFailed);
@@ -495,8 +536,10 @@ impl PagedAtlas {
                 return Some(slot);
             }
             let pinned_count = self.pages.iter().filter(|slot| slot.pinned).count();
-            if pinned_count < self.max_pinned_pages() && self.pages.len() < self.max_pages {
-                return self.allocate_new_page(w, h, false, true, &req);
+            if pinned_count < self.max_pinned_pages() {
+                if let Some(slot) = self.allocate_new_page(w, h, false, true, &req) {
+                    return Some(slot);
+                }
             }
         }
 
@@ -506,8 +549,8 @@ impl PagedAtlas {
             }
         }
 
-        if self.pages.len() < self.max_pages {
-            return self.allocate_new_page(w, h, dedicated, false, &req);
+        if let Some(slot) = self.allocate_new_page(w, h, dedicated, false, &req) {
+            return Some(slot);
         }
 
         let target_size = if dedicated {
@@ -594,30 +637,74 @@ impl PagedAtlas {
         pinned: bool,
         req: &PackRequest<'_>,
     ) -> Option<AtlasSlot> {
+        let reuse_idx = self
+            .pages
+            .iter()
+            .position(|slot| !slot.pinned && slot.atlas.is_empty());
+        if reuse_idx.is_none() && self.pages.len() >= self.max_pages {
+            return None;
+        }
         let (pw, ph) = if oversized {
             (w, h)
         } else {
             (self.page_size, self.page_size)
         };
-        let mut atlas = Atlas::with_size(pw, ph);
-        let Some(rect) = req.pack_into(&mut atlas) else {
+        let page_size = [pw, ph];
+        let page_idx = if let Some(idx) = reuse_idx {
+            let slot = &mut self.pages[idx];
+            if slot.atlas.size() == page_size {
+                slot.atlas.clear_page_reusing_buffer();
+            } else {
+                slot.atlas = Atlas::with_size(pw, ph);
+            }
+            slot.oversized = oversized;
+            slot.pinned = pinned;
+            slot.sealed = false;
+            slot.last_used_frame = self.frame_counter;
+            idx
+        } else {
+            let mut atlas = Atlas::with_size(pw, ph);
+            let Some(rect) = req.pack_into(&mut atlas) else {
+                self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
+                return None;
+            };
+            let sealed = oversized || atlas.is_nearly_full();
+            let page_size = atlas.size();
+            let page_idx = self.pages.len();
+            let rev = self.bump_revision();
+            self.pages.push(PageSlot {
+                atlas,
+                revision: rev,
+                oversized,
+                pinned,
+                sealed,
+                last_used_frame: self.frame_counter,
+                full_keys: Vec::new(),
+                region_keys: Vec::new(),
+            });
+            self.record_in_index(page_idx, rect, req);
+            return Some(AtlasSlot {
+                page: page_idx as u32,
+                page_size,
+                rect,
+            });
+        };
+        let packed = req.pack_into(&mut self.pages[page_idx].atlas);
+        let Some(rect) = packed else {
+            self.pages[page_idx].atlas.clear_to_empty();
+            self.pages[page_idx].oversized = false;
+            self.pages[page_idx].pinned = false;
+            self.pages[page_idx].sealed = false;
+            self.pages[page_idx].last_used_frame = 0;
+            let rev = self.bump_revision();
+            self.pages[page_idx].revision = rev;
             self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
             return None;
         };
-        let sealed = oversized || atlas.is_nearly_full();
-        let page_size = atlas.size();
-        let page_idx = self.pages.len();
+        let sealed = oversized || self.pages[page_idx].atlas.is_nearly_full();
+        self.pages[page_idx].sealed = sealed;
         let rev = self.bump_revision();
-        self.pages.push(PageSlot {
-            atlas,
-            revision: rev,
-            oversized,
-            pinned,
-            sealed,
-            last_used_frame: self.frame_counter,
-            full_keys: Vec::new(),
-            region_keys: Vec::new(),
-        });
+        self.pages[page_idx].revision = rev;
         self.record_in_index(page_idx, rect, req);
         Some(AtlasSlot {
             page: page_idx as u32,
@@ -647,6 +734,21 @@ impl PagedAtlas {
             }
         }
         best.map(|(idx, _, _)| idx)
+    }
+
+    fn clear_slot_to_empty(&mut self, page_idx: usize) {
+        if page_idx >= self.pages.len() {
+            return;
+        }
+        debug_assert!(!self.pages[page_idx].pinned);
+        self.remove_page_entries(page_idx);
+        let rev = self.bump_revision();
+        let slot = &mut self.pages[page_idx];
+        slot.atlas.clear_to_empty();
+        slot.oversized = false;
+        slot.sealed = false;
+        slot.last_used_frame = 0;
+        slot.revision = rev;
     }
 
     fn remove_page_entries(&mut self, page_idx: usize) {
@@ -765,6 +867,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("scratch dir");
         path
+    }
+
+    const PNG_1X1: [u8; 67] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn rect_delta(base_path: &str, canvas_w: u16, canvas_h: u16) -> Vec<u8> {
+        let mut delta = Vec::with_capacity(24 + base_path.len() + PNG_1X1.len());
+        delta.extend_from_slice(b"WOLFDLT1");
+        delta.push(1);
+        delta.push(0);
+        for value in [canvas_w, canvas_h, 0, 0, 1, 1, base_path.len() as u16] {
+            delta.extend_from_slice(&value.to_le_bytes());
+        }
+        delta.extend_from_slice(base_path.as_bytes());
+        delta.extend_from_slice(&PNG_1X1);
+        delta
     }
 
     #[test]
@@ -1125,6 +1248,252 @@ mod tests {
         assert_eq!(atlas.misses()[0].reason, AtlasMissReason::CropFailed);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_asset_packs_ordinary_image_without_keeping_it_in_asset_cache() {
+        let root = scratch_dir("asset-cache");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/cg.png"),
+            &[200u8, 100, 50, 255].repeat(64 * 64),
+            64,
+            64,
+            image::ColorType::Rgba8,
+        )
+        .expect("write cg");
+
+        let mut assets = Assets::new(&root);
+        let mut atlas = PagedAtlas::with_limits(256, 4, 1024);
+        let slot = atlas
+            .add_asset(&mut assets, "Picture/cg.png")
+            .expect("pack cg");
+        assert_eq!(slot.page, 0);
+        assert!(atlas.entry("Picture/cg.png").is_some());
+        assert_eq!(assets.cache_bytes(), 0);
+        assert!(assets.cached("Picture/cg.png").is_none());
+
+        let bounds = assets
+            .alpha_bounds_in("Picture/cg.png", [0, 0, 64, 64], 1)
+            .expect("bounds");
+        assert!(assets.cache_bytes() > 0);
+        assert!(assets.evict_non_base("Picture/cg.png"));
+        assert_eq!(assets.cache_bytes(), 0);
+        assert_eq!(
+            assets.alpha_bounds_in("Picture/cg.png", [0, 0, 64, 64], 1),
+            Some(bounds),
+            "evicting the whole image must not drop alpha-bounds metadata"
+        );
+        assert_eq!(assets.cache_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_asset_delta_keeps_base_and_reuses_it_without_redecoding() {
+        let root = scratch_dir("asset-delta-base");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/base.png"),
+            &[10u8, 20, 30, 255].repeat(4 * 4),
+            4,
+            4,
+            image::ColorType::Rgba8,
+        )
+        .expect("write base");
+        let delta = rect_delta("Picture/base.png", 4, 4);
+        std::fs::write(root.join("Picture/delta1.png"), &delta).expect("write delta1");
+        std::fs::write(root.join("Picture/delta2.png"), &delta).expect("write delta2");
+
+        let mut assets = Assets::new(&root);
+        let mut atlas = PagedAtlas::with_limits(256, 4, 1024);
+        atlas
+            .add_asset(&mut assets, "Picture/delta1.png")
+            .expect("pack delta1");
+        assert!(atlas.entry("Picture/delta1.png").is_some());
+        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/delta1.png").is_none());
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets.cache_bytes(), 4 * 4 * 4);
+
+        // A real re-decode would fail after removing the base file; the cached base
+        // must serve the next delta from the same sheet.
+        std::fs::remove_file(root.join("Picture/base.png")).expect("remove base");
+        atlas
+            .add_asset(&mut assets, "Picture/delta2.png")
+            .expect("second delta reuses cached base");
+        assert!(atlas.entry("Picture/delta2.png").is_some());
+        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/delta2.png").is_none());
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets.cache_bytes(), 4 * 4 * 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_asset_region_keeps_sprite_sheet_in_asset_cache() {
+        let root = scratch_dir("asset-region");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/sheet.png"),
+            &[40u8, 50, 60, 255].repeat(12 * 10),
+            12,
+            10,
+            image::ColorType::Rgba8,
+        )
+        .expect("write sheet");
+
+        let mut assets = Assets::new(&root);
+        let mut atlas = PagedAtlas::with_limits(64, 4, 256);
+        assert_eq!(assets.cache_bytes(), 0);
+        atlas
+            .add_asset_region(&mut assets, "Picture/sheet.png", [2, 3, 5, 4])
+            .expect("first cell");
+        assert!(assets.cached("Picture/sheet.png").is_some());
+        assert_eq!(assets.len(), 1);
+        let cached_bytes = assets.cache_bytes();
+        assert_eq!(cached_bytes, 12 * 10 * 4);
+
+        atlas
+            .add_asset_region(&mut assets, "Picture/sheet.png", [7, 1, 4, 6])
+            .expect("second cell");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets.cache_bytes(), cached_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_reclaim_clears_old_non_pinned_page_in_place_and_reuses_slot() {
+        let mut atlas = PagedAtlas::new();
+        let hud = atlas
+            .add("hud", &solid_image(64, 64, 0x10))
+            .expect("pinned hud");
+        assert_eq!(hud.page, 0);
+
+        let mut backgrounds = Vec::new();
+        for index in 1..=13 {
+            atlas.begin_frame();
+            let name = format!("bg_{index}");
+            let slot = atlas
+                .add(&name, &solid_image(1024, 576, index as u8))
+                .expect("background page");
+            assert_eq!(slot.page as usize, index);
+            backgrounds.push((name, slot));
+        }
+        assert_eq!(atlas.page_count(), 14);
+        assert!(atlas.page_count() > IDLE_RECLAIM_MIN_ACTIVE_PAGES);
+
+        let probe = solid_image(1, 1, 0);
+        for (name, _) in &backgrounds {
+            atlas.add(name, &probe).expect("touch background");
+        }
+        let revisions: Vec<u64> = (0..atlas.page_count())
+            .map(|page| atlas.page_revision(page))
+            .collect();
+
+        for _ in 0..IDLE_RECLAIM_AFTER_FRAMES {
+            atlas.begin_frame();
+            for (name, _) in backgrounds.iter().skip(1) {
+                atlas.add(name, &probe).expect("keep page warm");
+            }
+        }
+        assert!(
+            atlas.entry("bg_1").is_some(),
+            "exactly 300 idle frames must not reclaim the page"
+        );
+        assert_eq!(atlas.page_revision(1), revisions[1]);
+
+        atlas.begin_frame();
+        assert!(
+            atlas.entry("bg_1").is_none(),
+            "301 idle frames must reclaim the page"
+        );
+        assert_eq!(atlas.page_content_size(1), [0, 0]);
+        assert!(!atlas.page_has_pixels(1));
+        assert!(atlas.page_revision(1) > revisions[1]);
+        assert_eq!(atlas.page_count(), 14, "reclaim must not remove the slot");
+
+        for (offset, (name, slot)) in backgrounds.iter().enumerate().skip(1) {
+            let page = offset + 1;
+            assert_eq!(slot.page as usize, page);
+            assert_eq!(
+                atlas.entry(name),
+                Some(*slot),
+                "surviving page index must not shift"
+            );
+            assert_eq!(atlas.page_revision(page), revisions[page]);
+            assert_ne!(atlas.page_content_size(page), [0, 0]);
+            assert!(atlas.page_has_pixels(page));
+        }
+        assert_eq!(atlas.entry("hud"), Some(hud));
+        assert_eq!(atlas.page_revision(0), revisions[0]);
+        assert!(atlas.page_has_pixels(0));
+
+        let reused = atlas
+            .add("bg_new", &solid_image(1024, 576, 0xAA))
+            .expect("reuse reclaimed slot");
+        assert_eq!(reused.page, 1);
+        assert_eq!(atlas.page_count(), 14);
+        assert!(atlas.page_count() <= MAX_PAGES);
+        assert_eq!(atlas.entry("bg_new"), Some(reused));
+        assert!(atlas.page_revision(1) > revisions[1]);
+        assert!(atlas.page_has_pixels(1));
+    }
+
+    #[test]
+    fn reclaim_non_pinned_pages_keeps_pinned_entries_and_bumps_revisions() {
+        let mut atlas = PagedAtlas::with_limits(PAGE_SIZE, 4, MAX_OVERSIZED_DIM);
+        let hud = atlas
+            .add("hud", &solid_image(64, 64, 0x11))
+            .expect("pinned hud");
+        assert_eq!(hud.page, 0);
+
+        let mut scenes = Vec::new();
+        for index in 1..=2 {
+            atlas.begin_frame();
+            let name = format!("scene_{index}");
+            let slot = atlas
+                .add(&name, &solid_image(1024, 576, index as u8))
+                .expect("scene page");
+            assert_eq!(slot.page as usize, index);
+            scenes.push((name, slot));
+        }
+        let revisions: Vec<u64> = (0..atlas.page_count())
+            .map(|page| atlas.page_revision(page))
+            .collect();
+
+        atlas.reclaim_non_pinned_pages();
+        assert_eq!(atlas.page_count(), 3);
+        assert_eq!(atlas.entry("hud"), Some(hud));
+        assert_eq!(atlas.page_revision(0), revisions[0]);
+        assert!(atlas.page_has_pixels(0));
+        assert_eq!(atlas.len(), 1);
+
+        for (offset, (name, _)) in scenes.iter().enumerate() {
+            let page = offset + 1;
+            assert!(atlas.entry(name).is_none());
+            assert_eq!(atlas.page_content_size(page), [0, 0]);
+            assert!(!atlas.page_has_pixels(page));
+            assert!(atlas.page_revision(page) > revisions[page]);
+            assert!(!atlas.page_is_oversized(page));
+            assert!(!atlas.page_is_sealed(page));
+        }
+
+        let revisions_after: Vec<u64> = (0..atlas.page_count())
+            .map(|page| atlas.page_revision(page))
+            .collect();
+        atlas.reclaim_non_pinned_pages();
+        for (page, &revision) in revisions_after.iter().enumerate() {
+            assert_eq!(atlas.page_revision(page), revision);
+        }
+
+        let reused = atlas
+            .add("scene_new", &solid_image(1024, 576, 0x44))
+            .expect("reuse empty scene slot");
+        assert_eq!(reused.page, 1);
+        assert_eq!(atlas.page_count(), 3);
     }
 
     #[test]

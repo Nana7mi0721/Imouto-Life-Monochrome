@@ -344,6 +344,23 @@ impl Atlas {
         self.pixels = Vec::new();
     }
 
+    /// Clears all packed state and releases the pixel buffer without reallocating it.
+    ///
+    /// The page dimensions remain unchanged so a paged atlas can reuse this slot
+    /// in place without moving later page indices.
+    pub(crate) fn clear_to_empty(&mut self) {
+        self.drop_pixels();
+        self.entries.clear();
+        self.sources.clear();
+        self.shelves.clear();
+        self.used_area = 0;
+        self.content_extent = [0, 0];
+        self.misses.clear();
+        self.missed.clear();
+        self.reset_pending = false;
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
     /// True while the CPU RGBA8 backing buffer is resident.
     #[must_use]
     pub(crate) fn has_pixels(&self) -> bool {

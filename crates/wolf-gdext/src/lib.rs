@@ -313,6 +313,7 @@ struct WolfGame {
     diagnostics_cache: Array<GString>,
     diagnostics_snapshot: DiagnosticsSnapshot,
     draw_revision: u64,
+    last_scene_epoch: u64,
     last_draw_sig: u64,
     has_draw_cache: bool,
     flat_sprites: bool,
@@ -346,6 +347,7 @@ impl IRefCounted for WolfGame {
             diagnostics_cache: Array::new().into_read_only(),
             diagnostics_snapshot: DiagnosticsSnapshot::default(),
             draw_revision: 0,
+            last_scene_epoch: 0,
             last_draw_sig: 0,
             has_draw_cache: false,
             flat_sprites: false,
@@ -1050,6 +1052,7 @@ impl WolfGame {
             diagnostics_cache,
             diagnostics_snapshot,
             draw_revision,
+            last_scene_epoch,
             last_draw_sig,
             has_draw_cache,
             flat_sprites,
@@ -1075,6 +1078,11 @@ impl WolfGame {
         let outcome = game.frame();
         // Drop pages if the previous frame exhausted MAX_PAGES before rebuilding.
         atlas.begin_frame();
+        let scene_epoch = game.scene_epoch();
+        if scene_epoch != *last_scene_epoch {
+            *last_scene_epoch = scene_epoch;
+            atlas.reclaim_non_pinned_pages();
+        }
         let freeze = game.take_freeze_request();
         let transition_active = game.screen_transition.is_active();
         let save_ui_active = game.save_grid_open();
@@ -1568,31 +1576,34 @@ impl WolfGame {
         let Some(game) = self.game.as_mut() else {
             return false;
         };
-        match game.load_save(Path::new(&path.to_string())) {
-            Ok(loaded) => {
-                if !loaded.checksum_valid {
-                    godot_warn!(
-                        "wolf-gdext: save checksum mismatch in {}; loading anyway",
-                        path
-                    );
-                }
-                match game.resume_loaded_map_with_fallback() {
-                    Ok(map) => {
-                        self.reset_draw_cache();
-                        godot_print!("wolf-gdext: loaded save, map {map}");
-                        true
-                    }
-                    Err(err) => {
-                        godot_error!("wolf-gdext: resume after load failed: {err}");
-                        false
-                    }
-                }
-            }
+        let loaded = match game.load_save(Path::new(&path.to_string())) {
+            Ok(loaded) => loaded,
             Err(err) => {
                 godot_error!("wolf-gdext: load failed: {err}");
-                false
+                return false;
             }
+        };
+        if !loaded.checksum_valid {
+            godot_warn!(
+                "wolf-gdext: save checksum mismatch in {}; loading anyway",
+                path
+            );
         }
+        let map = match game.resume_loaded_map_with_fallback() {
+            Ok(map) => map,
+            Err(err) => {
+                godot_error!("wolf-gdext: resume after load failed: {err}");
+                return false;
+            }
+        };
+        let scene_epoch = game.scene_epoch();
+        if scene_epoch != self.last_scene_epoch {
+            self.last_scene_epoch = scene_epoch;
+            self.atlas.reclaim_non_pinned_pages();
+        }
+        self.reset_draw_cache();
+        godot_print!("wolf-gdext: loaded save, map {map}");
+        true
     }
 
     /// True when the slot has a sibling `.prev` that parses as a WOLF save.
