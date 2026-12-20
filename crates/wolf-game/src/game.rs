@@ -33,7 +33,10 @@ use wolf_vm::{
 };
 
 use crate::assets::Assets;
-use crate::atlas::{Atlas, SpriteQuad};
+use crate::atlas::{
+    sprite_from_with, sprites_with_panel_rect_excluding_paged, Atlas, AtlasPacker, PagedSpriteQuad,
+    SpriteQuad,
+};
 use crate::auto_events::AutoEvents;
 use crate::db::Databases;
 use crate::map_runtime::MapRuntime;
@@ -3034,9 +3037,15 @@ impl Game {
 
     /// Map scenery background quad to draw behind map tiles and pictures, if configured.
     pub fn scenery_quad(&mut self, atlas: &mut Atlas) -> Option<SpriteQuad> {
+        self.scenery_quad_paged(atlas).map(|entry| entry.quad)
+    }
+
+    /// [`Self::scenery_quad`] returning a page-tagged quad for multi-page atlases.
+    pub fn scenery_quad_paged<P: AtlasPacker>(&mut self, atlas: &mut P) -> Option<PagedSpriteQuad> {
         let map_path = self.current_map_path.as_deref()?;
         let scenery_file = self.databases.map_scenery_by_path(map_path)?;
-        let mut quad = atlas.sprite_from(
+        let mut entry = sprite_from_with(
+            atlas,
             &mut self.assets,
             scenery_file,
             -20_000,
@@ -3050,10 +3059,10 @@ impl Game {
             1.0,
         )?;
         let [r, g, b] = self.screen_tint_rgb();
-        quad.tint[0] *= r;
-        quad.tint[1] *= g;
-        quad.tint[2] *= b;
-        Some(quad)
+        entry.quad.tint[0] *= r;
+        entry.quad.tint[1] *= g;
+        entry.quad.tint[2] *= b;
+        Some(entry)
     }
 
     /// Pictures to draw this frame, with the screen colour multiplier baked in.
@@ -3063,6 +3072,14 @@ impl Game {
     /// is drawn with linear alpha blending, and it is what makes the effect appear in
     /// `capture` output, which reads the composited frame texture.
     pub fn picture_quads(&mut self, atlas: &mut Atlas) -> Vec<SpriteQuad> {
+        self.picture_quads_paged(atlas)
+            .into_iter()
+            .map(|entry| entry.quad)
+            .collect()
+    }
+
+    /// [`Self::picture_quads`] returning page-tagged quads for multi-page atlases.
+    pub fn picture_quads_paged<P: AtlasPacker>(&mut self, atlas: &mut P) -> Vec<PagedSpriteQuad> {
         let balloon_frame = self.balloon_frame_render_rect();
         let balloon_owns_message = self.balloon_owns_message();
         // CE270's picture mode owns the whole message presentation, so the
@@ -3078,7 +3095,8 @@ impl Game {
         } else {
             &[]
         };
-        let mut quads = atlas.sprites_with_panel_rect_excluding(
+        let mut quads = sprites_with_panel_rect_excluding_paged(
+            atlas,
             &self.screen,
             &mut self.assets,
             balloon_frame.map(|rect| (BALLOON_FRAME_PICTURE, rect)),
@@ -3091,19 +3109,19 @@ impl Game {
         // screenshot. Suppress the whole picture until the readout is the real one;
         // the host-drawn bar only appears together with `hud_action_points`.
         if self.hud_action_points().is_none() {
-            quads.retain(|quad| quad.number != HUD_ACTION_PICTURE);
+            quads.retain(|entry| entry.quad.number != HUD_ACTION_PICTURE);
         }
         // Both drawers (`320` status, `2300` item list) are drawn from the save at
         // full opacity. Retail keeps them at the stuck 2/10 fade-in alpha while
         // parked; see [`SIDE_PANEL_PARKED_ALPHA`]. Only the settled parked pose gets
         // the dimmed alpha, so the opening and closing slides stay fully visible.
-        for quad in &mut quads {
-            if (quad.number == 320 || quad.number == 2300)
-                && self.screen.get(quad.number).is_some_and(|picture| {
+        for entry in &mut quads {
+            if (entry.quad.number == 320 || entry.quad.number == 2300)
+                && self.screen.get(entry.quad.number).is_some_and(|picture| {
                     picture.x <= SIDE_PANEL_PARKED_X && picture.transition.is_none()
                 })
             {
-                quad.alpha *= SIDE_PANEL_PARKED_ALPHA;
+                entry.quad.alpha *= SIDE_PANEL_PARKED_ALPHA;
             }
         }
         let growth = self.balloon_frame_growth();
@@ -3111,9 +3129,9 @@ impl Game {
             // The name plate is pinned to the top of the balloon. CE270's script
             // shift assumes the one-line 60 px frame, so a grown frame must move the
             // 36008..36012 plate up by the same amount or it sits on the body text.
-            for quad in &mut quads {
-                if (36_008..=36_012).contains(&quad.number) {
-                    quad.rect[1] -= growth;
+            for entry in &mut quads {
+                if (36_008..=36_012).contains(&entry.quad.number) {
+                    entry.quad.rect[1] -= growth;
                 }
             }
         }
@@ -3123,9 +3141,9 @@ impl Game {
             // picture sits at logical y = 468..558, with its bottom 8 px above the
             // balloon's bottom edge (566) and its hair tip 9 px below the balloon's
             // top edge (459). See `BALLOON_FACE_BOTTOM_Y`.
-            for quad in &mut quads {
-                if quad.number == BALLOON_FACE_PICTURE {
-                    quad.rect[1] = BALLOON_FACE_BOTTOM_Y - quad.rect[3];
+            for entry in &mut quads {
+                if entry.quad.number == BALLOON_FACE_PICTURE {
+                    entry.quad.rect[1] = BALLOON_FACE_BOTTOM_Y - entry.quad.rect[3];
                 }
             }
         }
@@ -3139,24 +3157,25 @@ impl Game {
             // erased a frame or three after the balloon takes over. Suppression
             // must follow the balloon mode through that gap, not only the message
             // slot.
-            quads.retain(|quad| !NATIVE_MESSAGE_PICTURES.contains(&quad.number));
+            quads.retain(|entry| !NATIVE_MESSAGE_PICTURES.contains(&entry.quad.number));
         }
         if !self.balloon_nameplate_active() {
             // Suppress the plate pieces when the speaker name is inactive.
-            quads.retain(|quad| !(36_008..=36_012).contains(&quad.number));
+            quads.retain(|entry| !(36_008..=36_012).contains(&entry.quad.number));
         }
         // The engine's own pointer rides on top of the scene, like the system
         // pointer of the retail does. It lives in its own screen, so the game
         // picture layer (and every count that reads it) stays untouched.
         if !self.pointer.is_empty() {
-            quads.extend(atlas.sprites_with_panel_rect_excluding(
+            quads.extend(sprites_with_panel_rect_excluding_paged(
+                atlas,
                 &self.pointer,
                 &mut self.assets,
                 None,
                 &[],
             ));
         }
-        self.apply_screen_tint(&mut quads, true);
+        self.apply_screen_tint_paged(&mut quads, true);
         self.drain_asset_fallbacks();
         quads
     }
@@ -3239,6 +3258,20 @@ impl Game {
                 quad.tint[0] *= tint[0];
                 quad.tint[1] *= tint[1];
                 quad.tint[2] *= tint[2];
+            }
+        }
+    }
+
+    fn apply_screen_tint_paged(&self, quads: &mut [PagedSpriteQuad], screen_layers_only: bool) {
+        let tint = self.screen_tint.rgb();
+        if tint == [1.0, 1.0, 1.0] {
+            return;
+        }
+        for entry in quads {
+            if !screen_layers_only || entry.quad.number < 0 {
+                entry.quad.tint[0] *= tint[0];
+                entry.quad.tint[1] *= tint[1];
+                entry.quad.tint[2] *= tint[2];
             }
         }
     }

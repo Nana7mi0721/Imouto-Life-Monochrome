@@ -31,15 +31,68 @@ use crate::window;
 /// One queued window panel: picture number, destination rect, alpha, tint, blend mode, skin name.
 type Panel<'a> = (i32, [f32; 4], f32, [f32; 3], i32, &'a str);
 
-/// Edge length of the atlas texture, in pixels.
+/// Edge length of the default single-page atlas texture, in pixels.
 ///
 /// 4096 costs 64 MiB of VRAM and of host memory (the page is built in RAM and uploaded as
 /// one buffer), which is affordable on any GPU that can run this game, and it is the size
 /// the retail content actually needs: a restored save stacks three character layers and the
-/// resulting picture set wants 129% of a 2048 page. The alternative - several pages and a
-/// draw call per page - buys nothing here, because the renderer's whole design is one
-/// texture and one instanced draw.
+/// resulting picture set wants 129% of a 2048 page.
 pub const ATLAS_SIZE: u32 = 4096;
+
+/// Step size used when rounding cropped atlas upload extents upward.
+///
+/// Aligning uploaded page dimensions to 256 px keeps small incremental packs from
+/// reallocating the front-end GPU texture on every new sprite.
+pub const ATLAS_HEIGHT_ALIGN: u32 = 256;
+
+/// A packed slot inside a single- or multi-page atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasSlot {
+    /// Zero-based page index (`0` for single-page [`Atlas`]).
+    pub page: u32,
+    /// Backing size `[width, height]` of `page` used to normalise UVs.
+    pub page_size: [u32; 2],
+    /// Pixel rectangle inside `page`.
+    pub rect: AtlasRect,
+}
+
+/// One textured quad together with the atlas page its UVs belong to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PagedSpriteQuad {
+    /// Zero-based page index (`0` for single-page [`Atlas`]).
+    pub page: u32,
+    /// Backing size `[width, height]` of `page` used to normalise UVs.
+    pub page_size: [u32; 2],
+    /// Textured quad in logical screen coordinates with UVs normalised against `page_size`.
+    pub quad: SpriteQuad,
+}
+
+/// Abstraction implemented by [`Atlas`] and [`crate::paged_atlas::PagedAtlas`] so layout
+/// builders share one code path without duplicating sprite or panel logic.
+pub trait AtlasPacker {
+    /// Loads and packs a named asset, returning its page and rectangle.
+    fn add_asset_slot(&mut self, assets: &mut Assets, name: &str) -> Option<AtlasSlot>;
+    /// Loads and packs a `[x, y, w, h]` sub-rectangle of a named asset.
+    fn add_asset_region_slot(
+        &mut self,
+        assets: &mut Assets,
+        name: &str,
+        src: [u32; 4],
+    ) -> Option<AtlasSlot>;
+    /// Renders and packs a built-in `<...>` system graphic.
+    fn add_sysgraphic_slot(
+        &mut self,
+        shape: sysgraphic::Shape,
+        w: u32,
+        h: u32,
+    ) -> Option<AtlasSlot>;
+    /// Native `[width, height]` of an already-packed entry.
+    fn source_size_slot(&self, name: &str) -> Option<[u32; 2]>;
+}
+
+fn align_up(value: u32, step: u32) -> u32 {
+    value.div_ceil(step).saturating_mul(step)
+}
 
 /// A rectangle inside the atlas, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,7 +364,7 @@ impl Atlas {
 
     /// Smallest top-left rectangle that contains every packed entry, in pixels.
     ///
-    /// The backing page stays 4096x4096 so UVs remain stable, but a front-end does
+    /// The backing page stays fixed so UVs remain stable, but a front-end does
     /// not need to copy and upload the empty tail. The retail game's title and HUD
     /// content commonly occupies only the top few shelves.
     #[must_use]
@@ -323,6 +376,23 @@ impl Atlas {
             height = height.max(rect.y.saturating_add(rect.h));
         }
         [width.min(self.width), height.min(self.height)]
+    }
+
+    /// [`Atlas::content_size`] rounded up to multiples of `height_step` and clamped to the
+    /// backing page size.
+    ///
+    /// Returns `[0, 0]` when empty. When `height_step <= 1`, matches [`Atlas::content_size`].
+    #[must_use]
+    pub fn content_size_aligned(&self, height_step: u32) -> [u32; 2] {
+        let [mut width, mut height] = self.content_size();
+        if width == 0 || height == 0 {
+            return [0, 0];
+        }
+        if height_step > 1 {
+            width = align_up(width, height_step).min(self.width);
+            height = align_up(height, height_step).min(self.height);
+        }
+        [width, height]
     }
 
     /// RGBA8 rows inside [`Atlas::content_size`], still using the original pixel
@@ -347,12 +417,25 @@ impl Atlas {
     /// the `content_pixels()` `Vec` allocation and the second full-block copy.
     /// Returns `false` when `out` is too small; the caller can then resize and retry.
     pub fn copy_content_pixels(&self, out: &mut [u8]) -> bool {
-        let [width, height] = self.content_size();
+        self.copy_content_pixels_size(self.content_size(), out)
+    }
+
+    /// Copies the top-left `target[0] x target[1]` RGBA8 rows into `out`.
+    ///
+    /// Returns `true` when either dimension is zero. Returns `false` if `target` exceeds
+    /// the backing page or `out` is smaller than `target[0] * target[1] * 4`.
+    pub fn copy_content_pixels_size(&self, target: [u32; 2], out: &mut [u8]) -> bool {
+        let [width, height] = target;
         if width == 0 || height == 0 {
             return true;
         }
+        if width > self.width || height > self.height {
+            return false;
+        }
         let row_bytes = width as usize * 4;
-        let needed = row_bytes * height as usize;
+        let Some(needed) = row_bytes.checked_mul(height as usize) else {
+            return false;
+        };
         if out.len() < needed {
             return false;
         }
@@ -399,26 +482,16 @@ impl Atlas {
         self.sources.get(name).copied()
     }
 
-    /// Packs one image, returning its rectangle. Returns `None` when it cannot fit.
-    ///
-    /// Names are the caller's key: packing the same name twice returns the first slot, so
-    /// a picture re-drawn every frame costs nothing.
-    ///
-    /// A `None` is never silent: the reason lands in [`Atlas::misses`]. The signature stays
-    /// `Option` on purpose - the packer is called from the tile, choice and CLI paths as
-    /// well, and every one of them wants the same "pack it if you can" behaviour.
-    pub fn add(&mut self, name: &str, image: &ImageData) -> Option<AtlasRect> {
+    fn try_pack(&mut self, name: &str, image: &ImageData) -> Result<AtlasRect, AtlasMissReason> {
         if let Some(rect) = self.entries.get(name) {
-            return Some(*rect);
+            return Ok(*rect);
         }
         let (w, h) = (image.width, image.height);
         if w == 0 || h == 0 {
-            self.miss(name, [w, h], AtlasMissReason::Empty);
-            return None;
+            return Err(AtlasMissReason::Empty);
         }
         if w > self.width || h > self.height {
-            self.miss(name, [w, h], AtlasMissReason::TooLarge);
-            return None;
+            return Err(AtlasMissReason::TooLarge);
         }
         // First shelf that still fits, else open a new one. Real WOLF frames re-use the
         // same small UI pieces constantly, so the list stays short in practice.
@@ -440,14 +513,7 @@ impl Atlas {
                     .last()
                     .map_or(0, |shelf| shelf.y + shelf.height);
                 if y + h > self.height {
-                    // Ask for a clean page next frame when there is something to
-                    // reclaim. An empty page means the image itself is simply too
-                    // large for this packer, and resetting would not help.
-                    if !self.entries.is_empty() {
-                        self.reset_pending = true;
-                    }
-                    self.miss(name, [w, h], AtlasMissReason::Full);
-                    return None;
+                    return Err(AtlasMissReason::Full);
                 }
                 self.shelves.push(Shelf {
                     y,
@@ -462,8 +528,37 @@ impl Atlas {
         self.entries.insert(name.to_owned(), rect);
         self.sources.insert(name.to_owned(), [w, h]);
         self.used_area += u64::from(w) * u64::from(h);
-        self.revision = self.revision.wrapping_add(1);
-        Some(rect)
+        self.revision = self.revision.wrapping_add(1).max(1);
+        Ok(rect)
+    }
+
+    /// Packs `image` only if it fits on this page, without recording misses or arming a reset.
+    pub(crate) fn add_if_fits(&mut self, name: &str, image: &ImageData) -> Option<AtlasRect> {
+        self.try_pack(name, image).ok()
+    }
+
+    /// Packs one image, returning its rectangle. Returns `None` when it cannot fit.
+    ///
+    /// Names are the caller's key: packing the same name twice returns the first slot, so
+    /// a picture re-drawn every frame costs nothing.
+    ///
+    /// A `None` is never silent: the reason lands in [`Atlas::misses`]. The signature stays
+    /// `Option` on purpose - the packer is called from the tile, choice and CLI paths as
+    /// well, and every one of them wants the same "pack it if you can" behaviour.
+    pub fn add(&mut self, name: &str, image: &ImageData) -> Option<AtlasRect> {
+        match self.try_pack(name, image) {
+            Ok(rect) => Some(rect),
+            Err(reason) => {
+                if reason == AtlasMissReason::Full && !self.entries.is_empty() {
+                    // Ask for a clean page next frame when there is something to
+                    // reclaim. An empty page means the image itself is simply too
+                    // large for this packer, and resetting would not help.
+                    self.reset_pending = true;
+                }
+                self.miss(name, [image.width, image.height], reason);
+                None
+            }
+        }
     }
 
     /// Loads an asset by WOLF name and packs it, caching by that name.
@@ -613,15 +708,7 @@ impl Atlas {
         dst: [f32; 4],
         alpha: f32,
     ) -> Option<SpriteQuad> {
-        let entry = self.add_asset(assets, name)?;
-        Some(SpriteQuad {
-            number,
-            rect: snap(dst),
-            uv: entry.sub_uv(self.width, self.height, src),
-            alpha,
-            tint: [1.0, 1.0, 1.0],
-            blend: 0,
-        })
+        sprite_from_with(self, assets, name, number, src, dst, alpha).map(|entry| entry.quad)
     }
 
     pub fn sprites(&mut self, screen: &Screen, assets: &mut Assets) -> Vec<SpriteQuad> {
@@ -656,125 +743,218 @@ impl Atlas {
         panel_rect: Option<(i32, [f32; 4])>,
         excluded: &[i32],
     ) -> Vec<SpriteQuad> {
-        let mut out = Vec::new();
-        // Window pictures (types 3 and 4) own a UI panel drawn from the 18x18 skin, with
-        // their content painted on top. Panels are queued before the content loop and the
-        // whole list is stably sorted by picture number afterwards, so a panel sits
-        // directly under its own content and in script order relative to other pictures.
-        let panels: Vec<Panel> = screen
-            .iter()
-            .filter_map(|picture| {
-                if excluded.contains(&picture.number) {
-                    return None;
-                }
-                if !picture.kind.is_window() {
-                    return None;
-                }
-                // A window picture whose "file" is a built-in drawing command is not a
-                // window: WOLF stores every system graphic as a type-3 command (all 375 of
-                // them in this game are type 3), so without this test the author's
-                // `<SQUARE>`, `<GRADX-999-274>` or `<TRI-DOWN>` would be painted as a nine-slice
-                // panel from the default WindowBase.png and the drawing itself would never
-                // appear. The skin path is untouched for every other window picture.
-                if sysgraphic::parse(&picture.file).is_some() {
-                    return None;
-                }
-                let (w, h) = picture.window?;
-                if w <= window::MIN_BOX || h <= window::MIN_BOX {
-                    return None;
-                }
-                // The anchor and the scale live in Picture::destination, the same law the
-                // sprite pass and the message metrics use, so a centred panel lands centred.
-                let dst = match panel_rect {
-                    Some((number, rect)) if number == picture.number => rect,
-                    _ => picture.destination(w as f32, h as f32),
-                };
-                // The balloon library parks its panels off screen between bubbles; a panel
-                // that cannot touch the screen would still cost nine quads and a skin pack.
-                if !crate::picture::on_screen(dst) {
-                    return None;
-                }
-                Some((
-                    picture.number,
-                    dst,
-                    picture.alpha(),
-                    tone_tint(picture),
-                    picture.blend,
-                    picture.window_skin(),
-                ))
-            })
-            .collect();
-        for (number, dst, alpha, tint, blend, skin_name) in panels {
-            let Some(skin) = self.add_asset(assets, skin_name) else {
-                continue;
+        sprites_with_panel_rect_excluding_paged(self, screen, assets, panel_rect, excluded)
+            .into_iter()
+            .map(|entry| entry.quad)
+            .collect()
+    }
+}
+
+impl AtlasPacker for Atlas {
+    fn add_asset_slot(&mut self, assets: &mut Assets, name: &str) -> Option<AtlasSlot> {
+        let rect = self.add_asset(assets, name)?;
+        Some(AtlasSlot {
+            page: 0,
+            page_size: [self.width, self.height],
+            rect,
+        })
+    }
+
+    fn add_asset_region_slot(
+        &mut self,
+        assets: &mut Assets,
+        name: &str,
+        src: [u32; 4],
+    ) -> Option<AtlasSlot> {
+        let rect = self.add_asset_region(assets, name, src)?;
+        Some(AtlasSlot {
+            page: 0,
+            page_size: [self.width, self.height],
+            rect,
+        })
+    }
+
+    fn add_sysgraphic_slot(
+        &mut self,
+        shape: sysgraphic::Shape,
+        w: u32,
+        h: u32,
+    ) -> Option<AtlasSlot> {
+        let rect = self.add_sysgraphic(shape, w, h)?;
+        Some(AtlasSlot {
+            page: 0,
+            page_size: [self.width, self.height],
+            rect,
+        })
+    }
+
+    fn source_size_slot(&self, name: &str) -> Option<[u32; 2]> {
+        self.source_size(name)
+    }
+}
+
+/// Packs one named asset into `atlas` and returns a single paged quad covering `src`.
+pub fn sprite_from_with<P: AtlasPacker>(
+    atlas: &mut P,
+    assets: &mut Assets,
+    name: &str,
+    number: i32,
+    src: [u32; 4],
+    dst: [f32; 4],
+    alpha: f32,
+) -> Option<PagedSpriteQuad> {
+    let slot = atlas.add_asset_slot(assets, name)?;
+    Some(PagedSpriteQuad {
+        page: slot.page,
+        page_size: slot.page_size,
+        quad: SpriteQuad {
+            number,
+            rect: snap(dst),
+            uv: slot.rect.sub_uv(slot.page_size[0], slot.page_size[1], src),
+            alpha,
+            tint: [1.0, 1.0, 1.0],
+            blend: 0,
+        },
+    })
+}
+
+/// Builds the paged draw list for `screen` with optional panel override and pre-pack exclusions.
+pub fn sprites_with_panel_rect_excluding_paged<P: AtlasPacker>(
+    atlas: &mut P,
+    screen: &Screen,
+    assets: &mut Assets,
+    panel_rect: Option<(i32, [f32; 4])>,
+    excluded: &[i32],
+) -> Vec<PagedSpriteQuad> {
+    let mut out = Vec::new();
+    // Window pictures (types 3 and 4) own a UI panel drawn from the 18x18 skin, with
+    // their content painted on top. Panels are queued before the content loop and the
+    // whole list is stably sorted by picture number afterwards, so a panel sits
+    // directly under its own content and in script order relative to other pictures.
+    let panels: Vec<Panel> = screen
+        .iter()
+        .filter_map(|picture| {
+            if excluded.contains(&picture.number) {
+                return None;
+            }
+            if !picture.kind.is_window() {
+                return None;
+            }
+            // A window picture whose "file" is a built-in drawing command is not a
+            // window: WOLF stores every system graphic as a type-3 command (all 375 of
+            // them in this game are type 3), so without this test the author's
+            // `<SQUARE>`, `<GRADX-999-274>` or `<TRI-DOWN>` would be painted as a nine-slice
+            // panel from the default WindowBase.png and the drawing itself would never
+            // appear. The skin path is untouched for every other window picture.
+            if sysgraphic::parse(&picture.file).is_some() {
+                return None;
+            }
+            let (w, h) = picture.window?;
+            if w <= window::MIN_BOX || h <= window::MIN_BOX {
+                return None;
+            }
+            // The anchor and the scale live in Picture::destination, the same law the
+            // sprite pass and the message metrics use, so a centred panel lands centred.
+            let dst = match panel_rect {
+                Some((number, rect)) if number == picture.number => rect,
+                _ => picture.destination(w as f32, h as f32),
             };
-            let tex = self.source_size(skin_name).unwrap_or([0, 0]);
-            // The cursor skin is a hollow selection frame, not a panel: fill it only when
-            // it is used as a panel body (it never is in this game).
-            let pieces = if skin_name.ends_with("CursorBase.png") {
-                window::nine_slice_frame(dst, tex[0], tex[1], 4)
-            } else if skin_name.contains("BalloonBase_CafeLatte") {
-                if let Some(piece) = balloon_name_strip_piece(dst, tex[0], tex[1], skin_name) {
-                    vec![piece]
-                } else {
-                    // The balloon library ships complete rounded skins, not the 18x18
-                    // 3 px border used by WindowBase. Keeping the generic 3 px corner
-                    // turned the 72x72 base_Round art into the wide rectangular strip
-                    // seen in the Godot capture. Cutting at half the short side
-                    // leaves no middle texel in the skin, so the centre and edges
-                    // vanish and only four corner patches are drawn. One third keeps
-                    // the rounded corners while preserving a stretchable middle:
-                    // 24 for the 72px base_Round, 16 for the 48px base_Square, and
-                    // 1 for the 3px-wide name strips.
-                    let corner = balloon_corner(tex[0], tex[1]);
-                    window::nine_slice_cornered(dst, tex[0], tex[1], corner)
-                }
+            // The balloon library parks its panels off screen between bubbles; a panel
+            // that cannot touch the screen would still cost nine quads and a skin pack.
+            if !crate::picture::on_screen(dst) {
+                return None;
+            }
+            Some((
+                picture.number,
+                dst,
+                picture.alpha(),
+                tone_tint(picture),
+                picture.blend,
+                picture.window_skin(),
+            ))
+        })
+        .collect();
+    for (number, dst, alpha, tint, blend, skin_name) in panels {
+        let Some(skin) = atlas.add_asset_slot(assets, skin_name) else {
+            continue;
+        };
+        let tex = atlas.source_size_slot(skin_name).unwrap_or([0, 0]);
+        // The cursor skin is a hollow selection frame, not a panel: fill it only when
+        // it is used as a panel body (it never is in this game).
+        let pieces = if skin_name.ends_with("CursorBase.png") {
+            window::nine_slice_frame(dst, tex[0], tex[1], 4)
+        } else if skin_name.contains("BalloonBase_CafeLatte") {
+            if let Some(piece) = balloon_name_strip_piece(dst, tex[0], tex[1], skin_name) {
+                vec![piece]
             } else {
-                window::nine_slice(dst, tex[0], tex[1])
-            };
-            for piece in pieces {
-                out.push(SpriteQuad {
+                // The balloon library ships complete rounded skins, not the 18x18
+                // 3 px border used by WindowBase. Keeping the generic 3 px corner
+                // turned the 72x72 base_Round art into the wide rectangular strip
+                // seen in the Godot capture. Cutting at half the short side
+                // leaves no middle texel in the skin, so the centre and edges
+                // vanish and only four corner patches are drawn. One third keeps
+                // the rounded corners while preserving a stretchable middle:
+                // 24 for the 72px base_Round, 16 for the 48px base_Square, and
+                // 1 for the 3px-wide name strips.
+                let corner = balloon_corner(tex[0], tex[1]);
+                window::nine_slice_cornered(dst, tex[0], tex[1], corner)
+            }
+        } else {
+            window::nine_slice(dst, tex[0], tex[1])
+        };
+        for piece in pieces {
+            out.push(PagedSpriteQuad {
+                page: skin.page,
+                page_size: skin.page_size,
+                quad: SpriteQuad {
                     number,
                     rect: snap(piece.rect),
-                    uv: skin.sub_uv(self.width, self.height, piece.src),
+                    uv: skin
+                        .rect
+                        .sub_uv(skin.page_size[0], skin.page_size[1], piece.src),
                     alpha,
                     tint,
                     blend,
-                });
-            }
-        }
-        for quad in screen.quads(|name| assets.texture_size(name)) {
-            if excluded.contains(&quad.number) {
-                continue;
-            }
-            if quad.kind.is_text() || quad.src[2] == 0 || quad.src[3] == 0 {
-                continue;
-            }
-            // Built-in system graphics are synthesised at exactly the size the quad asks
-            // for and cached under their own key, so this branch never touches Assets -
-            // whose loader rejects every name containing ':' and would treat the drawing
-            // command as a missing file. Everything else keeps the original file path.
-            let (rect, size) = match sysgraphic::parse(&quad.file) {
-                Some(shape) => match self.add_sysgraphic(shape, quad.src[2], quad.src[3]) {
-                    Some(rect) => (rect, [quad.src[2], quad.src[3]]),
-                    None => continue,
                 },
-                None => {
-                    // The quad already carries the cell it wants, so pack that cell. For an
-                    // ordinary picture this is the whole image; for a sprite sheet it is one
-                    // 400x650 character out of a 2400x1300 strip no atlas page could hold.
-                    let Some(rect) = self.add_asset_region(assets, &quad.file, quad.src) else {
-                        continue;
-                    };
-                    (rect, [quad.src[2], quad.src[3]])
-                }
-            };
-            let uv = if rect.w == size[0] && rect.h == size[1] {
-                rect.uv(self.width, self.height)
-            } else {
-                rect.sub_uv(self.width, self.height, quad.src)
-            };
-            out.push(SpriteQuad {
+            });
+        }
+    }
+    for quad in screen.quads(|name| assets.texture_size(name)) {
+        if excluded.contains(&quad.number) {
+            continue;
+        }
+        if quad.kind.is_text() || quad.src[2] == 0 || quad.src[3] == 0 {
+            continue;
+        }
+        // Built-in system graphics are synthesised at exactly the size the quad asks
+        // for and cached under their own key, so this branch never touches Assets -
+        // whose loader rejects every name containing ':' and would treat the drawing
+        // command as a missing file. Everything else keeps the original file path.
+        let (slot, size) = match sysgraphic::parse(&quad.file) {
+            Some(shape) => match atlas.add_sysgraphic_slot(shape, quad.src[2], quad.src[3]) {
+                Some(slot) => (slot, [quad.src[2], quad.src[3]]),
+                None => continue,
+            },
+            None => {
+                // The quad already carries the cell it wants, so pack that cell. For an
+                // ordinary picture this is the whole image; for a sprite sheet it is one
+                // 400x650 character out of a 2400x1300 strip no atlas page could hold.
+                let Some(slot) = atlas.add_asset_region_slot(assets, &quad.file, quad.src) else {
+                    continue;
+                };
+                (slot, [quad.src[2], quad.src[3]])
+            }
+        };
+        let uv = if slot.rect.w == size[0] && slot.rect.h == size[1] {
+            slot.rect.uv(slot.page_size[0], slot.page_size[1])
+        } else {
+            slot.rect
+                .sub_uv(slot.page_size[0], slot.page_size[1], quad.src)
+        };
+        out.push(PagedSpriteQuad {
+            page: slot.page,
+            page_size: slot.page_size,
+            quad: SpriteQuad {
                 number: quad.number,
                 rect: snap(quad.dst),
                 uv,
@@ -785,98 +965,104 @@ impl Atlas {
                     f32::from(quad.tone[2]) / 255.0,
                 ],
                 blend: quad.blend,
-            });
+            },
+        });
+    }
+    for picture in screen.iter() {
+        if excluded.contains(&picture.number) || picture.hidden || !picture.kind.is_text() {
+            continue;
         }
-        for picture in screen.iter() {
-            if excluded.contains(&picture.number) || picture.hidden || !picture.kind.is_text() {
-                continue;
-            }
-            // The sprite pass owns only a pure image strip. A picture that mixes
-            // text and images keeps the text pass, because the two passes cannot
-            // share one pen and dropping the words would be worse.
-            if !crate::textpic::is_inline_image_only(&picture.text) {
-                continue;
-            }
-            let alpha = picture.alpha();
-            if alpha <= 0.0 {
-                continue;
-            }
-            let (dx, dy) = picture.effect_offset();
-            // Measure the strip before placing it: the anchor moves the whole
-            // block, so its size must be known before the first image is drawn.
-            let mut lines: Vec<Vec<([f32; 2], String)>> = vec![Vec::new()];
-            for token in wolf_format::messagetext::tokenize(&picture.text) {
-                match token {
-                    wolf_format::messagetext::TextToken::Newline => {
-                        lines.push(Vec::new());
-                    }
-                    wolf_format::messagetext::TextToken::Image(ref path)
-                    | wolf_format::messagetext::TextToken::ImageNearest(ref path) => {
-                        let norm = path.replace('\\', "/");
-                        let Some(size) = assets.texture_size(&norm) else {
-                            continue;
-                        };
-                        lines
-                            .last_mut()
-                            .expect("the strip always has a current line")
-                            .push(([size.0 as f32, size.1 as f32], norm));
-                    }
-                    _ => {}
+        // The sprite pass owns only a pure image strip. A picture that mixes
+        // text and images keeps the text pass, because the two passes cannot
+        // share one pen and dropping the words would be worse.
+        if !crate::textpic::is_inline_image_only(&picture.text) {
+            continue;
+        }
+        let alpha = picture.alpha();
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (dx, dy) = picture.effect_offset();
+        // Measure the strip before placing it: the anchor moves the whole
+        // block, so its size must be known before the first image is drawn.
+        let mut lines: Vec<Vec<([f32; 2], String)>> = vec![Vec::new()];
+        for token in wolf_format::messagetext::tokenize(&picture.text) {
+            match token {
+                wolf_format::messagetext::TextToken::Newline => {
+                    lines.push(Vec::new());
                 }
-            }
-            let line_widths: Vec<f32> = lines
-                .iter()
-                .map(|line| line.iter().map(|(size, _)| size[0]).sum())
-                .collect();
-            let line_heights: Vec<f32> = lines
-                .iter()
-                .map(|line| line.iter().map(|(size, _)| size[1]).fold(0.0_f32, f32::max))
-                .collect();
-            let block_w = line_widths.iter().copied().fold(0.0_f32, f32::max);
-            let block_h: f32 = line_heights.iter().sum();
-            let scale_x = picture.scale.unsigned_abs() as f32 / crate::picture::SCALE_ONE as f32;
-            let scale_y = picture.scale_y.unsigned_abs() as f32 / crate::picture::SCALE_ONE as f32;
-            let (origin_x, origin_y) = crate::textpic::anchor_origin(
-                picture.anchor,
-                picture.x as f32 + dx,
-                picture.y as f32 + dy,
-                block_w * scale_x,
-                block_h * scale_y,
-            );
-            let mut line_top = 0.0_f32;
-            for (index, line) in lines.iter().enumerate() {
-                let mut line_x = 0.0_f32;
-                for (size, norm) in line {
-                    let dst = [
-                        origin_x + line_x * scale_x,
-                        origin_y + line_top * scale_y,
-                        size[0] * scale_x,
-                        size[1] * scale_y,
-                    ];
-                    let Some(rect) =
-                        self.add_asset_region(assets, norm, [0, 0, size[0] as u32, size[1] as u32])
-                    else {
+                wolf_format::messagetext::TextToken::Image(ref path)
+                | wolf_format::messagetext::TextToken::ImageNearest(ref path) => {
+                    let norm = path.replace('\\', "/");
+                    let Some(size) = assets.texture_size(&norm) else {
                         continue;
                     };
-                    let uv = rect.uv(self.width, self.height);
-                    if crate::picture::on_screen(dst) {
-                        out.push(SpriteQuad {
+                    lines
+                        .last_mut()
+                        .expect("the strip always has a current line")
+                        .push(([size.0 as f32, size.1 as f32], norm));
+                }
+                _ => {}
+            }
+        }
+        let line_widths: Vec<f32> = lines
+            .iter()
+            .map(|line| line.iter().map(|(size, _)| size[0]).sum())
+            .collect();
+        let line_heights: Vec<f32> = lines
+            .iter()
+            .map(|line| line.iter().map(|(size, _)| size[1]).fold(0.0_f32, f32::max))
+            .collect();
+        let block_w = line_widths.iter().copied().fold(0.0_f32, f32::max);
+        let block_h: f32 = line_heights.iter().sum();
+        let scale_x = picture.scale.unsigned_abs() as f32 / crate::picture::SCALE_ONE as f32;
+        let scale_y = picture.scale_y.unsigned_abs() as f32 / crate::picture::SCALE_ONE as f32;
+        let (origin_x, origin_y) = crate::textpic::anchor_origin(
+            picture.anchor,
+            picture.x as f32 + dx,
+            picture.y as f32 + dy,
+            block_w * scale_x,
+            block_h * scale_y,
+        );
+        let mut line_top = 0.0_f32;
+        for (index, line) in lines.iter().enumerate() {
+            let mut line_x = 0.0_f32;
+            for (size, norm) in line {
+                let dst = [
+                    origin_x + line_x * scale_x,
+                    origin_y + line_top * scale_y,
+                    size[0] * scale_x,
+                    size[1] * scale_y,
+                ];
+                let Some(slot) = atlas.add_asset_region_slot(
+                    assets,
+                    norm,
+                    [0, 0, size[0] as u32, size[1] as u32],
+                ) else {
+                    continue;
+                };
+                let uv = slot.rect.uv(slot.page_size[0], slot.page_size[1]);
+                if crate::picture::on_screen(dst) {
+                    out.push(PagedSpriteQuad {
+                        page: slot.page,
+                        page_size: slot.page_size,
+                        quad: SpriteQuad {
                             number: picture.number,
                             rect: snap(dst),
                             uv,
                             alpha,
                             tint: tone_tint(picture),
                             blend: picture.blend,
-                        });
-                    }
-                    line_x += size[0];
+                        },
+                    });
                 }
-                line_top += line_heights[index];
+                line_x += size[0];
             }
+            line_top += line_heights[index];
         }
-        out.sort_by_key(|quad| quad.number);
-        out
     }
+    out.sort_by_key(|entry| entry.quad.number);
+    out
 }
 
 /// Text pictures on the current screen, for the glyph pass.
@@ -1008,6 +1194,15 @@ mod tests {
             [3, 6],
             "content size is the packed bottom-right, not the 8x8 page"
         );
+        assert_eq!(
+            atlas.content_size_aligned(ATLAS_HEIGHT_ALIGN),
+            [8, 8],
+            "aligned size clamps to backing page"
+        );
+        let mut sized = vec![0; 4 * 6 * 4];
+        assert!(atlas.copy_content_pixels_size([4, 6], &mut sized));
+        assert!(!atlas.copy_content_pixels_size([9, 1], &mut sized));
+        assert!(atlas.copy_content_pixels_size([0, 0], &mut []));
         let cropped = atlas.content_pixels();
         assert_eq!(cropped.len(), 3 * 6 * 4);
         let pixel = |x: usize, y: usize| {

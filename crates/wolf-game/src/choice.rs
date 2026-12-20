@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 
 use crate::assets::Assets;
-use crate::atlas::{Atlas, SpriteQuad, TextQuad};
+use crate::atlas::{Atlas, AtlasPacker, PagedSpriteQuad, SpriteQuad, TextQuad};
 use crate::picture::{SCREEN_H, SCREEN_W};
 use crate::window::{self, WindowPiece};
 
@@ -411,31 +411,57 @@ fn draw_for(
     layout: &ChoiceLayout,
     touch: bool,
 ) -> (Vec<SpriteQuad>, Vec<TextQuad>) {
+    let (sprites, texts) = draw_for_paged(atlas, assets, options, cursor, layout, touch);
+    (sprites.into_iter().map(|entry| entry.quad).collect(), texts)
+}
+
+fn draw_for_paged<P: AtlasPacker>(
+    atlas: &mut P,
+    assets: &mut Assets,
+    options: &[String],
+    cursor: usize,
+    layout: &ChoiceLayout,
+    touch: bool,
+) -> (Vec<PagedSpriteQuad>, Vec<TextQuad>) {
     let mut sprites = Vec::new();
-    if let Some(skin) = atlas.add_asset(assets, window::SKIN) {
-        for piece in skin_pieces(layout, skin.w, skin.h) {
-            sprites.push(SpriteQuad {
-                number: window::PANEL_PICTURE,
-                rect: piece.rect,
-                uv: skin.sub_uv(atlas.size()[0], atlas.size()[1], piece.src),
-                alpha: 1.0,
-                tint: [1.0, 1.0, 1.0],
-                blend: 0,
+    if let Some(skin) = atlas.add_asset_slot(assets, window::SKIN) {
+        for piece in skin_pieces(layout, skin.rect.w, skin.rect.h) {
+            sprites.push(PagedSpriteQuad {
+                page: skin.page,
+                page_size: skin.page_size,
+                quad: SpriteQuad {
+                    number: window::PANEL_PICTURE,
+                    rect: piece.rect,
+                    uv: skin
+                        .rect
+                        .sub_uv(skin.page_size[0], skin.page_size[1], piece.src),
+                    alpha: 1.0,
+                    tint: [1.0, 1.0, 1.0],
+                    blend: 0,
+                },
             });
         }
     }
     // The cursor box: the same nine-slice routine as the window, over the cursor's own
     // 12x12 skin, one row tall and 6 px in from each side.
     if cursor < options.len() {
-        if let Some(skin) = atlas.add_asset(assets, CURSOR_SKIN) {
-            for piece in window::nine_slice_cornered(layout.cursor, skin.w, skin.h, CURSOR_CORNER) {
-                sprites.push(SpriteQuad {
-                    number: window::PANEL_PICTURE,
-                    rect: piece.rect,
-                    uv: skin.sub_uv(atlas.size()[0], atlas.size()[1], piece.src),
-                    alpha: 1.0,
-                    tint: [1.0, 1.0, 1.0],
-                    blend: 0,
+        if let Some(skin) = atlas.add_asset_slot(assets, CURSOR_SKIN) {
+            for piece in
+                window::nine_slice_cornered(layout.cursor, skin.rect.w, skin.rect.h, CURSOR_CORNER)
+            {
+                sprites.push(PagedSpriteQuad {
+                    page: skin.page,
+                    page_size: skin.page_size,
+                    quad: SpriteQuad {
+                        number: window::PANEL_PICTURE,
+                        rect: piece.rect,
+                        uv: skin
+                            .rect
+                            .sub_uv(skin.page_size[0], skin.page_size[1], piece.src),
+                        alpha: 1.0,
+                        tint: [1.0, 1.0, 1.0],
+                        blend: 0,
+                    },
                 });
             }
         }
@@ -520,11 +546,40 @@ pub fn overlay_at_sized_touch(
     touch: bool,
     bottom_limit_y: Option<f32>,
 ) -> Option<(Vec<SpriteQuad>, Vec<TextQuad>)> {
+    let (sprites, texts) = overlay_at_sized_touch_paged(
+        atlas,
+        assets,
+        options,
+        cursor,
+        x,
+        y,
+        font_px,
+        touch,
+        bottom_limit_y,
+    )?;
+    Some((sprites.into_iter().map(|entry| entry.quad).collect(), texts))
+}
+
+/// [`overlay_at_sized_touch`] returning page-tagged quads for multi-page atlases.
+#[allow(clippy::too_many_arguments)]
+pub fn overlay_at_sized_touch_paged<P: AtlasPacker>(
+    atlas: &mut P,
+    assets: &mut Assets,
+    options: &[String],
+    cursor: usize,
+    x: i32,
+    y: i32,
+    font_px: f32,
+    touch: bool,
+    bottom_limit_y: Option<f32>,
+) -> Option<(Vec<PagedSpriteQuad>, Vec<TextQuad>)> {
     if is_title_image_menu(options) {
         return Some((Vec::new(), Vec::new()));
     }
     let panel = layout_at_sized_touch(options, cursor, x, y, font_px, touch, bottom_limit_y)?;
-    Some(draw_for(atlas, assets, options, cursor, &panel, touch))
+    Some(draw_for_paged(
+        atlas, assets, options, cursor, &panel, touch,
+    ))
 }
 
 #[cfg(test)]

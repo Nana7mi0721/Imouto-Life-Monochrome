@@ -246,7 +246,7 @@ func _run() -> void:
 	print("frontend_integration: _trim_memory_caches clears _batch_pool")
 
 	# R2-05 (b): Open Backlog, simulate PAUSED -> RESUMED, verify atlas_texture is rebuilt.
-	scratch_save_dir = ProjectSettings.globalize_path("res://../work/out/frontend_integration_save")
+	scratch_save_dir = ProjectSettings.globalize_path("res://../work/out/frontend_integration_save").simplify_path()
 	DirAccess.make_dir_recursive_absolute(scratch_save_dir)
 	view.set("save_dir_override", scratch_save_dir)
 	if not bool(view.call("_open_backlog")):

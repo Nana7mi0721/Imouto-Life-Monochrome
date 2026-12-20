@@ -4,11 +4,11 @@
 //! pure Rust (`wolf-format` / `wolf-vm` / `wolf-save` / `wolf-game`). This crate is the
 //! thin bridge that lets a Godot scene drive that runtime:
 //!
-//! * [`WolfGame`] owns one [`Game`] plus the packed [`Atlas`].
+//! * [`WolfGame`] owns one [`Game`] plus the packed [`PagedAtlas`].
 //! * Every frame the scene calls [`WolfGame::frame`], then draws the returned sprite
 //!   and text quads itself. No wgpu, winit or audio device is compiled into this DLL;
 //!   Godot owns the window, the renderer and the mixer.
-//! * The atlas travels as a raw RGBA8 `PackedByteArray`, only when its entry count
+//! * Atlas pages travel as raw RGBA8 `PackedByteArray`s, only when a page's revision
 //!   changed. Text quads carry logical-pixel rectangles and style runs, so the scene
 //!   only has to pick a face and draw.
 //!
@@ -16,7 +16,9 @@
 //! handles it), audio playback (Godot's own decoders handle ogg/mp3/wav), and the
 //! engine-side debug overlays. Those arrive in later migration phases.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -30,10 +32,11 @@ mod ios_file_picker;
 mod localclock;
 
 use wolf_format::media_pack::{MediaPack, PackSource};
-use wolf_game::atlas::{Atlas, SpriteQuad, TextQuad};
+use wolf_game::atlas::{sprite_from_with, PagedSpriteQuad, SpriteQuad, TextQuad};
 use wolf_game::game::BOOT_MAP;
 use wolf_game::message::{self, Run as MessageRun};
-use wolf_game::{Game, OverlayLayer};
+use wolf_game::overlay::ScreenOverlay;
+use wolf_game::{Game, OverlayLayer, PagedAtlas};
 use wolf_vm::{ChoiceReply, SoundAction, SoundChannel, WaitState};
 
 /// Upper bounds for values crossing the GDScript boundary.
@@ -279,13 +282,20 @@ impl PackSource for GodotFileSource {
 struct WolfGame {
     base: Base<RefCounted>,
     game: Option<Game>,
-    atlas: Atlas,
+    atlas: PagedAtlas,
     root: Option<PathBuf>,
     save_dir: Option<PathBuf>,
     touch_mode: bool,
     asset_cache_bytes: Option<usize>,
     diagnostics_cache: Array<GString>,
     diagnostics_snapshot: DiagnosticsSnapshot,
+    draw_revision: u64,
+    last_draw_sig: u64,
+    has_draw_cache: bool,
+    cached_sprites: Array<VarDictionary>,
+    cached_texts: Array<VarDictionary>,
+    cached_overlays: Array<VarDictionary>,
+    cached_options: Array<GString>,
 }
 
 #[godot_api]
@@ -294,13 +304,20 @@ impl IRefCounted for WolfGame {
         Self {
             base,
             game: None,
-            atlas: Atlas::new(),
+            atlas: PagedAtlas::new(),
             root: None,
             save_dir: None,
             touch_mode: false,
             asset_cache_bytes: None,
             diagnostics_cache: Array::new().into_read_only(),
             diagnostics_snapshot: DiagnosticsSnapshot::default(),
+            draw_revision: 0,
+            last_draw_sig: 0,
+            has_draw_cache: false,
+            cached_sprites: Array::new().into_read_only(),
+            cached_texts: Array::new().into_read_only(),
+            cached_overlays: Array::new().into_read_only(),
+            cached_options: Array::new().into_read_only(),
         }
     }
 }
@@ -338,6 +355,11 @@ impl WolfGame {
                 self.save_dir = Some(save_dir);
                 self.diagnostics_cache = Array::new().into_read_only();
                 self.diagnostics_snapshot = DiagnosticsSnapshot::default();
+                self.has_draw_cache = false;
+                self.cached_sprites = Array::new().into_read_only();
+                self.cached_texts = Array::new().into_read_only();
+                self.cached_overlays = Array::new().into_read_only();
+                self.cached_options = Array::new().into_read_only();
                 self.game = Some(game);
                 true
             }
@@ -524,6 +546,11 @@ impl WolfGame {
             game.trim_memory_caches();
         }
         self.atlas.clear_preserving_revision();
+        self.has_draw_cache = false;
+        self.cached_sprites = Array::new().into_read_only();
+        self.cached_texts = Array::new().into_read_only();
+        self.cached_overlays = Array::new().into_read_only();
+        self.cached_options = Array::new().into_read_only();
     }
 
     /// Enables or disables touch-mode input and UI adaptations.
@@ -868,10 +895,11 @@ impl WolfGame {
     /// Advances the VM by one 1/60 s frame and returns this frame's draw packet.
     ///
     /// The returned dictionary contains:
-    /// * `sprites`: dynamic picture quads (`{rect, src, alpha, tint, blend, number}`);
+    /// * `sprites`: dynamic picture quads (`{page, rect, src, alpha, tint, blend, number, z}`);
     /// * `texts`: array of `{text, rect, alpha, font_px, colour, outline, weight}`;
     /// * `overlays`: array of `{kind: "colour"|"frozen", color: Color, alpha: float}`;
     /// * `sounds`: array of `{channel, action, file, volume, frames}`;
+    /// * `draw_revision` and `draw_unchanged` (true when cached read-only arrays were reused);
     /// * `freeze`: true when the scene should snapshot the previous frame;
     /// * `pictures`, `idle`, and a read-only `diagnostics` array.
     #[func]
@@ -882,6 +910,13 @@ impl WolfGame {
             atlas,
             diagnostics_cache,
             diagnostics_snapshot,
+            draw_revision,
+            last_draw_sig,
+            has_draw_cache,
+            cached_sprites,
+            cached_texts,
+            cached_overlays,
+            cached_options,
             ..
         } = self;
         let Some(game) = game.as_mut() else {
@@ -889,28 +924,27 @@ impl WolfGame {
         };
 
         let outcome = game.frame();
-        // Drop a page that filled up on a previous frame before rebuilding the draw
-        // list: the entries a long session accumulated may all be off-screen now, while
-        // the pictures this frame needs still fit.
+        // Drop pages if the previous frame exhausted MAX_PAGES before rebuilding.
         atlas.begin_frame();
         let freeze = game.take_freeze_request();
+        let transition_active = game.screen_transition.is_active();
+        let save_ui_active = game.save_grid_open();
         let choice_cursor = game.choice_cursor() as i64;
         let (choice_x, choice_y) = game.choice_anchor();
+        let ap = game.hud_action_points();
 
-        let mut sprites: Array<VarDictionary> = Array::new();
-        if let Some(scenery) = game.scenery_quad(atlas) {
-            let sprite = sprite_dict(&scenery, atlas.size());
-            sprites.push(&sprite);
+        let mut sprites: Vec<(PagedSpriteQuad, i64)> = Vec::new();
+        if let Some(scenery) = game.scenery_quad_paged(atlas) {
+            let z = sprite_z(scenery.quad.number);
+            sprites.push((scenery, z));
         }
-        for quad in game.picture_quads(atlas) {
-            let sprite = sprite_dict(&quad, atlas.size());
-            sprites.push(&sprite);
+        for entry in game.picture_quads_paged(atlas) {
+            let z = sprite_z(entry.quad.number);
+            sprites.push((entry, z));
         }
 
         // The engine paints the choice panel and the pause cursor itself; they are not
-        // picture slots and `picture_quads` cannot reproduce them.
-        // The option list is borrowed in place below; cloning it here only to pass it to
-        // `overlay_at_sized` and again for the packet was two allocations per frame.
+        // picture slots and `picture_quads_paged` cannot reproduce them.
         let choice_data = game.choices.as_ref().map(|_| {
             (
                 game.choice_cursor(),
@@ -924,7 +958,7 @@ impl WolfGame {
         if let Some((cursor, (x, y), font_px, touch, bottom_limit_y)) = choice_data {
             let choices = game.choices.as_ref().expect("choice_data implies choices");
             let options = &choices.options;
-            if let Some((panel, rows)) = wolf_game::choice::overlay_at_sized_touch(
+            if let Some((panel, rows)) = wolf_game::choice::overlay_at_sized_touch_paged(
                 atlas,
                 &mut game.assets,
                 options,
@@ -935,19 +969,15 @@ impl WolfGame {
                 touch,
                 bottom_limit_y,
             ) {
-                for quad in panel {
-                    let mut sprite = sprite_dict(&quad, atlas.size());
+                for entry in panel {
                     // The engine's own menu chrome sits above every picture slot.
-                    sprite.set("z", UI_Z);
-                    sprites.push(&sprite);
+                    sprites.push((entry, UI_Z));
                 }
                 choice_texts = rows;
             }
         }
 
-        // Both the cursor and the native text runs consume this layout. Compute it
-        // once; in balloon mode it is `None`, and in article mode the layout work is
-        // otherwise duplicated every frame.
+        // Both the cursor and the native text runs consume this layout.
         let message_layout = game.rendered_message_layout();
         let cursor_data = message_layout.as_ref().and_then(|layout| {
             layout
@@ -968,7 +998,8 @@ impl WolfGame {
                 message::CURSOR_FRAME_W as f32,
                 message::CURSOR_FRAME_H as f32,
             ];
-            if let Some(quad) = atlas.sprite_from(
+            if let Some(entry) = sprite_from_with(
+                atlas,
                 &mut game.assets,
                 message::CURSOR_FILE,
                 message::CURSOR_SLOT,
@@ -976,44 +1007,92 @@ impl WolfGame {
                 dst,
                 1.0,
             ) {
-                let mut sprite = sprite_dict(&quad, atlas.size());
-                sprite.set("z", UI_Z);
-                sprites.push(&sprite);
+                sprites.push((entry, UI_Z));
             }
         }
 
-        let mut texts: Array<VarDictionary> = Array::new();
-        for text in game.text_quads() {
-            let text = text_dict(&text);
-            texts.push(&text);
-        }
-        for text in choice_texts {
-            let mut text = text_dict(&text);
-            text.set("z", UI_Z);
-            texts.push(&text);
-        }
-        if let Some(layout) = &message_layout {
-            for run in &layout.runs {
-                let text = message_run_dict(run);
-                texts.push(&text);
-            }
-        }
+        let game_texts = game.text_quads();
+        let overlays_raw = game.screen_overlays();
+        let options_raw = game
+            .choices
+            .as_ref()
+            .map(|choices| choices.options.as_slice());
 
-        let mut overlays: Array<VarDictionary> = Array::new();
-        for overlay in game.screen_overlays() {
-            let mut dict = VarDictionary::new();
-            match overlay.layer {
-                OverlayLayer::Colour(rgb) => {
-                    dict.set("kind", "colour");
-                    dict.set("color", colour(rgb));
+        let sig = hash_draw_state(
+            atlas.total_revision(),
+            freeze,
+            transition_active,
+            save_ui_active,
+            choice_cursor,
+            ap,
+            &sprites,
+            &game_texts,
+            &choice_texts,
+            message_layout.as_ref().map(|layout| layout.runs.as_slice()),
+            &overlays_raw,
+            options_raw,
+        );
+
+        let draw_unchanged = *has_draw_cache && sig == *last_draw_sig;
+        if !draw_unchanged {
+            let mut sprites_arr: Array<VarDictionary> = Array::new();
+            for (entry, z) in &sprites {
+                let mut sprite = sprite_dict_paged(entry);
+                if *z != sprite_z(entry.quad.number) {
+                    sprite.set("z", *z);
                 }
-                OverlayLayer::FrozenFrame => {
-                    dict.set("kind", "frozen");
-                    dict.set("color", Color::from_rgba(1.0, 1.0, 1.0, 1.0));
+                sprites_arr.push(&sprite);
+            }
+
+            let mut texts_arr: Array<VarDictionary> = Array::new();
+            for text in &game_texts {
+                let text = text_dict(text);
+                texts_arr.push(&text);
+            }
+            for text in &choice_texts {
+                let mut text = text_dict(text);
+                text.set("z", UI_Z);
+                texts_arr.push(&text);
+            }
+            if let Some(layout) = &message_layout {
+                for run in &layout.runs {
+                    let text = message_run_dict(run);
+                    texts_arr.push(&text);
                 }
             }
-            dict.set("alpha", overlay.alpha);
-            overlays.push(&dict);
+
+            let mut overlays_arr: Array<VarDictionary> = Array::new();
+            for overlay in &overlays_raw {
+                let mut dict = VarDictionary::new();
+                match overlay.layer {
+                    OverlayLayer::Colour(rgb) => {
+                        dict.set("kind", "colour");
+                        dict.set("color", colour(rgb));
+                    }
+                    OverlayLayer::FrozenFrame => {
+                        dict.set("kind", "frozen");
+                        dict.set("color", Color::from_rgba(1.0, 1.0, 1.0, 1.0));
+                    }
+                }
+                dict.set("alpha", overlay.alpha);
+                overlays_arr.push(&dict);
+            }
+
+            let mut options_arr: Array<GString> = Array::new();
+            if let Some(options) = options_raw {
+                for option in options {
+                    let value = GString::from(option.as_str());
+                    options_arr.push(&value);
+                }
+            }
+
+            *cached_sprites = sprites_arr.into_read_only();
+            *cached_texts = texts_arr.into_read_only();
+            *cached_overlays = overlays_arr.into_read_only();
+            *cached_options = options_arr.into_read_only();
+            *draw_revision = draw_revision.wrapping_add(1).max(1);
+            *last_draw_sig = sig;
+            *has_draw_cache = true;
         }
 
         let mut sounds: Array<VarDictionary> = Array::new();
@@ -1056,22 +1135,16 @@ impl WolfGame {
             *diagnostics_cache = cache.into_read_only();
         }
 
-        let mut options: Array<GString> = Array::new();
-        if let Some(choices) = &game.choices {
-            for option in &choices.options {
-                let value = GString::from(option.as_str());
-                options.push(&value);
-            }
-        }
-
-        packet.set("sprites", &sprites);
-        packet.set("texts", &texts);
-        packet.set("overlays", &overlays);
+        packet.set("sprites", &*cached_sprites);
+        packet.set("texts", &*cached_texts);
+        packet.set("overlays", &*cached_overlays);
+        packet.set("draw_unchanged", draw_unchanged);
+        packet.set("draw_revision", *draw_revision as i64);
         packet.set("sounds", &sounds);
         packet.set("bgm_volume", game.bgm_volume() as i64);
         packet.set("se_volume", game.se_volume() as i64);
         packet.set("freeze", freeze);
-        packet.set("transition_active", game.screen_transition.is_active());
+        packet.set("transition_active", transition_active);
         packet.set("pictures", outcome.pictures as i64);
         packet.set("idle", outcome.idle);
         packet.set("can_idle_throttle", game.can_idle_throttle());
@@ -1084,16 +1157,16 @@ impl WolfGame {
             GString::from(path.to_string_lossy().as_ref())
         });
         packet.set("load_failed", &load_failed);
-        if let Some((current, maximum)) = game.hud_action_points() {
-            let mut ap = VarDictionary::new();
-            ap.set("current", current as i64);
-            ap.set("max", maximum as i64);
+        if let Some((current, maximum)) = ap {
+            let mut ap_dict = VarDictionary::new();
+            ap_dict.set("current", current as i64);
+            ap_dict.set("max", maximum as i64);
             let bar = Game::hud_action_bar_rect();
-            ap.set(
+            ap_dict.set(
                 "bar",
                 Rect2::new(Vector2::new(bar[0], bar[1]), Vector2::new(bar[2], bar[3])),
             );
-            packet.set("ap", &ap);
+            packet.set("ap", &ap_dict);
         }
         // Opcode 175 (title → おわる) asks the process to exit; the front-end owns the
         // window, so it polls this instead of the engine calling exit() mid-frame.
@@ -1108,7 +1181,7 @@ impl WolfGame {
         stats.set("warnings", game.stats.warnings as i64);
         stats.set("unmodelled", game.stats.unmodelled as i64);
         packet.set("stats", &stats);
-        packet.set("choices", &options);
+        packet.set("choices", &*cached_options);
         packet.set("choice_cursor", choice_cursor);
         packet.set("choice_anchor", Vector2i::new(choice_x, choice_y));
         // -1 = no map hotspot has been activated by a click/OK yet. A front-end log
@@ -1121,41 +1194,80 @@ impl WolfGame {
         packet
     }
 
-    /// Atlas content revision. Changes when artwork was added or the page was reset,
-    /// which is the scene's cue to pull `atlas_pixels()` again. The entry count alone
-    /// was not enough: a reset can repack the same number of entries with different
-    /// pixels.
+    /// Number of currently allocated atlas pages.
     #[func]
-    fn atlas_len(&self) -> i64 {
-        self.atlas.revision() as i64
+    fn atlas_page_count(&self) -> i64 {
+        self.atlas.page_count() as i64
     }
 
-    /// Uploaded atlas dimensions in pixels: the smallest rectangle containing every
-    /// packed entry, in the original 4096x4096 coordinate space.
-    ///
-    /// `sprite_dict` keeps converting UVs against the full backing page, so the
-    /// source rectangles remain valid even though the empty right/bottom tail is not
-    /// copied to Godot.
+    /// Monotonic revision for one atlas page, or `0` when out of range.
     #[func]
-    fn atlas_size(&self) -> Vector2i {
-        let [width, height] = self.atlas.content_size();
+    fn atlas_page_revision(&self, page: i64) -> i64 {
+        let Ok(index) = usize::try_from(page) else {
+            return 0;
+        };
+        self.atlas.page_revision(index) as i64
+    }
+
+    /// Aligned top-left upload size for one atlas page, or `Vector2i::ZERO` if empty/out of range.
+    #[func]
+    fn atlas_page_size(&self, page: i64) -> Vector2i {
+        let Ok(index) = usize::try_from(page) else {
+            return Vector2i::ZERO;
+        };
+        let [width, height] = self.atlas.page_content_size(index);
+        if width == 0 || height == 0 {
+            return Vector2i::ZERO;
+        }
         Vector2i::new(width as i32, height as i32)
     }
 
-    /// Raw RGBA8 pixels cropped to [`WolfGame::atlas_size`], row-major, top-left origin.
-    ///
-    /// This is deliberately not `Atlas::pixels()`: uploading the full empty 4096² page
-    /// cost 64 MiB per atlas revision and was the dominant startup/menu hitch.
+    /// Raw RGBA8 pixels cropped to [`WolfGame::atlas_page_size`] for one page.
     #[func]
-    fn atlas_pixels(&self) -> PackedByteArray {
-        let [width, height] = self.atlas.content_size();
+    fn atlas_page_pixels(&self, page: i64) -> PackedByteArray {
         let mut bytes = PackedByteArray::new();
+        let Ok(index) = usize::try_from(page) else {
+            return bytes;
+        };
+        let [width, height] = self.atlas.page_content_size(index);
+        if width == 0 || height == 0 {
+            return bytes;
+        }
         let needed = width as usize * height as usize * 4;
         bytes.resize(needed);
-        if !self.atlas.copy_content_pixels(bytes.as_mut_slice()) {
+        if !self
+            .atlas
+            .copy_page_content_pixels(index, [width, height], bytes.as_mut_slice())
+        {
             bytes.resize(0);
         }
         bytes
+    }
+
+    /// Decoded RGBA bytes currently retained by the asset cache.
+    #[func]
+    fn asset_cache_bytes(&self) -> i64 {
+        self.game
+            .as_ref()
+            .map_or(0, |game| game.assets.cache_bytes() as i64)
+    }
+
+    /// Total atlas revision across all pages. Changes when artwork was added or pages reset.
+    #[func]
+    fn atlas_len(&self) -> i64 {
+        self.atlas.total_revision() as i64
+    }
+
+    /// Uploaded dimensions of atlas page 0 (legacy single-page helper).
+    #[func]
+    fn atlas_size(&self) -> Vector2i {
+        self.atlas_page_size(0)
+    }
+
+    /// Raw RGBA8 pixels of atlas page 0 (legacy single-page helper).
+    #[func]
+    fn atlas_pixels(&self) -> PackedByteArray {
+        self.atlas_page_pixels(0)
     }
 
     /// Runs the one-shot engine initialisation (common event 48) before a save load.
@@ -1182,7 +1294,7 @@ impl WolfGame {
         let Some(game) = game.as_mut() else {
             return;
         };
-        let _ = game.picture_quads(atlas);
+        let _ = game.picture_quads_paged(atlas);
         let _ = game.text_quads();
     }
 
@@ -1241,6 +1353,7 @@ impl WolfGame {
                 }
                 match game.resume_loaded_map_with_fallback() {
                     Ok(map) => {
+                        self.has_draw_cache = false;
                         godot_print!("wolf-gdext: loaded save, map {map}");
                         true
                     }
@@ -1826,6 +1939,118 @@ mod windows_titlebar_icon {
     }
 }
 
+fn sprite_dict_paged(entry: &PagedSpriteQuad) -> VarDictionary {
+    let mut dict = sprite_dict(&entry.quad, entry.page_size);
+    dict.set("page", i64::from(entry.page));
+    dict
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_draw_state(
+    atlas_total_revision: u64,
+    freeze: bool,
+    transition_active: bool,
+    save_ui_active: bool,
+    choice_cursor: i64,
+    ap: Option<(i32, i32)>,
+    sprites: &[(PagedSpriteQuad, i64)],
+    game_texts: &[TextQuad],
+    choice_texts: &[TextQuad],
+    message_runs: Option<&[MessageRun]>,
+    overlays: &[ScreenOverlay],
+    options: Option<&[String]>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    atlas_total_revision.hash(&mut hasher);
+    freeze.hash(&mut hasher);
+    transition_active.hash(&mut hasher);
+    save_ui_active.hash(&mut hasher);
+    choice_cursor.hash(&mut hasher);
+    ap.hash(&mut hasher);
+
+    sprites.len().hash(&mut hasher);
+    for (entry, z) in sprites {
+        entry.page.hash(&mut hasher);
+        entry.page_size.hash(&mut hasher);
+        entry.quad.number.hash(&mut hasher);
+        for v in entry.quad.rect {
+            v.to_bits().hash(&mut hasher);
+        }
+        for v in entry.quad.uv {
+            v.to_bits().hash(&mut hasher);
+        }
+        entry.quad.alpha.to_bits().hash(&mut hasher);
+        for v in entry.quad.tint {
+            v.to_bits().hash(&mut hasher);
+        }
+        entry.quad.blend.hash(&mut hasher);
+        z.hash(&mut hasher);
+    }
+
+    hash_text_quads(game_texts, &mut hasher);
+    hash_text_quads(choice_texts, &mut hasher);
+
+    match message_runs {
+        None => 0u8.hash(&mut hasher),
+        Some(runs) => {
+            1u8.hash(&mut hasher);
+            runs.len().hash(&mut hasher);
+            for run in runs {
+                run.text.hash(&mut hasher);
+                for v in run.rect {
+                    v.to_bits().hash(&mut hasher);
+                }
+                run.font_px.to_bits().hash(&mut hasher);
+                run.colour.hash(&mut hasher);
+                run.outline.hash(&mut hasher);
+            }
+        }
+    }
+
+    overlays.len().hash(&mut hasher);
+    for overlay in overlays {
+        match overlay.layer {
+            OverlayLayer::Colour(rgb) => {
+                0u8.hash(&mut hasher);
+                rgb.hash(&mut hasher);
+            }
+            OverlayLayer::FrozenFrame => {
+                1u8.hash(&mut hasher);
+            }
+        }
+        overlay.alpha.to_bits().hash(&mut hasher);
+    }
+
+    match options {
+        None => 0u8.hash(&mut hasher),
+        Some(list) => {
+            1u8.hash(&mut hasher);
+            list.len().hash(&mut hasher);
+            for option in list {
+                option.hash(&mut hasher);
+            }
+        }
+    }
+
+    hasher.finish()
+}
+
+fn hash_text_quads(texts: &[TextQuad], hasher: &mut DefaultHasher) {
+    texts.len().hash(hasher);
+    for text in texts {
+        text.number.hash(hasher);
+        text.text.hash(hasher);
+        for v in text.rect {
+            v.to_bits().hash(hasher);
+        }
+        text.alpha.to_bits().hash(hasher);
+        text.font_px.to_bits().hash(hasher);
+        text.colour.hash(hasher);
+        text.outline.hash(hasher);
+        text.weight.hash(hasher);
+    }
+}
+
 fn sprite_dict(quad: &SpriteQuad, atlas_size: [u32; 2]) -> VarDictionary {
     let mut dict = VarDictionary::new();
     dict.set("number", quad.number as i64);
@@ -2026,13 +2251,16 @@ fn install_font_metrics(game: &mut Game, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_cache_limit, replace_file_atomic_in_roots, sprite_z, titlebar_icon_size_supported,
-        DiagnosticsSnapshot, TitlebarIconCache, ANDROID_FONT_METRIC_CANDIDATES,
-        MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES, MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
+        asset_cache_limit, hash_draw_state, replace_file_atomic_in_roots, sprite_z,
+        titlebar_icon_size_supported, DiagnosticsSnapshot, TitlebarIconCache,
+        ANDROID_FONT_METRIC_CANDIDATES, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES,
+        MAX_TITLEBAR_ICON_DIMENSION, UI_Z,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use wolf_game::atlas::{PagedSpriteQuad, SpriteQuad, TextQuad};
+    use wolf_game::overlay::{OverlayLayer, ScreenOverlay};
 
     #[test]
     fn shared_status_frames_stay_below_the_sleeping_decoration() {
@@ -2274,5 +2502,188 @@ mod tests {
         );
         assert_eq!(cache.insert(1, 100), Some(10));
         assert_eq!(cache.get(1), Some(100));
+    }
+
+    #[test]
+    fn hash_draw_state_tracks_every_visual_field() {
+        let sprite = PagedSpriteQuad {
+            page: 0,
+            page_size: [1024, 1024],
+            quad: SpriteQuad {
+                number: 10,
+                rect: [1.0, 2.0, 3.0, 4.0],
+                uv: [0.0, 0.0, 0.5, 0.5],
+                alpha: 1.0,
+                tint: [1.0, 1.0, 1.0],
+                blend: 0,
+            },
+        };
+        let text = TextQuad {
+            number: 10,
+            text: "hi".to_owned(),
+            rect: [0.0, 0.0, 20.0, 20.0],
+            alpha: 1.0,
+            font_px: 20.0,
+            colour: [255, 255, 255],
+            outline: false,
+            weight: 700,
+        };
+        let overlay = ScreenOverlay {
+            layer: OverlayLayer::Colour([0, 0, 0]),
+            alpha: 0.5,
+        };
+        let opts = vec!["a".to_owned()];
+
+        let base = hash_draw_state(
+            1,
+            false,
+            false,
+            false,
+            0,
+            Some((10, 20)),
+            &[(sprite, 10)],
+            std::slice::from_ref(&text),
+            &[],
+            None,
+            &[overlay],
+            Some(&opts),
+        );
+        let same = hash_draw_state(
+            1,
+            false,
+            false,
+            false,
+            0,
+            Some((10, 20)),
+            &[(sprite, 10)],
+            std::slice::from_ref(&text),
+            &[],
+            None,
+            &[overlay],
+            Some(&opts),
+        );
+        assert_eq!(base, same);
+
+        let mut moved_page = sprite;
+        moved_page.page = 1;
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                false,
+                0,
+                Some((10, 20)),
+                &[(moved_page, 10)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                2,
+                false,
+                false,
+                false,
+                0,
+                Some((10, 20)),
+                &[(sprite, 10)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                true,
+                0,
+                Some((10, 20)),
+                &[(sprite, 10)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                false,
+                1,
+                Some((10, 20)),
+                &[(sprite, 10)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                false,
+                0,
+                Some((11, 20)),
+                &[(sprite, 10)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                false,
+                0,
+                Some((10, 20)),
+                &[(sprite, 99)],
+                std::slice::from_ref(&text),
+                &[],
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
+        assert_ne!(
+            base,
+            hash_draw_state(
+                1,
+                false,
+                false,
+                false,
+                0,
+                Some((10, 20)),
+                &[(sprite, 10)],
+                &[],
+                std::slice::from_ref(&text),
+                None,
+                &[overlay],
+                Some(&opts),
+            )
+        );
     }
 }

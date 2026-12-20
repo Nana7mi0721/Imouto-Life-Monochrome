@@ -34,6 +34,7 @@ pub mod map_runtime;
 pub mod message;
 pub mod mods;
 pub mod overlay;
+pub mod paged_atlas;
 pub mod patch;
 pub mod picture;
 pub mod pointer;
@@ -59,6 +60,7 @@ pub use game::{
 };
 pub use map_runtime::{ActionKeyTarget, MapRuntime, PageSlot, Trigger};
 pub use overlay::{OverlayLayer, ScreenOverlay};
+pub use paged_atlas::{PagedAtlas, MAX_PAGES, PAGE_SIZE};
 pub use picture::{Picture, PictureKind, Screen, ScreenQuad, UNCHANGED};
 pub use tilemap::{autotile_src, base_src, cull_range, TileMap, QUADRANT_PX, TILE_NUMBER, TILE_PX};
 pub use tint::ScreenTint;

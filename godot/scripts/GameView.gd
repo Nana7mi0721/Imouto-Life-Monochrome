@@ -119,6 +119,9 @@ const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
+const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
+const ASSET_CACHE_MIN_MB := 16
+const ASSET_CACHE_MAX_MB := 512
 ## iPhone XR and similar 3 GB devices can be killed while browsing large CGs if
 ## the decoded texture cache grows without bound. Keep the iOS budget below the
 ## Android one; the retail atlas remains fully usable at 64 MiB.
@@ -509,9 +512,13 @@ class _ModalLayer extends Node2D:
 ## iOS links the GDExtension statically, so the macOS editor cannot resolve the
 ## class while exporting. Keep this dynamic and instantiate it at runtime.
 var wolf: Object
+var atlas_textures: Array[ImageTexture] = []
+var atlas_revisions: Array[int] = []
+var atlas_pixel_sizes: Array[Vector2i] = []
 var atlas_texture: ImageTexture
 var atlas_len: int = -1
 var atlas_pixel_size := Vector2i.ZERO
+var _atlas_sync_changed := false
 var packet: Dictionary = {}
 var bold_font: Font
 var regular_font: Font
@@ -529,12 +536,14 @@ var audio_cache: Dictionary = {}
 ## moves its path to the back, and eviction prefers entries that are not still
 ## assigned to a player.
 const AUDIO_CACHE_LIMIT := 64
+const AUDIO_CACHE_MAX_BYTES := 24 * 1024 * 1024
 ## Decoded payload size per cache path. Short SE voices bypass the normal LRU
 ## eviction order while a larger candidate exists, because re-decoding
 ## `[SE]Cursor`/`[SE]Enter` on the main thread is a visible frame spike.
 const AUDIO_SHORT_SE_BYTES := 64 * 1024
 var audio_cache_sizes: Dictionary = {}
 var audio_cache_order: Array[String] = []
+var audio_cache_total_bytes: int = 0
 var bgm_tween: Tween
 var bgs_tween: Tween
 var master_bgm_vol: float = 1.0
@@ -592,6 +601,7 @@ var pause_on_msg := ""
 var pause_triggered := false
 var pause_delay_frames := 0
 var force_touch_mode := false
+var asset_cache_mb_override: int = 0
 var android_data_src := ""
 var android_dest_root := ""
 var save_dir_override := ""
@@ -691,6 +701,8 @@ var _pending_delete_bg_resume := false
 var _idle_throttle_frames := 0
 var _idle_throttle_active := false
 var _last_redraw_snapshot: Array = []
+var _last_draw_revision := -1
+var _last_draw_overlay_state: Array = []
 var _redraw_requests := 0
 ## The slot the daily auto-save writes to, 0 when it is off.
 var _auto_save_slot := 0
@@ -880,12 +892,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 	if _is_mobile_touch():
 		if wolf.has_method("set_touch_mode"):
 			wolf.set_touch_mode(true)
-		if wolf.has_method("set_asset_cache_bytes"):
-			var cache_bytes := (
-				IOS_ASSET_CACHE_BYTES if _is_ios_runtime()
-				else ANDROID_ASSET_CACHE_BYTES
-			)
-			wolf.set_asset_cache_bytes(cache_bytes)
+	if wolf.has_method("set_asset_cache_bytes"):
+		wolf.set_asset_cache_bytes(_resolve_asset_cache_bytes())
 	_enable_live_rng_for_play()
 	if not _is_mobile_touch():
 		_apply_window_titlebar_icon()
@@ -2069,7 +2077,7 @@ func _physics_process(_delta: float) -> void:
 	perf_sync_us_max = maxi(perf_sync_us_max, sync_us)
 	perf_sync_calls += 1
 	var atlas_revision: int = wolf.atlas_len()
-	var atlas_changed := atlas_revision != perf_atlas_revision
+	var atlas_changed := atlas_revision != perf_atlas_revision or _atlas_sync_changed
 	if atlas_changed:
 		perf_atlas_revision = atlas_revision
 		perf_atlas_revision_changes += 1
@@ -2086,14 +2094,31 @@ func _physics_process(_delta: float) -> void:
 			var rect: Rect2 = sprite["rect"]
 			if rect.size.x * rect.size.y > 200000.0:
 				print("wolf:   large sprite #", sprite.get("number", 0), " rect=", rect, " src=", sprite["src"], " alpha=", sprite["alpha"], " tint=", sprite["tint"])
-	if _idle_throttle_active:
-		var overlay_state := [
-			_modal_kind,
-			_frontend_overlay_open(),
-			_hide_ui,
-			_wolf_save_ui_active(),
-			_modal_layer.toast,
-		]
+	var overlay_state := [
+		_modal_kind,
+		_frontend_overlay_open(),
+		_hide_ui,
+		_wolf_save_ui_active(),
+		_modal_layer.toast,
+	]
+	if packet.has("draw_revision"):
+		var draw_rev := int(packet.get("draw_revision", -1))
+		var draw_unchanged := bool(packet.get("draw_unchanged", false))
+		var should_skip := (
+			draw_unchanged
+			and draw_rev == _last_draw_revision
+			and not atlas_changed
+			and not toast_changed
+			and not freeze_triggered
+			and overlay_state == _last_draw_overlay_state
+			and atlas_texture != null
+		)
+		if not should_skip:
+			_last_draw_revision = draw_rev
+			_last_draw_overlay_state = overlay_state
+			_last_redraw_snapshot = []
+			_queue_canvas_redraw()
+	elif _idle_throttle_active:
 		var draw_snapshot := [
 			packet.get("sprites", []),
 			packet.get("texts", []),
@@ -4183,7 +4208,7 @@ func _apply_save_import(
 			"message": "无法创建存档目录（错误码 %d）。" % make_err,
 		}
 	var backup_dir := _save_backup_dir(save_dir)
-	var backup := _copy_dir_tree(save_dir, backup_dir)
+	var backup := _copy_dir_tree(save_dir, backup_dir, false)
 	if not bool(backup.get("ok", false)):
 		return {
 			"ok": false,
@@ -4311,7 +4336,7 @@ func _restore_save_backup(save_dir: String, backup_dir: String) -> Dictionary:
 	return {"ok": errors.is_empty(), "errors": errors}
 
 
-func _copy_dir_tree(src_dir: String, dst_dir: String) -> Dictionary:
+func _copy_dir_tree(src_dir: String, dst_dir: String, sandboxed_replace: bool = true) -> Dictionary:
 	if not DirAccess.dir_exists_absolute(src_dir):
 		return {"ok": false, "error": ERR_FILE_NOT_FOUND}
 	var make_err := DirAccess.make_dir_recursive_absolute(dst_dir)
@@ -4324,14 +4349,14 @@ func _copy_dir_tree(src_dir: String, dst_dir: String) -> Dictionary:
 		var src_path := src_dir.path_join(file_name)
 		if dir.is_link(src_path):
 			continue
-		var copy_err := _copy_file_chunked(src_path, dst_dir.path_join(file_name))
+		var copy_err := _copy_file_chunked(src_path, dst_dir.path_join(file_name), sandboxed_replace)
 		if copy_err != OK:
 			return {"ok": false, "error": copy_err, "path": src_path}
 	for child_name in dir.get_directories():
 		var child_src := src_dir.path_join(child_name)
 		if dir.is_link(child_src):
 			continue
-		var child := _copy_dir_tree(child_src, dst_dir.path_join(child_name))
+		var child := _copy_dir_tree(child_src, dst_dir.path_join(child_name), sandboxed_replace)
 		if not bool(child.get("ok", false)):
 			return child
 	return {"ok": true}
@@ -4360,9 +4385,15 @@ func _without_runtime_cursor(sprites: Array) -> Array:
 func _trim_memory_caches_for_background() -> void:
 	if wolf != null and wolf.has_method("trim_memory_caches"):
 		wolf.trim_memory_caches()
+	atlas_textures.clear()
+	atlas_revisions.clear()
+	atlas_pixel_sizes.clear()
 	atlas_texture = null
 	atlas_len = -1
 	atlas_pixel_size = Vector2i.ZERO
+	_atlas_sync_changed = false
+	_last_draw_revision = -1
+	_last_draw_overlay_state = []
 	frozen_texture = null
 	for batch in _batch_pool:
 		batch.items.clear()
@@ -4375,6 +4406,7 @@ func _trim_memory_caches_for_background() -> void:
 	audio_cache.clear()
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
+	audio_cache_total_bytes = 0
 	save_return_texture = null
 	WolfTextScript.clear_cache()
 	_record_flight("trim_cache", "background")
@@ -5096,7 +5128,7 @@ func _draw() -> void:
 	var draw_started := Time.get_ticks_usec()
 	perf_draw_calls += 1
 	draw_rect(Rect2(Vector2.ZERO, LOGICAL_SIZE), Color.BLACK)
-	if atlas_texture == null:
+	if atlas_texture == null and atlas_textures.is_empty():
 		_record_draw_time(draw_started)
 		return
 
@@ -5143,11 +5175,14 @@ func _draw() -> void:
 		for item in items:
 			if item.has("sprite"):
 				var sprite: Dictionary = item["sprite"]
+				var tex := _atlas_texture_for_page(int(sprite.get("page", 0)))
+				if tex == null:
+					continue
 				var tint: Color = sprite["tint"]
 				tint.a *= float(sprite["alpha"])
 				if tint.a <= 0.0:
 					continue
-				draw_texture_rect_region(atlas_texture, sprite["rect"], sprite["src"], tint)
+				draw_texture_rect_region(tex, sprite["rect"], sprite["src"], tint)
 			elif item.has("ap"):
 				_draw_action_points(item["ap"])
 			elif item.has("save_notice"):
@@ -5172,27 +5207,35 @@ func _draw() -> void:
 
 
 func _sync_blend_batches(items: Array, overlays: Array) -> void:
-	# Group items into contiguous batches where all items in a batch share the same blend.
+	# Group items into contiguous batches sharing the same (blend, page) pair.
 	var batches: Array[Dictionary] = []
 	var current_blend := -1
+	var current_page := -1
 	var current_items: Array = []
 	for item in items:
 		var item_blend := 0
+		var item_page := 0
 		if item.has("sprite"):
 			item_blend = int(item["sprite"].get("blend", 0))
-		if item_blend != current_blend:
+			item_page = int(item["sprite"].get("page", 0))
+		else:
+			item_page = current_page if current_blend == 0 and current_page >= 0 else 0
+		if item_blend != current_blend or item_page != current_page:
 			if not current_items.is_empty():
 				batches.append({
 					"blend": current_blend,
+					"page": current_page,
 					"items": current_items,
 					"overlays": [],
 				})
 				current_items = []
 			current_blend = item_blend
+			current_page = item_page
 		current_items.append(item)
 	if not current_items.is_empty():
 		batches.append({
 			"blend": current_blend,
+			"page": current_page,
 			"items": current_items,
 			"overlays": [],
 		})
@@ -5215,7 +5258,7 @@ func _sync_blend_batches(items: Array, overlays: Array) -> void:
 		batch.material = _material_for_blend(b_info["blend"])
 		batch.items = b_info["items"]
 		batch.overlays = b_info["overlays"]
-		batch.atlas = atlas_texture
+		batch.atlas = _atlas_texture_for_page(int(b_info.get("page", 0)))
 		batch.bold_font = bold_font
 		batch.regular_font = regular_font
 		batch.frozen_texture = frozen_texture
@@ -5257,6 +5300,7 @@ func _append_overlay_batch(
 		return
 	batches.append({
 		"blend": 0,
+		"page": 0,
 		"items": [],
 		"overlays": overlays,
 	})
@@ -5742,9 +5786,15 @@ func _load_audio(file: String) -> AudioStream:
 	if stream == null:
 		push_warning("audio: cannot load " + _sanitize_log_text(path))
 		return null
+	var clamped_size := maxi(0, payload_size)
+	if audio_cache.has(path):
+		audio_cache_total_bytes = maxi(0, audio_cache_total_bytes - int(audio_cache_sizes.get(path, 0)))
+		_touch_audio_cache(path)
+	else:
+		audio_cache_order.append(path)
 	audio_cache[path] = stream
-	audio_cache_sizes[path] = payload_size
-	audio_cache_order.append(path)
+	audio_cache_sizes[path] = clamped_size
+	audio_cache_total_bytes += clamped_size
 	_prune_audio_cache()
 	return stream
 
@@ -5769,7 +5819,7 @@ func _audio_in_use(stream: AudioStream) -> bool:
 
 
 func _prune_audio_cache() -> void:
-	while audio_cache.size() > AUDIO_CACHE_LIMIT:
+	while audio_cache.size() > AUDIO_CACHE_LIMIT or audio_cache_total_bytes > AUDIO_CACHE_MAX_BYTES:
 		var victim := -1
 		var short_fallback := -1
 		for index in range(audio_cache_order.size()):
@@ -5792,9 +5842,11 @@ func _prune_audio_cache() -> void:
 		if victim < 0:
 			return
 		var victim_path: String = audio_cache_order[victim]
+		var victim_size := int(audio_cache_sizes.get(victim_path, 0))
 		audio_cache.erase(victim_path)
 		audio_cache_sizes.erase(victim_path)
 		audio_cache_order.remove_at(victim)
+		audio_cache_total_bytes = maxi(0, audio_cache_total_bytes - victim_size)
 
 
 func _free_se_player() -> AudioStreamPlayer:
@@ -5854,7 +5906,82 @@ func _clear_frozen_frame() -> void:
 	frozen_texture = null
 
 
+func _atlas_texture_for_page(page: int) -> ImageTexture:
+	if page >= 0 and page < atlas_textures.size():
+		return atlas_textures[page]
+	return atlas_texture if page == 0 else null
+
+
 func _sync_atlas() -> void:
+	_atlas_sync_changed = false
+	if wolf.has_method("atlas_page_count"):
+		var page_count := int(wolf.atlas_page_count())
+		var generation := int(wolf.atlas_len())
+		if page_count <= 0:
+			if not atlas_textures.is_empty() or atlas_texture != null:
+				_atlas_sync_changed = true
+			atlas_textures.clear()
+			atlas_revisions.clear()
+			atlas_pixel_sizes.clear()
+			atlas_texture = null
+			atlas_len = generation
+			atlas_pixel_size = Vector2i.ZERO
+			return
+		if atlas_textures.size() != page_count:
+			_atlas_sync_changed = true
+		if atlas_textures.size() > page_count:
+			atlas_textures.resize(page_count)
+			atlas_revisions.resize(page_count)
+			atlas_pixel_sizes.resize(page_count)
+		else:
+			while atlas_textures.size() < page_count:
+				atlas_textures.append(null)
+				atlas_revisions.append(-1)
+				atlas_pixel_sizes.append(Vector2i.ZERO)
+		for page in range(page_count):
+			var rev := int(wolf.atlas_page_revision(page))
+			if rev == atlas_revisions[page] and atlas_textures[page] != null:
+				continue
+			var upload_started := Time.get_ticks_usec()
+			var size: Vector2i = wolf.atlas_page_size(page)
+			if size.x <= 0 or size.y <= 0:
+				if atlas_textures[page] != null:
+					_atlas_sync_changed = true
+				atlas_textures[page] = null
+				atlas_revisions[page] = -1
+				atlas_pixel_sizes[page] = Vector2i.ZERO
+				continue
+			var bytes: PackedByteArray = wolf.atlas_page_pixels(page)
+			var expected: int = size.x * size.y * 4
+			if bytes.size() != expected:
+				push_error(
+					"atlas page %d byte count %d does not match %dx%d RGBA (%d)"
+					% [page, bytes.size(), size.x, size.y, expected]
+				)
+				atlas_textures[page] = null
+				atlas_revisions[page] = -1
+				atlas_pixel_sizes[page] = Vector2i.ZERO
+				_atlas_sync_changed = true
+				continue
+			var image := Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
+			if atlas_textures[page] == null or atlas_pixel_sizes[page] != size:
+				atlas_textures[page] = ImageTexture.create_from_image(image)
+				atlas_pixel_sizes[page] = size
+			else:
+				# Reuse the GPU texture to avoid a full allocation per page revision.
+				atlas_textures[page].update(image)
+			atlas_revisions[page] = rev
+			_atlas_sync_changed = true
+			perf_sync_uploads += 1
+			perf_sync_bytes += bytes.size()
+			var upload_us := Time.get_ticks_usec() - upload_started
+			perf_upload_us_total += upload_us
+			perf_upload_us_max = maxi(perf_upload_us_max, upload_us)
+		atlas_texture = atlas_textures[0] if atlas_textures.size() > 0 else null
+		atlas_pixel_size = atlas_pixel_sizes[0] if atlas_pixel_sizes.size() > 0 else Vector2i.ZERO
+		atlas_len = generation
+		return
+
 	var generation: int = wolf.atlas_len()
 	if generation == atlas_len and atlas_texture != null:
 		return
@@ -5862,6 +5989,11 @@ func _sync_atlas() -> void:
 	atlas_len = generation
 	var size: Vector2i = wolf.atlas_size()
 	if size.x <= 0 or size.y <= 0:
+		if atlas_texture != null or not atlas_textures.is_empty():
+			_atlas_sync_changed = true
+		atlas_textures.clear()
+		atlas_revisions.clear()
+		atlas_pixel_sizes.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -5872,6 +6004,11 @@ func _sync_atlas() -> void:
 			"atlas byte count %d does not match %dx%d RGBA (%d)"
 			% [bytes.size(), size.x, size.y, expected]
 		)
+		if atlas_texture != null or not atlas_textures.is_empty():
+			_atlas_sync_changed = true
+		atlas_textures.clear()
+		atlas_revisions.clear()
+		atlas_pixel_sizes.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -5883,6 +6020,13 @@ func _sync_atlas() -> void:
 		# Reuse the GPU texture: interaction-heavy screens add many UI entries, and a
 		# fresh 64 MiB allocation for each one is a visible hitch.
 		atlas_texture.update(image)
+	atlas_textures.clear()
+	atlas_textures.append(atlas_texture)
+	atlas_revisions.clear()
+	atlas_revisions.append(generation)
+	atlas_pixel_sizes.clear()
+	atlas_pixel_sizes.append(size)
+	_atlas_sync_changed = true
 	perf_sync_uploads += 1
 	perf_sync_bytes += bytes.size()
 	var upload_us := Time.get_ticks_usec() - upload_started
@@ -5892,6 +6036,11 @@ func _sync_atlas() -> void:
 
 func _print_perf_window() -> void:
 	var denominator := maxi(1, game_frames)
+	var asset_cache_bytes: int = (
+		int(wolf.asset_cache_bytes())
+		if wolf != null and wolf.has_method("asset_cache_bytes")
+		else 0
+	)
 	print(
 		"perf: frames=", game_frames,
 		" wolf_avg_ms=", "%.3f" % (float(perf_wolf_us_total) / 1000.0 / denominator),
@@ -5911,6 +6060,11 @@ func _print_perf_window() -> void:
 		" draw_avg_ms=", "%.3f" % (float(perf_draw_us_total) / 1000.0 / maxi(1, perf_draw_calls)),
 		" draw_max_ms=", "%.3f" % (float(perf_draw_us_max) / 1000.0),
 		" physics_avg_ms=", "%.3f" % (float(perf_frame_us_total) / 1000.0 / denominator),
+		" atlas_pages=", atlas_textures.size(),
+		" atlas_upload_max_us=", perf_upload_us_max,
+		" atlas_upload_bytes=", perf_sync_bytes,
+		" asset_cache_bytes=", asset_cache_bytes,
+		" audio_cache_bytes=", audio_cache_total_bytes,
 	)
 
 
@@ -5936,6 +6090,21 @@ func _is_android_runtime() -> bool:
 
 func _is_ios_runtime() -> bool:
 	return OS.has_feature("ios")
+
+
+func _resolve_asset_cache_bytes() -> int:
+	if asset_cache_mb_override > 0:
+		return asset_cache_mb_override * 1024 * 1024
+	var env_mb := OS.get_environment("WOLF_ASSET_CACHE_MB").strip_edges()
+	if not env_mb.is_empty():
+		var parsed_mb := env_mb.to_int()
+		if parsed_mb > 0:
+			return clampi(parsed_mb, ASSET_CACHE_MIN_MB, ASSET_CACHE_MAX_MB) * 1024 * 1024
+	if _is_ios_runtime():
+		return IOS_ASSET_CACHE_BYTES
+	if _is_mobile_touch():
+		return ANDROID_ASSET_CACHE_BYTES
+	return DESKTOP_ASSET_CACHE_BYTES
 
 
 func _explicit_data_root_arg() -> String:
@@ -6438,7 +6607,7 @@ func _is_protected_staged_path(rel: String) -> bool:
 	return lower == "save" or lower.begins_with("save/")
 
 
-func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
+func _copy_file_chunked(src_path: String, dst_path: String, sandboxed_replace: bool = true) -> Error:
 	var src := FileAccess.open(src_path, FileAccess.READ)
 	if src == null:
 		return ERR_FILE_NOT_FOUND
@@ -6481,7 +6650,7 @@ func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
 	if final_err != OK:
 		DirAccess.remove_absolute(tmp_path)
 		return final_err
-	var rename_err := _replace_file_atomic(tmp_path, dst_path)
+	var rename_err := _replace_file_atomic(tmp_path, dst_path, sandboxed_replace)
 	if rename_err != OK:
 		DirAccess.remove_absolute(tmp_path)
 	return rename_err
@@ -6566,6 +6735,10 @@ func _parse_args() -> void:
 			log_perf = true
 		elif arg == "--touch-mode":
 			force_touch_mode = true
+		elif arg.begins_with("--asset-cache-mb="):
+			var parsed_mb := int(arg.substr("--asset-cache-mb=".length()))
+			if parsed_mb > 0:
+				asset_cache_mb_override = clampi(parsed_mb, ASSET_CACHE_MIN_MB, ASSET_CACHE_MAX_MB)
 		elif arg.begins_with("--android-data-src="):
 			android_data_src = arg.substr("--android-data-src=".length())
 		elif arg.begins_with("--android-dest="):

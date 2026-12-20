@@ -61,7 +61,7 @@ class _PartialFailTransferProbe extends _TransferProbe:
 	var fail_import_file := ""
 	var fail_restore_file := ""
 
-	func _replace_file_atomic(tmp_path: String, dst_path: String) -> Error:
+	func _replace_file_atomic(tmp_path: String, dst_path: String, sandboxed: bool = true) -> Error:
 		var file_name := dst_path.get_file()
 		if tmp_path.ends_with(".import-tmp") and not fail_import_file.is_empty() and file_name == fail_import_file:
 			return ERR_FILE_CANT_WRITE
@@ -72,7 +72,7 @@ class _PartialFailTransferProbe extends _TransferProbe:
 			and file_name == fail_restore_file
 		):
 			return ERR_FILE_CANT_WRITE
-		return super._replace_file_atomic(tmp_path, dst_path)
+		return super._replace_file_atomic(tmp_path, dst_path, sandboxed)
 
 
 const NOTICE_RECT := Rect2(716.0, 96.0, 276.0, 216.0)
@@ -91,7 +91,7 @@ func _init() -> void:
 		elif arg.begins_with("--data-root="):
 			data_root = arg.substr("--data-root=".length())
 	if root.is_empty():
-		root = ProjectSettings.globalize_path("res://../work/out/save_transfer_test")
+		root = ProjectSettings.globalize_path("res://../work/out/save_transfer_test").simplify_path()
 	root = root.replace("\\", "/").trim_suffix("/")
 	if not root.contains("save_transfer_test"):
 		push_error("save_transfer: refusing to clean unexpected root " + root)
@@ -444,8 +444,10 @@ func _check_direct_sav(root: String, data_root: String) -> bool:
 	if not FileAccess.file_exists(source_path):
 		print("save_transfer: skip direct .sav check (no System.sav)")
 		return true
+	var dest_dir := root.path_join("direct_dest")
+	DirAccess.make_dir_recursive_absolute(dest_dir)
 	var wolf := WolfGame.new()
-	if not wolf.open(data_root):
+	if not wolf.open_with_save_dir(data_root, dest_dir):
 		push_error("save_transfer: cannot open data root for direct .sav check")
 		return false
 
@@ -473,8 +475,6 @@ func _check_direct_sav(root: String, data_root: String) -> bool:
 		"invalid .sav bytes are rejected before the target picker"
 	)
 
-	var dest_dir := root.path_join("direct_dest")
-	DirAccess.make_dir_recursive_absolute(dest_dir)
 	_write_file(dest_dir.path_join("System.sav"), "old-system")
 	_write_file(dest_dir.path_join("SaveData02.sav"), "keep-slot-two")
 	_write_file(dest_dir.path_join("notes.txt"), "keep-unknown")

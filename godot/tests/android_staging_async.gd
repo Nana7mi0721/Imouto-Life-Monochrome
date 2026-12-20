@@ -11,12 +11,12 @@ class _StagingProbe extends "res://scripts/GameView.gd":
 	var wait_for_cancel_in_copy := false
 	var entered_copy := false
 
-	func _copy_file_chunked(src_path: String, dst_path: String) -> Error:
+	func _copy_file_chunked(src_path: String, dst_path: String, sandboxed_replace: bool = true) -> Error:
 		if wait_for_cancel_in_copy:
 			entered_copy = true
 			while not _android_stage_cancel:
 				OS.delay_msec(1)
-		return super._copy_file_chunked(src_path, dst_path)
+		return super._copy_file_chunked(src_path, dst_path, sandboxed_replace)
 
 	func _finish_startup(root: String, staged_save_dir: String, staged_media_path := "") -> void:
 		finish_calls.append({
