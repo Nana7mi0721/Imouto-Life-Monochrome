@@ -6,6 +6,9 @@ extends SceneTree
 ##   godot --headless --path godot --script res://tests/frontend_integration.gd -- \
 ##       --data-root=/absolute/Data --load-save=/absolute/SaveData01.sav
 
+const GameViewScript := preload("res://scripts/GameView.gd")
+const IDLE_DEFAULT_OFF_FRAMES := 200
+
 var view: Control
 var data_root := ""
 var load_save := ""
@@ -66,6 +69,25 @@ class _IdleThrottleMockWolf:
 
 	func save_settings() -> void:
 		pass
+
+
+class _IdleThrottleConfig extends RefCounted:
+	var values: Dictionary = {}
+
+	func get_int(key: String, fallback: int) -> int:
+		return int(values.get(key, fallback))
+
+	func get_bool(key: String, fallback: bool) -> bool:
+		return bool(values.get(key, fallback))
+
+	func get_string(key: String, fallback: String) -> String:
+		return str(values.get(key, fallback))
+
+	func set_value(key: String, value: Variant) -> void:
+		values[key] = value
+
+	func save_config() -> bool:
+		return true
 
 
 class _IdleThrottleProbe extends "res://scripts/GameView.gd":
@@ -268,7 +290,8 @@ func _run() -> void:
 	await process_frame
 	print("frontend_integration: PAUSED->RESUMED rebuilds atlas behind backlog")
 
-	# R2-14: 25 consecutive static frames under idle throttle stop redrawing, then resume on wake.
+	# R2-14: desktop idle throttle defaults off; enabled throttle suppresses static
+	# redraws and turns off immediately from the settings panel.
 	var throttle_probe := _IdleThrottleProbe.new()
 	throttle_probe.set_process(false)
 	throttle_probe.set_physics_process(false)
@@ -276,14 +299,46 @@ func _run() -> void:
 	throttle_probe.call("_ensure_modal_layer")
 	var mock_wolf := _IdleThrottleMockWolf.new()
 	throttle_probe.set("wolf", mock_wolf)
-	for _i in range(25):
+	var throttle_config := _IdleThrottleConfig.new()
+	throttle_probe.set("_frontend_config", throttle_config)
+	throttle_probe.set("_idle_throttle_cli_override", -1)
+	throttle_probe.call("_apply_frontend_config")
+	if bool(throttle_probe.get("_idle_throttle_enabled")):
+		_fail("desktop idle throttle should default off")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	for _i in range(IDLE_DEFAULT_OFF_FRAMES):
 		throttle_probe._physics_process(0.016)
-		if bool(throttle_probe.get("_idle_throttle_active")):
-			break
+	if bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("desktop default idle throttle activated during static frames")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	print("frontend_integration: desktop idle throttle defaults off")
+
+	throttle_probe.set("force_touch_mode", true)
+	throttle_probe.call("_apply_frontend_config")
+	if not bool(throttle_probe.get("_idle_throttle_enabled")):
+		_fail("mobile idle throttle should default on")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	throttle_probe.set("force_touch_mode", false)
+	print("frontend_integration: mobile idle throttle defaults on")
+
+	throttle_probe.set("_idle_throttle_enabled", true)
+	for _i in range(GameViewScript.IDLE_THROTTLE_ENTER_FRAMES - 1):
+		throttle_probe._physics_process(0.016)
+	if bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle activated before IDLE_THROTTLE_ENTER_FRAMES")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	throttle_probe._physics_process(0.016)
 	if not bool(throttle_probe.get("_idle_throttle_active")):
-		_fail("idle throttle never activated during static frames")
-		root.remove_child(throttle_probe)
-		throttle_probe.free()
+		_fail("idle throttle did not activate at IDLE_THROTTLE_ENTER_FRAMES")
+		_dispose_probe(throttle_probe)
 		_finish()
 		return
 	# One throttled frame records steady-state snapshot, then 25 static frames must not increment redraws.
@@ -293,8 +348,7 @@ func _run() -> void:
 		throttle_probe._physics_process(0.016)
 	if not bool(throttle_probe.get("_idle_throttle_active")):
 		_fail("idle throttle dropped out unexpectedly during static frames")
-		root.remove_child(throttle_probe)
-		throttle_probe.free()
+		_dispose_probe(throttle_probe)
 		_finish()
 		return
 	if int(throttle_probe.get("_redraw_requests")) != redraws_before:
@@ -302,8 +356,7 @@ func _run() -> void:
 			"idle throttle continued redrawing during 25 static frames: before=%d after=%d"
 			% [redraws_before, int(throttle_probe.get("_redraw_requests"))]
 		)
-		root.remove_child(throttle_probe)
-		throttle_probe.free()
+		_dispose_probe(throttle_probe)
 		_finish()
 		return
 	var wake_motion := InputEventMouseMotion.new()
@@ -311,20 +364,86 @@ func _run() -> void:
 	throttle_probe._input(wake_motion)
 	if bool(throttle_probe.get("_idle_throttle_active")):
 		_fail("mouse motion did not wake idle throttle")
-		root.remove_child(throttle_probe)
-		throttle_probe.free()
+		_dispose_probe(throttle_probe)
 		_finish()
 		return
 	if int(throttle_probe.get("_redraw_requests")) <= redraws_before:
 		_fail("waking idle throttle did not trigger an immediate redraw")
-		root.remove_child(throttle_probe)
-		throttle_probe.free()
+		_dispose_probe(throttle_probe)
 		_finish()
 		return
-	root.remove_child(throttle_probe)
-	throttle_probe.free()
 	print("frontend_integration: idle throttle suppresses static redraws and wakes cleanly")
+
+	for _i in range(GameViewScript.IDLE_THROTTLE_ENTER_FRAMES):
+		throttle_probe._physics_process(0.016)
+		if bool(throttle_probe.get("_idle_throttle_active")):
+			break
+	if not bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle did not re-enter before panel toggle")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	throttle_probe.call(
+		"_apply_quick_settings_result",
+		{"changed": "idle_throttle", "value": 0}
+	)
+	if bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("turning idle throttle off did not wake immediately")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	if bool(throttle_probe.get("_idle_throttle_enabled")):
+		_fail("turning idle throttle off did not disable the feature")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	if int(throttle_probe.get("_idle_throttle_cli_override")) != -1:
+		_fail("panel toggle did not clear the CLI override")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	if throttle_config.values.get("idle_throttle", true) != false:
+		_fail("idle throttle toggle was not persisted to the frontend config")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	for _i in range(IDLE_DEFAULT_OFF_FRAMES):
+		throttle_probe._physics_process(0.016)
+	if bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle reactivated after being turned off")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	print("frontend_integration: idle throttle toggle off wakes immediately")
+	throttle_probe.call("_apply_quick_settings_result", {"changed": "idle_throttle", "value": 1})
+	if not bool(throttle_probe.get("_idle_throttle_enabled")):
+		_fail("turning idle throttle on did not enable the feature")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	if throttle_config.values.get("idle_throttle", false) != true:
+		_fail("idle throttle toggle on was not persisted to the frontend config")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	for _i in range(GameViewScript.IDLE_THROTTLE_ENTER_FRAMES):
+		throttle_probe._physics_process(0.016)
+		if bool(throttle_probe.get("_idle_throttle_active")):
+			break
+	if not bool(throttle_probe.get("_idle_throttle_active")):
+		_fail("idle throttle did not re-enter after being turned back on")
+		_dispose_probe(throttle_probe)
+		_finish()
+		return
+	print("frontend_integration: idle throttle toggle on re-enters after threshold")
+	_dispose_probe(throttle_probe)
 	_finish()
+
+
+func _dispose_probe(probe: Node) -> void:
+	if probe.get_parent() != null:
+		probe.get_parent().remove_child(probe)
+	probe.free()
 
 
 func _finish() -> void:

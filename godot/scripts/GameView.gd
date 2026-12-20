@@ -100,7 +100,7 @@ const GamepadCursorOverlayScript := preload("res://scripts/GamepadCursorOverlay.
 const CrashFlightRecorderScript := preload("res://scripts/CrashFlightRecorder.gd")
 const DISPLAY_FILTER_SHADER := "res://shaders/display_filter.gdshader"
 const BG_RESUME_FILENAME := "_bg_resume.sav"
-const IDLE_THROTTLE_ENTER_FRAMES := 20
+const IDLE_THROTTLE_ENTER_FRAMES := 180
 const IDLE_THROTTLE_SLEEP_USEC := 33000
 const TOUCH_ORPHAN_TIMEOUT_MS := 15000
 const JOY_CANCEL_BACK_DEDUP_MS := 100
@@ -127,7 +127,8 @@ const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
-const DESKTOP_ASSET_CACHE_BYTES := 32 * 1024 * 1024
+const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
+const DESKTOP_ATLAS_MAX_PAGES := 24
 const ASSET_CACHE_MIN_MB := 16
 const ASSET_CACHE_MAX_MB := 512
 ## iPhone XR and similar 3 GB devices can be killed while browsing large CGs if
@@ -640,7 +641,9 @@ var _bgs_pending_frames: int = 0
 var _audio_worker_tasks: Array[int] = []
 var _exiting_tree := false
 var se_cursor := 0
-var frozen_texture: ImageTexture
+var frozen_texture: Texture2D
+var _freeze_viewport: SubViewport
+var _freeze_source: TextureRect
 var save_return_texture: ImageTexture
 var diagnostics_printed := false
 ## One reusable native file picker for save import/export.  It is freed after
@@ -780,6 +783,8 @@ var _bg_resume_checked := false
 var _pending_delete_bg_resume := false
 var _idle_throttle_frames := 0
 var _idle_throttle_active := false
+var _idle_throttle_enabled := false
+var _idle_throttle_cli_override := -1
 var _last_redraw_snapshot: Array = []
 var _last_draw_revision := -1
 var _last_draw_overlay_state: Array = []
@@ -980,6 +985,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 			wolf.set_touch_mode(true)
 	if wolf.has_method("set_asset_cache_bytes"):
 		wolf.set_asset_cache_bytes(_resolve_asset_cache_bytes())
+	if not _is_mobile_touch() and wolf.has_method("set_atlas_max_pages"):
+		wolf.set_atlas_max_pages(DESKTOP_ATLAS_MAX_PAGES)
 	if wolf.has_method("set_flat_sprites"):
 		wolf.set_flat_sprites(true)
 	_enable_live_rng_for_play()
@@ -1150,6 +1157,15 @@ func _apply_frontend_config() -> void:
 	var auto_slot := clampi(_frontend_config.get_int("auto_save_slot", 1), 0, 20)
 	var dock_mode := clampi(_frontend_config.get_int("touch_dock", 0), 0, 1)
 	var remember := 1 if _frontend_config.get_bool("remember_window", true) else 0
+	var default_idle_throttle := _is_mobile_touch()
+	var configured_idle_throttle: bool = bool(
+		_frontend_config.get_bool("idle_throttle", default_idle_throttle)
+	)
+	_idle_throttle_enabled = (
+		configured_idle_throttle
+		if _idle_throttle_cli_override < 0
+		else _idle_throttle_cli_override != 0
+	)
 	if _display_filter != null:
 		_display_filter.set_filter_mode(filter_mode)
 	if _quick_dock != null:
@@ -1160,7 +1176,10 @@ func _apply_frontend_config() -> void:
 		_quick_settings.auto_save_slot = auto_slot
 		_quick_settings.touch_dock = dock_mode
 		_quick_settings.remember_window = remember
+		_quick_settings.idle_throttle = 1 if _idle_throttle_enabled else 0
 	_apply_scale_mode(scale_mode)
+	if not _idle_throttle_enabled:
+		_wake_idle_throttle()
 
 
 func _apply_scale_mode(mode: int) -> void:
@@ -1482,6 +1501,13 @@ func _apply_quick_settings_result(result: Dictionary) -> void:
 			_frontend_config.set_value("remember_window", value != 0)
 			if value != 0:
 				_save_window_position()
+		"idle_throttle":
+			var enabled := value != 0
+			_frontend_config.set_value("idle_throttle", enabled)
+			_idle_throttle_cli_override = -1
+			_idle_throttle_enabled = enabled
+			if not enabled:
+				_wake_idle_throttle()
 	queue_redraw()
 
 
@@ -3927,6 +3953,11 @@ func _save_dir_path() -> String:
 	return data_root.path_join("Save")
 
 
+func _invalidate_save_summaries() -> void:
+	if wolf != null and wolf.has_method("invalidate_save_summaries"):
+		wolf.invalidate_save_summaries()
+
+
 func _save_backup_dir(save_dir: String) -> String:
 	var parent := _save_dir_parent(save_dir)
 	var stem := "Save-backup-%s" % _save_transfer_timestamp()
@@ -4422,6 +4453,7 @@ func _apply_save_import(
 	imported_names.sort()
 	if remove_absent:
 		_remove_other_save_files(save_dir, imported_names)
+	_invalidate_save_summaries()
 	for file_name in imported_names:
 		if file_name.to_lower() == "system.sav":
 			_skip_wolf_save_settings_on_exit = true
@@ -4488,6 +4520,7 @@ func _restore_save_backup(save_dir: String, backup_dir: String) -> Dictionary:
 			var rm_err := DirAccess.remove_absolute(dst_path)
 			if rm_err != OK:
 				errors.append("remove %s (err=%d)" % [file_name, rm_err])
+	_invalidate_save_summaries()
 	return {"ok": errors.is_empty(), "errors": errors}
 
 
@@ -4555,7 +4588,7 @@ func _trim_memory_caches_for_background() -> void:
 	_active_batch_count = 0
 	_last_draw_revision = -1
 	_last_draw_overlay_state = []
-	frozen_texture = null
+	_release_freeze_viewport()
 	for batch in _batch_pool:
 		_clear_blend_batch(batch)
 	_bgm_load_gen += 1
@@ -4642,6 +4675,7 @@ func _notification(what: int) -> void:
 
 func _exit_tree() -> void:
 	WolfTextScript.clear_cache()
+	_release_freeze_viewport()
 	_exiting_tree = true
 	_bgm_load_gen += 1
 	_bgs_load_gen += 1
@@ -4805,7 +4839,8 @@ func _update_idle_throttle(frame_dict: Dictionary) -> void:
 	var bgs_tween_active := bgs_tween != null and bgs_tween.is_valid()
 	var right_stick_active := _joypad_right_axis.length() > 0.18
 	var can_throttle := (
-		capture_path.is_empty()
+		_idle_throttle_enabled
+		and capture_path.is_empty()
 		and not auto_new_game
 		and not _app_audio_paused
 		and bool(frame_dict.get("can_idle_throttle", false))
@@ -6797,25 +6832,66 @@ func _update_frozen_frame(packet: Dictionary) -> void:
 
 func _capture_frozen_frame() -> void:
 	var started := Time.get_ticks_usec()
-	var previous := get_viewport().get_texture().get_image()
-	# The frozen snapshot is always stretched back over the 1024x576 logical
-	# canvas. On high-DPI phones the viewport can be 2-4x that size; resampling
-	# once here avoids keeping and uploading a multi-megapixel texture for a
-	# ten-frame dissolve. Never upscale a smaller viewport.
-	var logical := Vector2i(int(LOGICAL_SIZE.x), int(LOGICAL_SIZE.y))
-	if previous.get_width() > logical.x or previous.get_height() > logical.y:
-		previous.resize(logical.x, logical.y, Image.INTERPOLATE_BILINEAR)
-	# A second 161 can arrive before the first dissolve has fully cleared the
-	# snapshot. Refresh it rather than keeping the old scene; reuse the GPU
-	# texture when the viewport size is unchanged.
-	if frozen_texture != null and Vector2i(frozen_texture.get_size()) == previous.get_size():
-		frozen_texture.update(previous)
+	if DisplayServer.get_name() != "headless" and get_viewport() != null:
+		var freeze_viewport := _ensure_freeze_viewport()
+		freeze_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		frozen_texture = freeze_viewport.get_texture()
 	else:
-		frozen_texture = ImageTexture.create_from_image(previous)
+		var previous := get_viewport().get_texture().get_image()
+		# Headless has no GPU render target to copy; keep the CPU snapshot path
+		# so pixel-comparison scripts continue to see the same image.
+		var logical := Vector2i(int(LOGICAL_SIZE.x), int(LOGICAL_SIZE.y))
+		if previous.get_width() > logical.x or previous.get_height() > logical.y:
+			previous.resize(logical.x, logical.y, Image.INTERPOLATE_BILINEAR)
+		var reusable := frozen_texture as ImageTexture
+		if reusable != null and Vector2i(reusable.get_size()) == previous.get_size():
+			reusable.update(previous)
+		else:
+			frozen_texture = ImageTexture.create_from_image(previous)
 	perf_freeze_captures += 1
 	var freeze_us := Time.get_ticks_usec() - started
 	perf_freeze_us_total += freeze_us
 	perf_freeze_us_max = maxi(perf_freeze_us_max, freeze_us)
+
+
+func _ensure_freeze_viewport() -> SubViewport:
+	if _freeze_viewport != null and is_instance_valid(_freeze_viewport):
+		return _freeze_viewport
+	var viewport := SubViewport.new()
+	viewport.name = "FrozenFrameViewport"
+	viewport.size = Vector2i(int(LOGICAL_SIZE.x), int(LOGICAL_SIZE.y))
+	viewport.disable_3d = true
+	viewport.transparent_bg = false
+	viewport.gui_disable_input = true
+	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	# Opaque SubViewports never write alpha under CLEAR_MODE_NEVER in
+	# gl_compatibility. UPDATE_ONCE redraws the full source; UPDATE_DISABLED
+	# preserves that capture until the next freeze.
+	viewport.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
+	var source := TextureRect.new()
+	source.name = "Source"
+	source.position = Vector2.ZERO
+	source.size = LOGICAL_SIZE
+	source.texture = get_viewport().get_texture()
+	source.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	source.stretch_mode = TextureRect.STRETCH_SCALE
+	source.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	source.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	viewport.add_child(source)
+	add_child(viewport)
+	_freeze_viewport = viewport
+	_freeze_source = source
+	return viewport
+
+
+func _release_freeze_viewport() -> void:
+	frozen_texture = null
+	if _freeze_source != null and is_instance_valid(_freeze_source):
+		_freeze_source.texture = null
+	_freeze_source = null
+	if _freeze_viewport != null and is_instance_valid(_freeze_viewport):
+		_freeze_viewport.queue_free()
+	_freeze_viewport = null
 
 
 func _clear_frozen_frame() -> void:
@@ -7643,6 +7719,23 @@ func _resolve_data_root() -> String:
 	return ""
 
 
+static func _resolve_idle_throttle_override(args: PackedStringArray, env_value: String) -> int:
+	var override := -1
+	for arg in args:
+		if arg == "--no-idle-throttle":
+			override = 0
+		elif arg == "--idle-throttle":
+			override = 1
+	if override >= 0:
+		return override
+	match env_value.strip_edges().to_lower():
+		"0", "false", "off":
+			return 0
+		"1", "true", "on":
+			return 1
+	return -1
+
+
 func _parse_args() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--entry="):
@@ -7677,6 +7770,10 @@ func _parse_args() -> void:
 			android_data_src = arg.substr("--android-data-src=".length())
 		elif arg.begins_with("--android-dest="):
 			android_dest_root = arg.substr("--android-dest=".length())
+	_idle_throttle_cli_override = _resolve_idle_throttle_override(
+		OS.get_cmdline_user_args(),
+		OS.get_environment("WOLF_IDLE_THROTTLE")
+	)
 
 
 ## Load the bold or regular UI face.

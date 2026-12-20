@@ -4,10 +4,10 @@
 //! reserving a single 4096x4096 (64 MiB) backing store upfront. Small HUD/UI assets up
 //! to [`PINNED_MAX_DIM`] pack into a small pinned tier that LRU eviction never drops,
 //! while assets larger than [`PAGE_SIZE`] receive a dedicated read-only page sized
-//! exactly to the image, up to [`MAX_OVERSIZED_DIM`]. When all [`MAX_PAGES`] slots are
-//! occupied, the oldest non-pinned page from an earlier frame is evicted in place; every
-//! mutation and reset strictly advances `next_revision` so a front-end never mistakes
-//! new pixels for a stale cached GPU texture.
+//! exactly to the image, up to [`MAX_OVERSIZED_DIM`]. When all configured page slots
+//! (initially [`MAX_PAGES`]) are occupied, the oldest non-pinned page from an earlier
+//! frame is evicted in place; every mutation and reset strictly advances `next_revision`
+//! so a front-end never mistakes new pixels for a stale cached GPU texture.
 
 use std::collections::{HashMap, HashSet};
 
@@ -145,6 +145,22 @@ impl PagedAtlas {
             reset_pending: false,
             misses: Vec::new(),
             missed: HashSet::new(),
+        }
+    }
+
+    /// Updates the resident page limit, clamping it to at least 4.
+    ///
+    /// Growing is lazy and leaves resident pages untouched. Shrinking below the
+    /// current page count clears them while advancing revisions so the front-end
+    /// re-uploads only what the next frame needs.
+    pub fn set_max_pages(&mut self, max_pages: usize) {
+        let max_pages = max_pages.max(4);
+        if self.max_pages == max_pages {
+            return;
+        }
+        self.max_pages = max_pages;
+        if self.pages.len() > self.max_pages {
+            self.clear_preserving_revision();
         }
     }
 
@@ -840,6 +856,69 @@ mod tests {
             .expect("fits after reset");
         assert_eq!(after.page, 0);
         assert!(atlas.page_revision(0) > max_page_rev);
+    }
+
+    #[test]
+    fn set_max_pages_grows_lazily_and_shrinks_with_floor_and_revision() {
+        let mut atlas = PagedAtlas::with_limits(64, 4, 256);
+        for index in 0..4 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(&format!("img{index}"), &solid_image(64, 64, index as u8))
+                .expect("initial page");
+            assert_eq!(slot.page as usize, index);
+        }
+        assert_eq!(atlas.page_count(), 4);
+        let page0_rev = atlas.page_revision(0);
+        let total_before_grow = atlas.total_revision();
+
+        atlas.set_max_pages(24);
+        assert_eq!(atlas.max_pages, 24);
+        assert_eq!(atlas.page_count(), 4, "growing keeps resident pages");
+        assert_eq!(atlas.page_revision(0), page0_rev);
+        assert_eq!(atlas.total_revision(), total_before_grow);
+
+        for index in 4..24 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(&format!("img{index}"), &solid_image(64, 64, index as u8))
+                .expect("expanded page");
+            assert_eq!(slot.page as usize, index);
+        }
+        assert_eq!(atlas.page_count(), 24);
+
+        atlas.begin_frame();
+        let evicted = atlas
+            .add("img24", &solid_image(64, 64, 24))
+            .expect("25th image evicts oldest page");
+        assert_eq!(evicted.page, 0);
+        assert_eq!(atlas.page_count(), 24);
+        assert!(atlas.entry("img0").is_none());
+
+        let rev_before_shrink = atlas.total_revision();
+        atlas.set_max_pages(2);
+        assert_eq!(atlas.max_pages, 4, "minimum page limit is 4");
+        assert_eq!(
+            atlas.page_count(),
+            0,
+            "shrinking below resident pages clears"
+        );
+        assert!(atlas.is_empty());
+        assert!(atlas.total_revision() > rev_before_shrink);
+
+        for index in 0..4 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(&format!("small{index}"), &solid_image(64, 64, index as u8))
+                .expect("fits after shrink");
+            assert_eq!(slot.page as usize, index);
+        }
+        atlas.begin_frame();
+        let reused = atlas
+            .add("small4", &solid_image(64, 64, 4))
+            .expect("fifth image evicts under clamped limit");
+        assert_eq!(reused.page, 0);
+        assert_eq!(atlas.page_count(), 4);
     }
 
     #[test]

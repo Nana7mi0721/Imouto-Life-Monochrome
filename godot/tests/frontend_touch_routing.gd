@@ -138,7 +138,7 @@ func _test_hold_skip_long_hold_and_choice_stop() -> void:
 
 	# Engage hold-skip, then simulate >15s stationary hold before orphan pruning runs.
 	probe._input(_touch_idx(0, center, true))
-	probe._touch_hold_started_usec = Time.get_ticks_usec() - 500000
+	_age_hold_start(probe)
 	probe._update_hold_skip(0.016)
 	if not probe._hold_skip_active:
 		_fail("hold-skip did not engage after hold threshold")
@@ -182,7 +182,7 @@ func _test_hold_skip_long_hold_and_choice_stop() -> void:
 	probe.fake_choices_active = false
 	probe.mouse_latch = 0
 	probe._input(_touch_idx(0, center, true))
-	probe._touch_hold_started_usec = Time.get_ticks_usec() - 500000
+	_age_hold_start(probe)
 	probe._update_hold_skip(0.016)
 	if not probe._hold_skip_active:
 		_fail("hold-skip did not re-engage before two-finger test")
@@ -211,6 +211,14 @@ func _test_hold_skip_long_hold_and_choice_stop() -> void:
 
 	probe.free()
 	print("frontend_touch_routing: hold-skip >15s & choice auto-stop verified")
+
+
+func _age_hold_start(probe: Node) -> void:
+	# Time.get_ticks_usec() can still be below 500ms on fast headless runs; a
+	# negative start would trip the positive-value guard in _update_hold_skip.
+	if Time.get_ticks_usec() < 600000:
+		OS.delay_msec(600)
+	probe.set("_touch_hold_started_usec", Time.get_ticks_usec() - 500000)
 
 
 func _finish() -> void:

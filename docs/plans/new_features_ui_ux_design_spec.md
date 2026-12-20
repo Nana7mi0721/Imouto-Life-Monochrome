@@ -157,7 +157,7 @@
 | 4 | `快进范围` | 二段式分段选择器：`全部` \| `仅已读` | `全部` | **本轮未实现**：后端尚无已读记录，按本文件第三节第 4 条隐藏此行，不绘制占位开关 |
 | 5 | `触控工具栏` | 二段式分段选择器：`自动淡出` \| `隐藏` | `自动淡出` | **仅移动端显示**；PC 端此行替换为 `记住窗口位置`（`开启` \| `关闭`） |
 
-> 因此本轮设置面板实际绘制 4 行：护眼色调、画面缩放、每日自动存档、触控工具栏/记住窗口位置；面板高度随之为 324px（`Rect2(222, 126, 580, 324)`）。
+> 因此当前设置面板实际绘制 5 行：护眼色调、画面缩放、每日自动存档、触控工具栏/记住窗口位置、静止降帧；面板高度随之为 372px（`Rect2(222, 102, 580, 372)`，在 1024×576 画布垂直居中）。
 
 - **底栏（`y = 428..468`）**：居中单行小字 `设置自动保存 · Esc / 点击外部关闭`。
 
@@ -257,7 +257,7 @@ void fragment() {
 | :--- | :--- | :--- |
 | A 对话历史 | `godot/scripts/BacklogOverlay.gd`、`GameView._open_backlog()` | 滚轮上/`L`/手柄 LB·View 打开；200 条上限；默认到底；滚轮 72px、拖拽阻尼；`Esc`/`L`/右键/外部点击/双指关闭；打开期间冻结 `wolf.frame()` |
 | B 移动快捷栏 | `godot/scripts/QuickDock.gd` | 收起 52×32、热区 60×44；展开 5 按钮 + 收起；3 秒淡到 0.28；自动/快进激活保持 0.65 + 白点；仅移动端 |
-| C 显示与辅助 | `godot/scripts/QuickSettingsPanel.gd`、`FrontendConfig.gd`、`DisplayFilterLayer.gd`、`godot/shaders/display_filter.gdshader` | PC `F2`/移动端“显示”打开；护眼三档即时生效；锐利/柔和；自动存档槽 0..20；触控栏自动淡出/隐藏；PC 记住窗口位置；`user://frontend.cfg` 持久化 |
+| C 显示与辅助 | `godot/scripts/QuickSettingsPanel.gd`、`FrontendConfig.gd`、`DisplayFilterLayer.gd`、`godot/shaders/display_filter.gdshader` | PC `F2`/移动端“显示”打开；护眼三档即时生效；锐利/柔和；自动存档槽 0..20；触控栏自动淡出/隐藏；PC 记住窗口位置；静止降帧（桌面默认关/移动默认开，CLI/环境变量可覆盖）；`user://frontend.cfg` 持久化 |
 | D 纯净看图/长按/涟漪 | `GameView._enter_hide_ui()`、`TouchFeedback.gd` | `H`/中键/Y/快捷栏进入；隐藏文本、`19500..19503`、`36000..36015` 与消息光标，保留背景/立绘；任意按压退出并消费；长按 0.38s 注入 WOLF Ctrl 键；落点双环 160ms、最多 3 个 |
 | E 存档回退 | `crates/wolf-game/src/savegame.rs`、`crates/wolf-gdext/src/lib.rs`、`GameView._open_load_recovery_modal()` | 每次原子写前把“仍可解析”的旧槽备份为 `.sav.prev`；读档失败 packet 上报 `load_failed`；前端弹“从备份恢复/取消”；启动 `--load-save` 失败时自动尝试 `.prev` |
 
@@ -265,7 +265,7 @@ void fragment() {
 
 1. **z 层级映射**：Godot 上限 `±4096`，实际使用 `1000/1100/1200/1300/1400/1500`。
 2. **transcript 语义**：读档会清空运行时 transcript；`GameView` 维护 200 条会话镜像，保证读档后仍能回看旧场景。
-3. **设置面板行数**：因未实现已读记录，“快进范围/仅已读”整行隐藏；实际 4 行、面板高 324px。
+3. **设置面板行数**：因未实现已读记录，“快进范围/仅已读”整行隐藏；2026-12-20 新增第 5 行「静止降帧」，实际 5 行、面板高 372px。
 4. **画面缩放默认值**：默认 `锐利`（与现有 `TEXTURE_FILTER_NEAREST` 及 Rust capture 基线一致）；规格原写的 `柔和` 会把默认视觉改糊，故未采用。
 5. **自动存档默认槽**：仍默认槽位 1，与零售提示框一致；玩家可在设置中改为任意槽或关闭。
 6. **隐藏 UI 范围**：隐藏全部文本/行动力条与消息窗图片，保留背景、立绘、普通 HUD 图标；不隐藏普通地图图标，避免误伤场景演出。

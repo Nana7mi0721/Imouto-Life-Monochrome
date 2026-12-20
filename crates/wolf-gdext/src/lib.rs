@@ -384,6 +384,13 @@ impl WolfGame {
         self.scratch_text_entries.clear();
     }
 
+    fn invalidate_save_summary_cache(&mut self) {
+        if let Some(game) = self.game.as_mut() {
+            game.invalidate_save_summaries();
+        }
+        self.reset_draw_cache();
+    }
+
     fn open_impl(
         &mut self,
         root: PathBuf,
@@ -593,6 +600,14 @@ impl WolfGame {
         }
     }
 
+    /// Updates the maximum resident atlas pages, clamped to at least 4.
+    #[func]
+    fn set_atlas_max_pages(&mut self, max_pages: i64) {
+        let max_pages = usize::try_from(max_pages.max(4)).unwrap_or(4);
+        self.atlas.set_max_pages(max_pages);
+        self.reset_draw_cache();
+    }
+
     /// Releases rebuildable CPU-side image, text-layout and save-summary caches.
     ///
     /// Mobile hosts call this when the app moves to the background. The live game
@@ -607,6 +622,12 @@ impl WolfGame {
         self.scratch_sprites.shrink_to_fit();
         self.scratch_pic_quads.shrink_to_fit();
         self.scratch_text_entries.shrink_to_fit();
+    }
+
+    /// Marks cached save-slot summaries stale after external save-file changes.
+    #[func]
+    fn invalidate_save_summaries(&mut self) {
+        self.invalidate_save_summary_cache();
     }
 
     /// Enables or disables touch-mode input and UI adaptations.
@@ -1582,9 +1603,10 @@ impl WolfGame {
 
     /// Replaces a damaged slot with its validated `.prev` sibling.
     #[func]
-    fn recover_previous_save(&self, path: GString) -> bool {
+    fn recover_previous_save(&mut self, path: GString) -> bool {
         match wolf_game::savegame::recover_previous_save(Path::new(&path.to_string())) {
             Ok(()) => {
+                self.invalidate_save_summary_cache();
                 godot_print!("wolf-gdext: restored previous save for {path}");
                 true
             }
@@ -1615,7 +1637,7 @@ impl WolfGame {
     /// delete-then-rename window. Returns 0 (`OK`) on success and 1 (`FAILED`)
     /// otherwise.
     #[func]
-    fn replace_file_atomic(&self, source_path: GString, destination_path: GString) -> i32 {
+    fn replace_file_atomic(&mut self, source_path: GString, destination_path: GString) -> i32 {
         let source = globalize_path(&source_path.to_string());
         let destination = globalize_path(&destination_path.to_string());
         let mut allowed_roots = Vec::with_capacity(2);
@@ -1627,7 +1649,16 @@ impl WolfGame {
             allowed_roots.push(user_root);
         }
         match replace_file_atomic_in_roots(&source, &destination, &allowed_roots) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if destination
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sav"))
+                {
+                    self.invalidate_save_summary_cache();
+                }
+                0
+            }
             Err(error) => {
                 godot_error!(
                     "wolf-gdext: atomic replace {} -> {} failed: {error}",

@@ -263,6 +263,21 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-20）
 
+* **2026-12-20 桌面 S3a/S3b 性能收口 + F1–F3（空闲降帧开关、GPU 冻屏、存档摘要/221 缓存、64 MiB 资产缓存、24 页图集，未发版）**：
+  `IDLE_THROTTLE_ENTER_FRAMES=180`，桌面默认关/移动默认开（仅写 `user://frontend.cfg`），
+  `--idle-throttle`/`--no-idle-throttle` 与 `WOLF_IDLE_THROTTLE` 覆盖；`QuickSettingsPanel` 5 行
+  （`Rect2(222,102,580,372)`）新增「静止降帧」。冻屏改常驻 1024×576 `SubViewport` + `Texture2D`
+  （gl_compatibility 下须用 `CLEAR_MODE_ALWAYS` 保持 alpha=1；非无头探针 1024×576 合成验证 PASS，
+  `161/162` 零售注册地图不可达；无头保留 `get_image()` 回退；trim/exit 释放）。
+  `SaveSummaryCache` 代际/指纹/负缓存 + `latest_slot` 代际缓存 + opcode 221 `Rc<SaveFile>` 缓存（16），
+  存档稳态每帧 0 stat；桌面资产缓存 64 MiB；`PagedAtlas::set_max_pages` + gdext 接口，桌面 24 页。
+  回归覆盖 5 行交互、桌面 200 帧不降帧、移动默认开、180 帧阈值、关闭立即唤醒、存档缓存/221/222/翻页/
+  `set_max_pages`，并修掉 `frontend_touch_routing` 的启动时钟下溢。门禁：fmt/clippy/离线 workspace test 全绿
+  （`wolf-game` 458 等）；smoke **27 套**全绿；`wolf-cli verify` PASS 64 / 1 SKIP；`release_audit` leaks=0、
+  `tools` 49/49、`tools/package` 68/68；红线完好。ImoutoBench PC v2 综合分 98.10，ILM S3a/S3b 1% Low
+  55.28/55.58、S3b 60.00 FPS，WOLF S2 5 轮中位数 62.38/57.35（保留披露 r2 尖刺）。本地 dist 已用最终代码重建并恢复
+  基准存档；未建 tag/Release。桌面实机目视/点击持久化/静置 60 FPS 待用户确认。清理后 `du -sh .` 8.1G。
+
 * **2026-12-20 修复 iOS 注入遇到本地存档失败（发布 Data 自动干净 staging，未发版）**：
   `tools/inject-ios-data.sh` 与 `tools/package-ios.sh --data-dir` 现在先调用
   `tools/package/release_data.py stage-ios`，按 `release-data.manifest` 只复制

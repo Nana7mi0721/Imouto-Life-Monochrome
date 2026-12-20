@@ -6,16 +6,16 @@ extends Control
 const LOGICAL_SIZE := Vector2(1024.0, 576.0)
 const WolfTextScript := preload("res://scripts/WolfText.gd")
 
-const PANEL := Rect2(222.0, 126.0, 580.0, 324.0)
+const PANEL := Rect2(222.0, 102.0, 580.0, 372.0)
 const HEADER_HEIGHT := 48.0
 const ROW_HEIGHT := 48.0
-const ROW_TOP := 186.0
+const ROW_TOP := 162.0
 const LABEL_X := 246.0
 const LABEL_WIDTH := 170.0
 const CONTROL_X := 430.0
 const CONTROL_WIDTH := 340.0
 const CONTROL_HEIGHT := 32.0
-const ROW_COUNT := 4
+const ROW_COUNT := 5
 const TOUCH_TAP_MAX_MOVE := 12.0
 const TOUCH_TWO_FINGER_MAX_MOVE := 36.0
 const CLOSE_LABEL_SIZE := 18.0
@@ -26,6 +26,7 @@ const FILTER_LABELS := ["原色", "暖纸", "暗夜"]
 const SCALE_LABELS := ["锐利", "柔和"]
 const DOCK_LABELS := ["自动淡出", "隐藏"]
 const WINDOW_LABELS := ["记住", "不记住"]
+const IDLE_THROTTLE_LABELS := ["开启", "关闭"]
 
 const INK_SCRIM := Color(0.00, 0.00, 0.00, 0.62)
 const INK_PANEL_BG := Color(0.09, 0.09, 0.11, 0.96)
@@ -46,6 +47,7 @@ var scale_mode := 0
 var auto_save_slot := 1
 var touch_dock := 0
 var remember_window := 1
+var idle_throttle := 0
 
 var _open := false
 var _focus := 0
@@ -273,7 +275,7 @@ func _row_at(local: Vector2) -> int:
 func _segment_count(row: int) -> int:
 	if row == 0:
 		return 3
-	if row == 1 or row == 3:
+	if row == 1 or row == 3 or row == 4:
 		return 2
 	return 0
 
@@ -302,6 +304,8 @@ func _current_segment(row: int) -> int:
 			if mobile:
 				return clampi(touch_dock, 0, 1)
 			return 0 if remember_window != 0 else 1
+		4:
+			return 0 if idle_throttle != 0 else 1
 	return 0
 
 
@@ -313,6 +317,8 @@ func _segment_labels(row: int) -> Array:
 			return SCALE_LABELS
 		3:
 			return DOCK_LABELS if mobile else WINDOW_LABELS
+		4:
+			return IDLE_THROTTLE_LABELS
 	return []
 
 
@@ -361,6 +367,9 @@ func _set_segment(row: int, segment: int) -> Dictionary:
 				return {"changed": "dock", "value": touch_dock}
 			remember_window = 1 if segment == 0 else 0
 			return {"changed": "window", "value": remember_window}
+		4:
+			idle_throttle = 1 if segment == 0 else 0
+			return {"changed": "idle_throttle", "value": idle_throttle}
 	return {"changed": "", "value": 0}
 
 
@@ -424,14 +433,14 @@ func _draw() -> void:
 	for row in range(ROW_COUNT):
 		_draw_row(row)
 	draw_line(
-		Vector2(PANEL.position.x + 24.0, PANEL.position.y + 268.0),
-		Vector2(PANEL.position.x + PANEL.size.x - 24.0, PANEL.position.y + 268.0),
+		Vector2(PANEL.position.x + 24.0, PANEL.position.y + 316.0),
+		Vector2(PANEL.position.x + PANEL.size.x - 24.0, PANEL.position.y + 316.0),
 		INK_BORDER_SUB,
 		1.0
 	)
 	_draw_label(
 		"设置自动保存 · Esc / 点击外部关闭",
-		Rect2(Vector2(PANEL.position.x, PANEL.position.y + 282.0), Vector2(PANEL.size.x, 22.0)),
+		Rect2(Vector2(PANEL.position.x, PANEL.position.y + 330.0), Vector2(PANEL.size.x, 22.0)),
 		15.0,
 		false,
 		INK_TEXT_MUTED,
@@ -555,6 +564,8 @@ func _row_label(row: int) -> String:
 			return "每日自动存档"
 		3:
 			return "触控工具栏" if mobile else "记住窗口位置"
+		4:
+			return "静止降帧"
 	return ""
 
 

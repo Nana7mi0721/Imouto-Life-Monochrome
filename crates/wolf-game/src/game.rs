@@ -14,13 +14,14 @@
 //!   everything the VM produced during the frame is readable when it returns. That makes
 //!   a recorded session replayable, which is how the save-compat work will be verified.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::rc::Rc;
 
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use wolf_format::commonevent::CommonEventData;
 use wolf_format::gamedat::GameDat;
@@ -928,9 +929,151 @@ impl SaveSummary {
 
 #[derive(Clone, Debug)]
 struct CachedSaveSummary {
-    len: u64,
-    modified: Option<SystemTime>,
+    generation: u64,
+    fingerprint: Option<(u64, Option<SystemTime>)>,
     summary: Option<SaveSummary>,
+}
+
+#[derive(Clone)]
+struct CachedParsedSave {
+    generation: u64,
+    fingerprint: Option<(u64, Option<SystemTime>)>,
+    save: Option<Rc<wolf_save::SaveFile>>,
+}
+
+#[derive(Default)]
+struct SaveSummaryCache {
+    generation: Cell<u64>,
+    entries: RefCell<HashMap<i32, CachedSaveSummary>>,
+    parsed_saves: RefCell<HashMap<PathBuf, CachedParsedSave>>,
+    latest_slot: RefCell<Option<(u64, Option<i32>)>>,
+}
+
+const MAX_CACHED_SAVE_FILES: usize = 16;
+
+impl SaveSummaryCache {
+    /// Marks parsed summaries stale while keeping them for a metadata check.
+    ///
+    /// Save-grid opens and page turns use this path: unchanged files are reused
+    /// without reading or parsing them again.
+    fn invalidate_summaries(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    /// Drops cached save metadata after a write, delete, import or memory trim.
+    fn invalidate(&self) {
+        self.invalidate_summaries();
+        self.entries.borrow_mut().clear();
+        self.parsed_saves.borrow_mut().clear();
+        self.latest_slot.replace(None);
+    }
+
+    fn get_or_load(
+        &self,
+        slot: i32,
+        path: &Path,
+        load: impl FnOnce() -> Option<SaveSummary>,
+    ) -> Option<SaveSummary> {
+        let generation = self.generation.get();
+        let cached = self.entries.borrow().get(&slot).cloned();
+        if let Some(entry) = cached {
+            if entry.generation == generation {
+                return entry.summary;
+            }
+            let fingerprint = save_file_fingerprint(path);
+            if entry.fingerprint == fingerprint {
+                if let Some(entry) = self.entries.borrow_mut().get_mut(&slot) {
+                    entry.generation = generation;
+                }
+                return entry.summary;
+            }
+        }
+        let summary = load();
+        let fingerprint = save_file_fingerprint(path);
+        let mut entries = self.entries.borrow_mut();
+        if let Some(entry) = entries.get_mut(&slot) {
+            entry.generation = generation;
+            entry.fingerprint = fingerprint;
+            entry.summary = summary.clone();
+        } else {
+            entries.insert(
+                slot,
+                CachedSaveSummary {
+                    generation,
+                    fingerprint,
+                    summary: summary.clone(),
+                },
+            );
+        }
+        summary
+    }
+
+    fn parsed_save(
+        &self,
+        path: &Path,
+        load: impl FnOnce() -> Option<wolf_save::SaveFile>,
+    ) -> Option<Rc<wolf_save::SaveFile>> {
+        let generation = self.generation.get();
+        let cached = self.parsed_saves.borrow().get(path).cloned();
+        if let Some(entry) = cached {
+            if entry.generation == generation {
+                return entry.save;
+            }
+            let fingerprint = save_file_fingerprint(path);
+            if entry.fingerprint == fingerprint {
+                if let Some(entry) = self.parsed_saves.borrow_mut().get_mut(path) {
+                    entry.generation = generation;
+                }
+                return entry.save;
+            }
+        }
+        let save = load().map(Rc::new);
+        let fingerprint = save_file_fingerprint(path);
+        let mut parsed = self.parsed_saves.borrow_mut();
+        if !parsed.contains_key(path) && parsed.len() >= MAX_CACHED_SAVE_FILES {
+            parsed.clear();
+        }
+        parsed.insert(
+            path.to_path_buf(),
+            CachedParsedSave {
+                generation,
+                fingerprint,
+                save: save.clone(),
+            },
+        );
+        save
+    }
+
+    fn latest_slot(&self, scan: impl FnOnce() -> Option<i32>) -> Option<i32> {
+        let generation = self.generation.get();
+        if let Some((cached_generation, cached)) = *self.latest_slot.borrow() {
+            if cached_generation == generation {
+                return cached;
+            }
+        }
+        let latest = scan();
+        *self.latest_slot.borrow_mut() = Some((generation, latest));
+        latest
+    }
+}
+
+fn save_file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
+}
+
+fn save_slot_from_file_name(name: &str) -> Option<i32> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 14
+        || !bytes[..8].eq_ignore_ascii_case(b"SaveData")
+        || !bytes[10..].eq_ignore_ascii_case(b".sav")
+        || !bytes[8].is_ascii_digit()
+        || !bytes[9].is_ascii_digit()
+    {
+        return None;
+    }
+    let slot = i32::from(bytes[8] - b'0') * 10 + i32::from(bytes[9] - b'0');
+    (1..=99).contains(&slot).then_some(slot)
 }
 
 /// The running game.
@@ -970,10 +1113,14 @@ pub struct Game {
     text_cache: RefCell<TextQuadCache>,
     /// Parsed summaries of the save files the grid is showing, keyed by slot.
     ///
-    /// `text_quads` is called every frame, and rebuilding four `.sav` files at
-    /// 60 Hz would be wasteful. A size + modification time stamp keeps the cache
-    /// correct when the player overwrites a slot while the grid is open.
-    save_summary_cache: RefCell<HashMap<i32, CachedSaveSummary>>,
+    /// Also keeps the parsed saves behind opcode `221`, so the grid's repeated
+    /// per-slot probes do not decrypt the same file over and over. Steady calls
+    /// hit memory without touching the filesystem; entering or paging the grid
+    /// rechecks file metadata, while writes, deletes, imports and memory trims
+    /// drop the entries outright.
+    save_summary_cache: SaveSummaryCache,
+    /// Grid page/size/mode last applied; a change invalidates summary entries.
+    save_summary_grid_state: Option<(i32, i32, bool)>,
     /// Optional content catalog: exact runtime strings to replacement text. Empty by
     /// default, which leaves the shipped script untouched.
     translator: Translator,
@@ -1373,7 +1520,8 @@ impl Game {
                 }
             }),
             text_cache: RefCell::new(TextQuadCache::default()),
-            save_summary_cache: RefCell::new(HashMap::new()),
+            save_summary_cache: SaveSummaryCache::default(),
+            save_summary_grid_state: None,
             translator,
             tilemap: None,
             current_map: None,
@@ -1524,7 +1672,15 @@ impl Game {
     pub fn trim_memory_caches(&mut self) {
         self.assets.clear();
         self.text_cache.borrow_mut().pictures.clear();
-        self.save_summary_cache.borrow_mut().clear();
+        self.save_summary_cache.invalidate();
+    }
+
+    /// Marks cached save-slot summaries stale after an external file change.
+    ///
+    /// External imports and deletes drop both summaries and the latest-slot
+    /// answer so the next read refreshes immediately.
+    pub fn invalidate_save_summaries(&mut self) {
+        self.save_summary_cache.invalidate();
     }
 
     /// Enables or disables touch-mode input and UI adaptations.
@@ -2002,7 +2158,9 @@ impl Game {
     pub fn save_system_settings(&mut self) -> Result<(), GameError> {
         self.sync_live_settings()?;
         let path = self.save_dir.join("System.sav");
-        self.write_system_settings(&path)
+        self.write_system_settings(&path)?;
+        self.save_summary_cache.invalidate();
+        Ok(())
     }
 
     /// Writes the `System.sav` template's settings to `path` atomically (with a
@@ -2206,6 +2364,7 @@ impl Game {
         crate::savegame::write_atomic(path, &bytes, true)
             .map_err(|err| format!("220 SaveLoad: cannot write {}: {err}", path.display()))?;
         self.base_save = Some(save);
+        self.save_summary_cache.invalidate();
         Ok(bytes.len())
     }
 
@@ -2329,7 +2488,13 @@ impl Game {
     /// the day/status line. Character portraits in `+4..+19` are hidden: the
     /// reference adds the summary line without the sister SD art or `NORMAL`.
     fn apply_save_grid_layout(&mut self) {
-        let Some(grid) = self.save_grid_state() else {
+        let grid = self.save_grid_state();
+        let grid_key = grid.map(|grid| (grid.page, grid.per_page, grid.loading));
+        if self.save_summary_grid_state != grid_key {
+            self.save_summary_grid_state = grid_key;
+            self.save_summary_cache.invalidate_summaries();
+        }
+        let Some(grid) = grid else {
             return;
         };
         for row in 0..grid.per_page {
@@ -2529,72 +2694,46 @@ impl Game {
     /// Reads and caches the display fields of one save slot.
     fn save_summary(&self, slot: i32) -> Option<SaveSummary> {
         let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                self.save_summary_cache.borrow_mut().remove(&slot);
-                return None;
+        self.save_summary_cache.get_or_load(slot, &path, || {
+            let bytes = std::fs::read(&path).ok()?;
+            let save = wolf_save::SaveFile::parse(&bytes).ok()?;
+            let mut title_parts = Vec::new();
+            for field in [0usize, 1] {
+                let Some(bytes) = save.vardb.string(0, 12, field) else {
+                    continue;
+                };
+                let text = wolf_format::bytes::decode_wolf_str(crate::savegame::strip_nul(bytes));
+                let text = text.trim();
+                if !text.is_empty() {
+                    title_parts.push(text.to_owned());
+                }
             }
-        };
-        let len = metadata.len();
-        let modified = metadata.modified().ok();
-        if let Some(entry) = self.save_summary_cache.borrow().get(&slot) {
-            if entry.len == len && entry.modified == modified {
-                return entry.summary.clone();
+            let mut title = title_parts.join(" ");
+            if !title.is_empty() {
+                // CE242 builds the top-bar title as `<name><trait>哥哥（<job>）`.
+                // The job is the first one of v10/v11/v12 that equals 1.
+                let job = if save.normal_var(10) == Some(1) {
+                    "学生"
+                } else if save.normal_var(11) == Some(1) {
+                    "自由职业者"
+                } else if save.normal_var(12) == Some(1) {
+                    "社会人"
+                } else {
+                    "废人"
+                };
+                title.push_str(" 哥哥（");
+                title.push_str(job);
+                title.push('）');
             }
-        }
-
-        let summary = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| wolf_save::SaveFile::parse(&bytes).ok())
-            .map(|save| {
-                let mut title_parts = Vec::new();
-                for field in [0usize, 1] {
-                    let Some(bytes) = save.vardb.string(0, 12, field) else {
-                        continue;
-                    };
-                    let text =
-                        wolf_format::bytes::decode_wolf_str(crate::savegame::strip_nul(bytes));
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        title_parts.push(text.to_owned());
-                    }
-                }
-                let mut title = title_parts.join(" ");
-                if !title.is_empty() {
-                    // CE242 builds the top-bar title as `<name><trait>哥哥（<job>）`.
-                    // The job is the first one of v10/v11/v12 that equals 1.
-                    let job = if save.normal_var(10) == Some(1) {
-                        "学生"
-                    } else if save.normal_var(11) == Some(1) {
-                        "自由职业者"
-                    } else if save.normal_var(12) == Some(1) {
-                        "社会人"
-                    } else {
-                        "废人"
-                    };
-                    title.push_str(" 哥哥（");
-                    title.push_str(job);
-                    title.push('）');
-                }
-                SaveSummary {
-                    day: save.normal_var(99).unwrap_or(0),
-                    weekday: save.normal_var(6).unwrap_or(0),
-                    hour: save.normal_var(4).unwrap_or(0),
-                    minute: save.normal_var(5).unwrap_or(0),
-                    title,
-                    playtime_frames: save.playtime_frames().unwrap_or(0),
-                }
-            });
-        self.save_summary_cache.borrow_mut().insert(
-            slot,
-            CachedSaveSummary {
-                len,
-                modified,
-                summary: summary.clone(),
-            },
-        );
-        summary
+            Some(SaveSummary {
+                day: save.normal_var(99).unwrap_or(0),
+                weekday: save.normal_var(6).unwrap_or(0),
+                hour: save.normal_var(4).unwrap_or(0),
+                minute: save.normal_var(5).unwrap_or(0),
+                title,
+                playtime_frames: save.playtime_frames().unwrap_or(0),
+            })
+        })
     }
 
     /// Replaces one script-drawn save-grid string with the project's added detail.
@@ -2871,6 +3010,8 @@ impl Game {
         self.load_grid_open = false;
         self.load_cancel_pending = false;
         self.save_grid_page_initialized = false;
+        self.save_summary_grid_state = None;
+        self.save_summary_cache.invalidate();
         self.choice_cursor = 0;
         self.previous_title_cursor = None;
         self.playtime_frames = 0;
@@ -5133,10 +5274,19 @@ impl Game {
     /// `SaveDataNN.sav` directly. Ties fall back to the lower slot; the shipped
     /// fixtures all share one mtime and must still open on page 1.
     fn latest_save_slot(&self) -> Option<i32> {
-        let mut newest: Option<(std::time::SystemTime, i32)> = None;
-        for slot in 1..=99 {
-            let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
-            let Ok(metadata) = std::fs::metadata(&path) else {
+        self.save_summary_cache
+            .latest_slot(|| self.scan_latest_save_slot())
+    }
+
+    fn scan_latest_save_slot(&self) -> Option<i32> {
+        let mut newest: Option<(SystemTime, i32)> = None;
+        let entries = std::fs::read_dir(&self.save_dir).ok()?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(slot) = file_name.to_str().and_then(save_slot_from_file_name) else {
+                continue;
+            };
+            let Ok(metadata) = std::fs::metadata(entry.path()) else {
                 continue;
             };
             let Ok(modified) = metadata.modified() else {
@@ -5576,6 +5726,7 @@ impl Game {
             story_locked,
             root: &self.root,
             save_dir: &self.save_dir,
+            save_summary_cache: &self.save_summary_cache,
             current_map: &self.current_map,
             save_requests: &mut self.save_requests,
             map_requests: &mut self.map_requests,
@@ -6329,6 +6480,7 @@ struct GameHost<'a> {
     story_locked: bool,
     root: &'a Path,
     save_dir: &'a Path,
+    save_summary_cache: &'a SaveSummaryCache,
     /// The installed map, for the `124 0x1000` coordinate queries.
     current_map: &'a Option<Map>,
     save_requests: &'a mut Vec<crate::savegame::SaveRequest>,
@@ -7196,18 +7348,22 @@ impl Host for GameHost<'_> {
                 None
             }
             221 => {
-                let loaded = crate::savegame::read_save(&path).or_else(|err| {
-                    if path == self.save_dir.join("System.sav") {
-                        crate::savegame::read_save(&self.root.join("Save").join("System.sav"))
-                    } else {
-                        Err(err)
-                    }
+                let is_system_save = path == self.save_dir.join("System.sav");
+                let loaded = self.save_summary_cache.parsed_save(&path, || {
+                    crate::savegame::read_save(&path).ok().or_else(|| {
+                        if is_system_save {
+                            crate::savegame::read_save(&self.root.join("Save").join("System.sav"))
+                                .ok()
+                        } else {
+                            None
+                        }
+                    })
                 });
                 match loaded {
-                    Ok(save) => save_address(&save, op).or(Some(DbValue::Num(0))),
+                    Some(save) => save_address(&save, op).or(Some(DbValue::Num(0))),
                     // A missing slot is the normal "no save here" answer: 221 is used for
                     // existence probes (docs/engine/OPCODE_220_SAVE.md section 3.3).
-                    Err(_) => Some(DbValue::Num(0)),
+                    None => Some(DbValue::Num(0)),
                 }
             }
             222 => {
@@ -7221,8 +7377,9 @@ impl Host for GameHost<'_> {
                 match loaded {
                     Ok(mut save) => {
                         if write_save_address(&mut save, op) {
-                            if let Err(err) = crate::savegame::write_save(&path, &save) {
-                                self.note(format!("222 SaveGame: {err}"));
+                            match crate::savegame::write_save(&path, &save) {
+                                Ok(()) => self.save_summary_cache.invalidate(),
+                                Err(err) => self.note(format!("222 SaveGame: {err}")),
                             }
                         } else {
                             self.note(format!(
@@ -8417,6 +8574,7 @@ mod tests {
             story_locked,
             root: &game.root,
             save_dir: &game.save_dir,
+            save_summary_cache: &game.save_summary_cache,
             current_map: &game.current_map,
             save_requests: &mut game.save_requests,
             map_requests: &mut game.map_requests,
@@ -9708,6 +9866,14 @@ mod tests {
         (root, game)
     }
 
+    fn set_file_modified(path: &Path, modified: SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open save for timestamp");
+        file.set_modified(modified).expect("set save timestamp");
+    }
+
     /// Writes a minimal `.mps` with no tile layers and one page per event.
     ///
     /// Each page carries a single blank slot so the map runtime keeps the event (it
@@ -10264,6 +10430,419 @@ mod tests {
             first,
             "the new save replaced the slot with different bytes"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_summary_cache_stays_hot_until_invalidated_or_trimmed() {
+        let (root, mut game) = synthetic_game("save-summary-cache", Vec::new());
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = game.save_dir().join("SaveData01.sav");
+
+        game.set_playtime_frames(3600);
+        game.save_to(&path).expect("first save");
+        let first_bytes = std::fs::read(&path).expect("read first save");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600)
+        );
+
+        game.set_playtime_frames(7200);
+        game.save_to(&path).expect("second save");
+        let second_bytes = std::fs::read(&path).expect("read second save");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200),
+            "save_to refreshes the summary immediately"
+        );
+
+        std::fs::write(&path, first_bytes.as_slice()).expect("rewrite old bytes");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200),
+            "steady reads must not restat or reread the slot"
+        );
+        game.invalidate_save_summaries();
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600),
+            "explicit invalidation refreshes the slot"
+        );
+
+        std::fs::remove_file(&path).expect("remove slot");
+        game.invalidate_save_summaries();
+        assert_eq!(game.save_summary(1), None);
+        std::fs::write(&path, second_bytes.as_slice()).expect("restore newer bytes");
+        assert_eq!(
+            game.save_summary(1),
+            None,
+            "missing slots stay cached until the next refresh"
+        );
+        game.trim_memory_caches();
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200),
+            "trim_memory_caches refreshes the summary"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_summary_cache_reuses_unchanged_files_and_clear_reloads() {
+        let (root, _) = synthetic_game("save-summary-meta-cache", Vec::new());
+        let path = root.join("Save").join("SaveData01.sav");
+        std::fs::create_dir_all(path.parent().expect("save parent")).expect("save dir");
+        std::fs::write(&path, b"first").expect("seed slot");
+
+        let cache = SaveSummaryCache::default();
+        let attempts = Cell::new(0u32);
+        let load = || {
+            attempts.set(attempts.get() + 1);
+            if !path.is_file() {
+                return None;
+            }
+            Some(SaveSummary {
+                day: 0,
+                weekday: 0,
+                hour: 0,
+                minute: 0,
+                title: String::new(),
+                playtime_frames: attempts.get(),
+            })
+        };
+
+        assert_eq!(
+            cache.get_or_load(1, &path, load).map(|s| s.playtime_frames),
+            Some(1)
+        );
+        cache.invalidate_summaries();
+        assert_eq!(
+            cache.get_or_load(1, &path, load).map(|s| s.playtime_frames),
+            Some(1),
+            "metadata-identical stale entries reuse the parsed summary"
+        );
+        assert_eq!(attempts.get(), 1, "the parser runs only once");
+
+        std::fs::write(&path, b"changed-size").expect("replace slot");
+        cache.invalidate_summaries();
+        assert_eq!(
+            cache.get_or_load(1, &path, load).map(|s| s.playtime_frames),
+            Some(2),
+            "a changed file size forces a reload after stale marking"
+        );
+
+        std::fs::remove_file(&path).expect("remove slot");
+        cache.invalidate_summaries();
+        assert_eq!(cache.get_or_load(1, &path, load), None);
+        assert_eq!(attempts.get(), 3);
+        cache.invalidate_summaries();
+        assert_eq!(
+            cache.get_or_load(1, &path, load),
+            None,
+            "missing slots stay negatively cached across metadata checks"
+        );
+        assert_eq!(attempts.get(), 3);
+
+        std::fs::write(&path, b"recreated").expect("recreate slot");
+        cache.invalidate_summaries();
+        assert_eq!(
+            cache.get_or_load(1, &path, load).map(|s| s.playtime_frames),
+            Some(4),
+            "a recreated file invalidates the negative cache entry"
+        );
+        cache.invalidate();
+        assert_eq!(
+            cache.get_or_load(1, &path, load).map(|s| s.playtime_frames),
+            Some(5),
+            "inventory invalidation drops entries so writes always refresh"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parsed_save_cache_reuses_unchanged_files_and_clear_reloads() {
+        let (root, _) = synthetic_game("parsed-save-cache", Vec::new());
+        let path = root.join("Save").join("SaveData01.sav");
+        std::fs::create_dir_all(path.parent().expect("save parent")).expect("save dir");
+        std::fs::write(&path, b"first").expect("seed slot");
+
+        let cache = SaveSummaryCache::default();
+        let attempts = Cell::new(0u32);
+        let load = || {
+            attempts.set(attempts.get() + 1);
+            path.is_file()
+                .then(crate::savegame::synthetic_save_for_tests)
+        };
+
+        let first = cache.parsed_save(&path, load).expect("first parse");
+        assert_eq!(attempts.get(), 1);
+        cache.invalidate_summaries();
+        let second = cache.parsed_save(&path, load).expect("cached parse");
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "metadata-identical stale entries reuse the parsed save"
+        );
+        assert_eq!(attempts.get(), 1);
+
+        std::fs::write(&path, b"changed-size").expect("replace slot");
+        cache.invalidate_summaries();
+        let changed = cache.parsed_save(&path, load).expect("reparsed save");
+        assert!(!Rc::ptr_eq(&first, &changed));
+        assert_eq!(attempts.get(), 2);
+
+        std::fs::remove_file(&path).expect("remove slot");
+        cache.invalidate_summaries();
+        assert!(cache.parsed_save(&path, load).is_none());
+        assert_eq!(attempts.get(), 3);
+        cache.invalidate_summaries();
+        assert!(
+            cache.parsed_save(&path, load).is_none(),
+            "missing files stay negatively cached across metadata checks"
+        );
+        assert_eq!(attempts.get(), 3);
+
+        std::fs::write(&path, b"recreated").expect("recreate slot");
+        cache.invalidate_summaries();
+        assert!(cache.parsed_save(&path, load).is_some());
+        assert_eq!(attempts.get(), 4);
+        cache.invalidate();
+        assert!(cache.parsed_save(&path, load).is_some());
+        assert_eq!(
+            attempts.get(),
+            5,
+            "inventory invalidation drops parsed saves so writes always refresh"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn latest_save_slot_cache_refreshes_after_save_or_invalidation() {
+        let (root, mut game) = synthetic_game("latest-save-cache", Vec::new());
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let slot1 = game.save_dir().join("SaveData01.sav");
+        let slot2 = game.save_dir().join("SaveData02.sav");
+
+        game.save_to(&slot1).expect("write slot 1");
+        game.save_to(&slot2).expect("write slot 2");
+        let base = SystemTime::now() - std::time::Duration::from_secs(120);
+        set_file_modified(&slot1, base);
+        set_file_modified(&slot2, base + std::time::Duration::from_secs(10));
+        assert_eq!(game.latest_save_slot(), Some(2));
+
+        std::fs::remove_file(&slot2).expect("remove newer slot");
+        assert_eq!(
+            game.latest_save_slot(),
+            Some(2),
+            "steady reads reuse the cached latest slot"
+        );
+        game.save_summary_cache.invalidate_summaries();
+        assert_eq!(
+            game.latest_save_slot(),
+            Some(1),
+            "a stale summary generation rescans the save directory"
+        );
+
+        std::fs::copy(&slot1, &slot2).expect("copy slot 1 to slot 2");
+        set_file_modified(&slot2, base);
+        game.invalidate_save_summaries();
+        assert_eq!(
+            game.latest_save_slot(),
+            Some(1),
+            "equal mtimes prefer the lower slot"
+        );
+
+        set_file_modified(&slot2, base + std::time::Duration::from_secs(20));
+        game.invalidate_save_summaries();
+        assert_eq!(game.latest_save_slot(), Some(2));
+        game.trim_memory_caches();
+        set_file_modified(&slot2, base - std::time::Duration::from_secs(5));
+        assert_eq!(
+            game.latest_save_slot(),
+            Some(1),
+            "trim_memory_caches drops the latest-slot cache"
+        );
+
+        game.save_to(&slot2).expect("overwrite slot 2");
+        assert_eq!(
+            game.latest_save_slot(),
+            Some(2),
+            "save_to invalidates the latest-slot cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_slot_file_names_are_strictly_parsed() {
+        assert_eq!(save_slot_from_file_name("SaveData01.sav"), Some(1));
+        assert_eq!(save_slot_from_file_name("SaveData99.sav"), Some(99));
+        assert_eq!(save_slot_from_file_name("savedata12.SAV"), Some(12));
+        assert_eq!(save_slot_from_file_name("SaveData00.sav"), None);
+        assert_eq!(save_slot_from_file_name("SaveData1.sav"), None);
+        assert_eq!(save_slot_from_file_name("SaveData100.sav"), None);
+        assert_eq!(save_slot_from_file_name("SaveData01.sav.bak"), None);
+        assert_eq!(save_slot_from_file_name("System.sav"), None);
+    }
+
+    #[test]
+    fn opcode_222_write_invalidates_save_summary_cache() {
+        let writer = common_event(
+            1,
+            "write_playtime",
+            vec![cmd(222, &[120, 1, 9_000_029], &[])],
+        );
+        let (root, mut game) = synthetic_game("save-summary-opcode222", vec![writer]);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = game.save_dir().join("SaveData01.sav");
+
+        game.set_playtime_frames(3600);
+        game.save_to(&path).expect("seed slot");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600)
+        );
+
+        assert!(game.start_event(1));
+        game.frame();
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200),
+            "opcode 222 writes must invalidate the cached summary"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opcode_221_uses_parsed_cache_until_save_or_invalidation_changes_it() {
+        let writer = common_event(
+            1,
+            "write_playtime",
+            vec![cmd(222, &[240, 1, 9_000_029], &[])],
+        );
+        let (root, mut game) = synthetic_game("save-read-opcode221", vec![writer]);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = game.save_dir().join("SaveData01.sav");
+        game.set_playtime_frames(3600);
+        game.save_to(&path).expect("seed slot");
+
+        let read_playtime = |game: &mut Game| {
+            let op = SaveOp {
+                opcode: 221,
+                mode: 0,
+                file: SaveTarget::Slot(1),
+                destination: 0,
+                address: 9_000_029,
+                value: 0,
+                flag: 0,
+                owner: 0,
+            };
+            let answer = host(game).save_load(&op);
+            match answer {
+                Some(DbValue::Num(value)) => value,
+                other => panic!("expected numeric 221 answer, got {other:?}"),
+            }
+        };
+
+        assert_eq!(read_playtime(&mut game), 60);
+        let (other_root, mut other) = synthetic_game("save-read-opcode221-other", Vec::new());
+        other.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        other.set_playtime_frames(7200);
+        let other_path = other.save_dir().join("SaveData01.sav");
+        other.save_to(&other_path).expect("write changed save");
+        std::fs::copy(&other_path, &path).expect("replace slot behind the cache");
+        assert_eq!(
+            read_playtime(&mut game),
+            60,
+            "steady 221 reads reuse the parsed save"
+        );
+        game.invalidate_save_summaries();
+        assert_eq!(
+            read_playtime(&mut game),
+            120,
+            "explicit invalidation refreshes 221 reads"
+        );
+
+        game.set_playtime_frames(10800);
+        game.save_to(&path).expect("overwrite through save_to");
+        assert_eq!(
+            read_playtime(&mut game),
+            180,
+            "save_to invalidates parsed saves"
+        );
+
+        assert!(game.start_event(1));
+        game.frame();
+        assert_eq!(
+            read_playtime(&mut game),
+            240,
+            "opcode 222 writes invalidate parsed saves"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other_root);
+    }
+
+    #[test]
+    fn entering_and_paging_save_grid_refreshes_save_summary_cache() {
+        let grid_event = common_event(131, "save_grid", vec![cmd(180, &[1000], &[])]);
+        let (root, mut game) = synthetic_game("save-summary-grid", vec![grid_event]);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = game.save_dir().join("SaveData01.sav");
+
+        game.set_playtime_frames(3600);
+        game.save_to(&path).expect("first save");
+        let first_bytes = std::fs::read(&path).expect("read first save");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600)
+        );
+
+        game.set_playtime_frames(7200);
+        game.save_to(&path).expect("second save");
+        let second_bytes = std::fs::read(&path).expect("read second save");
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200)
+        );
+
+        std::fs::write(&path, first_bytes.as_slice()).expect("swap disk to first save");
+        set_file_modified(
+            &path,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200)
+        );
+        assert!(game.start_event(131));
+        game.frame();
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600),
+            "entering the save grid refreshes summaries"
+        );
+
+        std::fs::write(&path, second_bytes.as_slice()).expect("swap disk to second save");
+        set_file_modified(
+            &path,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100),
+        );
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(3600),
+            "same-page frames stay on the cached summary"
+        );
+        assert!(game.step_save_grid_page(1));
+        assert_eq!(
+            game.save_summary(1).map(|summary| summary.playtime_frames),
+            Some(7200),
+            "turning the save-grid page refreshes summaries"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

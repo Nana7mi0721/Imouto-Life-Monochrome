@@ -12,7 +12,7 @@
 | Backlog | `godot/scripts/BacklogOverlay.gd` | 200 条上限、默认到底、滚轮/拖拽/键鼠/触控关闭、打开时冻结 runtime |
 | 会话镜像 | `godot/scripts/GameView.gd` `_backlog_mirror` | 运行时 transcript 读档会清空；前端保留旧场景行，跨读档可回看 |
 | 移动快捷栏 | `godot/scripts/QuickDock.gd` | 收起耳片 52×32、热区 60×44、展开 5 按钮 + 收起、3 秒淡出、6 秒自动收起 |
-| 显示与辅助 | `godot/scripts/QuickSettingsPanel.gd` | 4 行有效设置：护眼、缩放、自动存档槽、触控栏/记住窗口 |
+| 显示与辅助 | `godot/scripts/QuickSettingsPanel.gd` | 5 行有效设置：护眼、缩放、自动存档槽、触控栏/记住窗口、静止降帧 |
 | 配置 | `godot/scripts/FrontendConfig.gd` | `user://frontend.cfg`，不写入游戏存档 |
 | 护眼滤镜 | `godot/shaders/display_filter.gdshader`、`DisplayFilterLayer.gd` | 纯乘法染色，黑线保持 `0*k=0` |
 | 触控反馈 | `godot/scripts/TouchFeedback.gd` | 双环涟漪 160ms×3、快进角标、隐藏提示 1.2s |

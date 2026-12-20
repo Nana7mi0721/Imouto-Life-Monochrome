@@ -34,6 +34,25 @@ class TranscriptLegacySource:
 		return lines.duplicate()
 
 
+class FakeFrontendConfig extends RefCounted:
+	var values: Dictionary = {}
+
+	func get_int(key: String, fallback: int) -> int:
+		return int(values.get(key, fallback))
+
+	func get_bool(key: String, fallback: bool) -> bool:
+		return bool(values.get(key, fallback))
+
+	func get_string(key: String, fallback: String) -> String:
+		return str(values.get(key, fallback))
+
+	func set_value(key: String, value: Variant) -> void:
+		values[key] = value
+
+	func save_config() -> bool:
+		return true
+
+
 class MockWolfRuntime:
 	var last_key_bits := -1
 	var last_buttons := -1
@@ -111,6 +130,8 @@ var _failures := 0
 func _init() -> void:
 	_check_quick_dock()
 	_check_quick_settings()
+	_check_idle_throttle_override()
+	_check_idle_throttle_config()
 	_check_touch_feedback()
 	_check_backlog_mirror()
 	_check_hide_ui_release_guard()
@@ -178,10 +199,22 @@ func _check_quick_dock() -> void:
 
 
 func _check_quick_settings() -> void:
+	_expect(int(QuickSettingsScript.ROW_COUNT) == 5, "quick settings panel has 5 rows")
+	var panel_rect: Rect2 = QuickSettingsScript.PANEL
+	_expect(
+		panel_rect.position.y >= 0.0
+			and panel_rect.position.y + panel_rect.size.y <= QuickSettingsScript.LOGICAL_SIZE.y,
+		"5-row quick settings panel stays inside the logical canvas"
+	)
+	_expect(
+		absf(panel_rect.get_center().y - QuickSettingsScript.LOGICAL_SIZE.y * 0.5) < 0.01,
+		"5-row quick settings panel stays vertically centred"
+	)
 	var panel = QuickSettingsScript.new()
 	panel.call("setup", null, null, true)
 	panel.call("open")
-	var filter_second := Vector2(560.0, 200.0)
+	_expect(str(panel.call("_row_label", 4)) == "静止降帧", "row 5 is the idle throttle row")
+	var filter_second := Vector2(560.0, 180.0)
 	var result: Dictionary = panel.call(
 		"handle_event",
 		_mouse(filter_second),
@@ -189,7 +222,7 @@ func _check_quick_settings() -> void:
 	)
 	_expect(str(result.get("changed", "")) == "filter", "filter row reports a change")
 	_expect(int(result.get("value", -1)) == 1, "filter row selects warm paper")
-	var auto_right := Vector2(760.0, 300.0)
+	var auto_right := Vector2(760.0, 280.0)
 	var auto_result: Dictionary = panel.call(
 		"handle_event",
 		_mouse(auto_right),
@@ -197,7 +230,7 @@ func _check_quick_settings() -> void:
 	)
 	_expect(str(auto_result.get("changed", "")) == "auto_save", "auto-save row changes")
 	_expect(int(auto_result.get("value", -1)) == 2, "auto-save slot steps up")
-	var auto_label := Vector2(300.0, 298.0)
+	var auto_label := Vector2(300.0, 280.0)
 	var label_result: Dictionary = panel.call(
 		"handle_event",
 		_mouse(auto_label),
@@ -221,6 +254,100 @@ func _check_quick_settings() -> void:
 	var joy_a := _joy_btn(JOY_BUTTON_A)
 	var joy_a_res: Dictionary = panel.call("handle_event", joy_a, Vector2.ZERO)
 	_expect(int(joy_a_res.get("value", -1)) == 3, "joypad A confirms/steps focused row")
+	var idle_on := Vector2(500.0, 375.0)
+	var idle_on_result: Dictionary = panel.call("handle_event", _mouse(idle_on), idle_on)
+	_expect(
+		str(idle_on_result.get("changed", "")) == "idle_throttle",
+		"idle throttle row reports a change"
+	)
+	_expect(int(idle_on_result.get("value", -1)) == 1, "idle throttle row enables")
+	_expect(int(panel.get("idle_throttle")) == 1, "idle throttle state follows the click")
+	_expect(int(panel.get("_focus")) == 4, "clicking idle throttle focuses row 5")
+	var idle_off := Vector2(700.0, 375.0)
+	var idle_off_result: Dictionary = panel.call("handle_event", _mouse(idle_off), idle_off)
+	_expect(
+		str(idle_off_result.get("changed", "")) == "idle_throttle",
+		"idle throttle row reports a change when disabled"
+	)
+	_expect(int(idle_off_result.get("value", -1)) == 0, "idle throttle row disables")
+	var idle_label := Vector2(300.0, 375.0)
+	var idle_label_result: Dictionary = panel.call(
+		"handle_event",
+		_mouse(idle_label),
+		idle_label
+	)
+	_expect(str(idle_label_result.get("changed", "")) == "", "clicking row 5 label reports no change")
+	_expect(int(panel.get("_focus")) == 4, "clicking row 5 label focuses row 5")
+	var idle_key_right: Dictionary = panel.call(
+		"handle_event",
+		_key(KEY_RIGHT),
+		Vector2.ZERO
+	)
+	_expect(
+		str(idle_key_right.get("changed", "")) == "idle_throttle"
+			and int(idle_key_right.get("value", -1)) == 1,
+		"keyboard RIGHT toggles idle throttle on"
+	)
+	var idle_key_left: Dictionary = panel.call(
+		"handle_event",
+		_key(KEY_LEFT),
+		Vector2.ZERO
+	)
+	_expect(
+		str(idle_key_left.get("changed", "")) == "idle_throttle"
+			and int(idle_key_left.get("value", -1)) == 0,
+		"keyboard LEFT toggles idle throttle off"
+	)
+	var idle_key_enter: Dictionary = panel.call(
+		"handle_event",
+		_key(KEY_ENTER),
+		Vector2.ZERO
+	)
+	_expect(
+		str(idle_key_enter.get("changed", "")) == "idle_throttle"
+			and int(idle_key_enter.get("value", -1)) == 1,
+		"keyboard ENTER toggles idle throttle on"
+	)
+	var idle_touch := Vector2(700.0, 375.0)
+	panel.call("handle_event", _touch(idle_touch, true), idle_touch)
+	var idle_touch_result: Dictionary = panel.call(
+		"handle_event",
+		_touch(idle_touch, false),
+		idle_touch
+	)
+	_expect(
+		str(idle_touch_result.get("changed", "")) == "idle_throttle"
+			and int(idle_touch_result.get("value", -1)) == 0,
+		"touch tap toggles idle throttle off"
+	)
+	panel.call("handle_event", _key(KEY_DOWN), Vector2.ZERO)
+	_expect(int(panel.get("_focus")) == 0, "keyboard DOWN wraps from row 5 to row 1")
+	panel.call("handle_event", _key(KEY_UP), Vector2.ZERO)
+	_expect(int(panel.get("_focus")) == 4, "keyboard UP wraps from row 1 to row 5")
+	panel.call("handle_event", _joy_btn(JOY_BUTTON_DPAD_DOWN), Vector2.ZERO)
+	_expect(int(panel.get("_focus")) == 0, "joypad DPAD_DOWN wraps from row 5 to row 1")
+	panel.call("handle_event", _joy_btn(JOY_BUTTON_DPAD_UP), Vector2.ZERO)
+	_expect(int(panel.get("_focus")) == 4, "joypad DPAD_UP wraps from row 1 to row 5")
+	var idle_joy_right: Dictionary = panel.call(
+		"handle_event",
+		_joy_btn(JOY_BUTTON_DPAD_RIGHT),
+		Vector2.ZERO
+	)
+	_expect(
+		str(idle_joy_right.get("changed", "")) == "idle_throttle"
+			and int(idle_joy_right.get("value", -1)) == 1,
+		"joypad DPAD_RIGHT toggles idle throttle on"
+	)
+	var idle_joy_left: Dictionary = panel.call(
+		"handle_event",
+		_joy_btn(JOY_BUTTON_DPAD_LEFT),
+		Vector2.ZERO
+	)
+	_expect(
+		str(idle_joy_left.get("changed", "")) == "idle_throttle"
+			and int(idle_joy_left.get("value", -1)) == 0,
+		"joypad DPAD_LEFT toggles idle throttle off"
+	)
 	var joy_b := _joy_btn(JOY_BUTTON_B)
 	panel.call("handle_event", joy_b, Vector2.ZERO)
 	_expect(not bool(panel.call("is_open")), "joypad B closes the settings panel")
@@ -244,7 +371,7 @@ func _check_quick_settings() -> void:
 		"close label is centred"
 	)
 	panel.call("open")
-	var close_point := Vector2(744.0, 154.0)
+	var close_point := Vector2(744.0, 130.0)
 	var motion := InputEventMouseMotion.new()
 	motion.position = close_point
 	panel.call("handle_event", motion, close_point)
@@ -260,6 +387,130 @@ func _check_quick_settings() -> void:
 	panel.call("handle_event", _touch(touch_0, false, 0), touch_0)
 	panel.call("handle_event", _touch(touch_1, false, 1), touch_1)
 	_expect(not bool(panel.call("is_open")), "two-finger tap closes the settings panel")
+	panel.free()
+
+
+func _check_idle_throttle_override() -> void:
+	var empty_args := PackedStringArray()
+	_expect(
+		GameViewScript._resolve_idle_throttle_override(empty_args, "") == -1,
+		"idle throttle has no override by default"
+	)
+	for value in ["0", "false", "off", " OFF "]:
+		_expect(
+			GameViewScript._resolve_idle_throttle_override(empty_args, value) == 0,
+			"WOLF_IDLE_THROTTLE=%s forces idle throttle off" % value
+		)
+	for value in ["1", "true", "on", " On "]:
+		_expect(
+			GameViewScript._resolve_idle_throttle_override(empty_args, value) == 1,
+			"WOLF_IDLE_THROTTLE=%s forces idle throttle on" % value
+		)
+	_expect(
+		GameViewScript._resolve_idle_throttle_override(empty_args, "maybe") == -1,
+		"unknown WOLF_IDLE_THROTTLE is ignored"
+	)
+	_expect(
+		GameViewScript._resolve_idle_throttle_override(
+			PackedStringArray(["--no-idle-throttle"]),
+			"1"
+		) == 0,
+		"CLI --no-idle-throttle overrides WOLF_IDLE_THROTTLE=1"
+	)
+	_expect(
+		GameViewScript._resolve_idle_throttle_override(
+			PackedStringArray(["--idle-throttle"]),
+			"0"
+		) == 1,
+		"CLI --idle-throttle overrides WOLF_IDLE_THROTTLE=0"
+	)
+	_expect(
+		GameViewScript._resolve_idle_throttle_override(
+			PackedStringArray(["--idle-throttle", "--no-idle-throttle"]),
+			"1"
+		) == 0,
+		"later idle throttle CLI flag wins"
+	)
+
+
+func _check_idle_throttle_config() -> void:
+	var view: Control = GameViewScript.new()
+	var panel = QuickSettingsScript.new()
+	panel.call("setup", null, null, false)
+	var config := FakeFrontendConfig.new()
+	view.set("_quick_settings", panel)
+	view.set("_frontend_config", config)
+	view.set("_idle_throttle_cli_override", -1)
+	view.call("_apply_frontend_config")
+	_expect(not bool(view.get("_idle_throttle_enabled")), "desktop defaults idle throttle off")
+	_expect(int(panel.get("idle_throttle")) == 0, "desktop idle throttle default syncs panel off")
+
+	config.values["idle_throttle"] = true
+	view.call("_apply_frontend_config")
+	_expect(
+		bool(view.get("_idle_throttle_enabled")),
+		"desktop persisted idle throttle on is honored"
+	)
+	_expect(int(panel.get("idle_throttle")) == 1, "desktop persisted idle throttle syncs panel on")
+	config.values.clear()
+
+	view.set("force_touch_mode", true)
+	config.values.clear()
+	view.call("_apply_frontend_config")
+	_expect(bool(view.get("_idle_throttle_enabled")), "mobile defaults idle throttle on")
+	_expect(int(panel.get("idle_throttle")) == 1, "mobile idle throttle default syncs panel on")
+
+	config.values["idle_throttle"] = false
+	view.call("_apply_frontend_config")
+	_expect(
+		not bool(view.get("_idle_throttle_enabled")),
+		"persisted idle throttle off overrides mobile default"
+	)
+	_expect(int(panel.get("idle_throttle")) == 0, "persisted idle throttle off syncs panel off")
+
+	config.values["idle_throttle"] = true
+	view.set("force_touch_mode", false)
+	view.set("_idle_throttle_cli_override", 0)
+	view.call("_apply_frontend_config")
+	_expect(
+		not bool(view.get("_idle_throttle_enabled")),
+		"override off overrides persisted idle throttle on"
+	)
+	_expect(int(panel.get("idle_throttle")) == 0, "override off syncs panel off")
+
+	view.set("_idle_throttle_cli_override", 1)
+	config.values["idle_throttle"] = false
+	view.call("_apply_frontend_config")
+	_expect(
+		bool(view.get("_idle_throttle_enabled")),
+		"override on overrides persisted idle throttle off"
+	)
+	_expect(int(panel.get("idle_throttle")) == 1, "override on syncs panel on")
+
+	view.set("_idle_throttle_active", true)
+	view.call("_apply_quick_settings_result", {"changed": "idle_throttle", "value": 0})
+	_expect(not bool(view.get("_idle_throttle_enabled")), "panel toggle off disables idle throttle")
+	_expect(
+		not bool(view.get("_idle_throttle_active")),
+		"panel toggle off wakes idle throttle immediately"
+	)
+	_expect(int(view.get("_idle_throttle_cli_override")) == -1, "panel toggle clears CLI override")
+	_expect(
+		config.values.get("idle_throttle", true) == false,
+		"panel toggle persists idle_throttle to the frontend config"
+	)
+	view.set("_idle_throttle_cli_override", 1)
+	view.call("_apply_quick_settings_result", {"changed": "idle_throttle", "value": 1})
+	_expect(
+		bool(view.get("_idle_throttle_enabled")),
+		"panel toggle on enables idle throttle"
+	)
+	_expect(int(view.get("_idle_throttle_cli_override")) == -1, "panel toggle on clears CLI override")
+	_expect(
+		config.values.get("idle_throttle", false) == true,
+		"panel toggle on persists idle_throttle to the frontend config"
+	)
+	view.free()
 	panel.free()
 
 
@@ -625,6 +876,14 @@ func _joy_btn(button: JoyButton, pressed := true) -> InputEventJoypadButton:
 	var event := InputEventJoypadButton.new()
 	event.button_index = button
 	event.pressed = pressed
+	return event
+
+
+func _key(code: int) -> InputEventKey:
+	var event := InputEventKey.new()
+	event.physical_keycode = code
+	event.keycode = code
+	event.pressed = true
 	return event
 
 
