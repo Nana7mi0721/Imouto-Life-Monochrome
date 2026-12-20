@@ -131,7 +131,8 @@ const WOLF_KEY_CTRL := 117
 ## Android first-run staging chunk size (1 MiB) and decoded texture cache budget.
 const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
-const DESKTOP_ASSET_CACHE_BYTES := 24 * 1024 * 1024
+## S3b night UI keeps ~57 MiB decoded; 24 MiB thrashes to 3.5 FPS.
+const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
 const DESKTOP_ATLAS_MAX_PAGES := 24
 const ASSET_CACHE_MIN_MB := 16
 const ASSET_CACHE_MAX_MB := 512
