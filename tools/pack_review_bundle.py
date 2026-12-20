@@ -141,12 +141,10 @@ def should_skip_file(rel_path: str, name: str) -> bool:
 
 
 def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
-    """Extract tar archive safely, supporting Python <3.12 without data filter."""
-    if hasattr(tarfile, "data_filter"):
-        tf.extractall(dest, filter="data")
-        return
+    """Extract tar archive safely, refusing links, special files, and unsafe paths."""
     dest_real = os.path.realpath(dest)
-    for member in tf.getmembers():
+    members = tf.getmembers()
+    for member in members:
         if member.issym() or member.islnk():
             raise SystemExit(f"refusing symlink/hardlink in tar: {member.name!r}")
         if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
@@ -162,6 +160,10 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
         target = os.path.realpath(os.path.join(dest_real, *parts))
         if os.path.commonpath([dest_real, target]) != dest_real:
             raise SystemExit(f"refusing tar member escaping root: {member.name!r}")
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest_real, members=members, filter="data")
+        return
+    for member in members:
         tf.extract(member, dest_real, set_attrs=False)
 
 
