@@ -34,7 +34,11 @@ pub const PINNED_MAX_DIM: u32 = 256;
 const IDLE_RECLAIM_MIN_ACTIVE_PAGES: usize = 12;
 
 /// Frames without a hit before a non-pinned page becomes eligible for idle reclaim.
-const IDLE_RECLAIM_AFTER_FRAMES: u64 = 300;
+///
+/// A 15 second window at 60 FPS keeps short looping UI pages resident between
+/// uses; scene changes still reclaim immediately through
+/// `reclaim_non_pinned_pages`.
+const IDLE_RECLAIM_AFTER_FRAMES: u64 = 900;
 
 struct PageSlot {
     atlas: Atlas,
@@ -1078,6 +1082,36 @@ mod tests {
     }
 
     #[test]
+    fn copy_page_content_pixels_pads_fixed_texture_tier() {
+        let mut atlas = PagedAtlas::with_limits(1024, 2, 2048);
+        let px = [200u8, 100, 50, 255].repeat(30 * 20);
+        let img = ImageData::new(30, 20, px).expect("img");
+        atlas.add("small", &img).expect("small");
+
+        let tier = [1024u32, 512u32];
+        let mut out = vec![0xAAu8; (tier[0] * tier[1] * 4) as usize];
+        assert!(atlas.copy_page_content_pixels(0, tier, &mut out));
+        assert_eq!(&out[..4], &[200, 100, 50, 255]);
+        let last_pixel_in_row = ((19 * 1024) + 29) * 4;
+        assert_eq!(
+            &out[last_pixel_in_row..last_pixel_in_row + 4],
+            &[200, 100, 50, 255]
+        );
+        let first_padding_pixel = ((19 * 1024) + 30) * 4;
+        assert_eq!(
+            &out[first_padding_pixel..first_padding_pixel + 4],
+            &[0, 0, 0, 0]
+        );
+        let first_zero_row = 20 * 1024 * 4;
+        assert_eq!(&out[first_zero_row..first_zero_row + 4], &[0, 0, 0, 0]);
+        assert!(out[30 * 4..1024 * 4].iter().all(|&b| b == 0));
+        assert!(out[first_zero_row..].iter().all(|&b| b == 0));
+
+        assert!(!atlas.copy_page_content_pixels(0, [1024, 1025], &mut out));
+        assert!(!atlas.copy_page_content_pixels(0, [1025, 512], &mut out));
+    }
+
+    #[test]
     fn clear_preserving_revision_drops_pages_and_advances_revisions() {
         let mut atlas = PagedAtlas::with_limits(256, 4, 1024);
         atlas.add("a", &solid_image(64, 64, 0x10)).expect("a");
@@ -1366,6 +1400,10 @@ mod tests {
 
     #[test]
     fn idle_reclaim_clears_old_non_pinned_page_in_place_and_reuses_slot() {
+        assert_eq!(
+            IDLE_RECLAIM_AFTER_FRAMES, 900,
+            "runtime budget keeps looping pages resident for 15 s"
+        );
         let mut atlas = PagedAtlas::new();
         let hud = atlas
             .add("hud", &solid_image(64, 64, 0x10))
@@ -1401,14 +1439,14 @@ mod tests {
         }
         assert!(
             atlas.entry("bg_1").is_some(),
-            "exactly 300 idle frames must not reclaim the page"
+            "idle frames up to the reclaim threshold must not reclaim the page"
         );
         assert_eq!(atlas.page_revision(1), revisions[1]);
 
         atlas.begin_frame();
         assert!(
             atlas.entry("bg_1").is_none(),
-            "301 idle frames must reclaim the page"
+            "one frame past the reclaim threshold must reclaim the page"
         );
         assert_eq!(atlas.page_content_size(1), [0, 0]);
         assert!(!atlas.page_has_pixels(1));

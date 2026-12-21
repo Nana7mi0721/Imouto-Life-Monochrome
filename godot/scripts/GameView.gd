@@ -134,6 +134,10 @@ const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
 ## S3b night UI keeps ~57 MiB decoded; 24 MiB thrashes to 3.5 FPS.
 const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
 const DESKTOP_ATLAS_MAX_PAGES := 24
+## Non-oversized atlas pages keep one of two fixed GPU texture heights so growing
+## content updates in place instead of recreating the texture at every 256-row step.
+const ATLAS_TEXTURE_WIDTH := 1024
+const ATLAS_TEXTURE_TIER_ROWS := 512
 const ASSET_CACHE_MIN_MB := 16
 const ASSET_CACHE_MAX_MB := 512
 ## iPhone XR and similar 3 GB devices can be killed while browsing large CGs if
@@ -580,6 +584,7 @@ var atlas_textures: Array[ImageTexture] = []
 var atlas_revisions: Array[int] = []
 var atlas_pixel_sizes: Array[Vector2i] = []
 var atlas_oversized: Array[bool] = []
+var atlas_scratch_image: Image
 var atlas_texture: ImageTexture
 var atlas_len: int = -1
 var atlas_pixel_size := Vector2i.ZERO
@@ -866,6 +871,14 @@ var perf_draw_us_total: int = 0
 var perf_draw_us_max: int = 0
 var perf_atlas_revision: int = -1
 var perf_atlas_revision_changes: int = 0
+var perf_last_frame_us: int = 0
+var perf_last_wolf_us: int = 0
+var perf_last_draw_us: int = 0
+var perf_spike_sync_copy_us: int = 0
+var perf_spike_sync_copy_bytes: int = 0
+var perf_spike_sync_upload_us: int = 0
+var perf_spike_upload_rebuilds: int = 0
+var perf_spike_page_resizes: int = 0
 var perf_last_report_frame: int = 0
 var _titlebar_icon_image: Image
 var _titlebar_icon_images: Dictionary = {}
@@ -2194,6 +2207,8 @@ func _physics_process(_delta: float) -> void:
 	var wolf_us := Time.get_ticks_usec() - wolf_started
 	perf_wolf_us_total += wolf_us
 	perf_wolf_us_max = maxi(perf_wolf_us_max, wolf_us)
+	if log_perf:
+		perf_last_wolf_us = wolf_us
 	_update_master_volumes()
 	if packet.get("quit", false):
 		# Opcode 175: the title's おわる option asked to exit.
@@ -2316,7 +2331,12 @@ func _physics_process(_delta: float) -> void:
 	if not _bg_resume_checked and _wolf_at_title() and _modal_kind.is_empty():
 		_maybe_offer_bg_resume_on_title()
 	_update_idle_throttle(packet)
-	perf_frame_us_total += Time.get_ticks_usec() - frame_started
+	var frame_us := Time.get_ticks_usec() - frame_started
+	perf_frame_us_total += frame_us
+	if log_perf:
+		perf_last_frame_us = frame_us
+		if frame_us > 16000:
+			_print_perf_spike("physics", frame_us)
 	if log_perf and game_frames - perf_last_report_frame >= 60:
 		perf_last_report_frame = game_frames
 		_print_perf_window()
@@ -4584,6 +4604,7 @@ func _trim_memory_caches_for_background() -> void:
 	atlas_revisions.clear()
 	atlas_pixel_sizes.clear()
 	atlas_oversized.clear()
+	atlas_scratch_image = null
 	atlas_texture = null
 	atlas_len = -1
 	atlas_pixel_size = Vector2i.ZERO
@@ -5975,6 +5996,10 @@ func _record_draw_time(started: int) -> void:
 	var draw_us := Time.get_ticks_usec() - started
 	perf_draw_us_total += draw_us
 	perf_draw_us_max = maxi(perf_draw_us_max, draw_us)
+	if log_perf:
+		perf_last_draw_us = draw_us
+		if draw_us > 16000:
+			_print_perf_spike("draw", perf_last_frame_us + draw_us)
 
 
 ## Screen overlays must use normal blending even when the last sprite batch is
@@ -6915,9 +6940,19 @@ func _atlas_texture_for_page(page: int) -> ImageTexture:
 
 func _sync_atlas() -> void:
 	_atlas_sync_changed = false
+	if log_perf:
+		perf_spike_sync_copy_us = 0
+		perf_spike_sync_copy_bytes = 0
+		perf_spike_sync_upload_us = 0
+		perf_spike_upload_rebuilds = 0
+		perf_spike_page_resizes = 0
+	if wolf == null:
+		return
+	var generation := int(wolf.atlas_len())
+	if generation == atlas_len:
+		return
 	if wolf.has_method("atlas_page_count"):
 		var page_count := int(wolf.atlas_page_count())
-		var generation := int(wolf.atlas_len())
 		if page_count <= 0:
 			if not atlas_textures.is_empty() or atlas_texture != null:
 				_atlas_sync_changed = true
@@ -6925,6 +6960,7 @@ func _sync_atlas() -> void:
 			atlas_revisions.clear()
 			atlas_pixel_sizes.clear()
 			atlas_oversized.clear()
+			atlas_scratch_image = null
 			atlas_texture = null
 			atlas_len = generation
 			atlas_pixel_size = Vector2i.ZERO
@@ -6956,12 +6992,36 @@ func _sync_atlas() -> void:
 				atlas_pixel_sizes[page] = Vector2i.ZERO
 				atlas_oversized[page] = false
 				continue
-			var bytes: PackedByteArray = wolf.atlas_page_pixels(page)
-			var expected: int = size.x * size.y * 4
+			var is_oversized := (
+				bool(wolf.atlas_page_is_oversized(page))
+				if wolf.has_method("atlas_page_is_oversized")
+				else false
+			)
+			# Non-oversized pages upload a fixed texture tier so growing content
+			# updates the resident GPU texture instead of recreating it per step.
+			var texture_size := size
+			if not is_oversized:
+				texture_size = Vector2i(
+					ATLAS_TEXTURE_WIDTH,
+					ATLAS_TEXTURE_TIER_ROWS
+					if size.y <= ATLAS_TEXTURE_TIER_ROWS
+					else ATLAS_TEXTURE_WIDTH
+				)
+			var copy_started := Time.get_ticks_usec() if log_perf else 0
+			var bytes: PackedByteArray
+			if texture_size == size or not wolf.has_method("atlas_page_pixels_sized"):
+				texture_size = size
+				bytes = wolf.atlas_page_pixels(page)
+			else:
+				bytes = wolf.atlas_page_pixels_sized(page, texture_size.x, texture_size.y)
+			if log_perf:
+				perf_spike_sync_copy_us += Time.get_ticks_usec() - copy_started
+				perf_spike_sync_copy_bytes += bytes.size()
+			var expected: int = texture_size.x * texture_size.y * 4
 			if bytes.size() != expected:
 				push_error(
 					"atlas page %d byte count %d does not match %dx%d RGBA (%d)"
-					% [page, bytes.size(), size.x, size.y, expected]
+					% [page, bytes.size(), texture_size.x, texture_size.y, expected]
 				)
 				atlas_textures[page] = null
 				atlas_revisions[page] = -1
@@ -6969,19 +7029,35 @@ func _sync_atlas() -> void:
 				atlas_oversized[page] = false
 				_atlas_sync_changed = true
 				continue
-			var is_oversized := (
-				bool(wolf.atlas_page_is_oversized(page))
-				if wolf.has_method("atlas_page_is_oversized")
-				else false
+			var spike_upload_started := Time.get_ticks_usec() if log_perf else 0
+			var image: Image = atlas_scratch_image
+			if image == null or image.get_size() != texture_size:
+				image = Image.create_from_data(
+					texture_size.x, texture_size.y, false, Image.FORMAT_RGBA8, bytes
+				)
+				atlas_scratch_image = image
+			else:
+				image.set_data(texture_size.x, texture_size.y, false, Image.FORMAT_RGBA8, bytes)
+			var had_texture := atlas_textures[page] != null
+			var rebuild := (
+				not had_texture
+				or atlas_pixel_sizes[page] != texture_size
+				or is_oversized
+				or atlas_oversized[page]
 			)
-			var image := Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
+			if rebuild and had_texture and atlas_pixel_sizes[page] != texture_size and log_perf:
+				perf_spike_page_resizes += 1
 			# Oversized pages are immutable once created and must never receive update().
-			if atlas_textures[page] == null or atlas_pixel_sizes[page] != size or is_oversized or atlas_oversized[page]:
+			if rebuild:
 				atlas_textures[page] = ImageTexture.create_from_image(image)
-				atlas_pixel_sizes[page] = size
+				atlas_pixel_sizes[page] = texture_size
+				if log_perf:
+					perf_spike_upload_rebuilds += 1
 			else:
 				# Reuse the GPU texture to avoid a full allocation per page revision.
 				atlas_textures[page].update(image)
+			if log_perf:
+				perf_spike_sync_upload_us += Time.get_ticks_usec() - spike_upload_started
 			atlas_oversized[page] = is_oversized
 			atlas_revisions[page] = rev
 			if wolf.has_method("ack_atlas_page_uploaded"):
@@ -6997,9 +7073,6 @@ func _sync_atlas() -> void:
 		atlas_len = generation
 		return
 
-	var generation: int = wolf.atlas_len()
-	if generation == atlas_len and atlas_texture != null:
-		return
 	var upload_started := Time.get_ticks_usec()
 	atlas_len = generation
 	var size: Vector2i = wolf.atlas_size()
@@ -7010,6 +7083,7 @@ func _sync_atlas() -> void:
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
 		atlas_oversized.clear()
+		atlas_scratch_image = null
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -7026,6 +7100,7 @@ func _sync_atlas() -> void:
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
 		atlas_oversized.clear()
+		atlas_scratch_image = null
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -7045,6 +7120,7 @@ func _sync_atlas() -> void:
 	atlas_pixel_sizes.append(size)
 	atlas_oversized.clear()
 	atlas_oversized.append(false)
+	atlas_scratch_image = image
 	_atlas_sync_changed = true
 	perf_sync_uploads += 1
 	perf_sync_bytes += bytes.size()
@@ -7084,6 +7160,22 @@ func _print_perf_window() -> void:
 		" atlas_upload_bytes=", perf_sync_bytes,
 		" asset_cache_bytes=", asset_cache_bytes,
 		" audio_cache_bytes=", audio_cache_total_bytes,
+	)
+
+
+## Per-frame breakdown emitted only when a frame misses the 16 ms budget with
+## `--log-perf`; the default path never measures or prints these fields.
+func _print_perf_spike(source: String, frame_us: int) -> void:
+	print(
+		"perf-spike: src=", source,
+		" frame_us=", frame_us,
+		" wolf_us=", perf_last_wolf_us,
+		" sync_copy_us=", perf_spike_sync_copy_us,
+		" sync_copy_bytes=", perf_spike_sync_copy_bytes,
+		" sync_upload_us=", perf_spike_sync_upload_us,
+		" upload_rebuilds=", perf_spike_upload_rebuilds,
+		" page_resizes=", perf_spike_page_resizes,
+		" draw_us=", perf_last_draw_us,
 	)
 
 

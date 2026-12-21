@@ -386,6 +386,28 @@ impl WolfGame {
         self.scratch_text_entries.clear();
     }
 
+    fn copy_atlas_pixels(&mut self, index: usize, target: [u32; 2]) -> PackedByteArray {
+        let [width, height] = target;
+        if width == 0 || height == 0 {
+            return PackedByteArray::new();
+        }
+        let Some(needed) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return PackedByteArray::new();
+        };
+        self.atlas_scratch.resize(needed);
+        if !self
+            .atlas
+            .copy_page_content_pixels(index, target, self.atlas_scratch.as_mut_slice())
+        {
+            self.atlas_scratch.resize(0);
+            return PackedByteArray::new();
+        }
+        self.atlas_scratch.clone()
+    }
+
     fn invalidate_save_summary_cache(&mut self) {
         if let Some(game) = self.game.as_mut() {
             game.invalidate_save_summaries();
@@ -1431,26 +1453,24 @@ impl WolfGame {
         let Ok(index) = usize::try_from(page) else {
             return PackedByteArray::new();
         };
-        let [width, height] = self.atlas.page_content_size(index);
-        if width == 0 || height == 0 {
-            return PackedByteArray::new();
-        }
-        let Some(needed) = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        let target = self.atlas.page_content_size(index);
+        self.copy_atlas_pixels(index, target)
+    }
+
+    /// Top-left `width` x `height` RGBA8 pixels of one atlas page.
+    ///
+    /// Front-ends that keep a fixed-size texture tier request the whole tier so
+    /// `ImageTexture.update` keeps its dimensions while packed content grows.
+    #[func]
+    fn atlas_page_pixels_sized(&mut self, page: i64, width: i64, height: i64) -> PackedByteArray {
+        let (Ok(index), Ok(width), Ok(height)) = (
+            usize::try_from(page),
+            u32::try_from(width),
+            u32::try_from(height),
+        ) else {
             return PackedByteArray::new();
         };
-        self.atlas_scratch.resize(needed);
-        if !self.atlas.copy_page_content_pixels(
-            index,
-            [width, height],
-            self.atlas_scratch.as_mut_slice(),
-        ) {
-            self.atlas_scratch.resize(0);
-            return PackedByteArray::new();
-        }
-        self.atlas_scratch.clone()
+        self.copy_atlas_pixels(index, [width, height])
     }
 
     /// True when `page` is a dedicated oversized atlas page rather than a shared shelf page.

@@ -261,7 +261,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-20）
+### 11.1 当前状态（2026-12-21）
+
+* **2026-12-21 图集延迟 / 1% Low 离线优化（未发版，性能目标待实测）**：
+  `_sync_atlas()` 以 total revision 做 `O(1)` 稳态早退；普通图集页固定为 `1024×512` / `1024×1024` 两档纹理，同档内容更新不再重建 GPU 纹理，单页跨 512 行只 resize 一次，全部页面共享一个临时 `Image`；`IDLE_RECLAIM_AFTER_FRAMES` 提至 900 帧，场景切换主动回收不变。`--log-perf` 新增超 16 ms 的 `perf-spike`，拆出 wolf、copy、upload、rebuild/resize 与 draw 耗时。
+  离线门禁：fmt/clippy、空数据根 `cargo test -q --workspace`、27 套 Godot 无头冒烟、`wolf-cli verify` PASS 64 / 1 SKIP、`release_audit` leaks=0、`tools` 49/49、`tools/package` 68/68 全绿。120 帧无头探针为 `atlas_pages=4 / sync_uploads=4 / sync_MiB=10.5 / atlas_revision_changes=1`；固定档使累计上传字节高于旧 7.0 MiB，是否仍满足 S3b Peak `+5 MB` 门必须实机确认。**`needs-runtime`**：S3b 夜间 UI `≤50 ms`、S3a/S3b 1% Low `≥57.5–58.5 FPS`、P99 `≤17.2 ms`、峰值内存回退与视觉无闪烁；Android 真机、`Lolita.ttf` 子集安装及 LWSMF/Steam 基准仍未执行。清理后仓库 **1.7G**（`work` 1.6G / `work/Data` 184M / `work/out` 1.4G / `target` 24M）。
 
 * **2026-12-20 图集内存回收、Android 中文字体回退与 Lolita.ttf 子集（未发版）**：
   `Assets` 差分底座引用计数/`load_for_atlas()`/`evict_non_base()`、`PagedAtlas` 12 活跃页阈值与 300 帧空闲回收、空槽复用及 `scene_epoch` 读档/切图回收已落地；桌面资产缓存曾试降 24 MiB，但 S3b 退化到 3.47 FPS，已恢复 **64 MiB**（S3b 60.00 FPS，perf 实证工作集 `asset_cache_bytes=57.1 MiB`、13 页）。Android 优先使用数据目录 `Lolita.ttf`（粗体共享 `FontFile` + `embolden=0.22`，保留系统 fallback），iOS/Windows CJK 校验同步加强。字体子集 11,949,844→772,332 B（2,248 字符、2,254 glyphs，约 -93.5%），原字体备份在 `work/out/font_subset_backup/`。

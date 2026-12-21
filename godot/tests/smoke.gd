@@ -17,6 +17,61 @@ class _FrozenSnapshotProbe extends "res://scripts/GameView.gd":
 		frozen_texture = ImageTexture.create_from_image(image)
 
 
+class _AtlasSyncMockWolf:
+	var calls_atlas_len := 0
+	var calls_page_count := 0
+	var calls_page_revision := 0
+	var sized_requests: Array[Vector2i] = []
+	var ack_calls := 0
+	var generation := 1
+	var revision := 1
+	var content_size := Vector2i(256, 256)
+	var oversized := false
+	var fill_byte := 0x11
+
+	func atlas_len() -> int:
+		calls_atlas_len += 1
+		return generation
+
+	func atlas_page_count() -> int:
+		calls_page_count += 1
+		return 1
+
+	func atlas_page_revision(_page: int) -> int:
+		calls_page_revision += 1
+		return revision
+
+	func atlas_page_size(_page: int) -> Vector2i:
+		return content_size
+
+	func atlas_page_is_oversized(_page: int) -> bool:
+		return oversized
+
+	func atlas_page_pixels(_page: int) -> PackedByteArray:
+		var out := PackedByteArray()
+		out.resize(content_size.x * content_size.y * 4)
+		out.fill(fill_byte)
+		return out
+
+	func atlas_page_pixels_sized(_page: int, width: int, height: int) -> PackedByteArray:
+		sized_requests.append(Vector2i(width, height))
+		var out := PackedByteArray()
+		out.resize(width * height * 4)
+		out.fill(fill_byte)
+		return out
+
+	func ack_atlas_page_uploaded(_page: int, _revision: int) -> bool:
+		ack_calls += 1
+		return true
+
+	func reset_calls() -> void:
+		calls_atlas_len = 0
+		calls_page_count = 0
+		calls_page_revision = 0
+		sized_requests.clear()
+		ack_calls = 0
+
+
 func _init() -> void:
 	if _check_sensor_landscape() != 0:
 		quit(1)
@@ -28,6 +83,9 @@ func _init() -> void:
 		quit(1)
 		return
 	if _check_transition_snapshot_once() != 0:
+		quit(1)
+		return
+	if _check_atlas_sync_tiers() != 0:
 		quit(1)
 		return
 
@@ -218,5 +276,82 @@ func _check_transition_snapshot_once() -> int:
 		return 1
 
 	print("smoke: transition_freeze_captures=", view.capture_count)
+	view.free()
+	return 0
+
+
+func _check_atlas_sync_tiers() -> int:
+	var view := _FrozenSnapshotProbe.new()
+	var wolf := _AtlasSyncMockWolf.new()
+	view.set("wolf", wolf)
+	view.set("log_perf", true)
+
+	view.call("_sync_atlas")
+	if (
+		view.atlas_textures.size() != 1
+		or view.atlas_textures[0] == null
+		or view.atlas_pixel_sizes[0] != Vector2i(1024, 512)
+	):
+		push_error("smoke: 256x256 content must allocate the 1024x512 texture tier")
+		view.free()
+		return 1
+	if wolf.sized_requests != [Vector2i(1024, 512)]:
+		push_error("smoke: fixed tier upload must request sized pixels: %s" % [wolf.sized_requests])
+		view.free()
+		return 1
+	if int(view.get("perf_spike_sync_copy_bytes")) != 1024 * 512 * 4:
+		push_error("smoke: spike copy byte counter must match the uploaded tier")
+		view.free()
+		return 1
+	if int(view.get("perf_spike_upload_rebuilds")) != 1:
+		push_error("smoke: first atlas upload must record one texture build")
+		view.free()
+		return 1
+	var first_tex: ImageTexture = view.atlas_textures[0]
+	var first_image: Image = view.atlas_scratch_image
+
+	wolf.content_size = Vector2i(1024, 512)
+	wolf.revision += 1
+	wolf.generation += 1
+	wolf.reset_calls()
+	view.call("_sync_atlas")
+	if view.atlas_textures[0] != first_tex or view.atlas_scratch_image != first_image:
+		push_error("smoke: same-tier content growth must reuse the texture and shared Image buffer")
+		view.free()
+		return 1
+	if int(view.get("perf_spike_upload_rebuilds")) != 0 or int(view.get("perf_spike_page_resizes")) != 0:
+		push_error("smoke: same-tier growth must not rebuild or resize the GPU texture")
+		view.free()
+		return 1
+
+	wolf.content_size = Vector2i(1024, 768)
+	wolf.revision += 1
+	wolf.generation += 1
+	wolf.sized_requests.clear()
+	view.call("_sync_atlas")
+	if (
+		view.atlas_textures[0] == first_tex
+		or view.atlas_pixel_sizes[0] != Vector2i(1024, 1024)
+		or wolf.sized_requests != [Vector2i(1024, 1024)]
+	):
+		push_error("smoke: content past 512 rows must resize once to the 1024x1024 tier")
+		view.free()
+		return 1
+	if int(view.get("perf_spike_page_resizes")) != 1 or int(view.get("perf_spike_upload_rebuilds")) != 1:
+		push_error("smoke: tier resize must report one page resize and one rebuild")
+		view.free()
+		return 1
+
+	wolf.reset_calls()
+	view.call("_sync_atlas")
+	if wolf.calls_atlas_len != 1 or wolf.calls_page_count != 0 or wolf.calls_page_revision != 0:
+		push_error(
+			"smoke: unchanged atlas must early-out after one atlas_len() call (len=%d count=%d rev=%d)"
+			% [wolf.calls_atlas_len, wolf.calls_page_count, wolf.calls_page_revision]
+		)
+		view.free()
+		return 1
+
+	print("smoke: atlas_sync_tiers=ok")
 	view.free()
 	return 0
