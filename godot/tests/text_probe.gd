@@ -311,8 +311,10 @@ func _run_bundled_font_check() -> bool:
 		return true
 	var view = game_view.new()
 	view.data_root = data_dir
+	view.android_data_src = "test"
 	var regular: Font = view._load_android_bundled_cjk_font(false)
 	var bold: Font = view._load_android_bundled_cjk_font(true)
+	var bold_again: Font = view._load_android_bundled_cjk_font(true)
 	var ok := true
 	if not game_view._font_supports_cjk(regular) or not game_view._font_supports_cjk(bold):
 		push_error("check: bundled Lolita.ttf must pass the CJK gate in both weights")
@@ -326,9 +328,83 @@ func _run_bundled_font_check() -> bool:
 	elif (bold as FontVariation).base_font != regular:
 		push_error("check: bundled bold and regular must share one FontFile")
 		ok = false
+	if bold_again != bold:
+		push_error("check: bundled bold FontVariation must be cached")
+		ok = false
 	if regular == null or regular.fallbacks.is_empty():
 		push_error("check: bundled regular face must keep a system fallback")
 		ok = false
+	var regular_fallbacks := regular.fallbacks.size() if regular != null else 0
+	var bold_fallbacks := bold.fallbacks.size() if bold != null else 0
+	view.set("_android_cjk_base_font", regular_font)
+	view.ensure_android_cjk_fallback_for_text("ASCII only")
+	if (
+		bool(view.get("_android_cjk_fallback_attempted"))
+		or (regular != null and regular.fallbacks.size() != regular_fallbacks)
+		or (bold != null and bold.fallbacks.size() != bold_fallbacks)
+	):
+		push_error("check: ordinary Android text must not load the full CJK fallback")
+		ok = false
+
+	var lazy_source := FontFile.new()
+	var lazy_source_ok := lazy_source.load_dynamic_font(
+		data_dir.path_join("Lolita.ttf")
+	) == OK
+	var lazy_bold := FontVariation.new()
+	lazy_bold.base_font = lazy_source
+	lazy_bold.variation_embolden = float(game_view.ANDROID_BUNDLED_EMBOLDEN)
+	view.set("_android_bundled_font", lazy_source)
+	view.set("_android_bundled_bold_font", lazy_bold)
+	if not lazy_source_ok:
+		push_error("check: cannot reload Lolita.ttf for lazy fallback regression")
+		ok = false
+
+	var rare_code := -1
+	for candidate in [0x9F98, 0x9F49, 0x7228, 0x9EA4, 0x3400, 0x20000]:
+		if (
+			lazy_source_ok
+			and not lazy_source.has_char(candidate)
+			and regular_font.has_char(candidate)
+		):
+			rare_code = candidate
+			break
+	if rare_code < 0:
+		push_error("check: no bundled-font gap found for lazy fallback regression")
+		ok = false
+	else:
+		var rare_text := String.chr(rare_code)
+		view.ensure_android_cjk_fallback_for_text(rare_text)
+		var lazy_regular: Font = view.get("_android_cjk_fallback_regular")
+		var lazy_bold_fallback: Font = view.get("_android_cjk_fallback_bold")
+		var mounted_regular := lazy_source.fallbacks.size() == 1
+		var mounted_bold := lazy_bold.fallbacks.size() == 1
+		if not bool(view.get("_android_cjk_fallback_attempted")):
+			push_error("check: missing bundled glyph must arm the one-shot lazy fallback")
+			ok = false
+		if (
+			lazy_regular == null
+			or lazy_bold_fallback == null
+			or not mounted_regular
+			or not mounted_bold
+			or lazy_source.fallbacks[0] != lazy_regular
+			or lazy_bold.fallbacks[0] != lazy_bold_fallback
+		):
+			push_error("check: lazy CJK fallback must lead both regular and bold chains")
+			ok = false
+		if not lazy_source.has_char(rare_code) or not lazy_bold.has_char(rare_code):
+			push_error("check: lazy fallback must resolve the missing glyph in both weights")
+			ok = false
+		if (
+			not game_view._font_supports_cjk(lazy_source)
+			or not game_view._font_supports_cjk(lazy_bold)
+		):
+			push_error("check: fallback-mounted bundled fonts must pass the CJK gate")
+			ok = false
+		var mounted_regular_count := lazy_source.fallbacks.size()
+		view.ensure_android_cjk_fallback_for_text(rare_text)
+		if lazy_source.fallbacks.size() != mounted_regular_count:
+			push_error("check: lazy CJK fallback must load at most once")
+			ok = false
 	view.free()
 	print(
 		"check: bundled Lolita.ttf ",

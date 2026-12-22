@@ -470,16 +470,26 @@ class GitHubClient:
         handler = _CaptureRedirectHandler()
         opener = urllib.request.build_opener(handler)
         request = urllib.request.Request(url, headers=self._headers(), method="GET")
+
+        def require_https(resolved: str) -> str:
+            scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+            if scheme != "https":
+                raise IosActionsError(
+                    f"artifact 重定向必须使用 https://，实际为 {resolved!r}"
+                )
+            return resolved
+
         try:
             with opener.open(request, timeout=timeout) as response:
-                return handler.redirect_url or response.geturl() or url
+                resolved = handler.redirect_url or response.geturl() or url
+                return require_https(resolved)
         except urllib.error.HTTPError as exc:
             location = handler.redirect_url or (
                 exc.headers.get("Location") if exc.headers else None
             )
             if exc.code in (301, 302, 303, 307, 308) and location:
                 exc.close()
-                return urllib.parse.urljoin(url, location)
+                return require_https(urllib.parse.urljoin(url, location))
             message = exc.read().decode("utf-8", "replace")[:300]
             exc.close()
             raise ApiError(

@@ -140,6 +140,7 @@ func _init() -> void:
 	_check_hidden_sprite_filter()
 	_check_overlay_close_zero_bleed_and_modal_click()
 	_check_safe_insets_and_toast()
+	_check_backlog_scroll_touch_routing()
 	_check_overlay_reset_input()
 	print("frontend_ui: failures=", _failures)
 	quit(0 if _failures == 0 else 1)
@@ -154,10 +155,10 @@ func _check_quick_dock() -> void:
 		dock.call("handle_event", _touch(plain_touch, true), plain_touch) == "",
 		"touch outside the dock falls through"
 	)
-	var tab := Vector2(986.0, 26.0)
+	var tab: Vector2 = (dock.call("_tab_rect") as Rect2).get_center()
 	_expect(dock.call("handle_event", _mouse(tab), tab) == "consume", "dock tab expands")
 	_expect(bool(dock.call("is_expanded")), "dock is expanded after the tab click")
-	var history := Vector2(660.0, 30.0)
+	var history: Vector2 = (dock.call("_button_rect", 0) as Rect2).get_center()
 	_expect(dock.call("handle_event", _mouse(history), history) == "history", "history button")
 	dock.call("set_modes", true, true)
 	dock.call("tick", 0.2)
@@ -799,18 +800,78 @@ func _check_safe_insets_and_toast() -> void:
 	var dock_tab_rect: Rect2 = dock.call("_tab_rect")
 	var dock_exp_rect: Rect2 = dock.call("_expanded_rect")
 	var skip_badge_rect := Rect2(
-		Vector2(1024.0 - 32.0 - 52.0 - 8.0 - 96.0, 24.0 + 2.0),
+		Vector2(1024.0 - 32.0 - 52.0 - 8.0 - 96.0, 112.0 + 2.0),
 		Vector2(96.0, 28.0)
 	)
-	_expect(absf(toast_rect.position.y - 72.0) < 0.01, "mobile toast y moves to _safe_top + 48.0")
+	var top_hud := Rect2(0.0, 0.0, 1024.0, 36.0)
+	var day_counter := Rect2(940.0, 50.0, 60.0, 54.0)
+	_expect(absf(toast_rect.position.y - 160.0) < 0.01, "mobile toast y sits below the 112 px dock floor")
+	_expect(absf(skip_badge_rect.position.y - 114.0) < 0.01, "skip badge y follows the 112 px dock floor")
 	_expect(not toast_rect.intersects(dock_tab_rect), "mobile toast does not overlap collapsed QuickDock tab")
 	_expect(not toast_rect.intersects(dock_exp_rect), "mobile toast does not overlap expanded QuickDock strip")
 	_expect(not toast_rect.intersects(skip_badge_rect), "mobile toast does not overlap TouchFeedback skip badge")
+	_expect(not toast_rect.intersects(top_hud), "mobile toast clears top HUD")
+	_expect(not toast_rect.intersects(day_counter), "mobile toast clears day counter")
+	_expect(not dock_tab_rect.intersects(top_hud), "collapsed QuickDock clears top HUD")
+	_expect(not dock_tab_rect.intersects(day_counter), "collapsed QuickDock clears day counter")
+	_expect(not dock_exp_rect.intersects(top_hud), "expanded QuickDock clears top HUD")
+	_expect(not dock_exp_rect.intersects(day_counter), "expanded QuickDock clears day counter")
 	dock.free()
 	var modal_canvas = view.get("_modal_canvas_layer")
 	if modal_canvas != null:
 		modal_canvas.free()
 	view.free()
+
+
+func _check_backlog_scroll_touch_routing() -> void:
+	var backlog = BacklogOverlayScript.new()
+	backlog.call("setup", null, null)
+	backlog.call("open", ["line 1"])
+	backlog.set("_content_height", 2000.0)
+	backlog.set("_scroll", 1000.0)
+	backlog.set("_scroll_target", 1000.0)
+
+	var primary_start := Vector2(420.0, 280.0)
+	var secondary_start := Vector2(580.0, 280.0)
+	backlog.call("handle_event", _touch(primary_start, true, 0), primary_start)
+	backlog.call("handle_event", _touch(secondary_start, true, 1), secondary_start)
+	_expect(int(backlog.get("_scroll_touch_index")) == 0, "Backlog keeps the first touch as scroll owner")
+
+	backlog.call("handle_event", _drag(Vector2(580.0, 160.0), 1), Vector2(580.0, 160.0))
+	_expect(
+		absf(float(backlog.get("_scroll")) - 1000.0) < 0.01,
+		"Backlog ignores secondary-finger drag displacement"
+	)
+	backlog.call("handle_event", _drag(Vector2(420.0, 260.0), 0), Vector2(420.0, 260.0))
+	_expect(
+		absf(float(backlog.get("_scroll")) - 1020.0) < 0.01,
+		"Backlog scrolls only from the primary touch"
+	)
+	_expect(
+		int(backlog.get("_scroll_touch_index")) == 0,
+		"Backlog secondary drag does not replace the primary touch"
+	)
+	backlog.set("_touch_last_usec", Time.get_ticks_usec() - 200_000)
+	backlog.call("handle_event", _touch(Vector2(420.0, 260.0), false, 0), Vector2(420.0, 260.0))
+	_expect(
+		float(backlog.get("_velocity")) == 0.0,
+		"Backlog clears stale touch inertia after a long pause before release"
+	)
+	backlog.call("handle_event", _touch(Vector2(580.0, 160.0), false, 1), Vector2(580.0, 160.0))
+
+	backlog.call("reset_input")
+	backlog.set("_dragging", true)
+	backlog.set("_velocity", 900.0)
+	backlog.set("_drag_last_usec", Time.get_ticks_usec() - 200_000)
+	var mouse_release := InputEventMouseButton.new()
+	mouse_release.button_index = MOUSE_BUTTON_LEFT
+	mouse_release.pressed = false
+	var release_at := Vector2(420.0, 260.0)
+	backlog.call("handle_event", mouse_release, release_at)
+	_expect(float(backlog.get("_velocity")) == 0.0, "Backlog clears stale mouse inertia after a long pause")
+	_expect(not bool(backlog.get("_dragging")), "Backlog ends mouse drag on release")
+	_expect(int(backlog.get("_scroll_touch_index")) == -1, "Backlog reset clears the scroll touch owner")
+	backlog.free()
 
 
 func _check_overlay_reset_input() -> void:
@@ -868,6 +929,13 @@ func _touch(at: Vector2, pressed: bool, index := 0) -> InputEventScreenTouch:
 	var event := InputEventScreenTouch.new()
 	event.index = index
 	event.pressed = pressed
+	event.position = at
+	return event
+
+
+func _drag(at: Vector2, index := 0) -> InputEventScreenDrag:
+	var event := InputEventScreenDrag.new()
+	event.index = index
 	event.position = at
 	return event
 

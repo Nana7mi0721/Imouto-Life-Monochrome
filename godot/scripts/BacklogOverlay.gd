@@ -72,6 +72,7 @@ var _hover_close := false
 var _bottom_notches := 0
 var _touch_points: Dictionary = {}
 var _touch_starts: Dictionary = {}
+var _scroll_touch_index := -1
 var _touch_max_fingers := 0
 var _touch_max_move := 0.0
 var _touch_last_usec := 0
@@ -155,6 +156,7 @@ func reset_input() -> void:
 	_bottom_notches = 0
 	_touch_points.clear()
 	_touch_starts.clear()
+	_scroll_touch_index = -1
 	_touch_max_fingers = 0
 	_touch_max_move = 0.0
 	_touch_last_usec = 0
@@ -316,6 +318,8 @@ func _handle_mouse_button(event: InputEventMouseButton, local: Vector2) -> void:
 			_velocity = 0.0
 		return
 	if _dragging:
+		if Time.get_ticks_usec() - _drag_last_usec > 100_000:
+			_velocity = 0.0
 		_dragging = false
 		_drag_last_usec = 0
 
@@ -345,12 +349,13 @@ func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
 	var index := event.index
 	if event.pressed:
 		if _touch_points.is_empty():
+			_scroll_touch_index = index
 			_touch_max_fingers = 0
 			_touch_max_move = 0.0
+			_touch_last_usec = Time.get_ticks_usec()
 		_touch_points[index] = local
 		_touch_starts[index] = local
 		_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
-		_touch_last_usec = Time.get_ticks_usec()
 		return
 	if not _touch_points.has(index):
 		return
@@ -358,6 +363,10 @@ func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	_touch_points.erase(index)
 	_touch_starts.erase(index)
+	if index == _scroll_touch_index:
+		if Time.get_ticks_usec() - _touch_last_usec > 100_000:
+			_velocity = 0.0
+		_scroll_touch_index = -1
 	if not _touch_points.is_empty():
 		return
 	var max_fingers := _touch_max_fingers
@@ -382,6 +391,8 @@ func _handle_drag(event: InputEventScreenDrag, local: Vector2) -> void:
 	_touch_points[index] = local
 	var start: Vector2 = _touch_starts.get(index, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
+	if index != _scroll_touch_index:
+		return
 	var now := Time.get_ticks_usec()
 	var elapsed := maxf(0.001, float(now - _touch_last_usec) / 1_000_000.0)
 	_touch_last_usec = now

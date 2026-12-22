@@ -829,6 +829,15 @@ struct TextQuadCache {
     misses: u64,
 }
 
+impl TextQuadCache {
+    /// Drops every cached layout and resets the hit/miss counters.
+    fn clear(&mut self) {
+        self.pictures.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
 /// A snapshot of the text layout cache, for tests and diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextCacheStats {
@@ -3025,14 +3034,14 @@ impl Game {
         self.previous_title_cursor = None;
         self.playtime_frames = 0;
         self.last_action_event = None;
+        self.text_cache.borrow_mut().clear();
+        self.side_panel_retract_frames = 0;
+        self.side_panel_retract_armed = false;
+        self.ce258_running = false;
+        self.auto_saved_frames = 0;
 
         self.current_bgm = None;
-        #[cfg(feature = "audio")]
-        if let Some(a) = self.audio.as_mut() {
-            a.stop_bgm(0);
-            a.stop_bgs(0);
-        }
-        self.pending_sounds.push(SoundCmd {
+        self.dispatch_sound_command(SoundCmd {
             channel: SoundChannel::Bgm,
             action: SoundAction::Stop,
             file: String::new(),
@@ -3040,8 +3049,16 @@ impl Game {
             frames: 0,
             pitch: 100,
         });
-        self.pending_sounds.push(SoundCmd {
+        self.dispatch_sound_command(SoundCmd {
             channel: SoundChannel::Bgs,
+            action: SoundAction::Stop,
+            file: String::new(),
+            volume: 0,
+            frames: 0,
+            pitch: 100,
+        });
+        self.dispatch_sound_command(SoundCmd {
+            channel: SoundChannel::Se,
             action: SoundAction::Stop,
             file: String::new(),
             volume: 0,
@@ -5524,6 +5541,22 @@ impl Game {
         }
         self.sounds.append(&mut self.pending_sounds);
         self.stats.sounds += count as u64;
+    }
+
+    /// Sends one sound command to the path that owns playback in this host.
+    ///
+    /// The two hosts never share a consumer: the CLI enables the internal audio
+    /// engine and applies commands straight to the mixer, while the Godot extension
+    /// leaves the engine off and plays the `sounds` packet. Acting on the engine
+    /// *and* queueing the same command for the packet would run it twice on a host
+    /// that does both, so pick the one path this host consumes.
+    pub(crate) fn dispatch_sound_command(&mut self, cmd: SoundCmd) {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = self.audio.as_mut() {
+            audio.apply_sound_cmd(&cmd);
+            return;
+        }
+        self.pending_sounds.push(cmd);
     }
 
     /// The deep-night end arrow replaces the stats button.
@@ -9195,10 +9228,16 @@ mod tests {
             .push(crate::savegame::SaveRequest::Load(path));
         let before = game.stats.sounds;
         game.frame();
-        assert_eq!(game.stats.sounds - before, 1);
-        assert_eq!(game.sounds.len(), 1);
+        assert_eq!(game.stats.sounds - before, 2);
+        assert_eq!(game.sounds.len(), 2);
         assert_eq!(game.sounds[0].channel, SoundChannel::Bgm);
         assert_eq!(game.sounds[0].action, SoundAction::Play);
+        assert_eq!(
+            game.sounds[1].channel,
+            SoundChannel::Bgs,
+            "a load must also stop the previous scene's BGS"
+        );
+        assert_eq!(game.sounds[1].action, SoundAction::Stop);
         assert_eq!(
             game.current_bgm,
             Some(("BGM/none.mp3".to_owned(), 70)),
@@ -9218,12 +9257,116 @@ mod tests {
         let mut game = Game::new(&root).expect("game");
         game.auto_events.set_enabled(false);
         crate::savegame::apply(&mut game, &save);
-        assert_eq!(game.pending_sounds.len(), 1);
+        assert_eq!(game.pending_sounds.len(), 2);
+        assert_eq!(game.pending_sounds[0].channel, SoundChannel::Bgm);
         assert_eq!(game.pending_sounds[0].action, SoundAction::Stop);
+        assert_eq!(game.pending_sounds[1].channel, SoundChannel::Bgs);
+        assert_eq!(game.pending_sounds[1].action, SoundAction::Stop);
         game.flush_pending_sounds();
-        assert_eq!(game.sounds.len(), 1);
+        assert_eq!(game.sounds.len(), 2);
         assert_eq!(game.sounds[0].channel, SoundChannel::Bgm);
         assert_eq!(game.sounds[0].action, SoundAction::Stop);
+        assert_eq!(game.sounds[1].channel, SoundChannel::Bgs);
+        assert_eq!(game.sounds[1].action, SoundAction::Stop);
+    }
+
+    #[test]
+    fn loading_a_save_queues_one_bgm_play_and_a_bgs_stop() {
+        let (root, mut game) = synthetic_game("load-queue-bgm", Vec::new());
+        let save = crate::savegame::synthetic_save_with_bgm_for_tests("BGM/theme.ogg", 80);
+        crate::savegame::apply(&mut game, &save);
+
+        let bgm_plays = game
+            .pending_sounds
+            .iter()
+            .filter(|cmd| cmd.channel == SoundChannel::Bgm && cmd.action == SoundAction::Play)
+            .count();
+        assert_eq!(bgm_plays, 1, "the BGM Play must be queued exactly once");
+        assert!(
+            game.pending_sounds.iter().any(|cmd| {
+                cmd.channel == SoundChannel::Bgm
+                    && cmd.action == SoundAction::Play
+                    && cmd.file == "BGM/theme.ogg"
+                    && cmd.volume == 80
+            }),
+            "the restored track must carry the saved file and volume: {:?}",
+            game.pending_sounds
+        );
+        assert!(
+            game.pending_sounds
+                .iter()
+                .any(|cmd| { cmd.channel == SoundChannel::Bgs && cmd.action == SoundAction::Stop }),
+            "a load must stop the previous scene's BGS: {:?}",
+            game.pending_sounds
+        );
+        assert_eq!(game.pending_sounds.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "audio")]
+    fn write_test_wav(path: &std::path::Path, rate: u32, samples: &[i16]) {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create wav dir");
+        std::fs::write(path, &bytes).expect("write wav");
+    }
+
+    #[test]
+    #[cfg(feature = "audio")]
+    fn loading_a_save_stops_the_playing_bgs_on_the_internal_audio_engine() {
+        let (root, mut game) = synthetic_game("load-audio-bgs", Vec::new());
+        write_test_wav(
+            &root.join("BGS").join("ambient.wav"),
+            8_000,
+            &[26_214; 8_000],
+        );
+        write_test_wav(&root.join("BGM").join("theme.wav"), 8_000, &[10_000; 8_000]);
+
+        let mut engine = wolf_audio::Engine::null_with_overlays(&root, Vec::new());
+        engine
+            .play_bgs_with_fade("BGS/ambient.wav", true, 1.0, 0)
+            .expect("play bgs");
+        game.audio = Some(engine);
+        let before = game.audio.as_ref().expect("audio").render_offline(64);
+        assert!(
+            before.iter().any(|sample| sample.abs() > 0.5),
+            "the BGS must be audible before the load: {before:?}"
+        );
+
+        let save = crate::savegame::synthetic_save_with_bgm_for_tests("BGM/theme.wav", 80);
+        crate::savegame::apply(&mut game, &save);
+
+        assert!(
+            game.pending_sounds.is_empty(),
+            "the engine already consumed the commands; queuing them again would run the BGM twice: {:?}",
+            game.pending_sounds
+        );
+        let after = game.audio.as_ref().expect("audio").render_offline(256);
+        // The saved BGM plays at 80/100 * 10_000/32_767 ≈ 0.24; the stopped BGS was ~0.8.
+        assert!(
+            after.iter().any(|sample| sample.abs() > 0.2),
+            "the loaded save's BGM must be playing: {after:?}"
+        );
+        assert!(
+            after.iter().all(|sample| sample.abs() < 0.4),
+            "the previous scene's BGS must be stopped: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -10266,6 +10409,26 @@ mod tests {
             game.pending_mouse_age = 2;
             game.mouse_consumed_bits = key::OK;
             game.frame_mouse_blocked = true;
+            game.text_cache.borrow_mut().hits = 4;
+            game.text_cache.borrow_mut().misses = 2;
+            game.text_cache.borrow_mut().pictures.insert(
+                1,
+                CachedTextQuads {
+                    key: TextQuadKey {
+                        fingerprint: 1,
+                        x_bits: 0,
+                        y_bits: 0,
+                        anchor: 0,
+                        alpha_bits: 0,
+                        font_gen: 0,
+                    },
+                    quads: Vec::new(),
+                },
+            );
+            game.side_panel_retract_frames = 5;
+            game.side_panel_retract_armed = true;
+            game.ce258_running = true;
+            game.auto_saved_frames = 9;
         };
 
         seed_transient(&mut game);
@@ -10301,6 +10464,22 @@ mod tests {
         assert_eq!(game.pending_mouse_age, 0);
         assert_eq!(game.mouse_consumed_bits, 0);
         assert!(!game.frame_mouse_blocked);
+        assert_eq!(
+            game.text_cache_stats(),
+            TextCacheStats::default(),
+            "returning to title must drop the text layout cache and its counters"
+        );
+        assert_eq!(game.side_panel_retract_frames, 0);
+        assert!(!game.side_panel_retract_armed);
+        assert!(!game.ce258_running);
+        assert_eq!(game.auto_saved_frames, 0);
+        assert!(
+            game.pending_sounds
+                .iter()
+                .any(|cmd| { cmd.channel == SoundChannel::Se && cmd.action == SoundAction::Stop }),
+            "returning to title must stop active SE: {:?}",
+            game.pending_sounds
+        );
 
         // Also verify load_save clears all transient fields and bumps transcript_revision.
         let save_path = root.join("Save").join("SaveData01.sav");
@@ -10334,6 +10513,43 @@ mod tests {
         assert_eq!(game.mouse_consumed_bits, 0);
         assert!(!game.frame_mouse_blocked);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(feature = "audio")]
+    fn reset_to_title_stops_active_se_and_clears_state_on_the_internal_audio_engine() {
+        let (root, mut game) = synthetic_game("reset-audio-se", Vec::new());
+        write_test_wav(&root.join("SE").join("click.wav"), 8_000, &[26_214; 8_000]);
+        let mut engine = wolf_audio::Engine::null_with_overlays(&root, Vec::new());
+        engine
+            .play_se_with_volume("SE/click.wav", 1.0)
+            .expect("play se");
+        assert_eq!(engine.se_count(), 1);
+        game.audio = Some(engine);
+        game.text_cache.borrow_mut().hits = 3;
+        game.side_panel_retract_frames = 4;
+        game.side_panel_retract_armed = true;
+        game.ce258_running = true;
+        game.auto_saved_frames = 7;
+
+        game.reset_to_title();
+
+        assert_eq!(
+            game.audio.as_ref().expect("audio").se_count(),
+            0,
+            "returning to title must silence active SE"
+        );
+        assert!(
+            game.pending_sounds.is_empty(),
+            "the engine already consumed the stops; queuing them again would run them twice: {:?}",
+            game.pending_sounds
+        );
+        assert_eq!(game.text_cache_stats(), TextCacheStats::default());
+        assert_eq!(game.side_panel_retract_frames, 0);
+        assert!(!game.side_panel_retract_armed);
+        assert!(!game.ce258_running);
+        assert_eq!(game.auto_saved_frames, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

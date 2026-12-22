@@ -261,6 +261,15 @@ static void WolfReportError(uint64_t request_id, NSString *message) {
 	wolf_gdext_ios_picker_result(request_id, text ? text : "", 2);
 }
 
+static void WolfReportErrorAsync(uint64_t request_id, NSString *message) {
+	NSString *copy = [message copy];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (WolfRequestIsCurrent(request_id)) {
+			WolfReportError(request_id, copy);
+		}
+	});
+}
+
 static BOOL WolfCanPresentFromController(UIViewController *root) {
 	return root != nil
 		&& root.view.window != nil
@@ -407,39 +416,39 @@ extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
 extern "C" void wolf_ios_present_export_picker(const char *source_path,
 		const char *suggested_name,
 		uint64_t request_id) {
-	NSString *source = source_path ? [NSString stringWithUTF8String:source_path] : nil;
-	NSString *name = suggested_name ? [NSString stringWithUTF8String:suggested_name] : nil;
+	NSString *source = source_path
+			? [[NSString stringWithUTF8String:source_path] copy]
+			: nil;
+	NSString *name = suggested_name
+			? [[NSString stringWithUTF8String:suggested_name] copy]
+			: nil;
 	WolfNoteIssuedRequest(request_id);
 
-	dispatch_async(dispatch_get_main_queue(), ^{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		if (!WolfRequestIsCurrent(request_id)) {
 			return;
 		}
-		if (g_activePicker) {
-			WolfReportError(request_id, @"文件选择器已经在打开。");
-			return;
-		}
 		if (!source.length) {
-			WolfReportError(request_id, @"找不到待导出的存档备份。");
+			WolfReportErrorAsync(request_id, @"找不到待导出的存档备份。");
 			return;
 		}
 		// Open with O_NOFOLLOW and verify regular-file type and size via fstat
 		// so symlinks, special files, and oversized backups cannot be exported.
 		int sourceFd = open(source.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 		if (sourceFd < 0) {
-			WolfReportError(request_id, @"找不到待导出的存档备份。");
+			WolfReportErrorAsync(request_id, @"找不到待导出的存档备份。");
 			return;
 		}
 		struct stat sourceStat;
 		if (fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
 			close(sourceFd);
-			WolfReportError(request_id, @"待导出的路径不是普通文件。");
+			WolfReportErrorAsync(request_id, @"待导出的路径不是普通文件。");
 			return;
 		}
 		if (sourceStat.st_size < 0
 				|| (unsigned long long)sourceStat.st_size > kWolfMaxImportFileBytes) {
 			close(sourceFd);
-			WolfReportError(request_id, @"待导出的存档备份超过 64 MiB 上限。");
+			WolfReportErrorAsync(request_id, @"待导出的存档备份超过 64 MiB 上限。");
 			return;
 		}
 		NSString *fileName = name.lastPathComponent;
@@ -454,7 +463,9 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 				attributes:nil
 				error:&error]) {
 			close(sourceFd);
-			WolfReportError(request_id, error.localizedDescription ?: @"无法创建导出临时目录。");
+			WolfReportErrorAsync(
+					request_id,
+					error.localizedDescription ?: @"无法创建导出临时目录。");
 			return;
 		}
 		NSFileHandle *input = [[NSFileHandle alloc] initWithFileDescriptor:sourceFd
@@ -462,7 +473,7 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 		if (!input) {
 			close(sourceFd);
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-			WolfReportError(request_id, @"无法读取待导出的存档备份。");
+			WolfReportErrorAsync(request_id, @"无法读取待导出的存档备份。");
 			return;
 		}
 		NSString *destination = [tempDir stringByAppendingPathComponent:fileName];
@@ -473,39 +484,63 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 				@"待导出的存档备份超过 64 MiB 上限。",
 				&error)) {
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-			WolfReportError(request_id, error.localizedDescription ?: @"无法准备导出文件。");
+			WolfReportErrorAsync(
+					request_id,
+					error.localizedDescription ?: @"无法准备导出文件。");
 			return;
 		}
 
-		UIViewController *root = WolfRootViewController();
-		if (!WolfCanPresentFromController(root)) {
+		if (!WolfRequestIsCurrent(request_id)) {
 			[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-			WolfReportError(request_id, @"无法获取可呈现的 iOS 视图控制器。");
 			return;
 		}
 
-		WolfFilePickerDelegate *delegate = [WolfFilePickerDelegate new];
-		delegate.mode = WolfFilePickerModeExport;
-		delegate.requestId = request_id;
-		delegate.exportTempDir = tempDir;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (!WolfRequestIsCurrent(request_id)) {
+				[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+				return;
+			}
+			if (g_activePicker) {
+				[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+				WolfReportError(request_id, @"文件选择器已经在打开。");
+				return;
+			}
+			UIViewController *root = WolfRootViewController();
+			if (!WolfCanPresentFromController(root)) {
+				[[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+				WolfReportError(request_id, @"无法获取可呈现的 iOS 视图控制器。");
+				return;
+			}
 
-		UIDocumentPickerViewController *picker = nil;
+			WolfFilePickerDelegate *delegate = [WolfFilePickerDelegate new];
+			delegate.mode = WolfFilePickerModeExport;
+			delegate.requestId = request_id;
+			delegate.exportTempDir = tempDir;
+
+			NSURL *exportURL = [NSURL fileURLWithPath:destination];
+			UIDocumentPickerViewController *picker = nil;
+			if (@available(iOS 14.0, *)) {
+				picker = [[UIDocumentPickerViewController alloc]
+					initForExportingURLs:@[ exportURL ]];
+			} else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		picker = [[UIDocumentPickerViewController alloc]
-			initWithURL:[NSURL fileURLWithPath:destination]
-			inMode:UIDocumentPickerModeExportToService];
+				picker = [[UIDocumentPickerViewController alloc]
+					initWithURL:exportURL
+					inMode:UIDocumentPickerModeExportToService];
 #pragma clang diagnostic pop
-		picker.delegate = delegate;
-		picker.modalPresentationStyle = UIModalPresentationFormSheet;
-		picker.presentationController.delegate = delegate;
-		delegate.presentedPicker = picker;
-
-		g_activePicker = delegate;
-		[root presentViewController:picker animated:YES completion:^{
+			}
+			picker.delegate = delegate;
+			picker.modalPresentationStyle = UIModalPresentationFormSheet;
 			picker.presentationController.delegate = delegate;
-		}];
-		WolfSchedulePresentationWatchdog(delegate, root, picker);
+			delegate.presentedPicker = picker;
+
+			g_activePicker = delegate;
+			[root presentViewController:picker animated:YES completion:^{
+				picker.presentationController.delegate = delegate;
+			}];
+			WolfSchedulePresentationWatchdog(delegate, root, picker);
+		});
 	});
 }
 

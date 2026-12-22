@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from PIL import Image
@@ -208,6 +209,78 @@ class DeltaMediaTests(unittest.TestCase):
             )
             leftovers = sorted(path.name for path in root.iterdir() if path != report)
             self.assertEqual(leftovers, [])
+
+    def test_failed_stage_verification_preserves_dest_and_skips_report(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dest = root / "media-src"
+            dest.mkdir()
+            (dest / "old.txt").write_text("old", encoding="utf-8")
+            report = root / "report.json"
+
+            with mock.patch.object(
+                delta_media,
+                "verify_stage",
+                side_effect=SystemExit("validation failed"),
+            ):
+                with self.assertRaises(SystemExit):
+                    delta_media.publish_delta_stage(
+                        dest=dest,
+                        selected=["Picture/new.png"],
+                        bodies={"Picture/new.png": b"new"},
+                        sources={},
+                        canonical={},
+                        report_path=report,
+                        report={"schema": "wolf-lossless-media-v2"},
+                    )
+
+            self.assertEqual(
+                (dest / "old.txt").read_text(encoding="utf-8"),
+                "old",
+            )
+            self.assertFalse(report.exists())
+            self.assertEqual(
+                [path.name for path in root.iterdir() if "staging" in path.name],
+                [],
+            )
+
+    def test_verified_stage_replaces_dest_before_report_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dest = root / "media-src"
+            dest.mkdir()
+            (dest / "old.txt").write_text("old", encoding="utf-8")
+            report = root / "report.json"
+
+            with mock.patch.object(delta_media, "verify_stage") as verify:
+                delta_media.publish_delta_stage(
+                    dest=dest,
+                    selected=["Picture/new.png"],
+                    bodies={"Picture/new.png": b"new"},
+                    sources={},
+                    canonical={},
+                    report_path=report,
+                    report={"schema": "wolf-lossless-media-v2"},
+                )
+
+            verify.assert_called_once()
+            self.assertFalse((dest / "old.txt").exists())
+            self.assertEqual(
+                (dest / "Picture" / "new.png").read_bytes(),
+                b"new",
+            )
+            self.assertEqual(
+                json.loads(report.read_text(encoding="utf-8"))["schema"],
+                "wolf-lossless-media-v2",
+            )
+            self.assertEqual(
+                [
+                    path.name
+                    for path in root.iterdir()
+                    if ".staging-" in path.name or ".backup-" in path.name
+                ],
+                [],
+            )
 
 
 if __name__ == "__main__":

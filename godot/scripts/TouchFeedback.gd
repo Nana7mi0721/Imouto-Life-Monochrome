@@ -9,6 +9,7 @@ const WolfTextScript := preload("res://scripts/WolfText.gd")
 const RIPPLE_SLOTS := 3
 const RIPPLE_SECONDS := 0.16
 const SKIP_BADGE_SIZE := Vector2(96.0, 28.0)
+const SKIP_BADGE_TOP_MIN := 112.0
 const HIDE_HINT_SECONDS := 1.2
 
 const INK_PANEL_BG := Color(0.09, 0.09, 0.11, 0.90)
@@ -143,7 +144,7 @@ func _draw_skip_badge() -> void:
 	var badge := Rect2(
 		Vector2(
 			LOGICAL_SIZE.x - _safe_right - 52.0 - 8.0 - SKIP_BADGE_SIZE.x,
-			_safe_top + 2.0
+			maxf(_safe_top, SKIP_BADGE_TOP_MIN) + 2.0
 		),
 		SKIP_BADGE_SIZE
 	)

@@ -380,7 +380,7 @@ def run_release_audit_for_profiles(
         out_ipa = expected_ios_output_fn(opts)
         if out_ipa.is_file():
             audit_jobs.append(
-                (f"ios-inject ({fmt_rel(out_ipa)})", ["--dist", str(out_ipa), "--platform", "generic"])
+                (f"ios-inject ({fmt_rel(out_ipa)})", ["--dist", str(out_ipa), "--platform", "ios"])
             )
 
     if not audit_jobs:

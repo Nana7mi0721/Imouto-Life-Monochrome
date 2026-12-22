@@ -429,8 +429,9 @@ class _ModalLayer extends Node2D:
 
 	func toast_rect() -> Rect2:
 		if mobile_toast:
+			var dock_top := maxf(safe_top, QuickDockScript.DOCK_TOP_MIN)
 			return Rect2(
-				Vector2(LOGICAL_SIZE.x - safe_right - TOAST_RECT.size.x, safe_top + 48.0),
+				Vector2(LOGICAL_SIZE.x - safe_right - TOAST_RECT.size.x, dock_top + 48.0),
 				TOAST_RECT.size
 			)
 		return TOAST_RECT
@@ -603,6 +604,10 @@ var regular_font: Font
 var data_root := ""
 var _android_cjk_base_font: FontFile
 var _android_bundled_font: FontFile
+var _android_bundled_bold_font: FontVariation
+var _android_cjk_fallback_regular: Font
+var _android_cjk_fallback_bold: Font
+var _android_cjk_fallback_attempted := false
 var bgm_player: AudioStreamPlayer
 ## WOLF's BGS (background sound / ambience) is a second looping bus; rain or wind
 ## must not stop the music.
@@ -640,6 +645,8 @@ var _batch_pool: Array[_BlendBatch] = []
 ## repeated play request only adjusts volume.
 var bgm_file := ""
 var bgs_file := ""
+var _bgm_playing_file := ""
+var _bgs_playing_file := ""
 var _bgm_load_gen := 0
 var _bgs_load_gen := 0
 var _bgm_loading := false
@@ -656,6 +663,7 @@ var se_cursor := 0
 var frozen_texture: Texture2D
 var _freeze_viewport: SubViewport
 var _freeze_source: TextureRect
+var _frozen_capture_hidden_overlays: Array[CanvasItem] = []
 var save_return_texture: ImageTexture
 var diagnostics_printed := false
 ## One reusable native file picker for save import/export.  It is freed after
@@ -4622,13 +4630,11 @@ func _trim_memory_caches_for_background() -> void:
 	_bgm_load_gen += 1
 	if _bgm_loading:
 		_bgm_loading = false
-		if bgm_player == null or not bgm_player.playing:
-			bgm_file = ""
+		bgm_file = _bgm_playing_file
 	_bgs_load_gen += 1
 	if _bgs_loading:
 		_bgs_loading = false
-		if bgs_player == null or not bgs_player.playing:
-			bgs_file = ""
+		bgs_file = _bgs_playing_file
 	audio_cache.clear()
 	audio_cache_sizes.clear()
 	audio_cache_order.clear()
@@ -4673,23 +4679,16 @@ func _notification(what: int) -> void:
 		what == NOTIFICATION_OS_MEMORY_WARNING
 		or what == NOTIFICATION_APPLICATION_MEMORY_WARNING
 	):
+		var backgrounded := _app_audio_paused
 		_trim_memory_caches_for_background()
+		if not backgrounded:
+			_restore_render_caches_after_trim()
 	elif what == NOTIFICATION_APPLICATION_RESUMED:
 		if _modal_kind != "bg_resume" and not _pending_delete_bg_resume:
 			_delete_bg_resume_snapshot()
 		_update_safe_insets()
 		_resume_audio_after_background()
-		if wolf != null and atlas_texture == null and wolf.has_method("atlas_len"):
-			if wolf.has_method("prewarm_draw"):
-				wolf.prewarm_draw()
-			_sync_atlas()
-			if packet.has("sprite_count") and not packet.has("sprites") and wolf.has_method("sprite_floats"):
-				_flat_sprite_floats = wolf.sprite_floats()
-				_flat_sprite_ints = wolf.sprite_ints()
-				_flat_sprite_count = int(packet.get("sprite_count", 0))
-				# Keep _flat_sprite_rev = -1 so the next physics tick refreshes after wolf.frame().
-				_flat_sprite_rev = -1
-			_queue_canvas_redraw()
+		_restore_render_caches_after_trim()
 		_record_flight("resume", "app_resumed")
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_delete_bg_resume_snapshot()
@@ -4701,10 +4700,29 @@ func _notification(what: int) -> void:
 		_mark_flight_clean_exit("wm_close")
 
 
+func _restore_render_caches_after_trim() -> void:
+	if wolf == null or atlas_texture != null or not wolf.has_method("atlas_len"):
+		return
+	if wolf.has_method("prewarm_draw"):
+		wolf.prewarm_draw()
+	_sync_atlas()
+	if packet.has("sprite_count") and not packet.has("sprites") and wolf.has_method("sprite_floats"):
+		_flat_sprite_floats = wolf.sprite_floats()
+		_flat_sprite_ints = wolf.sprite_ints()
+		_flat_sprite_count = int(packet.get("sprite_count", 0))
+		# Keep _flat_sprite_rev = -1 so the next physics tick refreshes after wolf.frame().
+		_flat_sprite_rev = -1
+	_queue_canvas_redraw()
+
+
 func _exit_tree() -> void:
 	WolfTextScript.clear_cache()
 	_android_cjk_base_font = null
 	_android_bundled_font = null
+	_android_bundled_bold_font = null
+	_android_cjk_fallback_regular = null
+	_android_cjk_fallback_bold = null
+	_android_cjk_fallback_attempted = false
 	_release_freeze_viewport()
 	_exiting_tree = true
 	_bgm_load_gen += 1
@@ -6023,6 +6041,7 @@ func _append_overlay_batch(
 
 
 func _draw_text(item: Dictionary) -> void:
+	ensure_android_cjk_fallback_for_text(str(item.get("text", "")))
 	WolfTextScript.draw_text(self, item, bold_font, regular_font)
 
 
@@ -6188,13 +6207,11 @@ func _pause_audio_for_background() -> void:
 	_bgm_load_gen += 1
 	if _bgm_loading:
 		_bgm_loading = false
-		if bgm_player == null or not bgm_player.playing:
-			bgm_file = ""
+		bgm_file = _bgm_playing_file
 	_bgs_load_gen += 1
 	if _bgs_loading:
 		_bgs_loading = false
-		if bgs_player == null or not bgs_player.playing:
-			bgs_file = ""
+		bgs_file = _bgs_playing_file
 	_clear_pending_se()
 	if AudioServer.get_bus_count() > 0 and not AudioServer.is_bus_mute(0):
 		AudioServer.set_bus_mute(0, true)
@@ -6251,12 +6268,12 @@ func _resume_audio_after_background() -> void:
 		return
 	_app_audio_paused = false
 	if not _bg_released_bgm.is_empty():
-		_restore_released_player(bgm_player, _bg_released_bgm)
+		_restore_released_player(bgm_player, true, _bg_released_bgm)
 		_bg_released_bgm.clear()
 	elif bgm_player != null:
 		bgm_player.stream_paused = false
 	if not _bg_released_bgs.is_empty():
-		_restore_released_player(bgs_player, _bg_released_bgs)
+		_restore_released_player(bgs_player, false, _bg_released_bgs)
 		_bg_released_bgs.clear()
 	elif bgs_player != null:
 		bgs_player.stream_paused = false
@@ -6266,7 +6283,9 @@ func _resume_audio_after_background() -> void:
 		_bg_master_muted_by_pause = false
 
 
-func _restore_released_player(player: AudioStreamPlayer, snapshot: Dictionary) -> void:
+func _restore_released_player(
+	player: AudioStreamPlayer, is_bgm: bool, snapshot: Dictionary
+) -> void:
 	if player == null or not bool(snapshot.get("was_playing", false)):
 		return
 	var file := str(snapshot.get("file", ""))
@@ -6288,6 +6307,10 @@ func _restore_released_player(player: AudioStreamPlayer, snapshot: Dictionary) -
 		if resume_pos >= length - 0.05:
 			resume_pos = 0.0
 	player.play(resume_pos)
+	if is_bgm:
+		_bgm_playing_file = file
+	else:
+		_bgs_playing_file = file
 
 
 func _apply_sounds(sounds: Array) -> void:
@@ -6334,7 +6357,7 @@ func _apply_sounds(sounds: Array) -> void:
 					if stream == null:
 						continue
 					bgm_file = file
-					_start_looping_stream(bgm_player, true, stream, effective, pitch, frames)
+					_start_looping_stream(bgm_player, true, file, stream, effective, pitch, frames)
 				else:
 					_bgm_load_gen += 1
 					var gen := _bgm_load_gen
@@ -6353,6 +6376,7 @@ func _apply_sounds(sounds: Array) -> void:
 				_bgm_load_gen += 1
 				_bgm_loading = false
 				bgm_file = ""
+				_bgm_playing_file = ""
 				if bgm_tween != null and bgm_tween.is_valid():
 					bgm_tween.kill()
 				if frames > 0:
@@ -6394,7 +6418,7 @@ func _apply_sounds(sounds: Array) -> void:
 					if stream == null:
 						continue
 					bgs_file = file
-					_start_looping_stream(bgs_player, false, stream, effective, pitch, frames)
+					_start_looping_stream(bgs_player, false, file, stream, effective, pitch, frames)
 				else:
 					_bgs_load_gen += 1
 					var gen := _bgs_load_gen
@@ -6413,6 +6437,7 @@ func _apply_sounds(sounds: Array) -> void:
 				_bgs_load_gen += 1
 				_bgs_loading = false
 				bgs_file = ""
+				_bgs_playing_file = ""
 				if bgs_tween != null and bgs_tween.is_valid():
 					bgs_tween.kill()
 				if frames > 0:
@@ -6515,6 +6540,7 @@ func _mark_bgm_loop(stream: AudioStream) -> void:
 func _start_looping_stream(
 	player: AudioStreamPlayer,
 	is_bgm: bool,
+	file: String,
 	stream: AudioStream,
 	effective: float,
 	pitch: float,
@@ -6533,6 +6559,10 @@ func _start_looping_stream(
 	player.stream = stream
 	player.volume_db = -80.0 if frames > 0 else _gain_to_db(effective)
 	player.play()
+	if is_bgm:
+		_bgm_playing_file = file
+	else:
+		_bgs_playing_file = file
 	if frames > 0:
 		var tween := create_tween()
 		tween.tween_property(player, "volume_db", _gain_to_db(effective), float(frames) / 60.0)
@@ -6639,7 +6669,7 @@ func _on_async_audio_loaded(
 		var f := _bgm_pending_frames if file == bgm_file else frames
 		bgm_track_vol = vol
 		bgm_file = file
-		_start_looping_stream(bgm_player, true, stream, bgm_track_vol * master_bgm_vol, p, f)
+		_start_looping_stream(bgm_player, true, file, stream, bgm_track_vol * master_bgm_vol, p, f)
 	elif channel == "bgs":
 		if gen != _bgs_load_gen:
 			return
@@ -6651,7 +6681,7 @@ func _on_async_audio_loaded(
 		var f := _bgs_pending_frames if file == bgs_file else frames
 		bgs_track_vol = vol
 		bgs_file = file
-		_start_looping_stream(bgs_player, false, stream, bgs_track_vol * master_bgm_vol, p, f)
+		_start_looping_stream(bgs_player, false, file, stream, bgs_track_vol * master_bgm_vol, p, f)
 
 
 func _reap_audio_worker_tasks() -> void:
@@ -6866,10 +6896,15 @@ func _update_frozen_frame(packet: Dictionary) -> void:
 
 func _capture_frozen_frame() -> void:
 	var started := Time.get_ticks_usec()
+	_hide_overlays_for_frozen_capture()
 	if DisplayServer.get_name() != "headless" and get_viewport() != null:
 		var freeze_viewport := _ensure_freeze_viewport()
 		freeze_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		frozen_texture = freeze_viewport.get_texture()
+		if not RenderingServer.frame_post_draw.is_connected(_restore_frozen_capture_overlays):
+			RenderingServer.frame_post_draw.connect(
+				_restore_frozen_capture_overlays, CONNECT_ONE_SHOT
+			)
 	else:
 		var previous := get_viewport().get_texture().get_image()
 		# Headless has no GPU render target to copy; keep the CPU snapshot path
@@ -6882,10 +6917,26 @@ func _capture_frozen_frame() -> void:
 			reusable.update(previous)
 		else:
 			frozen_texture = ImageTexture.create_from_image(previous)
+		_restore_frozen_capture_overlays()
 	perf_freeze_captures += 1
 	var freeze_us := Time.get_ticks_usec() - started
 	perf_freeze_us_total += freeze_us
 	perf_freeze_us_max = maxi(perf_freeze_us_max, freeze_us)
+
+
+func _hide_overlays_for_frozen_capture() -> void:
+	_restore_frozen_capture_overlays()
+	for overlay in [_display_filter, _touch_feedback, _quick_dock]:
+		if overlay != null and is_instance_valid(overlay) and overlay.visible:
+			overlay.visible = false
+			_frozen_capture_hidden_overlays.append(overlay)
+
+
+func _restore_frozen_capture_overlays() -> void:
+	for overlay in _frozen_capture_hidden_overlays:
+		if overlay != null and is_instance_valid(overlay):
+			overlay.visible = true
+	_frozen_capture_hidden_overlays.clear()
 
 
 func _ensure_freeze_viewport() -> SubViewport:
@@ -6978,6 +7029,7 @@ func _sync_atlas() -> void:
 				atlas_revisions.append(-1)
 				atlas_pixel_sizes.append(Vector2i.ZERO)
 				atlas_oversized.append(false)
+		var had_page_error := false
 		for page in range(page_count):
 			var rev := int(wolf.atlas_page_revision(page))
 			if rev == atlas_revisions[page]:
@@ -7023,6 +7075,7 @@ func _sync_atlas() -> void:
 					"atlas page %d byte count %d does not match %dx%d RGBA (%d)"
 					% [page, bytes.size(), texture_size.x, texture_size.y, expected]
 				)
+				had_page_error = true
 				atlas_textures[page] = null
 				atlas_revisions[page] = -1
 				atlas_pixel_sizes[page] = Vector2i.ZERO
@@ -7070,11 +7123,11 @@ func _sync_atlas() -> void:
 			perf_upload_us_max = maxi(perf_upload_us_max, upload_us)
 		atlas_texture = atlas_textures[0] if atlas_textures.size() > 0 else null
 		atlas_pixel_size = atlas_pixel_sizes[0] if atlas_pixel_sizes.size() > 0 else Vector2i.ZERO
-		atlas_len = generation
+		if not had_page_error:
+			atlas_len = generation
 		return
 
 	var upload_started := Time.get_ticks_usec()
-	atlas_len = generation
 	var size: Vector2i = wolf.atlas_size()
 	if size.x <= 0 or size.y <= 0:
 		if atlas_texture != null or not atlas_textures.is_empty():
@@ -7086,6 +7139,7 @@ func _sync_atlas() -> void:
 		atlas_scratch_image = null
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
+		atlas_len = generation
 		return
 	var bytes: PackedByteArray = wolf.atlas_pixels()
 	var expected: int = size.x * size.y * 4
@@ -7121,6 +7175,7 @@ func _sync_atlas() -> void:
 	atlas_oversized.clear()
 	atlas_oversized.append(false)
 	atlas_scratch_image = image
+	atlas_len = generation
 	_atlas_sync_changed = true
 	perf_sync_uploads += 1
 	perf_sync_bytes += bytes.size()
@@ -8011,11 +8066,42 @@ func _load_android_bundled_cjk_font(is_bold: bool) -> Font:
 		_attach_fallback(_android_bundled_font, _make_system_ui_font(false))
 	if not is_bold:
 		return _android_bundled_font
-	var emboldened := FontVariation.new()
-	emboldened.base_font = _android_bundled_font
-	emboldened.variation_embolden = ANDROID_BUNDLED_EMBOLDEN
-	_attach_fallback(emboldened, _make_system_ui_font(true))
-	return emboldened
+	if _android_bundled_bold_font == null:
+		_android_bundled_bold_font = FontVariation.new()
+		_android_bundled_bold_font.base_font = _android_bundled_font
+		_android_bundled_bold_font.variation_embolden = ANDROID_BUNDLED_EMBOLDEN
+		_attach_fallback(_android_bundled_bold_font, _make_system_ui_font(true))
+	return _android_bundled_bold_font
+
+
+## Lolita.ttf is a 772 KiB subset. Probe it only when a rendered string misses a
+## glyph, then attach the full system CJK face once for both weight variants.
+func ensure_android_cjk_fallback_for_text(text: String) -> void:
+	if (
+		_android_cjk_fallback_attempted
+		or text.is_empty()
+		or _android_bundled_font == null
+		or not _is_android_runtime()
+	):
+		return
+	var needs_fallback := false
+	for index in range(text.length()):
+		var code := text.unicode_at(index)
+		if code > 0x7F and not _android_bundled_font.has_char(code):
+			needs_fallback = true
+			break
+	if not needs_fallback:
+		return
+	_android_cjk_fallback_attempted = true
+	_android_cjk_fallback_regular = _load_android_cjk_fallback(false)
+	_android_cjk_fallback_bold = _load_android_cjk_fallback(true)
+	if _android_cjk_fallback_regular == null:
+		return
+	_prepend_fallback(_android_bundled_font, _android_cjk_fallback_regular)
+	if _android_bundled_bold_font == null:
+		_load_android_bundled_cjk_font(true)
+	_prepend_fallback(_android_bundled_bold_font, _android_cjk_fallback_bold)
+	WolfTextScript.clear_cache()
 
 
 ## Shared Android CJK fallback.  `TextServerFallback` does not run the advanced
@@ -8137,6 +8223,16 @@ func _attach_fallback(font: Font, fallback: Font) -> void:
 		chain.append(existing)
 	if not chain.has(fallback):
 		chain.append(fallback)
+	font.fallbacks = chain
+
+
+func _prepend_fallback(font: Font, fallback: Font) -> void:
+	if font == null or fallback == null:
+		return
+	var chain: Array[Font] = [fallback]
+	for existing in font.fallbacks:
+		if existing != fallback and not chain.has(existing):
+			chain.append(existing)
 	font.fallbacks = chain
 
 

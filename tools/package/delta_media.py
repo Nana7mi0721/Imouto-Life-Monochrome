@@ -1036,6 +1036,57 @@ def validate_media_inputs(sources: dict[str, Path]) -> None:
             )
 
 
+def _replace_stage_atomically(stage: Path, dest: Path) -> None:
+    backup: Path | None = None
+    if dest.exists():
+        backup = Path(
+            tempfile.mkdtemp(
+                prefix=f".{dest.name}.backup-",
+                dir=dest.parent,
+            )
+        )
+        backup.rmdir()
+        os.replace(dest, backup)
+    try:
+        os.replace(stage, dest)
+    except BaseException:
+        if backup is not None and backup.exists() and not dest.exists():
+            os.replace(backup, dest)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup)
+
+
+def publish_delta_stage(
+    *,
+    dest: Path,
+    selected: list[str],
+    bodies: dict[str, bytes],
+    sources: dict[str, Path],
+    canonical: dict[str, Path],
+    report_path: Path | None,
+    report: dict[str, object],
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(
+        tempfile.mkdtemp(
+            prefix=f".{dest.name}.staging-",
+            dir=dest.parent,
+        )
+    )
+    try:
+        for rel in selected:
+            target = stage.joinpath(*release_data.path_parts(rel))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bodies[rel])
+        verify_stage(stage, selected, sources, canonical)
+        _replace_stage_atomically(stage, dest)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    write_report(report_path, report)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
@@ -1179,17 +1230,18 @@ def main() -> None:
         "max_depth": max(depths.values(), default=0),
         "patches": patch_rows,
     }
-    write_report(args.report_json, report)
-
     if not args.dry_run:
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
-        for rel in selected:
-            target = dest.joinpath(*release_data.path_parts(rel))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(bodies[rel])
-        verify_stage(dest, selected, sources, canonical)
+        publish_delta_stage(
+            dest=dest,
+            selected=selected,
+            bodies=bodies,
+            sources=sources,
+            canonical=canonical,
+            report_path=args.report_json,
+            report=report,
+        )
+    else:
+        write_report(args.report_json, report)
 
     savings = 0.0 if source_total == 0 else 100.0 * (1.0 - staged_total / source_total)
     prefix = "dry-run: " if args.dry_run else ""

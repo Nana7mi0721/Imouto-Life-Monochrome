@@ -10,6 +10,7 @@ const WolfTextScript := preload("res://scripts/WolfText.gd")
 
 const TAB_SIZE := Vector2(52.0, 32.0)
 const TAB_HIT_SIZE := Vector2(60.0, 44.0)
+const DOCK_TOP_MIN := 112.0
 const STRIP_HEIGHT := 40.0
 const STRIP_BUTTON_WIDTH := 64.0
 const STRIP_BUTTON_GAP := 4.0
@@ -114,7 +115,7 @@ func is_expanded() -> bool:
 
 
 func collapse() -> void:
-	reset_input()
+	_hover = -1
 	if not _expanded:
 		return
 	_expanded = false
@@ -196,6 +197,8 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 				_touch_index = -1
 				return "consume"
 			return ""
+		if _touch_index >= 0 and touch_event.index != _touch_index:
+			return "consume"
 		_idle = 0.0
 		if not _expanded:
 			if _tab_hit_rect().has_point(local):
@@ -224,7 +227,7 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 
 func _tab_rect() -> Rect2:
 	return Rect2(
-		Vector2(LOGICAL_SIZE.x - _safe_right - TAB_SIZE.x, _safe_top),
+		Vector2(LOGICAL_SIZE.x - _safe_right - TAB_SIZE.x, _dock_top()),
 		TAB_SIZE
 	)
 
@@ -239,9 +242,13 @@ func _tab_hit_rect() -> Rect2:
 
 func _expanded_rect() -> Rect2:
 	return Rect2(
-		Vector2(LOGICAL_SIZE.x - _safe_right - STRIP_WIDTH, _safe_top),
+		Vector2(LOGICAL_SIZE.x - _safe_right - STRIP_WIDTH, _dock_top()),
 		Vector2(STRIP_WIDTH, STRIP_HEIGHT)
 	)
+
+
+func _dock_top() -> float:
+	return maxf(_safe_top, DOCK_TOP_MIN)
 
 
 func _button_rect(index: int) -> Rect2:

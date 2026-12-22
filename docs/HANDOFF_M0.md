@@ -261,7 +261,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-21）
+### 11.1 当前状态（2026-12-23）
+
+* **2026-12-23 `0.1.5` Batch A 发包前 14 项整改（未发版）**：
+  QuickDock/Toast/徽章已移出顶部 HUD，补齐外边收起抬手吞噬与多指吞并；Backlog 只由主滚动触点驱动并在 100 ms 停顿后清惯性。图集失败不再提交 generation，异步 BGM/BGS 后台取消恢复实际播放曲目，前台低内存立即恢复渲染而后台仍只 trim，Android `Lolita.ttf` 缺字时才懒挂 regular/bold 系统 fallback，GPU `UPDATE_ONCE` 冻屏抓帧临时隐藏三层浮屏。Rust 读档会停旧 BGS、命令单路径消费，回标题补齐缓存/侧栏/CE258/自动存档/SE 清理；iOS 大存档导出复制移到后台队列并迁移 iOS 14+ 导出 API。打包审计强制 iOS Data 验证、delta 媒体 staging 校验后原子替换、下载重定向强制 HTTPS。
+  离线门禁：fmt/clippy、隔离 `WOLF_DATA_ROOT`/`WOLF_GAME_DIR` 的 workspace test、Godot 27 套无头脚本、`tools` 49/49、`tools/package` 71/71、`release_audit` leaks=0 全绿；六条红线未回退，清理后约 **1.7G**。**`needs-runtime`**：Android 子集 APK 触控/懒字体/内存，PC S3a 滤镜与 1% Low/读档 BGS，iOS Actions 编译与导出响应。未启动实机、PresentMon、输入或 ADB，未创建 tag/Release。
 
 * **2026-12-21 图集延迟 / 1% Low 离线优化（未发版，性能目标待实测）**：
   `_sync_atlas()` 以 total revision 做 `O(1)` 稳态早退；普通图集页固定为 `1024×512` / `1024×1024` 两档纹理，同档内容更新不再重建 GPU 纹理，单页跨 512 行只 resize 一次，全部页面共享一个临时 `Image`；`IDLE_RECLAIM_AFTER_FRAMES` 提至 900 帧，场景切换主动回收不变。`--log-perf` 新增超 16 ms 的 `perf-spike`，拆出 wolf、copy、upload、rebuild/resize 与 draw 耗时。

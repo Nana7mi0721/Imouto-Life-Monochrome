@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -18,6 +20,7 @@ sys.path.insert(0, str(PACKAGE_DIR))
 import render_nsis  # noqa: E402
 import release_data  # noqa: E402
 import export_preset_template  # noqa: E402
+import artifact_verify  # noqa: E402
 
 
 class PackagingHelperTests(unittest.TestCase):
@@ -56,6 +59,39 @@ class PackagingHelperTests(unittest.TestCase):
             list(release_data.iter_data_files(data))
         with self.assertRaises(SystemExit):
             release_data.resolve_source(data, "Linked/secret.png")
+
+    def test_ios_inject_audit_forces_ios_data_verification(self) -> None:
+        (self.root / "tools").mkdir(parents=True)
+        audit_tool = self.root / "tools" / "release_audit.py"
+        audit_tool.write_text("", encoding="utf-8")
+        out_ipa = self.root / "work" / "out" / "dist" / "full.ipa"
+        out_ipa.parent.mkdir(parents=True)
+        out_ipa.write_bytes(b"ipa")
+        opts = SimpleNamespace(version="0.1.5")
+
+        with mock.patch.object(
+            artifact_verify.subprocess,
+            "run",
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout="OK\n",
+            ),
+        ) as run:
+            failures = artifact_verify.run_release_audit_for_profiles(
+                ["ios-inject"],
+                opts,
+                strict=True,
+                repo_root=self.root,
+                expected_ios_output_fn=lambda *_args: out_ipa,
+            )
+
+        self.assertEqual(failures, 0)
+        command = run.call_args.args[0]
+        self.assertIn(str(out_ipa), command)
+        self.assertEqual(
+            command[command.index("--platform") + 1],
+            "ios",
+        )
 
     def test_release_data_stage_ios_excludes_local_saves_and_uses_clean_system_save(self) -> None:
         source = self.root / "source"

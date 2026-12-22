@@ -79,7 +79,8 @@ func _run() -> void:
 	print("frontend_touch_routing: normal tap reaches the runtime")
 
 	var dock = view.get("_quick_dock")
-	var tab := Vector2(986.0, 26.0)
+	var tab_rect: Rect2 = dock.call("_tab_rect")
+	var tab := tab_rect.get_center()
 	view._input(_touch(tab, true))
 	view._input(_touch(tab, false))
 	if not bool(dock.call("is_expanded")):
@@ -87,7 +88,8 @@ func _run() -> void:
 		_finish()
 		return
 	var before_dock: int = view.runtime_left_clicks
-	var history := Vector2(660.0, 30.0)
+	var history_rect: Rect2 = dock.call("_button_rect", 0)
+	var history := history_rect.get_center()
 	view._input(_touch(history, true))
 	view._input(_touch(history, false))
 	await physics_frame
@@ -98,9 +100,31 @@ func _run() -> void:
 		return
 	print("frontend_touch_routing: dock tap is consumed")
 
+	var before_external: int = view.runtime_left_clicks
+	var outside := Vector2(420.0, 288.0)
+	view._input(_touch(outside, true))
+	view._input(_touch(outside, false))
+	await physics_frame
+	if view.runtime_left_clicks != before_external:
+		_fail("outside tap that collapsed QuickDock leaked into the runtime")
+		_finish()
+		return
+	if bool(dock.call("is_expanded")):
+		_fail("outside tap did not collapse QuickDock")
+		_finish()
+		return
+	if not (view.get("_touch_points") as Dictionary).is_empty():
+		_fail("outside QuickDock collapse left orphan touch points")
+		_finish()
+		return
+	if int(dock.get("_touch_index")) != -1:
+		_fail("QuickDock retained stale touch after external collapse release")
+		_finish()
+		return
+	print("frontend_touch_routing: external QuickDock collapse swallows release")
+
 	# Two-finger interleaved lift: finger 0 holds canvas, finger 1 taps QuickDock tab,
 	# finger 0 lifts first, then finger 1 lifts. Zero orphan touches may remain.
-	dock.call("collapse")
 	await physics_frame
 	var before_interleaved: int = view.runtime_left_clicks
 	view._input(_touch_idx(0, center, true))
@@ -125,6 +149,36 @@ func _run() -> void:
 		_finish()
 		return
 	print("frontend_touch_routing: QuickDock interleaved two-finger lift leaves zero orphans")
+
+	dock.call("collapse")
+	await physics_frame
+	var before_covered_touch: int = view.runtime_left_clicks
+	view._input(_touch_idx(0, tab, true))
+	if not bool(dock.call("is_expanded")):
+		_fail("primary touch did not expand QuickDock")
+		_finish()
+		return
+	view._input(_touch_idx(1, outside, true))
+	if int(dock.get("_touch_index")) != 0:
+		_fail("secondary touch overwrote QuickDock primary touch id")
+		_finish()
+		return
+	view._input(_touch_idx(1, outside, false))
+	view._input(_touch_idx(0, tab, false))
+	await physics_frame
+	if view.runtime_left_clicks != before_covered_touch:
+		_fail("secondary QuickDock touch leaked into the runtime")
+		_finish()
+		return
+	if not (view.get("_touch_points") as Dictionary).is_empty():
+		_fail("QuickDock secondary touch left orphan touch points")
+		_finish()
+		return
+	if int(dock.get("_touch_index")) != -1:
+		_fail("QuickDock did not clear touch id after covered multi-touch")
+		_finish()
+		return
+	print("frontend_touch_routing: QuickDock ignores secondary touch press")
 
 	_test_hold_skip_long_hold_and_choice_stop()
 	_finish()

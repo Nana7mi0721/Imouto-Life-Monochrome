@@ -1290,7 +1290,7 @@ class IosActionsTests(unittest.TestCase):
             client2.download(cdn_url, dest3)
         self.assertEqual(dest3.read_bytes(), http_content)
 
-    def test_resolve_redirect_url_and_download_follow_captured_location(self) -> None:
+    def test_resolve_redirect_rejects_http_and_download_follows_location(self) -> None:
         payload = b"PK\x03\x04cdn-redirect-payload"
         server = StaticFileServer(payload, redirect=True).start()
         self.addCleanup(server.stop)
@@ -1298,10 +1298,8 @@ class IosActionsTests(unittest.TestCase):
         client = ios_actions.GitHubClient(
             "org/repo", ios_actions.Auth("test", "Bearer tok")
         )
-        self.assertEqual(
-            client.resolve_redirect_url(f"{base}/redirect"),
-            f"{base}/artifact.zip",
-        )
+        with self.assertRaises(ios_actions.IosActionsError):
+            client.resolve_redirect_url(f"{base}/redirect")
         dest = self.root / "out/redirected.zip"
         client.download(f"{base}/redirect", dest)
         self.assertEqual(dest.read_bytes(), payload)

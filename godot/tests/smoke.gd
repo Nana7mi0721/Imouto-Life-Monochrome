@@ -28,6 +28,9 @@ class _AtlasSyncMockWolf:
 	var content_size := Vector2i(256, 256)
 	var oversized := false
 	var fill_byte := 0x11
+	var corrupt_next_pixels := false
+	var trim_calls := 0
+	var prewarm_calls := 0
 
 	func atlas_len() -> int:
 		calls_atlas_len += 1
@@ -56,13 +59,23 @@ class _AtlasSyncMockWolf:
 	func atlas_page_pixels_sized(_page: int, width: int, height: int) -> PackedByteArray:
 		sized_requests.append(Vector2i(width, height))
 		var out := PackedByteArray()
-		out.resize(width * height * 4)
+		if corrupt_next_pixels:
+			corrupt_next_pixels = false
+			out.resize(maxi(0, width * height * 4 - 4))
+		else:
+			out.resize(width * height * 4)
 		out.fill(fill_byte)
 		return out
 
 	func ack_atlas_page_uploaded(_page: int, _revision: int) -> bool:
 		ack_calls += 1
 		return true
+
+	func trim_memory_caches() -> void:
+		trim_calls += 1
+
+	func prewarm_draw() -> void:
+		prewarm_calls += 1
 
 	func reset_calls() -> void:
 		calls_atlas_len = 0
@@ -80,6 +93,9 @@ func _init() -> void:
 		quit(1)
 		return
 	if _check_overlay_batch() != 0:
+		quit(1)
+		return
+	if _check_frozen_overlay_visibility() != 0:
 		quit(1)
 		return
 	if _check_transition_snapshot_once() != 0:
@@ -235,6 +251,47 @@ func _check_overlay_batch() -> int:
 	return 0
 
 
+func _check_frozen_overlay_visibility() -> int:
+	var view := _FrozenSnapshotProbe.new()
+	var filter: Control = load("res://scripts/DisplayFilterLayer.gd").new()
+	var feedback: CanvasItem = load("res://scripts/TouchFeedback.gd").new()
+	var dock: Control = load("res://scripts/QuickDock.gd").new()
+	filter.visible = true
+	feedback.visible = true
+	dock.visible = false
+	view.set("_display_filter", filter)
+	view.set("_touch_feedback", feedback)
+	view.set("_quick_dock", dock)
+	view.call("_hide_overlays_for_frozen_capture")
+	if filter.visible or feedback.visible or dock.visible:
+		push_error("smoke: frozen capture must hide only currently visible overlays")
+		filter.free()
+		feedback.free()
+		dock.free()
+		view.free()
+		return 1
+	if (view.get("_frozen_capture_hidden_overlays") as Array).size() != 2:
+		push_error("smoke: frozen capture must retain the original hidden-state set")
+		filter.free()
+		feedback.free()
+		dock.free()
+		view.free()
+		return 1
+	view.call("_restore_frozen_capture_overlays")
+	if not filter.visible or not feedback.visible or dock.visible:
+		push_error("smoke: frozen capture must restore only overlays that were visible")
+		filter.free()
+		feedback.free()
+		dock.free()
+		view.free()
+		return 1
+	filter.free()
+	feedback.free()
+	dock.free()
+	view.free()
+	return 0
+
+
 func _check_transition_snapshot_once() -> int:
 	var view := _FrozenSnapshotProbe.new()
 	var frozen_overlay := [{"kind": "frozen"}]
@@ -342,6 +399,21 @@ func _check_atlas_sync_tiers() -> int:
 		view.free()
 		return 1
 
+	wolf.corrupt_next_pixels = true
+	wolf.revision += 1
+	wolf.generation += 1
+	var bad_generation := wolf.generation
+	view.call("_sync_atlas")
+	if int(view.atlas_len) == bad_generation or view.atlas_texture != null:
+		push_error("smoke: malformed atlas page must not commit its generation")
+		view.free()
+		return 1
+	view.call("_sync_atlas")
+	if int(view.atlas_len) != bad_generation or view.atlas_texture == null:
+		push_error("smoke: corrected atlas page must upload on the next sync")
+		view.free()
+		return 1
+
 	wolf.reset_calls()
 	view.call("_sync_atlas")
 	if wolf.calls_atlas_len != 1 or wolf.calls_page_count != 0 or wolf.calls_page_revision != 0:
@@ -349,6 +421,27 @@ func _check_atlas_sync_tiers() -> int:
 			"smoke: unchanged atlas must early-out after one atlas_len() call (len=%d count=%d rev=%d)"
 			% [wolf.calls_atlas_len, wolf.calls_page_count, wolf.calls_page_revision]
 		)
+		view.free()
+		return 1
+
+	wolf.trim_calls = 0
+	wolf.prewarm_calls = 0
+	view.call("_notification", Node.NOTIFICATION_OS_MEMORY_WARNING)
+	if (
+		wolf.trim_calls != 1
+		or wolf.prewarm_calls != 1
+		or view.atlas_texture == null
+	):
+		push_error("smoke: foreground memory warning must trim then restore the render caches")
+		view.free()
+		return 1
+
+	view.set("_app_audio_paused", true)
+	wolf.trim_calls = 0
+	wolf.prewarm_calls = 0
+	view.call("_notification", Node.NOTIFICATION_OS_MEMORY_WARNING)
+	if wolf.trim_calls != 1 or wolf.prewarm_calls != 0 or view.atlas_texture != null:
+		push_error("smoke: background memory warning must only trim caches")
 		view.free()
 		return 1
 

@@ -60,6 +60,7 @@ func _init() -> void:
 	# Node.get_viewport() is only available once the SceneTree has started.
 	await process_frame
 	_check_pending_se_queue()
+	_check_audio_state_across_background_loading()
 	_check_modal_grid_navigation()
 	_check_viewport_signal_disconnect()
 	_check_log_sanitization()
@@ -121,6 +122,51 @@ func _check_pending_se_queue() -> void:
 	probe._pause_audio_for_background()
 	_check(probe._pending_se.is_empty(), "background pause clears pending SE voices")
 	probe._resume_audio_after_background()
+
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_audio_state_across_background_loading() -> void:
+	var probe := _Probe.new()
+	root.add_child(probe)
+	probe._setup_audio()
+
+	probe._start_looping_stream(
+		probe.bgm_player, true, "Bgm/old.ogg", AudioStreamGenerator.new(), 0.0, 1.0, 0
+	)
+	probe._start_looping_stream(
+		probe.bgs_player, false, "Bgs/old.ogg", AudioStreamGenerator.new(), 0.0, 1.0, 0
+	)
+	_check(
+		probe._bgm_playing_file == "Bgm/old.ogg" and probe._bgs_playing_file == "Bgs/old.ogg",
+		"stream start records the file actually bound to each looping player"
+	)
+
+	probe.bgm_file = "Bgm/pending.ogg"
+	probe._bgm_loading = true
+	probe.bgs_file = "Bgs/pending.ogg"
+	probe._bgs_loading = true
+	probe._pause_audio_for_background()
+	_check(
+		probe.bgm_file == "Bgm/old.ogg" and probe.bgs_file == "Bgs/old.ogg",
+		"background pause restores the last playing tracks after cancelling in-flight loads"
+	)
+	_check(
+		not probe._bgm_loading and not probe._bgs_loading,
+		"background pause cancels in-flight BGM and BGS loads"
+	)
+	probe._resume_audio_after_background()
+
+	probe._apply_sounds([{"channel": "bgm", "action": "stop"}])
+	probe._apply_sounds([{"channel": "bgs", "action": "stop"}])
+	_check(
+		probe.bgm_file.is_empty()
+		and probe.bgs_file.is_empty()
+		and probe._bgm_playing_file.is_empty()
+		and probe._bgs_playing_file.is_empty(),
+		"explicit BGM and BGS stops clear both requested and playing track state"
+	)
 
 	root.remove_child(probe)
 	probe.queue_free()

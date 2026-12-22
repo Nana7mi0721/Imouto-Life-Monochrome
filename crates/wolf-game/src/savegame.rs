@@ -333,12 +333,7 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
         }
     });
     if let Some((file, volume)) = game.current_bgm.clone() {
-        #[cfg(feature = "audio")]
-        if let Some(audio) = game.audio.as_mut() {
-            let gain = (volume.clamp(0, 100) as f32) / 100.0;
-            let _ = audio.play_bgm_with_fade(&file, true, gain, 0);
-        }
-        game.pending_sounds.push(wolf_vm::SoundCmd {
+        game.dispatch_sound_command(wolf_vm::SoundCmd {
             channel: wolf_vm::SoundChannel::Bgm,
             action: wolf_vm::SoundAction::Play,
             file,
@@ -347,11 +342,7 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
             pitch: 100,
         });
     } else {
-        #[cfg(feature = "audio")]
-        if let Some(audio) = game.audio.as_mut() {
-            audio.stop_bgm(0);
-        }
-        game.pending_sounds.push(wolf_vm::SoundCmd {
+        game.dispatch_sound_command(wolf_vm::SoundCmd {
             channel: wolf_vm::SoundChannel::Bgm,
             action: wolf_vm::SoundAction::Stop,
             file: String::new(),
@@ -360,6 +351,17 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
             pitch: 100,
         });
     }
+    // BGS is scene-local ambience (rain, wind, room tone) and the save carries no
+    // ambience block, so the previous scene's loop has to be stopped explicitly or it
+    // keeps playing under the loaded scene.
+    game.dispatch_sound_command(wolf_vm::SoundCmd {
+        channel: wolf_vm::SoundChannel::Bgs,
+        action: wolf_vm::SoundAction::Stop,
+        file: String::new(),
+        volume: 0,
+        frames: 0,
+        pitch: 100,
+    });
 
     // Rebuild the picture layer. The save stores every live slot, including hidden ones
     // and whole-screen layers with negative numbers, so a wholesale replacement is right.
