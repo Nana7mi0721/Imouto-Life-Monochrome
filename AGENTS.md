@@ -52,7 +52,7 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 - **发布闸门（硬性）**：自主 commit/push 只代表代码交接，不等于发版。未经用户明确确认“已验收、可以发布”，禁止创建或推送 `v*` tag、创建或编辑 GitHub Release、上传任何发布资产；每次发布都必须取得用户当轮明示授权。发布包必须先在本地完成构建并由用户验收；误发布时应立即撤下，并如实报告已产生的下载或外链影响。
 - **iOS 发布资产规则（硬性）**：禁止把 iOS engine-only IPA 上传到 GitHub Release 或任何面向用户的发布资产；发布只提供已注入 Data 的 full IPA。Actions 内部 engine-only artifact 仅用于构建注入，不得挂到 Release。
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
-- push：全局 http.proxy 是死代理，必须 `git -c http.proxy= -c https.proxy= push origin master`。
+- push：本机**直连 github.com:443 不通**（`git -c http.proxy= -c https.proxy= push` 会报 "Could not connect to server"），而全局配置的本地代理 `http://127.0.0.1:7890` **可用**：用 `git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push origin master`。推送后必须核对 `git status -sb` 显示 `master...origin/master`（无 ahead/behind）。
 - 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、prt sc/、docs/相关链接.txt。
 - `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 是**本地工作区**（`.gitignore` 屏蔽）：新增文件不入库，已入库的现行文档仍需随仓库维护；被屏蔽目录里的旧文档直接删除，不要靠 `git add -f` 复活。
 - 不要提交 Godot 生成物：`godot/.godot/`、`godot/bin/*.dll`、`godot/bin/*.pdb`；`godot/bin/wolf_gdext.gdextension` 与 `godot/` 下的脚本/场景要提交。
