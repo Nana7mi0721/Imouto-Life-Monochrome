@@ -75,7 +75,7 @@
 | 1/10 字符格 UI 块判定（历史） | 同 chapter(number/1000) 内存在宽或高 >两屏（1024x2 / 576x2）的非停靠窗口 picture → 全块 10x；块内 x 已是像素（不除），y/w/h 才是十分之一（除 10） | 逆向+实测 | **当前已撤销 tenths 渲染补偿**；历史实现已删除 | 历史：`crates/wolf-game/src/picture.rs` `ui_scale_for`、`atlas.rs`、`window.rs`；当前 `Screen::quads`/`Atlas::sprites` 不再按 ui 二次 /10 | CE94 存档屏/CE95 设置屏；历史测量见 docs/re/SCREENSHOT_METRICS.md §6 |
 | 停靠窗（parked）排除 | \|x\|>SCREEN_W*2 或 \|y\|>SCREEN_H*2 视为停靠，不做 1/10 缩放、不当全屏层 | 实测 | 已实现 | `wolf-game/src/picture.rs`（停靠判定与队列过滤，见 `a_picture_parked_outside_the_screen_is_not_queued` 单测） | balloon 库 24 控件 @(-2784,2880) 被丢弃 |
 | 消息窗默认原点 | default_origin(1024,576)=(2*rateX, 17*rateY+trunc(rateY/10))=(64,410) | 逆向 `[公式推断]` | 已实现 | `wolf-game/src/message.rs::default_origin()` | 实机截图核对文本原点 |
-| 取整方式 | 整除(/) 取整；default_origin 内 trunc(rateY/10) | 需逆向 `[未实测]` | 部分实现 | `wolf-game/src/db.rs::coordinate_scale()`；`wolf-game/src/message.rs::default_origin()` | 非 32/24 整数倍屏宽时核对 |
+| 取整方式 | 整除(/) 取整；default_origin 内 trunc(rateY/10) | 需逆向 `[未实测]` | 部分实现（1/10 渲染补偿已撤销，只剩 `default_origin` 取整，见 §3 OPEN-05） | `wolf-game/src/db.rs::coordinate_scale()`；`wolf-game/src/message.rs::default_origin()` | 非 32/24 整数倍屏宽时核对 |
 
 ### 1.5 过渡 / 淡入淡出语义
 
@@ -90,6 +90,8 @@
 | Picture `150 表示`(Draw) 命中已有图像 | **不是重画瞬移**：零售 action=0 作用在**已有图像**的槽位上时，把图片从旧坐标**补间**到新坐标，时长 = 该命令第 3 个参数（ウェイト時間）；alpha 保留不变（**不淡入**）。只有**空槽**才淡入（alpha 从 1 插到目标） | 逆向（`work/out/re_all/all/0049c7a0_FUN_0049c7a0.c`：Draw 应用器内含与 Move 应用器 `0049f280` 同构的插值算式，结尾把 `param_1[0x6c]`/`[0x6d]` 同时置为 ウェイト時間；`param_1[1]==0` 即空槽时位置直接就位） | 已实现 | crates/wolf-game/src/picture.rs（Draw 补间的落点）（Draw 分支）、:1266（同图判定）、:2003（状态条对齐） | 全作仅 **39 条**「同图重定位」Draw（CE234/238/239/283/293）；侧栏 CE238/239 滑入 20 帧、滑出 10 帧，实测 x 从 −305 逐帧到 0 |
 
 ### 1.6 present / swapchain
+
+**范围提醒**：本节描述 `crates/wolf-render`（wgpu）离屏 capture 与 legacy playable 路径的呈现语义，**不是出货渲染栈**。出货包由 Godot 4.7.2 + `crates/wolf-gdext` 渲染（窗口/呈现/输入在 Godot 侧，格式/VM/存档/游戏层仍在 Rust 核心里，见 [../frontend/GODOT_MIGRATION.md](../frontend/GODOT_MIGRATION.md) §1）。本表其余行的「已实现」均指该 wgpu 路径已实现。
 
 | 行为项 | 原版规则/常量 | 来源 | 现状 | 本仓库实现位置(文件:行) | 测量/核对方法 |
 |---|---|---|---|---|---|
@@ -218,7 +220,7 @@
 | OPEN-02 | 打字机速率与原版的 **2× 差**、preroll 减法有无 | 未闭合（本作 CE48 把速度设 500，近似瞬间显示） | 定位 `Sys9 → p+0x80` 的写入点；或用长消息（CE 里调低 Sys9）录逐帧显字数曲线 |
 | OPEN-03 | 标点**禁则** | 不实现是对的——原版本就没有（4,375 个 ≥64B 函数对 `。、」` 等码点零命中） | 保持不实现；如需变更须先拿到原版证据 |
 | OPEN-04 | 选择面板**越界回退**是本仓自造策略（原版无回退、无夹取） | 保留兜底（C 级未闭合假设） | 在标题画面确认 op102 面板是否真的被隐藏（遮挡/坐标），再决定是否删掉居中回退 |
-| OPEN-05 | 1/10 缩放的**取整差异**（整除 vs round/floor）与 `default_origin` 的 `trunc(rateY/10)` | 部分实现 | 以 1280×720 等非 32/24 整数倍分辨率实机量像素比；逆向 `coordinate_scale` 与 UI 缩放的乘除点 |
+| OPEN-05 | `default_origin` 内 `trunc(rateY/10)` 的**取整差异**（整除 vs round/floor）；1/10 渲染补偿本身**已撤销**（§1.4），不再有缩放取整待实现 | 部分实现 | 以 1280×720 等非 32/24 整数倍分辨率实机量像素比；逆向 `coordinate_scale` 与 UI 缩放的乘除点 |
 | OPEN-06 | **真实过渡掩膜**（`[Transition]Fade.png`）未贴图 | 本作路径已实现（kind=−1 均匀溶解），掩膜路径未用 | 若日后用到 kind≥0：把 Fade.png 作为 mask 贴到 dissolve 的 alpha 上，并逐帧摄录原版过渡曲线 |
 | OPEN-07 | 原版**帧率与窗口尺寸**、capture 与实机截图像素比对 | 部分实现 | 抓取原版帧率与窗口尺寸做逐帧对照 |
 | OPEN-08 | 原版选择面板的**文字内缩实测值** | 未取到（见 `docs/re/LAYOUT_METRICS.md` §5） | 实机量测或逆向原版绘制函数 |

@@ -188,7 +188,7 @@ head -n 20 ../imouto-life-assets/MANIFEST.tsv 2>/dev/null || true
 17. `docs/frontend/GODOT_DEBUGGING.md`
 18. `docs/engine/ENGINE_BEHAVIOR.md` 与 `docs/re/*.md`
 19. `docs/release/ASSETS.md`、`docs/release/PACKAGING.md`、`docs/release/PROJECT_ASSETS.md`
-20. 相关 `docs/M3_*`、`docs/M4_*`、`docs/M6_*`、`docs/M7_*`
+20. 相关 `docs/milestones/M3_*`、`docs/milestones/M4_*`、`docs/milestones/M6_*`、`docs/milestones/M7_*`
 
 ### 3.3 已知过期或容易误读的文档
 

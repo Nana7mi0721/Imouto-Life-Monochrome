@@ -86,7 +86,8 @@
     BUG-21**，被忽略的“old_bug23”是**历史台账 BUG-23 的空范围合成探针**。
     旧 BUG-21（滚轮）和旧 BUG-22（鼠标帧差）不在该测试文件中，分别由
     `m6_title_wheel` / `engine_state` 与手册语义测试覆盖。
-  详见 `work/out/T13_OLD_BUG_DOC_AUDIT.md` 及其末尾“后续修订”。
+  详见本文件 §0 的逐项结论（原 `work/out/T13_OLD_BUG_DOC_AUDIT.md` 是临时产物，
+  已随工作区清理删除）。
 - **T13 视觉/交互回归**：黑色阴影人头（CE63 tone 填充零）、黄绿斑点/黄色地图背景
   （玩法前端不再发 tile）、夜间首次提示点击消失、保存/相册/数据/结束按图片矩形命中、
   夜间数据图标被结束按钮覆盖时隐藏、BAD 条负缩放不塌、卧室内妹妹 900..903 可见矩形
@@ -567,7 +568,7 @@ Godot smoke 若断言 `sprites` 数量，按实际更新并在提交说明中写
 
 **命令（依次执行）**
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 cargo fmt --all -- --check
 git diff --check
 cargo check -q --workspace
@@ -718,7 +719,7 @@ A/C 代码 → D 测试。A 的 T5 依赖 B 的 `text_size` 字段，不能反�
   按 T2 的 drain 方案实现，避免被 `sounds.clear()` 吞掉。
 - 报告 §六 的 BUG-20..24 编号与 `HANDOFF_PROGRESS.md` 历史台账不同；引用时必须写成
   “历史台账 BUG-21（滚轮）”或“报告 §六 BUG-21（map-self 协程）”，不要只写编号。
-  两套编号的逐项结论见 §0 与 `work/out/T13_OLD_BUG_DOC_AUDIT.md`；不要按编号重做已闭环项。
+  两套编号的逐项结论见 §0；不要按编号重做已闭环项。
 - 报告建议的 `ENGINE_RESTART`、Op121 flags、Op151 首参、blend 编码均有误；
   以 `HANDOFF_DEEP_REVIEW_FIX.md` §5/§6 为准。
 
@@ -727,7 +728,7 @@ A/C 代码 → D 测试。A 的 T5 依赖 B 的 `text_size` 字段，不能反�
 ## 8. 给执行 agent 的第一条命令
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 cargo check -q -p wolf-game 2>&1 | tail -40
 ```
 

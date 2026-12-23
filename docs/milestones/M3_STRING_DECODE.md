@@ -13,8 +13,8 @@
 ## 运行
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format --test m3_string_decode -- --nocapture
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format --test m3_string_decode -- --nocapture
 ```
 
 结果（有 `work/Data`）：

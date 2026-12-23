@@ -1,6 +1,8 @@
 # Godot 迁移（GDExtension 混合）
 
-> 状态：2026-11-10，**P0 骨架 + P1 核心 + P2 输入/文字/长程 parity 完成**。
+> 状态：2026-12-23，**Godot 前端是唯一出货渲染栈**。P0 骨架 + P1 核心 + P2 输入/文字/
+> 长程 parity 已于 2026-11-10 完成；0.1.5 线（2026-12-20 ~ 12-23，**未发版**）补上图集
+> 分页与缓存上限、静止降帧开关、字体子集与 CJK fallback。
 > 目标：**忠实复刻**。Godot 只替换窗口、渲染、音频与 UI 宿主；WOLF 的格式、字节码、
 > 变量、存档和游戏层语义继续留在已经测试过的 Rust 核心里。
 
@@ -21,6 +23,10 @@
 `WolfGame`，每帧返回一个绘制包。Godot 侧不依赖 wgpu、winit、glyphon、cosmic-text，
 也不编译音频后端。
 
+> **边界提醒**：`crates/wolf-render`（wgpu）现在只服务 `wolf-cli` 的离屏 capture 与
+> legacy playable 路径，**不是出货渲染栈**；出货包由 Godot 4.7.2 导出（见
+> [../release/PACKAGING.md](../release/PACKAGING.md)）。
+
 ## 2. 工程布局
 
 ```
@@ -29,14 +35,39 @@ crates/wolf-gdext/          # cdylib：WolfGame 类 + 帧数据包
 godot/                      # Godot 4.7 工程
   project.godot             # 1024x576 / canvas_items / GL Compatibility
   main.tscn                 # 全屏 Control，挂 GameView.gd
-  scripts/GameView.gd       # 输入、帧循环、atlas 上传、文字/overlay 绘制
-  scripts/WolfKeys.gd       # Godot 物理键 -> WOLF scancode+100、key_bits 组合
-  scripts/WolfText.gd       # TextParagraph 校准（基线/行距/描边/宽度 slack）
-  tests/smoke.gd            # headless 冒烟（SceneTree）
-  tests/key_map.gd          # 97 项键码/改键组合单测
-  tests/load_menu.gd        # 标题 -> CE14 -> CE131 读档端到端
-  tests/parity_stats.gd     # 长程 Rust/Godot VM 统计对照
-  tests/text_probe.gd       # 文字度量/像素探针（可重复跑）
+  shaders/                  # 着色器（前端合成用）
+  assets/                   # 前端侧静态资产
+  scripts/                  # 11 个第一方脚本
+    GameView.gd             # 输入、帧循环、atlas 上传、文字/overlay 绘制、静止降帧
+    WolfKeys.gd             # Godot 物理键 -> WOLF scancode+100、key_bits 组合
+    WolfText.gd             # TextParagraph 校准（基线/行距/描边/宽度 slack）
+    FrontendConfig.gd       # user://frontend.cfg（仅前端偏好，不进存档）
+    QuickDock.gd            # 移动快捷栏
+    QuickSettingsPanel.gd   # 设置面板（5 行，第 5 行「静止降帧」）
+    BacklogOverlay.gd       # 对话历史 Backlog
+    DisplayFilterLayer.gd   # 护眼/缩放/显示过滤
+    TouchFeedback.gd        # 触控涟漪
+    GamepadCursorOverlay.gd # 手柄光标
+    CrashFlightRecorder.gd  # 崩溃现场记录
+  tests/                    # 30 个 headless 脚本（smoke-godot.sh 跑其中 27 套）
+    smoke.gd                # headless 冒烟（SceneTree），P0 基线 240 帧 pictures=4 sprites=4
+    key_map.gd              # 97 项键码/改键组合单测
+    load_menu.gd            # 标题 -> CE14 -> CE131 读档端到端
+    load_save.gd            # 零售存档读入
+    save_roundtrip.gd       # 新游戏存档往返
+    save_return_button.gd   # 返回标题按钮
+    save_slot_modal.gd      # 存档槽弹窗
+    save_transfer.gd        # 存档导出/迁移
+    parity_stats.gd         # 长程 Rust/Godot VM 统计对照
+    text_probe.gd           # 文字度量/像素探针（可重复跑）
+    mouse_latch.gd / mouse_title.gd   # 鼠标锁存与标题点击
+    title_wheel.gd / gameview_title_wheel.gd # 标题光标与滚轮
+    frontend_ui.gd / frontend_integration.gd / frontend_hardening.gd
+    frontend_touch_routing.gd / android_touch.gd / android_staging_async.gd
+    display_hotkeys.gd / startup_error_and_f11.gd
+    backlog_overlay.gd / crash_flight_recorder.gd
+    audit_probe_smoke.gd / audit_driver_smoke.gd / mcp_audit_probe.gd / mcp_audit_driver.gd
+    verify_p0_fixes.gd / verify_ui_and_interaction_fixes.gd
   bin/wolf_gdext.gdextension
   bin/wolf_gdext.dll        # 构建产物，gitignore
 tools/build-godot.sh        # cargo build + 拷贝 DLL
@@ -86,8 +117,23 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
 - 第一次运行若无 `godot/.godot/extension_list.cfg`，先跑
   `Godot --headless --path godot --import`；`tools/smoke-godot.sh` 会自动处理。
 - 构建 profile 说明：`--debug`（普通 dev，带 debug info）、默认 `godot`（优化、
-  无 debug info，`target/godot` 约 893 MB）、`--release`（thin LTO）。
-- 当前 DLL：`target/godot/wolf_gdext.dll` ≈ 7.3 MB。
+  无 debug info）、`--release`（thin LTO）；`release-dist`（strip + panic=abort，
+  出货包用）。`target/godot` 的体积随依赖版本浮动，必要时整目录清理重建。
+- 当前 DLL：默认 profile `godot` 产出 `target/godot/wolf_gdext.dll`，
+  `tools/build-godot.sh` 拷到 `godot/bin/wolf_gdext.dll`（2026-12-23 实测
+  **4,545,024 B ≈ 4.53 MB**）；出货包用 `release-dist` profile（strip + panic=abort），
+  0.1.5 包内 `bin/wolf_gdext.dll` = **2,671,616 B ≈ 2.67 MB**。
+
+### 3.1 前端运行开关（0.1.5 线新增）
+
+| 开关 / 环境变量 | 作用与优先级 | 实现位置 |
+|---|---|---|
+| `--idle-throttle` / `--no-idle-throttle` | 强制开/关「静止降帧」；命令行优先级最高 | `godot/scripts/GameView.gd::_resolve_idle_throttle_override` |
+| `WOLF_IDLE_THROTTLE` | 同上，取值 `0/false/off` = 关、`1/true/on` = 开；命令行没给时用它 | 同上 |
+| `user://frontend.cfg` 的 `[frontend] idle_throttle` | 前端偏好持久化（`FrontendConfig.gd`）；上面两者都没给时读它。**不进 WOLF 存档** | `FrontendConfig.gd` + `GameView.gd` |
+| `--asset-cache-mb=<MB>` / `WOLF_ASSET_CACHE_MB` | 覆盖资产缓存上限，钳制在 16..512 MiB（命令行优先于环境变量）。实测 24 MiB 会让 S3b 夜间 UI 退化到 3.47 FPS，**不要下调桌面 64 MiB 默认值** | `GameView.gd::_resolve_asset_cache_bytes` |
+| `--log-perf` | 打印逐帧耗时；单帧超过 16 ms 时追加 `perf-spike:` 明细（`wolf_us`/`sync_copy_us`/`sync_copy_bytes`/`sync_upload_us`/`upload_rebuilds`/`page_resizes`/`draw_us`） | `GameView.gd::_print_perf_spike` |
+| `--touch-mode` | 强制触屏模式（影响平台默认档位，如静止降帧默认值） | `GameView.gd` |
 
 ## 4. 验收结果（2026-11-10）
 
@@ -253,6 +299,40 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
 - **标题**：CE43 现在是标题菜单进入沿的一次性渲染器，Godot 标题菜单匹配
   Rust 的 4-picture 状态；鼠标/滚轮高亮仍通过显式 restart 重绘。
 
+### 0.1.5 前端线：图集分页 / 缓存上限 / 静止降帧 / 字体子集（2026-12-20 ~ 12-23，未发版）
+
+- **静止降帧**：`GameView.gd` 的 `IDLE_THROTTLE_ENTER_FRAMES := 180`（约 3 秒无
+  输入才降频）；桌面默认关、触屏移动端默认开（`_is_mobile_touch()`）。开关状态写
+  `user://frontend.cfg` 的 `[frontend] idle_throttle`，**不进 WOLF 存档**；
+  `QuickSettingsPanel` 扩为 5 行（`PANEL=Rect2(222,102,580,372)`、`ROW_COUNT=5`），
+  第 5 行即「静止降帧」，鼠标/触控/键盘/手柄/悬停与焦点回绕全覆盖。降帧是否允许
+  由两层判定：Rust 侧 `Game::can_idle_throttle()`（只在停等玩家输入、且无补间/淡入淡出/自动推进时为 true）+ GDScript 侧 `_update_idle_throttle`（无按键/触摸/滚轮、无浮层与模态、非 capture/自动/跳过模式、无 BGM/BGS 补间、音频未暂停）。覆盖顺序：命令行 `--idle-throttle` / `--no-idle-throttle` > `WOLF_IDLE_THROTTLE` > `user://frontend.cfg` > 平台默认（桌面关、触屏移动端开）。
+- **图集分页**：`crates/wolf-game/src/paged_atlas.rs` 的 `PagedAtlas` 接管图集页，
+  空闲回收阈值 `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12`、`IDLE_RECLAIM_AFTER_FRAMES=900`
+  （15 秒）；桌面页预算 `DESKTOP_ATLAS_MAX_PAGES := 24`（`GameView.gd:136`，经
+  `WolfGame.set_atlas_max_pages` 下发）。页面纹理固定为 `1024×512` / `1024×1024`
+  两档，同档内容增长只做 `ImageTexture.update`，跨 512 行才重建一次；`_sync_atlas()`
+  用 total revision 做 `O(1)` 稳态早退。切图、回标题与读档会推进 `scene_epoch`，
+  主动回收非固定页。
+- **缓存上限**：资产缓存 `DESKTOP_ASSET_CACHE_BYTES = 64 MiB`（Android 128 MiB、
+  iOS 64 MiB，可由 `--asset-cache-mb=` / `WOLF_ASSET_CACHE_MB` 覆盖，钳制
+  16..512 MiB）；音频缓存 `AUDIO_CACHE_LIMIT := 64` 条 /
+  `AUDIO_CACHE_MAX_BYTES := 24 * 1024 * 1024`。曾把桌面资产缓存试降到 24 MiB，
+  S3b 立即退化到 3.45–3.47 FPS，已回退 64 MiB 并在代码里留了约束注释。
+- **字体**：Android 优先加载数据目录的 `Lolita.ttf`（子集 772,332 B / 2,254
+  glyphs），粗体复用同一 `FontFile` 并加 `variation_embolden=0.22`
+  （`ANDROID_BUNDLED_EMBOLDEN`），同时保留系统 fallback；系统 CJK fallback 的粗体
+  变体用 `variation_embolden=0.25`。子集字体门禁是
+  `godot/tests/text_probe.gd -- --mode=check`，输出
+  `check: bundled Lolita.ttf PASS | regular_fallbacks=N`（已进
+  `tools/smoke-godot.sh`）。
+- **前端键位**（`GameView.gd`）：`F2` 打开 QuickSettingsPanel、`L` 打开 Backlog、
+  `H` 进入隐藏 UI、`F4` 循环显示缩放。注意 `crates/wolf-cli/src/hotkeys.rs` 里的
+  `F2/F3/F4` 是 **CLI 模拟器**键（stats/debug/backlog），两套键位不要混用。
+- **未发版**：以上全部属于 0.1.5 预发布线，当前**无 tag / 无 Release**；
+  Android 子集包与 PC 性能数字仍需实机复验（见
+  [../HANDOFF_M0.md](../HANDOFF_M0.md) §11.1 的 `needs-runtime` 条目）。
+
 ## 5. 已知缺口
 
 - 文字几何已对齐，剩余差异来自栅格器：Rust swash hinting vs Godot FreeType
@@ -275,7 +355,8 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
   运行态字段用默认值（零售两存档本身也不同），不影响本作 resume。
 - 读档界面已从 Godot 输入走通；**游戏内存档点**（`SampleMapA ev5 "セーブ"`
   调 CE14）尚未做脚本化端到端写槽验证——需要先把角色移动到存档点再做 OK。
-- 数据根仍是外部目录；P3 才做导出打包。
+- 数据根仍是外部目录；导出打包已完成（0.1.4 已发布，0.1.5 预发布中），三端打包与
+  资产规则见 [../release/PACKAGING.md](../release/PACKAGING.md)。
 
 ## 6. 下一步
 
@@ -287,7 +368,10 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
 3. 存档 Part1 运行态字段（图形/方向/路线/页表）补全；当前最小字段已能让
    本作 resume。
 4. 长程 parity 扩到日常循环/结局链，并加入变量/事件轨迹对照（不只统计计数）。
-5. 导出打包：把 `Data/` 与 DLL 一起放进 P3 发行包。
+5. 实机验收（`needs-runtime`）：Android 子集 APK 的触控/懒字体/内存、PC S3a
+   滤镜与 1% Low/读档 BGS、iOS Actions 编译与导出响应。离线门禁（fmt/clippy、
+   workspace test、27 套无头冒烟、`release_audit` leaks=0）已全绿，但**不能**把
+   离线数字当实机结论。
 
 ## 7. 坑与约定
 
@@ -312,6 +396,15 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
   `m14_visual_regression` 的 `depends_on_save` 守卫会在 fixture 漂移时跳过。
 - **滚轮语义**：标题/op102 选项直接移动光标；CE131 存档网格滚轮 = 左右页键
   （上滚上一页、下滚下一页），不是逐槽滚动。
+- **静止降帧的覆盖顺序**：命令行 `--idle-throttle` / `--no-idle-throttle` >
+  环境变量 `WOLF_IDLE_THROTTLE` > `user://frontend.cfg` 的 `idle_throttle` >
+  平台默认（桌面关、触屏移动端开）。面板切换会把命令行覆盖清掉（写回配置文件）。
+- **桌面资产缓存 64 MiB 是下限**：`DESKTOP_ASSET_CACHE_BYTES` 试降到 24 MiB 会让
+  S3b 夜间 UI 从 60.00 FPS 退化到 3.45–3.47 FPS（资产反复重解码）；`--asset-cache-mb=`
+  虽允许调到 16 MiB，但**不要**用它做长期配置。
+- **图集页预算**：桌面 `DESKTOP_ATLAS_MAX_PAGES := 24`（仅桌面下发，移动端用默认
+  预算）；空闲回收阈值 `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12` /
+  `IDLE_RECLAIM_AFTER_FRAMES=900`，调低会引发周期性重解码与重上传尖刺。
 - **不要提交**：`godot/.godot/`、`godot/bin/*.dll`、`work/`。`.gdextension`
   配置文件要提交。
 - **数据根不要进工程**：`work/Data` 176 MB，继续 gitignore；玩家侧后续用外部

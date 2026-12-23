@@ -74,7 +74,7 @@ CE95 用两个窗口图元（主面板 + 底部说明条）、九行文本图元
 - `crates/wolf-game/tests/m3_visual_text.rs`：CE264 文本 quad 期望从 5 改为 7，
   这是应用 `290` 位移后的正确分栏；其余 6 条不变。
 - 全量：`cargo fmt --all`；`cargo test -q --workspace` exit 0；
-  `WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify`
+  `WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`
   **PASS 64 / 1 SKIP(dxarchive.header)**。
 - 截图：
   `./target/debug/wolf-cli.exe --root work/Data capture --event 132 --frames 180

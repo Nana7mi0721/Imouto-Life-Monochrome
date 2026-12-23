@@ -30,7 +30,7 @@
 //! Run with data:
 //!
 //! ```text
-//! WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_perf_baseline -- --nocapture
+//! WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_perf_baseline -- --nocapture
 //! ```
 //!
 //! Without data the test prints a skip line and returns, so the default workspace

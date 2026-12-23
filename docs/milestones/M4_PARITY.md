@@ -71,9 +71,9 @@ M4 的目标：让 Rust 重写在**玩家可感知层面**与零售 2.03 等价�
 
 ```bash
 cargo test -q --workspace
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --tests --no-fail-fast
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify --wolf <安装目录>/Data.wolf
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --tests --no-fail-fast
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify --wolf <安装目录>/Data.wolf
 # 截图：标题 / 读档（SaveData01）/ 状态面板 / 夜菜单 / 商店 / 相册
 wolf-cli capture --menu-only --frames 120 --out work/out/shots/title.png
 wolf-cli capture --load-save work/Data/Save/SaveData01.sav --frames 120 --out work/out/shots/bedroom.png

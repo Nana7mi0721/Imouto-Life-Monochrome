@@ -4,7 +4,7 @@
 
 ## 方法
 
-- 数据根 `WOLF_DATA_ROOT=work/Data`；缺数据整测跳过、exit 0。
+- 数据根 `WOLF_DATA_ROOT="$PWD/work/Data"`；缺数据整测跳过、exit 0。
 - 每个事件全新 `Game::new` → `start_engine_events()` → `load_save(Save/SaveData01.sav)` → 预热 5 帧 → 校验卧室 HUD → `screen.clear()` → `start_event(id)`；指针移到 (-1,-1) 防止注入的 OK 触发地图按钮。
 - **真实输入**：`auto_advance=false`、`auto_choice=false`；每帧给 `game.key_bits` 赋 28 帧循环里的值（决定/下/上/サブ/キャンセル 轮流按下再松开），引擎在帧末把按键存入 `previous_keys`，因此脚本看到的是「新鲜按下」。消息推进与 opcode-102 选项导航全部由注入按键驱动。
 - 帧预算默认 1800 帧、单事件墙钟上限 6s；连续 900 帧无可观测变化判为停滞。事件主实例消失即 `ended`。
@@ -135,4 +135,4 @@ CE212「フキダシ会話文表示」是被其它事件**带参调用**的气�
 
 - 与 task-11 冒烟相比，加入真实输入后有 84 个事件自然结束（冒烟 180 帧预算下仅 71 个结束）：消息推进与菜单选择确实由注入按键驱动，说明这些事件在真实操作下可达。
 - CE297 スタッフロール / CE298 素股処理 属长时演出，1800 帧内未播完，归为等待/播放中而非失败。
-- 复现：`WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_event_inputs -- --nocapture`（约 7s；`M3_IDS`/`M3_INPUT_FRAMES`/`M3_INPUT_SECS` 可调）。
+- 复现：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_event_inputs -- --nocapture`（约 7s；`M3_IDS`/`M3_INPUT_FRAMES`/`M3_INPUT_SECS` 可调）。

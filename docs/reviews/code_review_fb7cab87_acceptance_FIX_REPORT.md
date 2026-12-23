@@ -1,6 +1,6 @@
 # `fb7cab87` 验收报告整改记录（REV-01..REV-04）
 
-- **输入**：`docs/reviews/code_review_fb7cab87_acceptance_report.md`
+- **输入**：`code_review_fb7cab87_acceptance_report.md`（`docs/reviews/` 为本地工作区，未入库）
 - **基线**：`fb7cab87`（方案二显示文本清洗与三端接入）
 - **结论**：1 项 P1 与 3 项 P2 已收口；未重建 0.1.3 候选包，未创建
   tag/Release

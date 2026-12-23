@@ -96,10 +96,10 @@ CE259 休日菜单 pc20/29/38/53/160/2664。
 ## 5. 验收
 
 ```
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_endings
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_endings
 # 6 passed
 
-WOLF_DATA_ROOT=work/NoSuchData cargo test -q -p wolf-game --test m3_endings
+WOLF_DATA_ROOT="$PWD/work/NoSuchData" cargo test -q -p wolf-game --test m3_endings
 # 6 passed（全部 skip）
 ```
 

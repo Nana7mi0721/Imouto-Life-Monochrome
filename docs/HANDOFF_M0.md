@@ -16,7 +16,7 @@
 第一步，按顺序读这些文件（都在 Imouto Life/docs/ 下）：
 1. HANDOFF_M0.md ← 本文件，全部结论与陷阱都在里面
 2. GPT_RESEARCH_GROUPS.md（附 B 有里程碑表与数据勘察结论）
-3. docs/research/gpt-reports/ 下 deep-research-report*.md 共 6 份 + GPT_RESEARCH_GROUPS.md（GPT 调研报告，其中若干条已被数据实测推翻，HANDOFF_M0.md §7 有采信/推翻清单）
+3. docs/research/gpt-reports/ 下 deep-research-report*.md 共 6 份 + GPT_RESEARCH_GROUPS.md（GPT 调研报告，其中若干条已被数据实测推翻，HANDOFF_M0.md §7 有采信/推翻清单）。**注意：`docs/research/` 为本地工作区（`.gitignore` 屏蔽，未入库），新克隆的仓库里没有这批原始报告；§7 的采信/推翻清单是唯一入库口径。**
 
 然后：
 - 在 Imouto Life 建 git 仓库 + Cargo workspace（7 个 crate 从 imoto life 复制），按 HANDOFF_M0.md §5 的 M0 清单逐条做；
@@ -195,6 +195,9 @@ Sys 变量（type 6，135 行）中 row 104 = `Ｘスクロール値`、row 105 
 
 报告在 `docs/research/gpt-reports/deep-research-report.md`..` (5).md`（7,485 / 10,513 / 7,360 / 6,822 / 9,865 / 10,418 B），前置问题组同目录 `GPT_RESEARCH_GROUPS.md`。**总体质量参差：多为二手攻略，凡与数据冲突一律以数据为准。**
 
+> **存放位置**：`docs/research/` 已被 `.gitignore` 屏蔽，这 6 份原始报告只保留在本机，不随仓库分发；
+> 下表的采信/推翻判定是入库后的唯一权威口径。
+
 | 结论 | 判定 |
 | --- | --- |
 | 正式日文名 `妹！せいかつ ～モノクローム～`，作者 いぬすく，2019 年 8 月（readme 写 08-11，报告写 08-22） | 采信（日期取 readme） |
@@ -262,6 +265,35 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
 ### 11.1 当前状态（2026-12-23）
+
+* **2026-12-23 文档对齐审计与屏蔽目录清理（未发版，不改玩法与存档语义）**：
+  `docs/research/` 已加入 `.gitignore` 屏蔽清单（与 `plans/`、`reviews/`、`攻略文档/`、
+  `相关链接.txt` 同列）；`docs/research/gpt-reports/` 7 份原始调研报告移出 Git 索引
+  （保留本机，§7 的采信/推翻清单是入库口径）；删除已落地/已放弃的旧工单 3 篇，
+  其余 19 份本地文件因仍被引用或属当前发包线而保留。全仓死链修正 20+ 处
+  （`docs/wiki文档/` 旧目录名、`docs/M3_*` 前缀、`tint.rs` 双前缀、姊妹作仓库绝对路径、
+  已删除的 `work/out/T13_OLD_BUG_DOC_AUDIT.md`、被忽略文件引用等），相对链接校验
+  163 个文件 **0 断链**。事实订正：`README`/`README_EN` 的「100% 像素」→ 实测 99.779%、
+  「双端」→ 三端、F2/F3/F4 拆成前端键位与 CLI 模拟器键位；`CONTRIBUTING.md` 补齐
+  fmt/clippy/release_audit/tools 49/49/tools-package 71/71/smoke 27 套闸门与发布授权、
+  iOS 只发 full IPA 两条硬规则；`CHANGELOG.md` 补 0.1.5 性能与加固线（此前 12-20~12-23
+  完全未记录）；`PACKAGING.md` 补 §8.19/§8.20；`PROJECT_ASSETS.md` 代码规模刷新为
+  232 .rs / 152,405 行 / 1,568 `#[test]`；`ASSETS.md` 补字体子集；
+  `IOS_PRIVATE_BUILD.md` 补 0.1.5 engine-only IPA（20,873,770 B，**仅中间产物**）；
+  `GODOT_MIGRATION.md`/`GODOT_DEBUGGING.md` 补 0.1.5 前端线；`ENGINE_BEHAVIOR.md`
+  §1.6 标注 wgpu 仅为 CLI/legacy 路径、§3 `OPEN-05` 收窄到与 §1.4 自洽；新增
+  `docs/milestones/M10_PERF_0.1.5.md`。现行文档与测试注释的 `WOLF_DATA_ROOT=work/Data`
+  统一改成绝对形式，避免相对路径静默 skip 的假全绿。**基线偏差（非本轮回归）**：
+  默认 `cargo test -q --workspace` 在本机 exit 101、红 46 项，`git stash push -- crates/`
+  在 `b0ee5bb` 上同样失败——根因是玩家游玩覆盖了 `work/Data/Save/`（`System.sav`
+  sha256 `cff0f84e…` ≠ 零售备份 `aaf62fc5…`）；换回干净零售档后 `wolf-game` 由 44 红降到
+  12 红，剩余 12 项是长期记录的既有差异。**未擅自覆盖玩家存档**，已把两条例外写进
+  AGENTS.md §2。验证：`cargo fmt --all -- --check` 通过、`release_audit --repo-scan`
+  `leaks=0`、`tools` 49/49、`tools/package` 71/71 全绿、文档相对链接 0 断链。
+  清理：删除本轮探针（`work/out/datacheck/` 175 MB 数据副本、`work/out/_*.py`、
+  `target/debug/examples`、`target/test-scratch`），清理后 `du -sh .` = **1.8G**
+  （`work` 1.6G / `work/Data` 184M / `work/out` 1.4G / `target` 81M）。
+  未创建 tag/Release、未上传资产。
 
 * **2026-12-23 `0.1.5` Batch A 发包前 14 项整改（未发版）**：
   QuickDock/Toast/徽章已移出顶部 HUD，补齐外边收起抬手吞噬与多指吞并；Backlog 只由主滚动触点驱动并在 100 ms 停顿后清惯性。图集失败不再提交 generation，异步 BGM/BGS 后台取消恢复实际播放曲目，前台低内存立即恢复渲染而后台仍只 trim，Android `Lolita.ttf` 缺字时才懒挂 regular/bold 系统 fallback，GPU `UPDATE_ONCE` 冻屏抓帧临时隐藏三层浮屏。Rust 读档会停旧 BGS、命令单路径消费，回标题补齐缓存/侧栏/CE258/自动存档/SE 清理；iOS 大存档导出复制移到后台队列并迁移 iOS 14+ 导出 API。打包审计强制 iOS Data 验证、delta 媒体 staging 校验后原子替换、下载重定向强制 HTTPS。
@@ -1667,7 +1699,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   `docs/engine/ENGINE_BEHAVIOR.md` §3.2、`docs/engine/RE_GAME_EXE.md` 与 `docs/re/*.md`；
   其中可落地部分**已改到 crates/**（提交 4ac380d）。
 * 验证基线：`cargo test -q --workspace` **exit 0**；本作数据套件
-  `WOLF_DATA_ROOT=$PWD/work/Data cargo test -q --workspace --no-fail-fast` 仅 7 个
+  `WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace --no-fail-fast` 仅 7 个
   既有姊妹作期望差异（auto_events 3、db 2、game title 2）；
   `wolf-cli verify` **PASS 64 / 1 SKIP**（dxarchive.header）。
 * 2026-11-03：opcode 102 的空可选行动不再画成 `0` 行（CE245 夜菜单 5 行、CE248 游戏菜单 4 行）；

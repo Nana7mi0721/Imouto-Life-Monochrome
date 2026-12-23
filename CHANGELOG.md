@@ -6,6 +6,52 @@
 
 ## [未发布]
 
+### 0.1.5 性能与加固线（2026-12-20 ~ 2026-12-23，**未发版**）
+
+- **图集内存回收与桌面 S3a/S3b 收口**：`PagedAtlas` 空闲页回收
+  （`IDLE_RECLAIM_MIN_ACTIVE_PAGES=12`、`IDLE_RECLAIM_AFTER_FRAMES` 300→900），
+  桌面 24 页上限；`Assets` 增加差分底座引用计数与 `load_for_atlas()` /
+  `evict_non_base()`，按 `scene_epoch` 在切图、回标题与读档后回收非固定页；
+  桌面资产缓存 `DESKTOP_ASSET_CACHE_BYTES` 保持 **64 MiB**（`WOLF_ASSET_CACHE_MB`
+  可覆盖；曾试降 24 MiB 导致 S3b 退化到 3.47 FPS，已回退并留约束注释）；
+  音频缓存上限 64 条 / 24 MiB；`SaveSummaryCache` 代际与指纹缓存 + opcode 221 的
+  `Rc<SaveFile>` 缓存（16 条）。
+- **静止降帧开关**：`IDLE_THROTTLE_ENTER_FRAMES=180`；桌面默认关、移动端默认开；
+  `--idle-throttle` / `--no-idle-throttle` 与 `WOLF_IDLE_THROTTLE` 覆盖
+  （CLI 优先）；配置只写 `user://frontend.cfg` 的 `[frontend]` 段，不进存档；
+  `QuickSettingsPanel` 扩为 5 行并新增第 5 行「静止降帧」。
+- **图集同步与 1% Low 离线优化**：`_sync_atlas()` 以 total revision 做 `O(1)`
+  稳态早退；普通页固定 `1024×512` / `1024×1024` 两档纹理，同档内容只
+  `ImageTexture.update`，跨 512 行只 resize 一次，全部页共享一个临时 `Image`；
+  `--log-perf` 新增超 16 ms 的 `perf-spike` 明细（wolf / copy / upload /
+  rebuild / resize / draw）。
+- **Android 中文字体与 Lolita 子集**：Android 优先加载数据目录 `Lolita.ttf`，
+  粗体复用同一 `FontFile` 加 `embolden=0.22` 并保留系统 fallback；iOS/Windows 的
+  CJK 校验同步加强。字体子集由 **11,949,844 B / 35,893 glyphs** 降到
+  **772,332 B / 2,254 glyphs**（2,248 字符，约 -93.5%），原字体备份在
+  `work/out/font_subset_backup/Lolita.full.ttf`。
+- **0.1.5 干净重打与计分 v2**：用当前源码重建 `work/out/dist/godot/0.1.5`，
+  `ImoutoLife-0.1.5-windows-amd64.zip` **93,703,769 B**、
+  `…-windows-amd64-setup.exe` **88,206,363 B**，包内 `Data/Save` 仅 `System.sav`；
+  Android 子集包 `ImoutoLife-0.1.5-android-arm64.apk` **91,713,408 B**。
+  基准计分新增独立 `scoring_version = 2.0`，冻结原始数据复算综合分 **112.65**
+  （load 115.25 / smoothness 125.17 / efficiency 95.67），v1.1 历史口径 97.23 保留；
+  PC v2 综合分 98.10。
+- **Batch A 发包前 14 项整改**：QuickDock / Toast / 徽章移出顶部 HUD 并补齐外边
+  收起、抬手吞噬与多指吞并；Backlog 只由主滚动触点驱动并在 100 ms 停顿后清惯性；
+  图集失败不再提交 generation；异步 BGM/BGS 后台取消后恢复实际播放曲目；
+  前台低内存立即恢复渲染、后台仍只 trim；Android 仅在 `Lolita.ttf` 缺字时懒挂
+  regular/bold 系统 fallback；GPU `UPDATE_ONCE` 冻屏抓帧临时隐藏三层浮屏；
+  Rust 读档停旧 BGS、命令单路径消费；回标题补齐缓存 / 侧栏 / CE258 / 自动存档 /
+  SE 清理；iOS 大存档导出复制移到后台队列并迁移 iOS 14+ 导出 API；打包审计强制
+  iOS Data 验证、delta 媒体 staging 校验后原子替换、下载重定向强制 HTTPS。
+- **离线门禁**：`cargo fmt` / `cargo clippy`、隔离数据根的 `cargo test -q --workspace`、
+  Godot **27 套**无头脚本、`tools` 49/49、`tools/package` 71/71、
+  `release_audit --repo-scan`（`leaks=0`）全绿；`wolf-cli verify` PASS 64 / 1 SKIP。
+  **`needs-runtime`**：Android 子集 APK 的触控 / 懒字体 / 内存、PC S3a 滤镜与
+  1% Low / 读档 BGS、iOS Actions 编译与导出响应仍未实测。**未创建 tag / Release、
+  未上传任何发布资产。**
+
 ### 三端发布工具链与 iOS Actions 改造
 - **三端默认使用 aggressive 定制模板**：`package-godot.sh`、`package-android.sh`、
   `package-ios.sh` 统一通过 `tools/package/custom_template_lookup.sh` 自动发现

@@ -2,6 +2,11 @@
 
 本目录存放项目历次系统性代码审查（Code Review）、深度审计任务书、修复落地交接与专项问题处置报告。
 
+> **本目录为本地工作区（`.gitignore` 屏蔽 `/docs/reviews/`）**：表内“已入库”文件随仓库分发；
+> “本地留存”文件只存在于本机，不随仓库分发，但其结论已在对应已入库报告、CHANGELOG.md
+> 或 [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 中留档。历史细节按 AGENTS.md 约定留在本目录，
+> 当前实现的权威口径以 [../HANDOFF_M0.md](../HANDOFF_M0.md) 与 [../milestones/](../milestones/README.md) 为准。
+
 ## 1. 核心审查事实源与修复交接
 
 | 文件 | 状态 | 范围与内容 |
@@ -11,6 +16,7 @@
 | [TASKS_REMAINING_BUGS.md](TASKS_REMAINING_BUGS.md) | 现行 · 执行记录 | 缺陷修复任务卡分工、写作用域与执行状态台账 |
 | [GEMINI_FULL_AUDIT_GUIDE.md](GEMINI_FULL_AUDIT_GUIDE.md) | 现行 · 审查指南 | 全量只读审计任务书（需求闭环、正确性、性能、素材封包检查标准） |
 | [full_codebase_deep_audit_d82037a.md](full_codebase_deep_audit_d82037a.md) | 现行 · 审计事实源 | 基线 `d82037a` 全仓冷启动审计：P0 存档 OOM、4 个 P1 与 5 个 P2 |
+| [full_static_code_review_bedd7a1.md](full_static_code_review_bedd7a1.md) | 历史 · 静态审查原始报告 | `bedd7a1` 全量静态代码审查原始报告（结论已并入同批 `_FIX_REPORT`） |
 
 ## 2. 轮次修复报告（Fix Reports）
 
@@ -27,8 +33,38 @@
 | [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `37955f8` 全量审计逐项核实：N1–N5、计时器组 N6、11 处注释、诊断/冻结帧性能与打包控制台 |
 | [full_codebase_deep_audit_d82037a_FIX_REPORT.md](full_codebase_deep_audit_d82037a_FIX_REPORT.md) | 现行 · 修复交接 | 上述审计的逐项整改、回归测试、实包 delta sweep 与发布状态说明 |
 | [code_review_f6881207_m8_ui_ux_FIX_REPORT.md](code_review_f6881207_m8_ui_ux_FIX_REPORT.md) | 现行 · 修复交接 | 基线 `f6881207` M8 首轮验收：4 项 P1 + 3 项 P2 的描边/字重、关闭手势、桌面提示、快捷栏热区、会话镜像与释放保护修补 |
+| [code_review_c87462a2_rng_acceptance_FIX_REPORT.md](code_review_c87462a2_rng_acceptance_FIX_REPORT.md) | 现行 · 修复交接 | RNG 验收轮的修复落点（输入报告本地留存：`code_review_c87462a2_rng_acceptance_report.md`） |
+| [code_review_fb7cab87_acceptance_FIX_REPORT.md](code_review_fb7cab87_acceptance_FIX_REPORT.md) | 现行 · 修复交接 | 验收轮的修复落点（输入报告本地留存：`code_review_fb7cab87_acceptance_report.md`） |
+| [full_static_code_review_bee519fe_FIX_REPORT.md](full_static_code_review_bee519fe_FIX_REPORT.md) | 现行 · 修复交接 | `bee519fe` 静态审查修复（输入报告本地留存：`full_static_code_review_bee519fe_report.md`） |
+| [rng_and_random_events_fidelity_audit_FIX_REPORT.md](rng_and_random_events_fidelity_audit_FIX_REPORT.md) | 现行 · 修复交接 | 随机与随机事件保真度审计的修复落点（输入报告本地留存：`rng_and_random_events_fidelity_audit_report.md`） |
+| [lossless_delta_v2_media_compression_FIX_REPORT.md](lossless_delta_v2_media_compression_FIX_REPORT.md) | 现行 · 修复交接 | 无损差分 v2 媒体压缩工单的修复落点（工单本地留存：`lossless_delta_v2_media_compression_workorder.md`） |
+| [sensor_landscape_investigation_and_workorder_FIX_REPORT.md](sensor_landscape_investigation_and_workorder_FIX_REPORT.md) | 现行 · 修复交接 | 传感器景观勘察工单的修复落点（工单本地留存：`sensor_landscape_investigation_and_workorder_report.md`） |
+| [plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md](plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md) | 现行 · 修复交接 | 文本清理与编码整改的修复落点（原始报告本地留存：`plan2_text_cleanup_and_encoding_remediation_report.md`） |
+| [huacnlee_cargo_adoption_FIX_REPORT.md](huacnlee_cargo_adoption_FIX_REPORT.md) | 历史 · 环境记录 | `huacnlee/cargo` 本机接入与验证（工单已收口删除） |
+| [regression_audit_and_progress_bar_fix_adac9c3.md](regression_audit_and_progress_bar_fix_adac9c3.md) | 历史 · 回归修复 | `adac9c3` 进度条与回归修复记录 |
 
 ## 3. 云端只读审查轮次
 
 - 最新现行轮次：[cloud_audit_2026-11-18_e716f08/](cloud_audit_2026-11-18_e716f08/)（基线 `e716f08`）
 - 历史已归档轮次：[../archive/reviews/](../archive/reviews/README.md)（含 `cloud_audit_2026-11-17_2411996/`）
+
+## 4. 本地留存的工单与原始输入（不入库）
+
+以下文件只存在于本机，用于回溯审计链；结论已登记在已入库报告与进度日志中：
+
+| 文件 | 主题 | 结论留档位置 |
+|---|---|---|
+| `work_order_003fa458_v015_release_fixpack.md` | 0.1.5 发包前 14 项整改（Batch A） | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-23 条目、CHANGELOG.md |
+| `work_order_f38f645f_v015_final_hardening_and_perf.md` | 0.1.5 加固与性能 Batch B/C | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-20 条目、CHANGELOG.md |
+| `work_order_d6093022_two_phase.md` | 两阶段安全纵深加固 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-18 条目、CHANGELOG.md |
+| `work_order_audit_da945228_remediation.md` | 审计整改轮 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
+| `work_order_round2_audit_397a3828_remediation.md` | 第二轮审计 22 项整改 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
+| `code_review_c87462a2_rng_acceptance_report.md` | RNG 验收原始报告 | `code_review_c87462a2_rng_acceptance_FIX_REPORT.md` |
+| `code_review_fb7cab87_acceptance_report.md` | 验收轮原始报告 | `code_review_fb7cab87_acceptance_FIX_REPORT.md` |
+| `code_review_f6881207_m8_ui_ux_acceptance_report.md` | M8 UI/UX 验收原始报告 | `code_review_f6881207_m8_ui_ux_FIX_REPORT.md` |
+| `full_static_code_review_bee519fe_report.md` | 静态审查原始报告 | `full_static_code_review_bee519fe_FIX_REPORT.md` |
+| `rng_and_random_events_fidelity_audit_report.md` | 随机保真度审计原始报告 | `rng_and_random_events_fidelity_audit_FIX_REPORT.md` |
+| `lossless_delta_v2_media_compression_workorder.md` | 无损差分工单 | `lossless_delta_v2_media_compression_FIX_REPORT.md` |
+| `sensor_landscape_investigation_and_workorder_report.md` | 传感器勘察原始报告 | `sensor_landscape_investigation_and_workorder_FIX_REPORT.md` |
+| `plan2_text_cleanup_and_encoding_remediation_report.md` | 文本/编码整改原始报告 | `plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md` |
+| `lwsmf_to_monochrome_transferable_features_analysis.md` | 姊妹作 LWSMF 可迁移特性分析 | [../plans/](../plans/README.md) 路线图、[../HANDOFF_M0.md](../HANDOFF_M0.md) |

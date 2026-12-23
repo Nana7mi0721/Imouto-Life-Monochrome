@@ -4,12 +4,12 @@
 
 ## 方法
 
-- 数据根：`WOLF_DATA_ROOT=work/Data`（相对路径按仓库根解析）；`work/Data/MapData` 下仅有 8 个 `.mps`：Dungeon、Map002、Map003、Map024、Map031、SampleMapA、SampleMapB、TitleMap。本任务只覆盖注册的 5 张。
+- 数据根：`WOLF_DATA_ROOT="$PWD/work/Data"`（相对路径按仓库根解析）；`work/Data/MapData` 下仅有 8 个 `.mps`：Dungeon、Map002、Map003、Map024、Map031、SampleMapA、SampleMapB、TitleMap。本任务只覆盖注册的 5 张。
 - 结构断言：`wolf_format::mps::Map::parse` 解析 `.mps`，用 `Map::stats()`（`SlotStats`）读总槽数/空槽数（opcode 0 = 空指令）与 opcode 集合，直接读 `width/height/events/pages`。
 - 页激活：读 `Save/SaveData01.sav`，用 `wolf_game::savegame::read_save` 拿 `SavePart3` row0 的 302 个普通变量（`part3.normal_var(i)`）+ Sys3/Sys4 选项锚点，构造与真实读档一致的变量上下文，对每张图每个事件调用 `MapEvent::active_page_index(get_variable)`（条件变量是 WOLF magic，用 `wolf_vm::Magic::decode` 分类为普通/系统/自身/字面量后取值）。断言：**不 panic**，且返回的活动页下标恒 < 该事件页数。
 - 事件冒烟：对 `SampleMapA` 35 个事件，每个事件用**全新** `Game::new`（已内置全部公共事件、数据库与 `System.sav` 基线），`auto_advance=true`，`game.start_map_event(&map, id)` 只启动该事件第一页（隔离运行，避免 event0 开场白污染首行），跑 **bounded 120 帧**，记录 started / messages / pictures / `stats.warnings`；**warnings>0 即 fail**。
 - 地图切换：从 `.mps` 侧断言 Map003 的新游戏钩子页含 opcode 130（teleport 到 SampleMapA）；再 boot 新游戏（标题 menu1，`auto_choice`），断言运行诊断含 `130 Teleport: MapData/Map003.mps` 与 `130 Teleport: MapData/SampleMapA.mps`、`warnings==0`。读档 HUD 正常由 m1 断言，本文件不重复。
-- 复现：`WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_map_events`（约 8–10s；缺数据则全部 skip、exit 0）。
+- 复现：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_map_events`（约 8–10s；缺数据则全部 skip、exit 0）。
 
 ## 注册地图属性
 

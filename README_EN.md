@@ -13,7 +13,11 @@
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
 
-Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hybrid frontend**, achieving 100% pixel-level behavioral fidelity with the original engine while providing modern enhancements such as arbitrary viewport scaling, Windows/Android/iOS support, mod patching, and runtime TSV localization.
+Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hybrid frontend**, reproducing the original engine's logic and audiovisual behaviour with high fidelity (**99.779%** pixel match measured on the title screen) while providing modern enhancements such as arbitrary viewport scaling, Windows/Android/iOS support, mod patching, and runtime TSV localization.
+
+> **Status (2026-12-23)**: the latest published release is **v0.1.4**; **v0.1.5 is in
+> pre-release** (performance and hardening batches A/B/C are merged, but it is not
+> shipped yet — no tag, no Release, no published assets).
 
 </div>
 
@@ -49,9 +53,11 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
   - Built-in TSV-based streaming localization pipeline supporting dynamic language switching.
   - Record-level binary database patches and hot audio asset overrides without repacking archives.
 - **🔍 Runtime Inspector & Developer Overlays**
-  - **F2**: Statistics and event progression monitor.
-  - **F3**: Real-time Picture layer and VM state inspector.
-  - **F4**: Message history backlog review.
+  - **Godot frontend**: `F2` opens the quick settings panel, `L` opens the backlog,
+    `H` hides the UI, `F4` cycles the display scale.
+  - **Rust CLI simulator** (`wolf-cli play`): `F2` statistics and event progression
+    monitor, `F3` real-time Picture layer and VM state inspector, `F4` message history
+    backlog review, `F9` scale, `F11` fullscreen.
 
 ---
 
@@ -126,12 +132,18 @@ cargo build -q --workspace
 # Run offline unit tests (data-dependent tests are skipped safely)
 cargo test -q --workspace
 
-# Full regression testing with local game data (absolute path required)
-WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace
+# Regression testing with local game data (absolute path required; run per crate)
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate-name>
 
 # Baseline verification
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
 ```
+
+> **Why step 3 runs per crate**: `cargo test` uses each crate root as its working
+> directory, so a relative data path resolves inside the crate and the data-dependent
+> cases are **silently skipped** (a false all-green). On real data, a few crates (such
+> as `-p wolf-game`) still trip known sibling-game expectation/semantics diffs
+> (documented in [AGENTS.md](AGENTS.md) §2), which are not defects.
 
 ### 3. Running with Godot Frontend
 
@@ -200,6 +212,23 @@ See [docs/release/PACKAGING.md](docs/release/PACKAGING.md) for full delivery pip
   bash tools/package-android.sh
   ```
   Handles ARM64 cross-compilation, resource staging, zipalign, and release signing.
+- **iOS unsigned IPA**:
+  ```bash
+  bash tools/package-ios.sh --unsigned                      # macOS: exports the engine-only IPA
+  bash tools/inject-ios-data.sh <engine-only.ipa> <Data>    # Windows-friendly: injects Data
+  ```
+  On Windows the engine-only IPA can be built by GitHub Actions and injected locally
+  (see the `ios` profile of `tools/package_tui.py`). Releases only ship the **full IPA**
+  with Data injected; engine-only IPAs are build intermediates and must never be
+  uploaded to a Release or any user-facing asset.
+- **Three-platform packaging TUI**:
+  ```bash
+  python tools/package_tui.py --list        # lists every profile
+  python tools/package_tui.py --profile all # cli / playable / godot / android / ios
+  ```
+  Two macros are also available: `release` (godot+android+ios) and `windows-all`
+  (playable+godot); running without arguments opens the interactive menu. The TUI
+  auto-detects templates, toolchains and signing setup.
 
 ---
 
@@ -210,7 +239,10 @@ See [docs/release/PACKAGING.md](docs/release/PACKAGING.md) for full delivery pip
 - **[AGENTS.md](AGENTS.md)**: Automation and multi-agent development guidelines.
 - **[CHANGELOG.md](CHANGELOG.md)**: Release history and version updates.
 - **[tools/README.md](tools/README.md)**: Tooling and script reference manual.
-- **[docs/plans/](docs/plans)**: Architectural plans and touch optimization RFCs.
+- **docs/plans/, docs/reviews/, docs/research/**: planning, review and research
+  material (**local workspace** — shielded by `.gitignore` and not distributed with
+  the repository; distilled conclusions live in [docs/milestones/](docs/milestones)
+  and [docs/HANDOFF_PROGRESS.md](docs/HANDOFF_PROGRESS.md)).
 - **[docs/engine/ENGINE_BEHAVIOR.md](docs/engine/ENGINE_BEHAVIOR.md)**: WOLF engine behavioral specification.
 
 ---
@@ -219,7 +251,9 @@ See [docs/release/PACKAGING.md](docs/release/PACKAGING.md) for full delivery pip
 
 Issues and Pull Requests are welcome! Before getting started:
 1. Review [CONTRIBUTING.md](CONTRIBUTING.md) for conventions and workflow details.
-2. Ensure `cargo check -q --workspace` and `cargo test -q --workspace` succeed locally.
+2. Run the full verification gate before pushing (fmt / clippy / tests /
+   `wolf-cli verify` / `release_audit` / Godot smoke) — see
+   [CONTRIBUTING.md §4](CONTRIBUTING.md).
 3. Observe asset isolation policies: never commit proprietary commercial assets.
 
 ---

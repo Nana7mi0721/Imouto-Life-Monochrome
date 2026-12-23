@@ -84,13 +84,13 @@ op111 if 1100000 == 1
 ## 7. 验收命令
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh
 cargo test -q --workspace                     # exit 0（默认无数据，数据用例跳过）
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m2_input        # 5 passed
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m2_daily_loop   # 4 passed
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m2_hud_events   # 4 passed
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --lib                  # 229 passed
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m2_input        # 5 passed
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m2_daily_loop   # 4 passed
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m2_hud_events   # 4 passed
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --lib                  # 229 passed
 ./target/debug/wolf-cli.exe verify                                         # PASS 64 / 1 SKIP(dxarchive.header)
 ```
 
-已知非 M2 遗留：`WOLF_DATA_ROOT=work/Data` 跑整个 `-p wolf-game` 时，`m6_night_menu` 等姊妹作 M6 用例仍失败（本作 day-loop 语义不同，M6 按本作重写）；默认无 env 时按设计跳过。
+已知非 M2 遗留：`WOLF_DATA_ROOT="$PWD/work/Data"` 跑整个 `-p wolf-game` 时，`m6_night_menu` 等姊妹作 M6 用例仍失败（本作 day-loop 语义不同，M6 按本作重写）；默认无 env 时按设计跳过。

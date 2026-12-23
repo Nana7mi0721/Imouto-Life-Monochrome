@@ -50,7 +50,7 @@
   提取脚本 work/out/extract_jp_titles.py。
 
 ### 2.4 端口实测（boot 到标题选择窗口）
-WOLF_DATA_ROOT=work/Data 下探针测得：
+WOLF_DATA_ROOT="$PWD/work/Data" 下探针测得：
 - choices.options == [“menu1”,“menu2”,“menu3”]，choice_cursor() == 0。
 - choice_anchor() == (-1000,-1000)；sys(3) == -1000，sys(4) == -1000。
 - 屏幕只有 picture -2（SystemFile/TitleGraphic2.png），text_quads() 为空，messages 为空。
@@ -113,8 +113,8 @@ Boot → 选 menu2（cursor=1，auto_choice 延迟 2 帧）→ 逐帧观察到�
 
 运行：
 
-    cd '/e/Study/github program/Imouto Life' && source tools/env.sh
-    WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_title_visibility
+    cd "$(git rev-parse --show-toplevel)" && source tools/env.sh
+    WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_title_visibility
     # 结果：4 passed; 0 failed
     cargo build -q -p wolf-game   # exit 0
 

@@ -4,6 +4,15 @@
 用户 README、Windows 启动器与校验和。**不打包、不提交游戏数据**（`work/Data`、`.exe`
 都在 `.gitignore` 中）。
 
+> **出货口径（截至 2026-12-23）**：对外发布的只有 **Godot 导出线**——Windows NSIS
+> 安装包 + 便携 ZIP、Android 正式签名 APK、iOS **完整注入 Data 的 full IPA**。
+> 本文 §1–§7 的 `wolf-cli.exe` / `tools/package.sh` / `tools/package-playable.sh`
+> 属 **legacy playable 与诊断线**，只用于开发验证，不是出货产物。
+> iOS **只发 full IPA**：engine-only IPA 是 CI 构建中间产物，仅供本地注入 Data，
+> **禁止**上传 GitHub Release 或任何面向用户的发布资产。
+> 发布闸门：未经用户当轮明示授权，不得创建/推送 `v*` tag、创建或编辑 GitHub Release、
+> 上传任何发布资产。
+
 ## 1. 一键打包
 
 需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
@@ -20,7 +29,8 @@ py -3 tools/package_tui.py --profile ios --dry-run
 iOS 默认由 TUI 触发 GitHub Actions 的 `ios-unsigned.yml`（在 `macos-latest`
 上使用 aggressive 定制模板构建 engine-only IPA），下载后在本地注入 Data；
 不需要本机 macOS/Xcode。`tools/package-ios.sh` 仅作为 Actions runner 或
-维护者本机诊断的底层脚本。
+维护者本机诊断的底层脚本。注入结果必须经 `tools/release_audit.py --platform ios`
+审计，且**只允许把 full IPA 作为发布资产**。
 下面的命令仍可直接单独使用。
 
 msys / git-bash（推荐）：
@@ -100,7 +110,7 @@ ls -l work/out/dist/<version>/   # 期望：wolf-cli.exe README.txt Play-ImoutoL
 ```
 
 打包脚本只新增文件、不触碰 `src/` 与测试；如需回归验证，另跑
-`cargo test -q --workspace`、`WOLF_DATA_ROOT=work/Data cargo test -q --workspace` 与
+`cargo test -q --workspace`、`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace` 与
 `wolf-cli verify`。
 
 ## 6. 常见坑
@@ -114,6 +124,9 @@ ls -l work/out/dist/<version>/   # 期望：wolf-cli.exe README.txt Play-ImoutoL
 - 不改 `game.rs`/`tilemap.rs` 等范围外文件；本任务是纯打包交付物。
 
 ## 7. 可双击游玩的完整发布包（Playable Package）
+
+> **legacy playable 线**：本节产物（`wolf-launcher` + `runtime\wolf-cli.exe`）只用于
+> 本机验证与复现，不再作为对外发布物；出货包走 §8 的 Godot 导出线。
 
 前面的 `tools/package.sh` / `package.ps1` 是诊断包：只有一个 CLI 和 .cmd 启动器，
 不带游戏数据，适合开发验证。面向“像正常游戏一样双击 exe 就能玩”的交付使用：
@@ -1390,4 +1403,101 @@ https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.3 。
 `b60f0e1068b8203c426a1678e31e86c47009692648266d48790a96cd38d0dfd8`）
 下载内容一致。因标记为 pre-release，`v0.1.2` 仍为 latest 正式版。
 iOS 仍为无签名 IPA，需要用户自行重签后真机验证。
+
+### 8.19 0.1.4 最终发布（2026-12-13，已正式发布）
+
+本节取代 §8.18 作为当前**正式发布基线**。版本四处同步提升到 `0.1.4`：
+`Cargo.toml` `[workspace.package].version`、`godot/export_presets.cfg`
+（Windows `0.1.4.0` / Android `versionCode=9` / iOS `short_version=0.1.4`、
+`version=8`）、`godot/scripts/GameView.gd` 的 `APP_VERSION_FALLBACK`，
+以及 `Cargo.lock`。三端统一 `standard-lossless` 的 `WOLFDLT1` v2 媒体包
+（staging 733 文件 / 113,002,637 B → 70,907,383 B，-37.25%；
+`media.pak` 69,887,520 B / 66.65 MiB，严格 `T=0` 无损校验通过）。
+
+**产物**
+
+| 平台 | 文件 | 字节 | SHA-256 |
+|---|---|---:|---|
+| Windows | `work/out/dist/godot/0.1.4/Imouto Life.exe` | 52,584,520 | 见包内 `checksums.txt` |
+| Windows | `work/out/dist/godot/0.1.4/bin/wolf_gdext.dll` | 2,471,936 | 同上 |
+| Windows | `ImoutoLife-0.1.4-windows-amd64.zip` | 98,549,673 | `a1145b2c6e387b716ef5bed7ceff57c5e8028aa42429e11206697e050193c2b2` |
+| Windows | `ImoutoLife-0.1.4-windows-amd64-setup.exe` | 91,193,509 | `48a676a03d923123d1c12650f33e303f84c5162b35122acb97e05a754cf014d3` |
+| Android | `ImoutoLife-0.1.4-android-arm64.apk`（正式 release 证书） | 95,043,574 | `0efee425fc894f051511e1cb3a50edac3eb7f4e0ff3ee6c5d2cc57fbf32521e6` |
+| iOS | `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（engine-only，仅本地注入输入） | 26,647,365 | `869b7920d2b8bf54e7970da74d4af4de88725d78b38704dde1bcb1b9b6e1dff9` |
+| iOS | `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（full Data 注入版，**已发布**） | 116,761,513 | `2d25985a87adcb1989e8f0b4e235e2c31290b9cc04edd6fac674f263664af395` |
+
+- **Android**：签名证书 SHA-256
+  `568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f`，与 0.1.3
+  正式包同一证书，可直接覆盖升级；`versionCode=9` / `versionName=0.1.4`、
+  minSdk 24 / targetSdk 36、`libwolf_gdext.so` 2,293,752 B；
+  `verify-apk --require-so` 与 `release_audit` 均通过。
+- **iOS**：`Info.plist` 为 `0.1.4` / build `8`，Bundle ID `com.inusuku.imoutolife`，
+  最低 iOS 15.0，iPhone/iPad 仅左右横屏；含 `Data/BasicData/` 9 文件、
+  `Data/MapData/` 5 图、干净 `Data/Save/System.sav`、`Data/media.pak`
+  69,887,520 B 与 `Data/NotoSansCJKsc-Bold.otf` 17,002,248 B；38 个 ZIP 条目
+  CRC 全通过，`release_audit.py --platform ios` 输出
+  `RELEASE_AUDIT_OK files=2 bytes=116761619 archives=1 hashed=1`。
+- **验证**：`cargo fmt --all -- --check`、Clippy 通过；
+  `bash tools/smoke-godot.sh` exit 0（`pictures=4 sprites=4`、
+  `app_version_fallback=0.1.4`）；`wolf-cli verify` **PASS 64 / 1 SKIP**；
+  TUI `verify` 为 Windows checked=7 / CLI checked=3 / playable checked=4，
+  missing=0、failed=0。
+
+**发布状态**：annotated tag `v0.1.4` → `9486630`，GitHub Release `480244829`
+（设为 Latest），上传 5 个资产（Windows Setup/ZIP、Android 正式签名 APK、
+iOS **full IPA** 与 `SHA256SUMS.txt`）。**iOS engine-only IPA 未挂到任何 Release**，
+仅保留在 `work/out/ios-actions/` 作注入输入。完整记录见
+[`docs/milestones/M9_PACKAGE_0.1.4.md`](../milestones/M9_PACKAGE_0.1.4.md)。
+
+### 8.20 0.1.5 预发布线（2026-12-21，未发版）
+
+0.1.5 是 **性能与加固线**，截至 2026-12-23 **未发版**：无 tag、无 GitHub Release、
+未上传任何资产。版本源（`Cargo.toml` / `export_presets.cfg` / `APP_VERSION_FALLBACK`）
+**仍是 `0.1.4`**；本轮打包用 `--version 0.1.5` 由
+`tools/package/export_preset_template.py` 在导出前临时改写预设版本字段，
+退出时由 trap 恢复，避免预设为 `0.1.4.0` 时打包中止。
+
+**定制模板瘦身（`4.7.2-aggressive`，2026-12-20）**
+
+| 平台 | 模板 | 旧 | 新 | 变化 |
+|---|---|---:|---:|---:|
+| Windows | `godot_windows_template_release_x86_64.exe` | 52,120,576 B | 40,628,224 B | -11.5 MB / -22.1% |
+| Android | `android_release.apk` | 21,775,866 B | 17,673,150 B | -4.1 MB / -18.8% |
+| iOS | `ios.zip`（CI run #18 `50586839072`，模板哈希 `af388a94f2f9a257`） | 245,850,610 B | 226,600,724 B | -19.2 MB / -7.8% |
+
+**本地产物（未发布）**
+
+| 平台 | 文件 | 字节 | SHA-256 |
+|---|---|---:|---|
+| Windows | `ImoutoLife-0.1.5-windows-amd64.zip` | 93,703,769 | `5b3e1ffb…` |
+| Windows | `ImoutoLife-0.1.5-windows-amd64-setup.exe` | 88,206,363 | `9636abd4…` |
+| Android | `work/out/dist/android/0.1.5-fontsubset/ImoutoLife-0.1.5-android-arm64.apk` | 91,713,408 | 内含 `Lolita.ttf.blob=772,332 B`，APK 摘要 `3dd3e04b…` |
+| iOS | `work/out/ios-actions/ImoutoLife-0.1.5-ios-arm64-unsigned-engine.ipa`（**engine-only，禁止上传**） | 20,873,770 | `29549f01…` |
+| iOS | `work/out/dist/ios/0.1.5/ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`（full IPA） | 110,987,807 | `204f0706…` |
+
+- **Windows**：用当前源码、64 MiB 桌面默认缓存、`4.7.2-aggressive` 模板、
+  子集 `work/Data/Lolita.ttf` 与干净零售 `work/out/retail_saves/System.sav`
+  重建 `work/out/dist/godot/0.1.5`；`Data/Save` 仅 `System.sav`、
+  `Data/Lolita.ttf` 772,332 B，包内 `Imouto Life.exe` 41,098,648 B、
+  `bin/wolf_gdext.dll` 2,671,616 B；内部 22 项与 ZIP/Setup 2 项 SHA-256 复验通过，
+  `release_audit --dist --platform windows` 输出 `RELEASE_AUDIT_OK files=23`。
+- **Android**：上表为**字体子集**候选包；已安装手机上的仍是旧全量字体包，
+  正式批次需安装子集 APK 后重新核对标题/恢复弹窗截图与 TTI/PSS，
+  不能把旧包数字当作最终值。
+- **iOS**：engine-only IPA 来自 Actions run **#19** `50591517847`
+  （`3590f72` 修复 engine-only 审计用 `--platform generic`），命中模板缓存
+  `af388a94f2f9a257`，8m12s 全绿；较 0.1.4 的 26,647,365 B 减少
+  5.8 MB / 21.7%。**engine-only 只作本地注入输入，禁止上传任何发布资产**；
+  对外只允许 full IPA。
+
+**离线门禁**：`cargo fmt --all -- --check`、Clippy（`--all-targets -D warnings`）、
+隔离数据根的 workspace 测试全绿；`bash tools/smoke-godot.sh` **27 套**全绿 exit 0；
+`wolf-cli verify` **PASS 64 / 1 SKIP**；`release_audit.py --repo-scan` `leaks=0`；
+`tools` 49/49、`tools/package` 71/71；子集字体门禁输出 `CJK gate PASS` 与
+`bundled Lolita.ttf PASS`。
+
+**未完成 / 待实机验证**：Android 子集包安装复验；PC 侧 S3a/S3b 1% Low 与夜间 UI
+延迟仍需真实 GL 窗口 10 秒探针实测；iOS 仍为无签名 IPA，需用户自行重签。
+0.1.5 的性能与加固明细见
+[`docs/milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)。
 

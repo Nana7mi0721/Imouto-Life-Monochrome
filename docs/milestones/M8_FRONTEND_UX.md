@@ -47,11 +47,12 @@
 - `godot/tests/frontend_integration.gd`：`failures=0`。
 - `godot/tests/frontend_touch_routing.gd`：`failures=0`。
 - `bash tools/smoke-godot.sh`：exit 0，`pictures=4 sprites=4` 基线保持。
-- `WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify`：PASS 64 / 1 SKIP。
+- `WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`：PASS 64 / 1 SKIP。
 
 ### 3.1 2026-12-10 验收修补
 
-基于 `docs/reviews/code_review_f6881207_m8_ui_ux_acceptance_report.md` 完成 7 项定点修复：
+基于验收报告（本地留存，未入库：`code_review_f6881207_m8_ui_ux_acceptance_report.md`；修复落点见
+`docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`）完成 7 项定点修复：
 
 - `QuickSettingsPanel`：激活分段改粗体无描边；关闭按钮 18px Bold 居中并悬停高亮；补齐右键与双指轻点关闭。
 - `TouchFeedback`：桌面隐藏 UI 恢复提示恢复计时与绘制。

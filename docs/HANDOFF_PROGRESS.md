@@ -722,7 +722,7 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   * **文档索引重建**：`docs/README.md` 重写为唯一文档地图，新增「引擎行为与逆向」（ENGINE_BEHAVIOR / RE_GAME_EXE / re/*）、「调研与实证」「翻译目录」「参考实现」「工具与工作区产物」「被引用但缺失的文档」六节；里程碑与 M3 专题表状态统一为完成。
   * **调研归档**：6 份 `deep-research-report*.md` + `GPT_RESEARCH_GROUPS.md` 移入 `docs/research/gpt-reports/`（同步更新 HANDOFF §0/§7 与 research/README 的路径）。
   * **工程约定同步**：AGENTS.md 的「进度段」规则改为「HANDOFF_PROGRESS 追加 + HANDOFF §11.1 摘要」；README.md 文档入口加 HANDOFF_PROGRESS 与 ENGINE_BEHAVIOR。
-  * **杂项**：`.gitignore` 增加 `/docs/wiki文档/`（用户本地攻略资料不入库）；`work/` 根下 15 份历史提交信息与 4 个一次性脚本移入 `work/out/_archive/`；修正 `crates/wolf-save/tests/typed.rs` 对不存在的 `docs/SAVE_FORMAT.md` 的引用。
+  * **杂项**：`.gitignore` 增加 `/docs/wiki文档/`（后改名为 `docs/攻略文档/`）（用户本地攻略资料不入库）；`work/` 根下 15 份历史提交信息与 4 个一次性脚本移入 `work/out/_archive/`；修正 `crates/wolf-save/tests/typed.rs` 对不存在的 `docs/SAVE_FORMAT.md` 的引用。
   * **验证**：`cargo test -q --workspace` exit 0；文档相对链接检查全部可解析；`git status` 仅含本次文档/索引改动。
 
 
@@ -2736,7 +2736,7 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
 
 * **2026-11-29 标准包媒体差分压缩可行性**：
   * 按 `docs/research/media_delta_compression_guide.md` 的 `WOLFDLT1`
-    思路，对 manifest 剪枝后的 733 条标准媒体做只读候选树：
+    思路（该输入报告为本地留存，未入库），对 manifest 剪枝后的 733 条标准媒体做只读候选树：
     671 张图片 + 62 条音频；基线 `media.pak` 100,773,072 B。
   * 严格无损档（JPEG/PNG 均无损 WebP、差异阈值 0、关闭稀疏裁剪）：
     342 个矩形 patch（146 JPEG + 196 PNG），`media.pak` 82,949,312 B，
@@ -3983,3 +3983,16 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
   - **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`WOLF_DATA_ROOT="$PWD/work/out/no-such-data" WOLF_GAME_DIR="$PWD/work/out/no-such-game" cargo test -q --workspace` 全绿（`wolf-game` lib 467）；`bash tools/smoke-godot.sh` **27 套**全绿 exit 0，含新增图集、内存恢复、音频状态、QuickDock/Toast、多指滚动、字体懒加载与冻屏浮层回归；`tools` **49/49**、`tools/package` **71/71**、`release_audit.py --repo-scan` `leaks=0`。本机既有 `wolf-save/tests/typed.rs` 会忽略 `WOLF_DATA_ROOT` 直读 Steam 实机 `System.sav`；单独运行该旧用例时因本机存档值已变化失败，因此离线门禁同时把 `WOLF_GAME_DIR` 指向不存在目录，未改该无关测试或游戏数据。
   - **红线与边界**：`window/handheld/orientation=4`、`gradle_build/use_gradle_build=false`、`project.godot` 无 `_mcp_game_helper`/`godot_ai` 均保持，`crates/wolf-render` 与 `choice.rs` 桌面 27 px 口径零改动；未创建 slim 分包或 iOS engine-only Release。**`needs-runtime`**：Android 子集 APK 上机核验 QuickDock/多指/生僻字与冷启动内存，PC 核验 S3a 溶解滤镜、1% Low 与读档 BGS，iOS Actions/macOS 核验 Objective-C++ 编译和大存档导出主线程响应。
   - **清理**：删除可重建的 `target/`、`godot/.godot` 与 `tools/**/__pycache__`，保留 `work/Data`、`work/out/dist`、模板成品和未跟踪稿；仓库约 **1.7G**（`work` 1.6G / `work/out` 1.4G）。未启动游戏窗口、PresentMon、UAC、键鼠输入或 ADB，未创建 tag/Release。
+
+* **2026-12-23 文档对齐审计与屏蔽目录清理（未发版）**：
+  - **审计**：三个子代理并行审 `docs/` 六组（索引/引擎/前端/发布/里程碑/屏蔽目录），逐条比对当前代码与 0.1.5 现状；`docs/BASELINE.json` 逐键核对 `wolf-cli verify`/`precompile` 断言（`ce.distinct_opcodes=45`、`mps.distinct_opcodes=34` 等）全部一致，确认它仍是**本作**的权威基线、未照抄姊妹作。注意 `HANDOFF_M0` §5 的「46 种 / 35 个 opcode（含 0）」与 BASELINE 的 45/34 **不冲突**：`SlotStats::distinct_opcodes()` 明确过滤 NOP（`crates/wolf-format/src/command.rs:416-423`），审计里「HANDOFF 过时」的结论是误报。
+  - **屏蔽目录**：`docs/research/` 新增进 `.gitignore` 屏蔽清单（与 `docs/plans/`、`docs/reviews/`、`docs/攻略文档/`、`docs/相关链接.txt` 同列，并加注释说明「新增文件不入库、已入库的现行文档仍随仓库维护」）。`docs/research/gpt-reports/` 的 7 份 GPT 原始调研报告从 Git 索引移出（文件保留本机，HANDOFF §7 的采信/推翻清单是入库口径）；`docs/research/README.md` 改为「已入库 / 本地留存」两段式；`docs/plans/README.md`、`docs/reviews/README.md` 补齐缺失条目并登记本地留存文件与其结论留档位置。
+  - **旧文档清理**：删除已落地或已放弃的旧工单 3 篇——`docs/plans/work_order_c87d9f8a_toolchain_streamline.md`（打包工具链改造已落地为 `6e34203`/`cfb5195`/`a8876ae`）、`docs/plans/work_order_50fa53b2_ram_breakthrough_100.md`（降内存目标被后续 ILM 工单明确放弃，见其 §4）、`docs/reviews/huacnlee_cargo_adoption_workorder.md`（结论已留在 `huacnlee_cargo_adoption_FIX_REPORT.md` 与 HANDOFF）。其余 19 份本地文件**全部保留**：它们或被受跟踪文档/源码注释引用，或仍是当前发包线的工单与审计链原始输入。
+  - **死链修正**：`docs/wiki文档/`（旧目录名，实际为 `docs/攻略文档/`）8 处、`docs/M3_*`→`docs/milestones/M3_*` 5 处、`crates/wolf-game/src/wolf-game/src/tint.rs` 双前缀 2 处、已删除的 `work/out/T13_OLD_BUG_DOC_AUDIT.md` 2 处、姊妹作仓库绝对路径 5 处（`RE_GAME_EXE.md`/`M2_SLICE.md`/`TASKS_REMAINING_BUGS.md`）、被忽略文件 `plan2_text_cleanup_and_encoding_remediation_report.md` 1 处（源码注释改指已入库的 `_FIX_REPORT`）。全仓相对链接脚本校验：163 个文件、**0 断链**（唯一命中是 `docs/vendor/.../WolfDec.cpp` 里的 C++ 文本误报）。
+  - **事实订正**：`README.md`/`README_EN.md` 的「100% 像素级对齐」改为实测 **99.779%**、「双端」改**三端**、F2/F3/F4 拆成 Godot 前端键位与 `wolf-cli` 模拟器键位两栏；`CONTRIBUTING.md` 补齐 fmt/clippy/`release_audit --repo-scan`/`tools` 49/49/`tools/package` 71/71/`smoke-godot.sh` 27 套闸门，并补发布授权闸门与 iOS 只发 full IPA 两条硬规则；`CHANGELOG.md` 补 0.1.5 性能与加固线（此前 12-20~12-23 的工作**完全未记录**）；`docs/release/PACKAGING.md` 补 §8.19/§8.20 并标明出货口径是 Godot 导出线；`docs/release/PROJECT_ASSETS.md` 代码规模刷新为 232 个 .rs / 152,405 行 / 132 测试文件 / 1,568 `#[test]` / 第一方 GDScript 41 文件 21,675 行；`docs/release/ASSETS.md` 补字体子集；`docs/release/IOS_PRIVATE_BUILD.md` 补 0.1.5 engine-only IPA（20,873,770 B / -21.7%，**仅构建中间产物**）；`docs/frontend/GODOT_MIGRATION.md`/`GODOT_DEBUGGING.md` 补 0.1.5 前端线与运行开关表；`docs/engine/ENGINE_BEHAVIOR.md` §1.6 标注 wgpu 仅为 CLI/legacy 路径、§3 `OPEN-05` 收窄到与 §1.4 自洽；新增 `docs/milestones/M10_PERF_0.1.5.md`（0.1.5 里程碑记录）；`docs/README.md` 索引刷新（补 `release/PACKAGE_TUI.md`、`GODOT_TEMPLATE.md`、全部 `re/*`、M8/M9，标注四个本地工作区目录）。
+  - **数据根写法统一**：现行文档与测试注释里的 `WOLF_DATA_ROOT=work/Data` 统一改成绝对形式 `WOLF_DATA_ROOT="$PWD/work/Data"`（42 个文件），避免相对路径被解析到 crate 目录后静默 skip 的「假全绿」；历史进度日志与 `docs/archive/` 保留原样不改写。
+  - **代码微调**：`wolf-cli verify` 缺图占位串 `"9 maps"` → `"8 maps"`（本作 8 张地图、注册 5 张）。
+  - **基线偏差（非本轮回归，已定位）**：默认 `cargo test -q --workspace` 在本机 **exit 101**，红 46 项。用 `git stash push -- crates/` 在 `b0ee5bb` 上复跑同样失败，**与本轮改动无关**。根因是玩家游玩覆盖了 `work/Data/Save/`（现 `System.sav` sha256 `cff0f84e…`，零售备份 `work/out/retail_saves/System.sav` 为 `aaf62fc5…`，另多出 SaveData01/02/09 与 `.prev`）：把存档换成干净零售档后 `wolf-game` 由 44 红降到 12 红，剩余 12 项为长期记录的既有差异（`m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`、`db::tests::sysdatabase_decodes_the_face_graphic_type` 等）。已把这两条例外写进 AGENTS.md §2；**未擅自覆盖玩家存档**，是否恢复干净零售档等用户决定。
+  - **验证**：`cargo fmt --all -- --check` 通过；`cargo clippy` 与 `cargo test` 的既有差异如上；`python tools/release_audit.py --repo-scan` → `REPO_AUDIT_OK leaks=0`；`python -m unittest discover -s tools -p "test_*.py"` 49/49、`-s tools/package` 71/71 全绿；文档相对链接 0 断链。
+  - **清理**：删除本轮探针与临时产物——`work/out/datacheck/`（175 MB 的干净存档数据副本，仅用于定位基线偏差）、`work/out/_*.py` 与 `work/out/_test_*.txt` 临时脚本/日志、`target/debug/examples`、`target/test-scratch`；`target/debug/incremental`、`target/release`、`target/ver6`、`work/out/saveprobe` 本轮不存在。保留 `work/Data`、`work/out/dist`、模板成品与字体备份。清理后 `du -sh .` = **1.8G**（`work` 1.6G：`work/Data` 184M + `work/out` 1.4G；`target` 81M）。
+  - **边界**：未创建 tag / Release、未上传任何发布资产、未改玩法与存档语义（`docs/BASELINE.json` 未变）；`crates/wolf-format/tests/map_audit.rs` 仍是姊妹作期望（9 图 / 6 注册），带真实数据根会静默 skip，属既有「假全绿」风险，未在本轮改测试。

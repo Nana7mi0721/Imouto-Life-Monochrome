@@ -11,12 +11,12 @@
 ## 1. 验收基线（M3 完成条件）
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 cargo test -q --workspace                                   # 默认无数据也必须 exit 0
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format       # 全绿
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --tests --no-fail-fast
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify  # PASS 64 / 1 SKIP
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify --wolf <安装目录>/Data.wolf
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format       # 全绿
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --tests --no-fail-fast
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify  # PASS 64 / 1 SKIP
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify --wolf <安装目录>/Data.wolf
                                                             # PASS 72 / 0 pending
 ```
 
@@ -59,7 +59,7 @@ WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify --wolf <安装目录
 | `wolf-game/tests/m3_save_byte_fidelity.rs` | 4 | 官方存档 load→save 逐字节相等 |
 | `wolf-audio/tests/mixer_contract.rs` | 15 | 音量/循环/淡出/SE 混音/重采样/null 后端 |
 
-> 说明：以上文件全部以 `WOLF_DATA_ROOT=work/Data` 为真值；缺数据时打印 skip 并
+> 说明：以上文件全部以 `WOLF_DATA_ROOT="$PWD/work/Data"` 为真值；缺数据时打印 skip 并
 > return，保持默认 `cargo test --workspace` exit 0。
 
 ## 3. 本轮引擎改动（工作树）

@@ -4,11 +4,11 @@
 
 ## 方法
 
-- 数据根：`WOLF_DATA_ROOT=work/Data`（相对路径按仓库根解析）。
+- 数据根：`WOLF_DATA_ROOT="$PWD/work/Data"`（相对路径按仓库根解析）。
 - 每个事件使用**全新** `Game`：`Game::new` → `start_engine_events()` → `load_save(Save/SaveData01.sav)`（恢复 800 普通变量、vardb 覆盖、Sys3/4 选项锚点与整个图片层）→ 预热 5 帧 → 校验卧室 HUD（槽位 230 的可见文本含“行动力”）→ `screen.clear()` → `start_event(id)`。
 - 运行时 `auto_advance=true`、`auto_choice=true`、`auto_choice_delay=2`，帧预算默认 180 帧；事件主实例结束即提前停止。
 - 每帧采集：消息文本（首次出现去重）、选项（首次出现）、正槽位图片、声音命令数；结束时对比 `stats.warnings` 与 `game.diagnostics` 的增量。
-- 复现：`WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_event_smoke -- --nocapture`（约 20s；缺数据则跳过）。
+- 复现：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_event_smoke -- --nocapture`（约 20s；缺数据则跳过）。
 
 ## 覆盖结论
 

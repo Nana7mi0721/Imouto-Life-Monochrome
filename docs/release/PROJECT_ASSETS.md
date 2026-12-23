@@ -38,26 +38,30 @@
 
 ---
 
-## 2. 源码资产：9 个 Rust crate，约 12.8 万行
+## 2. 源码资产：9 个 Rust crate，约 15.2 万行
 
-源码在 `crates/`，共 **209 个 Rust 文件、128,135 行**；集成测试文件 **117 个**，
-源码内 `#[test]` 标记 **1,241 处**；Godot 前端另有 **18 个 `.gd` / 4,767 行**。
-当前基线：`cargo test -q --workspace` 在清理前 **exit 0**；`WOLF_DATA_ROOT="$PWD/work/Data" wolf-cli verify` 为 **PASS 64 / 1 SKIP**。
+源码在 `crates/`，共 **232 个 Rust 文件、152,405 行**；集成测试文件 **132 个**，
+源码内 `#[test]` 标记 **1,568 处**；第一方 GDScript 为 `godot/scripts` 11 个 +
+`godot/tests` 30 个 = **41 个 `.gd` / 21,675 行**（`godot/addons/godot_ai/` 是开发期
+MCP addon，313 个文件，发布导出时按 `release_audit` 规则剥离，不计入第一方代码）。
+当前基线：`cargo test -q --workspace`（无数据根）**exit 0**；
+`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify` 为 **PASS 64 / 1 SKIP**。
 
-> 数字为 **2026-11-18 实测**（逐 crate 统计 `crates/**/*.rs`）；早先的 8 crate / 104,651 行
-> 是 2026-11-04 的快照，`wolf-gdext` 与 `wolf-launcher` 当时尚未并入统计。
+> 数字为 **2026-12-23 实测**（逐 crate 统计 `crates/**/*.rs`）；早先的 8 crate / 104,651 行
+ 是 2026-11-04 的快照，209 文件 / 128,135 行是 2026-11-18 的快照，
+ `wolf-gdext` 与 `wolf-launcher` 当时尚未并入统计。
 
-| crate | 行数 | 可复用价值 | 主要能力 |
-|---|---:|---|---|
-| `crates/wolf-format` | 35,683 | ★★★★★ | WOLF 数据格式：Game.dat / CommonEvent / Database / CDataBase / mps / tileset / DXArchive VER6 解密与解包；CP932/GBK 混排文本解码。 |
-| `crates/wolf-game` | 59,515 | ★★☆☆☆ | 游戏层：Game、地图运行时、HUD、设置、存档界面、输入、事件状态机；体量最大、与"完整复刻"目标耦合最深。 |
-| `crates/wolf-vm` | 9,714 | ★★★★★ | WOLF 字节码解释器、opcode 语义、变量与 magic 地址、选择肢/文本展开。 |
-| `crates/wolf-cli` | 7,936 | ★★★★☆ | `wolf-cli` 子命令：`verify` / `list` / `capture` / `play` / `run` / `assets` / `precompile` 等。 |
-| `crates/wolf-save` | 6,054 | ★★★★★ | `.sav` 存档编解码、vardb、checksum、写入与往返保真。 |
-| `crates/wolf-render` | 5,390 | ★★★☆☆ | 软件/离屏渲染、文本 shaping（fontdb + 字重/字号/行距）、图像 diff。 |
-| `crates/wolf-audio` | 2,448 | ★★★☆☆ | BGM/SE 混音与 SoundCmd 语义、音频覆盖。 |
-| `crates/wolf-gdext` | 1,228 | ★★☆☆☆ | Godot 4 GDExtension 桥 `WolfGame`：每帧返回 sprites/texts/overlays/sounds，供 GDScript 绘制。 |
-| `crates/wolf-launcher` | 167 | ★☆☆☆☆ | 发布包用的 Windows GUI 启动器（无 console，转发给 `runtime\wolf-cli.exe`）。 |
+| crate | 文件数 | 行数 | 可复用价值 | 主要能力 |
+|---|---:|---:|---|---|
+| `crates/wolf-format` | 44 | 39,775 | ★★★★★ | WOLF 数据格式：Game.dat / CommonEvent / Database / CDataBase / mps / tileset / DXArchive VER6 解密与解包；CP932/GBK 混排文本解码。 |
+| `crates/wolf-game` | 127 | 71,943 | ★★☆☆☆ | 游戏层：Game、地图运行时、HUD、设置、存档界面、输入、事件状态机；体量最大、与"完整复刻"目标耦合最深。 |
+| `crates/wolf-vm` | 10 | 10,376 | ★★★★★ | WOLF 字节码解释器、opcode 语义、变量与 magic 地址、选择肢/文本展开。 |
+| `crates/wolf-cli` | 8 | 10,357 | ★★★★☆ | `wolf-cli` 子命令：`verify` / `list` / `capture` / `play` / `run` / `assets` / `precompile` 等。 |
+| `crates/wolf-save` | 13 | 6,587 | ★★★★★ | `.sav` 存档编解码、vardb、checksum、写入与往返保真。 |
+| `crates/wolf-render` | 13 | 5,723 | ★★★☆☆ | 软件/离屏渲染、文本 shaping（fontdb + 字重/字号/行距）、图像 diff。 |
+| `crates/wolf-audio` | 12 | 3,413 | ★★★☆☆ | BGM/SE 混音与 SoundCmd 语义、音频覆盖。 |
+| `crates/wolf-gdext` | 4 | 3,875 | ★★☆☆☆ | Godot 4 GDExtension 桥 `WolfGame`：每帧返回 sprites/texts/overlays/sounds，供 GDScript 绘制。 |
+| `crates/wolf-launcher` | 1 | 356 | ★☆☆☆☆ | 发布包用的 Windows GUI 启动器（无 console，转发给 `runtime\wolf-cli.exe`）。 |
 
 **最高复用价值不在 `wolf-game`，而在 `wolf-format` + `wolf-vm` + `wolf-save` + `wolf-cli`。**
 换句话说：这套代码作为“WOLF 游戏数据提取/翻译/改档工具”比作为“游戏引擎”更成熟。
@@ -72,15 +76,19 @@
 - 这是测试、提取、翻译、改档的直接输入，**建议保留**。
 - `wolf-cli verify` 可逐项校验 64 项基线（`docs/BASELINE.json`）。
 
-### 3.2 文档 `docs/` — 1.4 MB，68 个文件（48 个 Markdown）
+### 3.2 文档 `docs/` — 3.3 MB，157 个受版本控制的文件（141 个 Markdown）
 关键文档：
 - 交接：`docs/HANDOFF_M0.md`、`docs/HANDOFF_PROGRESS.md`
 - 引擎规范：`docs/engine/ENGINE_BEHAVIOR.md`（六类核心行为 + 12 项常量）
 - 逆向方法：`docs/engine/RE_GAME_EXE.md`（Ghidra 12.2 + JDK 25、二进制身份、函数地图、复现步骤）
 - 逆向证据：`docs/re/RUNTIME_CONSTANTS.md`、`TEXT_METRICS.md`、`LAYOUT_METRICS.md`、`TRANSITION.md`、`SCREENSHOT_METRICS.md`、`EVENT_REACHABILITY.md`
-- 里程碑/审计：`M2_SLICE.md`、`M3_*.md`（事件图、地图事件、文本解码、结局、手册对照等 10+ 篇）、`M4_*.md`、`M5_BEYOND.md`、`M6_INPUT.md`、`M7_*.md`
+- 里程碑/审计：`M2_SLICE.md`、`M3_*.md`（事件图、地图事件、文本解码、结局、手册对照等 10+ 篇）、`M4_*.md`、`M5_BEYOND.md`、`M6_INPUT.md`、`M7_*.md`、`M8_FRONTEND_UX.md`、`M9_PACKAGE_0.1.4.md`、`M10_PERF_0.1.5.md`
 - 翻译：`docs/translations/en.full.tsv`（116 KB，完整英文本地化目录）、`en.tsv`、`ja.tsv`
 - 参考：`docs/REFERENCE.md`（原版、攻略、10 张实机截图、存档样本索引）
+
+> `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 与
+> `docs/相关链接.txt` 是**本地工作区**（`.gitignore` 屏蔽），不入库；
+> 它们的结论以本目录各文档、CHANGELOG.md 与 HANDOFF_PROGRESS.md 为准。
 
 ### 3.3 原版游戏（项目外，最高价值输入）
 - 日文原版 2.03：`E:\EROGAME\限界!？お兄ちゃん 「妹!せいかつ」～モノクローム～2.03`（180 MB，含 `Game.exe`、`Data/`、6 页官方说明书）
@@ -145,9 +153,9 @@
 
 ```
 E:\Study\github program\Imouto Life
-├─ crates/                    9 个 crate，209 个 .rs，128,135 行
+├─ crates/                    9 个 crate，232 个 .rs，152,405 行
 ├─ docs/                      规范、里程碑、逆向证据、翻译、审查与归档（索引见 docs/README.md）
-├─ godot/                     Godot 4.7 工程 + 18 个 .gd（4,767 行）
+├─ godot/                     Godot 4.7 工程 + 41 个第一方 .gd（21,675 行）
 ├─ tools/                     env、Ghidra 脚本、PE 探针、打包脚本
 ├─ ptr_sc/                    39 张实机截图（21 MB）
 ├─ work/
@@ -174,4 +182,4 @@ E:\Study\github program\Imouto Life
 - 本次清理**没有**删除 `work/Data`、`ptr_sc/`、`docs/`、`crates/`、`tools/`、`.git/`。
 - `work/out` 下仍有若干"可再删"的复现材料（`shot_metrics` 8.2 MB、`re_all` 27 MB）；
   但 `work/out/dist/` 是发布产物，**不要删**。
-- 发布包相关的 `crates/wolf-launcher`（167 行）与 `tools/package-playable.sh` 仍保留在源码中，属于小体积、可随时删除的附属资产。
+- 发布包相关的 `crates/wolf-launcher`（356 行）与 `tools/package-playable.sh` 仍保留在源码中，属于小体积、可随时删除的附属资产。

@@ -14,6 +14,14 @@
 | 左右方向键 | 存档/读档网格翻页；上下方向键切换存档槽 |
 | 滚轮（存档/读档网格） | 翻页（等同左右方向键；不是逐槽滚动） |
 | 鼠标左键（地图热点） | 触发指针下的 `trigger=0` 地图事件 |
+| `F2` | 打开/关闭 QuickSettingsPanel（设置面板，5 行） |
+| `L` | 打开/关闭 Backlog（对话历史） |
+| `H` | 进入/退出隐藏 UI |
+| `F4` | 循环显示缩放档位 |
+
+> 前端键位与 CLI 模拟器键位是两套：`crates/wolf-cli/src/hotkeys.rs` 里
+> `F2/F3/F4` 分别是 stats/debug/backlog，属于 `wolf-cli play` 模拟器，
+> **不是** Godot 前端的 F2/F4 行为，排查时别混用。
 
 实现位置：
 
@@ -70,6 +78,16 @@ Godot_v4.7.2-stable_win64_console.exe --path godot -- \
 | `--log-events` | 运行中的 common event id、`last_action_event`、diagnostics |
 | `--log-messages` | 每条新消息的帧号 + 原文（保留 WOLF `\E`/`\c` 转义） |
 | `--capture=... --frames=N` | 第 N 个游戏帧的 1024x576 PNG（物理时钟已冻结） |
+| `--log-perf` | 逐帧耗时；单帧超过 16 ms 时追加 `perf-spike:` 明细（`wolf_us`/`sync_copy_us`/`sync_copy_bytes`/`sync_upload_us`/`upload_rebuilds`/`page_resizes`/`draw_us`） |
+
+前端运行开关（与诊断开关分开，多为 0.1.5 线新增）：
+
+| 开关 / 环境变量 | 作用 |
+|---|---|
+| `--idle-throttle` / `--no-idle-throttle` | 强制开/关静止降帧（命令行优先级最高） |
+| `WOLF_IDLE_THROTTLE` | `0/false/off` 关、`1/true/on` 开；命令行没给时生效 |
+| `--asset-cache-mb=<MB>` / `WOLF_ASSET_CACHE_MB` | 资产缓存上限，钳制 16..512 MiB（命令行优先） |
+| `--touch-mode` | 强制触屏模式（影响平台默认档位） |
 
 GDExtension 额外 API（GDScript/测试可用）：
 
@@ -125,6 +143,53 @@ GDExtension 额外 API（GDScript/测试可用）：
 3. 消息“被跳过”多半是输入：左键/Enter 的 OK 边沿在一个物理帧内被记录两次
    （按下+锁存）或消息窗口被 `auto_advance` 提前推进。用 `--log-input` 看
    OK 边沿，确认没有 `--auto-new-game`（它会自动推进消息）。
+
+### 4.4 静止降帧不生效 / 生效时机不对
+
+1. 确认开关当前状态（优先级：命令行 `--idle-throttle` / `--no-idle-throttle` >
+   环境变量 `WOLF_IDLE_THROTTLE` > `user://frontend.cfg` 的 `[frontend] idle_throttle`
+   > 平台默认）。平台默认是**桌面关、触屏移动端开**（`_is_mobile_touch()`），
+   桌面上“不降帧”是默认行为，不是 bug。
+2. 面板口径：`QuickSettingsPanel` 第 5 行「静止降帧」；面板上切换会写回
+   `user://frontend.cfg` 并**清掉命令行覆盖**（`_idle_throttle_cli_override = -1`）。
+   改完配置后需要重新拉起面板确认勾选状态。
+3. 降频是否允许是**两层判定**：
+   - Rust 侧：`WolfGame.frame()` 的 packet 带 `can_idle_throttle`
+     （`Game::can_idle_throttle()`）。该谓词是**保守**的：只有停在等玩家输入
+     （活跃选择肢，或已完整显示、等待推进的消息）且没有进行中的补间、屏幕
+     淡入淡出/闪烁/震动、自动播放/自动推进、侧栏滑动时才返回 true。
+   - GDScript 侧（`GameView.gd::_update_idle_throttle`）再叠加一层：无按键/摇杆/
+     触摸点/鼠标按下/滚轮、无模态框与前端浮层（Backlog、显示面板）、非自动/跳过/
+     长按快进模式、无 BGM/BGS 补间与加载、音频未暂停、且不是 capture 模式。
+   任一条不满足就立刻唤醒并保持满帧——面板开着也不会降帧，多半是这些条件之一。
+4. 触发阈值是 `IDLE_THROTTLE_ENTER_FRAMES := 180`（约 3 秒无输入），不是立刻；
+   一旦有键/鼠标/滚轮/触摸输入，对应条件失效并立即唤醒（`_wake_idle_throttle()`）。
+   headless 下不会真的降频（`DisplayServer.get_name() == "headless"` 时只置标志）。
+
+### 4.5 帧率尖刺 / 卡顿 / 图集抖动
+
+1. 先加 `--log-perf` 复现，只看超过 16 ms 的 `perf-spike:` 行：看
+   `sync_copy_us`/`sync_upload_us`/`upload_rebuilds`/`page_resizes` 哪一项突出。
+   `upload_rebuilds`/`page_resizes` 同时升高 = 图集页在换档重建，属于跨 512 行的
+   正常扩容；频繁来回才是问题。
+2. 图集页预算：桌面 `DESKTOP_ATLAS_MAX_PAGES := 24`（仅桌面下发）。页数打满后
+   新页会挤掉旧页并触发重解码；`PagedAtlas` 的空闲回收阈值是
+   `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12` / `IDLE_RECLAIM_AFTER_FRAMES=900`（15 秒），
+   调低会引发周期性重解码与重上传尖刺，别为了“省内存”往下调。
+3. **资产缓存不要下调**：桌面默认 `DESKTOP_ASSET_CACHE_BYTES = 64 MiB`。实测降到
+   24 MiB 时 S3b 夜间 UI 从 60.00 FPS 退化到 3.45–3.47 FPS（night UI
+   844–1015 ms），因为工作集放不下导致资产反复重解码。`--asset-cache-mb=` 虽允许
+   低到 16 MiB，但只适合临时对照实验，不要写进长期配置。
+4. 音频缓存有独立上限：`AUDIO_CACHE_LIMIT := 64` 条 /
+   `AUDIO_CACHE_MAX_BYTES := 24 * 1024 * 1024`（`GameView.gd:623-624`）。音频相关
+   卡顿先看是不是触到了条目上限，而不是图集。
+5. 中文缺字：Android 优先加载数据目录 `Lolita.ttf`（子集 772,332 B / 2,254
+   glyphs），粗体复用同一 `FontFile` + `variation_embolden=0.22`，仍保留系统
+   fallback；子集字体门禁由 `godot/tests/text_probe.gd` 跑
+   `--headless --path godot --script res://tests/text_probe.gd -- --mode=check`
+   打出，输出 `check: bundled Lolita.ttf PASS | regular_fallbacks=N`（`tools/smoke-godot.sh`
+   第 5 步已经包含它）。
+   注意 §2 的老结论仍然有效：**不要给 msyhbd/msyh 挂全局 fallback**（会改度量）。
 
 ## 5. 存档 fixture 的坑
 

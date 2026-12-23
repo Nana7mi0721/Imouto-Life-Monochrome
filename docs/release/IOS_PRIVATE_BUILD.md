@@ -490,3 +490,48 @@ IPA 仍为无签名包，需要用户自行重签后真机验证左右横屏旋�
 - 含 `Data/BasicData/`（9 文件）、`Data/MapData/`（5 图）、干净 `Data/Save/System.sav`、`Data/media.pak`（69,887,520 B）与 `Data/NotoSansCJKsc-Bold.otf`（17,002,248 B）；38 个 ZIP 条目 CRC 全通过，`Payload/ImoutoLife.app/ImoutoLife` 权限 `0755`，`release_audit.py --platform ios` 通过（`RELEASE_AUDIT_OK files=2 bytes=116761619 archives=1 hashed=1`）。
 - 完整注入版 `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 已随 GitHub Release `v0.1.4`（annotated tag `v0.1.4` → `9486630`，Release ID `480244829`，Latest）发布，engine-only IPA 未上传到任何 Release。
 - 后续工作流修复（`ios-unsigned.yml` `actions/checkout@v4` 启用 `fetch-depth: 0`、iOS 导出预设 `[preset.2]` 排除 `icon_windows.png,window_icon.ico`）已于 `da945228` 审计整改 W5 合入 `master`。
+
+## 16. 0.1.5 engine-only IPA 构建（2026-12-20，未发布）
+
+本节记录 0.1.5 预发布线的 iOS 构建，**取代 §15 作为当前最新构建记录**，但**不改变发布口径**：
+§15 的 `v0.1.4` full IPA 仍是唯一已发布的 iOS 资产。
+
+**定制模板重建（`4.7.2-aggressive`）**
+
+| 项 | 旧 | 新 | 变化 |
+|---|---:|---:|---:|
+| `ios.zip`（CI run #18 `50586839072`，模板哈希 `af388a94f2f9a257`） | 245,850,610 B | 226,600,724 B | -19.2 MB / -7.8% |
+
+模板产物已校验落盘到 `work/out/godot-template/out/4.7.2-aggressive/ios/`
+（`sha256=8bc658ff…`），并同步 `ios.template.json`；新模板内的 `libgodot.a`
+原始 176,961,840 B / 压缩 70,748,264 B，ZIP 76 条目校验通过。
+
+**engine-only IPA（构建中间产物）**
+
+| 项 | 值 |
+|---|---|
+| 文件 | `work/out/ios-actions/ImoutoLife-0.1.5-ios-arm64-unsigned-engine.ipa` |
+| 大小 | **20,873,770 B**（较 0.1.4 的 26,647,365 B 减 5.8 MB / -21.7%） |
+| SHA-256 | `29549f01…` |
+| 来源 | Actions run **#19** `50591517847`，命中模板缓存 `af388a94f2f9a257`，8m12s 全绿 |
+| 前置修复 | `3590f72`：`tools/package-ios.sh:630-643` 无 `--data-dir` 的 engine-only 审计改用 `--platform generic`，带 `--data-dir` 仍用 `--platform ios`（回归 `tools/package` 67/67） |
+
+`tools/build-godot-template.sh` 暂未改 `GRADLE_USER_HOME` 覆写，避免模板哈希失效触发重编。
+
+**full IPA（本地重建，未发布）**
+
+| 项 | 值 |
+|---|---|
+| 文件 | `work/out/dist/ios/0.1.5/ImoutoLife-0.1.5-ios-arm64-unsigned.ipa` |
+| 大小 | 110,987,807 B |
+| SHA-256 | `204f0706…` |
+| 重建原因 | `efcea25`：`tools/inject-ios-data.sh` 与 `tools/package-ios.sh --data-dir` 先调用 `tools/package/release_data.py stage-ios`，按 `release-data.manifest` 只复制发行明文文件，并用 `work/out/retail_saves/System.sav` 覆盖本地 `System.sav`；本地 `SaveData*.sav` 不再阻断打包，也不会进入 IPA |
+
+**发布规则（重申）**
+
+- **engine-only IPA 只作本地/CI 注入输入**，仅保留在 `work/out/ios-actions/`；
+  **禁止**上传 GitHub Release 或任何面向用户的发布资产，Actions 内部 artifact 同理。
+- 对外**只发 full IPA**（已注入 Data），且需先通过 `release_audit.py --platform ios`。
+- 未经用户当轮明示授权，不得创建/推送 `v*` tag、创建或编辑 GitHub Release、上传任何资产。
+- 0.1.5 线**未创建 tag / Release**；iOS 仍为无签名 IPA，需用户自行重签后做真机/模拟器
+  启动与 180 帧验收（本轮未执行）。

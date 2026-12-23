@@ -1,7 +1,7 @@
 //! M3-C UI screens: the game's own status / item / standing-art / album / credit
 //! common events, driven by hand from the loaded bedroom (SaveData01) and photographed
 //! on an emptied screen. Each expectation was measured first with a throwaway probe
-//! against WOLF_DATA_ROOT=work/Data, never copied from the sister project.
+//! against WOLF_DATA_ROOT="$PWD/work/Data", never copied from the sister project.
 //!
 //! | event | title (JP) | what it paints / does |
 //! |---|---|---|

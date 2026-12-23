@@ -249,7 +249,7 @@
 ## 7. 复现命令
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 # 1) 逐事件可达性（debug 下约 30–36 s；M14_FRAMES 可改帧预算）
 WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m14_event_reachability -- --nocapture

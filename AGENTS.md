@@ -23,10 +23,10 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 ## 2. 数据与测试
 
 - 数据根是 **work/Data**（已解包的本作数据，175MB，已 gitignore）。不要把它提交进 git。
-- 默认 `cargo test -q --workspace` 会跳过需要数据的用例（缺数据就 eprintln skipping 后 return），必须保持 exit 0。
+- 默认 `cargo test -q --workspace` 会跳过需要数据的用例（缺数据就 eprintln skipping 后 return），必须保持 exit 0。**两个例外**：① 少数用例（如 `m18_t18_regressions`）按 `CARGO_MANIFEST_DIR` 自解析仓库根的 `work/Data`，本机存在 `work/Data` 时它们会真的跑起来；`m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`（1 vs 0）、`db::tests::sysdatabase_decodes_the_face_graphic_type` 等是长期记录的既有差异（见 docs/HANDOFF_PROGRESS.md），不是回归。② **玩家游玩会覆盖 `work/Data/Save/`**（`System.sav` + `SaveData*.sav`），此后默认 workspace 跑分会额外红一批依赖存档的用例；把 `work/out/retail_saves/System.sav` 拷回 `work/Data/Save/System.sav` 并移走 `SaveData*.sav` 即可回到基线口径（拷回前先备份玩家存档）。
 - 真正跑本作数据测试用：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate>`。**必须绝对路径**——`cargo test` 以各 crate 根为工作目录，`work/Data` 这类相对路径会被解析到 crate 目录而静默 skip（于是假「全绿」）；已知本作数据上跑整套 `-p wolf-game` 会有若干姊妹作期望值/事件语义差异用例失败（长期记录于 docs/HANDOFF_PROGRESS.md），不是缺陷。
 - 每个里程碑结束跑：`cargo test -q --workspace`、`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`（PASS 64 / 1 SKIP 为 M0 基线）、`python tools/release_audit.py --repo-scan` 与 `python -m unittest discover -s tools -p "test_*.py"` / `tools/package`，需要时再跑 `verify --wolf <安装目录>/Data.wolf`。
-- Godot 前端相关里程碑加跑 `bash tools/smoke-godot.sh`（headless，覆盖 24 套冒烟与回归脚本；`smoke.gd` 240 帧 P0 基线 `pictures=4 sprites=4`）。
+- Godot 前端相关里程碑加跑 `bash tools/smoke-godot.sh`（headless，覆盖 27 套冒烟与回归脚本；`smoke.gd` 240 帧 P0 基线 `pictures=4 sprites=4`）。
 - 本作自己的期望值在 docs/BASELINE.json；**不要照抄姊妹作 imoto life 的 BASELINE.json**（那是第一部游戏的数值）。
 
 ## 3. Godot / 截图 / 前台
@@ -54,6 +54,7 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
 - push：全局 http.proxy 是死代理，必须 `git -c http.proxy= -c https.proxy= push origin master`。
 - 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、prt sc/、docs/相关链接.txt。
+- `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 是**本地工作区**（`.gitignore` 屏蔽）：新增文件不入库，已入库的现行文档仍需随仓库维护；被屏蔽目录里的旧文档直接删除，不要靠 `git add -f` 复活。
 - 不要提交 Godot 生成物：`godot/.godot/`、`godot/bin/*.dll`、`godot/bin/*.pdb`；`godot/bin/wolf_gdext.gdextension` 与 `godot/` 下的脚本/场景要提交。
 - 每推进一步在 docs/HANDOFF_PROGRESS.md 末尾追加一条进度（历史日志），并把当前状态同步到 docs/HANDOFF_M0.md §11.1（方便下次交接）；里程碑结束写对应的 docs/M*_*.md 说明。
 - 源码注释只保留约束型信息：不可违背的调用顺序、原版字节码/编码硬边界、平台 OS 限制与 `unsafe` 不变量。删除复述代码、历史排障日记、旧编号（`BUG-xx` / `T12` / `previous port`）和已下线机制名（如 `tenths UI`）；历史细节留在 `docs/reviews/`。原生菜单文本统一称 `12xxx save-grid`。

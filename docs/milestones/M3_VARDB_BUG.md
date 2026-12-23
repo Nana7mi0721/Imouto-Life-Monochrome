@@ -91,7 +91,7 @@ assert!(save.vardb.types.is_empty());            // 当前 bug：CDataBase 一�
 
 ## 验收
 
-- `WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_vardb_cdata_roundtrip` 当前：2 passed / 0 failed / 1 ignored。
+- `WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_vardb_cdata_roundtrip` 当前：2 passed / 0 failed / 1 ignored。
 - 修复后：去掉 ignored 测试的 `#[ignore]`，应 3 passed；同时更新/删除 `new_game_save_template_drops_every_cdata_cell`（它按设计钉的是当前 bug 行为）。
 - 修复不应改变 `loaded_save_writes_every_cdata_cell_into_the_saved_database` 的 missing=0/mismatch=0。
 

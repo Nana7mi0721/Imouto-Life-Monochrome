@@ -1120,7 +1120,7 @@ fn run_verify(root: &Path, wolf_path: Option<&Path>) -> ExitCode {
     // stronger check than any per-map assertion.
     let map_files = map_file_list(&map_dir);
     if map_files.is_empty() {
-        checks.push(Check::text("mps.parse", "9 maps", "NO .mps FILES"));
+        checks.push(Check::text("mps.parse", "8 maps", "NO .mps FILES"));
     } else {
         let mut maps = 0u64;
         let mut events = 0u64;

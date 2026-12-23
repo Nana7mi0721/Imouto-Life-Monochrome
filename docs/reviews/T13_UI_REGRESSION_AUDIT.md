@@ -51,7 +51,7 @@
 环境：
 
 ```bash
-cd '/e/Study/github program/Imouto Life'
+cd "$(git rev-parse --show-toplevel)"
 source tools/env.sh >/dev/null 2>&1
 export WOLF_DATA_ROOT="$PWD/work/Data"
 ```

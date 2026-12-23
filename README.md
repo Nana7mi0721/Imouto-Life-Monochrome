@@ -13,7 +13,10 @@
 
 《妹！生活 ～単色～》（いぬすく 2019，WOLF RPG Editor，zh-CN 汉化 2.03）的高性能现代化跨平台重构工程。
 
-基于 **Rust 核心字节码解释器** 与 **Godot 4 GDExtension 混合架构**，实现对原版底层逻辑与音画行为的 100% 像素级对齐，同时提供高分辨率无级缩放、跨平台双端原生运行、Mod 补丁扩展及多语言流式本地化能力。
+基于 **Rust 核心字节码解释器** 与 **Godot 4 GDExtension 混合架构**，实现对原版底层逻辑与音画行为的高保真还原（标题界面像素一致度实测 **99.779%**），同时提供高分辨率无级缩放、跨平台三端原生运行、Mod 补丁扩展及多语言流式本地化能力。
+
+> **当前状态（2026-12-23）**：正式发布版为 **v0.1.4**；**v0.1.5 处于预发布阶段**
+> （性能与加固批次 A/B/C 已合入主干，尚未发版，没有 tag、Release 或发布资产）。
 
 </div>
 
@@ -47,9 +50,8 @@
   - 内置基于 TSV 的本地化流式替换管线，支持中、日、英等多语言快速切换。
   - 支持记录级二进制数据补丁与音频素材热覆盖，无需重新封包即可加载社区 Mod。
 - **🔍 实时调试与性能观测**
-  - **F2 统计看板**：实时监视核心数值流转与事件达成进度。
-  - **F3 运行时 Inspector**：可视化查看图片层（Pictures）、事件状态机与当前执行堆栈。
-  - **F4 消息历史回顾**：随时查看过往对话日志（Message Log）。
+  - **Godot 前端**：`F2` 打开快速设置面板、`L` 打开对话历史（Backlog）、`H` 隐藏 UI、`F4` 循环切换显示缩放。
+  - **Rust CLI 模拟器**（`wolf-cli play`）：`F2` 统计看板（核心数值流转与事件达成进度）、`F3` 运行时 Inspector（图片层 / 事件状态机 / 执行堆栈）、`F4` 消息历史回顾（Message Log）、`F9` 缩放、`F11` 全屏。
 
 ---
 
@@ -121,12 +123,17 @@ cargo build -q --workspace
 # 2. 执行基础单元测试（无游戏数据时自动跳过需数据用例）
 cargo test -q --workspace
 
-# 3. 结合本地真实数据进行全量验证（必须使用绝对路径）
-WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace
+# 3. 结合本地真实数据做回归测试（必须使用绝对路径；按 crate 逐个跑）
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate-name>
 
 # 4. 数据一致性基线校验
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
 ```
+
+> **为什么第 3 步按 crate 跑**：`cargo test` 以各 crate 根为工作目录，相对数据路径会被
+> 解析到 crate 目录从而**静默跳过**需数据用例（假全绿）。真实数据下部分 crate
+> （如 `-p wolf-game`）仍有已知的姊妹作期望值/事件语义差异用例失败
+> （见 [AGENTS.md](AGENTS.md) §2），不是缺陷。
 
 ### 3. Godot 前端协同运行
 
@@ -195,6 +202,21 @@ graph TD
   bash tools/package-android.sh
   ```
   自动完成 ARM64 交叉编译、资源打包、Zipalign 对齐与 Release 签名。
+- **iOS 未签名 IPA 构建**：
+  ```bash
+  bash tools/package-ios.sh --unsigned                      # macOS：导出 engine-only IPA
+  bash tools/inject-ios-data.sh <engine-only.ipa> <Data>    # Windows 友好：注入 Data 生成 full IPA
+  ```
+  Windows 上可由 GitHub Actions 构建 engine-only IPA，再本地注入 Data 生成 full IPA
+  （见 `tools/package_tui.py` 的 `ios` profile）。发行只提供已注入 Data 的 **full IPA**；
+  engine-only IPA 属构建中间产物，禁止上传 Release 或任何面向用户的资产。
+- **三端一键打包 TUI**：
+  ```bash
+  python tools/package_tui.py --list        # 列出全部 profile
+  python tools/package_tui.py --profile all # cli / playable / godot / android / ios
+  ```
+  另有 `release`（godot+android+ios）、`windows-all`（playable+godot）两个宏；无参数
+  运行进入交互菜单。TUI 自动探测模板、工具链与签名环境。
 
 ---
 
@@ -205,7 +227,9 @@ graph TD
 - **[AGENTS.md](AGENTS.md)**：自动化开发与多代理协同契约。
 - **[CHANGELOG.md](CHANGELOG.md)**：版本演进与发布历史。
 - **[tools/README.md](tools/README.md)**：自动化构建、测试与逆向工具手册。
-- **[docs/plans/](docs/plans)**：系统演进与移动端优化规划方案。
+- **docs/plans/、docs/reviews/、docs/research/**：规划、审查与调研材料（**本地工作区**，
+  已被 `.gitignore` 屏蔽，不随仓库分发；结论留档在 [docs/milestones/](docs/milestones) 与
+  [docs/HANDOFF_PROGRESS.md](docs/HANDOFF_PROGRESS.md)）。
 - **[docs/engine/ENGINE_BEHAVIOR.md](docs/engine/ENGINE_BEHAVIOR.md)**：WOLF 引擎底层行为与事件契约。
 
 ---
@@ -214,7 +238,8 @@ graph TD
 
 欢迎提出 Issue 或 Pull Request！在开始之前：
 1. 请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解代码规范与分支协作准则。
-2. 确保本地 `cargo check -q --workspace` 与 `cargo test -q --workspace` 全部通过。
+2. 提交前按 [CONTRIBUTING.md §4](CONTRIBUTING.md) 跑完验证闸门（fmt / clippy / 测试 /
+   `wolf-cli verify` / `release_audit` / Godot 冒烟）。
 3. 遵循代码与素材严格隔离原则，切勿提交任何原始受限商业素材。
 
 ---

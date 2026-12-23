@@ -136,7 +136,7 @@ Wave 2 的代码大多已落地，但工作区当前 `cargo check` 失败（7 �
 ### 4.2 Wave 3 验证与回归
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 cargo check -q --workspace
 cargo test -q --workspace
 WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace --no-fail-fast

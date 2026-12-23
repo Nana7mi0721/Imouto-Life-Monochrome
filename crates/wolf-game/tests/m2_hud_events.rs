@@ -2,7 +2,7 @@
 //!
 //! The loaded bedroom HUD is drawn once when SaveData01 restores; these four common
 //! events are the game's own repaint routines, invoked by hand from that state. The
-//! measured shape of each, taken with WOLF_DATA_ROOT=work/Data and SaveData01 loaded
+//! measured shape of each, taken with WOLF_DATA_ROOT="$PWD/work/Data" and SaveData01 loaded
 //! through the title menu's second option (the same path as m1_title_load), is:
 //!
 //! | event | title (JP) | paints on an empty screen |

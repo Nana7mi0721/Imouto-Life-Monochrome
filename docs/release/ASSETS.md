@@ -108,3 +108,28 @@ JSON 结构：
 
 `ptr_sc/` 是原版（zh-CN 2.03）实机截图。拿到某场景截图后，可用 `--filter` 查该场景用到的
 背景/立绘，再用 `--coords` 核对层槽与坐标，作为渲染是否对齐的客观依据。
+
+## 字体资产与子集（2026-12-20 起）
+
+`wolf-cli assets` 导出的是**图像素材目录**；随包分发的**字体**走另一条链路，记录如下，
+避免与 `Game.dat` 的 `font_main`（"Microsoft Yahei UI Bold"）与原版日文字体混淆。
+
+| 字体 | 位置 | 大小 | 说明 |
+|---|---|---:|---|
+| `Lolita.ttf` | 数据根（发行包 `Data/Lolita.ttf`） | 772,332 B | **游戏专用裁剪子集**，随 Windows/Android 发行包分发 |
+| `NotoSansCJKsc-Bold.otf` | iOS 注入包 `Data/` | 17,002,248 B | iOS 侧注入的系统中文字体（见 `docs/release/IOS_PRIVATE_BUILD.md`） |
+
+- **子集口径**：原字体 11,949,844 B / 35,893 glyphs → 子集 **772,332 B / 2,254 glyphs**
+  （2,248 个字符，约 **-93.5%**）。字符集按 `CommonEvent` / `MapData` 文本、`Game.dat`
+  字符串、数据库默认值与第一方 GDScript/场景中的非 ASCII 字符扫描生成，保留 ASCII、
+  `汉/妹`、`◆★♪`、箭头与中文标点；原字体备份与字符集分别留在
+  `work/out/font_subset_backup/Lolita.full.ttf` 与 `work/out/font_subset_backup/charset.txt`。
+- **加载方式**（`godot/scripts/GameView.gd`）：`ANDROID_BUNDLED_FONT_NAME = "Lolita.ttf"`、
+  `ANDROID_BUNDLED_EMBOLDEN = 0.22`；两个字重共用同一个 `FontFile`，粗体是零拷贝的
+  `FontVariation` embolden，`allow_system_fallback = true`。
+- **缺字回退**：子集缺字时按需探测一次系统 CJK 字体
+  （`ensure_android_cjk_fallback_for_text`），把系统字体作为 fallback 挂到两个字重上
+  并清空 `WolfText` 段落缓存；字体缺失或不含 CJK 字形时直接回落系统字体栈。
+- **门禁**：`godot/tests/text_probe.gd -- --mode=check`（由 `tools/smoke-godot.sh` 调用）
+  输出 `bundled Lolita.ttf PASS`；Android 打包的 CJK 校验同样要求该 PASS，
+  未通过即中止发包。

@@ -497,7 +497,7 @@ wolf-cli play --load-save work/Data/Save/SaveData01.sav
 - `wolf-cli` 单测：空历史、25 条消息的首页（第 8-25 条）、PgUp 后的第 1-18 条、
   超出上限的滚动夹紧，均断言 header 与正文首尾行。
 - `cargo test -q -p wolf-cli play::tests` 8 passed；`cargo test -q -p wolf-game --lib`
-  在 `WOLF_DATA_ROOT=work/Data` 下 255 passed；全 workspace 默认与数据根均
+  在 `WOLF_DATA_ROOT="$PWD/work/Data"` 下 255 passed；全 workspace 默认与数据根均
   832 passed / 0 failed / 2 ignored；verify 64 matched / 1 SKIP、
   verify --wolf 72 matched / 0 pending（1,361/1,361 bytes equal）。
 

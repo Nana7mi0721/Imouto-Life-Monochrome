@@ -10,7 +10,7 @@
 //! Run with data:
 //!
 //! ```text
-//! WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m4_tile_cache -- --nocapture
+//! WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m4_tile_cache -- --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};

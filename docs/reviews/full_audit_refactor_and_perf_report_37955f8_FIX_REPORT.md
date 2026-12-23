@@ -133,7 +133,7 @@ overlays 使用正常 blend，且任何 blend 批次的 `ap` 都为空。
    `m17_ui_regressions::night_message_click_is_not_eaten_by_parallel_pollers`
    失败（22/23）。该失败在 `adac9c3`/`715dbd5` 的进度日志中已记录为
    数据库/事件夹具漂移；本轮定向测试和其余数据回归通过，未新增失败。
-   另以 `WOLF_DATA_ROOT=work/Data` 跑 `wolf-game --lib` 时 379/385：6 条为
+   另以 `WOLF_DATA_ROOT="$PWD/work/Data"` 跑 `wolf-game --lib` 时 379/385：6 条为
    既有本地存档/BGM/鼠标测试差异；其中
    `a_mouse_press_reaches_both_key_polls` 在第一次 `key_code` 已消费 OK 后
    仍期待 `key_code_auto` 读到同一鼠标沿，与现有单消费者契约冲突，不是

@@ -470,7 +470,7 @@ row2 まる（お兄ちゃん）     余白[px] =  5   …
 固定开头（`AGENTS.md` §1）：
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 GAME='/e/EROGAME/Imouto! Life ~Monochrome~ zh-CN Ver/Game.exe'
 CFG='/e/EROGAME/Imouto! Life ~Monochrome~ zh-CN Ver/Config.exe'
 ```

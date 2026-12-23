@@ -14,10 +14,14 @@
 /tools/smoke/target/
 /tools/wgpusmoke/target/
 /prt sc/
+# Local-only working material: external link lists, strategy dumps, planning
+# RFCs, review ledgers and raw research reports stay on this machine. Only
+# distilled conclusions are committed (see docs/README.md).
 /docs/相关链接.txt
 /docs/攻略文档/
 /docs/plans/
 /docs/reviews/
+/docs/research/
 /godot/.godot/
 /godot/bin/*.dll
 /godot/bin/*.pdb

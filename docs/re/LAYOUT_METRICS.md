@@ -25,7 +25,7 @@
 复现命令（只读）：
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 python work/out/ce_dump.py 48 > work/out/layout_metrics/ce48.txt
 python work/out/ce_dump.py 63 > work/out/layout_metrics/ce63.txt
 python work/out/ce_dump.py 64 > work/out/layout_metrics/ce64.txt
@@ -405,7 +405,7 @@ else
 ## 8 本轮跑过的命令
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 grep -rl 'DAT_0084b230\|DAT_0084b234\|DAT_0084b248' work/out/re_all/all | wc -l   # 33 个函数
 grep -rn '/ 0x20\b\|/ 0x18\b\|>> 5' work/out/re_all/all/*.c                      # 只有定点/索引用途
 grep -rn '0xaa\b' work/out/re_all/all/*.c                                           # 0xaa/scale 出现在 0043e5f0:67

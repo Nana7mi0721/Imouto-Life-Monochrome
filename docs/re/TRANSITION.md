@@ -6,7 +6,7 @@
 复现命令（只读）：
 
 ```bash
-cd '/e/Study/github program/Imouto Life'
+cd "$(git rev-parse --show-toplevel)"
 grep -n 'case 0x\(97\|a0\|a1\|a2\):' work/out/re_all/all/00450460_FUN_00450460.c
 python work/out/transition/analyze_fade5.py     # 掩膜几何/曲线
 ```
@@ -273,7 +273,7 @@ FUN_00526390(0,0,DAT_0084b230,DAT_0084b234,col);    // = DrawBox / 整屏填充�
 （Confidence: 强——`FUN_00543f70`/`FUN_00526390` 两个被调函数全文已核。）
 
 **已确认的实例**：本作 dungeon 事件 1 的 flash `0x0196_C896`（R150 G200 B150，20 帧，见
-`crates/wolf-game/src/wolf-game/src/tint.rs（tint 应用）` 的注释）在原版是 **R=255*150/100→255、G=255*200/100→255、B=255*150/100→255
+`crates/wolf-game/src/tint.rs（tint 应用）` 的注释）在原版是 **R=255*150/100→255、G=255*200/100→255、B=255*150/100→255
 的纯白 flash，20 帧内 alpha 线性衰减**；仓内却把它当成"亮度乘到 1.5/2.0/1.5 再回来"，视觉上会是过曝彩色脉冲
 而不是白色闪光。这是一个**可观测的行为差异**（同时回答了 §6 的 TODO 6：`p>100` 的 151 确实存在）。
 
@@ -340,4 +340,4 @@ FUN_00526390(0,0,DAT_0084b230,DAT_0084b234,col);    // = DrawBox / 整屏填充�
 5. ~~151 的 flash 配色 `FUN_00543f70` 语义~~ → **已核实**：它就是 DxLib `GetColor(r,g,b)`（`all/00543f70` 全文，
    按 `DAT_00a37d78==1` 走 `(r<<16)|(g<<8)|b` 快路径），`FUN_00526390` 就是整屏填充。
 6. ~~脚本里是否存在 `p > 100` 的 151~~ → **已确认存在**（dungeon 事件 1 的 flash `0x0196C896` = R150/G200/B150，
-   `crates/wolf-game/src/wolf-game/src/tint.rs（tint 应用）` 注释），但全数据集里 `p>100` 的**非 flash** 151 仍未枚举（需扫全部 CE 的 151 参数）。
+   `crates/wolf-game/src/tint.rs（tint 应用）` 注释），但全数据集里 `p>100` 的**非 flash** 151 仍未枚举（需扫全部 CE 的 151 参数）。

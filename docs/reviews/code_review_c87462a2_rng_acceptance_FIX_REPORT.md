@@ -1,6 +1,6 @@
 # `c87462a2` RNG 验收报告修复报告
 
-基准报告：`docs/reviews/code_review_c87462a2_rng_acceptance_report.md`
+基准报告：`code_review_c87462a2_rng_acceptance_report.md`（`docs/reviews/` 为本地工作区，未入库）
 
 审查基线：`6774791`
 

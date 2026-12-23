@@ -4,7 +4,7 @@
 
 - 交付代码：`crates/wolf-format/tests/m3_asset_refs.rs`（2 个 `#[test]`，不改 `src`）
 - 数据根：默认 `work/Data`，可用环境变量 `WOLF_DATA_ROOT` 覆盖；数据缺失时 `eprintln` skip 并 return（`exit 0`）。
-- 运行：`WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format --test m3_asset_refs`
+- 运行：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format --test m3_asset_refs`
 - 结果：**2 passed, 0 failed**。
 
 ## 1. 扫描范围与方法

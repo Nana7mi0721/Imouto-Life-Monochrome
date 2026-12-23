@@ -5,7 +5,7 @@
 //! drives the menu common events themselves from the loaded bedroom (SaveData01) and
 //! checks their on-screen layout, cursor movement and cancel handling.
 //!
-//! What is pinned (all measured against WOLF_DATA_ROOT=work/Data):
+//! What is pinned (all measured against WOLF_DATA_ROOT="$PWD/work/Data"):
 //! * CE131 セーブ欄実行 draws the save-slot grid: backdrop <GRADY...>, WindowBase_amania
 //!   frame, the header 选择要保存的数据。, four numbered slot windows 1..4, with empty
 //!   slots reading 没有数据, warnings 0. A held CANCEL closes it and clears every 12xxx slot.

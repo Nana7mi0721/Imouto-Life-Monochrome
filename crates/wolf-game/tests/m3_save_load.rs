@@ -160,7 +160,7 @@ fn normal_vars(game: &Game) -> Vec<i32> {
 }
 
 /// How many normal variables the save format actually persists. SavePart3 row 0 is the
-/// normal-variable block; measured with WOLF_DATA_ROOT=work/Data this is 302 in the
+/// normal-variable block; measured with WOLF_DATA_ROOT="$PWD/work/Data" this is 302 in the
 /// shipped saves. savegame::apply stops at the row-0 span (SavePart3::normal_var), so a
 /// load leaves the later rows out of the normal-variable bank entirely (regression-tested
 /// by normal_variable_block_does_not_spill_into_later_rows).

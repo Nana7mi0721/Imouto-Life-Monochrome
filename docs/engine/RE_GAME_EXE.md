@@ -150,7 +150,7 @@ ABBBBBBBBBBBBBBBBA
 ## 6 复现步骤
 
 ```bash
-cd '/e/Study/github program/Imouto Life'
+cd "$(git rev-parse --show-toplevel)"
 GAME='/e/EROGAME/Imouto! Life ~Monochrome~ zh-CN Ver/Game.exe'
 python tools/re/wolfpe.py "$GAME" facts | tee .recon/game_facts.json
 python tools/re/wolfpe.py "$GAME" xref --string '*.ttf' --disasm
@@ -210,7 +210,7 @@ JAVA_HOME='D:\Program\Java\jdk-25.0.5+8' \
 ### 8.4 复现
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh
 bash tools/re/ghidra/run_ghidra.sh --help
 bash tools/re/ghidra/run_ghidra.sh --out-dir=work/out/re_dump \
   --anchor='[Read]Screen size X' --anchor='*.ttf'

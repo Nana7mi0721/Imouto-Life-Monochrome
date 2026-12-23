@@ -74,8 +74,8 @@
 ## 5. 验收结果（本块）
 
 ```
-WOLF_DATA_ROOT=work/Data cargo test -q --workspace     # exit 0
-WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q --workspace     # exit 0
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
 # PASS — 64 check(s) matched baseline, 1 pending
 ./target/debug/wolf-cli.exe verify --wolf "<retail-install-root>/Data.wolf"
 # PASS — 72 check(s) matched baseline, 0 pending (1,361/1,361 bytes)

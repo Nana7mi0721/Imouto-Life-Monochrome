@@ -50,21 +50,51 @@ cargo build -q --workspace
   ```bash
   WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate-name>
   ```
+  > `cargo test` 以各 crate 根为工作目录，相对数据路径会被解析到 crate 目录，
+  > 需数据用例**静默跳过**，形成"假全绿"。真实数据下仍有已知的姊妹作期望值/事件语义
+  > 差异用例（如 `-p wolf-game`，见 [AGENTS.md](AGENTS.md) §2），不是缺陷。
 - **数据一致性校验**：
   ```bash
-  WOLF_DATA_ROOT=work/Data ./target/debug/wolf-cli.exe verify
+  WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify
   ```
 
 ### 3.3 Godot 前端验证
 ```bash
 bash tools/build-godot.sh     # 产出 godot/bin/wolf_gdext.dll
-bash tools/smoke-godot.sh     # 执行自动化冒烟验证
+bash tools/smoke-godot.sh     # 执行 27 套无头自动化冒烟验证
 bash tools/parity-godot.sh    # 长程像素与 VM 状态对齐验证
 ```
 
 ---
 
-## 4. 协作约定与代码准则
+## 4. 提交前验证闸门
+
+一轮改动收尾时，至少跑完下列闸门（全部为离线命令，不需要真实游戏数据即可通过）：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy -q --workspace --all-targets -- -D warnings
+cargo test -q --workspace
+WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify   # 基线 PASS 64 / 1 SKIP
+python tools/release_audit.py --repo-scan                            # leaks=0
+python -m unittest discover -s tools -p "test_*.py"                   # 49/49
+python -m unittest discover -s tools/package -p "test_*.py"           # 71/71
+bash tools/smoke-godot.sh                                            # 27 套 headless 冒烟
+```
+
+需要真实数据时，按 crate 逐个跑：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate-name>`。
+
+## 5. 发布闸门（硬性）
+
+- 未经用户当轮明示授权"已验收、可以发布"，**禁止**创建或推送 `v*` tag、创建或编辑
+  GitHub Release、上传任何发布资产。自主 commit/push 只代表代码交接，不等于发版。
+- iOS 只发布**已注入 Data 的 full IPA**；engine-only IPA 属构建中间产物，
+  **禁止**上传 GitHub Release 或任何面向用户的资产（Actions 内部 artifact 仅用于构建注入）。
+- 发布包必须先在本地完成构建并由用户验收；误发布时立即撤下并如实报告影响。
+
+---
+
+## 6. 协作约定与代码准则
 
 1. **写作用域隔离**：在并行开发或多模块重构时，各任务涉及的文件范围需明确界定，避免修改冲突。
 2. **数据与敏感文件保护**：

@@ -27,8 +27,8 @@ tick/advance、引擎自带轮询脚本）从脚本工作量里分离出来。
 ## 2. 运行方法
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-game --test m3_perf_baseline -- --nocapture
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-game --test m3_perf_baseline -- --nocapture
 ```
 
 无数据时打印 `skipping: no WOLF data ...` 并返回，默认 `cargo test -q --workspace`

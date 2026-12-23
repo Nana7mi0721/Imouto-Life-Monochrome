@@ -34,8 +34,8 @@ opcode 121 的复合位 `0x100` 是加法（`crates/wolf-vm/src/exec.rs` `compou
 新增 `crates/wolf-format/tests/m4_v8_semantics.rs`（5 条，纯静态、无数据时 skip）：
 
 ```bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format --test m4_v8_semantics
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format --test m4_v8_semantics
 ```
 
 覆盖：唯一写者/读者集合、CE243/CE251 字面上限、CE245 饮品 +1/+2、CE245/CE246 条件值、所有字面值必须落在 23..=26。

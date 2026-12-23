@@ -112,7 +112,7 @@ text        = SystemFile/WindowBase.png
 
 - 单元测试（补丁解析、字节校验、记录写入）：`cargo test -q -p wolf-game --lib patch`
 - 端到端测试（数据库与资产加载时应用补丁）：`cargo test -q -p wolf-game --test m7_patch`
-- 数据库序列化逐字节一致性（需解包数据）：`WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format --test database_serializer`
+- 数据库序列化逐字节一致性（需解包数据）：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format --test database_serializer`
 
 ## 5. 设计说明
 

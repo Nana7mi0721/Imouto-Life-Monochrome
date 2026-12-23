@@ -7,12 +7,14 @@
 * 路径：`E:\EROGAME\限界!？お兄ちゃん 「妹!せいかつ」～モノクローム～2.03`
   * 说明：这是**日文原版**（非汉化）。原先目录名因 CP932→GBK 编码错乱变成乱码，已按用户授权还原为规范日文名；内部 12 个日文文件名也一并还原（`マニュアル01..06.jpg`、`お読みください.txt`、`更新履歴.txt`、`やさしさゴシックボールド.ttf` 等）。ASCII 文件名（`Game.exe`、`*.wolf`、`Save` 等）保持不变。
   * 结构：顶层含 `Data/`（已解包的 **17 个 .wolf 归档**：BasicData / MapData / Picture / BGM / SE / CharaChip / MapChip / SystemFile / SystemGraphic / BalloonBase_CafeLatte / BattleEffect / EnemyGraphic / FIcon / Fog_BackGround / cg 等）、`Save/`、`Game.exe`、`Config.exe`、`Game.ini`、`Game_ErrorLog.txt`、`GuruguruSMF4.dll`、两份字体、6 页官方说明书 `マニュアル01..06.jpg`、`お読みください.txt`、`更新履歴.txt`。
+  * 说明：这里的 17 个 `.wolf` 指的是**原版安装包**的归档布局。本仓库解包并校验的是单文件 `Data.wolf`（**1,361 个条目 / 179,877,496 B**，其中 22 个压缩项、1,339 个未压缩项，VER6 固定密钥解密），逐字节校验结果见 `docs/BASELINE.json` 的 `wolf_archives.data_wolf`。
   * 用途：可直接对照**原始 UI 文本 / 字体 / 说明书**，免去从汉化版反推原版的一整轮猜测；说明书 6 页是一手 UI 参照。
   * 注意：本作目标对齐 **2.03**（日文原版与 zh-CN 汉化均为 2.03）。攻略站 AyauGaming 写的是 2.04，数值不能直接当 2.03 结论。
 
 ## 2. 攻略与研究链接（二手）
 
-来源清单见 `docs/相关链接.txt`（GPT 搜集，已按证据价值排序）。最值得收藏的五份：
+来源清单见 `docs/相关链接.txt`（GPT 搜集，已按证据价值排序；该文件是**本地私密链接表**，
+已被 `.gitignore` 屏蔽、**不随仓库分发**，克隆后需自行准备）。最值得收藏的五份：
 
 | 优先级 | 资料 | 用途 |
 | --- | --- | --- |
@@ -52,3 +54,9 @@
 ## 4. 存档样本（一手）
 
 zh-CN 安装目录 `E:\EROGAME\Imouto! Life ~Monochrome~ zh-CN Ver\Save\`：`SaveData01.sav`(293,742 B)、`System.sav`(155,615 B)。`wolf-cli verify` 的 save 段已能解析（version 0x80 / end_byte 0x19 / checksum_ok）。日文原版 `Save/` 亦有对应样本。
+
+> **字节数以零售安装包为准**：上表的 293,742 B 是原版安装目录里的存档大小。本机
+> `work/Data/Save/` 已被游玩覆盖，现为 `SaveData01.sav`(294,049 B)、
+> `SaveData02.sav`(294,595 B)、`SaveData09.sav`(294,226 B)、`SaveData07.sav.prev`(294,049 B)、
+> `System.sav`(155,615 B) 与 `System.sav.prev`(155,615 B)；依赖精确像素数的回归用例
+> 已改为自洽断言或按「非干净 HUD 存档」跳过。

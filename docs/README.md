@@ -2,6 +2,9 @@
 
 本文件是《妹！生活 ～単色～》Rust 重构工程的**唯一全局文档导航中心**。所有文档按功能领域进行模块化收归：
 
+> **状态（2026-12-23）**：正式发布版 **v0.1.4**；**v0.1.5 为预发布**（Batch A/B/C 已落地，未发版、无 tag/Release）。
+> 需要"现在是什么状态"时，先读 [HANDOFF_M0.md](HANDOFF_M0.md) §11.1，再按下面的索引下钻。
+
 ```mermaid
 graph LR
     Root["docs/"] --> Core["核心交接与基线"]
@@ -10,13 +13,28 @@ graph LR
     Root --> Frontend["frontend/ (Godot 前端架构)"]
     Root --> Release["release/ (打包与资产管理)"]
     Root --> Reviews["reviews/ (审查与修复台账)"]
-    Root --> Milestones["milestones/ (M0-M7 研发记录)"]
+    Root --> Milestones["milestones/ (M0-M9 研发记录)"]
     Root --> RE["re/ (逆向工程底稿)"]
     Root --> Research["research/ (调研与前置实验)"]
     Root --> Translations["translations/ (多语言 TSV)"]
     Root --> Guide["guide/ & wiki/ (攻略与数值百科)"]
     Root --> Archive["archive/ (历史归档区)"]
 ```
+
+---
+
+## 0.1 本地工作区（不入库）
+
+以下目录被 `.gitignore` 屏蔽，只存在于本机：**新增文件不入库**，但目录里**已入库的现行文档仍随仓库分发**，
+历史细节也按 AGENTS.md 约定留在本地。引用它们时写明"本地留存"，不要让读者以为克隆后能看到。
+
+| 目录 | 性质 | 入库内容 |
+|---|---|---|
+| `plans/` | 方案与工单工作区 | 现行设计方案（3 篇） |
+| `reviews/` | 审查与修复台账工作区 | 主审查源、修复交接、历轮 FIX_REPORT |
+| `research/` | 调研与实证工作区 | `M7_PRNG.md`、`media_delta_compression_standard_feasibility.md` |
+| `攻略文档/` | 网友攻略原始素材 | 无（结论已折算进 `guide/`） |
+| `相关链接.txt` | 外部链接清单 | 无（私密链接表） |
 
 ---
 
@@ -37,7 +55,7 @@ graph LR
 | 文档 | 状态 | 内容与定位 |
 |---|---|---|
 | [HANDOFF_M0.md](HANDOFF_M0.md) | **现行 · 先读** | 全局交接总览：架构地图、实测硬事实、世代差异、陷阱与避坑指南、当前状态摘要 |
-| [HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md) | 现行 · 记录 | 完整历史进度台账（自 M0 骨架搭建至 0.1.0 发包及后续各项收尾记录） |
+| [HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md) | 现行 · 记录 | 完整历史进度台账（自 M0 骨架搭建至 0.1.4 发包、0.1.5 预发布加固的逐条记录） |
 | [BASELINE.json](BASELINE.json) | **现行 · 权威** | 自动化测试与一致性校验基线（包含 Game.dat 字段、公共事件、地图事件及 DXArchive 统计） |
 | [REFERENCE.md](REFERENCE.md) | 现行 · 参考 | 日文原版资源路径、攻略参考链接、10 张实机截图与存档样本索引 |
 | [../AGENTS.md](../AGENTS.md) | **现行 · 必读** | 自动化开发与协作约定（写作用域隔离、测试路径要求、不抢前台、内容安全） |
@@ -47,12 +65,14 @@ graph LR
 
 ---
 
-## 2. 架构方案与演进规划（[plans/](plans/README.md)）
+## 2. 架构方案与演进规划（[plans/](plans/README.md)，本地工作区）
 
 存放重大架构重构、功能演进、移动端移植及交互优化方案（RFC/Plan）：
 
 - [plans/README.md](plans/README.md) — 方案目录索引
 - [plans/android_ui_and_interaction_optimization_plan.md](plans/android_ui_and_interaction_optimization_plan.md) — 安卓端触控交互优化与缺陷修复方案（OPT-01~05, BUG-06）
+- [plans/new_features_ui_ux_design_spec.md](plans/new_features_ui_ux_design_spec.md) — 五项新增前端的验收契约（Backlog / QuickDock / QuickSettingsPanel / 显示辅助 / 触控反馈）
+- [plans/code_review_167841a8_and_creative_optimization_roadmap.md](plans/code_review_167841a8_and_creative_optimization_roadmap.md) — 无损差分 v2 验收报告 + 10 维度优化路线图
 
 ---
 
@@ -86,12 +106,14 @@ Godot 4 GDExtension 混合前端设计、视口呈现与运行时调试指南：
 - [release/README.md](release/README.md) — 发布流水线总览
 - [release/PACKAGING.md](release/PACKAGING.md) — **全平台打包指南**（Windows 便携包/NSIS 安装包、Android Release APK 签名流水线）
 - [release/IOS_PRIVATE_BUILD.md](release/IOS_PRIVATE_BUILD.md) — iOS 未签名 IPA 私有构建、Data 注入与 Sideloadly 安装
+- [release/PACKAGE_TUI.md](release/PACKAGE_TUI.md) — 三端打包 TUI（cli / playable / godot / android / ios）
+- [release/GODOT_TEMPLATE.md](release/GODOT_TEMPLATE.md) — Godot 4.7.2 定制导出模板（aggressive slimming）构建与校验
 - [release/ASSETS.md](release/ASSETS.md) — 素材导出工具 `wolf-cli assets`、媒体清单与数据库资源提取规范
 - [release/PROJECT_ASSETS.md](release/PROJECT_ASSETS.md) — 仓库资产盘点与清理台账
 
 ---
 
-## 6. 代码审查与修复总台账（[reviews/](reviews/README.md)）
+## 6. 代码审查与修复总台账（[reviews/](reviews/README.md)，本地工作区）
 
 系统性代码审查（Code Review）与缺陷闭环跟踪：
 
@@ -107,27 +129,39 @@ Godot 4 GDExtension 混合前端设计、视口呈现与运行时调试指南：
   - [REVIEW_9a817e4_FIX_REPORT.md](reviews/REVIEW_9a817e4_FIX_REPORT.md)
   - [LIVE_PLAY_FIX_REPORT.md](reviews/LIVE_PLAY_FIX_REPORT.md)
   - [T13_UI_REGRESSION_AUDIT.md](reviews/T13_UI_REGRESSION_AUDIT.md)
+  - [code_review_c87462a2_rng_acceptance_FIX_REPORT.md](reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md)
+  - [code_review_f6881207_m8_ui_ux_FIX_REPORT.md](reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md)
+  - [code_review_fb7cab87_acceptance_FIX_REPORT.md](reviews/code_review_fb7cab87_acceptance_FIX_REPORT.md)
+  - [full_static_code_review_bee519fe_FIX_REPORT.md](reviews/full_static_code_review_bee519fe_FIX_REPORT.md)
+  - [full_codebase_deep_audit_d82037a_FIX_REPORT.md](reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md)
+  - [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md)
+  - [lossless_delta_v2_media_compression_FIX_REPORT.md](reviews/lossless_delta_v2_media_compression_FIX_REPORT.md)
+  - [plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md](reviews/plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md)
+  - [rng_and_random_events_fidelity_audit_FIX_REPORT.md](reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md)
+  - [sensor_landscape_investigation_and_workorder_FIX_REPORT.md](reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md)
+  - [huacnlee_cargo_adoption_FIX_REPORT.md](reviews/huacnlee_cargo_adoption_FIX_REPORT.md)
 - **云端审计轮次**：[reviews/cloud_audit_2026-11-18_e716f08/](reviews/cloud_audit_2026-11-18_e716f08/)
 
 ---
 
 ## 7. 历次里程碑研发记录（[milestones/](milestones/README.md)）
 
-收纳 M0~M7 历次研发攻坚的一手技术备忘录：
+收纳 M0~M9（含 M25 实机 UX）历次研发攻坚的一手技术备忘录：
 
 - [milestones/README.md](milestones/README.md) — 里程碑总览
 - **日常与运行时（M2~M3）**：[M2_SLICE.md](milestones/M2_SLICE.md)、[M25_LIVE_UX.md](milestones/M25_LIVE_UX.md)、[M3_RUNTIME.md](milestones/M3_RUNTIME.md)、[M3_EVENT_GRAPH.md](milestones/M3_EVENT_GRAPH.md)、[M3_EVENT_MAP.md](milestones/M3_EVENT_MAP.md)、[M3_MAP_EVENTS.md](milestones/M3_MAP_EVENTS.md)、[M3_EVENT_INPUTS.md](milestones/M3_EVENT_INPUTS.md)、[M3_ENDINGS.md](milestones/M3_ENDINGS.md)、[M3_TITLE_UX.md](milestones/M3_TITLE_UX.md)、[M3_STRING_DECODE.md](milestones/M3_STRING_DECODE.md)、[M3_ASSET_REFS.md](milestones/M3_ASSET_REFS.md)、[M3_VARDB_BUG.md](milestones/M3_VARDB_BUG.md)、[M3_MANUAL_ALIGNMENT.md](milestones/M3_MANUAL_ALIGNMENT.md)
 - **对等与调优（M4）**：[M4_PARITY.md](milestones/M4_PARITY.md)、[M4_HUD.md](milestones/M4_HUD.md)、[M4_SETTINGS_UI.md](milestones/M4_SETTINGS_UI.md)、[M4_PERF.md](milestones/M4_PERF.md)、[M4_V8_AUDIT.md](milestones/M4_V8_AUDIT.md)
 - **超越与扩展（M5~M7）**：[M5_BEYOND.md](milestones/M5_BEYOND.md)、[M6_INPUT.md](milestones/M6_INPUT.md)、[M7_I18N.md](milestones/M7_I18N.md)、[M7_PATCH.md](milestones/M7_PATCH.md)、[M7_HOTKEYS.md](milestones/M7_HOTKEYS.md)
+- **前端与发包（M8~M9）**：[M8_FRONTEND_UX.md](milestones/M8_FRONTEND_UX.md)、[M9_PACKAGE_0.1.4.md](milestones/M9_PACKAGE_0.1.4.md)
 
 ---
 
 ## 8. 专项专题索引
 
-- **逆向工程底稿**：[re/README.md](re/README.md)（事件可达性、排版度量、文本字形、换图过渡）
-- **调研与实验**：[research/README.md](research/README.md)（伪随机数 PRNG 实证、GPT 调研报告）
+- **逆向工程底稿**：[re/README.md](re/README.md)；[EVENT_REACHABILITY.md](re/EVENT_REACHABILITY.md)（事件可达性）、[LAYOUT_METRICS.md](re/LAYOUT_METRICS.md)（布局与缩放几何）、[RUNTIME_CONSTANTS.md](re/RUNTIME_CONSTANTS.md)（运行时常量）、[SCREENSHOT_METRICS.md](re/SCREENSHOT_METRICS.md)（实机截图标定）、[TEXT_METRICS.md](re/TEXT_METRICS.md)（文本度量）、[TRANSITION.md](re/TRANSITION.md)（过渡与掩膜几何）
+- **调研与实验**：[research/README.md](research/README.md)（本地工作区）：入库部分为 [M7_PRNG.md](research/M7_PRNG.md)（零售 PRNG 实证）与 [media_delta_compression_standard_feasibility.md](research/media_delta_compression_standard_feasibility.md)（`WOLFDLT1` 标准包实测）；GPT 调研报告原文仅本机留存，采信/推翻清单见 [HANDOFF_M0.md](HANDOFF_M0.md) §7
 - **多语言数据**：[translations/README.md](translations/README.md)（TSV 机制与中/英/日语言包）
 - **攻略叙述与数据定稿**：[guide/README.md](guide/README.md)（14 章叙述与数据定稿层）
 - **百科数据手册**：[wiki/README.md](wiki/README.md)（原百科层数据手册，九册制）
-- **外部参考实现**：[vendor/README.md](vendor/uberwolf-ref/LICENSE)（DXLib 与解包参考工具）
+- **外部参考实现**：[vendor/uberwolf-ref/LICENSE](vendor/uberwolf-ref/LICENSE)（DXLib 与解包参考工具）
 - **历史归档区**：[archive/README.md](archive/README.md)（已过时交接与历史会话快照）

@@ -7,7 +7,7 @@
 //! emits U+FFFD, pins a few known-good Chinese strings, and locks the
 //! high-specificity repair of the translation's odd-0xA1 and truncated-byte
 //! defects (see docs/milestones/M3_STRING_DECODE.md and
-//! docs/reviews/plan2_text_cleanup_and_encoding_remediation_report.md).
+//! docs/reviews/plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md).
 
 use std::path::{Path, PathBuf};
 

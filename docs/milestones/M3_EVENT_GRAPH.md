@@ -308,9 +308,9 @@
 ## 8. 复现
 
 ~~~bash
-cd '/e/Study/github program/Imouto Life' && source tools/env.sh >/dev/null 2>&1
-WOLF_DATA_ROOT=work/Data cargo test -q -p wolf-format --test m3_event_graph -- --nocapture
-WOLF_DATA_ROOT=work/does-not-exist cargo test -q -p wolf-format --test m3_event_graph -- --nocapture
+cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
+WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p wolf-format --test m3_event_graph -- --nocapture
+WOLF_DATA_ROOT="$PWD/work/does-not-exist" cargo test -q -p wolf-format --test m3_event_graph -- --nocapture
 ~~~
 
 测试默认数据根 `work/Data`；缺数据时打印 `skipping: ...` 并返回，保证 `cargo test -q --workspace` exit 0。
