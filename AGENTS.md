@@ -24,6 +24,15 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 - 数据根是 **work/Data**（已解包的本作数据，175MB，已 gitignore）。不要把它提交进 git。
 - 默认 `cargo test -q --workspace` 会跳过需要数据的用例（缺数据就 eprintln skipping 后 return），必须保持 exit 0。**两个例外**：① 少数用例（如 `m18_t18_regressions`）按 `CARGO_MANIFEST_DIR` 自解析仓库根的 `work/Data`，本机存在 `work/Data` 时它们会真的跑起来；`m18_t18_regressions::hidden_and_transparent_pictures_do_not_report_hover`（1 vs 0）、`db::tests::sysdatabase_decodes_the_face_graphic_type` 等是长期记录的既有差异（见 docs/HANDOFF_PROGRESS.md），不是回归。② **玩家游玩会覆盖 `work/Data/Save/`**（`System.sav` + `SaveData*.sav`），此后默认 workspace 跑分会额外红一批依赖存档的用例；把 `work/out/retail_saves/System.sav` 拷回 `work/Data/Save/System.sav` 并移走 `SaveData*.sav` 即可回到基线口径（拷回前先备份玩家存档）。
+- **`work/Data/Save/` 的干净基线**：只保留 `System.sav`（零售 sha256 `aaf62fc5…`，同
+  `work/out/retail_saves/System.sav`），不放 `SaveData*.sav` / `.prev`；玩家存档一律先备份到
+  `work/out/player_saves_backup/<日期>/` 再动。**真实数据根下跑测试会往 `work/Data/Save/` 写新存档**，
+  跑完请恢复干净基线；离线门禁用隔离根
+  `WOLF_DATA_ROOT="$PWD/work/out/no-data-for-tests" WOLF_GAME_DIR="$PWD/work/out/no-such-game" cargo test -q --workspace`，
+  既跳过数据用例又不污染开发期数据根。
+- `crates/wolf-save/tests/typed.rs` 无视 `WOLF_DATA_ROOT`，只读 `WOLF_GAME_DIR`（缺省指 Steam 实机安装目录）
+  的实机存档；玩家实况值与零售期望值不同，`the_tables_hold_the_numbers_the_game_ships` 属长期记录的既有差异，
+  **不要**为了让用例变绿去改玩家 Steam 存档。
 - 真正跑本作数据测试用：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate>`。**必须绝对路径**——`cargo test` 以各 crate 根为工作目录，`work/Data` 这类相对路径会被解析到 crate 目录而静默 skip（于是假「全绿」）；已知本作数据上跑整套 `-p wolf-game` 会有若干姊妹作期望值/事件语义差异用例失败（长期记录于 docs/HANDOFF_PROGRESS.md），不是缺陷。
 - 每个里程碑结束跑：`cargo test -q --workspace`、`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`（PASS 64 / 1 SKIP 为 M0 基线）、`python tools/release_audit.py --repo-scan` 与 `python -m unittest discover -s tools -p "test_*.py"` / `tools/package`，需要时再跑 `verify --wolf <安装目录>/Data.wolf`。
 - Godot 前端相关里程碑加跑 `bash tools/smoke-godot.sh`（headless，覆盖 27 套冒烟与回归脚本；`smoke.gd` 240 帧 P0 基线 `pictures=4 sprites=4`）。

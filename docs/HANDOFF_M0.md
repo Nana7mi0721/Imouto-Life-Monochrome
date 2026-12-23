@@ -295,6 +295,19 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
   （`work` 1.6G / `work/Data` 184M / `work/out` 1.4G / `target` 81M）。
   未创建 tag/Release、未上传资产。
 
+* **2026-12-23 `work/Data/Save/` 恢复干净零售基线（经用户确认，未发版）**：
+  玩家存档先全量备份到 `work/out/player_saves_backup/2026-12-23_player_session/`
+  （附字节数与 sha256 清单），再把 `work/Data/Save/` 恢复为**只有零售 `System.sav`**
+  （155,615 B，sha256 `aaf62fc5…`，同 `work/out/retail_saves/System.sav`），不含任何
+  `SaveData*.sav` / `.prev`。两方案实测：仅零售 `System.sav` = `wolf-game` 946 passed / 12 failed；
+  再加安装目录那两份 2026-12-19 游玩中间态 = 937 / 21，故取前者。**整套 workspace 实数据
+  由 46 failed 降到 13 failed（1,555 passed）**，剩余全是长期记录的姊妹作期望差异；
+  隔离根离线门禁 `WOLF_DATA_ROOT="$PWD/work/out/no-data-for-tests" WOLF_GAME_DIR="$PWD/work/out/no-such-game"
+  cargo test -q --workspace` **exit 0 全绿**。另注意 `crates/wolf-save/tests/typed.rs` 只读
+  Steam 实机存档（`the_tables_hold_the_numbers_the_game_ships` 属既有差异），本次验证**未改动**
+  玩家 Steam 存档。新约定已写入 AGENTS.md §2 与 docs/REFERENCE.md §4：真实数据根下跑测试会往
+  `work/Data/Save/` 写新存档，跑完要恢复干净基线。
+
 * **2026-12-23 `0.1.5` Batch A 发包前 14 项整改（未发版）**：
   QuickDock/Toast/徽章已移出顶部 HUD，补齐外边收起抬手吞噬与多指吞并；Backlog 只由主滚动触点驱动并在 100 ms 停顿后清惯性。图集失败不再提交 generation，异步 BGM/BGS 后台取消恢复实际播放曲目，前台低内存立即恢复渲染而后台仍只 trim，Android `Lolita.ttf` 缺字时才懒挂 regular/bold 系统 fallback，GPU `UPDATE_ONCE` 冻屏抓帧临时隐藏三层浮屏。Rust 读档会停旧 BGS、命令单路径消费，回标题补齐缓存/侧栏/CE258/自动存档/SE 清理；iOS 大存档导出复制移到后台队列并迁移 iOS 14+ 导出 API。打包审计强制 iOS Data 验证、delta 媒体 staging 校验后原子替换、下载重定向强制 HTTPS。
   离线门禁：fmt/clippy、隔离 `WOLF_DATA_ROOT`/`WOLF_GAME_DIR` 的 workspace test、Godot 27 套无头脚本、`tools` 49/49、`tools/package` 71/71、`release_audit` leaks=0 全绿；六条红线未回退，清理后约 **1.7G**。**`needs-runtime`**：Android 子集 APK 触控/懒字体/内存，PC S3a 滤镜与 1% Low/读档 BGS，iOS Actions 编译与导出响应。未启动实机、PresentMon、输入或 ADB，未创建 tag/Release。

@@ -55,8 +55,17 @@
 
 zh-CN 安装目录 `E:\EROGAME\Imouto! Life ~Monochrome~ zh-CN Ver\Save\`：`SaveData01.sav`(293,742 B)、`System.sav`(155,615 B)。`wolf-cli verify` 的 save 段已能解析（version 0x80 / end_byte 0x19 / checksum_ok）。日文原版 `Save/` 亦有对应样本。
 
-> **字节数以零售安装包为准**：上表的 293,742 B 是原版安装目录里的存档大小。本机
-> `work/Data/Save/` 已被游玩覆盖，现为 `SaveData01.sav`(294,049 B)、
-> `SaveData02.sav`(294,595 B)、`SaveData09.sav`(294,226 B)、`SaveData07.sav.prev`(294,049 B)、
-> `System.sav`(155,615 B) 与 `System.sav.prev`(155,615 B)；依赖精确像素数的回归用例
-> 已改为自洽断言或按「非干净 HUD 存档」跳过。
+> **字节数以零售安装包为准**：上表的 293,742 B 是原版安装目录里的存档大小。
+> `work/Data/Save/` 已于 2026-12-23 恢复为**干净零售基线**：只保留
+> `System.sav`(155,615 B，sha256 `aaf62fc5…`，与 `work/out/retail_saves/System.sav` 一致)，
+> 不含任何 `SaveData*.sav` / `.prev`。恢复前的玩家游玩存档已备份到
+> `work/out/player_saves_backup/2026-12-23_player_session/`（含 `README.md` 记明每个文件的
+> 字节数与 sha256 前缀）。恢复干净基线后，实数据整套回归由 46 项失败降到 **13 项**
+> 长期记录的姊妹作期望差异。**注意**：真实数据根下跑测试会往 `work/Data/Save/` 写新存档，
+> 离线门禁请用隔离根 `WOLF_DATA_ROOT="$PWD/work/out/no-data-for-tests"`，别再污染开发期数据根。
+> 依赖精确像素数的回归用例已改为自洽断言或按「非干净 HUD 存档」跳过。
+>
+> **另一处存档来源**：`crates/wolf-save/tests/typed.rs` 不看 `WOLF_DATA_ROOT`，只读
+> `WOLF_GAME_DIR`（缺省 `E:\SteamLibrary\steamapps\common\Living With SIster Monochrome Fantasy`）
+> 下的实机存档，因此 `the_tables_hold_the_numbers_the_game_ships` 在本机读到的是玩家实况值
+> （ev48 CSelf16 = 0）而非零售期望值（6），属长期记录的既有差异。
