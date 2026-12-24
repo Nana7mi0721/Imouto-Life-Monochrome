@@ -1323,9 +1323,7 @@ impl Screen {
                 // Opcode 150 type 3 supports hiding a range of picture slots, passed as
                 // `150 [0x0100_0003, lo, hi]`. CE270 uses this (`150 [0x0100_0003, 36009, 36012]`)
                 // to hide the decorative corners (36009..36012) when closing the nameplate.
-                let span = cmd
-                    .span
-                    .unwrap_or_else(|| cmd.args.first().copied().unwrap_or(cmd.number));
+                let span = cmd.span.unwrap_or(cmd.number);
                 let (lo, hi) = (cmd.number.min(span), cmd.number.max(span));
                 for picture in self.pictures.range_mut(lo..=hi).map(|(_, p)| p) {
                     picture.hidden = true;
@@ -3141,6 +3139,36 @@ mod tests {
             picture.destination(960.0, 168.0),
             [32.0, 396.0, 960.0, 168.0]
         );
+    }
+
+    #[test]
+    fn non_span_hide_with_args_does_not_hide_lower_slots() {
+        let mut screen = Screen::new();
+        for number in [1, 5, 10] {
+            screen.apply(&cmd(
+                number,
+                0,
+                PictureAction::Draw,
+                "Kagura/bg.png",
+                "",
+                &short_draw_args(),
+            ));
+        }
+
+        let mut hide = cmd(10, 0, PictureAction::Hide, "", "", &[0]);
+        hide.span = None;
+        screen.apply(&hide);
+
+        assert!(screen.get(10).expect("slot 10 exists").hidden);
+        assert!(!screen.get(1).expect("slot 1 exists").hidden);
+        assert!(!screen.get(5).expect("slot 5 exists").hidden);
+
+        let mut ranged = cmd(1, 0, PictureAction::Hide, "", "", &[5]);
+        ranged.span = Some(5);
+        screen.apply(&ranged);
+        assert!(screen.get(1).expect("slot 1 exists").hidden);
+        assert!(screen.get(5).expect("slot 5 exists").hidden);
+        assert!(screen.get(10).expect("slot 10 exists").hidden);
     }
 
     #[test]

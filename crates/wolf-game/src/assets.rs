@@ -338,6 +338,8 @@ struct LruNode {
     key: String,
     image: Arc<ImageData>,
     delta_base: Option<String>,
+    source: AssetSource,
+    delta_depth: u8,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -412,7 +414,14 @@ impl ImageLruCache {
         Some(Arc::clone(&node.image))
     }
 
-    fn insert(&mut self, key: String, image: Arc<ImageData>, delta_base: Option<String>) {
+    fn insert(
+        &mut self,
+        key: String,
+        image: Arc<ImageData>,
+        delta_base: Option<String>,
+        source: AssetSource,
+        delta_depth: u8,
+    ) {
         let stored_bytes = image.rgba.len();
         if let Some(&slot) = self.index.get(&key) {
             let old_base = self.nodes[slot]
@@ -429,6 +438,8 @@ impl ImageLruCache {
                     .saturating_add(stored_bytes);
                 node.image = image;
                 node.delta_base = delta_base;
+                node.source = source;
+                node.delta_depth = delta_depth;
             }
             self.move_to_head(slot);
             return;
@@ -438,6 +449,8 @@ impl ImageLruCache {
             key: key.clone(),
             image,
             delta_base,
+            source,
+            delta_depth,
             prev: None,
             next: None,
         };
@@ -477,6 +490,13 @@ impl ImageLruCache {
         self.delta_base_refs
             .get(key)
             .is_some_and(|&count| count > 0)
+    }
+
+    fn normalized_keys(&self) -> HashSet<String> {
+        self.index
+            .keys()
+            .filter_map(|name| normalize(name).map(|value| value.to_ascii_lowercase()))
+            .collect()
     }
 
     fn note_delta_base(&mut self, base: Option<&str>) {
@@ -1016,6 +1036,7 @@ impl Assets {
         // hit bypasses normalization without weakening path validation.
         if chain.is_empty() {
             if let Some(hit) = self.cache.get_and_touch_with_bases(name) {
+                self.restore_cached_metadata(name);
                 return Ok(hit);
             }
         }
@@ -1036,6 +1057,7 @@ impl Assets {
         }
         if !chain.is_empty() {
             if let Some(hit) = self.cache.get_and_touch(name) {
+                self.restore_cached_metadata(name);
                 return Ok(hit);
             }
         }
@@ -1085,7 +1107,7 @@ impl Assets {
                 self.record_delta_depth(key, delta_depth);
             }
             let delta_base = (!delta.base_path.is_empty()).then(|| delta.base_path.to_owned());
-            return Ok(self.cache_decoded(name, composed, delta_base));
+            return Ok(self.cache_decoded(name, composed, delta_base, source, delta_depth));
         }
 
         let data = decode_image_bounded(&bytes, MAX_DIMENSION, None).map_err(|err| match err {
@@ -1100,7 +1122,7 @@ impl Assets {
                 height,
             },
         })?;
-        Ok(self.cache_decoded(name, data, None))
+        Ok(self.cache_decoded(name, data, None, source, 0))
     }
 
     /// Reconstructs one delta body and validates every dimension before allocating.
@@ -1241,12 +1263,42 @@ impl Assets {
         name: &str,
         data: ImageData,
         delta_base: Option<String>,
+        source: AssetSource,
+        delta_depth: u8,
     ) -> Arc<ImageData> {
         let shared = Arc::new(data);
-        self.cache
-            .insert(name.to_owned(), Arc::clone(&shared), delta_base);
+        self.cache.insert(
+            name.to_owned(),
+            Arc::clone(&shared),
+            delta_base,
+            source,
+            delta_depth,
+        );
         self.evict_cache(Some(name));
         shared
+    }
+
+    /// Re-establishes provenance and chain depth from a resident cache node after
+    /// its metadata-cache entries were evicted or dropped.
+    fn restore_cached_metadata(&mut self, name: &str) {
+        let (source, delta_depth) = {
+            let Some(&slot) = self.cache.index.get(name) else {
+                return;
+            };
+            let Some(node) = self.cache.nodes.get(slot).and_then(Option::as_ref) else {
+                return;
+            };
+            (node.source, node.delta_depth)
+        };
+        let Some(key) = normalize(name).map(|value| value.to_ascii_lowercase()) else {
+            return;
+        };
+        if self.asset_sources.get(&key).copied() != Some(source) {
+            self.record_asset_source(key.clone(), source);
+        }
+        if delta_depth > 0 && self.delta_depths.get(&key).copied() != Some(delta_depth) {
+            self.record_delta_depth(key, delta_depth);
+        }
     }
 
     fn record_missing(&mut self, name: &str) {
@@ -1274,17 +1326,11 @@ impl Assets {
             *existing = source;
             return;
         }
-        if self.asset_sources.len() >= MAX_METADATA_CACHE_ENTRIES {
-            let mut evicted = 0;
-            while evicted < METADATA_CACHE_EVICT_COUNT {
-                let Some(oldest) = self.asset_sources_order.pop_front() else {
-                    break;
-                };
-                if self.asset_sources.remove(&oldest).is_some() {
-                    evicted += 1;
-                }
-            }
-        }
+        evict_metadata_preserving_cached(
+            &mut self.asset_sources,
+            &mut self.asset_sources_order,
+            &self.cache,
+        );
         self.asset_sources_order.push_back(key.clone());
         self.asset_sources.insert(key, source);
     }
@@ -1294,17 +1340,11 @@ impl Assets {
             *existing = depth;
             return;
         }
-        if self.delta_depths.len() >= MAX_METADATA_CACHE_ENTRIES {
-            let mut evicted = 0;
-            while evicted < METADATA_CACHE_EVICT_COUNT {
-                let Some(oldest) = self.delta_depths_order.pop_front() else {
-                    break;
-                };
-                if self.delta_depths.remove(&oldest).is_some() {
-                    evicted += 1;
-                }
-            }
-        }
+        evict_metadata_preserving_cached(
+            &mut self.delta_depths,
+            &mut self.delta_depths_order,
+            &self.cache,
+        );
         self.delta_depths_order.push_back(key.clone());
         self.delta_depths.insert(key, depth);
     }
@@ -1369,6 +1409,38 @@ impl Assets {
                 None
             }
         }
+    }
+}
+
+fn evict_metadata_preserving_cached<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    cache: &ImageLruCache,
+) {
+    if map.len() < MAX_METADATA_CACHE_ENTRIES {
+        return;
+    }
+    // Keys still resident in `cache` keep their metadata even if every queued
+    // candidate is resident; non-resident entries are evicted first and stale
+    // queue nodes are dropped without re-queueing, so queue and map stay 1:1.
+    let cached_keys = cache.normalized_keys();
+    let queued = order.len();
+    let mut scanned = 0;
+    let mut evicted = 0;
+    while evicted < METADATA_CACHE_EVICT_COUNT && scanned < queued {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        scanned += 1;
+        if !map.contains_key(&oldest) {
+            continue;
+        }
+        if cached_keys.contains(&oldest) {
+            order.push_back(oldest);
+            continue;
+        }
+        map.remove(&oldest);
+        evicted += 1;
     }
 }
 
@@ -2598,5 +2670,200 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn build_media_delta_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = scratch_dir(tag);
+        let inputs = scratch_dir(&format!("{tag}-inputs"));
+        let base_png = inputs.join("base.png");
+        image::save_buffer(
+            &base_png,
+            &[10u8, 20, 30, 255].repeat(4),
+            2,
+            2,
+            image::ColorType::Rgba8,
+        )
+        .expect("write base png");
+
+        let patch1_png = inputs.join("patch1.png");
+        image::save_buffer(
+            &patch1_png,
+            &[200u8, 100, 50, 255],
+            1,
+            1,
+            image::ColorType::Rgba8,
+        )
+        .expect("write patch1 png");
+        let patch2_png = inputs.join("patch2.png");
+        image::save_buffer(
+            &patch2_png,
+            &[77u8, 88, 99, 255],
+            1,
+            1,
+            image::ColorType::Rgba8,
+        )
+        .expect("write patch2 png");
+
+        let make_delta = |base_ref: &[u8], patch_png: &Path, x: u16, y: u16| {
+            let payload = std::fs::read(patch_png).expect("read patch png");
+            let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + payload.len());
+            delta.extend_from_slice(DELTA_MAGIC);
+            delta.push(DELTA_MODE_RECT_PATCH);
+            delta.push(0);
+            for val in [2u16, 2u16, x, y, 1u16, 1u16, base_ref.len() as u16] {
+                delta.extend_from_slice(&val.to_le_bytes());
+            }
+            delta.extend_from_slice(base_ref);
+            delta.extend_from_slice(&payload);
+            delta
+        };
+        let d1_path = inputs.join("d1.bin");
+        std::fs::write(&d1_path, make_delta(b"Picture/base.png", &patch1_png, 1, 0))
+            .expect("write d1");
+        let d2_path = inputs.join("d2.bin");
+        std::fs::write(&d2_path, make_delta(b"Picture/d1.png", &patch2_png, 0, 1))
+            .expect("write d2");
+
+        let mut writer = wolf_format::media_pack::MediaPackWriter::new();
+        writer
+            .add_file("Picture/base.png", &base_png)
+            .expect("pack base");
+        writer
+            .add_file("Picture/d1.png", &d1_path)
+            .expect("pack d1");
+        writer
+            .add_file("Picture/d2.png", &d2_path)
+            .expect("pack d2");
+        writer
+            .write(root.join("media.pak"))
+            .expect("write media.pak");
+        (root, inputs)
+    }
+
+    #[test]
+    fn media_pack_delta_base_source_survives_metadata_fifo_churn() {
+        let (root, inputs) = build_media_delta_fixture("delta-source-fifo");
+        let mut assets = Assets::new(&root);
+        assert_eq!(
+            assets
+                .load("Picture/base.png")
+                .expect("load packed base")
+                .pixel(0, 0),
+            Some([10, 20, 30, 255])
+        );
+        assert_eq!(
+            assets.asset_sources.get("picture/base.png").copied(),
+            Some(AssetSource::MediaPack)
+        );
+
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES * 2) {
+            assets.record_asset_source(format!("picture/churn_{index}.png"), AssetSource::External);
+            assets.record_delta_depth(format!("picture/churn_{index}.png"), 3);
+        }
+
+        assert!(
+            assets.cached("Picture/base.png").is_some(),
+            "base must stay resident in the decoded image cache"
+        );
+        assert_eq!(
+            assets.asset_sources.get("picture/base.png").copied(),
+            Some(AssetSource::MediaPack),
+            "resident base must not lose its source record to FIFO eviction"
+        );
+        assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert_eq!(assets.asset_sources_order.len(), assets.asset_sources.len());
+        assert_eq!(assets.delta_depths_order.len(), assets.delta_depths.len());
+
+        let d1 = assets
+            .load("Picture/d1.png")
+            .expect("media.pak delta must pass source validation after churn");
+        assert_eq!(d1.pixel(1, 0), Some([200, 100, 50, 255]));
+        assert_eq!(d1.pixel(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(
+            assets.asset_sources.get("picture/d1.png").copied(),
+            Some(AssetSource::MediaPack)
+        );
+        assert_eq!(assets.delta_depths.get("picture/d1.png").copied(), Some(1));
+
+        let d2 = assets
+            .load("Picture/d2.png")
+            .expect("nested media.pak delta must also compose");
+        assert_eq!(d2.pixel(0, 1), Some([77, 88, 99, 255]));
+        assert_eq!(d2.pixel(1, 0), Some([200, 100, 50, 255]));
+        assert_eq!(assets.delta_depths.get("picture/d2.png").copied(), Some(2));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&inputs);
+    }
+
+    #[test]
+    fn cache_hit_restores_missing_source_and_delta_depth_metadata() {
+        let (root, inputs) = build_media_delta_fixture("delta-cache-hit-metadata");
+        let mut assets = Assets::new(&root);
+        assets
+            .load("Picture/d1.png")
+            .expect("prime d1 and base into cache");
+        assert!(assets.cached("Picture/d1.png").is_some());
+        assert!(assets.cached("Picture/base.png").is_some());
+
+        assets.asset_sources.remove("picture/d1.png");
+        assets.delta_depths.remove("picture/d1.png");
+        assets
+            .load("Picture/d1.png")
+            .expect("top-level cache hit on d1");
+        assert_eq!(
+            assets.asset_sources.get("picture/d1.png").copied(),
+            Some(AssetSource::MediaPack)
+        );
+        assert_eq!(assets.delta_depths.get("picture/d1.png").copied(), Some(1));
+
+        assets.asset_sources.remove("picture/d1.png");
+        assets.delta_depths.remove("picture/d1.png");
+        let d2 = assets
+            .load("Picture/d2.png")
+            .expect("d2 composes over cached d1 after metadata loss");
+        assert_eq!(d2.pixel(1, 0), Some([200, 100, 50, 255]));
+        assert_eq!(d2.pixel(0, 1), Some([77, 88, 99, 255]));
+        assert_eq!(d2.pixel(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(
+            assets.asset_sources.get("picture/d1.png").copied(),
+            Some(AssetSource::MediaPack)
+        );
+        assert_eq!(assets.delta_depths.get("picture/d1.png").copied(), Some(1));
+        assert_eq!(assets.delta_depths.get("picture/d2.png").copied(), Some(2));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&inputs);
+    }
+
+    #[test]
+    fn metadata_for_evicted_cache_keys_is_reclaimed_first() {
+        let mut assets = Assets::new("no-such-root");
+        assets.record_asset_source("picture/hot.png".to_owned(), AssetSource::MediaPack);
+        assets.cache.insert(
+            "Picture/Hot.png".to_owned(),
+            Arc::new(ImageData::new(1, 1, vec![0; 4]).expect("1x1 rgba")),
+            None,
+            AssetSource::MediaPack,
+            0,
+        );
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES * 2) {
+            assets.record_asset_source(format!("src_{index}"), AssetSource::External);
+        }
+        assert_eq!(
+            assets.asset_sources.get("picture/hot.png").copied(),
+            Some(AssetSource::MediaPack),
+            "mixed-case raw cache key still protects its normalized source entry"
+        );
+        assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
+
+        assets.cache.remove("Picture/Hot.png");
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES * 2) {
+            assets.record_asset_source(format!("after_{index}"), AssetSource::External);
+        }
+        assert!(!assets.asset_sources.contains_key("picture/hot.png"));
+        assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
+        assert_eq!(assets.asset_sources_order.len(), assets.asset_sources.len());
     }
 }
