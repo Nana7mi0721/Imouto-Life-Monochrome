@@ -180,8 +180,106 @@ func _run() -> void:
 		return
 	print("frontend_touch_routing: QuickDock ignores secondary touch press")
 
+	_test_quick_dock_orphan_touch()
 	_test_hold_skip_long_hold_and_choice_stop()
 	_finish()
+
+
+func _test_quick_dock_orphan_touch() -> void:
+	var dock = load("res://scripts/QuickDock.gd").new()
+	dock.setup(null, null, true)
+	var tab: Vector2 = (dock._tab_rect() as Rect2).get_center()
+	var btn0: Vector2 = (dock._button_rect(0) as Rect2).get_center()
+	var btn1: Vector2 = (dock._button_rect(1) as Rect2).get_center()
+
+	if dock.handle_event(_touch_idx(1, tab, true), tab) != "consume":
+		_fail("orphan setup: tab press did not consume")
+		dock.free()
+		return
+	if int(dock.get("_touch_index")) != 1 or int(dock.get("_touch_last_msec")) <= 0:
+		_fail("orphan setup: dock did not capture touch 1 with timestamp")
+		dock.free()
+		return
+	if dock.handle_event(_touch_idx(2, btn0, true), btn0) != "consume":
+		_fail("orphan setup: secondary finger press was not swallowed before timeout")
+		dock.free()
+		return
+	dock.handle_event(_touch_idx(2, btn0, false), btn0)
+
+	dock.set("_touch_last_msec", Time.get_ticks_msec() - 16000)
+	dock.tick(0.016)
+	if int(dock.get("_touch_index")) != -1 or int(dock.get("_touch_last_msec")) != 0:
+		_fail("QuickDock tick did not prune orphaned touch after 15s")
+		dock.free()
+		return
+	if dock.handle_event(_touch_idx(2, btn0, true), btn0) != "history":
+		_fail("new touch after tick prune was swallowed instead of activating button")
+		dock.free()
+		return
+	if int(dock.get("_touch_index")) != 2:
+		_fail("new touch after tick prune was not tracked")
+		dock.free()
+		return
+	if dock.handle_event(_touch_idx(2, btn0, false), btn0) != "consume":
+		_fail("release of new touch after prune was not consumed")
+		dock.free()
+		return
+	if int(dock.get("_touch_index")) != -1 or int(dock.get("_touch_last_msec")) != 0:
+		_fail("normal release did not clear _touch_index and _touch_last_msec")
+		dock.free()
+		return
+
+	if dock.handle_event(_touch_idx(1, btn1, true), btn1) != "auto":
+		_fail("second press setup on expanded button 1 failed")
+		dock.free()
+		return
+	dock.set("_touch_last_msec", Time.get_ticks_msec() - 16000)
+	if dock.handle_event(_touch_idx(3, btn0, true), btn0) != "history":
+		_fail("new touch in handle_event was swallowed by aged _touch_index")
+		dock.free()
+		return
+	if int(dock.get("_touch_index")) != 3:
+		_fail("new touch after handle_event prune did not become primary")
+		dock.free()
+		return
+	var before_drag := Time.get_ticks_msec()
+	dock.handle_event(_drag_idx(3, btn0), btn0)
+	var refreshed := int(dock.get("_touch_last_msec"))
+	if refreshed < before_drag or Time.get_ticks_msec() - refreshed > 1000:
+		_fail("matching drag did not refresh _touch_last_msec")
+		dock.free()
+		return
+	dock.handle_event(_touch_idx(3, btn0, false), btn0)
+	dock.reset_input()
+	if int(dock.get("_touch_index")) != -1 or int(dock.get("_touch_last_msec")) != 0:
+		_fail("reset_input did not clear touch id and timestamp")
+		dock.free()
+		return
+
+	var probe := _HoldSkipProbe.new()
+	var dock2 = load("res://scripts/QuickDock.gd").new()
+	dock2.setup(null, null, true)
+	probe.set("_quick_dock", dock2)
+	dock2.handle_event(_touch_idx(5, tab, true), tab)
+	dock2.set("_touch_last_msec", Time.get_ticks_msec() - 16000)
+	probe._prune_orphan_touches()
+	if int(dock2.get("_touch_index")) != -1 or int(dock2.get("_touch_last_msec")) != 0:
+		_fail("GameView._prune_orphan_touches did not prune QuickDock orphan with empty _touch_points")
+		probe.free()
+		dock2.free()
+		return
+
+	probe.free()
+	dock2.free()
+	dock.free()
+	print("frontend_touch_routing: QuickDock orphan touch timeout verified")
+
+
+func _drag_idx(index: int, at: Vector2) -> InputEventScreenDrag:
+	var event := InputEventScreenDrag.new()
+	event.index = index
+	event.position = at
+	return event
 
 
 func _test_hold_skip_long_hold_and_choice_stop() -> void:

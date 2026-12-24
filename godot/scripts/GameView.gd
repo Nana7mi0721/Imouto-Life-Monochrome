@@ -2644,6 +2644,8 @@ func _reset_touch_gesture() -> void:
 
 
 func _prune_orphan_touches() -> void:
+	if _quick_dock != null:
+		_quick_dock.prune_orphan_touch()
 	if _touch_points.is_empty():
 		return
 	var now := Time.get_ticks_msec()
@@ -6917,6 +6919,8 @@ func _capture_frozen_frame() -> void:
 			reusable.update(previous)
 		else:
 			frozen_texture = ImageTexture.create_from_image(previous)
+		if RenderingServer.frame_post_draw.is_connected(_restore_frozen_capture_overlays):
+			RenderingServer.frame_post_draw.disconnect(_restore_frozen_capture_overlays)
 		_restore_frozen_capture_overlays()
 	perf_freeze_captures += 1
 	var freeze_us := Time.get_ticks_usec() - started
@@ -6925,7 +6929,8 @@ func _capture_frozen_frame() -> void:
 
 
 func _hide_overlays_for_frozen_capture() -> void:
-	_restore_frozen_capture_overlays()
+	if not _frozen_capture_hidden_overlays.is_empty():
+		return
 	for overlay in [_display_filter, _touch_feedback, _quick_dock]:
 		if overlay != null and is_instance_valid(overlay) and overlay.visible:
 			overlay.visible = false
@@ -6934,9 +6939,24 @@ func _hide_overlays_for_frozen_capture() -> void:
 
 func _restore_frozen_capture_overlays() -> void:
 	for overlay in _frozen_capture_hidden_overlays:
-		if overlay != null and is_instance_valid(overlay):
+		if (
+			overlay != null
+			and is_instance_valid(overlay)
+			and _frozen_overlay_should_be_visible(overlay)
+		):
 			overlay.visible = true
 	_frozen_capture_hidden_overlays.clear()
+
+
+func _frozen_overlay_should_be_visible(overlay: CanvasItem) -> bool:
+	if overlay == _display_filter and _display_filter != null:
+		# set_filter_mode(0) resets color to white; modes 1/2 use non-white tints.
+		if _display_filter._material != null:
+			return _display_filter.color != Color.WHITE
+		return true
+	if overlay == _quick_dock and _quick_dock != null:
+		return _quick_dock.mobile and (_quick_dock._runtime_available or _quick_dock.is_expanded())
+	return true
 
 
 func _ensure_freeze_viewport() -> SubViewport:
@@ -6970,6 +6990,9 @@ func _ensure_freeze_viewport() -> SubViewport:
 
 
 func _release_freeze_viewport() -> void:
+	if RenderingServer.frame_post_draw.is_connected(_restore_frozen_capture_overlays):
+		RenderingServer.frame_post_draw.disconnect(_restore_frozen_capture_overlays)
+	_restore_frozen_capture_overlays()
 	frozen_texture = null
 	if _freeze_source != null and is_instance_valid(_freeze_source):
 		_freeze_source.texture = null
@@ -6980,6 +7003,9 @@ func _release_freeze_viewport() -> void:
 
 
 func _clear_frozen_frame() -> void:
+	if RenderingServer.frame_post_draw.is_connected(_restore_frozen_capture_overlays):
+		RenderingServer.frame_post_draw.disconnect(_restore_frozen_capture_overlays)
+	_restore_frozen_capture_overlays()
 	frozen_texture = null
 
 

@@ -11,6 +11,7 @@ const WolfTextScript := preload("res://scripts/WolfText.gd")
 const TAB_SIZE := Vector2(52.0, 32.0)
 const TAB_HIT_SIZE := Vector2(60.0, 44.0)
 const DOCK_TOP_MIN := 112.0
+const TOUCH_ORPHAN_TIMEOUT_MS := 15000
 const STRIP_HEIGHT := 40.0
 const STRIP_BUTTON_WIDTH := 64.0
 const STRIP_BUTTON_GAP := 4.0
@@ -55,6 +56,7 @@ var _idle := 0.0
 var _expanded_idle := 0.0
 var _hover := -1
 var _touch_index := -1
+var _touch_last_msec := 0
 
 
 func setup(bold: Font, regular: Font, is_mobile: bool) -> void:
@@ -125,11 +127,21 @@ func collapse() -> void:
 func reset_input() -> void:
 	_hover = -1
 	_touch_index = -1
+	_touch_last_msec = 0
 	if mobile and _expanded:
 		queue_redraw()
 
 
+func prune_orphan_touch() -> void:
+	if _touch_index < 0:
+		return
+	if Time.get_ticks_msec() - _touch_last_msec > TOUCH_ORPHAN_TIMEOUT_MS:
+		_touch_index = -1
+		_touch_last_msec = 0
+
+
 func tick(delta: float) -> void:
+	prune_orphan_touch()
 	if not mobile:
 		return
 	if not _runtime_available:
@@ -159,6 +171,7 @@ func tick(delta: float) -> void:
 
 
 func handle_event(event: InputEvent, local: Vector2) -> String:
+	prune_orphan_touch()
 	if not mobile or not _runtime_available or mode == 1:
 		return ""
 	if event is InputEventMouseMotion:
@@ -195,6 +208,7 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 		if not touch_event.pressed:
 			if _touch_index >= 0 and touch_event.index == _touch_index:
 				_touch_index = -1
+				_touch_last_msec = 0
 				return "consume"
 			return ""
 		if _touch_index >= 0 and touch_event.index != _touch_index:
@@ -203,12 +217,16 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 		if not _expanded:
 			if _tab_hit_rect().has_point(local):
 				_touch_index = touch_event.index
+				_touch_last_msec = Time.get_ticks_msec()
 				_expanded = true
 				_expanded_idle = 0.0
 				queue_redraw()
 				return "consume"
+			if _touch_index >= 0:
+				_touch_last_msec = Time.get_ticks_msec()
 			return ""
 		_touch_index = touch_event.index
+		_touch_last_msec = Time.get_ticks_msec()
 		_expanded_idle = 0.0
 		if _collapse_rect().has_point(local):
 			collapse()
@@ -221,7 +239,10 @@ func handle_event(event: InputEvent, local: Vector2) -> String:
 		return "consume"
 	if event is InputEventScreenDrag:
 		var drag_event := event as InputEventScreenDrag
-		return "consume" if (_touch_index >= 0 and drag_event.index == _touch_index) else ""
+		if _touch_index >= 0 and drag_event.index == _touch_index:
+			_touch_last_msec = Time.get_ticks_msec()
+			return "consume"
+		return ""
 	return ""
 
 

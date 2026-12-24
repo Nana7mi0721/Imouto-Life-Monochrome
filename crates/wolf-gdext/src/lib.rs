@@ -2506,25 +2506,6 @@ fn tint_colour(rgb: [f32; 3]) -> Color {
     Color::from_rgba(rgb[0], rgb[1], rgb[2], 1.0)
 }
 
-/// Android system CJK faces tried for text metrics, in preference order.
-///
-/// Godot paints ordinary text at weight 700, so a Bold face keeps the Rust
-/// anchor maths aligned with what the player sees. Every path is optional:
-/// a missing file simply falls through to the next candidate.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const ANDROID_FONT_METRIC_CANDIDATES: [&str; 10] = [
-    "/system/fonts/NotoSansCJK-Bold.ttc",
-    "/system/fonts/NotoSansCJK-Regular.ttc",
-    "/system/fonts/NotoSansCJKsc-Bold.otf",
-    "/system/fonts/NotoSansCJKsc-Regular.otf",
-    "/system/fonts/NotoSansCJK.ttc",
-    "/system/fonts/NotoSansSC-Bold.otf",
-    "/system/fonts/NotoSansSC-Regular.otf",
-    "/system/fonts/SourceHanSansSC-Bold.otf",
-    "/system/fonts/SourceHanSansSC-Regular.otf",
-    "/system/fonts/DroidSansFallback.ttf",
-];
-
 /// CJK faces bundled next to the iOS executable. Godot tries the Bold file
 /// before its system font; Regular is a metrics-only fallback for packages
 /// that omit Bold.
@@ -2534,29 +2515,13 @@ const IOS_BUNDLED_FONT_METRIC_CANDIDATES: [&str; 2] =
 
 /// Installs the game's real font metrics for text-picture anchor maths.
 ///
-/// The retail face is `Microsoft YaHei UI Bold` from `Game.dat`; the data root also
-/// ships two fallback faces. Whichever parses first wins, matching the CLI's search
-/// order closely enough for the title and HUD.
+/// Desktop/iOS tries the bundled CJK faces, then `C:/Windows/Fonts/msyhbd.ttc` and
+/// the data root's fallback faces. Android loads only `Lolita.ttf` from the data
+/// root (the face Android `GameView` renders with) and never reads system CJK TTCs;
+/// when it is missing or invalid, text layout keeps the em/half-em approximation.
 fn install_font_metrics(game: &mut Game, root: &Path) {
     #[cfg(target_os = "android")]
-    {
-        let _ = root;
-        // Android has no Microsoft YaHei and the retail Japanese face is a
-        // proportional subset with missing Simplified Chinese glyphs.  Use the
-        // system CJK face when a vendor exposes it; otherwise keep the standard
-        // em/half-em fallback instead of measuring with the wrong font.
-        for path in ANDROID_FONT_METRIC_CANDIDATES {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            if game.set_font_metrics(bytes) {
-                godot_print!("wolf-gdext: Android font metrics {path}");
-                return;
-            }
-        }
-        godot_warn!("wolf-gdext: no usable Android system font metrics; using em/half-em fallback");
-        return;
-    }
+    install_android_font_metrics(game, root);
     #[cfg(not(target_os = "android"))]
     {
         let mut candidates = Vec::new();
@@ -2583,14 +2548,39 @@ fn install_font_metrics(game: &mut Game, root: &Path) {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn install_android_font_metrics(game: &mut Game, root: &Path) -> bool {
+    let path = root.join("Lolita.ttf");
+    let Ok(bytes) = std::fs::read(&path) else {
+        #[cfg(not(test))]
+        godot_warn!(
+            "wolf-gdext: Android bundled font metrics {} unavailable; using em/half-em fallback",
+            path.display()
+        );
+        return false;
+    };
+    let loaded = game.set_font_metrics(bytes);
+    if loaded {
+        #[cfg(not(test))]
+        godot_print!("wolf-gdext: Android font metrics {}", path.display());
+    } else {
+        #[cfg(not(test))]
+        godot_warn!(
+            "wolf-gdext: Android bundled font metrics {} invalid; using em/half-em fallback",
+            path.display()
+        );
+    }
+    loaded
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_cache_limit, collect_sorted_text_entries, hash_draw_state, pack_flat_sprites_into,
-        replace_file_atomic_in_roots, sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot,
-        FlatSpriteSummary, TextEntrySource, TitlebarIconCache, ANDROID_FONT_METRIC_CANDIDATES,
-        MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES, MAX_TITLEBAR_ICON_DIMENSION,
-        SPRITE_FLOAT_STRIDE, SPRITE_INT_STRIDE, UI_Z,
+        asset_cache_limit, collect_sorted_text_entries, hash_draw_state,
+        install_android_font_metrics, pack_flat_sprites_into, replace_file_atomic_in_roots,
+        sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot, FlatSpriteSummary,
+        TextEntrySource, TitlebarIconCache, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES,
+        MAX_TITLEBAR_ICON_DIMENSION, SPRITE_FLOAT_STRIDE, SPRITE_INT_STRIDE, UI_Z,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2613,24 +2603,63 @@ mod tests {
     }
 
     #[test]
-    fn android_font_metrics_try_bold_before_regular() {
-        assert_eq!(
-            ANDROID_FONT_METRIC_CANDIDATES[0],
-            "/system/fonts/NotoSansCJK-Bold.ttc"
-        );
-        assert_eq!(
-            ANDROID_FONT_METRIC_CANDIDATES[1],
-            "/system/fonts/NotoSansCJK-Regular.ttc"
-        );
-        let bold = ANDROID_FONT_METRIC_CANDIDATES
-            .iter()
-            .position(|path| *path == "/system/fonts/NotoSansCJKsc-Bold.otf")
-            .expect("bold CJK fallback");
-        let regular = ANDROID_FONT_METRIC_CANDIDATES
-            .iter()
-            .position(|path| *path == "/system/fonts/NotoSansCJKsc-Regular.otf")
-            .expect("regular CJK fallback");
-        assert!(bold < regular);
+    fn android_font_metrics_reads_only_bundled_lolita_ttf() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/wolf-gdext lives below the repository root");
+        let data_root = repo_root.join("work/Data");
+        let font_src = data_root.join("Lolita.ttf");
+        if !font_src.is_file() || !data_root.join("BasicData/CommonEvent.dat").is_file() {
+            eprintln!("skipping android font metrics test: work/Data unavailable");
+            return;
+        }
+        let Ok(font_bytes) = std::fs::read(&font_src) else {
+            eprintln!("skipping android font metrics test: cannot read Lolita.ttf");
+            return;
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "wolf-gdext-android-font-{}-{}",
+            std::process::id(),
+            ATOMIC_TEST_SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let valid_root = base.join("valid");
+        let missing_root = base.join("missing");
+        let invalid_root = base.join("invalid");
+        let save_dir = base.join("save");
+        for dir in [&valid_root, &missing_root, &invalid_root, &save_dir] {
+            std::fs::create_dir_all(dir).expect("create font metric test dir");
+        }
+        std::fs::write(valid_root.join("Lolita.ttf"), &font_bytes).expect("write Lolita.ttf");
+        std::fs::write(missing_root.join("NotoSansCJK-Bold.ttc"), &font_bytes)
+            .expect("write decoy system-named font");
+        std::fs::write(invalid_root.join("Lolita.ttf"), b"not a truetype font")
+            .expect("write invalid Lolita.ttf");
+
+        let mut game =
+            wolf_game::Game::with_overlays_and_save_dir(&data_root, Vec::new(), &save_dir)
+                .expect("open game with isolated save dir");
+        assert!(game.font_metrics.is_none());
+        assert!(install_android_font_metrics(&mut game, &valid_root));
+        assert!(game.font_metrics.is_some());
+
+        let mut fresh_game =
+            wolf_game::Game::with_overlays_and_save_dir(&data_root, Vec::new(), &save_dir)
+                .expect("open second game with isolated save dir");
+        assert!(!install_android_font_metrics(
+            &mut fresh_game,
+            &missing_root
+        ));
+        assert!(fresh_game.font_metrics.is_none());
+        assert!(!install_android_font_metrics(
+            &mut fresh_game,
+            &invalid_root
+        ));
+        assert!(fresh_game.font_metrics.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

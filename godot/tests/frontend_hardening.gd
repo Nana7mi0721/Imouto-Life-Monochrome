@@ -63,6 +63,7 @@ func _init() -> void:
 	_check_audio_state_across_background_loading()
 	_check_modal_grid_navigation()
 	_check_viewport_signal_disconnect()
+	_check_frozen_capture_overlay_lifecycle()
 	_check_log_sanitization()
 	_check_ios_picker_pause()
 	if data_root.is_empty():
@@ -245,6 +246,118 @@ func _check_viewport_signal_disconnect() -> void:
 		wolf_text._paragraph_cache.is_empty(),
 		"_exit_tree clears WolfText paragraph cache"
 	)
+	root.remove_child(probe)
+	probe.queue_free()
+
+
+func _check_frozen_capture_overlay_lifecycle() -> void:
+	var probe := _Probe.new()
+	root.add_child(probe)
+	var filter_layer = load("res://scripts/DisplayFilterLayer.gd").new()
+	filter_layer.setup("")
+	var feedback = load("res://scripts/TouchFeedback.gd").new()
+	feedback.setup(true)
+	var dock = load("res://scripts/QuickDock.gd").new()
+	dock.setup(null, null, true)
+	probe.add_child(filter_layer)
+	probe.add_child(feedback)
+	probe.add_child(dock)
+	probe.set("_display_filter", filter_layer)
+	probe.set("_touch_feedback", feedback)
+	probe.set("_quick_dock", dock)
+
+	filter_layer.set_filter_mode(1)
+	probe._hide_overlays_for_frozen_capture()
+	_check(
+		not filter_layer.visible and not feedback.visible and not dock.visible,
+		"frozen capture hides all three visible overlays"
+	)
+	probe._hide_overlays_for_frozen_capture()
+	_check(
+		(probe.get("_frozen_capture_hidden_overlays") as Array).size() == 3
+			and not filter_layer.visible
+			and not feedback.visible
+			and not dock.visible,
+		"repeated frozen capture hide is idempotent and keeps original set"
+	)
+
+	filter_layer.set_filter_mode(0)
+	dock.set_runtime_available(false)
+	probe._restore_frozen_capture_overlays()
+	_check(
+		not filter_layer.visible and feedback.visible and not dock.visible,
+		"restore keeps filter-mode-0 filter and disabled dock hidden"
+	)
+	_check(
+		(probe.get("_frozen_capture_hidden_overlays") as Array).is_empty(),
+		"restore clears the recorded hidden overlay list"
+	)
+
+	feedback.visible = false
+	probe._restore_frozen_capture_overlays()
+	_check(
+		not feedback.visible and not filter_layer.visible and not dock.visible,
+		"second restore after later state change does not re-show overlays"
+	)
+
+	feedback.visible = false
+	filter_layer.set_filter_mode(0)
+	dock.visible = false
+	probe._hide_overlays_for_frozen_capture()
+	probe._restore_frozen_capture_overlays()
+	_check(
+		not filter_layer.visible and not feedback.visible and not dock.visible,
+		"overlays already hidden before capture stay hidden after restore"
+	)
+
+	filter_layer.set_filter_mode(2)
+	feedback.visible = true
+	dock.set_runtime_available(true)
+	probe._hide_overlays_for_frozen_capture()
+	RenderingServer.frame_post_draw.connect(
+		probe._restore_frozen_capture_overlays, CONNECT_ONE_SHOT
+	)
+	_check(
+		RenderingServer.frame_post_draw.is_connected(probe._restore_frozen_capture_overlays),
+		"pending frame_post_draw restore callback is connected before release"
+	)
+	probe._freeze_viewport = SubViewport.new()
+	probe.add_child(probe._freeze_viewport)
+	probe.frozen_texture = ImageTexture.create_from_image(
+		Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	)
+	probe._release_freeze_viewport()
+	_check(
+		not RenderingServer.frame_post_draw.is_connected(probe._restore_frozen_capture_overlays),
+		"_release_freeze_viewport disconnects pending frame_post_draw callback"
+	)
+	_check(
+		filter_layer.visible
+			and feedback.visible
+			and dock.visible
+			and (probe.get("_frozen_capture_hidden_overlays") as Array).is_empty(),
+		"_release_freeze_viewport restores overlays still logically visible"
+	)
+	_check(
+		probe._freeze_viewport == null and probe.frozen_texture == null,
+		"_release_freeze_viewport clears viewport and frozen texture"
+	)
+
+	probe._hide_overlays_for_frozen_capture()
+	RenderingServer.frame_post_draw.connect(
+		probe._restore_frozen_capture_overlays, CONNECT_ONE_SHOT
+	)
+	probe._clear_frozen_frame()
+	_check(
+		not RenderingServer.frame_post_draw.is_connected(probe._restore_frozen_capture_overlays)
+			and filter_layer.visible
+			and feedback.visible
+			and dock.visible,
+		"_clear_frozen_frame disconnects pending restore and restores overlays"
+	)
+
+	if RenderingServer.frame_post_draw.is_connected(probe._restore_frozen_capture_overlays):
+		RenderingServer.frame_post_draw.disconnect(probe._restore_frozen_capture_overlays)
 	root.remove_child(probe)
 	probe.queue_free()
 
