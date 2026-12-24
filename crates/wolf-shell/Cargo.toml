@@ -1,0 +1,26 @@
+[package]
+name = "wolf-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Standalone Rust host shell for Imouto Life Monochrome"
+
+[lib]
+name = "wolf_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wolf-shell"
+path = "src/main.rs"
+
+[dependencies]
+wolf-format = { workspace = true }
+wolf-save = { workspace = true }
+wolf-vm = { workspace = true }
+wolf-game = { workspace = true }
+wolf-render = { workspace = true }
+wolf-audio = { workspace = true }
+winit = "0.30.13"
+memmap2 = "0.9.12"
+image = { version = "0.25", default-features = false, features = ["png"] }

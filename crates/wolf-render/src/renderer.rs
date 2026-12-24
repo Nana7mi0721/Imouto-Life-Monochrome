@@ -19,6 +19,7 @@
 //! `examples/title_blit.rs --out` and the integration tests use.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -29,8 +30,9 @@ use winit::window::Window;
 use crate::error::RenderError;
 use crate::overlay::{overlay_instances, OverlayKind, ScreenOverlay, INITIAL_OVERLAY_CAPACITY};
 use crate::scaler::{fit_scale, FitScaler, ScaleMode, Scaler, LOGICAL_H, LOGICAL_W};
-use crate::sprite::{SpriteInstance, INSTANCE_ATTRS};
-use crate::text::{TextItem, TextRenderer, TextStats};
+use crate::sdf::{clamp_scissor, SdfBatch, SdfPrimitive, INITIAL_SDF_CAPACITY, SDF_ATTRS};
+use crate::sprite::{BlendMode, PagedSprite, SpriteInstance, INSTANCE_ATTRS};
+use crate::text::{LayeredText, SharedFontBytes, TextItem, TextRenderer, TextStats};
 
 /// Colour format of the logical 1024x576 framebuffer.
 ///
@@ -64,10 +66,42 @@ const FRAME_VIEW_FORMATS: &[wgpu::TextureFormat] = &[wgpu::TextureFormat::Rgba8U
 
 const SPRITE_WGSL: &str = include_str!("shaders/sprite.wgsl");
 const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
+const EYECARE_WGSL: &str = include_str!("shaders/eyecare.wgsl");
+const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
+
+/// Maximum number of atlas pages accepted by [`Renderer::set_atlas_page`].
+pub const MAX_ATLAS_PAGES: usize = 64;
 
 /// Instances the batch buffer starts with. Grows by powers of two on demand;
 /// 256 covers a title screen and the first map frame without a reallocation.
 const INITIAL_INSTANCE_CAPACITY: u32 = 256;
+
+/// Fullscreen multiplicative eye-care / night-mode colour filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum EyeCareMode {
+    /// No colour filter.
+    #[default]
+    Off,
+    /// Warm paper tint (`[0.96, 0.92, 0.84]`).
+    WarmPaper,
+    /// Dimmed night-mode tint (`[0.78, 0.76, 0.72]`).
+    Night,
+    /// Custom per-channel RGB multiplier in `0.0..=1.0`.
+    Custom([f32; 3]),
+}
+
+impl EyeCareMode {
+    /// Per-channel RGB multiplier, or `None` when [`Self::Off`].
+    #[must_use]
+    pub const fn tint(&self) -> Option<[f32; 3]> {
+        match *self {
+            Self::Off => None,
+            Self::WarmPaper => Some([0.96, 0.92, 0.84]),
+            Self::Night => Some([0.78, 0.76, 0.72]),
+            Self::Custom(rgb) => Some(rgb),
+        }
+    }
+}
 
 /// Validate an atlas upload against the device's texture-dimension limit and
 /// return the `bytes_per_row` the copy layout must use.
@@ -149,6 +183,43 @@ struct QuadUniform {
     half: [f32; 2],
 }
 
+/// Matches `Tint` in `shaders/eyecare.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TintUniform {
+    rgb: [f32; 3],
+    _pad: f32,
+}
+
+/// One uploaded atlas page in the GPU pool.
+struct AtlasPageGpu {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    size: [u32; 2],
+}
+
+/// One Z-ordered draw step inside the logical `1024x576` render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawOp {
+    /// Consecutive sprites sharing `(page, blend)` stored in `instance_buffer[start..end]`.
+    SpriteBatch {
+        page: u32,
+        blend: BlendMode,
+        start: u32,
+        end: u32,
+    },
+    /// Consecutive texts prepared as `layer_index` inside `TextRenderer`.
+    TextLayer { layer_index: usize },
+}
+
+/// One packed slice of SDF primitives sharing an optional scissor rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SdfDrawRange {
+    clip: Option<[u32; 4]>,
+    start: u32,
+    end: u32,
+}
+
 /// Everything needed to draw one frame.
 ///
 /// Construction is synchronous (a bounded `block_on` inside, see
@@ -156,17 +227,20 @@ struct QuadUniform {
 /// `resumed` callback; see `crate::error` for the rationale and for why every
 /// bring-up step has a deadline.
 pub struct Renderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
+    device_lost: Arc<AtomicBool>,
 
-    /// `None` for the offscreen renderer. `'static` because the surface owns an
-    /// `Arc<Window>` internally (wgpu keeps the handle source alive), so no
-    /// borrow of the caller's window escapes.
+    /// `None` for the offscreen renderer or after `detach_surface`.
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
+    /// Target format currently baked into swapchain-side pipelines (`blit`, `eyecare`, `ui`).
+    swapchain_format: wgpu::TextureFormat,
 
-    /// Current window size in physical pixels. Only affects the blit.
+    /// Current window size in physical pixels. Only affects the blit and HiDPI UI pass.
     size: PhysicalSize<u32>,
     scaler: Scaler,
     /// Integer by default; the interactive player can switch to a fractional fit.
@@ -174,18 +248,26 @@ pub struct Renderer {
 
     frame: wgpu::Texture,
     frame_view: wgpu::TextureView,
+    /// Lazily allocated scratch texture used by `capture_rgba_filtered`.
+    filtered_frame: Option<wgpu::Texture>,
 
-    sprite_pipeline: wgpu::RenderPipeline,
-    // No ownership of the screen uniform buffer or the blit sampler is kept:
-    // wgpu bind groups hold strong references to their resources, so the bind
-    // groups below are enough to keep them alive. (Buffers we *write* to every
-    // frame, like blit_quad_buffer, do have to be held.)
+    /// Four sprite pipelines indexed by `BlendMode::index()` (`Normal / Add / Sub / Mul`).
+    sprite_pipelines: [wgpu::RenderPipeline; 4],
     sprite_screen_bind: wgpu::BindGroup,
     atlas_layout: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
-    atlas_bind: wgpu::BindGroup,
-    atlas_size: [u32; 2],
+    /// 1x1 transparent fallback bound whenever an atlas page has not been uploaded yet.
+    atlas_placeholder_bind: wgpu::BindGroup,
+    /// Lazily populated multi-page atlas GPU texture pool.
+    atlas_pages: Vec<Option<AtlasPageGpu>>,
+    /// Number of GPU atlas texture allocations performed (excludes same-size reuses).
+    atlas_allocations: u64,
 
+    blit_shader: wgpu::ShaderModule,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_pipeline_layout: wgpu::PipelineLayout,
+    blit_sampler_nearest: wgpu::Sampler,
+    blit_sampler_linear: wgpu::Sampler,
     blit_pipeline: wgpu::RenderPipeline,
     blit_quad_buffer: wgpu::Buffer,
     /// Nearest-neighbour binding, shared by `ScaleMode::Integer` and `FitNearest`.
@@ -193,11 +275,38 @@ pub struct Renderer {
     /// Linear-filter binding used only by `ScaleMode::FitLinear`.
     blit_bind_linear: wgpu::BindGroup,
 
+    eyecare_mode: EyeCareMode,
+    eyecare_shader: wgpu::ShaderModule,
+    eyecare_pipeline_layout: wgpu::PipelineLayout,
+    eyecare_buffer: wgpu::Buffer,
+    eyecare_bind: wgpu::BindGroup,
+    eyecare_logical_pipeline: wgpu::RenderPipeline,
+    eyecare_swapchain_pipeline: wgpu::RenderPipeline,
+
+    sdf_shader: wgpu::ShaderModule,
+    sdf_pipeline_layout: wgpu::PipelineLayout,
+    sdf_logical_pipeline: wgpu::RenderPipeline,
+    sdf_ui_pipeline: wgpu::RenderPipeline,
+    logical_sdf_buffer: wgpu::Buffer,
+    logical_sdf_capacity: u32,
+    logical_sdf_ranges: Vec<SdfDrawRange>,
+    ui_screen_buffer: wgpu::Buffer,
+    ui_screen_bind: wgpu::BindGroup,
+    ui_sdf_buffer: wgpu::Buffer,
+    ui_sdf_capacity: u32,
+    ui_sdf_ranges: Vec<SdfDrawRange>,
+
     instance_buffer: wgpu::Buffer,
     /// Capacity of `instance_buffer` in instances (not bytes).
     instance_capacity: u32,
-    /// How many instances the last `draw` queued.
+    /// How many instances the last `draw` or `draw_paged_scene` queued.
     instance_count: u32,
+    /// `true` when the active frame was queued by `draw_paged_scene`.
+    paged_mode: bool,
+    /// Z-interleaved draw operations for paged mode.
+    paged_ops: Vec<DrawOp>,
+    /// Per-layer text slices referenced by `DrawOp::TextLayer`.
+    paged_text_layers: Vec<Vec<TextItem>>,
 
     /// Whole-screen overlays queued by `set_overlays`, in draw order.
     overlays: Vec<ScreenOverlay>,
@@ -216,16 +325,20 @@ pub struct Renderer {
     /// Atlas-style bind group over `frozen` (same layout and sampler as the atlas).
     frozen_bind: Option<wgpu::BindGroup>,
 
-    /// Glyph pass. `None` until a font is installed, so a renderer used for
-    /// sprites only never parses a font or allocates a glyph atlas.
+    /// Shared font sources mirrored lazily into both `text` and `ui_text`.
+    installed_fonts: Vec<SharedFontBytes>,
+    /// Logical-pass glyph renderer (`FRAME_FORMAT`, `1024x576`).
     text: Option<TextRenderer>,
-    /// Text pictures queued for the next `present` (replaced, like the batch).
+    /// Text pictures queued for the next `present` in legacy mode.
     text_items: Vec<TextItem>,
     /// Statistics of the last text `prepare`, for the example and tests.
     text_stats: TextStats,
-    /// Last text-pass error, kept instead of panicking: a font that fails to
-    /// load must not take down a running game (the title screen still draws).
+    /// Last text-pass error, kept instead of panicking.
     text_error: Option<String>,
+    /// Native-DPI shell overlay glyph renderer (`swapchain_format`, physical size).
+    ui_text: Option<TextRenderer>,
+    /// Shell UI text items queued for Pass 4.
+    ui_text_items: Vec<TextItem>,
 }
 
 impl Renderer {
@@ -242,55 +355,18 @@ impl Renderer {
 
         let adapter = request_adapter(&instance, Some(&surface))?;
         let (device, queue) = request_device(&adapter)?;
+        let device_lost = register_device_lost_callback(&device);
 
         let adapter_info = adapter.get_info();
-        let caps = surface.get_capabilities(&adapter);
-        // Prefer a NON-sRGB swapchain format, so the blit is a byte-exact copy of
-        // the logical framebuffer. `FRAME_FORMAT` already holds gamma-encoded
-        // bytes (that is what DxLib produces), so handing them to the compositor
-        // untouched reproduces the retail frame exactly. Sampling through an
-        // sRGB surface would re-encode on write and brighten everything.
-        //
-        // If a backend only offers sRGB formats we do not give up: `build` then
-        // creates an sRGB *view* of the UNORM frame, and sample-decode plus
-        // write-encode round-trips bit-exactly (both are the same 8-bit sRGB
-        // curve, so the pair is the identity for all 256 codes).
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|format| !format.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or(RenderError::UnsupportedSurface)?;
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            // Auto picks the display's own colour space on HDR setups and plain
-            // sRGB otherwise; forcing Srgb would mis-colour HDR monitors.
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            // AutoVsync instead of Fifo: wgpu panics if an explicitly requested
-            // present mode is unsupported, whereas the Auto* variants degrade
-            // gracefully.
-            present_mode: wgpu::PresentMode::AutoVsync,
-            // 2 rather than 3: the game is a 60 fps 2D title, and letting the
-            // driver queue a third frame only adds input latency.
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: vec![],
-        };
-        surface.configure(&device, &config);
+        let config = configure_surface_for_adapter(&surface, &adapter, &device, size)?;
 
         let renderer = Self::build(
+            instance,
+            adapter,
             device,
             queue,
             adapter_info,
+            device_lost,
             Some(surface),
             Some(config),
             size,
@@ -308,19 +384,34 @@ impl Renderer {
         let instance = new_instance();
         let adapter = request_adapter(&instance, None)?;
         let (device, queue) = request_device(&adapter)?;
+        let device_lost = register_device_lost_callback(&device);
 
         let adapter_info = adapter.get_info();
         // Any non-zero size works: the scaler is only consulted for the blit,
         // which never runs offscreen. Using the logical size makes the example's
         // printed scaler read "1x, offset 0,0" instead of a confusing 0x0.
         let size = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
-        Self::build(device, queue, adapter_info, None, None, size)
+        Self::build(
+            instance,
+            adapter,
+            device,
+            queue,
+            adapter_info,
+            device_lost,
+            None,
+            None,
+            size,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
+        device_lost: Arc<AtomicBool>,
         surface: Option<wgpu::Surface<'static>>,
         config: Option<wgpu::SurfaceConfiguration>,
         size: PhysicalSize<u32>,
@@ -338,36 +429,17 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FRAME_FORMAT,
-            // COPY_SRC so capture_rgba can pull the pixels back out;
+            // COPY_SRC so capture_rgba / freeze can pull pixels out;
             // TEXTURE_BINDING because the blit pass samples this texture.
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: FRAME_VIEW_FORMATS,
         });
-        // Two views of the same bits: everything that *renders* must use the
-        // UNORM view (blending happens on the stored bytes, like D3D9 did), while
-        // the blit may need the sRGB view to stay byte-exact on an sRGB-only
-        // swapchain -- see the format selection in `Renderer::new`.
         let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
-        let blit_srgb_format = config
-            .as_ref()
-            .map(|config| config.format)
-            .filter(wgpu::TextureFormat::is_srgb)
-            .map(|_| wgpu::TextureFormat::Rgba8UnormSrgb);
-        let frame_blit_view = match blit_srgb_format {
-            Some(format) => frame.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("wolf-render frame blit view"),
-                format: Some(format),
-                ..Default::default()
-            }),
-            None => frame.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("wolf-render frame blit view"),
-                ..Default::default()
-            }),
-        };
+        let swapchain_format = config.as_ref().map(|c| c.format).unwrap_or(FRAME_FORMAT);
 
-        // ---- sprite pipeline -------------------------------------------------
+        // ---- sprite pipelines (4 blend modes) --------------------------------
         let sprite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wolf-render sprite shader"),
             source: wgpu::ShaderSource::Wgsl(SPRITE_WGSL.into()),
@@ -442,8 +514,8 @@ impl Renderer {
         });
 
         // A 1x1 transparent placeholder keeps the bind group valid before the
-        // first set_atlas, so `present` never has to special-case "no atlas".
-        let atlas_bind = {
+        // first set_atlas / set_atlas_page, so `present` never special-cases an empty slot.
+        let atlas_placeholder_bind = {
             let placeholder = device.create_texture_with_data(
                 &queue,
                 &wgpu::TextureDescriptor {
@@ -467,10 +539,6 @@ impl Renderer {
             make_atlas_bind(&device, &atlas_layout, &view, &atlas_sampler)
         };
 
-        // Whole-screen overlays bind a texture through the atlas layout, but
-        // neither of the two they need is the atlas itself. The white texel is
-        // enough for `OverlayKind::Colour` (the instance tint is the colour);
-        // the frozen frame gets its bind group when `freeze` first runs.
         let overlay_white_bind = {
             let white = device.create_texture_with_data(
                 &queue,
@@ -505,49 +573,10 @@ impl Renderer {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("wolf-render sprite layout"),
                 bind_group_layouts: &[Some(&screen_layout), Some(&atlas_layout)],
-                // wgpu 30 replaced push constants with "immediates"; we use
-                // neither, so the immediate block is empty.
                 immediate_size: 0,
             });
-
-        let sprite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wolf-render sprite pipeline"),
-            layout: Some(&sprite_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &sprite_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                // One buffer, one instance step: instance data only, the quad
-                // corners come from vertex_index.
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: SpriteInstance::SIZE as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRS,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sprite_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FRAME_FORMAT,
-                    // ALPHA_BLENDING is SrcAlpha / OneMinusSrcAlpha for colour --
-                    // i.e. straight (non-premultiplied) alpha, which is what the
-                    // game's PNG art uses.
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                // 4 vertices in strip order = one quad, no index buffer.
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let sprite_pipelines =
+            build_sprite_pipelines(&device, &sprite_pipeline_layout, &sprite_shader);
 
         // ---- blit pipeline ---------------------------------------------------
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -617,82 +646,113 @@ impl Renderer {
             ],
         });
 
-        let blit_bind_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wolf-render blit bind nearest"),
-            layout: &blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: blit_quad_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&frame_blit_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler_nearest),
-                },
-            ],
-        });
-        let blit_bind_linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wolf-render blit bind linear"),
-            layout: &blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: blit_quad_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&frame_blit_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler_linear),
-                },
-            ],
-        });
+        let (blit_bind_nearest, blit_bind_linear) = make_blit_binds(
+            &device,
+            &frame,
+            swapchain_format,
+            &blit_layout,
+            &blit_quad_buffer,
+            &blit_sampler_nearest,
+            &blit_sampler_linear,
+        );
 
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wolf-render blit layout"),
             bind_group_layouts: &[Some(&blit_layout)],
             immediate_size: 0,
         });
+        let blit_pipeline = build_blit_pipeline(
+            &device,
+            &blit_pipeline_layout,
+            &blit_shader,
+            swapchain_format,
+        );
 
-        let blit_format = config.as_ref().map(|c| c.format).unwrap_or(FRAME_FORMAT);
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wolf-render blit pipeline"),
-            layout: Some(&blit_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &blit_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: blit_format,
-                    // No blending: the blit overwrites the swapchain, and the
-                    // letterbox area is established by the clear colour.
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+        // ---- eye-care multiply filter pipelines ------------------------------
+        let eyecare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wolf-render eyecare shader"),
+            source: wgpu::ShaderSource::Wgsl(EYECARE_WGSL.into()),
+        });
+        let eyecare_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wolf-render eyecare layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let eyecare_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wolf-render eyecare tint uniform"),
+            contents: bytemuck::bytes_of(&TintUniform {
+                rgb: [1.0, 1.0, 1.0],
+                _pad: 0.0,
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let eyecare_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf-render eyecare bind"),
+            layout: &eyecare_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: eyecare_buffer.as_entire_binding(),
+            }],
+        });
+        let eyecare_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wolf-render eyecare pipeline layout"),
+                bind_group_layouts: &[Some(&eyecare_layout)],
+                immediate_size: 0,
+            });
+        let eyecare_logical_pipeline = build_eyecare_pipeline(
+            &device,
+            &eyecare_pipeline_layout,
+            &eyecare_shader,
+            FRAME_FORMAT,
+        );
+        let eyecare_swapchain_pipeline = build_eyecare_pipeline(
+            &device,
+            &eyecare_pipeline_layout,
+            &eyecare_shader,
+            swapchain_format,
+        );
+
+        // ---- 2D SDF vector pipelines (logical + HiDPI swapchain UI) ----------
+        let sdf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wolf-render sdf shader"),
+            source: wgpu::ShaderSource::Wgsl(SDF_WGSL.into()),
+        });
+        let sdf_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wolf-render sdf pipeline layout"),
+            bind_group_layouts: &[Some(&screen_layout)],
+            immediate_size: 0,
+        });
+        let sdf_logical_pipeline =
+            build_sdf_pipeline(&device, &sdf_pipeline_layout, &sdf_shader, FRAME_FORMAT);
+        let sdf_ui_pipeline =
+            build_sdf_pipeline(&device, &sdf_pipeline_layout, &sdf_shader, swapchain_format);
+        let ui_screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wolf-render ui screen uniform"),
+            contents: bytemuck::bytes_of(&ScreenUniform {
+                size: [size.width.max(1) as f32, size.height.max(1) as f32],
+                _pad: [0.0; 2],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let ui_screen_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf-render ui screen bind"),
+            layout: &screen_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ui_screen_buffer.as_entire_binding(),
+            }],
         });
 
-        // ---- instance buffer -------------------------------------------------
+        // ---- instance buffers ------------------------------------------------
         let max_buffer_size = device.limits().max_buffer_size;
         let instance_capacity = initial_capacity(
             INITIAL_INSTANCE_CAPACITY,
@@ -704,16 +764,29 @@ impl Renderer {
             SpriteInstance::SIZE,
             max_buffer_size,
         );
+        let sdf_capacity =
+            initial_capacity(INITIAL_SDF_CAPACITY, SdfPrimitive::SIZE, max_buffer_size);
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wolf-render sprite instances"),
             size: u64::from(instance_capacity) * SpriteInstance::SIZE as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let overlay_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wolf-render overlay instances"),
             size: u64::from(overlay_capacity) * SpriteInstance::SIZE as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let logical_sdf_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wolf-render logical sdf instances"),
+            size: u64::from(sdf_capacity) * SdfPrimitive::SIZE as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_sdf_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wolf-render ui sdf instances"),
+            size: u64::from(sdf_capacity) * SdfPrimitive::SIZE as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -721,29 +794,62 @@ impl Renderer {
         let scaler = Scaler::new(size.width, size.height);
 
         Ok(Self {
+            instance,
+            adapter,
             device,
             queue,
             adapter_info,
+            device_lost,
             surface,
             config,
+            swapchain_format,
             size,
             scaler,
             scale_mode: ScaleMode::Integer,
             frame,
             frame_view,
-            sprite_pipeline,
+            filtered_frame: None,
+            sprite_pipelines,
             sprite_screen_bind,
             atlas_layout,
             atlas_sampler,
-            atlas_bind,
-            atlas_size: [1, 1],
+            atlas_placeholder_bind,
+            atlas_pages: Vec::new(),
+            atlas_allocations: 0,
+            blit_shader,
+            blit_layout,
+            blit_pipeline_layout,
+            blit_sampler_nearest,
+            blit_sampler_linear,
             blit_pipeline,
             blit_quad_buffer,
             blit_bind_nearest,
             blit_bind_linear,
+            eyecare_mode: EyeCareMode::Off,
+            eyecare_shader,
+            eyecare_pipeline_layout,
+            eyecare_buffer,
+            eyecare_bind,
+            eyecare_logical_pipeline,
+            eyecare_swapchain_pipeline,
+            sdf_shader,
+            sdf_pipeline_layout,
+            sdf_logical_pipeline,
+            sdf_ui_pipeline,
+            logical_sdf_buffer,
+            logical_sdf_capacity: sdf_capacity,
+            logical_sdf_ranges: Vec::new(),
+            ui_screen_buffer,
+            ui_screen_bind,
+            ui_sdf_buffer,
+            ui_sdf_capacity: sdf_capacity,
+            ui_sdf_ranges: Vec::new(),
             instance_buffer,
             instance_capacity,
             instance_count: 0,
+            paged_mode: false,
+            paged_ops: Vec::new(),
+            paged_text_layers: Vec::new(),
             overlays: Vec::new(),
             overlay_buffer,
             overlay_capacity,
@@ -751,10 +857,13 @@ impl Renderer {
             overlay_white_bind,
             frozen: None,
             frozen_bind: None,
+            installed_fonts: Vec::new(),
             text: None,
             text_items: Vec::new(),
             text_stats: TextStats::default(),
             text_error: None,
+            ui_text: None,
+            ui_text_items: Vec::new(),
         })
     }
 
@@ -817,16 +926,55 @@ impl Renderer {
         }
     }
 
-    /// Size of the atlas last handed to `set_atlas`.
+    /// Size of atlas page 0 (last handed to `set_atlas` / `set_atlas_page(0, ...)`).
     #[must_use]
     pub fn atlas_size(&self) -> [u32; 2] {
-        self.atlas_size
+        self.atlas_page_size(0).unwrap_or([1, 1])
     }
 
-    /// Number of instances queued by the last `draw`.
+    /// Size of uploaded atlas `page`, or `None` if that slot is empty.
+    #[must_use]
+    pub fn atlas_page_size(&self, page: usize) -> Option<[u32; 2]> {
+        self.atlas_pages
+            .get(page)
+            .and_then(|slot| slot.as_ref().map(|entry| entry.size))
+    }
+
+    /// Number of currently allocated atlas pages in the GPU pool.
+    #[must_use]
+    pub fn atlas_page_count(&self) -> usize {
+        self.atlas_pages
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+
+    /// Total number of GPU atlas textures allocated so far (same-size reuses do not increment this).
+    #[must_use]
+    pub fn atlas_allocation_count(&self) -> u64 {
+        self.atlas_allocations
+    }
+
+    /// Drop every uploaded atlas page from the GPU pool.
+    pub fn clear_atlas_pages(&mut self) {
+        self.atlas_pages.clear();
+    }
+
+    /// Number of instances queued by the last `draw` or `draw_paged_scene`.
     #[must_use]
     pub fn instance_count(&self) -> u32 {
         self.instance_count
+    }
+
+    /// Select the fullscreen eye-care / night-mode multiply filter.
+    pub fn set_eye_care(&mut self, mode: EyeCareMode) {
+        self.eyecare_mode = mode;
+    }
+
+    /// Active eye-care / night-mode filter.
+    #[must_use]
+    pub const fn eye_care(&self) -> EyeCareMode {
+        self.eyecare_mode
     }
 
     /// Install the font the text pass shapes with.
@@ -843,6 +991,38 @@ impl Renderer {
     /// The first blob is the UI face; later blobs only supply glyphs it lacks. The
     /// CLI uses this for the CN UI font plus a symbol face (U+25B6 is the real case).
     pub fn set_fonts(&mut self, fonts: &[&[u8]]) -> Result<(), RenderError> {
+        let Some(primary) = fonts.first() else {
+            return Err(RenderError::Text(crate::text::TextError::EmptyFont));
+        };
+        if primary.is_empty() {
+            return Err(RenderError::Text(crate::text::TextError::EmptyFont));
+        }
+        let sources: Vec<SharedFontBytes> = fonts
+            .iter()
+            .map(|bytes| Arc::new(bytes.to_vec()) as SharedFontBytes)
+            .collect();
+        self.set_font_sources(&sources)
+    }
+
+    /// Add one fallback font blob after [`Renderer::set_font`] or [`Renderer::set_fonts`].
+    pub fn add_fallback_font(&mut self, ttf: &[u8]) -> Result<(), RenderError> {
+        if ttf.is_empty() {
+            return Err(RenderError::Text(crate::text::TextError::EmptyFont));
+        }
+        let source: SharedFontBytes = Arc::new(ttf.to_vec());
+        self.add_fallback_font_source(source)
+    }
+
+    /// Install a zero-copy shared font source (e.g. an mmap-backed buffer).
+    pub fn set_font_source(&mut self, source: SharedFontBytes) -> Result<(), RenderError> {
+        self.set_font_sources(&[source])
+    }
+
+    /// Install a primary font source plus optional zero-copy fallback sources.
+    ///
+    /// Installed sources are mirrored lazily into the native-DPI shell UI text pass
+    /// without duplicating the underlying bytes.
+    pub fn set_font_sources(&mut self, sources: &[SharedFontBytes]) -> Result<(), RenderError> {
         if self.text.is_none() {
             self.text = Some(TextRenderer::new(
                 &self.device,
@@ -852,16 +1032,28 @@ impl Renderer {
             ));
         }
         let text = self.text.as_mut().expect("text pass was just created");
-        text.set_fonts(fonts).map_err(RenderError::Text)
+        text.set_font_sources(sources).map_err(RenderError::Text)?;
+        self.installed_fonts = sources.to_vec();
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            let _ = ui_text.set_font_sources(&self.installed_fonts);
+        }
+        Ok(())
     }
 
-    /// Add one fallback font blob after [`Renderer::set_font`] or [`Renderer::set_fonts`].
-    pub fn add_fallback_font(&mut self, ttf: &[u8]) -> Result<(), RenderError> {
+    /// Add one zero-copy fallback font source after [`Renderer::set_font_source`]
+    /// or [`Renderer::set_font_sources`].
+    pub fn add_fallback_font_source(&mut self, source: SharedFontBytes) -> Result<(), RenderError> {
         let text = self
             .text
             .as_mut()
             .ok_or(RenderError::Text(crate::text::TextError::NoFont))?;
-        text.add_fallback_font(ttf).map_err(RenderError::Text)
+        text.add_fallback_font_source(Arc::clone(&source))
+            .map_err(RenderError::Text)?;
+        self.installed_fonts.push(Arc::clone(&source));
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            let _ = ui_text.add_fallback_font_source(source);
+        }
+        Ok(())
     }
 
     /// Whether a font has been installed for the text pass.
@@ -920,6 +1112,9 @@ impl Renderer {
         if let Some(text) = self.text.as_mut() {
             text.trim();
         }
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            ui_text.trim();
+        }
     }
 
     /// Whether this renderer owns a swapchain.
@@ -928,17 +1123,98 @@ impl Renderer {
         self.surface.is_some()
     }
 
+    /// Whether the underlying GPU device reported an unexpected device loss.
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Read and clear the device-lost flag.
+    #[must_use]
+    pub fn take_device_lost(&mut self) -> bool {
+        self.device_lost.swap(false, Ordering::AcqRel)
+    }
+
+    /// Drop the swapchain surface while keeping the GPU device, pipelines and
+    /// uploaded atlas textures alive (e.g. on Android `Suspended`).
+    pub fn detach_surface(&mut self) {
+        self.surface = None;
+        self.config = None;
+    }
+
+    /// Attach a fresh window surface to the existing GPU device without
+    /// discarding uploaded atlas pages or logical pipelines (e.g. on Android `Resumed`).
+    pub fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
+        let size = window.inner_size();
+        let surface: wgpu::Surface<'static> = self
+            .instance
+            .create_surface(window)
+            .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
+        let config = configure_surface_for_adapter(&surface, &self.adapter, &self.device, size)?;
+        let format = config.format;
+
+        self.size = size;
+        self.scaler = Scaler::new(size.width, size.height);
+        self.surface = Some(surface);
+        self.config = Some(config);
+
+        if format != self.swapchain_format {
+            self.swapchain_format = format;
+            let (nearest, linear) = make_blit_binds(
+                &self.device,
+                &self.frame,
+                format,
+                &self.blit_layout,
+                &self.blit_quad_buffer,
+                &self.blit_sampler_nearest,
+                &self.blit_sampler_linear,
+            );
+            self.blit_bind_nearest = nearest;
+            self.blit_bind_linear = linear;
+            self.blit_pipeline = build_blit_pipeline(
+                &self.device,
+                &self.blit_pipeline_layout,
+                &self.blit_shader,
+                format,
+            );
+            self.eyecare_swapchain_pipeline = build_eyecare_pipeline(
+                &self.device,
+                &self.eyecare_pipeline_layout,
+                &self.eyecare_shader,
+                format,
+            );
+            self.sdf_ui_pipeline = build_sdf_pipeline(
+                &self.device,
+                &self.sdf_pipeline_layout,
+                &self.sdf_shader,
+                format,
+            );
+            // Rebuild lazily for the new swapchain format on the next present.
+            self.ui_text = None;
+        } else if let Some(ui_text) = self.ui_text.as_mut() {
+            ui_text.set_screen_size(
+                &self.queue,
+                [self.size.width.max(1), self.size.height.max(1)],
+            );
+        }
+
+        Ok(())
+    }
+
     /// React to a window resize.
     ///
-    /// Only the blit changes: the logical framebuffer is always 1024x576. The mode is
-    /// kept, so a resize re-renders the same fit/integer choice at the new size. Sizes
-    /// of zero (minimised windows on Windows) leave the swapchain alone --
-    /// configuring a zero-sized surface is a validation error, and acquiring an
-    /// image from a minimised window would just time out.
+    /// Only the blit and HiDPI shell UI change: the logical framebuffer is always
+    /// 1024x576. Sizes of zero (minimised windows on Windows) leave the swapchain
+    /// alone -- configuring a zero-sized surface is a validation error.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         self.size = size;
         self.scaler = Scaler::new(size.width, size.height);
         self.reconfigure();
+        if size.width > 0 && size.height > 0 {
+            if let Some(ui_text) = self.ui_text.as_mut() {
+                ui_text.set_screen_size(&self.queue, [size.width, size.height]);
+            }
+        }
     }
 
     fn reconfigure(&mut self) {
@@ -953,12 +1229,32 @@ impl Renderer {
         surface.configure(&self.device, config);
     }
 
-    /// Upload a new atlas page.
+    /// Upload atlas page 0 (backwards-compatible single-atlas entry point).
     ///
-    /// `rgba` must be `width * height * 4` bytes of straight-alpha RGBA8; the
-    /// call is a full replacement, not a patch, because the game's atlas is
-    /// rebuilt when a new map loads rather than incrementally filled.
+    /// `rgba` must be `width * height * 4` bytes of straight-alpha RGBA8. Reuses
+    /// the existing GPU texture whenever `width` and `height` are unchanged.
     pub fn set_atlas(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<(), RenderError> {
+        self.set_atlas_page(0, rgba, width, height)
+    }
+
+    /// Upload RGBA8 pixels into atlas slot `page` (`0..MAX_ATLAS_PAGES`).
+    ///
+    /// Reuses the existing `wgpu::Texture` and `BindGroup` via `queue.write_texture`
+    /// whenever the page already exists at the exact same `(width, height)`, and
+    /// only allocates a fresh texture when the slot is empty or dimensions differ.
+    pub fn set_atlas_page(
+        &mut self,
+        page: usize,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        if page >= MAX_ATLAS_PAGES {
+            return Err(RenderError::AtlasPageOutOfRange {
+                page,
+                max: MAX_ATLAS_PAGES,
+            });
+        }
         let row_bytes = validate_atlas_upload(
             rgba.len(),
             width,
@@ -966,16 +1262,44 @@ impl Renderer {
             self.device.limits().max_texture_dimension_2d,
         )?;
 
+        if self.atlas_pages.len() <= page {
+            self.atlas_pages.resize_with(page + 1, || None);
+        }
+
+        let copy_layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row_bytes),
+            rows_per_image: Some(height),
+        };
+        let copy_size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        if let Some(existing) = self.atlas_pages[page].as_ref() {
+            if existing.size == [width, height] {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &existing.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    rgba,
+                    copy_layout,
+                    copy_size,
+                );
+                return Ok(());
+            }
+        }
+
         // `FRAME_FORMAT` (plain UNORM) so textureSample hands the shader the
         // stored bytes and the blend then runs on those bytes: no sRGB decode
         // here, no encode on write, i.e. the DxLib arithmetic.
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wolf-render atlas"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            size: copy_size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -991,66 +1315,58 @@ impl Renderer {
                 aspect: wgpu::TextureAspect::All,
             },
             rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            copy_layout,
+            copy_size,
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.atlas_bind =
+        let bind_group =
             make_atlas_bind(&self.device, &self.atlas_layout, &view, &self.atlas_sampler);
-        self.atlas_size = [width, height];
+        self.atlas_pages[page] = Some(AtlasPageGpu {
+            texture,
+            bind_group,
+            size: [width, height],
+        });
+        self.atlas_allocations += 1;
         Ok(())
     }
 
-    /// Queue `sprites` for the next `present`.
-    ///
-    /// `rect` is `[x, y, w, h]` in logical pixels (y down, origin top-left)
-    /// and `uv` is `[u0, v0, u1, v1]` in atlas texture space. This replaces,
-    /// not appends to, the previous batch: the game layer rebuilds its draw list
-    /// every frame from the layer stack, so an append API would only invite
-    /// double-draws.
-    pub fn draw(&mut self, sprites: &[SpriteInstance]) {
-        self.instance_count = 0;
-        if sprites.is_empty() {
-            return;
-        }
+    fn atlas_bind_for_page(&self, page: usize) -> &wgpu::BindGroup {
+        self.atlas_pages
+            .get(page)
+            .and_then(|slot| slot.as_ref().map(|entry| &entry.bind_group))
+            .unwrap_or(&self.atlas_placeholder_bind)
+    }
 
+    /// Upload a packed sprite instance slice into `self.instance_buffer`, growing
+    /// by powers of two when needed. Returns the uploaded instance count.
+    fn upload_sprite_instances(&mut self, sprites: &[SpriteInstance]) -> u32 {
+        if sprites.is_empty() {
+            return 0;
+        }
         let Ok(count) = u32::try_from(sprites.len()) else {
-            // One instanced draw cannot address more than u32::MAX instances.
-            return;
+            return 0;
         };
         let Some(bytes_len) = u64::try_from(sprites.len())
             .ok()
             .and_then(|len| len.checked_mul(SpriteInstance::SIZE as u64))
         else {
-            return;
+            return 0;
         };
         let max_buffer_size = self.device.limits().max_buffer_size;
         if bytes_len > max_buffer_size {
-            // Refuse instead of handing wgpu a buffer descriptor past its limit.
-            return;
+            return 0;
         }
 
         let bytes: &[u8] = bytemuck::cast_slice(sprites);
         if bytes_len > self.instance_buffer.size() {
-            // Power-of-two growth keeps the reallocation amortised over a
-            // session; the WOLF layer stack is very lumpy (a map transition can
-            // go from 3 sprites to 2000 in one frame).
             let Some(capacity) = instance_buffer_capacity(
                 sprites.len(),
                 self.instance_capacity,
                 SpriteInstance::SIZE,
                 max_buffer_size,
             ) else {
-                return;
+                return 0;
             };
             self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("wolf-render sprite instances"),
@@ -1062,7 +1378,100 @@ impl Renderer {
         }
 
         self.queue.write_buffer(&self.instance_buffer, 0, bytes);
-        self.instance_count = count;
+        count
+    }
+
+    /// Queue `sprites` for the next `present` in legacy single-page mode.
+    ///
+    /// `rect` is `[x, y, w, h]` in logical pixels (y down, origin top-left)
+    /// and `uv` is `[u0, v0, u1, v1]` in atlas texture space. Calling `draw`
+    /// switches back from paged Z-interleaved mode to legacy single-page mode.
+    pub fn draw(&mut self, sprites: &[SpriteInstance]) {
+        self.paged_mode = false;
+        self.paged_ops.clear();
+        self.paged_text_layers.clear();
+        self.instance_count = self.upload_sprite_instances(sprites);
+    }
+
+    /// Queue a multi-page, multi-blend, Z-interleaved logical scene for the next `present`.
+    ///
+    /// Sprites and texts are merged in ascending `z` order (stable; sprites precede
+    /// texts at equal `z`). Consecutive sprites sharing `(page, blend)` coalesce into
+    /// a single instanced draw call, while consecutive texts between sprite segments
+    /// form a text layer rendered at that exact Z position inside the logical pass.
+    pub fn draw_paged_scene(&mut self, sprites: &[PagedSprite], texts: &[LayeredText]) {
+        self.paged_mode = true;
+        let (packed_sprites, ops, text_layers) = plan_paged_scene(sprites, texts);
+        let uploaded = self.upload_sprite_instances(&packed_sprites);
+        self.instance_count = uploaded;
+        if uploaded as usize != packed_sprites.len() {
+            self.paged_ops.clear();
+            self.paged_text_layers.clear();
+            return;
+        }
+        self.paged_ops = ops;
+        self.paged_text_layers = text_layers;
+        if self.paged_text_layers.is_empty() {
+            if let Some(text) = self.text.as_mut() {
+                text.clear();
+            }
+            self.text_stats = TextStats::default();
+        }
+    }
+
+    /// Clear any scene queued via [`Renderer::draw_paged_scene`].
+    pub fn clear_paged_scene(&mut self) {
+        self.draw_paged_scene(&[], &[]);
+    }
+
+    /// Queue 2D SDF vector batches to render at the top of the `1024x576` logical pass.
+    ///
+    /// Rendered after sprites, texts and whole-screen overlays inside Pass 1, so both
+    /// in-game vector widgets (e.g. AP gauge) and offscreen tests can inspect them via
+    /// `capture_rgba`.
+    pub fn set_logical_sdf(&mut self, batches: &[SdfBatch]) {
+        upload_sdf_batches(
+            &self.device,
+            &self.queue,
+            batches,
+            &mut self.logical_sdf_buffer,
+            &mut self.logical_sdf_capacity,
+            &mut self.logical_sdf_ranges,
+            "wolf-render logical sdf instances",
+        );
+    }
+
+    /// Clear any logical-pass SDF batches queued via [`Renderer::set_logical_sdf`].
+    pub fn clear_logical_sdf(&mut self) {
+        self.logical_sdf_ranges.clear();
+    }
+
+    /// Queue native-DPI shell UI overlay SDF batches and texts for Pass 4.
+    ///
+    /// Drawn on the swapchain at native physical window resolution `self.size`
+    /// after the blit and optional eye-care multiply filter.
+    pub fn set_ui_overlay(&mut self, sdf_batches: &[SdfBatch], ui_texts: &[TextItem]) {
+        upload_sdf_batches(
+            &self.device,
+            &self.queue,
+            sdf_batches,
+            &mut self.ui_sdf_buffer,
+            &mut self.ui_sdf_capacity,
+            &mut self.ui_sdf_ranges,
+            "wolf-render ui sdf instances",
+        );
+        self.ui_text_items.clear();
+        self.ui_text_items.extend_from_slice(ui_texts);
+        if ui_texts.is_empty() {
+            if let Some(ui_text) = self.ui_text.as_mut() {
+                ui_text.clear();
+            }
+        }
+    }
+
+    /// Clear any HiDPI shell UI overlay queued via [`Renderer::set_ui_overlay`].
+    pub fn clear_ui_overlay(&mut self) {
+        self.set_ui_overlay(&[], &[]);
     }
 
     /// Snapshot the current logical frame for [`OverlayKind::Frozen`].
@@ -1246,13 +1655,27 @@ impl Renderer {
 
         // Text is shaped and uploaded *before* the pass opens: prepare() only
         // writes to the queue and to the glyph atlas, and the pass then just
-        // encodes one draw. That ordering is what lets the sprite batch and the
-        // glyphs share a single colour attachment (and therefore a single clear).
+        // encodes draws. That ordering lets sprites and glyphs share one pass.
         self.text_stats = TextStats::default();
         if let Some(text) = self.text.as_mut() {
-            if self.text_items.is_empty() {
-                // No text this frame: drop the previous frame's placements so the
-                // text pass below cannot replay stale glyphs.
+            if self.paged_mode {
+                if self.paged_text_layers.is_empty() {
+                    text.clear();
+                } else {
+                    let layer_slices: Vec<&[TextItem]> =
+                        self.paged_text_layers.iter().map(Vec::as_slice).collect();
+                    match text.prepare_layers(&self.device, &self.queue, &layer_slices) {
+                        Ok(stats) => {
+                            self.text_stats = stats;
+                            self.text_error = None;
+                        }
+                        Err(err) => {
+                            text.clear();
+                            self.text_error = Some(err.to_string());
+                        }
+                    }
+                }
+            } else if self.text_items.is_empty() {
                 text.clear();
             } else {
                 match text.prepare(&self.device, &self.queue, &self.text_items) {
@@ -1261,10 +1684,63 @@ impl Renderer {
                         self.text_error = None;
                     }
                     Err(err) => {
-                        // Keep drawing the rest of the frame: a broken font costs
-                        // the text, not the whole screen.
                         text.clear();
                         self.text_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        // Prepare swapchain-side uniforms and HiDPI shell UI text before opening the encoder.
+        let ui_target = [self.size.width.max(1), self.size.height.max(1)];
+        let active_tint = self.eyecare_mode.tint();
+        if frame.is_some() {
+            if let Some(rgb) = active_tint {
+                self.queue.write_buffer(
+                    &self.eyecare_buffer,
+                    0,
+                    bytemuck::bytes_of(&TintUniform {
+                        rgb: [
+                            rgb[0].clamp(0.0, 1.0),
+                            rgb[1].clamp(0.0, 1.0),
+                            rgb[2].clamp(0.0, 1.0),
+                        ],
+                        _pad: 0.0,
+                    }),
+                );
+            }
+            if !self.ui_sdf_ranges.is_empty() {
+                self.queue.write_buffer(
+                    &self.ui_screen_buffer,
+                    0,
+                    bytemuck::bytes_of(&ScreenUniform {
+                        size: [ui_target[0] as f32, ui_target[1] as f32],
+                        _pad: [0.0; 2],
+                    }),
+                );
+            }
+            if self.ui_text_items.is_empty() {
+                if let Some(ui_text) = self.ui_text.as_mut() {
+                    ui_text.clear();
+                }
+            } else if !self.installed_fonts.is_empty() {
+                if self.ui_text.is_none() {
+                    let mut created = TextRenderer::new(
+                        &self.device,
+                        &self.queue,
+                        self.swapchain_format,
+                        ui_target,
+                    );
+                    let _ = created.set_font_sources(&self.installed_fonts);
+                    self.ui_text = Some(created);
+                }
+                if let Some(ui_text) = self.ui_text.as_mut() {
+                    ui_text.set_screen_size(&self.queue, ui_target);
+                    if ui_text
+                        .prepare(&self.device, &self.queue, &self.ui_text_items)
+                        .is_err()
+                    {
+                        ui_text.clear();
                     }
                 }
             }
@@ -1276,7 +1752,7 @@ impl Renderer {
                 label: Some("wolf-render frame"),
             });
 
-        // Pass 1: the game's 1024x576 canvas.
+        // Pass 1: the game's 1024x576 canvas (clean, un-tinted for freeze() and capture_rgba()).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wolf-render logical pass"),
@@ -1285,63 +1761,90 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Opaque black rather than transparent: the frame is the
-                        // bottom of the stack, and WOLF's own "no map loaded"
-                        // state is black.
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
-            if self.instance_count > 0 {
-                pass.set_pipeline(&self.sprite_pipeline);
-                pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
-                pass.set_bind_group(1, &self.atlas_bind, &[]);
-                pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                // 4 vertices (triangle strip) x N instances = one draw call for
-                // the whole batch.
-                pass.draw(0..4, 0..self.instance_count);
-            }
-            // Text shares this attachment on purpose: a second pass would either
-            // clear the sprites away or force a full-frame load, and every WOLF
-            // text band (20/50/70) composites above the map and character bands.
-            if let Some(text) = self.text.as_ref() {
-                if let Err(err) = text.render(&mut pass) {
-                    self.text_error = Some(err.to_string());
+            if self.paged_mode {
+                for op in &self.paged_ops {
+                    match *op {
+                        DrawOp::SpriteBatch {
+                            page,
+                            blend,
+                            start,
+                            end,
+                        } => {
+                            if end <= start {
+                                continue;
+                            }
+                            pass.set_pipeline(&self.sprite_pipelines[blend.index()]);
+                            pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
+                            pass.set_bind_group(1, self.atlas_bind_for_page(page as usize), &[]);
+                            pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                            pass.draw(0..4, start..end);
+                        }
+                        DrawOp::TextLayer { layer_index } => {
+                            if let Some(text) = self.text.as_ref() {
+                                if let Err(err) = text.render_layer(layer_index, &mut pass) {
+                                    self.text_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if self.instance_count > 0 {
+                    pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
+                    pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
+                    pass.set_bind_group(1, self.atlas_bind_for_page(0), &[]);
+                    pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                    pass.draw(0..4, 0..self.instance_count);
+                }
+                if let Some(text) = self.text.as_ref() {
+                    if let Err(err) = text.render(&mut pass) {
+                        self.text_error = Some(err.to_string());
+                    }
                 }
             }
-            // Whole-screen overlays come last: above the sprites and above the
-            // glyphs, but still inside the logical pass, so the blit and
-            // `capture_rgba` see exactly what the window shows. One draw per
-            // overlay (instance `i`) because each binds its own texture; the
-            // instance data is already in `overlay_buffer` from `set_overlays`.
+
+            // Whole-screen overlays always use Normal blending so a flash or
+            // frozen transition never inherits a preceding Add/Sub/Mul batch.
             for (index, overlay) in self.overlays.iter().enumerate() {
                 let bind = match overlay.kind {
                     OverlayKind::Colour => &self.overlay_white_bind,
                     OverlayKind::Frozen => match self.frozen_bind.as_ref() {
                         Some(bind) => bind,
-                        // No freeze() yet: there is no old screen to fade, and
-                        // substituting black would draw a different effect.
                         None => continue,
                     },
                 };
-                pass.set_pipeline(&self.sprite_pipeline);
+                pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
                 pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
                 pass.set_bind_group(1, bind, &[]);
                 pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
                 pass.draw(0..4, index as u32..index as u32 + 1);
             }
+
+            // Optional logical-canvas SDF vector primitives (e.g. AP gauge / offscreen tests).
+            encode_sdf_pass(
+                &mut pass,
+                &self.sdf_logical_pipeline,
+                &self.sprite_screen_bind,
+                &self.logical_sdf_buffer,
+                &self.logical_sdf_ranges,
+                [LOGICAL_W, LOGICAL_H],
+            );
         }
 
-        // Pass 2: integer or fractional upscale onto the swapchain.
+        // Passes 2-4 on the swapchain: Blit -> optional EyeCare Multiply -> HiDPI Shell UI.
         if let Some(frame) = frame {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("wolf-render blit pass"),
+                    label: Some("wolf-render swapchain pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
                         depth_slice: None,
@@ -1354,6 +1857,7 @@ impl Renderer {
                     })],
                     ..Default::default()
                 });
+                // Pass 2: Blit logical 1024x576 frame into the centred viewport rect.
                 pass.set_pipeline(&self.blit_pipeline);
                 let bind = if self.scale_mode == ScaleMode::FitLinear {
                     &self.blit_bind_linear
@@ -1362,6 +1866,26 @@ impl Renderer {
                 };
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..4, 0..1);
+
+                // Pass 3: Zero-readback fullscreen multiply eye-care filter.
+                if active_tint.is_some() {
+                    pass.set_pipeline(&self.eyecare_swapchain_pipeline);
+                    pass.set_bind_group(0, &self.eyecare_bind, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+
+                // Pass 4: Native physical-resolution HiDPI shell UI overlay (SDF + text).
+                encode_sdf_pass(
+                    &mut pass,
+                    &self.sdf_ui_pipeline,
+                    &self.ui_screen_bind,
+                    &self.ui_sdf_buffer,
+                    &self.ui_sdf_ranges,
+                    ui_target,
+                );
+                if let Some(ui_text) = self.ui_text.as_ref() {
+                    let _ = ui_text.render(&mut pass);
+                }
             }
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
@@ -1372,40 +1896,74 @@ impl Renderer {
 
     /// Read the logical framebuffer back as tightly packed RGBA8, top row first.
     ///
-    /// The values are sRGB-encoded (what the texture stores), which is exactly
-    /// what a PNG wants, so no conversion is needed before encoding.
+    /// Always returns the clean, un-tinted logical game frame (even when eye-care
+    /// mode is enabled); use [`Renderer::capture_rgba_filtered`] to read back with
+    /// the active eye-care GPU multiply pass applied.
     pub fn capture_rgba(&mut self) -> Result<Vec<u8>, RenderError> {
-        // 1024 * 4 == 4096, already a multiple of COPY_BYTES_PER_ROW_ALIGNMENT
-        // (256), so the readback buffer needs no row padding to undo.
-        let bytes_per_row = LOGICAL_W * 4;
-        let size = u64::from(bytes_per_row) * u64::from(LOGICAL_H);
+        readback_logical_texture(&self.device, &self.queue, &self.frame)
+    }
 
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("wolf-render readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+    /// Read the logical framebuffer back with the active [`EyeCareMode`] GPU
+    /// multiply filter applied onto an offscreen scratch texture.
+    ///
+    /// Leaves the logical framebuffer untouched so subsequent `freeze()` or
+    /// `capture_rgba()` calls remain un-tinted.
+    pub fn capture_rgba_filtered(&mut self) -> Result<Vec<u8>, RenderError> {
+        let Some(rgb) = self.eyecare_mode.tint() else {
+            return self.capture_rgba();
+        };
+        if self.filtered_frame.is_none() {
+            self.filtered_frame = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wolf-render filtered scratch frame"),
+                size: wgpu::Extent3d {
+                    width: LOGICAL_W,
+                    height: LOGICAL_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FRAME_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let target = self
+            .filtered_frame
+            .as_ref()
+            .expect("filtered scratch frame was just created");
+        self.queue.write_buffer(
+            &self.eyecare_buffer,
+            0,
+            bytemuck::bytes_of(&TintUniform {
+                rgb: [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                ],
+                _pad: 0.0,
+            }),
+        );
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wolf-render readback"),
+                label: Some("wolf-render filtered capture"),
             });
-        encoder.copy_texture_to_buffer(
+        encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.frame,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(LOGICAL_H),
-                },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
                 width: LOGICAL_W,
@@ -1413,29 +1971,28 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        {
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render eyecare logical pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.eyecare_logical_pipeline);
+            pass.set_bind_group(0, &self.eyecare_bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(readback_timeout()),
-            })
-            .map_err(|e| {
-                RenderError::ReadbackFailed(format!(
-                    "GPU readback did not finish within {} ms: {e}",
-                    readback_timeout().as_millis()
-                ))
-            })?;
-
-        let view = slice
-            .get_mapped_range()
-            .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
-        let pixels = view.to_vec();
-        drop(view);
-        buffer.unmap();
-        Ok(pixels)
+        readback_logical_texture(&self.device, &self.queue, target)
     }
 
     fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
@@ -1666,6 +2223,551 @@ fn make_atlas_bind(
     make_sampled_bind(device, "wolf-render atlas bind", layout, view, sampler)
 }
 
+fn register_device_lost_callback(device: &wgpu::Device) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&flag);
+    device.set_device_lost_callback(move |reason, _msg| {
+        if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+            lost.store(true, Ordering::Release);
+        }
+    });
+    flag
+}
+
+fn configure_surface_for_adapter(
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+    let caps = surface.get_capabilities(adapter);
+    // Prefer a NON-sRGB swapchain format so the blit is a byte-exact copy of
+    // the gamma-encoded logical framebuffer; fall back to sRGB if needed (paired
+    // with an Rgba8UnormSrgb view of `frame` in `make_blit_binds`).
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|format| !format.is_srgb())
+        .or_else(|| caps.formats.first().copied())
+        .ok_or(RenderError::UnsupportedSurface)?;
+
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        view_formats: vec![],
+    };
+    surface.configure(device, &config);
+    Ok(config)
+}
+
+fn make_blit_binds(
+    device: &wgpu::Device,
+    frame: &wgpu::Texture,
+    target_format: wgpu::TextureFormat,
+    layout: &wgpu::BindGroupLayout,
+    quad_buffer: &wgpu::Buffer,
+    sampler_nearest: &wgpu::Sampler,
+    sampler_linear: &wgpu::Sampler,
+) -> (wgpu::BindGroup, wgpu::BindGroup) {
+    let blit_view = if target_format.is_srgb() {
+        frame.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("wolf-render frame blit view"),
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        })
+    } else {
+        frame.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("wolf-render frame blit view"),
+            ..Default::default()
+        })
+    };
+
+    let nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wolf-render blit bind nearest"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: quad_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&blit_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler_nearest),
+            },
+        ],
+    });
+    let linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wolf-render blit bind linear"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: quad_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&blit_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler_linear),
+            },
+        ],
+    });
+    (nearest, linear)
+}
+
+fn build_sprite_pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> [wgpu::RenderPipeline; 4] {
+    let make = |label: &str, entry: &str, blend: wgpu::BlendState| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: SpriteInstance::SIZE as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &INSTANCE_ATTRS,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FRAME_FORMAT,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+
+    let keep_dst_alpha = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+
+    let normal = make(
+        "wolf-render sprite pipeline (normal)",
+        "fs",
+        wgpu::BlendState::ALPHA_BLENDING,
+    );
+    let add = make(
+        "wolf-render sprite pipeline (add)",
+        "fs",
+        wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_dst_alpha,
+        },
+    );
+    let sub = make(
+        "wolf-render sprite pipeline (sub)",
+        "fs",
+        wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::ReverseSubtract,
+            },
+            alpha: keep_dst_alpha,
+        },
+    );
+    let mul = make(
+        "wolf-render sprite pipeline (mul)",
+        "fs_mul",
+        wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_dst_alpha,
+        },
+    );
+    [normal, add, sub, mul]
+}
+
+fn build_blit_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wolf-render blit pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn build_eyecare_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wolf-render eyecare pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Dst,
+                        dst_factor: wgpu::BlendFactor::Zero,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn build_sdf_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wolf-render sdf pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: SdfPrimitive::SIZE as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &SDF_ATTRS,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Merge sprites and texts in ascending Z order (stable; sprites before texts at equal Z),
+/// coalescing consecutive sprites sharing `(page, blend)` and consecutive texts into layers.
+fn plan_paged_scene(
+    sprites: &[PagedSprite],
+    texts: &[LayeredText],
+) -> (Vec<SpriteInstance>, Vec<DrawOp>, Vec<Vec<TextItem>>) {
+    #[derive(Clone, Copy)]
+    enum Entry {
+        Sprite(usize),
+        Text(usize),
+    }
+
+    let mut entries: Vec<(i32, u8, Entry)> = Vec::with_capacity(sprites.len() + texts.len());
+    for (idx, sprite) in sprites.iter().enumerate() {
+        entries.push((sprite.z, 0, Entry::Sprite(idx)));
+    }
+    for (idx, text) in texts.iter().enumerate() {
+        entries.push((text.z, 1, Entry::Text(idx)));
+    }
+    entries.sort_by_key(|&(z, kind, _)| (z, kind));
+
+    let mut packed_sprites: Vec<SpriteInstance> = Vec::with_capacity(sprites.len());
+    let mut ops: Vec<DrawOp> = Vec::new();
+    let mut text_layers: Vec<Vec<TextItem>> = Vec::new();
+
+    for (_, _, entry) in entries {
+        match entry {
+            Entry::Sprite(idx) => {
+                let s = &sprites[idx];
+                let Ok(pos) = u32::try_from(packed_sprites.len()) else {
+                    break;
+                };
+                packed_sprites.push(s.instance);
+                match ops.last_mut() {
+                    Some(DrawOp::SpriteBatch {
+                        page, blend, end, ..
+                    }) if *page == s.page && *blend == s.blend => {
+                        *end = pos + 1;
+                    }
+                    _ => ops.push(DrawOp::SpriteBatch {
+                        page: s.page,
+                        blend: s.blend,
+                        start: pos,
+                        end: pos + 1,
+                    }),
+                }
+            }
+            Entry::Text(idx) => {
+                let item = texts[idx].item.clone();
+                if let Some(DrawOp::TextLayer { layer_index }) = ops.last().copied() {
+                    text_layers[layer_index].push(item);
+                } else {
+                    let layer_index = text_layers.len();
+                    text_layers.push(vec![item]);
+                    ops.push(DrawOp::TextLayer { layer_index });
+                }
+            }
+        }
+    }
+
+    (packed_sprites, ops, text_layers)
+}
+
+fn upload_sdf_batches(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batches: &[SdfBatch],
+    buffer: &mut wgpu::Buffer,
+    capacity: &mut u32,
+    ranges: &mut Vec<SdfDrawRange>,
+    label: &str,
+) {
+    ranges.clear();
+    let total: usize = batches.iter().map(|b| b.primitives.len()).sum();
+    if total == 0 {
+        return;
+    }
+    let Some(bytes_len) = u64::try_from(total)
+        .ok()
+        .and_then(|len| len.checked_mul(SdfPrimitive::SIZE as u64))
+    else {
+        return;
+    };
+    let max_buffer_size = device.limits().max_buffer_size;
+    if bytes_len > max_buffer_size {
+        return;
+    }
+
+    let mut packed: Vec<SdfPrimitive> = Vec::with_capacity(total);
+    let mut planned: Vec<SdfDrawRange> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.primitives.is_empty() {
+            continue;
+        }
+        let Ok(start) = u32::try_from(packed.len()) else {
+            return;
+        };
+        packed.extend_from_slice(&batch.primitives);
+        let Ok(end) = u32::try_from(packed.len()) else {
+            return;
+        };
+        planned.push(SdfDrawRange {
+            clip: batch.clip,
+            start,
+            end,
+        });
+    }
+
+    if bytes_len > buffer.size() {
+        let Some(new_cap) =
+            instance_buffer_capacity(packed.len(), *capacity, SdfPrimitive::SIZE, max_buffer_size)
+        else {
+            return;
+        };
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(new_cap) * SdfPrimitive::SIZE as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *capacity = new_cap;
+    }
+
+    queue.write_buffer(buffer, 0, bytemuck::cast_slice(&packed));
+    *ranges = planned;
+}
+
+fn encode_sdf_pass<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    pipeline: &'pass wgpu::RenderPipeline,
+    screen_bind: &'pass wgpu::BindGroup,
+    buffer: &'pass wgpu::Buffer,
+    ranges: &[SdfDrawRange],
+    target_size: [u32; 2],
+) {
+    if ranges.is_empty() || target_size[0] == 0 || target_size[1] == 0 {
+        return;
+    }
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, screen_bind, &[]);
+    pass.set_vertex_buffer(0, buffer.slice(..));
+    for range in ranges {
+        if range.end <= range.start {
+            continue;
+        }
+        if let Some(clip) = range.clip {
+            let Some([cx, cy, cw, ch]) = clamp_scissor(clip, target_size) else {
+                continue;
+            };
+            pass.set_scissor_rect(cx, cy, cw, ch);
+        } else {
+            pass.set_scissor_rect(0, 0, target_size[0], target_size[1]);
+        }
+        pass.draw(0..4, range.start..range.end);
+    }
+    pass.set_scissor_rect(0, 0, target_size[0], target_size[1]);
+}
+
+fn readback_logical_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, RenderError> {
+    // 1024 * 4 == 4096, already a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
+    let bytes_per_row = LOGICAL_W * 4;
+    let size = u64::from(bytes_per_row) * u64::from(LOGICAL_H);
+
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wolf-render readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("wolf-render readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(LOGICAL_H),
+            },
+        },
+        wgpu::Extent3d {
+            width: LOGICAL_W,
+            height: LOGICAL_H,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(readback_timeout()),
+        })
+        .map_err(|e| {
+            RenderError::ReadbackFailed(format!(
+                "GPU readback did not finish within {} ms: {e}",
+                readback_timeout().as_millis()
+            ))
+        })?;
+
+    let view = slice
+        .get_mapped_range()
+        .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
+    let pixels = view.to_vec();
+    drop(view);
+    buffer.unmap();
+    Ok(pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1870,5 +2972,76 @@ mod tests {
         let clamped = Duration::from_millis(900_000)
             .clamp(Duration::from_millis(100), Duration::from_millis(600_000));
         assert_eq!(clamped, Duration::from_millis(600_000));
+    }
+
+    #[test]
+    fn paged_scene_planner_merges_z_and_coalesces_matching_runs() {
+        let mk_sprite = |page: u32, blend: BlendMode, z: i32, x: f32| PagedSprite {
+            page,
+            blend,
+            z,
+            instance: SpriteInstance::new([x, 0.0, 10.0, 10.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        let mk_text = |z: i32, s: &str| LayeredText {
+            z,
+            item: TextItem::new(s, [0.0, 0.0, 100.0, 20.0], 16.0),
+        };
+
+        let sprites = [
+            mk_sprite(1, BlendMode::Add, 30, 3.0),
+            mk_sprite(0, BlendMode::Normal, 10, 1.0),
+            mk_sprite(0, BlendMode::Normal, 10, 2.0),
+            mk_sprite(0, BlendMode::Normal, 20, 4.0),
+        ];
+        let texts = [
+            mk_text(20, "same-z-as-sprite"),
+            mk_text(15, "mid-a"),
+            mk_text(16, "mid-b"),
+        ];
+
+        let (packed, ops, layers) = plan_paged_scene(&sprites, &texts);
+        assert_eq!(packed.len(), 4);
+        assert_eq!(packed[0].rect[0], 1.0);
+        assert_eq!(packed[1].rect[0], 2.0);
+        assert_eq!(packed[2].rect[0], 4.0);
+        assert_eq!(packed[3].rect[0], 3.0);
+
+        // Expected ops:
+        // 0: z=10 two sprites (page 0, Normal) coalesced -> 0..2
+        // 1: z=15,16 two consecutive texts -> layer 0
+        // 2: z=20 sprite (page 0, Normal) before z=20 text -> 2..3
+        // 3: z=20 text -> layer 1
+        // 4: z=30 sprite (page 1, Add) -> 3..4
+        assert_eq!(
+            ops,
+            vec![
+                DrawOp::SpriteBatch {
+                    page: 0,
+                    blend: BlendMode::Normal,
+                    start: 0,
+                    end: 2,
+                },
+                DrawOp::TextLayer { layer_index: 0 },
+                DrawOp::SpriteBatch {
+                    page: 0,
+                    blend: BlendMode::Normal,
+                    start: 2,
+                    end: 3,
+                },
+                DrawOp::TextLayer { layer_index: 1 },
+                DrawOp::SpriteBatch {
+                    page: 1,
+                    blend: BlendMode::Add,
+                    start: 3,
+                    end: 4,
+                },
+            ]
+        );
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].len(), 2);
+        assert_eq!(layers[0][0].text, "mid-a");
+        assert_eq!(layers[0][1].text, "mid-b");
+        assert_eq!(layers[1].len(), 1);
+        assert_eq!(layers[1][0].text, "same-z-as-sprite");
     }
 }

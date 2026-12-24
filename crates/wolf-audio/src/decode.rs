@@ -92,7 +92,7 @@ impl DecodedAudio {
 }
 
 /// Validate a sample rate reported by the container or a decoded packet.
-fn validate_sample_rate(sample_rate: u32) -> Result<(), AudioError> {
+pub(crate) fn validate_sample_rate(sample_rate: u32) -> Result<(), AudioError> {
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
         return Err(AudioError::Limit(format!(
             "sample rate {sample_rate} Hz is outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE} Hz"
@@ -102,7 +102,7 @@ fn validate_sample_rate(sample_rate: u32) -> Result<(), AudioError> {
 }
 
 /// Validate a channel count reported by the container or a decoded packet.
-fn validate_channel_count(channels: usize) -> Result<(), AudioError> {
+pub(crate) fn validate_channel_count(channels: usize) -> Result<(), AudioError> {
     if channels == 0 || channels > usize::from(MAX_CHANNELS) {
         return Err(AudioError::Limit(format!(
             "channel count {channels} is outside 1..={MAX_CHANNELS}"
@@ -168,7 +168,20 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, AudioError> {
 
 /// Decode audio from an in-memory byte buffer (format probed by content).
 pub fn decode_bytes(bytes: Vec<u8>) -> Result<DecodedAudio, AudioError> {
-    decode_source(Box::new(std::io::Cursor::new(bytes)), &Hint::new())
+    decode_bytes_with_hint(bytes, None)
+}
+
+/// Decode audio from an in-memory byte buffer with an optional file extension hint
+/// (e.g. `"ogg"`, `"mp3"`, `"wav"`, `"flac"`).
+pub fn decode_bytes_with_hint(
+    bytes: Vec<u8>,
+    ext: Option<&str>,
+) -> Result<DecodedAudio, AudioError> {
+    let mut hint = Hint::new();
+    if let Some(ext) = ext.filter(|s| !s.is_empty()) {
+        hint.with_extension(ext);
+    }
+    decode_source(Box::new(std::io::Cursor::new(bytes)), &hint)
 }
 
 fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAudio, AudioError> {
@@ -289,7 +302,7 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
     })
 }
 
-fn check_stream_format(
+pub(crate) fn check_stream_format(
     fixed: &mut Option<(u32, usize)>,
     packet_rate: u32,
     packet_channels: usize,
@@ -319,7 +332,7 @@ fn check_stream_format(
 ///
 /// Returns `(loop_start, loop_length)` in frames. Handles keys with irregular spacing/case,
 /// integer values (the common case) and both media-level and per-track tag containers.
-fn read_loop_tags(format: &mut Box<dyn FormatReader>) -> (Option<u64>, Option<u64>) {
+pub(crate) fn read_loop_tags(format: &mut Box<dyn FormatReader>) -> (Option<u64>, Option<u64>) {
     let mut start = None;
     let mut length = None;
 

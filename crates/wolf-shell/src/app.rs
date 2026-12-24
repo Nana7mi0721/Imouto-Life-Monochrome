@@ -1,0 +1,805 @@
+//! Desktop interactive `winit 0.30` event loop (`ApplicationHandler`) for `wolf-shell`.
+//!
+//! Drives a fixed 60 Hz logic accumulator over [`ShellSession`], respects `FpsTier`
+//! presentation skipping and 180-frame static-scene idle throttling, restores/saves
+//! window geometry, loads a DPI-appropriate titlebar icon, and routes keyboard, mouse,
+//! scroll wheel, and touch inputs cleanly across overlays and the WOLF runtime.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, Icon, Window, WindowId};
+use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
+
+use crate::cli::{FpsTier, LaunchOptions};
+use crate::config::WindowRect;
+use crate::input::{
+    is_clean_view_key, is_clean_view_mouse, mouse_button_mask, route_wheel, TouchGesture,
+    WheelAction,
+};
+use crate::session::ShellSession;
+use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
+use crate::ui_state::{ModalDecision, QuickSettingsClick};
+
+/// Base window title matching the retail game.
+const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
+
+/// Fixed 60 Hz logic frame period (`1 / 60 s`).
+const LOGIC_FRAME_TIME: Duration = Duration::from_micros(16_667);
+
+/// Wake interval used when static-scene idle throttling is engaged (~30 Hz).
+const IDLE_THROTTLE_WAIT: Duration = Duration::from_millis(33);
+
+/// Touch ripple animation duration.
+const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(280);
+
+/// Maximum logic ticks processed in a single wake after an OS hiccup.
+const MAX_CATCHUP_TICKS: u32 = 4;
+
+/// Computes the largest integer multiple of `1024x576` fitting within 94% width and
+/// 90% height of the primary monitor (leaving room for title bar and taskbar).
+#[must_use]
+pub fn window_size_for(monitor: Option<PhysicalSize<u32>>) -> PhysicalSize<u32> {
+    let Some(size) = monitor else {
+        return PhysicalSize::new(LOGICAL_W, LOGICAL_H);
+    };
+    let max_w = (f64::from(size.width) * 0.94) as u32;
+    let max_h = (f64::from(size.height) * 0.90) as u32;
+    let mut scale = 1u32;
+    while (scale + 1) * LOGICAL_W <= max_w && (scale + 1) * LOGICAL_H <= max_h {
+        scale += 1;
+    }
+    PhysicalSize::new(LOGICAL_W * scale, LOGICAL_H * scale)
+}
+
+/// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
+pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
+    let session = ShellSession::open(&opts, false)?;
+    let event_loop =
+        EventLoop::new().map_err(|err| format!("cannot create winit event loop: {err}"))?;
+    let mut app = DesktopApp::new(session);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|err| format!("event loop failed: {err}"))?;
+    app.session.shutdown_clean();
+    Ok(())
+}
+
+struct TouchRipple {
+    pos: [f32; 2],
+    started_at: Instant,
+}
+
+struct DesktopApp {
+    session: ShellSession,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    next_frame: Instant,
+    last_cursor: [i32; 2],
+    had_input_since_step: bool,
+    last_idle_throttled: bool,
+    wheel_pixel_accum: f64,
+    touch_ripple: Option<TouchRipple>,
+    fps_frames: u32,
+    fps_since: Instant,
+    current_fps: u32,
+}
+
+impl DesktopApp {
+    fn new(session: ShellSession) -> Self {
+        let now = Instant::now();
+        Self {
+            session,
+            window: None,
+            renderer: None,
+            next_frame: now,
+            last_cursor: [-1, -1],
+            had_input_since_step: false,
+            last_idle_throttled: false,
+            wheel_pixel_accum: 0.0,
+            touch_ripple: None,
+            fps_frames: 0,
+            fps_since: now,
+            current_fps: 0,
+        }
+    }
+
+    fn render_stride(&self) -> u64 {
+        match self.session.config.fps_tier {
+            FpsTier::High => 1,
+            FpsTier::Med => 2,
+            FpsTier::Low => 4,
+        }
+    }
+
+    fn current_ripple(&mut self, now: Instant) -> Option<([f32; 2], f32)> {
+        let ripple = self.touch_ripple.as_ref()?;
+        let elapsed = now.saturating_duration_since(ripple.started_at);
+        if elapsed >= TOUCH_RIPPLE_DURATION {
+            self.touch_ripple = None;
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / TOUCH_RIPPLE_DURATION.as_secs_f32();
+        Some((ripple.pos, progress.clamp(0.0, 0.999)))
+    }
+
+    fn record_current_window_rect(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if window.fullscreen().is_some() {
+            return;
+        }
+        let minimized = window.is_minimized().unwrap_or(false);
+        let maximized = window.is_maximized();
+        if minimized || maximized {
+            return;
+        }
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let pos = window
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(0, 0));
+        self.session.config.record_window_rect(
+            WindowRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            },
+            minimized,
+            maximized,
+        );
+    }
+
+    fn refresh_window_title(&self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if self.session.config.show_fps_title {
+            window.set_title(&format!("{BASE_WINDOW_TITLE} | {} FPS", self.current_fps));
+        } else {
+            window.set_title(BASE_WINDOW_TITLE);
+        }
+    }
+
+    fn viewport_for_renderer(renderer: &Renderer) -> ViewportTransform {
+        let size = renderer.size();
+        ViewportTransform::from_surface_and_mode([size.width, size.height], renderer.scale_mode())
+    }
+
+    fn handle_key_press(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
+        // Non-repeating shell hotkeys.
+        if !repeat {
+            match code {
+                KeyCode::F2 => {
+                    self.session.toggle_quick_settings();
+                    return;
+                }
+                KeyCode::F4 => {
+                    self.session.cycle_scale_mode(self.renderer.as_mut());
+                    return;
+                }
+                KeyCode::F5 | KeyCode::KeyW => {
+                    self.session.cycle_fps_tier();
+                    return;
+                }
+                KeyCode::F8 => {
+                    self.session.config.show_fps_title = !self.session.config.show_fps_title;
+                    self.session.overlay.show_fps_title = self.session.config.show_fps_title;
+                    self.session.save_config_best_effort();
+                    self.refresh_window_title();
+                    let label = if self.session.config.show_fps_title {
+                        "标题栏 FPS 显示：开启"
+                    } else {
+                        "标题栏 FPS 显示：关闭"
+                    };
+                    self.session.overlay.show_toast(label, 1.5);
+                    return;
+                }
+                KeyCode::F11 => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::Escape => {
+                    self.session.handle_escape();
+                    return;
+                }
+                KeyCode::KeyL
+                    if self.session.overlay.modal.is_none()
+                        && !self.session.overlay.quick_settings.open =>
+                {
+                    self.session.toggle_backlog();
+                    return;
+                }
+                _ if is_clean_view_key(code) && !self.session.overlay.any_blocking_overlay() => {
+                    self.session.toggle_clean_view();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Route navigation keys to the active blocking overlay (modal > quick settings > backlog).
+        if self.session.overlay.modal.is_some() {
+            match code {
+                KeyCode::ArrowLeft | KeyCode::ArrowUp => {
+                    if let Some(modal) = self.session.overlay.modal.as_mut() {
+                        modal.move_selection(-1);
+                    }
+                }
+                KeyCode::ArrowRight | KeyCode::ArrowDown | KeyCode::Tab => {
+                    if let Some(modal) = self.session.overlay.modal.as_mut() {
+                        modal.move_selection(1);
+                    }
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::KeyZ => {
+                    let decision = self
+                        .session
+                        .overlay
+                        .modal
+                        .as_ref()
+                        .map_or(ModalDecision::Cancel, |m| m.confirm_selected());
+                    if self.session.handle_modal_decision(decision) {
+                        event_loop.exit();
+                    }
+                }
+                KeyCode::KeyX | KeyCode::Backspace
+                    if self.session.handle_modal_decision(ModalDecision::Cancel) =>
+                {
+                    event_loop.exit();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.session.overlay.quick_settings.open {
+            match code {
+                KeyCode::ArrowUp => self.session.overlay.quick_settings.move_cursor(-1),
+                KeyCode::ArrowDown => self.session.overlay.quick_settings.move_cursor(1),
+                KeyCode::ArrowLeft => {
+                    if let Some(change) = self.session.overlay.quick_settings.step_current(-1) {
+                        self.session
+                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                    }
+                }
+                KeyCode::ArrowRight => {
+                    if let Some(change) = self.session.overlay.quick_settings.step_current(1) {
+                        self.session
+                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                    }
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::KeyZ => {
+                    if let Some(change) = self.session.overlay.quick_settings.activate_current() {
+                        self.session
+                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                    }
+                }
+                KeyCode::KeyX | KeyCode::Backspace => {
+                    self.session.overlay.quick_settings.close();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.session.overlay.backlog.open {
+            match code {
+                KeyCode::ArrowUp => self.session.overlay.backlog.scroll_lines(-1),
+                KeyCode::ArrowDown => self.session.overlay.backlog.scroll_lines(1),
+                KeyCode::PageUp => self.session.overlay.backlog.page_up(),
+                KeyCode::PageDown => self.session.overlay.backlog.page_down(),
+                KeyCode::Home => self.session.overlay.backlog.scroll_to_top(),
+                KeyCode::End => self.session.overlay.backlog.scroll_to_bottom(),
+                KeyCode::KeyX | KeyCode::Backspace => self.session.overlay.backlog.close(),
+                _ => {}
+            }
+            return;
+        }
+
+        self.session.input.latch_key_press(code);
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if !self.session.config.fullscreen {
+            self.record_current_window_rect();
+        }
+        self.session.config.fullscreen = !self.session.config.fullscreen;
+        if let Some(window) = self.window.as_ref() {
+            window.set_fullscreen(if self.session.config.fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+        self.session.save_config_best_effort();
+    }
+
+    fn handle_overlay_left_click(&mut self, event_loop: &ActiveEventLoop, x: f32, y: f32) -> bool {
+        if self.session.overlay.modal.is_some() {
+            let decision = self
+                .session
+                .overlay
+                .modal
+                .as_mut()
+                .and_then(|m| m.on_mouse_click(x, y));
+            if let Some(d) = decision {
+                if self.session.handle_modal_decision(d) {
+                    event_loop.exit();
+                }
+            }
+            return true;
+        }
+        if self.session.overlay.quick_settings.open {
+            if let QuickSettingsClick::Changed(change) =
+                self.session.overlay.quick_settings.on_mouse_click(x, y)
+            {
+                self.session
+                    .apply_quick_settings_change(change, self.renderer.as_mut());
+            }
+            return true;
+        }
+        if self.session.overlay.backlog.open {
+            if BACKLOG_CLOSE_RECT.contains(x, y) || !BACKLOG_PANEL_RECT.contains(x, y) {
+                self.session.overlay.backlog.close();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_overlay_right_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.session.overlay.modal.is_some() {
+            if self.session.handle_modal_decision(ModalDecision::Cancel) {
+                event_loop.exit();
+            }
+            return true;
+        }
+        if self.session.overlay.quick_settings.open {
+            self.session.overlay.quick_settings.close();
+            return true;
+        }
+        if self.session.overlay.backlog.open {
+            self.session.overlay.backlog.close();
+            return true;
+        }
+        false
+    }
+
+    fn wheel_notches_from_delta(&mut self, delta: MouseScrollDelta) -> i32 {
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                if y > 0.0 {
+                    y.ceil() as i32
+                } else if y < 0.0 {
+                    y.floor() as i32
+                } else {
+                    0
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                self.wheel_pixel_accum += pos.y;
+                let notches = (self.wheel_pixel_accum / 40.0).trunc() as i32;
+                if notches != 0 {
+                    self.wheel_pixel_accum -= f64::from(notches) * 40.0;
+                }
+                notches
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for DesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let primary_monitor = event_loop.primary_monitor();
+        let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
+
+        let mut attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
+        if let Some(icon) = load_titlebar_icon(scale_factor) {
+            attributes = attributes.with_window_icon(Some(icon));
+        }
+
+        if self.session.config.fullscreen {
+            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else if self.session.config.remember_window {
+            if let Some(rect) = self.session.config.window_rect.filter(|r| r.is_valid()) {
+                attributes = attributes
+                    .with_inner_size(PhysicalSize::new(rect.width, rect.height))
+                    .with_position(PhysicalPosition::new(rect.x, rect.y));
+            } else {
+                attributes =
+                    attributes.with_inner_size(window_size_for(primary_monitor.map(|m| m.size())));
+            }
+        } else {
+            attributes =
+                attributes.with_inner_size(window_size_for(primary_monitor.map(|m| m.size())));
+        }
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(win) => Arc::new(win),
+            Err(err) => {
+                eprintln!("[wolf-shell] could not create window: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        if let Some(renderer) = self.renderer.as_mut() {
+            if let Err(err) = renderer.attach_surface(Arc::clone(&window)) {
+                eprintln!("[wolf-shell] renderer surface reattach failed: {err}");
+                event_loop.exit();
+                return;
+            }
+            renderer.resize(window.inner_size());
+            self.session.on_focus_gained();
+        } else {
+            let mut renderer = match Renderer::new(Arc::clone(&window)) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("[wolf-shell] renderer init failed: {err}");
+                    event_loop.exit();
+                    return;
+                }
+            };
+            self.session.install_renderer_font(&mut renderer);
+            let viewport = Self::viewport_for_renderer(&renderer);
+            let _ = self
+                .session
+                .step_and_render(&mut renderer, false, viewport, None);
+            self.renderer = Some(renderer);
+        }
+
+        self.window = Some(window);
+        self.refresh_window_title();
+        self.next_frame = Instant::now() + LOGIC_FRAME_TIME;
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.record_current_window_rect();
+        self.session.on_focus_lost(true);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.detach_surface();
+        }
+        self.window = None;
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.record_current_window_rect();
+                self.session.shutdown_clean();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(size);
+                }
+                self.record_current_window_rect();
+            }
+            WindowEvent::Moved(_) => {
+                self.record_current_window_rect();
+            }
+            WindowEvent::Focused(false) => {
+                self.session.on_focus_lost(false);
+            }
+            WindowEvent::Focused(true) => {
+                self.session.on_focus_gained();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.had_input_since_step = true;
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                match event.state {
+                    ElementState::Pressed => {
+                        self.handle_key_press(event_loop, code, event.repeat);
+                    }
+                    ElementState::Released => {
+                        self.session.input.release_key(code);
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some(renderer) = self.renderer.as_ref() else {
+                    return;
+                };
+                let logical = renderer.window_to_game(position.x, position.y);
+                self.last_cursor = logical;
+                self.session.input.set_mouse_pos(logical);
+                let (lx, ly) = (logical[0] as f32, logical[1] as f32);
+                if let Some(modal) = self.session.overlay.modal.as_mut() {
+                    modal.on_mouse_move(lx, ly);
+                } else if self.session.overlay.quick_settings.open {
+                    self.session.overlay.quick_settings.on_mouse_move(lx, ly);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.last_cursor = [-1, -1];
+                self.session.input.set_mouse_pos([-1, -1]);
+                self.session.overlay.quick_settings.clear_hover();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.had_input_since_step = true;
+                match state {
+                    ElementState::Pressed => {
+                        if is_clean_view_mouse(button) {
+                            if !self.session.overlay.any_blocking_overlay() {
+                                self.session.toggle_clean_view();
+                            }
+                            return;
+                        }
+                        if button == MouseButton::Left
+                            && self.handle_overlay_left_click(
+                                event_loop,
+                                self.last_cursor[0] as f32,
+                                self.last_cursor[1] as f32,
+                            )
+                        {
+                            return;
+                        }
+                        if button == MouseButton::Right
+                            && self.handle_overlay_right_click(event_loop)
+                        {
+                            return;
+                        }
+                        let mask = mouse_button_mask(button);
+                        self.session.input.latch_mouse_click(mask, self.last_cursor);
+                    }
+                    ElementState::Released => {
+                        let mask = mouse_button_mask(button);
+                        self.session.input.release_mouse_button(mask);
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.had_input_since_step = true;
+                let notches = self.wheel_notches_from_delta(delta);
+                if notches == 0 {
+                    return;
+                }
+                match route_wheel(notches, self.session.wheel_context()) {
+                    WheelAction::BacklogScroll(d) => {
+                        self.session.overlay.backlog.scroll_wheel(d);
+                    }
+                    WheelAction::OpenBacklog => {
+                        self.session.open_backlog();
+                    }
+                    WheelAction::ChoiceMove(_) | WheelAction::SaveGridPage(_) => {
+                        self.session.input.accumulate_wheel(notches);
+                    }
+                    WheelAction::None => {}
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                self.had_input_since_step = true;
+                let Some(renderer) = self.renderer.as_ref() else {
+                    return;
+                };
+                let logical = renderer.window_to_game(touch.location.x, touch.location.y);
+                let pos = [logical[0] as f32, logical[1] as f32];
+                let now = Instant::now();
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.session.input.on_touch_start(touch.id, pos, now);
+                        self.touch_ripple = Some(TouchRipple {
+                            pos,
+                            started_at: now,
+                        });
+                    }
+                    TouchPhase::Moved => {
+                        self.session.input.on_touch_move(touch.id, pos, now);
+                    }
+                    TouchPhase::Ended => {
+                        match self.session.input.on_touch_end(touch.id, pos, now) {
+                            TouchGesture::SingleTap(tap)
+                                if self.session.overlay.any_blocking_overlay() =>
+                            {
+                                // Clear the game-side mouse latch so overlay clicks stay isolated.
+                                self.session.input.clear_on_focus_loss();
+                                let _ = self.handle_overlay_left_click(
+                                    event_loop,
+                                    tap[0] as f32,
+                                    tap[1] as f32,
+                                );
+                            }
+                            TouchGesture::TwoFingerCancel
+                                if self.session.overlay.any_blocking_overlay() =>
+                            {
+                                self.session.input.clear_on_focus_loss();
+                                let _ = self.handle_overlay_right_click(event_loop);
+                            }
+                            _ => {}
+                        }
+                    }
+                    TouchPhase::Cancelled => {
+                        self.session.input.on_touch_cancel(touch.id);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.present();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        self.session.input.update_touch_hold(
+            now,
+            self.session.game.choices_active(),
+            self.session.game.message_active(),
+            self.session.overlay.any_blocking_overlay(),
+        );
+
+        // Wake immediately from idle throttling if any fresh input arrived.
+        if self.last_idle_throttled && self.had_input_since_step && now < self.next_frame {
+            self.next_frame = now;
+        }
+
+        if now >= self.next_frame {
+            let idle_wake = self.last_idle_throttled && !self.had_input_since_step;
+            let ticks_to_run = if idle_wake {
+                self.next_frame = now;
+                1
+            } else {
+                let behind = now.saturating_duration_since(self.next_frame);
+                if behind > LOGIC_FRAME_TIME * MAX_CATCHUP_TICKS {
+                    self.next_frame = now;
+                    1
+                } else {
+                    let mut count = 0u32;
+                    while now >= self.next_frame && count < MAX_CATCHUP_TICKS {
+                        self.next_frame += LOGIC_FRAME_TIME;
+                        count += 1;
+                    }
+                    count.max(1)
+                }
+            };
+
+            let stride = self.render_stride();
+            for tick in 0..ticks_to_run {
+                let had_input = self.had_input_since_step && tick == 0;
+                if tick == 0 {
+                    self.had_input_since_step = false;
+                }
+
+                let ripple = self.current_ripple(now);
+                let is_last_tick = tick + 1 == ticks_to_run;
+                let cadence_hit = self.session.frame_index.is_multiple_of(stride);
+                let force_render = had_input
+                    || self.session.overlay.any_blocking_overlay()
+                    || self.session.overlay.toast.is_some()
+                    || ripple.is_some();
+                let should_render = is_last_tick && (cadence_hit || force_render);
+
+                let summary = if should_render {
+                    if let Some(mut renderer) = self.renderer.take() {
+                        let viewport = Self::viewport_for_renderer(&renderer);
+                        let summary = self.session.step_and_render(
+                            &mut renderer,
+                            had_input,
+                            viewport,
+                            ripple,
+                        );
+                        self.renderer = Some(renderer);
+                        self.fps_frames += 1;
+                        summary
+                    } else {
+                        self.session.step_logic_only(had_input)
+                    }
+                } else {
+                    self.session.step_logic_only(had_input)
+                };
+
+                self.last_idle_throttled = summary.idle_throttled;
+
+                if summary.quit_requested
+                    || self
+                        .session
+                        .opts
+                        .frames
+                        .is_some_and(|limit| self.session.frame_index >= limit)
+                {
+                    self.record_current_window_rect();
+                    self.session.shutdown_clean();
+                    event_loop.exit();
+                    return;
+                }
+            }
+
+            if self.last_idle_throttled {
+                self.next_frame = now + IDLE_THROTTLE_WAIT;
+            } else if self.next_frame <= now {
+                self.next_frame = now + LOGIC_FRAME_TIME;
+            }
+
+            let fps_elapsed = now.saturating_duration_since(self.fps_since);
+            if fps_elapsed >= Duration::from_secs(1) {
+                let secs = fps_elapsed.as_secs_f64().max(f64::EPSILON);
+                self.current_fps = (f64::from(self.fps_frames) / secs).round() as u32;
+                self.fps_frames = 0;
+                self.fps_since = now;
+                if self.session.config.show_fps_title {
+                    self.refresh_window_title();
+                }
+            }
+        }
+
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+}
+
+/// Loads a DPI-appropriate PNG icon (`godot/icon_titlebar_*.png`) when present next to
+/// the executable or current working directory.
+fn load_titlebar_icon(scale_factor: f64) -> Option<Icon> {
+    let preferred: &[&str] = if scale_factor >= 2.25 {
+        &[
+            "icon_titlebar_48.png",
+            "icon_titlebar_32.png",
+            "icon_titlebar_24.png",
+            "icon_titlebar_16.png",
+        ]
+    } else if scale_factor >= 1.5 {
+        &[
+            "icon_titlebar_32.png",
+            "icon_titlebar_48.png",
+            "icon_titlebar_24.png",
+            "icon_titlebar_16.png",
+        ]
+    } else if scale_factor >= 1.25 {
+        &[
+            "icon_titlebar_24.png",
+            "icon_titlebar_32.png",
+            "icon_titlebar_16.png",
+            "icon_titlebar_48.png",
+        ]
+    } else {
+        &[
+            "icon_titlebar_32.png",
+            "icon_titlebar_16.png",
+            "icon_titlebar_24.png",
+            "icon_titlebar_48.png",
+        ]
+    };
+
+    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.join("godot"));
+            search_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd.join("godot"));
+        search_dirs.push(cwd);
+    }
+
+    for dir in &search_dirs {
+        for filename in preferred {
+            let candidate = dir.join(filename);
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Ok(img) = image::open(&candidate) {
+                let rgba = img.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), w, h) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    None
+}

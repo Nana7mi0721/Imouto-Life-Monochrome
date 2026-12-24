@@ -36,6 +36,7 @@ mod error;
 mod overlay;
 mod renderer;
 mod scaler;
+mod sdf;
 mod sprite;
 mod text;
 
@@ -45,11 +46,12 @@ pub use overlay::{
     overlay_instances, OverlayKind, ScreenOverlay, INITIAL_OVERLAY_CAPACITY, OVERLAY_RECT,
     OVERLAY_UV,
 };
-pub use renderer::{Renderer, FRAME_FORMAT};
+pub use renderer::{EyeCareMode, Renderer, FRAME_FORMAT, MAX_ATLAS_PAGES};
 pub use scaler::{fit_scale, integer_scale, FitScaler, ScaleMode, Scaler, LOGICAL_H, LOGICAL_W};
-pub use sprite::SpriteInstance;
+pub use sdf::{clamp_scissor, SdfBatch, SdfPrimitive};
+pub use sprite::{BlendMode, PagedSprite, SpriteInstance};
 pub use text::{
-    layout_box, missing_glyphs, substitute_missing, LayoutBox, Outline, TextAlign, TextError,
-    TextItem, TextRenderer, TextStats, AUTO_BOX_THRESHOLD, LINE_HEIGHT_FACTOR, MAX_SIZE_PX,
-    MIN_SIZE_PX, REPLACEMENT_CHAR,
+    layout_box, missing_glyphs, substitute_missing, LayeredText, LayoutBox, Outline,
+    SharedFontBytes, TextAlign, TextError, TextItem, TextRenderer, TextStats, AUTO_BOX_THRESHOLD,
+    LINE_HEIGHT_FACTOR, MAX_SIZE_PX, MIN_SIZE_PX, REPLACEMENT_CHAR,
 };

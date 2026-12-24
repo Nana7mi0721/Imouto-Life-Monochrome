@@ -1,8 +1,9 @@
 # RFC：纯 Rust 引擎壳架构设计（`crates/wolf-shell`）
 
 - **存放路径**：`docs/frontend/rust_shell_rfc.md`
-- **状态**：Draft v2（待 `v0.1.5` 正式封版及真机剖析基线完成后立项）
-- **基线版本**：`v0.1.5` 预发布就绪线 `76071f5`（版本号提升 `e7cf7c8`、重打包校验 `5f7e778`、玩家手册 `76071f5`，Godot 4.7.2 + GDExtension 三端壳封版线）
+- **状态**：实施中（M0 引擎底座、M1 Windows 可玩/基准闭环与 M2a 自绘浮层框架已落地，基于 `v0.1.5` 正式发版线 `3c9af31`；`wolf-gdext` 与 `godot/` 零回归并行共存）
+- **基线版本**：`v0.1.5` 正式发版线 `3c9af31`（Godot 4.7.2 + GDExtension 三端壳出货线）
+- **阶段实测（2026-12-25）**：`crates/wolf-shell` `release-dist` 单可执行文件实测 **9,828,352 B（9.37 MiB / 9.4 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 ~78.5%）；无头 `work/Data` 实跑标题 120 帧均值 **42 µs**（`sprites=4`）、`--auto-new-game` 900 帧进入 Day 1 实景房间均值 **63 µs**（最大 5.45 ms、0 次 >16 ms `perf-spike`、`sprites=7 texts=14 atlas_pages=8`）。
 - **关联文档**：[`GODOT_MIGRATION.md`](GODOT_MIGRATION.md)、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
 
 ## 1. 背景与动机

@@ -25,6 +25,7 @@
 //! why `layout_box` derives the width when the rectangle is degenerate.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use glyphon::cosmic_text::Align;
 use glyphon::{
@@ -33,6 +34,9 @@ use glyphon::{
     Weight, Wrap,
 };
 use wgpu::{Device, MultisampleState, Queue, RenderPass, TextureFormat};
+
+/// Zero-copy shared font bytes backed by an owned buffer or memory-mapped file.
+pub type SharedFontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// U+FFFD, substituted for every character the loaded font has no glyph for.
 ///
@@ -238,6 +242,15 @@ impl TextItem {
     }
 }
 
+/// One text picture annotated with its draw-order Z coordinate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayeredText {
+    /// Draw-order Z coordinate (ascending; equal Z renders sprites before texts).
+    pub z: i32,
+    /// Text layout and style payload.
+    pub item: TextItem,
+}
+
 /// Resolved placement of one `TextItem` inside the framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutBox {
@@ -401,9 +414,25 @@ fn build_font_system_with(
     if ttf.is_empty() {
         return Err(TextError::EmptyFont);
     }
+    let primary: SharedFontBytes = Arc::new(ttf.to_vec());
+    let fallback_sources: Vec<SharedFontBytes> = fallbacks
+        .iter()
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| Arc::new(bytes.to_vec()) as SharedFontBytes)
+        .collect();
+    build_font_system_sources(&primary, &fallback_sources)
+}
+
+/// Zero-copy counterpart of [`build_font_system_with`] using `fontdb::Source::Binary`.
+fn build_font_system_sources(
+    primary: &SharedFontBytes,
+    fallbacks: &[SharedFontBytes],
+) -> Result<(FontSystem, fontdb::ID, String, Vec<fontdb::ID>), TextError> {
+    if primary.as_ref().as_ref().is_empty() {
+        return Err(TextError::EmptyFont);
+    }
     let mut db = fontdb::Database::new();
-    db.load_font_data(ttf.to_vec());
-    let primary_faces: Vec<fontdb::ID> = db.faces().map(|face| face.id).collect();
+    let primary_ids = db.load_font_source(fontdb::Source::Binary(Arc::clone(primary)));
     let (id, family) = {
         let face = db.faces().next().ok_or(TextError::FontRejected)?;
         let family = face
@@ -414,17 +443,14 @@ fn build_font_system_with(
         (face.id, family)
     };
     let mut fallback_ids: Vec<fontdb::ID> = Vec::new();
-    for bytes in fallbacks {
-        if bytes.is_empty() {
+    for source in fallbacks {
+        if source.as_ref().as_ref().is_empty() {
             continue;
         }
-        db.load_font_data(bytes.to_vec());
-        for face in db.faces() {
-            if face.id != id
-                && !primary_faces.contains(&face.id)
-                && !fallback_ids.contains(&face.id)
-            {
-                fallback_ids.push(face.id);
+        let added = db.load_font_source(fontdb::Source::Binary(Arc::clone(source)));
+        for fid in added {
+            if fid != id && !primary_ids.contains(&fid) && !fallback_ids.contains(&fid) {
+                fallback_ids.push(fid);
             }
         }
     }
@@ -536,18 +562,23 @@ pub struct TextRenderer {
     atlas: TextAtlas,
     viewport: Viewport,
     glyphs: GlyphonTextRenderer,
+    /// Reusable pool of per-layer glyph renderers sharing `self.atlas` for
+    /// Z-interleaved text passes (zero extra glyph atlas memory).
+    layer_glyphs: Vec<GlyphonTextRenderer>,
     font_system: FontSystem,
     swash: SwashCache,
-    /// Face id of the loaded font; `None` until `set_font`.
+    /// Face id of the loaded font; `None` until `set_font` / `set_font_source`.
     font_id: Option<fontdb::ID>,
     /// Extra faces explicitly offered for glyphs the primary face lacks.
     fallback_ids: Vec<fontdb::ID>,
-    /// Family name to ask cosmic-text for; empty until `set_font`.
+    /// Family name to ask cosmic-text for; empty until `set_font` / `set_font_source`.
     font_family: String,
     /// Logical canvas size the pass renders into.
     screen: [u32; 2],
-    /// Everything `prepare` produced for the current frame.
+    /// Everything `prepare` produced for the current single-layer frame.
     frame: PreparedFrame,
+    /// Per-layer shaped buffers produced by `prepare_layers`.
+    layer_frames: Vec<PreparedFrame>,
 }
 
 impl TextRenderer {
@@ -585,6 +616,7 @@ impl TextRenderer {
             atlas,
             viewport,
             glyphs,
+            layer_glyphs: Vec::new(),
             font_system,
             swash: SwashCache::new(),
             font_id: None,
@@ -592,6 +624,7 @@ impl TextRenderer {
             font_family: String::new(),
             screen,
             frame: PreparedFrame::default(),
+            layer_frames: Vec::new(),
         }
     }
 
@@ -611,13 +644,14 @@ impl TextRenderer {
         let Some(primary) = fonts.first() else {
             return Err(TextError::EmptyFont);
         };
-        let (system, id, family, fallback_ids) = build_font_system_with(primary, &fonts[1..])?;
-        self.font_system = system;
-        self.font_id = Some(id);
-        self.fallback_ids = fallback_ids;
-        self.font_family = family;
-        self.clear();
-        Ok(())
+        if primary.is_empty() {
+            return Err(TextError::EmptyFont);
+        }
+        let sources: Vec<SharedFontBytes> = fonts
+            .iter()
+            .map(|bytes| Arc::new(bytes.to_vec()) as SharedFontBytes)
+            .collect();
+        self.set_font_sources(&sources)
     }
 
     /// Add one fallback font blob to an already loaded pass.
@@ -629,20 +663,43 @@ impl TextRenderer {
         if ttf.is_empty() {
             return Err(TextError::EmptyFont);
         }
+        let source: SharedFontBytes = Arc::new(ttf.to_vec());
+        self.add_fallback_font_source(source)
+    }
+
+    /// Install a zero-copy shared font source (e.g. an mmap-backed buffer).
+    pub fn set_font_source(&mut self, source: SharedFontBytes) -> Result<(), TextError> {
+        self.set_font_sources(&[source])
+    }
+
+    /// Install a primary font source plus optional zero-copy fallback sources.
+    pub fn set_font_sources(&mut self, sources: &[SharedFontBytes]) -> Result<(), TextError> {
+        let Some(primary) = sources.first() else {
+            return Err(TextError::EmptyFont);
+        };
+        let (system, id, family, fallback_ids) = build_font_system_sources(primary, &sources[1..])?;
+        self.font_system = system;
+        self.font_id = Some(id);
+        self.fallback_ids = fallback_ids;
+        self.font_family = family;
+        self.clear();
+        Ok(())
+    }
+
+    /// Add one zero-copy fallback font source to an already loaded pass.
+    pub fn add_fallback_font_source(&mut self, source: SharedFontBytes) -> Result<(), TextError> {
+        if source.as_ref().as_ref().is_empty() {
+            return Err(TextError::EmptyFont);
+        }
         let Some(primary) = self.font_id else {
             return Err(TextError::NoFont);
         };
-        let before: Vec<fontdb::ID> = {
-            let db = self.font_system.db_mut();
-            db.faces().map(|face| face.id).collect()
-        };
-        self.font_system.db_mut().load_font_data(ttf.to_vec());
-        let after: Vec<fontdb::ID> = {
-            let db = self.font_system.db_mut();
-            db.faces().map(|face| face.id).collect()
-        };
-        for id in after {
-            if id != primary && !before.contains(&id) && !self.fallback_ids.contains(&id) {
+        let added = self
+            .font_system
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(source));
+        for id in added {
+            if id != primary && !self.fallback_ids.contains(&id) {
                 self.fallback_ids.push(id);
             }
         }
@@ -657,6 +714,9 @@ impl TextRenderer {
     /// the previous frame's glyphs on the canvas.
     pub fn clear(&mut self) {
         self.frame.clear();
+        for layer in &mut self.layer_frames {
+            layer.clear();
+        }
     }
 
     /// Whether `set_font` has succeeded at least once.
@@ -685,40 +745,6 @@ impl TextRenderer {
         );
     }
 
-    /// Shape `text` into a fresh buffer and return its index in `PreparedFrame::buffers`.
-    ///
-    /// The layout metrics, box, wrap and alignment are the caller's, so an
-    /// outline buffer is shaped exactly like the body it decorates and therefore
-    /// breaks lines identically. `colour` lands on `Attrs` for the reason given
-    /// in `prepare`.
-    #[allow(clippy::too_many_arguments)]
-    fn shape_buffer(
-        &mut self,
-        text: &str,
-        size: f32,
-        bx: &LayoutBox,
-        align: TextAlign,
-        colour: [u8; 3],
-        alpha: u8,
-        weight: u16,
-    ) -> usize {
-        let family = self.font_family.clone();
-        let mut buffer = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(size, size * LINE_HEIGHT_FACTOR),
-        );
-        buffer.set_size(Some(bx.width), Some(bx.height));
-        buffer.set_wrap(Wrap::WordOrGlyph);
-        let attrs = Attrs::new()
-            .family(Family::Name(&family))
-            .weight(Weight(weight))
-            .color(Color::rgba(colour[0], colour[1], colour[2], alpha));
-        buffer.set_text(text, &attrs, Shaping::Advanced, Some(align.to_cosmic()));
-        buffer.shape_until_scroll(&mut self.font_system, false);
-        self.frame.buffers.push(buffer);
-        self.frame.buffers.len() - 1
-    }
-
     /// Shape and upload every item, and remember them for `Self::render`.
     ///
     /// Call before opening the render pass (it only writes to the queue and the
@@ -731,168 +757,23 @@ impl TextRenderer {
         items: &[TextItem],
     ) -> Result<TextStats, TextError> {
         let font_id = self.font_id.ok_or(TextError::NoFont)?;
-        let fallback_ids = self.fallback_ids.clone();
-        let family = self.font_family.clone();
-        self.frame.clear();
+        self.clear();
 
-        for item in items {
-            let Some(bx) = layout_box(item.rect, self.screen) else {
-                continue;
-            };
-            let size = if item.size_px.is_finite() {
-                item.size_px.clamp(MIN_SIZE_PX, MAX_SIZE_PX)
-            } else {
-                MIN_SIZE_PX
-            };
-            let alpha = if item.alpha.is_finite() {
-                (item.alpha.clamp(0.0, 1.0) * 255.0).round() as u8
-            } else {
-                255
-            };
-            if alpha == 0 || item.text.is_empty() {
-                continue;
-            }
-
-            let mut buffer = Buffer::new(
-                &mut self.font_system,
-                Metrics::new(size, size * LINE_HEIGHT_FACTOR),
-            );
-            buffer.set_size(Some(bx.width), Some(bx.height));
-            // CJK has no spaces, so word wrapping alone would overflow the box;
-            // WordOrGlyph breaks inside a word only when it has to.
-            buffer.set_wrap(Wrap::WordOrGlyph);
-            // WHY the colour *and the opacity* ride on `Attrs` and not on
-            // `TextArea::default_color`: glyphon resolves a glyph's colour as
-            // `glyph.color_opt.unwrap_or(area.default_color)`, and cosmic-text
-            // copies `Attrs::color` into every `LayoutGlyph`, so a per-glyph value
-            // always wins -- alpha channel included. `Attrs` is therefore the only
-            // place a body colour can come from, and (for the same reason) the
-            // only place the picture's opacity can come from.
-            //
-            // WHY straight alpha rather than premultiplied: glyphon's pipeline is
-            // `BlendState::ALPHA_BLENDING` (SrcAlpha / OneMinusSrcAlpha) and its
-            // shader emits `vec4(color.rgb, color.a * mask)`, i.e. the fixed
-            // function multiplies by src alpha. That is exactly the contract
-            // `crate::SpriteInstance::tint` uses, so a faded glyph composites
-            // identically to a faded sprite and no premultiplication happens on
-            // either path.
-            let attrs = Attrs::new()
-                .family(Family::Name(&family))
-                .weight(Weight(item.weight))
-                .color(Color::rgba(
-                    item.colour[0],
-                    item.colour[1],
-                    item.colour[2],
-                    alpha,
-                ));
-            buffer.set_text(
-                &item.text,
-                &attrs,
-                Shaping::Advanced,
-                Some(item.align.to_cosmic()),
-            );
-            buffer.shape_until_scroll(&mut self.font_system, false);
-
-            // The text that actually ended up shaped. The outline buffer has to
-            // reuse it, otherwise the two passes would break lines differently.
-            let mut shaped: Cow<'_, str> = Cow::Borrowed(item.text.as_str());
-            let mut missing = missing_chars(&buffer, font_id, &fallback_ids);
-            if !missing.is_empty() {
-                let (rewritten, replaced) = substitute_missing(&item.text, &missing);
-                buffer.set_text(
-                    &rewritten,
-                    &attrs,
-                    Shaping::Advanced,
-                    Some(item.align.to_cosmic()),
-                );
-                buffer.shape_until_scroll(&mut self.font_system, false);
-                missing.retain(|ch| !self.frame.stats.missing.contains(ch));
-                self.frame.stats.missing.append(&mut missing);
-                self.frame.stats.substituted += replaced;
-                shaped = Cow::Owned(rewritten);
-            }
-
-            for run in buffer.layout_runs() {
-                self.frame.stats.lines += 1;
-                self.frame.stats.glyphs += run.glyphs.len();
-            }
-            self.frame.stats.items += 1;
-            self.frame.buffers.push(buffer);
-            let body = self.frame.buffers.len() - 1;
-
-            // Outline: four copies of the *same* shaped text at ring offsets,
-            // queued before the body. Reusing one buffer is what keeps this
-            // cheap: glyphon's glyph cache key is (glyph id, subpixel bins, size)
-            // and deliberately excludes colour, so the copies hit the very same
-            // atlas entries and cost one extra shaping pass, not four extra
-            // rasterisations.
-            if let Some(outline) = item.outline {
-                // The ring fades with the body: a 50% picture whose outline stayed
-                // opaque would grow a bright halo exactly where the glyphs vanish.
-                let index = self.shape_buffer(
-                    &shaped,
-                    size,
-                    &bx,
-                    item.align,
-                    outline.colour,
-                    alpha,
-                    item.weight,
-                );
-                let pad = i32::from(outline.width_px);
-                let clip = expand_clip(bx.clip, pad, self.screen);
-                let w = f32::from(outline.width_px);
-                for (dx, dy) in [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w)] {
-                    self.frame.placed.push(Placed {
-                        buffer: index,
-                        left: bx.left + dx,
-                        top: bx.top + dy,
-                        clip,
-                        alpha,
-                    });
-                }
-                self.frame.stats.outlines += 4;
-            }
-            self.frame.placed.push(Placed {
-                buffer: body,
-                left: bx.left,
-                top: bx.top,
-                clip: bx.clip,
-                alpha,
-            });
-        }
+        shape_items_into(
+            &mut self.font_system,
+            font_id,
+            &self.fallback_ids,
+            &self.font_family,
+            self.screen,
+            items,
+            &mut self.frame,
+        );
 
         if self.frame.placed.is_empty() {
             return Ok(self.frame.stats.clone());
         }
 
-        // One area per placed entry, in push order. glyphon emits its glyph quads
-        // in exactly this order and draws them all in a single call, so "the
-        // outline entries were pushed first" is precisely what puts the outline
-        // underneath the body instead of on top of it.
-        let areas: Vec<TextArea<'_>> = self
-            .frame
-            .placed
-            .iter()
-            .map(|placed| TextArea {
-                buffer: &self.frame.buffers[placed.buffer],
-                left: placed.left,
-                top: placed.top,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: placed.clip[0],
-                    top: placed.clip[1],
-                    right: placed.clip[2],
-                    bottom: placed.clip[3],
-                },
-                // Dead in practice: every glyph carries its own colour from
-                // `Attrs` (see the note in `prepare`), so glyphon never falls back
-                // to this value. It is kept alpha-matched anyway so that a future
-                // glyphon that honours it cannot silently make the text opaque.
-                default_color: Color::rgba(255, 255, 255, placed.alpha),
-                custom_glyphs: &[],
-            })
-            .collect();
-
+        let areas = build_text_areas(&self.frame);
         self.glyphs
             .prepare(
                 device,
@@ -908,6 +789,77 @@ impl TextRenderer {
         Ok(self.frame.stats.clone())
     }
 
+    /// Shape and upload multiple Z-ordered text layers sharing the single glyph atlas.
+    ///
+    /// Each slice in `layers` becomes a distinct draw call encoded via
+    /// [`Self::render_layer`] at its corresponding Z position inside the render pass.
+    pub fn prepare_layers(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        layers: &[&[TextItem]],
+    ) -> Result<TextStats, TextError> {
+        let font_id = self.font_id.ok_or(TextError::NoFont)?;
+        self.clear();
+
+        while self.layer_glyphs.len() < layers.len() {
+            self.layer_glyphs.push(GlyphonTextRenderer::new(
+                &mut self.atlas,
+                device,
+                MultisampleState::default(),
+                None,
+            ));
+        }
+        if self.layer_frames.len() < layers.len() {
+            self.layer_frames
+                .resize_with(layers.len(), PreparedFrame::default);
+        }
+
+        let mut total = TextStats::default();
+        for (idx, items) in layers.iter().enumerate() {
+            let layer_frame = &mut self.layer_frames[idx];
+            shape_items_into(
+                &mut self.font_system,
+                font_id,
+                &self.fallback_ids,
+                &self.font_family,
+                self.screen,
+                items,
+                layer_frame,
+            );
+
+            total.items += layer_frame.stats.items;
+            total.glyphs += layer_frame.stats.glyphs;
+            total.lines += layer_frame.stats.lines;
+            total.substituted += layer_frame.stats.substituted;
+            total.outlines += layer_frame.stats.outlines;
+            for &ch in &layer_frame.stats.missing {
+                if !total.missing.contains(&ch) {
+                    total.missing.push(ch);
+                }
+            }
+
+            if layer_frame.placed.is_empty() {
+                continue;
+            }
+            let areas = build_text_areas(layer_frame);
+            self.layer_glyphs[idx]
+                .prepare(
+                    device,
+                    queue,
+                    &mut self.font_system,
+                    &mut self.atlas,
+                    &self.viewport,
+                    areas,
+                    &mut self.swash,
+                )
+                .map_err(|err| TextError::Prepare(format!("{err}")))?;
+        }
+
+        self.frame.stats = total.clone();
+        Ok(total)
+    }
+
     /// Encode the prepared glyphs into an already-open render pass.
     ///
     /// Must share the pass with the sprite batch: whichever pass runs first owns
@@ -917,6 +869,26 @@ impl TextRenderer {
             return Ok(());
         }
         self.glyphs
+            .render(&self.atlas, &self.viewport, pass)
+            .map_err(|err| TextError::Render(format!("{err}")))
+    }
+
+    /// Encode one prepared layer from [`Self::prepare_layers`] into `pass`.
+    pub fn render_layer<'pass>(
+        &'pass self,
+        layer_index: usize,
+        pass: &mut RenderPass<'pass>,
+    ) -> Result<(), TextError> {
+        let Some(frame) = self.layer_frames.get(layer_index) else {
+            return Ok(());
+        };
+        if frame.placed.is_empty() {
+            return Ok(());
+        }
+        let Some(glyphs) = self.layer_glyphs.get(layer_index) else {
+            return Ok(());
+        };
+        glyphs
             .render(&self.atlas, &self.viewport, pass)
             .map_err(|err| TextError::Render(format!("{err}")))
     }
@@ -936,6 +908,170 @@ impl TextRenderer {
         let _ = &self.cache;
         self.atlas.trim();
     }
+}
+
+/// Shape `text` into a fresh buffer appended to `frame.buffers`.
+#[allow(clippy::too_many_arguments)]
+fn shape_buffer_into(
+    font_system: &mut FontSystem,
+    family: &str,
+    frame: &mut PreparedFrame,
+    text: &str,
+    size: f32,
+    bx: &LayoutBox,
+    align: TextAlign,
+    colour: [u8; 3],
+    alpha: u8,
+    weight: u16,
+) -> usize {
+    let mut buffer = Buffer::new(font_system, Metrics::new(size, size * LINE_HEIGHT_FACTOR));
+    buffer.set_size(Some(bx.width), Some(bx.height));
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    let attrs = Attrs::new()
+        .family(Family::Name(family))
+        .weight(Weight(weight))
+        .color(Color::rgba(colour[0], colour[1], colour[2], alpha));
+    buffer.set_text(text, &attrs, Shaping::Advanced, Some(align.to_cosmic()));
+    buffer.shape_until_scroll(font_system, false);
+    frame.buffers.push(buffer);
+    frame.buffers.len() - 1
+}
+
+/// Shape every item into `frame` (buffers, placements and statistics).
+fn shape_items_into(
+    font_system: &mut FontSystem,
+    font_id: fontdb::ID,
+    fallback_ids: &[fontdb::ID],
+    family: &str,
+    screen: [u32; 2],
+    items: &[TextItem],
+    frame: &mut PreparedFrame,
+) {
+    frame.clear();
+    for item in items {
+        let Some(bx) = layout_box(item.rect, screen) else {
+            continue;
+        };
+        let size = if item.size_px.is_finite() {
+            item.size_px.clamp(MIN_SIZE_PX, MAX_SIZE_PX)
+        } else {
+            MIN_SIZE_PX
+        };
+        let alpha = if item.alpha.is_finite() {
+            (item.alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else {
+            255
+        };
+        if alpha == 0 || item.text.is_empty() {
+            continue;
+        }
+
+        let mut buffer = Buffer::new(font_system, Metrics::new(size, size * LINE_HEIGHT_FACTOR));
+        buffer.set_size(Some(bx.width), Some(bx.height));
+        // CJK has no spaces, so WordOrGlyph breaks inside a word when needed.
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        // Colour and opacity both ride on `Attrs`: glyphon resolves a glyph's
+        // colour as `glyph.color_opt.unwrap_or(area.default_color)` and
+        // cosmic-text copies `Attrs::color` into every `LayoutGlyph`.
+        let attrs = Attrs::new()
+            .family(Family::Name(family))
+            .weight(Weight(item.weight))
+            .color(Color::rgba(
+                item.colour[0],
+                item.colour[1],
+                item.colour[2],
+                alpha,
+            ));
+        buffer.set_text(
+            &item.text,
+            &attrs,
+            Shaping::Advanced,
+            Some(item.align.to_cosmic()),
+        );
+        buffer.shape_until_scroll(font_system, false);
+
+        let mut shaped: Cow<'_, str> = Cow::Borrowed(item.text.as_str());
+        let mut missing = missing_chars(&buffer, font_id, fallback_ids);
+        if !missing.is_empty() {
+            let (rewritten, replaced) = substitute_missing(&item.text, &missing);
+            buffer.set_text(
+                &rewritten,
+                &attrs,
+                Shaping::Advanced,
+                Some(item.align.to_cosmic()),
+            );
+            buffer.shape_until_scroll(font_system, false);
+            missing.retain(|ch| !frame.stats.missing.contains(ch));
+            frame.stats.missing.append(&mut missing);
+            frame.stats.substituted += replaced;
+            shaped = Cow::Owned(rewritten);
+        }
+
+        for run in buffer.layout_runs() {
+            frame.stats.lines += 1;
+            frame.stats.glyphs += run.glyphs.len();
+        }
+        frame.stats.items += 1;
+        frame.buffers.push(buffer);
+        let body = frame.buffers.len() - 1;
+
+        if let Some(outline) = item.outline {
+            let index = shape_buffer_into(
+                font_system,
+                family,
+                frame,
+                &shaped,
+                size,
+                &bx,
+                item.align,
+                outline.colour,
+                alpha,
+                item.weight,
+            );
+            let pad = i32::from(outline.width_px);
+            let clip = expand_clip(bx.clip, pad, screen);
+            let w = f32::from(outline.width_px);
+            for (dx, dy) in [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w)] {
+                frame.placed.push(Placed {
+                    buffer: index,
+                    left: bx.left + dx,
+                    top: bx.top + dy,
+                    clip,
+                    alpha,
+                });
+            }
+            frame.stats.outlines += 4;
+        }
+        frame.placed.push(Placed {
+            buffer: body,
+            left: bx.left,
+            top: bx.top,
+            clip: bx.clip,
+            alpha,
+        });
+    }
+}
+
+/// Build glyphon `TextArea` descriptors in push order (outlines before body).
+fn build_text_areas(frame: &PreparedFrame) -> Vec<TextArea<'_>> {
+    frame
+        .placed
+        .iter()
+        .map(|placed| TextArea {
+            buffer: &frame.buffers[placed.buffer],
+            left: placed.left,
+            top: placed.top,
+            scale: 1.0,
+            bounds: TextBounds {
+                left: placed.clip[0],
+                top: placed.clip[1],
+                right: placed.clip[2],
+                bottom: placed.clip[3],
+            },
+            default_color: Color::rgba(255, 255, 255, placed.alpha),
+            custom_glyphs: &[],
+        })
+        .collect()
 }
 
 #[cfg(test)]

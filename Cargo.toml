@@ -10,6 +10,7 @@ members = [
     "crates/wolf-cli",
     "crates/wolf-launcher",
     "crates/wolf-gdext",
+    "crates/wolf-shell",
 ]
 
 [workspace.package]

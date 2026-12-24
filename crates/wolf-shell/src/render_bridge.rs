@@ -1,0 +1,762 @@
+//! Bridge between `wolf_game::Game` / `PagedAtlas` and `wolf_render::Renderer`.
+//!
+//! Collects each frame's scenery, picture quads, runtime choice overlay, native
+//! message layout, pause cursor, whole-screen overlays, and top-bar AP gauge,
+//! synchronizes dirty `PagedAtlas` pages to the renderer's GPU texture pool using
+//! `v0.1.5` height tiering, rescales UVs to match uploaded tier dimensions, and
+//! submits the Z-interleaved scene in one pass.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use wolf_game::atlas::{sprite_from_with, PagedSpriteQuad, TextQuad};
+use wolf_game::choice;
+use wolf_game::message::{self, Run as MessageRun};
+use wolf_game::overlay::{OverlayLayer, ScreenOverlay as GameScreenOverlay};
+use wolf_game::{Game, PagedAtlas};
+use wolf_render::{
+    BlendMode, LayeredText, PagedSprite, Renderer, ScreenOverlay, SdfBatch, SdfPrimitive,
+    SpriteInstance, TextAlign, TextItem,
+};
+
+/// Shared lazy atlas page budget matching `v0.1.5` so dense multi-layer transitions
+/// do not exhaust non-pinned pages.
+pub const ATLAS_MAX_PAGES: usize = 24;
+
+/// Fixed width of standard (non-oversized) tiered GPU atlas textures.
+pub const ATLAS_TEXTURE_WIDTH: u32 = 1024;
+
+/// Lower height tier for standard (non-oversized) GPU atlas textures.
+pub const ATLAS_TEXTURE_TIER_ROWS: u32 = 512;
+
+/// Draw order for engine-owned menu chrome (choice panel/text, native message runs,
+/// and pause cursor). Sits above every picture slot, including the `12xxx` save grid.
+pub const UI_Z: i32 = 1_000_000;
+
+/// Draw-order Z coordinate for a WOLF picture slot, matching `wolf-gdext`.
+///
+/// Picture slots `2998` (engine hand cursor) and `2999` (script pointer) ride above
+/// engine UI chrome at `UI_Z + 100`; every other slot draws in picture-number order.
+#[must_use]
+pub const fn sprite_z(picture_number: i32) -> i32 {
+    if matches!(picture_number, 2998 | 2999) {
+        UI_Z + 100
+    } else {
+        picture_number
+    }
+}
+
+/// Returns `true` for picture slots hidden during clean-view mode (`H` / hide UI):
+/// pause cursor (`-100_000`), native `101` frame/face (`19500..=19503`), and
+/// CE270 balloon window/face/nameplate/body (`36000..=36015`).
+#[must_use]
+pub const fn is_hidden_ui_slot(number: i32) -> bool {
+    matches!(
+        number,
+        message::CURSOR_SLOT | 19_500..=19_503 | 36_000..=36_015
+    )
+}
+
+/// Computes the GPU upload dimensions for an atlas page matching `v0.1.5` tiering.
+///
+/// Oversized dedicated pages upload at their exact content size (clamped to `>= 1`),
+/// while shared shelf pages snap to `1024x512` (`content_h <= 512`) or `1024x1024`
+/// (`content_h > 512`) so growing shelves update resident GPU textures in place.
+#[must_use]
+pub const fn upload_tier_size(content_size: [u32; 2], is_oversized: bool) -> [u32; 2] {
+    let [w, h] = content_size;
+    if is_oversized {
+        [if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h }]
+    } else {
+        let tier_h = if h <= ATLAS_TEXTURE_TIER_ROWS {
+            ATLAS_TEXTURE_TIER_ROWS
+        } else {
+            ATLAS_TEXTURE_WIDTH
+        };
+        [ATLAS_TEXTURE_WIDTH, tier_h]
+    }
+}
+
+/// Rescales normalised UVs from `PagedAtlas`'s backing `page_size` into the
+/// coordinate space of the uploaded GPU texture `uploaded_size`.
+///
+/// Standard `1024x1024` shelf pages uploaded at the `1024x512` tier keep UVs
+/// normalised to `1024` in `PagedAtlas`; scaling `v` by `1024 / 512 = 2.0` maps
+/// sampling back to the exact packed pixel rows in the GPU texture.
+#[must_use]
+pub fn rescale_uv(uv: [f32; 4], page_size: [u32; 2], uploaded_size: Option<[u32; 2]>) -> [f32; 4] {
+    let Some([uw, uh]) = uploaded_size else {
+        return uv;
+    };
+    if uw == 0 || uh == 0 || (uw == page_size[0] && uh == page_size[1]) {
+        return uv;
+    }
+    let sx = page_size[0] as f32 / uw as f32;
+    let sy = page_size[1] as f32 / uh as f32;
+    [uv[0] * sx, uv[1] * sy, uv[2] * sx, uv[3] * sy]
+}
+
+/// Converts a `wolf_game` whole-screen overlay into the `wolf_render` representation.
+#[must_use]
+pub const fn convert_screen_overlay(overlay: GameScreenOverlay) -> ScreenOverlay {
+    match overlay.layer {
+        OverlayLayer::Colour(rgb) => ScreenOverlay::colour(rgb, overlay.alpha),
+        OverlayLayer::FrozenFrame => ScreenOverlay::frozen(overlay.alpha),
+    }
+}
+
+/// Converts one `PagedSpriteQuad` into a `wolf_render::PagedSprite` at `z`.
+#[must_use]
+pub fn paged_sprite_from_quad(
+    entry: &PagedSpriteQuad,
+    z: i32,
+    uploaded_size: Option<[u32; 2]>,
+) -> PagedSprite {
+    let quad = entry.quad;
+    let uv = rescale_uv(quad.uv, entry.page_size, uploaded_size);
+    let instance = SpriteInstance {
+        rect: quad.rect,
+        uv,
+        tint: [quad.tint[0], quad.tint[1], quad.tint[2], quad.alpha],
+    };
+    PagedSprite {
+        page: entry.page,
+        blend: BlendMode::from_wolf(quad.blend),
+        z,
+        instance,
+    }
+}
+
+/// Converts one `wolf_game::atlas::TextQuad` into a `wolf_render::LayeredText` at `z`.
+#[must_use]
+pub fn layered_text_from_quad(text: &TextQuad, default_font_px: f32, z: i32) -> LayeredText {
+    let size_px = if text.font_px > 0.0 {
+        text.font_px
+    } else {
+        default_font_px
+    };
+    let mut item = TextItem::new(text.text.clone(), text.rect, size_px)
+        .with_alpha(text.alpha)
+        .with_align(TextAlign::Left)
+        .with_colour(text.colour)
+        .with_weight(text.weight);
+    if text.outline {
+        item = item.with_outline(2, [0, 0, 0]);
+    }
+    LayeredText { z, item }
+}
+
+/// Converts one native `101` message [`MessageRun`] into a `wolf_render::LayeredText` at [`UI_Z`].
+#[must_use]
+pub fn layered_text_from_message_run(run: &MessageRun) -> LayeredText {
+    // One em of horizontal slack keeps cosmic-text from wrapping the final glyph.
+    let mut rect = run.rect;
+    rect[2] += run.font_px;
+    let mut item = TextItem::new(run.text.clone(), rect, run.font_px)
+        .with_alpha(1.0)
+        .with_align(TextAlign::Left)
+        .with_colour(run.colour.unwrap_or(message::DEFAULT_COLOUR))
+        .with_weight(700);
+    if run.outline {
+        item = item.with_outline(2, [0, 0, 0]);
+    }
+    LayeredText { z: UI_Z, item }
+}
+
+/// Builds the logical-pass SDF batch for the top-bar action-point gauge.
+#[must_use]
+pub fn ap_gauge_batch(current: i32, maximum: i32) -> SdfBatch {
+    let max_val = maximum.max(1);
+    let cur_val = current.clamp(0, max_val);
+    let box_rect = Game::hud_action_bar_rect();
+    let grey = 100.0 / 255.0;
+    let white = [1.0, 1.0, 1.0, 1.0];
+
+    let mut primitives = Vec::with_capacity(2);
+    // 1 px white frame enclosing the #646464 depleted track.
+    primitives.push(
+        SdfPrimitive::rounded_rect(box_rect, 0.0, [grey, grey, grey, 1.0], 1.0, white)
+            .with_feather(0.0),
+    );
+    let ratio = cur_val as f32 / max_val as f32;
+    let inner_w = (box_rect[2] - 2.0).max(0.0) * ratio;
+    let inner_h = (box_rect[3] - 2.0).max(0.0);
+    if inner_w > 0.0 && inner_h > 0.0 {
+        primitives.push(
+            SdfPrimitive::rounded_rect(
+                [box_rect[0] + 1.0, box_rect[1] + 1.0, inner_w, inner_h],
+                0.0,
+                white,
+                0.0,
+                [0.0; 4],
+            )
+            .with_feather(0.0),
+        );
+    }
+    SdfBatch::new(primitives)
+}
+
+/// Drains atlas pack warnings into `diagnostics` and logs rate-limited notices.
+///
+/// Emits a stderr notice on the first occurrence (`seen == 1`) and every 60th
+/// occurrence thereafter (`seen.is_multiple_of(60)`), returning the drained messages.
+pub fn drain_atlas_warnings_into(
+    atlas: &mut PagedAtlas,
+    diagnostics: &mut BTreeMap<String, u64>,
+) -> Vec<String> {
+    let warnings = atlas.take_warnings();
+    for warning in &warnings {
+        let count = diagnostics.entry(warning.clone()).or_insert(0);
+        *count += 1;
+        let seen = *count;
+        if seen == 1 || seen.is_multiple_of(60) {
+            #[cfg(not(test))]
+            eprintln!("[wolf-shell] {warning} (x{seen})");
+            #[cfg(test)]
+            let _ = (warning, seen);
+        }
+    }
+    warnings
+}
+
+/// Per-frame timing and upload statistics produced by [`RenderBridge::prepare_frame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramePerfSample {
+    /// Time spent synchronizing dirty atlas pages to the GPU, in microseconds.
+    pub atlas_sync_us: u64,
+    /// Number of atlas pages uploaded via `Renderer::set_atlas_page` this frame.
+    pub uploaded_pages: u32,
+    /// Number of pages whose GPU texture was freshly allocated or resized.
+    pub page_rebuilds: u32,
+    /// Total `PagedSprite` instances submitted to the renderer.
+    pub sprite_count: usize,
+    /// Total `LayeredText` items submitted to the renderer.
+    pub text_count: usize,
+}
+
+/// Persistent per-session bridge owning the multi-page CPU atlas and frame scratch buffers.
+pub struct RenderBridge {
+    atlas: PagedAtlas,
+    last_scene_epoch: u64,
+    last_atlas_revision: u64,
+    uploaded_revisions: Vec<u64>,
+    uploaded_sizes: Vec<[u32; 2]>,
+    scratch_pixels: Vec<u8>,
+    scratch_pic_quads: Vec<PagedSpriteQuad>,
+    scratch_raw_sprites: Vec<(PagedSpriteQuad, i32)>,
+    scratch_sprites: Vec<PagedSprite>,
+    scratch_texts: Vec<LayeredText>,
+    scratch_overlays: Vec<ScreenOverlay>,
+    warning_counts: BTreeMap<String, u64>,
+}
+
+impl Default for RenderBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderBridge {
+    /// Creates a new bridge with a `PagedAtlas` configured for [`ATLAS_MAX_PAGES`].
+    #[must_use]
+    pub fn new() -> Self {
+        let mut atlas = PagedAtlas::new();
+        atlas.set_max_pages(ATLAS_MAX_PAGES);
+        Self {
+            atlas,
+            last_scene_epoch: 0,
+            last_atlas_revision: 0,
+            uploaded_revisions: Vec::new(),
+            uploaded_sizes: Vec::new(),
+            scratch_pixels: Vec::new(),
+            scratch_pic_quads: Vec::new(),
+            scratch_raw_sprites: Vec::new(),
+            scratch_sprites: Vec::new(),
+            scratch_texts: Vec::new(),
+            scratch_overlays: Vec::new(),
+            warning_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Borrows the managed multi-page atlas.
+    #[must_use]
+    pub fn atlas(&self) -> &PagedAtlas {
+        &self.atlas
+    }
+
+    /// Mutably borrows the managed multi-page atlas.
+    pub fn atlas_mut(&mut self) -> &mut PagedAtlas {
+        &mut self.atlas
+    }
+
+    /// Updates the maximum resident page count of the underlying [`PagedAtlas`].
+    pub fn set_atlas_max_pages(&mut self, max_pages: usize) {
+        self.atlas.set_max_pages(max_pages);
+    }
+
+    /// Session-cumulative atlas warning counts observed by this bridge.
+    #[must_use]
+    pub fn warning_counts(&self) -> &BTreeMap<String, u64> {
+        &self.warning_counts
+    }
+
+    /// Recovers from a GPU `DeviceLost` event by dropping all CPU and GPU atlas
+    /// pages while advancing revisions so the next frame repacks and re-uploads cleanly.
+    pub fn on_device_lost(&mut self, renderer: &mut Renderer) {
+        self.atlas.clear_preserving_revision();
+        self.uploaded_revisions.clear();
+        self.uploaded_sizes.clear();
+        self.last_atlas_revision = 0;
+        renderer.clear_atlas_pages();
+    }
+
+    /// Builds and submits one logical `1024x576` frame to `renderer`.
+    ///
+    /// When `clean_view` is `true`, hides text quads, choice overlays, native/balloon
+    /// message frames, pause cursor, and the AP gauge while keeping scene artwork visible.
+    pub fn prepare_frame(
+        &mut self,
+        game: &mut Game,
+        renderer: &mut Renderer,
+        clean_view: bool,
+    ) -> FramePerfSample {
+        // 1. Device-lost recovery before any atlas or freeze GPU work.
+        if renderer.take_device_lost() {
+            self.on_device_lost(renderer);
+        }
+
+        // 2. Atlas frame clock + scene-change non-pinned page reclamation.
+        self.atlas.begin_frame();
+        let scene_epoch = game.scene_epoch();
+        if scene_epoch != self.last_scene_epoch {
+            self.last_scene_epoch = scene_epoch;
+            self.atlas.reclaim_non_pinned_pages();
+        }
+
+        // 3. Snapshot the previously presented logical frame before overwriting it.
+        if game.take_freeze_request() {
+            renderer.freeze();
+        }
+
+        // 4. Collect scenery and picture quads into raw scratch list.
+        self.scratch_raw_sprites.clear();
+        if let Some(scenery) = game.scenery_quad_paged(&mut self.atlas) {
+            let z = sprite_z(scenery.quad.number);
+            self.scratch_raw_sprites.push((scenery, z));
+        }
+
+        self.scratch_pic_quads.clear();
+        game.picture_quads_paged_into(&mut self.atlas, &mut self.scratch_pic_quads);
+        for entry in self.scratch_pic_quads.drain(..) {
+            if clean_view && is_hidden_ui_slot(entry.quad.number) {
+                continue;
+            }
+            let z = sprite_z(entry.quad.number);
+            self.scratch_raw_sprites.push((entry, z));
+        }
+
+        // 5. Collect engine UI chrome (choice panel/text, native message layout, pause cursor).
+        let mut choice_texts: Vec<TextQuad> = Vec::new();
+        let mut message_layout = None;
+        if !clean_view {
+            let choice_data = game.choices.as_ref().map(|_| {
+                (
+                    game.choice_cursor(),
+                    game.choice_anchor(),
+                    game.font_px(),
+                    game.choice_touch_layout(),
+                    game.choice_bottom_limit_y(),
+                )
+            });
+            if let Some((cursor, (x, y), font_px, touch, bottom_limit_y)) = choice_data {
+                let choices = game.choices.as_ref().expect("choice_data implies choices");
+                if let Some((panel, rows)) = choice::overlay_at_sized_touch_paged(
+                    &mut self.atlas,
+                    &mut game.assets,
+                    &choices.options,
+                    cursor,
+                    x,
+                    y,
+                    font_px,
+                    touch,
+                    bottom_limit_y,
+                ) {
+                    for entry in panel {
+                        self.scratch_raw_sprites.push((entry, UI_Z));
+                    }
+                    choice_texts = rows;
+                }
+            }
+
+            message_layout = game.rendered_message_layout();
+            let cursor_data = message_layout.as_ref().and_then(|layout| {
+                layout
+                    .cursor
+                    .map(|at| (at, game.messages.last().map_or(0, |msg| msg.frames)))
+            });
+            if let Some((at, frames)) = cursor_data {
+                let frame = message::cursor_frame(frames);
+                let src = [
+                    0,
+                    frame * message::CURSOR_FRAME_H,
+                    message::CURSOR_FRAME_W,
+                    message::CURSOR_FRAME_H,
+                ];
+                let dst = [
+                    at[0],
+                    at[1],
+                    message::CURSOR_FRAME_W as f32,
+                    message::CURSOR_FRAME_H as f32,
+                ];
+                if let Some(entry) = sprite_from_with(
+                    &mut self.atlas,
+                    &mut game.assets,
+                    message::CURSOR_FILE,
+                    message::CURSOR_SLOT,
+                    src,
+                    dst,
+                    1.0,
+                ) {
+                    self.scratch_raw_sprites.push((entry, UI_Z));
+                }
+            }
+        }
+
+        // 6. Sync dirty atlas pages BEFORE converting sprite UVs so every page's
+        //    uploaded tier dimensions are finalized in `self.uploaded_sizes`.
+        let sync_started = Instant::now();
+        let (uploaded_pages, page_rebuilds) = self.sync_atlas_pages(renderer);
+        let atlas_sync_us = sync_started.elapsed().as_micros() as u64;
+
+        // 7. Convert raw quads into `PagedSprite` with tier-adjusted UVs.
+        self.scratch_sprites.clear();
+        for &(entry, z) in &self.scratch_raw_sprites {
+            let uploaded_size = self.uploaded_sizes.get(entry.page as usize).copied();
+            self.scratch_sprites
+                .push(paged_sprite_from_quad(&entry, z, uploaded_size));
+        }
+
+        // 8. Collect text quads, choice rows, and native message runs into `LayeredText`.
+        self.scratch_texts.clear();
+        if !clean_view {
+            let default_font_px = game.font_px();
+            for text in game.text_quads() {
+                self.scratch_texts.push(layered_text_from_quad(
+                    &text,
+                    default_font_px,
+                    text.number,
+                ));
+            }
+            for text in &choice_texts {
+                self.scratch_texts
+                    .push(layered_text_from_quad(text, default_font_px, UI_Z));
+            }
+            if let Some(layout) = &message_layout {
+                for run in &layout.runs {
+                    self.scratch_texts.push(layered_text_from_message_run(run));
+                }
+            }
+        }
+
+        // 9. Drain atlas warnings into game diagnostics and bridge history.
+        let drained = drain_atlas_warnings_into(&mut self.atlas, &mut game.diagnostics);
+        for warning in drained {
+            *self.warning_counts.entry(warning).or_insert(0) += 1;
+        }
+
+        // 10. Submit paged scene, whole-screen overlays, and top-bar AP gauge.
+        renderer.draw_paged_scene(&self.scratch_sprites, &self.scratch_texts);
+
+        self.scratch_overlays.clear();
+        for overlay in game.screen_overlays() {
+            self.scratch_overlays.push(convert_screen_overlay(overlay));
+        }
+        renderer.set_overlays(&self.scratch_overlays);
+
+        if !clean_view && !game.save_grid_open() && !game.in_submenu() {
+            if let Some((current, maximum)) = game.hud_action_points() {
+                renderer.set_logical_sdf(&[ap_gauge_batch(current, maximum)]);
+            } else {
+                renderer.clear_logical_sdf();
+            }
+        } else {
+            renderer.clear_logical_sdf();
+        }
+
+        FramePerfSample {
+            atlas_sync_us,
+            uploaded_pages,
+            page_rebuilds,
+            sprite_count: self.scratch_sprites.len(),
+            text_count: self.scratch_texts.len(),
+        }
+    }
+
+    fn sync_atlas_pages(&mut self, renderer: &mut Renderer) -> (u32, u32) {
+        let total_rev = self.atlas.total_revision();
+        if total_rev == self.last_atlas_revision {
+            return (0, 0);
+        }
+
+        let page_count = self.atlas.page_count();
+        if page_count == 0 {
+            if !self.uploaded_revisions.is_empty() {
+                renderer.clear_atlas_pages();
+                self.uploaded_revisions.clear();
+                self.uploaded_sizes.clear();
+            }
+            self.last_atlas_revision = total_rev;
+            return (0, 0);
+        }
+
+        if self.uploaded_revisions.len() != page_count {
+            self.uploaded_revisions.resize(page_count, 0);
+            self.uploaded_sizes.resize(page_count, [0, 0]);
+        }
+
+        let mut uploaded_pages = 0u32;
+        let mut page_rebuilds = 0u32;
+        let mut had_error = false;
+
+        for page in 0..page_count {
+            let rev = self.atlas.page_revision(page);
+            if rev == 0 || rev == self.uploaded_revisions[page] {
+                continue;
+            }
+            let content_size = self.atlas.page_content_size(page);
+            if content_size[0] == 0 || content_size[1] == 0 {
+                self.uploaded_revisions[page] = rev;
+                continue;
+            }
+            if !self.atlas.page_has_pixels(page) {
+                continue;
+            }
+
+            let target = upload_tier_size(content_size, self.atlas.page_is_oversized(page));
+            let Some(bytes) = (target[0] as usize)
+                .checked_mul(target[1] as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                had_error = true;
+                continue;
+            };
+            if self.scratch_pixels.len() < bytes {
+                self.scratch_pixels.resize(bytes, 0);
+            }
+            if !self
+                .atlas
+                .copy_page_content_pixels(page, target, &mut self.scratch_pixels[..bytes])
+            {
+                had_error = true;
+                continue;
+            }
+
+            match renderer.set_atlas_page(page, &self.scratch_pixels[..bytes], target[0], target[1])
+            {
+                Ok(()) => {
+                    if self.uploaded_sizes[page] != target {
+                        page_rebuilds += 1;
+                    }
+                    self.uploaded_revisions[page] = rev;
+                    self.uploaded_sizes[page] = target;
+                    uploaded_pages += 1;
+                    let _ = self.atlas.ack_page_uploaded(page, rev);
+                }
+                Err(err) => {
+                    eprintln!("[wolf-shell] atlas page {page} upload failed: {err}");
+                    had_error = true;
+                }
+            }
+        }
+
+        if !had_error {
+            self.last_atlas_revision = total_rev;
+        }
+        (uploaded_pages, page_rebuilds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use wolf_game::assets::ImageData;
+    use wolf_game::atlas::{PagedSpriteQuad, SpriteQuad, TextQuad};
+    use wolf_game::message::{self, Run as MessageRun};
+    use wolf_game::overlay::{OverlayLayer, ScreenOverlay as GameScreenOverlay};
+    use wolf_game::PagedAtlas;
+    use wolf_render::{BlendMode, Outline, OverlayKind, TextAlign};
+
+    use super::{
+        ap_gauge_batch, convert_screen_overlay, drain_atlas_warnings_into, is_hidden_ui_slot,
+        layered_text_from_message_run, layered_text_from_quad, paged_sprite_from_quad, rescale_uv,
+        sprite_z, upload_tier_size, ATLAS_MAX_PAGES, UI_Z,
+    };
+
+    #[test]
+    fn sprite_z_elevates_pointer_slots_above_ui_chrome() {
+        assert_eq!(sprite_z(-20_000), -20_000);
+        assert_eq!(sprite_z(0), 0);
+        assert_eq!(sprite_z(12_000), 12_000);
+        assert_eq!(sprite_z(2997), 2997);
+        assert_eq!(sprite_z(2998), UI_Z + 100);
+        assert_eq!(sprite_z(2999), UI_Z + 100);
+        assert_eq!(sprite_z(3000), 3000);
+    }
+
+    #[test]
+    fn hidden_ui_slots_match_clean_view_contract() {
+        assert!(is_hidden_ui_slot(message::CURSOR_SLOT));
+        assert!(is_hidden_ui_slot(19_500));
+        assert!(is_hidden_ui_slot(19_503));
+        assert!(!is_hidden_ui_slot(19_499));
+        assert!(!is_hidden_ui_slot(19_504));
+        assert!(is_hidden_ui_slot(36_000));
+        assert!(is_hidden_ui_slot(36_015));
+        assert!(!is_hidden_ui_slot(35_999));
+        assert!(!is_hidden_ui_slot(36_016));
+        assert!(!is_hidden_ui_slot(900));
+    }
+
+    #[test]
+    fn convert_screen_overlay_maps_colour_and_frozen_variants() {
+        let flash = convert_screen_overlay(GameScreenOverlay {
+            layer: OverlayLayer::Colour([12, 34, 56]),
+            alpha: 0.75,
+        });
+        assert_eq!(flash.kind, OverlayKind::Colour);
+        assert_eq!(flash.colour, [12, 34, 56]);
+        assert_eq!(flash.alpha, 0.75);
+
+        let frozen = convert_screen_overlay(GameScreenOverlay {
+            layer: OverlayLayer::FrozenFrame,
+            alpha: 0.4,
+        });
+        assert_eq!(frozen.kind, OverlayKind::Frozen);
+        assert_eq!(frozen.colour, [255, 255, 255]);
+        assert_eq!(frozen.alpha, 0.4);
+    }
+
+    #[test]
+    fn upload_tier_size_matches_v015_tiering() {
+        // Oversized dedicated pages upload at exact content size (clamped >= 1).
+        assert_eq!(upload_tier_size([1024, 576], true), [1024, 576]);
+        assert_eq!(upload_tier_size([2048, 1152], true), [2048, 1152]);
+        assert_eq!(upload_tier_size([0, 0], true), [1, 1]);
+
+        // Regular shelf pages snap to 1024x512 (<= 512 rows) or 1024x1024 (> 512 rows).
+        assert_eq!(upload_tier_size([256, 256], false), [1024, 512]);
+        assert_eq!(upload_tier_size([1024, 512], false), [1024, 512]);
+        assert_eq!(upload_tier_size([1024, 513], false), [1024, 1024]);
+        assert_eq!(upload_tier_size([1024, 768], false), [1024, 1024]);
+        assert_eq!(upload_tier_size([1024, 1024], false), [1024, 1024]);
+    }
+
+    #[test]
+    fn rescale_uv_compensates_for_half_height_tier_upload() {
+        // A sprite at y=64..192 on a 1024x1024 page has v=0.0625..0.1875.
+        // Uploaded as 1024x512, those same pixel rows lie at v=0.125..0.375.
+        let uv = [0.0, 64.0 / 1024.0, 0.5, 192.0 / 1024.0];
+        let scaled = rescale_uv(uv, [1024, 1024], Some([1024, 512]));
+        assert_eq!(scaled, [0.0, 64.0 / 512.0, 0.5, 192.0 / 512.0]);
+
+        // Matching dimensions (full tier or oversized) leave UVs untouched.
+        assert_eq!(rescale_uv(uv, [1024, 576], Some([1024, 576])), uv);
+        assert_eq!(rescale_uv(uv, [1024, 1024], None), uv);
+    }
+
+    #[test]
+    fn paged_sprite_and_text_conversions_preserve_style_and_blend() {
+        let entry = PagedSpriteQuad {
+            page: 2,
+            page_size: [1024, 1024],
+            quad: SpriteQuad {
+                number: 100,
+                rect: [10.0, 20.0, 300.0, 400.0],
+                uv: [0.0, 0.0, 0.25, 0.25],
+                alpha: 0.5,
+                tint: [0.8, 0.6, 0.4],
+                blend: 1,
+            },
+        };
+        let sprite = paged_sprite_from_quad(&entry, sprite_z(100), Some([1024, 512]));
+        assert_eq!(sprite.page, 2);
+        assert_eq!(sprite.blend, BlendMode::Add);
+        assert_eq!(sprite.z, 100);
+        assert_eq!(sprite.instance.rect, [10.0, 20.0, 300.0, 400.0]);
+        assert_eq!(sprite.instance.uv, [0.0, 0.0, 0.25, 0.5]);
+        assert_eq!(sprite.instance.tint, [0.8, 0.6, 0.4, 0.5]);
+
+        let tq = TextQuad {
+            number: 230,
+            text: "Test".to_owned(),
+            rect: [482.0, 12.0, 120.0, 20.0],
+            alpha: 0.9,
+            font_px: 0.0,
+            colour: [200, 210, 220],
+            outline: true,
+            weight: 400,
+        };
+        let layered = layered_text_from_quad(&tq, 20.0, 230);
+        assert_eq!(layered.z, 230);
+        assert_eq!(layered.item.size_px, 20.0);
+        assert_eq!(layered.item.alpha, 0.9);
+        assert_eq!(layered.item.align, TextAlign::Left);
+        assert_eq!(layered.item.colour, [200, 210, 220]);
+        assert_eq!(layered.item.weight, 400);
+        assert_eq!(
+            layered.item.outline,
+            Some(Outline {
+                width_px: 2,
+                colour: [0, 0, 0],
+            })
+        );
+
+        let run = MessageRun {
+            text: "Hello".to_owned(),
+            rect: [64.0, 410.0, 200.0, 23.0],
+            font_px: 20.0,
+            colour: None,
+            outline: true,
+        };
+        let msg = layered_text_from_message_run(&run);
+        assert_eq!(msg.z, UI_Z);
+        assert_eq!(msg.item.rect, [64.0, 410.0, 220.0, 23.0]);
+        assert_eq!(msg.item.colour, message::DEFAULT_COLOUR);
+        assert_eq!(msg.item.weight, 700);
+        assert!(msg.item.outline.is_some());
+    }
+
+    #[test]
+    fn drain_atlas_warnings_into_accumulates_counts_and_clears_atlas_misses() {
+        let mut atlas = PagedAtlas::new();
+        atlas.set_max_pages(ATLAS_MAX_PAGES);
+        let empty = ImageData {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        assert!(atlas.add("bad_empty", &empty).is_none());
+
+        let mut diagnostics = BTreeMap::new();
+        let first = drain_atlas_warnings_into(&mut atlas, &mut diagnostics);
+        assert_eq!(first, vec!["atlas empty: bad_empty".to_owned()]);
+        assert_eq!(diagnostics.get("atlas empty: bad_empty"), Some(&1));
+        assert!(atlas.misses().is_empty());
+
+        // Trigger the same miss again after draining; count increments to 2.
+        assert!(atlas.add("bad_empty", &empty).is_none());
+        let second = drain_atlas_warnings_into(&mut atlas, &mut diagnostics);
+        assert_eq!(second.len(), 1);
+        assert_eq!(diagnostics.get("atlas empty: bad_empty"), Some(&2));
+    }
+
+    #[test]
+    fn ap_gauge_batch_omits_fill_when_empty_and_draws_fill_when_positive() {
+        let empty = ap_gauge_batch(0, 60);
+        assert_eq!(empty.primitives.len(), 1);
+        let half = ap_gauge_batch(30, 60);
+        assert_eq!(half.primitives.len(), 2);
+        assert!(half.primitives[1].rect[2] > 80.0 && half.primitives[1].rect[2] < 83.0);
+    }
+}

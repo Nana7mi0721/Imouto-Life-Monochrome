@@ -1,0 +1,905 @@
+//! Shared runtime session core (`ShellSession`) driving both headless bench/capture
+//! runs and the interactive desktop `winit` event loop.
+//!
+//! Owns the WOLF `Game`, `RenderBridge`, `AudioBridge`, `InputRouter`, `OverlayState`,
+//! `FrontendConfig`, `CrashFlightRecorder`, and zero-copy primary font source.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use winit::keyboard::KeyCode;
+use wolf_game::Game;
+use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
+
+use crate::audio_bridge::AudioBridge;
+use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
+use crate::config::{discover_legacy_godot_config, FrontendConfig, CONFIG_FILENAME};
+use crate::flight_recorder::CrashFlightRecorder;
+use crate::font_loader;
+use crate::input::{route_escape, EscapeAction, InputRouter, WheelContext};
+use crate::render_bridge::{FramePerfSample, RenderBridge};
+use crate::ui_render::{self, ViewportTransform};
+use crate::ui_state::{
+    ModalDecision, ModalKind, ModalState, OverlayState, QuickSettingsChange, QuickSettingsState,
+    BG_RESUME_FILENAME,
+};
+
+/// Consecutive idle frames required before static-scene idle throttling engages (3 s at 60 Hz).
+pub const IDLE_THROTTLE_AFTER_FRAMES: u64 = 180;
+
+/// Microsecond budget above which `--log-perf` emits a `perf-spike:` diagnostic line.
+const PERF_SPIKE_THRESHOLD_US: u64 = 16_000;
+
+/// Per-frame timing, upload, and control summary returned by [`ShellSession::step_and_render`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepSummary {
+    /// 1-based logic frame index completed by this step.
+    pub frame_index: u64,
+    /// Time spent inside `Game::frame()` in microseconds.
+    pub frame_us: u64,
+    /// Time spent synchronizing dirty atlas pages to the GPU in microseconds.
+    pub atlas_sync_us: u64,
+    /// Time spent inside `Renderer::present()` in microseconds.
+    pub present_us: u64,
+    /// Number of atlas pages uploaded during this frame.
+    pub uploaded_pages: u32,
+    /// Number of atlas GPU textures freshly allocated or resized during this frame.
+    pub page_rebuilds: u32,
+    /// Number of sprite instances submitted to the renderer.
+    pub sprite_count: usize,
+    /// Number of logical text items submitted to the renderer.
+    pub text_count: usize,
+    /// True when WOLF opcode 175 (`EndGame`) requested process exit.
+    pub quit_requested: bool,
+    /// True when static-scene idle throttling is currently engaged.
+    pub idle_throttled: bool,
+}
+
+/// Summary produced by [`ShellSession::run_headless`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeadlessReport {
+    /// Total logic frames executed.
+    pub frames_run: u64,
+    /// Sprite count submitted on the final frame.
+    pub last_sprites: usize,
+    /// Logical text count submitted on the final frame.
+    pub last_texts: usize,
+    /// Resident GPU atlas page count after the final frame.
+    pub atlas_pages: usize,
+    /// Mean `Game::frame()` duration across executed frames, in microseconds.
+    pub avg_frame_us: u64,
+    /// Peak `Game::frame()` duration across executed frames, in microseconds.
+    pub max_frame_us: u64,
+    /// Written PNG screenshot path when `--capture` was supplied.
+    pub captured_path: Option<PathBuf>,
+}
+
+/// Converts a shell [`EyeCarePreset`] into `wolf_render::EyeCareMode`.
+#[must_use]
+pub const fn eye_care_mode_for(preset: EyeCarePreset) -> EyeCareMode {
+    match preset {
+        EyeCarePreset::Off => EyeCareMode::Off,
+        EyeCarePreset::WarmPaper => EyeCareMode::WarmPaper,
+        EyeCarePreset::Night => EyeCareMode::Night,
+    }
+}
+
+/// Resolves the unpacked game data root (`--data-root` > `WOLF_DATA_ROOT` > `./Data` > `./work/Data`).
+#[must_use]
+pub fn resolve_data_root(opts: &LaunchOptions) -> PathBuf {
+    if let Some(path) = opts.data_root.as_ref() {
+        return path.clone();
+    }
+    if let Some(env_val) = std::env::var_os("WOLF_DATA_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_val);
+    }
+    let direct = PathBuf::from("Data");
+    if direct.is_dir() {
+        return direct;
+    }
+    let work = PathBuf::from("work").join("Data");
+    if work.is_dir() {
+        return work;
+    }
+    direct
+}
+
+/// Resolves the frontend configuration and flight-recorder directory.
+#[must_use]
+pub fn resolve_config_dir(opts: &LaunchOptions, save_dir: &Path) -> PathBuf {
+    if let Some(path) = opts.config_dir.as_ref() {
+        return path.clone();
+    }
+    platform_config_dir().unwrap_or_else(|| save_dir.to_path_buf())
+}
+
+fn platform_config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+        return Some(PathBuf::from(appdata).join("ImoutoLifeMonochrome"));
+    }
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("ImoutoLifeMonochrome"),
+        );
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("ImoutoLifeMonochrome"));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("ImoutoLifeMonochrome"),
+    )
+}
+
+/// Complete host runtime session shared by windowed and headless drivers.
+pub struct ShellSession {
+    /// Parsed command-line launch options.
+    pub opts: LaunchOptions,
+    /// Resolved unpacked game data root.
+    pub data_root: PathBuf,
+    /// Resolved writable save directory.
+    pub save_dir: PathBuf,
+    /// Resolved frontend config and flight-recorder directory.
+    pub config_dir: PathBuf,
+    /// Loaded and CLI-overridden frontend preferences.
+    pub config: FrontendConfig,
+    /// Effective idle-throttle setting after CLI / env / config / platform resolution.
+    pub idle_throttle_effective: bool,
+    /// Ring-buffered sanitized crash flight recorder.
+    pub flight: CrashFlightRecorder,
+    /// Core WOLF RPG runtime.
+    pub game: Game,
+    /// Multi-page atlas and render submission bridge.
+    pub render_bridge: RenderBridge,
+    /// Audio mixer and `media.pak` bridge.
+    pub audio_bridge: AudioBridge,
+    /// Keyboard, mouse, wheel, and touch gesture router.
+    pub input: InputRouter,
+    /// Pure shell overlay UI state (quick settings, backlog, modal, toast, clean view).
+    pub overlay: OverlayState,
+    /// Zero-copy primary font bytes shared with `wolf-render`.
+    pub font_source: Option<SharedFontBytes>,
+    /// Total 60 Hz logic frames completed so far.
+    pub frame_index: u64,
+    /// Consecutive static frames eligible for idle throttling.
+    pub idle_frames: u64,
+    /// Whether `--auto-new-game` has already locked in the title new-game selection.
+    pub auto_new_game_done: bool,
+    headless: bool,
+    last_auto_saved_banner: bool,
+    shutdown_done: bool,
+}
+
+impl ShellSession {
+    /// Opens a new runtime session for either interactive (`headless = false`) or
+    /// offscreen bench/capture (`headless = true`) execution.
+    pub fn open(opts: &LaunchOptions, headless: bool) -> Result<Self, String> {
+        let data_root = resolve_data_root(opts);
+        if !data_root.is_dir() {
+            return Err(format!(
+                "game data root does not exist or is not a directory: {}",
+                data_root.display()
+            ));
+        }
+
+        let save_dir = opts
+            .save_dir
+            .clone()
+            .unwrap_or_else(|| data_root.join("Save"));
+        let config_dir = resolve_config_dir(opts, &save_dir);
+
+        let cfg_path = config_dir.join(CONFIG_FILENAME);
+        let mut config = if cfg_path.is_file() {
+            FrontendConfig::load_or_default(&cfg_path)
+        } else if opts.config_dir.is_none() {
+            match discover_legacy_godot_config()
+                .and_then(|legacy| FrontendConfig::load(&legacy).ok())
+            {
+                Some(mut migrated) => {
+                    migrated.migrated_from_godot = true;
+                    if !headless {
+                        let _ = migrated.save_atomic(&cfg_path);
+                    }
+                    migrated
+                }
+                None => FrontendConfig::default(),
+            }
+        } else {
+            FrontendConfig::default()
+        };
+
+        if let Some(scale) = opts.scale {
+            config.scale_mode = scale;
+        }
+        if let Some(eye_care) = opts.eye_care {
+            config.eye_care = eye_care;
+        }
+        if let Some(fps_tier) = opts.fps_tier {
+            config.fps_tier = fps_tier;
+        }
+        if opts.fullscreen {
+            config.fullscreen = true;
+        }
+
+        let env_throttle = std::env::var("WOLF_IDLE_THROTTLE").ok();
+        let idle_throttle_effective = cli::resolve_idle_throttle(
+            opts.idle_throttle,
+            env_throttle.as_deref(),
+            config.idle_throttle,
+            opts.touch_mode,
+        );
+
+        let mut flight = CrashFlightRecorder::begin_session(&config_dir).map_err(|err| {
+            format!(
+                "cannot initialize flight recorder in {}: {err}",
+                config_dir.display()
+            )
+        })?;
+        flight.record(&format!(
+            "open entry={} headless={} touch={}",
+            opts.entry.as_str(),
+            headless,
+            opts.touch_mode
+        ));
+
+        let mut game =
+            Game::with_overlays_and_save_dir_and_media(&data_root, Vec::new(), &save_dir, None)
+                .map_err(|err| {
+                    format!("cannot load game data from {}: {err}", data_root.display())
+                })?;
+
+        if let Some(mb) = opts.asset_cache_mb {
+            game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
+        }
+        if opts.touch_mode {
+            game.set_touch_mode(true);
+        }
+
+        // Only live interactive sessions enable daily auto-save and fresh RNG entropy so
+        // headless captures and automated runs stay deterministic and never mutate saves.
+        let interactive_play = !headless && opts.capture.is_none() && !opts.auto_new_game;
+        if interactive_play {
+            game.set_auto_save_slot(config.auto_save_slot);
+            game.set_live_rng(true);
+        } else {
+            game.set_auto_save_slot(None);
+        }
+        game.apply_settings();
+
+        if opts.auto_new_game {
+            game.auto_advance = true;
+            game.auto_choice = true;
+            game.auto_choice_delay = 0;
+        }
+
+        let font_source = font_loader::discover_desktop_font(&data_root)
+            .and_then(|path| font_loader::load_font_source(&path).ok());
+        if let Some(src) = font_source.as_ref() {
+            let _ = game.set_font_metrics((**src).as_ref().to_vec());
+        }
+
+        let audio_enabled = !headless && !opts.no_audio;
+        let audio_bridge = AudioBridge::new(audio_enabled, &data_root, &[], None);
+        let render_bridge = RenderBridge::new();
+
+        match opts.entry {
+            EntryMode::Boot => {
+                game.boot().map_err(|err| format!("boot failed: {err}"))?;
+            }
+            EntryMode::Menu => {
+                game.start_title()
+                    .map_err(|err| format!("start_title failed: {err}"))?;
+            }
+            EntryMode::MenuPrimed => {
+                game.prime_engine();
+                game.start_title()
+                    .map_err(|err| format!("start_title failed: {err}"))?;
+            }
+        }
+
+        let mut overlay = OverlayState::from_config(&config, idle_throttle_effective);
+        if interactive_play && opts.frames.is_none() && game.on_title_screen() {
+            if let Some(path) = overlay.bg_resume.check_once(&save_dir) {
+                overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume { path }));
+            }
+        }
+
+        let mut input = InputRouter::new();
+        input.set_key_config(game.live_settings().key_config);
+
+        Ok(Self {
+            opts: opts.clone(),
+            data_root,
+            save_dir,
+            config_dir,
+            config,
+            idle_throttle_effective,
+            flight,
+            game,
+            render_bridge,
+            audio_bridge,
+            input,
+            overlay,
+            font_source,
+            frame_index: 0,
+            idle_frames: 0,
+            auto_new_game_done: false,
+            headless,
+            last_auto_saved_banner: false,
+            shutdown_done: false,
+        })
+    }
+
+    /// Installs the zero-copy primary font source, scaling mode, and eye-care filter
+    /// onto `renderer`.
+    pub fn install_renderer_font(&self, renderer: &mut Renderer) {
+        if let Some(src) = self.font_source.as_ref() {
+            if let Err(err) = renderer.set_font_source(Arc::clone(src)) {
+                eprintln!("[wolf-shell] renderer rejected font source: {err}");
+            }
+        }
+        renderer.set_scale_mode(self.config.scale_mode.to_render_mode());
+        renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
+    }
+
+    /// Builds a [`WheelContext`] from the current overlay and WOLF runtime state.
+    #[must_use]
+    pub fn wheel_context(&self) -> WheelContext {
+        self.overlay.wheel_context(
+            self.game.choices_active(),
+            self.game.save_grid_open(),
+            self.game.message_active(),
+        )
+    }
+
+    /// Advances one 60 Hz logic tick without submitting a GPU frame (used when `FpsTier`
+    /// skips presentation on intermediate frames).
+    pub fn step_logic_only(&mut self, had_input: bool) -> StepSummary {
+        let (frame_us, active_input) = self.advance_logic_tick(had_input);
+        let idle_throttled = self.update_idle_tracking(active_input, false);
+        StepSummary {
+            frame_index: self.frame_index,
+            frame_us,
+            atlas_sync_us: 0,
+            present_us: 0,
+            uploaded_pages: 0,
+            page_rebuilds: 0,
+            sprite_count: 0,
+            text_count: 0,
+            quit_requested: self.game.quit_requested,
+            idle_throttled,
+        }
+    }
+
+    /// Advances one 60 Hz logic frame, synchronizes audio and dirty atlas pages, submits
+    /// the logical game scene and Pass 4 native-DPI shell overlays, and presents to `renderer`.
+    pub fn step_and_render(
+        &mut self,
+        renderer: &mut Renderer,
+        had_input: bool,
+        viewport: ViewportTransform,
+        touch_ripple: Option<([f32; 2], f32)>,
+    ) -> StepSummary {
+        let (frame_us, active_input) = self.advance_logic_tick(had_input);
+
+        renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
+        renderer.set_scale_mode(self.config.scale_mode.to_render_mode());
+
+        let perf: FramePerfSample =
+            self.render_bridge
+                .prepare_frame(&mut self.game, renderer, self.overlay.clean_view);
+
+        let ui = ui_render::build_ui_overlay(
+            &self.overlay,
+            &self.config,
+            self.game.message_history(),
+            self.idle_throttle_effective,
+            viewport,
+            touch_ripple,
+        );
+        if ui.is_empty() {
+            renderer.clear_ui_overlay();
+        } else {
+            renderer.set_ui_overlay(&ui.sdf_batches, &ui.text_items);
+        }
+
+        let present_started = Instant::now();
+        renderer.present();
+        let present_us = present_started.elapsed().as_micros() as u64;
+
+        let idle_throttled = self.update_idle_tracking(active_input, touch_ripple.is_some());
+
+        let total_us = frame_us
+            .saturating_add(perf.atlas_sync_us)
+            .saturating_add(present_us);
+        if self.opts.log_perf && total_us > PERF_SPIKE_THRESHOLD_US {
+            println!(
+                "perf-spike: frame={} total_us={} frame_us={} atlas_sync_us={} present_us={} uploaded_pages={} rebuilds={} sprites={} texts={}",
+                self.frame_index,
+                total_us,
+                frame_us,
+                perf.atlas_sync_us,
+                present_us,
+                perf.uploaded_pages,
+                perf.page_rebuilds,
+                perf.sprite_count,
+                perf.text_count,
+            );
+        }
+
+        StepSummary {
+            frame_index: self.frame_index,
+            frame_us,
+            atlas_sync_us: perf.atlas_sync_us,
+            present_us,
+            uploaded_pages: perf.uploaded_pages,
+            page_rebuilds: perf.page_rebuilds,
+            sprite_count: perf.sprite_count,
+            text_count: perf.text_count,
+            quit_requested: self.game.quit_requested,
+            idle_throttled,
+        }
+    }
+
+    fn advance_logic_tick(&mut self, had_input: bool) -> (u64, bool) {
+        self.input
+            .set_key_config(self.game.live_settings().key_config);
+        let snap = self.input.consume_logic_frame_input();
+
+        if self.opts.auto_new_game
+            && !self.auto_new_game_done
+            && self.game.on_title_screen()
+            && self.game.choices_active()
+        {
+            self.game.set_choice_cursor(0);
+            self.auto_new_game_done = true;
+        }
+
+        if self.overlay.any_blocking_overlay() {
+            self.game.key_bits = 0;
+            self.game.raw_keys.clear();
+            self.game.mouse = [-1, -1];
+            self.game.mouse_buttons = 0;
+            self.game.wheel = 0;
+        } else {
+            self.game.key_bits = snap.key_bits;
+            self.game.raw_keys.clear();
+            self.game.raw_keys.extend_from_slice(&snap.raw_keys);
+            self.game.mouse = snap.mouse_pos;
+            self.game.mouse_buttons = snap.mouse_buttons;
+            self.game.wheel = snap.wheel_delta;
+        }
+
+        let frame_started = Instant::now();
+        let _outcome = self.game.frame();
+        let frame_us = frame_started.elapsed().as_micros() as u64;
+
+        self.frame_index = self.frame_index.saturating_add(1);
+
+        if self.overlay.bg_resume.pending_delete {
+            self.overlay.bg_resume.pending_delete = false;
+            self.delete_bg_resume_snapshot();
+        }
+
+        self.audio_bridge.pump_game_sounds(&mut self.game);
+        if self.frame_index == 1 {
+            self.audio_bridge.prewarm_common_se();
+        }
+
+        let auto_banner = self.game.auto_saved_banner();
+        if self.game.manual_saved() || auto_banner {
+            self.delete_bg_resume_snapshot();
+        }
+        if auto_banner && !self.last_auto_saved_banner {
+            if let Some(slot) = self.config.auto_save_slot {
+                self.overlay
+                    .show_toast(format!("已自动保存到存档槽 {slot}"), 2.5);
+            }
+        }
+        self.last_auto_saved_banner = auto_banner;
+
+        // Deferred one-time `_bg_resume.sav` check for `EntryMode::Boot` once splashes finish.
+        if !self.headless
+            && self.opts.frames.is_none()
+            && self.opts.capture.is_none()
+            && !self.opts.auto_new_game
+            && !self.overlay.bg_resume.checked
+            && self.game.on_title_screen()
+            && self.overlay.modal.is_none()
+        {
+            if let Some(path) = self.overlay.bg_resume.check_once(&self.save_dir) {
+                self.overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume { path }));
+            }
+        }
+
+        if let Some(toast) = self.overlay.toast.as_mut() {
+            if !toast.tick_frame() {
+                self.overlay.toast = None;
+            }
+        }
+
+        let active_input = had_input
+            || snap.key_bits != 0
+            || snap.mouse_buttons != 0
+            || snap.wheel_delta != 0
+            || !snap.raw_keys.is_empty()
+            || snap.hold_skip_active;
+        (frame_us, active_input)
+    }
+
+    fn update_idle_tracking(&mut self, active_input: bool, ripple_active: bool) -> bool {
+        if !active_input
+            && !self.overlay.any_blocking_overlay()
+            && self.overlay.toast.is_none()
+            && !ripple_active
+            && self.game.can_idle_throttle()
+        {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+        } else {
+            self.idle_frames = 0;
+        }
+        self.idle_throttle_effective && self.idle_frames >= IDLE_THROTTLE_AFTER_FRAMES
+    }
+
+    /// Executes the 6-branch Escape key router and applies the resulting shell or game action.
+    pub fn handle_escape(&mut self) -> EscapeAction {
+        let ctx = self.overlay.escape_context(
+            self.game.in_submenu(),
+            self.game.save_grid_open(),
+            self.game.on_title_screen(),
+        );
+        let action = route_escape(ctx);
+        match action {
+            EscapeAction::CloseModal => {
+                if let Some(modal) = self.overlay.modal.take() {
+                    if matches!(modal.kind, ModalKind::RecoverBgResume { .. })
+                        && !self.overlay.bg_resume.pending_delete
+                    {
+                        self.delete_bg_resume_snapshot();
+                    }
+                }
+            }
+            EscapeAction::CloseQuickSettings => {
+                self.overlay.quick_settings.close();
+            }
+            EscapeAction::CloseBacklog => {
+                self.overlay.backlog.close();
+            }
+            EscapeAction::ExitCleanView => {
+                self.overlay.clean_view = false;
+            }
+            EscapeAction::ForwardCancelToGame => {
+                self.input.latch_key_press(KeyCode::Escape);
+                self.input.release_key(KeyCode::Escape);
+            }
+            EscapeAction::OpenQuickSettings => {
+                self.overlay.quick_settings =
+                    QuickSettingsState::from_config(&self.config, self.idle_throttle_effective);
+                self.overlay.quick_settings.open();
+                self.input.clear_on_focus_loss();
+            }
+        }
+        action
+    }
+
+    /// Applies a single quick-settings mutation to config, game, renderer, and disk.
+    pub fn apply_quick_settings_change(
+        &mut self,
+        change: QuickSettingsChange,
+        renderer: Option<&mut Renderer>,
+    ) {
+        match change {
+            QuickSettingsChange::EyeCare(preset) => {
+                self.config.eye_care = preset;
+                self.overlay.quick_settings.eye_care = preset;
+                if let Some(r) = renderer {
+                    r.set_eye_care(eye_care_mode_for(preset));
+                }
+            }
+            QuickSettingsChange::ScaleMode(preset) => {
+                self.config.scale_mode = preset;
+                self.overlay.quick_settings.scale_mode = preset;
+                if let Some(r) = renderer {
+                    r.set_scale_mode(preset.to_render_mode());
+                }
+            }
+            QuickSettingsChange::AutoSaveSlot(slot) => {
+                self.config.auto_save_slot = slot;
+                self.overlay.quick_settings.auto_save_slot = slot;
+                if !self.headless && self.opts.capture.is_none() && !self.opts.auto_new_game {
+                    self.game.set_auto_save_slot(slot);
+                }
+            }
+            QuickSettingsChange::RememberWindow(enabled) => {
+                self.config.remember_window = enabled;
+                self.overlay.quick_settings.remember_window = enabled;
+            }
+            QuickSettingsChange::IdleThrottle(enabled) => {
+                self.config.idle_throttle = Some(enabled);
+                self.overlay.quick_settings.idle_throttle = enabled;
+                self.idle_throttle_effective = enabled;
+                if !enabled {
+                    self.idle_frames = 0;
+                }
+            }
+        }
+        self.save_config_best_effort();
+    }
+
+    /// Resolves the active modal dialog. Returns `true` when the shell should exit cleanly.
+    pub fn handle_modal_decision(&mut self, decision: ModalDecision) -> bool {
+        let Some(modal) = self.overlay.modal.take() else {
+            return false;
+        };
+        match (modal.kind, decision) {
+            (ModalKind::RecoverBgResume { path }, ModalDecision::Confirm) => {
+                // Keep `_bg_resume.sav` on disk until the queued `request_load` executes in `Game::frame()`.
+                self.overlay.bg_resume.pending_delete = true;
+                self.flight.record("load bg_resume");
+                if self.game.request_load(&path).is_err() {
+                    self.overlay.bg_resume.pending_delete = false;
+                    self.delete_bg_resume_snapshot();
+                    self.overlay.show_toast("恢复上次进度失败", 2.5);
+                }
+                false
+            }
+            (ModalKind::RecoverBgResume { .. }, ModalDecision::Cancel) => {
+                self.overlay.bg_resume.pending_delete = false;
+                self.delete_bg_resume_snapshot();
+                false
+            }
+            (ModalKind::ConfirmReturnToTitle, ModalDecision::Confirm) => {
+                self.delete_bg_resume_snapshot();
+                self.game.trigger_return_to_title();
+                self.flight.record("title return_to_title");
+                false
+            }
+            (ModalKind::ConfirmQuit, ModalDecision::Confirm) => {
+                self.shutdown_clean();
+                true
+            }
+            (ModalKind::OverwriteSave { slot, .. }, ModalDecision::Confirm) => {
+                let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
+                match self.game.save_to(&path) {
+                    Ok(_) => {
+                        self.delete_bg_resume_snapshot();
+                        self.overlay
+                            .show_toast(format!("已保存到存档槽 {slot}"), 2.0);
+                    }
+                    Err(_) => {
+                        self.overlay.show_toast("保存失败", 2.5);
+                    }
+                }
+                false
+            }
+            (_, ModalDecision::Cancel) => false,
+        }
+    }
+
+    /// Toggles clean-view (UI-hidden) mode when no blocking overlay is open.
+    pub fn toggle_clean_view(&mut self) -> bool {
+        if self.overlay.any_blocking_overlay() {
+            return self.overlay.clean_view;
+        }
+        let active = self.overlay.toggle_clean_view();
+        if active {
+            self.overlay
+                .show_toast("隐藏界面（按 H / 中键 / Esc 恢复）", 1.8);
+        }
+        active
+    }
+
+    /// Opens the dialogue backlog populated from `Game::message_history()`.
+    pub fn open_backlog(&mut self) {
+        if self.overlay.modal.is_some() || self.overlay.quick_settings.open {
+            return;
+        }
+        let lines: Vec<String> = self
+            .game
+            .message_history()
+            .iter()
+            .map(|msg| msg.text.clone())
+            .collect();
+        self.overlay.backlog.open_with(&lines);
+        self.input.clear_on_focus_loss();
+    }
+
+    /// Toggles the dialogue backlog overlay (`L`).
+    pub fn toggle_backlog(&mut self) -> bool {
+        if self.overlay.modal.is_some() || self.overlay.quick_settings.open {
+            return false;
+        }
+        if self.overlay.backlog.open {
+            self.overlay.backlog.close();
+            false
+        } else {
+            self.open_backlog();
+            true
+        }
+    }
+
+    /// Toggles the 5-row quick-settings overlay (`F2`).
+    pub fn toggle_quick_settings(&mut self) -> bool {
+        if self.overlay.modal.is_some() {
+            return false;
+        }
+        if self.overlay.quick_settings.open {
+            self.overlay.quick_settings.close();
+            false
+        } else {
+            self.overlay.backlog.close();
+            self.overlay.quick_settings =
+                QuickSettingsState::from_config(&self.config, self.idle_throttle_effective);
+            self.overlay.quick_settings.open();
+            self.input.clear_on_focus_loss();
+            true
+        }
+    }
+
+    /// Cycles the presentation FPS tier (`High -> Med -> Low -> High`) and shows a toast.
+    pub fn cycle_fps_tier(&mut self) -> FpsTier {
+        self.config.fps_tier = self.config.fps_tier.next();
+        self.save_config_best_effort();
+        self.overlay.show_toast(
+            format!("帧率上限：{} FPS", self.config.fps_tier.target_fps()),
+            1.8,
+        );
+        self.config.fps_tier
+    }
+
+    /// Cycles the scaling preset (`Integer -> FitNearest -> FitLinear -> Integer`) and shows a toast.
+    pub fn cycle_scale_mode(&mut self, renderer: Option<&mut Renderer>) -> ScalePreset {
+        let next = self.config.scale_mode.next();
+        self.apply_quick_settings_change(QuickSettingsChange::ScaleMode(next), renderer);
+        let label = match next {
+            ScalePreset::Integer => "整数缩放",
+            ScalePreset::FitNearest => "锐利铺满",
+            ScalePreset::FitLinear => "柔和铺满",
+        };
+        self.overlay.show_toast(format!("画面缩放：{label}"), 1.8);
+        next
+    }
+
+    /// Handles window focus loss or OS suspension: clears held/latched input, pauses audio,
+    /// and optionally writes `_bg_resume.sav` when mid-gameplay.
+    pub fn on_focus_lost(&mut self, save_bg_resume: bool) {
+        self.input.clear_on_focus_loss();
+        self.audio_bridge.pause();
+        if save_bg_resume {
+            self.save_bg_resume_snapshot();
+        }
+    }
+
+    /// Handles window focus gain or OS resume: resumes audio playback.
+    pub fn on_focus_gained(&mut self) {
+        self.audio_bridge.resume();
+    }
+
+    /// Persists settings and records a clean shutdown marker in `flight_recorder.log`.
+    /// Idempotent across multiple calls.
+    pub fn shutdown_clean(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+
+        if !self.headless && self.opts.capture.is_none() && self.game.settings_dirty() {
+            let _ = self.game.save_system_settings();
+        }
+        self.save_config_best_effort();
+        self.flight.mark_clean_exit();
+    }
+
+    /// Saves `frontend.cfg` atomically when running interactively or when `--config-dir`
+    /// was explicitly supplied.
+    pub fn save_config_best_effort(&self) {
+        if !self.headless || self.opts.config_dir.is_some() {
+            let _ = self
+                .config
+                .save_atomic(&self.config_dir.join(CONFIG_FILENAME));
+        }
+    }
+
+    fn save_bg_resume_snapshot(&mut self) {
+        if self.headless
+            || self.overlay.modal.is_some()
+            || self.game.on_title_screen()
+            || self.game.save_grid_open()
+        {
+            return;
+        }
+        if fs::create_dir_all(&self.save_dir).is_err() {
+            return;
+        }
+        let path = self.save_dir.join(BG_RESUME_FILENAME);
+        if self.game.save_to(&path).is_ok() {
+            self.flight.record("save bg_resume");
+        }
+    }
+
+    fn delete_bg_resume_snapshot(&self) {
+        let path = self.save_dir.join(BG_RESUME_FILENAME);
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+        let tmp = self.save_dir.join(format!("{BG_RESUME_FILENAME}.tmp"));
+        if tmp.is_file() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    /// Runs a self-contained offscreen bench/capture session for `opts.frames.unwrap_or(120)`
+    /// frames, writes `opts.capture` as a `1024x576` RGBA PNG if configured, and shuts down cleanly.
+    pub fn run_headless(opts: &LaunchOptions) -> Result<HeadlessReport, String> {
+        let mut session = Self::open(opts, true)?;
+        let mut renderer = Renderer::new_offscreen()
+            .map_err(|err| format!("offscreen renderer init failed: {err}"))?;
+        session.install_renderer_font(&mut renderer);
+
+        let target_frames = opts.frames.unwrap_or(120);
+        let viewport = ViewportTransform::identity();
+
+        let mut frames_run = 0u64;
+        let mut sum_frame_us = 0u64;
+        let mut max_frame_us = 0u64;
+        let mut last_sprites = 0usize;
+        let mut last_texts = 0usize;
+
+        for _ in 0..target_frames {
+            let summary = session.step_and_render(&mut renderer, false, viewport, None);
+            frames_run += 1;
+            sum_frame_us = sum_frame_us.saturating_add(summary.frame_us);
+            if summary.frame_us > max_frame_us {
+                max_frame_us = summary.frame_us;
+            }
+            last_sprites = summary.sprite_count;
+            last_texts = summary.text_count;
+            if summary.quit_requested {
+                break;
+            }
+        }
+
+        let captured_path = if let Some(path) = opts.capture.clone() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "cannot create capture parent directory {}: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let rgba = renderer
+                .capture_rgba_filtered()
+                .map_err(|err| format!("framebuffer readback failed: {err}"))?;
+            image::save_buffer(&path, &rgba, LOGICAL_W, LOGICAL_H, image::ColorType::Rgba8)
+                .map_err(|err| format!("cannot save capture PNG {}: {err}", path.display()))?;
+            Some(path)
+        } else {
+            None
+        };
+
+        let atlas_pages = renderer.atlas_page_count();
+        let avg_frame_us = sum_frame_us.checked_div(frames_run).unwrap_or(0);
+
+        session.shutdown_clean();
+
+        Ok(HeadlessReport {
+            frames_run,
+            last_sprites,
+            last_texts,
+            atlas_pages,
+            avg_frame_us,
+            max_frame_us,
+            captured_path,
+        })
+    }
+}

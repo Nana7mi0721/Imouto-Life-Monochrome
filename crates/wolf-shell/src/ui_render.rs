@@ -1,0 +1,1600 @@
+//! Pure 2D SDF and text geometry builder for Pass 4 native-DPI shell overlays
+//! and Pass 1 logical in-game vector HUD widgets.
+//!
+//! All hit-test geometry comes directly from [`crate::ui_state`] (`1024x576`
+//! logical space) and is mapped through [`ViewportTransform`] into native
+//! physical swapchain pixels so rendered panels, row highlights, segmented
+//! controls, modal buttons, and scissor rectangles align pixel-for-pixel with
+//! mouse hit-testing at any window size or DPI scale.
+
+use wolf_game::{Game, Message};
+use wolf_render::{
+    fit_scale, integer_scale, FitScaler, ScaleMode, Scaler, SdfBatch, SdfPrimitive, TextAlign,
+    TextItem, LINE_HEIGHT_FACTOR, LOGICAL_H, LOGICAL_W, MAX_SIZE_PX, MIN_SIZE_PX,
+};
+
+use crate::config::FrontendConfig;
+use crate::ui_state::{
+    BacklogState, ModalState, OverlayState, QuickSettingsRow, QuickSettingsState, Rect, ToastState,
+};
+
+/// Backlog panel bounding rectangle in `1024x576` logical coordinates.
+pub const BACKLOG_PANEL_RECT: Rect = Rect::new(84.0, 40.0, 856.0, 496.0);
+/// Backlog scissor-clipped message list viewport in `1024x576` logical coordinates.
+pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
+/// Backlog header close button rectangle in `1024x576` logical coordinates.
+pub const BACKLOG_CLOSE_RECT: Rect = Rect::new(856.0, 50.0, 68.0, 28.0);
+/// Backlog vertical scrollbar track rectangle in `1024x576` logical coordinates.
+pub const BACKLOG_SCROLL_TRACK_RECT: Rect = Rect::new(922.0, 96.0, 6.0, 396.0);
+
+/// Subtle full-surface backdrop scrim for blocking overlays.
+const INK_SCRIM: [f32; 4] = [0.00, 0.00, 0.00, 0.62];
+/// Primary dark-slate rounded panel background.
+const INK_PANEL_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.96];
+/// Secondary control / button resting background.
+const INK_SURFACE_ALT: [f32; 4] = [0.14, 0.15, 0.18, 0.96];
+/// Selected row highlight pill fill.
+const INK_ROW_SELECTED: [f32; 4] = [0.82, 0.84, 0.88, 0.12];
+/// Hovered (non-focused) row highlight pill fill.
+const INK_ROW_HOVER: [f32; 4] = [0.82, 0.84, 0.88, 0.06];
+/// Hovered button / segment background.
+const INK_CTRL_HOVER_BG: [f32; 4] = [0.26, 0.27, 0.32, 0.98];
+/// Active segment / focused primary button fill.
+const INK_CTRL_ACTIVE_BG: [f32; 4] = [0.92, 0.93, 0.96, 0.98];
+/// Primary panel and active control border.
+const INK_BORDER_MAIN: [f32; 4] = [0.82, 0.84, 0.88, 0.95];
+/// Subtle divider and inactive control border.
+const INK_BORDER_SUB: [f32; 4] = [0.42, 0.44, 0.50, 0.85];
+/// Highlighted border for focused rows and hovered buttons.
+const INK_BORDER_FOCUS: [f32; 4] = [0.95, 0.96, 0.99, 0.72];
+/// Thin internal horizontal divider fill.
+const INK_DIVIDER: [f32; 4] = [0.82, 0.84, 0.88, 0.22];
+/// Backlog scrollbar track fill.
+const INK_SCROLL_TRACK: [f32; 4] = [1.00, 1.00, 1.00, 0.10];
+/// Backlog scrollbar thumb fill.
+const INK_SCROLL_THUMB: [f32; 4] = [0.82, 0.84, 0.88, 0.72];
+/// Backlog per-entry leading accent bar.
+const INK_ENTRY_BAR: [f32; 4] = [0.82, 0.84, 0.88, 0.50];
+/// Backlog alternating entry subtle tint.
+const INK_ENTRY_TINT: [f32; 4] = [1.00, 1.00, 1.00, 0.03];
+/// Floating toast banner background base colour.
+const INK_TOAST_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
+/// Touch ripple ring stroke colour base.
+const INK_RIPPLE: [f32; 4] = [0.94, 0.95, 0.98, 0.78];
+/// Logical AP gauge empty track fill (`#646464` matching `v0.1.5`).
+const INK_AP_TRACK: [f32; 4] = [100.0 / 255.0, 100.0 / 255.0, 100.0 / 255.0, 1.0];
+/// Logical AP gauge solid white frame and active fill.
+const INK_AP_FILL: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// Logical AP gauge subtle segment divider.
+const INK_AP_DIVIDER: [f32; 4] = [0.14, 0.14, 0.16, 0.55];
+
+/// Primary light ink for overlay labels.
+const TEXT_PRIMARY: [u8; 3] = [242, 243, 247];
+/// Muted secondary ink for hints and range indicators.
+const TEXT_MUTED: [u8; 3] = [174, 176, 188];
+/// High-contrast dark ink drawn on bright active pills.
+const TEXT_ACTIVE_DARK: [u8; 3] = [23, 24, 28];
+
+/// Affine transform mapping `1024x576` logical coordinates into native HiDPI
+/// physical swapchain pixels for Pass 4 overlays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportTransform {
+    /// Physical swapchain surface size `[width, height]`.
+    pub surface_size: [u32; 2],
+    /// Top-left origin `[x, y]` of the blitted `1024x576` game frame in physical pixels.
+    pub offset: [f32; 2],
+    /// Uniform logical-to-physical scale factor.
+    pub scale: f32,
+}
+
+impl ViewportTransform {
+    /// Constructs a transform with explicit surface dimensions, origin offset, and scale.
+    #[must_use]
+    pub const fn new(surface_size: [u32; 2], offset: [f32; 2], scale: f32) -> Self {
+        Self {
+            surface_size,
+            offset,
+            scale,
+        }
+    }
+
+    /// 1:1 identity transform over the `1024x576` logical canvas.
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            surface_size: [LOGICAL_W, LOGICAL_H],
+            offset: [0.0, 0.0],
+            scale: 1.0,
+        }
+    }
+
+    /// Builds a transform matching an integer [`Scaler`].
+    #[must_use]
+    pub fn from_scaler(surface_size: [u32; 2], scaler: Scaler) -> Self {
+        Self {
+            surface_size,
+            offset: [scaler.offset[0] as f32, scaler.offset[1] as f32],
+            scale: scaler.scale.max(1) as f32,
+        }
+    }
+
+    /// Builds a transform matching a fractional [`FitScaler`].
+    #[must_use]
+    pub fn from_fit_scaler(surface_size: [u32; 2], scaler: FitScaler) -> Self {
+        Self {
+            surface_size,
+            offset: scaler.offset,
+            scale: scaler.scale.max(f32::EPSILON),
+        }
+    }
+
+    /// Computes the transform for `surface_size` under `mode`, matching `wolf-render`'s blit.
+    #[must_use]
+    pub fn from_surface_and_mode(surface_size: [u32; 2], mode: ScaleMode) -> Self {
+        let [w, h] = surface_size;
+        if mode.is_fit() {
+            Self::from_fit_scaler(surface_size, fit_scale(w, h))
+        } else {
+            Self::from_scaler(surface_size, integer_scale(w, h))
+        }
+    }
+
+    /// Full physical swapchain rectangle `[0, 0, width, height]`.
+    #[must_use]
+    pub fn surface_rect(&self) -> [f32; 4] {
+        [
+            0.0,
+            0.0,
+            self.surface_size[0] as f32,
+            self.surface_size[1] as f32,
+        ]
+    }
+
+    /// Maps a logical `(x, y)` point into physical swapchain pixels.
+    #[must_use]
+    pub fn map_pt(&self, x: f32, y: f32) -> [f32; 2] {
+        [
+            self.offset[0] + x * self.scale,
+            self.offset[1] + y * self.scale,
+        ]
+    }
+
+    /// Scales a logical length into physical swapchain pixels.
+    #[must_use]
+    pub fn map_len(&self, len: f32) -> f32 {
+        len * self.scale
+    }
+
+    /// Maps a logical [`Rect`] into a physical `[x, y, w, h]` rectangle.
+    #[must_use]
+    pub fn map_rect(&self, rect: Rect) -> [f32; 4] {
+        [
+            self.offset[0] + rect.x * self.scale,
+            self.offset[1] + rect.y * self.scale,
+            rect.w * self.scale,
+            rect.h * self.scale,
+        ]
+    }
+
+    /// Maps a logical [`Rect`] to an integer scissor `[x, y, w, h]` clamped within `surface_size`.
+    ///
+    /// Guarantees `x + w <= surface_size[0]` and `y + h <= surface_size[1]`; returns
+    /// `[0, 0, 0, 0]` when the mapped rectangle is empty or lies entirely outside the surface.
+    #[must_use]
+    pub fn map_clip_u32(&self, rect: Rect) -> [u32; 4] {
+        let [x, y, w, h] = self.map_rect(rect);
+        let sw = self.surface_size[0] as f32;
+        let sh = self.surface_size[1] as f32;
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+            || self.surface_size[0] == 0
+            || self.surface_size[1] == 0
+        {
+            return [0, 0, 0, 0];
+        }
+        let x0 = x.floor().clamp(0.0, sw) as u32;
+        let y0 = y.floor().clamp(0.0, sh) as u32;
+        let x1 = (x + w).ceil().clamp(0.0, sw) as u32;
+        let y1 = (y + h).ceil().clamp(0.0, sh) as u32;
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw == 0 || ch == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [x0, y0, cw, ch]
+        }
+    }
+
+    fn stroke_px(&self, logical_px: f32) -> f32 {
+        self.map_len(logical_px).max(1.0)
+    }
+
+    fn font_px(&self, logical_px: f32) -> f32 {
+        self.map_len(logical_px).clamp(MIN_SIZE_PX, MAX_SIZE_PX)
+    }
+}
+
+/// Complete Pass 4 native-DPI shell overlay submission for one frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiOverlayFrame {
+    /// SDF vector batches (unclipped and scissor-clipped) in draw order.
+    pub sdf_batches: Vec<SdfBatch>,
+    /// Native physical-pixel text items drawn above `sdf_batches`.
+    pub text_items: Vec<TextItem>,
+}
+
+impl UiOverlayFrame {
+    /// Returns `true` when neither SDF batches nor text items were emitted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sdf_batches.is_empty() && self.text_items.is_empty()
+    }
+}
+
+/// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items.
+///
+/// Blocking overlays follow `route_escape` precedence (`modal > quick_settings > backlog`)
+/// so Pass 4's single text-over-SDF draw order never bleeds lower-layer text through a
+/// higher modal card. Non-blocking `toast` and `touch_ripple` layers compose on top.
+///
+/// Returns an empty [`UiOverlayFrame`] when nothing is visible so steady gameplay incurs
+/// zero GPU overlay overhead.
+#[must_use]
+pub fn build_ui_overlay(
+    overlay: &OverlayState,
+    config: &FrontendConfig,
+    history: &[Message],
+    idle_throttle_effective: bool,
+    viewport: ViewportTransform,
+    touch_ripple: Option<([f32; 2], f32)>,
+) -> UiOverlayFrame {
+    let mut frame = UiOverlayFrame::default();
+
+    // Blocking overlays (at most one active layer rendered, highest precedence wins).
+    if let Some(modal) = overlay.modal.as_ref() {
+        build_modal(modal, viewport, &mut frame);
+    } else if overlay.quick_settings.open {
+        build_quick_settings(
+            &overlay.quick_settings,
+            config,
+            idle_throttle_effective,
+            viewport,
+            &mut frame,
+        );
+    } else if overlay.backlog.open {
+        build_backlog(&overlay.backlog, history, viewport, &mut frame);
+    }
+
+    // Non-blocking transient overlays.
+    if let Some(toast) = overlay.toast.as_ref() {
+        if toast.alpha() > 0.0 && !toast.message.is_empty() {
+            build_toast(toast, viewport, &mut frame);
+        }
+    }
+
+    if let Some((logical_pos, progress)) = touch_ripple {
+        build_touch_ripple(logical_pos, progress, viewport, &mut frame);
+    }
+
+    frame
+}
+
+/// Builds Pass 1 logical-canvas (`1024x576`) vector HUD widgets.
+///
+/// When `clean_view` is `false` and `ap` is `Some((cur, max))` with `max > 0`, emits a
+/// compact rounded action-point gauge aligned with `Game::hud_action_bar_rect()`
+/// (background track + filled bar + segment dividers). Returns an empty vector when
+/// `clean_view` is `true` or `ap` is absent / invalid.
+#[must_use]
+pub fn build_logical_hud(ap: Option<(i32, i32)>, clean_view: bool) -> Vec<SdfBatch> {
+    if clean_view {
+        return Vec::new();
+    }
+    let Some((cur, max)) = ap else {
+        return Vec::new();
+    };
+    if max <= 0 {
+        return Vec::new();
+    }
+
+    let clamped = cur.clamp(0, max);
+    let ratio = clamped as f32 / max as f32;
+    let bar = Game::hud_action_bar_rect();
+    let inner_x = bar[0] + 1.0;
+    let inner_y = bar[1] + 1.0;
+    let inner_w = (bar[2] - 2.0).max(0.0);
+    let inner_h = (bar[3] - 2.0).max(0.0);
+
+    let mut prims = Vec::with_capacity(2 + max.min(20) as usize);
+    // Outer rounded track with 1 px white frame and #646464 empty interior.
+    prims.push(SdfPrimitive::rounded_rect(
+        bar,
+        2.0,
+        INK_AP_TRACK,
+        1.0,
+        INK_AP_FILL,
+    ));
+
+    // Active filled portion.
+    if ratio > 0.0 && inner_w > 0.0 && inner_h > 0.0 {
+        let fill_w = (inner_w * ratio).min(inner_w);
+        prims.push(SdfPrimitive::rounded_rect(
+            [inner_x, inner_y, fill_w, inner_h],
+            1.0,
+            INK_AP_FILL,
+            0.0,
+            [0.0; 4],
+        ));
+    }
+
+    // Discrete segment dividers when each segment is wide enough to stay readable.
+    if max > 1 && inner_w / max as f32 >= 6.0 {
+        for seg in 1..max {
+            let div_x = inner_x + inner_w * (seg as f32 / max as f32) - 0.5;
+            prims.push(SdfPrimitive::rounded_rect(
+                [div_x, inner_y, 1.0, inner_h],
+                0.0,
+                INK_AP_DIVIDER,
+                0.0,
+                [0.0; 4],
+            ));
+        }
+    }
+
+    vec![SdfBatch::new(prims)]
+}
+
+fn build_quick_settings(
+    qs: &QuickSettingsState,
+    config: &FrontendConfig,
+    idle_throttle_effective: bool,
+    viewport: ViewportTransform,
+    frame: &mut UiOverlayFrame,
+) {
+    let panel = QuickSettingsState::PANEL_RECT;
+    let close = QuickSettingsState::CLOSE_RECT;
+    let mut prims = Vec::with_capacity(32);
+
+    // Full-surface dim backdrop.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.surface_rect(),
+        0.0,
+        INK_SCRIM,
+        0.0,
+        [0.0; 4],
+    ));
+
+    // Main rounded panel matching QuickSettingsState::PANEL_RECT.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(panel),
+        viewport.map_len(10.0),
+        INK_PANEL_BG,
+        viewport.stroke_px(1.5),
+        INK_BORDER_MAIN,
+    ));
+
+    // Header title and close button.
+    let title_rect = Rect::new(panel.x + 24.0, panel.y + 12.0, 360.0, 34.0);
+    frame.text_items.push(centered_text(
+        "快捷设置",
+        title_rect,
+        21.0,
+        TextAlign::Left,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+
+    let close_fill = if qs.hover_close {
+        INK_CTRL_HOVER_BG
+    } else {
+        INK_SURFACE_ALT
+    };
+    let close_border = if qs.hover_close {
+        INK_BORDER_FOCUS
+    } else {
+        INK_BORDER_SUB
+    };
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(close),
+        viewport.map_len(6.0),
+        close_fill,
+        viewport.stroke_px(1.0),
+        close_border,
+    ));
+    frame.text_items.push(centered_text(
+        "关闭",
+        close,
+        15.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+
+    // Header divider.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(
+            panel.x + 18.0,
+            panel.y + 52.0,
+            panel.w - 36.0,
+            1.0,
+        )),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+
+    // Five setting rows aligned with QuickSettingsState::row_rect / control_rect.
+    for row_idx in 0..QuickSettingsRow::COUNT {
+        let Some(row_kind) = QuickSettingsRow::from_index(row_idx) else {
+            continue;
+        };
+        let row_rect = QuickSettingsState::row_rect(row_idx);
+        let ctrl_rect = QuickSettingsState::control_rect(row_idx);
+        let is_selected = qs.cursor == row_idx;
+        let is_hovered = qs.hover_row == Some(row_idx);
+
+        if is_selected || is_hovered {
+            let fill = if is_selected {
+                INK_ROW_SELECTED
+            } else {
+                INK_ROW_HOVER
+            };
+            let (bw, bc) = if is_selected {
+                (viewport.stroke_px(1.0), INK_BORDER_FOCUS)
+            } else {
+                (0.0, [0.0; 4])
+            };
+            prims.push(SdfPrimitive::rounded_rect(
+                viewport.map_rect(row_rect),
+                viewport.map_len(6.0),
+                fill,
+                bw,
+                bc,
+            ));
+        }
+
+        // Left-aligned row label.
+        let label_rect = Rect::new(
+            row_rect.x + 10.0,
+            row_rect.y,
+            (ctrl_rect.x - row_rect.x - 18.0).max(40.0),
+            row_rect.h,
+        );
+        frame.text_items.push(centered_text(
+            quick_settings_row_label(row_kind),
+            label_rect,
+            17.0,
+            TextAlign::Left,
+            TEXT_PRIMARY,
+            700,
+            1.0,
+            viewport,
+        ));
+
+        // Right-aligned interactive control matching QuickSettingsState hit-testing.
+        match row_kind {
+            QuickSettingsRow::AutoSaveSlot => {
+                build_auto_save_stepper(
+                    ctrl_rect,
+                    config.auto_save_slot,
+                    is_selected,
+                    viewport,
+                    &mut prims,
+                    &mut frame.text_items,
+                );
+            }
+            QuickSettingsRow::EyeCare => {
+                build_segmented_control(
+                    ctrl_rect,
+                    &["原色", "暖纸", "暗夜"],
+                    config.eye_care.as_index(),
+                    if is_hovered { qs.hover_segment } else { None },
+                    viewport,
+                    &mut prims,
+                    &mut frame.text_items,
+                );
+            }
+            QuickSettingsRow::ScaleMode => {
+                build_segmented_control(
+                    ctrl_rect,
+                    &["整数", "锐利", "柔和"],
+                    config.scale_mode.as_index(),
+                    if is_hovered { qs.hover_segment } else { None },
+                    viewport,
+                    &mut prims,
+                    &mut frame.text_items,
+                );
+            }
+            QuickSettingsRow::RememberWindow => {
+                build_segmented_control(
+                    ctrl_rect,
+                    &["记住", "不记住"],
+                    usize::from(!config.remember_window),
+                    if is_hovered { qs.hover_segment } else { None },
+                    viewport,
+                    &mut prims,
+                    &mut frame.text_items,
+                );
+            }
+            QuickSettingsRow::IdleThrottle => {
+                build_segmented_control(
+                    ctrl_rect,
+                    &["开启", "关闭"],
+                    usize::from(!idle_throttle_effective),
+                    if is_hovered { qs.hover_segment } else { None },
+                    viewport,
+                    &mut prims,
+                    &mut frame.text_items,
+                );
+            }
+        }
+    }
+
+    // Footer divider and navigation hint.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(
+            panel.x + 18.0,
+            panel.y + panel.h - 46.0,
+            panel.w - 36.0,
+            1.0,
+        )),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+    let hint_rect = Rect::new(
+        panel.x + 16.0,
+        panel.y + panel.h - 38.0,
+        panel.w - 32.0,
+        26.0,
+    );
+    frame.text_items.push(centered_text(
+        "↑↓ 选择  ←→/Enter 切换  Esc 关闭",
+        hint_rect,
+        14.0,
+        TextAlign::Center,
+        TEXT_MUTED,
+        400,
+        1.0,
+        viewport,
+    ));
+
+    frame.sdf_batches.push(SdfBatch::new(prims));
+}
+
+fn quick_settings_row_label(row: QuickSettingsRow) -> &'static str {
+    match row {
+        QuickSettingsRow::EyeCare => "护眼色调",
+        QuickSettingsRow::ScaleMode => "画面缩放",
+        QuickSettingsRow::AutoSaveSlot => "每日自动存档",
+        QuickSettingsRow::RememberWindow => "记忆窗口位置",
+        QuickSettingsRow::IdleThrottle => "静止节能降帧",
+    }
+}
+
+fn build_segmented_control(
+    ctrl_rect: Rect,
+    labels: &[&str],
+    active_idx: usize,
+    hover_idx: Option<usize>,
+    viewport: ViewportTransform,
+    prims: &mut Vec<SdfPrimitive>,
+    texts: &mut Vec<TextItem>,
+) {
+    let count = labels.len();
+    if count == 0 {
+        return;
+    }
+    let seg_w = ctrl_rect.w / count as f32;
+    for (idx, label) in labels.iter().enumerate() {
+        let seg_rect = Rect::new(
+            ctrl_rect.x + idx as f32 * seg_w,
+            ctrl_rect.y,
+            seg_w,
+            ctrl_rect.h,
+        );
+        let active = idx == active_idx;
+        let hovered = hover_idx == Some(idx);
+
+        let (fill, border_w, border_col, text_col, weight) = if active {
+            (
+                INK_CTRL_ACTIVE_BG,
+                viewport.stroke_px(1.5),
+                INK_BORDER_MAIN,
+                TEXT_ACTIVE_DARK,
+                700,
+            )
+        } else if hovered {
+            (
+                INK_CTRL_HOVER_BG,
+                viewport.stroke_px(1.0),
+                INK_BORDER_FOCUS,
+                TEXT_PRIMARY,
+                700,
+            )
+        } else {
+            (
+                INK_SURFACE_ALT,
+                viewport.stroke_px(1.0),
+                INK_BORDER_SUB,
+                TEXT_PRIMARY,
+                400,
+            )
+        };
+
+        prims.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(seg_rect),
+            viewport.map_len(5.0),
+            fill,
+            border_w,
+            border_col,
+        ));
+        texts.push(centered_text(
+            *label,
+            seg_rect,
+            15.0,
+            TextAlign::Center,
+            text_col,
+            weight,
+            1.0,
+            viewport,
+        ));
+    }
+}
+
+fn build_auto_save_stepper(
+    ctrl_rect: Rect,
+    slot: Option<u32>,
+    is_selected: bool,
+    viewport: ViewportTransform,
+    prims: &mut Vec<SdfPrimitive>,
+    texts: &mut Vec<TextItem>,
+) {
+    let arrow_w = QuickSettingsState::STEPPER_ARROW_WIDTH;
+    let border_col = if is_selected {
+        INK_BORDER_FOCUS
+    } else {
+        INK_BORDER_SUB
+    };
+
+    // Outer stepper pill.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(ctrl_rect),
+        viewport.map_len(5.0),
+        INK_SURFACE_ALT,
+        viewport.stroke_px(1.0),
+        border_col,
+    ));
+
+    // Left / right arrow dividers matching QuickSettingsState::STEPPER_ARROW_WIDTH.
+    let left_rect = Rect::new(ctrl_rect.x, ctrl_rect.y, arrow_w, ctrl_rect.h);
+    let right_rect = Rect::new(
+        ctrl_rect.x + ctrl_rect.w - arrow_w,
+        ctrl_rect.y,
+        arrow_w,
+        ctrl_rect.h,
+    );
+    let value_rect = Rect::new(
+        ctrl_rect.x + arrow_w,
+        ctrl_rect.y,
+        (ctrl_rect.w - arrow_w * 2.0).max(20.0),
+        ctrl_rect.h,
+    );
+
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(
+            ctrl_rect.x + arrow_w,
+            ctrl_rect.y + 4.0,
+            1.0,
+            (ctrl_rect.h - 8.0).max(1.0),
+        )),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(
+            ctrl_rect.x + ctrl_rect.w - arrow_w,
+            ctrl_rect.y + 4.0,
+            1.0,
+            (ctrl_rect.h - 8.0).max(1.0),
+        )),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+
+    texts.push(centered_text(
+        "<",
+        left_rect,
+        16.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+    texts.push(centered_text(
+        ">",
+        right_rect,
+        16.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+
+    let value_label = match slot {
+        Some(n) => format!("槽位 {n}"),
+        None => "关闭".to_owned(),
+    };
+    texts.push(centered_text(
+        value_label,
+        value_rect,
+        15.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+}
+
+fn resolve_backlog_lines<'a>(
+    backlog: &'a BacklogState,
+    history: &'a [Message],
+) -> (Vec<&'a str>, usize, usize, usize) {
+    let all: Vec<&'a str> = if !backlog.entries.is_empty() {
+        backlog.entries.iter().map(String::as_str).collect()
+    } else {
+        let non_empty: Vec<&'a str> = history
+            .iter()
+            .map(|msg| msg.text.as_str())
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let tail = non_empty.len().saturating_sub(BacklogState::MAX_ENTRIES);
+        non_empty[tail..].to_vec()
+    };
+
+    let rows = backlog.visible_rows.max(1);
+    let max_scroll = all.len().saturating_sub(rows);
+    let start = backlog.scroll_offset.min(max_scroll);
+    let end = (start + rows).min(all.len());
+    (all, start, end, max_scroll)
+}
+
+fn build_backlog(
+    backlog: &BacklogState,
+    history: &[Message],
+    viewport: ViewportTransform,
+    frame: &mut UiOverlayFrame,
+) {
+    let panel = BACKLOG_PANEL_RECT;
+    let content = BACKLOG_CONTENT_RECT;
+    let close = BACKLOG_CLOSE_RECT;
+    let track = BACKLOG_SCROLL_TRACK_RECT;
+
+    let (all, start, end, max_scroll) = resolve_backlog_lines(backlog, history);
+    let total = all.len();
+    let visible = &all[start..end];
+
+    let mut chrome = Vec::with_capacity(10);
+    // Full-surface dim backdrop.
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.surface_rect(),
+        0.0,
+        INK_SCRIM,
+        0.0,
+        [0.0; 4],
+    ));
+    // Rounded backlog panel.
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(panel),
+        viewport.map_len(10.0),
+        INK_PANEL_BG,
+        viewport.stroke_px(1.5),
+        INK_BORDER_MAIN,
+    ));
+    // Close button.
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(close),
+        viewport.map_len(6.0),
+        INK_SURFACE_ALT,
+        viewport.stroke_px(1.0),
+        INK_BORDER_SUB,
+    ));
+    // Header & footer dividers.
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(panel.x + 18.0, 86.0, panel.w - 36.0, 1.0)),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(panel.x + 18.0, 500.0, panel.w - 36.0, 1.0)),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+
+    // Vertical scrollbar track + proportional thumb.
+    chrome.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(track),
+        viewport.map_len(3.0),
+        INK_SCROLL_TRACK,
+        0.0,
+        [0.0; 4],
+    ));
+    if total > 0 {
+        let visible_count = (end - start).max(1);
+        let thumb_frac = (visible_count as f32 / total as f32).clamp(0.08, 1.0);
+        let thumb_h = (track.h * thumb_frac).clamp(24.0, track.h);
+        let travel = (track.h - thumb_h).max(0.0);
+        let scroll_frac = if max_scroll == 0 {
+            1.0
+        } else {
+            (start as f32 / max_scroll as f32).clamp(0.0, 1.0)
+        };
+        let thumb_rect = Rect::new(track.x, track.y + travel * scroll_frac, track.w, thumb_h);
+        chrome.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(thumb_rect),
+            viewport.map_len(3.0),
+            INK_SCROLL_THUMB,
+            0.0,
+            [0.0; 4],
+        ));
+    }
+    frame.sdf_batches.push(SdfBatch::new(chrome));
+
+    // Header title, visible range readout, close button label, footer hint.
+    frame.text_items.push(centered_text(
+        "消息回顾",
+        Rect::new(panel.x + 24.0, panel.y + 8.0, 240.0, 34.0),
+        21.0,
+        TextAlign::Left,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+    let range_text = if total == 0 {
+        "0..0 / 0".to_owned()
+    } else {
+        format!("{}..{} / {}", start + 1, end, total)
+    };
+    frame.text_items.push(centered_text(
+        range_text,
+        Rect::new(580.0, panel.y + 12.0, 260.0, 26.0),
+        14.0,
+        TextAlign::Right,
+        TEXT_MUTED,
+        400,
+        1.0,
+        viewport,
+    ));
+    frame.text_items.push(centered_text(
+        "关闭",
+        close,
+        15.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+    frame.text_items.push(centered_text(
+        "滚轮 / ↑↓ 翻页  PgUp/PgDn 整页  Esc 关闭",
+        Rect::new(panel.x + 18.0, 504.0, panel.w - 36.0, 24.0),
+        14.0,
+        TextAlign::Center,
+        TEXT_MUTED,
+        400,
+        1.0,
+        viewport,
+    ));
+
+    // Scissor-clipped message list area.
+    let clip = viewport.map_clip_u32(content);
+    let mut clipped_prims = Vec::with_capacity(visible.len() * 2 + 1);
+    if visible.is_empty() {
+        clipped_prims.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(Rect::new(
+                content.x + 8.0,
+                content.y + 8.0,
+                content.w - 16.0,
+                content.h - 16.0,
+            )),
+            viewport.map_len(6.0),
+            INK_ENTRY_TINT,
+            0.0,
+            [0.0; 4],
+        ));
+        frame.text_items.push(centered_text(
+            "暂无消息记录",
+            content,
+            17.0,
+            TextAlign::Center,
+            TEXT_MUTED,
+            400,
+            1.0,
+            viewport,
+        ));
+    } else {
+        let rows_per_page = backlog.visible_rows.max(1);
+        let row_stride = content.h / rows_per_page as f32;
+        for (idx, entry) in visible.iter().enumerate() {
+            let row_y = content.y + idx as f32 * row_stride;
+            if idx % 2 == 1 {
+                clipped_prims.push(SdfPrimitive::rounded_rect(
+                    viewport.map_rect(Rect::new(
+                        content.x + 2.0,
+                        row_y + 1.0,
+                        content.w - 4.0,
+                        (row_stride - 2.0).max(4.0),
+                    )),
+                    viewport.map_len(4.0),
+                    INK_ENTRY_TINT,
+                    0.0,
+                    [0.0; 4],
+                ));
+            }
+            clipped_prims.push(SdfPrimitive::rounded_rect(
+                viewport.map_rect(Rect::new(
+                    content.x + 6.0,
+                    row_y + 5.0,
+                    3.0,
+                    (row_stride - 10.0).max(4.0),
+                )),
+                viewport.map_len(1.5),
+                INK_ENTRY_BAR,
+                0.0,
+                [0.0; 4],
+            ));
+
+            let compact = entry.replace('\n', " ");
+            let text_rect = Rect::new(
+                content.x + 18.0,
+                row_y + 2.0,
+                (content.w - 24.0).max(20.0),
+                (row_stride - 4.0).max(16.0),
+            );
+            frame.text_items.push(centered_text(
+                compact,
+                text_rect,
+                16.0,
+                TextAlign::Left,
+                TEXT_PRIMARY,
+                400,
+                1.0,
+                viewport,
+            ));
+        }
+    }
+    frame
+        .sdf_batches
+        .push(SdfBatch::clipped(clip, clipped_prims));
+}
+
+fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+    let card = ModalState::PANEL_RECT;
+    let buttons = ModalState::button_rects();
+    let labels = modal.button_labels();
+
+    let mut prims = Vec::with_capacity(6);
+    // Full-surface dim backdrop.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.surface_rect(),
+        0.0,
+        INK_SCRIM,
+        0.0,
+        [0.0; 4],
+    ));
+    // Centered rounded modal card matching ModalState::PANEL_RECT.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(card),
+        viewport.map_len(12.0),
+        INK_PANEL_BG,
+        viewport.stroke_px(1.5),
+        INK_BORDER_MAIN,
+    ));
+    // Divider under title.
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(Rect::new(card.x + 24.0, card.y + 62.0, card.w - 48.0, 1.0)),
+        0.0,
+        INK_DIVIDER,
+        0.0,
+        [0.0; 4],
+    ));
+
+    // Title and explanatory body text.
+    frame.text_items.push(centered_text(
+        modal.title(),
+        Rect::new(card.x + 24.0, card.y + 18.0, card.w - 48.0, 36.0),
+        21.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+    frame.text_items.push(
+        TextItem::new(
+            modal.body(),
+            viewport.map_rect(Rect::new(card.x + 32.0, card.y + 84.0, card.w - 64.0, 86.0)),
+            viewport.font_px(17.0),
+        )
+        .with_align(TextAlign::Center)
+        .with_colour(TEXT_PRIMARY)
+        .with_weight(400),
+    );
+
+    // Confirm (0) and Cancel (1) buttons aligned with ModalState::button_rects().
+    for idx in 0..2 {
+        let selected = modal.selected == idx;
+        let hovered = modal.hover_button == Some(idx);
+        let (fill, border_w, border_col, text_col, weight) = if selected {
+            (
+                INK_CTRL_ACTIVE_BG,
+                viewport.stroke_px(2.0),
+                INK_BORDER_MAIN,
+                TEXT_ACTIVE_DARK,
+                700,
+            )
+        } else if hovered {
+            (
+                INK_CTRL_HOVER_BG,
+                viewport.stroke_px(1.5),
+                INK_BORDER_FOCUS,
+                TEXT_PRIMARY,
+                700,
+            )
+        } else {
+            (
+                INK_SURFACE_ALT,
+                viewport.stroke_px(1.0),
+                INK_BORDER_SUB,
+                TEXT_PRIMARY,
+                400,
+            )
+        };
+
+        prims.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(buttons[idx]),
+            viewport.map_len(8.0),
+            fill,
+            border_w,
+            border_col,
+        ));
+        frame.text_items.push(centered_text(
+            labels[idx],
+            buttons[idx],
+            16.0,
+            TextAlign::Center,
+            text_col,
+            weight,
+            1.0,
+            viewport,
+        ));
+    }
+
+    frame.sdf_batches.push(SdfBatch::new(prims));
+}
+
+fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+    let alpha = toast.alpha().clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+
+    let char_count = toast.message.chars().count() as f32;
+    let pill_w = (char_count * 16.0 + 48.0).clamp(220.0, 760.0);
+    let pill_h = 36.0;
+    let pill_rect = Rect::new((LOGICAL_W as f32 - pill_w) * 0.5, 524.0, pill_w, pill_h);
+
+    let fill = [
+        INK_TOAST_BG[0],
+        INK_TOAST_BG[1],
+        INK_TOAST_BG[2],
+        INK_TOAST_BG[3] * alpha,
+    ];
+    let border = [
+        INK_BORDER_MAIN[0],
+        INK_BORDER_MAIN[1],
+        INK_BORDER_MAIN[2],
+        0.55 * alpha,
+    ];
+
+    frame
+        .sdf_batches
+        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            viewport.map_rect(pill_rect),
+            viewport.map_len(pill_h * 0.5),
+            fill,
+            viewport.stroke_px(1.0),
+            border,
+        )]));
+
+    frame.text_items.push(centered_text(
+        toast.message.clone(),
+        pill_rect,
+        15.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        alpha,
+        viewport,
+    ));
+}
+
+fn build_touch_ripple(
+    logical_pos: [f32; 2],
+    progress: f32,
+    viewport: ViewportTransform,
+    frame: &mut UiOverlayFrame,
+) {
+    if !progress.is_finite() || !(0.0..1.0).contains(&progress) {
+        return;
+    }
+    let t = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+    let radius = viewport.map_len(8.0 + 26.0 * eased).max(1.0);
+    let stroke = viewport.map_len(3.0 - 1.8 * t).max(1.0);
+    let alpha = INK_RIPPLE[3] * (1.0 - t);
+    let center = viewport.map_pt(logical_pos[0], logical_pos[1]);
+
+    frame
+        .sdf_batches
+        .push(SdfBatch::new(vec![SdfPrimitive::ring(
+            center,
+            radius,
+            stroke,
+            [INK_RIPPLE[0], INK_RIPPLE[1], INK_RIPPLE[2], alpha],
+        )]));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centered_text(
+    text: impl Into<String>,
+    logical_rect: Rect,
+    logical_font_px: f32,
+    align: TextAlign,
+    colour: [u8; 3],
+    weight: u16,
+    alpha: f32,
+    viewport: ViewportTransform,
+) -> TextItem {
+    let line_h = logical_font_px * LINE_HEIGHT_FACTOR;
+    let y_pad = ((logical_rect.h - line_h) * 0.5).max(0.0);
+    let placed = Rect::new(
+        logical_rect.x,
+        logical_rect.y + y_pad,
+        logical_rect.w,
+        (logical_rect.h - y_pad).max(1.0),
+    );
+    TextItem::new(
+        text,
+        viewport.map_rect(placed),
+        viewport.font_px(logical_font_px),
+    )
+    .with_align(align)
+    .with_colour(colour)
+    .with_weight(weight)
+    .with_alpha(alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::cli::{EyeCarePreset, ScalePreset};
+    use crate::ui_state::ModalKind;
+
+    fn sample_history(count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|i| Message {
+                text: format!("对话内容 #{i}"),
+                face: None,
+                frames: 1,
+            })
+            .collect()
+    }
+
+    fn approx_rect(actual: [f32; 4], expected: [f32; 4]) {
+        for i in 0..4 {
+            assert!(
+                (actual[i] - expected[i]).abs() < 1e-3,
+                "rect[{i}] mismatch: actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_overlay_produces_zero_batches_and_zero_text_items() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let frame = build_ui_overlay(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            ViewportTransform::identity(),
+            None,
+        );
+        assert!(frame.is_empty());
+        assert_eq!(frame.sdf_batches.len(), 0);
+        assert_eq!(frame.text_items.len(), 0);
+    }
+
+    #[test]
+    fn quick_settings_renders_panel_five_rows_and_matches_viewport_transform() {
+        let mut overlay = OverlayState::new();
+        overlay.quick_settings.open();
+        overlay.quick_settings.cursor = 2;
+        overlay.quick_settings.hover_row = Some(0);
+        overlay.quick_settings.hover_segment = Some(1);
+
+        let cfg = FrontendConfig {
+            eye_care: EyeCarePreset::WarmPaper,
+            scale_mode: ScalePreset::FitLinear,
+            auto_save_slot: Some(3),
+            remember_window: false,
+            idle_throttle: Some(true),
+            ..FrontendConfig::default()
+        };
+        let viewport = ViewportTransform::new([2560, 1440], [256.0, 144.0], 2.0);
+        let frame = build_ui_overlay(&overlay, &cfg, &[], true, viewport, None);
+
+        assert_eq!(frame.sdf_batches.len(), 1);
+        let prims = &frame.sdf_batches[0].primitives;
+        // Full-surface backdrop matches swapchain physical size.
+        approx_rect(prims[0].rect, [0.0, 0.0, 2560.0, 1440.0]);
+        // Panel card aligns pixel-for-pixel with QuickSettingsState::PANEL_RECT.
+        approx_rect(
+            prims[1].rect,
+            viewport.map_rect(QuickSettingsState::PANEL_RECT),
+        );
+        // Close button aligns with QuickSettingsState::CLOSE_RECT.
+        approx_rect(
+            prims[2].rect,
+            viewport.map_rect(QuickSettingsState::CLOSE_RECT),
+        );
+
+        // Selected row 2 highlight pill aligns with QuickSettingsState::row_rect(2).
+        let expected_row2 = viewport.map_rect(QuickSettingsState::row_rect(2));
+        assert!(
+            prims
+                .iter()
+                .any(|p| p.rect == expected_row2 && p.fill_color == INK_ROW_SELECTED),
+            "expected selected row pill aligned with QuickSettingsState::row_rect(2)"
+        );
+
+        // Stepper box aligns with QuickSettingsState::control_rect(2).
+        let expected_ctrl2 = viewport.map_rect(QuickSettingsState::control_rect(2));
+        assert!(
+            prims.iter().any(|p| p.rect == expected_ctrl2),
+            "expected auto-save stepper aligned with QuickSettingsState::control_rect(2)"
+        );
+
+        // Verify all 5 row labels, title, value badge, and footer hint exist.
+        let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.contains(&"快捷设置"));
+        assert!(texts.contains(&"护眼色调"));
+        assert!(texts.contains(&"画面缩放"));
+        assert!(texts.contains(&"每日自动存档"));
+        assert!(texts.contains(&"记忆窗口位置"));
+        assert!(texts.contains(&"静止节能降帧"));
+        assert!(texts.contains(&"槽位 3"));
+        assert!(texts.contains(&"↑↓ 选择  ←→/Enter 切换  Esc 关闭"));
+    }
+
+    #[test]
+    fn backlog_renders_clipped_batch_scrollbar_messages_and_clamps_scissor() {
+        let history = sample_history(25);
+        let mut overlay = OverlayState::new();
+        let lines: Vec<String> = history.iter().map(|m| m.text.clone()).collect();
+        overlay.backlog.visible_rows = 10;
+        overlay.backlog.open_with(&lines);
+        overlay.backlog.page_up(); // range 5..15
+
+        // Oversized offset so BACKLOG_CONTENT_RECT partially extends outside surface_size.
+        let viewport = ViewportTransform::new([800, 500], [-120.0, -40.0], 1.25);
+        let frame = build_ui_overlay(
+            &overlay,
+            &FrontendConfig::default(),
+            &history,
+            false,
+            viewport,
+            None,
+        );
+
+        assert_eq!(frame.sdf_batches.len(), 2);
+        assert_eq!(frame.sdf_batches[0].clip, None);
+        let clip = frame.sdf_batches[1]
+            .clip
+            .expect("backlog list batch must carry a scissor clip");
+        assert!(clip[0] + clip[2] <= viewport.surface_size[0]);
+        assert!(clip[1] + clip[3] <= viewport.surface_size[1]);
+        assert!(clip[2] > 0 && clip[3] > 0);
+
+        // Chrome batch includes both scrollbar track and thumb.
+        let chrome = &frame.sdf_batches[0].primitives;
+        assert!(chrome.iter().any(|p| p.fill_color == INK_SCROLL_TRACK));
+        assert!(chrome.iter().any(|p| p.fill_color == INK_SCROLL_THUMB));
+
+        let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.contains(&"消息回顾"));
+        assert!(texts.contains(&"6..15 / 25"));
+        assert!(texts.contains(&"对话内容 #5"));
+        assert!(texts.contains(&"对话内容 #14"));
+        assert!(!texts.contains(&"对话内容 #15"));
+    }
+
+    #[test]
+    fn backlog_empty_and_history_fallback_work() {
+        let mut overlay = OverlayState::new();
+        overlay.backlog.open = true;
+        let viewport = ViewportTransform::identity();
+
+        // Completely empty history renders empty-state placeholder.
+        let empty_frame = build_ui_overlay(
+            &overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        assert!(empty_frame
+            .text_items
+            .iter()
+            .any(|t| t.text == "暂无消息记录"));
+        assert!(empty_frame.text_items.iter().any(|t| t.text == "0..0 / 0"));
+
+        // When backlog.entries was not pre-populated, falls back to history slice.
+        let history = sample_history(3);
+        let fallback_frame = build_ui_overlay(
+            &overlay,
+            &FrontendConfig::default(),
+            &history,
+            false,
+            viewport,
+            None,
+        );
+        assert!(fallback_frame
+            .text_items
+            .iter()
+            .any(|t| t.text == "对话内容 #0"));
+        assert!(fallback_frame
+            .text_items
+            .iter()
+            .any(|t| t.text == "对话内容 #2"));
+        assert!(fallback_frame
+            .text_items
+            .iter()
+            .any(|t| t.text == "1..3 / 3"));
+    }
+
+    #[test]
+    fn modal_renders_card_two_buttons_and_text_for_all_variants() {
+        let kinds = [
+            ModalKind::OverwriteSave {
+                slot: 2,
+                label: "Day 4".to_owned(),
+            },
+            ModalKind::RecoverBgResume {
+                path: PathBuf::from("_bg_resume.sav"),
+            },
+            ModalKind::ConfirmReturnToTitle,
+            ModalKind::ConfirmQuit,
+        ];
+        let viewport = ViewportTransform::new([1920, 1080], [0.0, 0.0], 1.875);
+        let expected_card = viewport.map_rect(ModalState::PANEL_RECT);
+        let expected_buttons = ModalState::button_rects();
+
+        for kind in kinds {
+            let mut modal = ModalState::new(kind);
+            modal.selected = 1;
+            let expected_title = modal.title();
+            let expected_body = modal.body();
+            let expected_labels = modal.button_labels();
+
+            let mut overlay = OverlayState::new();
+            overlay.modal = Some(modal);
+
+            let frame = build_ui_overlay(
+                &overlay,
+                &FrontendConfig::default(),
+                &[],
+                false,
+                viewport,
+                None,
+            );
+            assert_eq!(frame.sdf_batches.len(), 1);
+            let prims = &frame.sdf_batches[0].primitives;
+            approx_rect(prims[1].rect, expected_card);
+
+            // Both confirm and cancel buttons match ModalState::button_rects().
+            let confirm_rect = viewport.map_rect(expected_buttons[0]);
+            let cancel_rect = viewport.map_rect(expected_buttons[1]);
+            assert!(prims.iter().any(|p| p.rect == confirm_rect));
+            assert!(prims
+                .iter()
+                .any(|p| p.rect == cancel_rect && p.fill_color == INK_CTRL_ACTIVE_BG));
+
+            let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
+            assert!(texts.contains(&expected_title));
+            assert!(texts.contains(&expected_body.as_str()));
+            assert!(texts.contains(&expected_labels[0]));
+            assert!(texts.contains(&expected_labels[1]));
+        }
+    }
+
+    #[test]
+    fn toast_respects_alpha_fade_and_suppresses_when_expired() {
+        let mut overlay = OverlayState::new();
+        overlay.show_toast("已自动保存到槽位 1", 1.0);
+        overlay.tick(0.75); // remaining = 0.25, fade = 0.5 -> alpha = 0.5
+
+        let viewport = ViewportTransform::identity();
+        let mid_frame = build_ui_overlay(
+            &overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        assert_eq!(mid_frame.sdf_batches.len(), 1);
+        assert_eq!(mid_frame.text_items.len(), 1);
+        let pill = mid_frame.sdf_batches[0].primitives[0];
+        assert!((pill.fill_color[3] - INK_TOAST_BG[3] * 0.5).abs() < 1e-3);
+        assert!((mid_frame.text_items[0].alpha - 0.5).abs() < 1e-3);
+
+        // Expired toast emits nothing.
+        let mut expired = OverlayState::new();
+        expired.toast = Some(ToastState::new("expired", 0.0));
+        let empty = build_ui_overlay(
+            &expired,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn touch_ripple_expands_and_fades_as_ring_primitive() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+
+        let early = build_ui_overlay(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            Some(([512.0, 288.0], 0.1)),
+        );
+        let late = build_ui_overlay(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            Some(([512.0, 288.0], 0.8)),
+        );
+        let done = build_ui_overlay(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            Some(([512.0, 288.0], 1.0)),
+        );
+
+        assert_eq!(early.sdf_batches.len(), 1);
+        assert_eq!(late.sdf_batches.len(), 1);
+        assert!(done.is_empty());
+
+        let p_early = early.sdf_batches[0].primitives[0];
+        let p_late = late.sdf_batches[0].primitives[0];
+        assert_eq!(p_early.params[3], SdfPrimitive::SHAPE_RING);
+        assert_eq!(p_late.params[3], SdfPrimitive::SHAPE_RING);
+        // Radius expands while stroke alpha fades smoothly toward zero.
+        assert!(p_late.params[0] > p_early.params[0]);
+        assert!(p_late.border_color[3] < p_early.border_color[3]);
+        assert!(p_late.border_color[3] > 0.0);
+    }
+
+    #[test]
+    fn viewport_transform_maps_and_clamps_scissor_edges() {
+        let vp = ViewportTransform::from_surface_and_mode([1920, 1080], ScaleMode::FitLinear);
+        assert_eq!(vp.surface_size, [1920, 1080]);
+        assert!((vp.scale - 1.875).abs() < 1e-4);
+        assert_eq!(vp.map_pt(0.0, 0.0), vp.offset);
+        assert!((vp.map_len(100.0) - 187.5).abs() < 1e-3);
+
+        // Partially out-of-bounds rect clamps cleanly within surface_size.
+        let shifted = ViewportTransform::new([640, 360], [-50.0, -20.0], 1.0);
+        let clip = shifted.map_clip_u32(Rect::new(0.0, 0.0, 800.0, 500.0));
+        assert_eq!(clip, [0, 0, 640, 360]);
+
+        // Completely outside or zero-sized rect yields [0, 0, 0, 0].
+        assert_eq!(
+            shifted.map_clip_u32(Rect::new(900.0, 0.0, 100.0, 100.0)),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            shifted.map_clip_u32(Rect::new(100.0, 100.0, 0.0, 50.0)),
+            [0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn quick_settings_rendered_segments_match_hit_testing() {
+        let mut overlay = OverlayState::new();
+        overlay.quick_settings.open();
+        let cfg = FrontendConfig {
+            auto_save_slot: None,
+            ..FrontendConfig::default()
+        };
+        let viewport = ViewportTransform::new([2560, 1440], [256.0, 144.0], 2.0);
+        let frame = build_ui_overlay(&overlay, &cfg, &[], false, viewport, None);
+        let prims = &frame.sdf_batches[0].primitives;
+
+        // Verify every segmented row's rendered rectangles hit-test back to the same segment index.
+        for row in [0usize, 1, 3, 4] {
+            let count = QuickSettingsRow::from_index(row).unwrap().segment_count();
+            let ctrl = QuickSettingsState::control_rect(row);
+            let seg_w = ctrl.w / count as f32;
+            for seg in 0..count {
+                let logical_seg = Rect::new(ctrl.x + seg as f32 * seg_w, ctrl.y, seg_w, ctrl.h);
+                let phys_seg = viewport.map_rect(logical_seg);
+                assert!(
+                    prims.iter().any(|p| p.rect == phys_seg),
+                    "missing rendered segment ({row}, {seg})"
+                );
+                let cx = logical_seg.x + logical_seg.w * 0.5;
+                let cy = logical_seg.y + logical_seg.h * 0.5;
+                assert_eq!(QuickSettingsState::segment_at(row, cx, cy), Some(seg));
+            }
+        }
+        assert!(frame.text_items.iter().any(|t| t.text == "关闭"));
+    }
+
+    #[test]
+    fn logical_hud_builds_ap_bar_and_respects_clean_view() {
+        assert!(build_logical_hud(None, false).is_empty());
+        assert!(build_logical_hud(Some((3, 0)), false).is_empty());
+        assert!(build_logical_hud(Some((3, 5)), true).is_empty());
+
+        let batches = build_logical_hud(Some((3, 5)), false);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].clip, None);
+        let prims = &batches[0].primitives;
+        // 1 outer track + 1 filled bar + 4 segment dividers for max=5.
+        assert_eq!(prims.len(), 6);
+        assert_eq!(prims[0].rect, Game::hud_action_bar_rect());
+        assert!(prims[1].rect[2] > 0.0 && prims[1].rect[2] < prims[0].rect[2]);
+
+        // Zero current AP omits the fill bar while keeping track + dividers.
+        let zero_ap = build_logical_hud(Some((0, 5)), false);
+        assert_eq!(zero_ap[0].primitives.len(), 5);
+    }
+}

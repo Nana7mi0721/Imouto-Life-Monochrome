@@ -1,19 +1,21 @@
-//! Audio backend for the WOLF RPG Editor reimplementation (milestone M4).
+//! Audio backend for the WOLF RPG Editor reimplementation.
 //!
 //! Layers:
-//! * [`decode`] — decode ogg-vorbis / mp3 / wav files into interleaved f32 PCM.
-//! * [`mixer`] — offline-testable software mixer (1 BGM + N SE, resampling, looping, fades).
-//! * [`engine`] — output engine backed by cpal, with a silent null backend fallback.
-//!
-//! See `docs/AUDIO.md` for the design and the `Game::sound` wiring instructions.
+//! * [`decode`] — decode ogg-vorbis / mp3 / wav / flac files or byte buffers into interleaved f32 PCM.
+//! * [`stream`] — bounded-memory (< 2 MiB/track) background streaming decoder for BGM/BGS.
+//! * [`mixer`] — offline-testable software mixer (BGM + BGS + N SE, resampling, pitch, fades, pause).
+//! * [`engine`] — output engine backed by cpal with null fallback, byte-source loader, SE LRU cache,
+//!   pause/resume, and stream recovery.
 
 pub mod decode;
 pub mod engine;
 pub mod mixer;
+pub mod stream;
 
-pub use decode::{decode_bytes, decode_file, AudioSource, DecodedAudio};
-pub use engine::Engine;
+pub use decode::{decode_bytes, decode_bytes_with_hint, decode_file, AudioSource, DecodedAudio};
+pub use engine::{AudioLoader, Engine, SE_CACHE_MAX_BYTES, SE_CACHE_MAX_ENTRIES};
 pub use mixer::{Mixer, MAX_SE_VOICES};
+pub use stream::{StreamLoop, StreamVoiceSource, StreamingAudio, STREAM_RING_CAPACITY_SAMPLES};
 
 use std::fmt;
 

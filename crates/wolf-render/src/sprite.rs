@@ -7,6 +7,53 @@
 
 use bytemuck::{Pod, Zeroable};
 
+/// WOLF picture blend mode (opcode 150 / DxLib blend states).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    /// Straight-alpha compositing (`Src * SrcAlpha + Dst * (1 - SrcAlpha)`).
+    #[default]
+    Normal = 0,
+    /// Additive blending (`Src * SrcAlpha + Dst`).
+    Add = 1,
+    /// Subtractive blending (`Dst - Src * SrcAlpha`).
+    Sub = 2,
+    /// Multiplicative blending (`Dst * Src`, ignoring picture opacity per WOLF manual).
+    Mul = 3,
+}
+
+impl BlendMode {
+    /// Decode a raw WOLF blend integer (`0..=3`), defaulting unknown values to [`Self::Normal`].
+    #[must_use]
+    pub const fn from_wolf(raw: i32) -> Self {
+        match raw {
+            1 => Self::Add,
+            2 => Self::Sub,
+            3 => Self::Mul,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Zero-based index into the renderer's 4-pipeline array.
+    #[must_use]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One sprite quad annotated with its atlas page, blend mode and Z layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PagedSprite {
+    /// Atlas page index uploaded via [`crate::Renderer::set_atlas_page`].
+    pub page: u32,
+    /// Hardware blend mode for this sprite.
+    pub blend: BlendMode,
+    /// Draw-order Z coordinate (ascending; equal Z renders sprites before texts).
+    pub z: i32,
+    /// Quad geometry, UV sub-rect and tint payload.
+    pub instance: SpriteInstance,
+}
+
 /// One quad, in logical (1024x576) pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]

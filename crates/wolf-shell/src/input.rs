@@ -1,0 +1,996 @@
+//! Keyboard, mouse, scroll wheel, Escape, and touch gesture routing for `wolf-shell`.
+//!
+//! Preserves exact WOLF physical keycode encoding (DirectInput set-1 scancode + 100),
+//! live `Sys52..57` key-config translation, inter-frame click/key latching, 6-branch
+//! Escape routing, clean-view toggle, and 15-second orphan touch contact self-healing.
+
+use std::time::{Duration, Instant};
+
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
+use wolf_game::key;
+
+/// Mouse button bitmask: left button.
+pub const MOUSE_LEFT: u32 = 1;
+/// Mouse button bitmask: right button.
+pub const MOUSE_RIGHT: u32 = 2;
+/// Mouse button bitmask: middle button.
+pub const MOUSE_MIDDLE: u32 = 4;
+
+/// Shipped default `Sys52..57` key configuration (`Z=144, X=145, C=146`).
+pub const DEFAULT_KEY_CONFIG: [u32; 6] = [144, 16, 145, 32, 146, 64];
+
+/// WOLF raw key code for Escape (`0x01 + 100`).
+pub const WOLF_ESCAPE: u32 = 101;
+/// WOLF raw key code for Backspace (`0x0E + 100`).
+pub const WOLF_BACKSPACE: u32 = 114;
+/// WOLF raw key code for Enter (`0x1C + 100`).
+pub const WOLF_ENTER: u32 = 128;
+/// WOLF raw key code for Up Arrow (`0x48 + 100`).
+pub const WOLF_UP: u32 = 172;
+/// WOLF raw key code for Left Arrow (`0x4B + 100`).
+pub const WOLF_LEFT: u32 = 175;
+/// WOLF raw key code for Right Arrow (`0x4D + 100`).
+pub const WOLF_RIGHT: u32 = 177;
+/// WOLF raw key code for Down Arrow (`0x50 + 100`).
+pub const WOLF_DOWN: u32 = 180;
+/// WOLF fast-forward control key code injected during touch hold-to-skip.
+pub const WOLF_KEY_CTRL_SKIP: i32 = 117;
+
+/// Single-finger hold duration required to engage fast-forward skip (0.38 s).
+pub const LONG_PRESS_THRESHOLD: Duration = Duration::from_millis(380);
+
+/// Timeout after which stale touch contacts without move/end events are pruned (15 s).
+pub const ORPHAN_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum travel in logical pixels for a single-finger tap or hold-to-skip.
+pub const TOUCH_TAP_MAX_MOVE: f32 = 24.0;
+
+/// Maximum travel in logical pixels for a two-finger cancel tap.
+pub const TOUCH_TWO_FINGER_MAX_MOVE: f32 = 36.0;
+
+/// Context evaluated by the 6-branch Escape key router.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EscapeContext {
+    /// A frontend confirmation/recovery modal is open.
+    pub modal_open: bool,
+    /// The quick-settings overlay is open.
+    pub quick_settings_open: bool,
+    /// The dialogue backlog overlay is open.
+    pub backlog_open: bool,
+    /// Clean-view (UI hidden) mode is active.
+    pub clean_view: bool,
+    /// The WOLF runtime is inside a submenu (album, settings, status, etc.).
+    pub in_submenu: bool,
+    /// The WOLF 12xxx save-grid screen is active.
+    pub save_ui_active: bool,
+    /// The WOLF runtime is on the title screen.
+    pub at_title: bool,
+}
+
+/// Action returned by [`route_escape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// Dismiss the active modal dialog.
+    CloseModal,
+    /// Close the quick-settings overlay.
+    CloseQuickSettings,
+    /// Close the dialogue backlog overlay.
+    CloseBacklog,
+    /// Leave clean-view mode and restore hidden UI layers.
+    ExitCleanView,
+    /// Forward a cancel input to the WOLF runtime (submenus / save grid).
+    ForwardCancelToGame,
+    /// Open the quick-settings overlay from the free map or title screen.
+    OpenQuickSettings,
+}
+
+/// Routes an `Escape` press across the 6 frontend/runtime precedence branches.
+#[must_use]
+pub const fn route_escape(ctx: EscapeContext) -> EscapeAction {
+    if ctx.modal_open {
+        EscapeAction::CloseModal
+    } else if ctx.quick_settings_open {
+        EscapeAction::CloseQuickSettings
+    } else if ctx.backlog_open {
+        EscapeAction::CloseBacklog
+    } else if ctx.clean_view {
+        EscapeAction::ExitCleanView
+    } else if ctx.in_submenu || ctx.save_ui_active {
+        EscapeAction::ForwardCancelToGame
+    } else {
+        EscapeAction::OpenQuickSettings
+    }
+}
+
+/// Context evaluated by the scroll-wheel router.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WheelContext {
+    /// A modal dialog is open (consumes wheel).
+    pub modal_open: bool,
+    /// The quick-settings panel is open (consumes wheel).
+    pub quick_settings_open: bool,
+    /// The dialogue backlog overlay is open.
+    pub backlog_open: bool,
+    /// Clean-view mode is active (ignores wheel).
+    pub clean_view: bool,
+    /// A WOLF choice panel is currently displayed.
+    pub choices_active: bool,
+    /// The WOLF 12xxx save-grid is currently displayed.
+    pub save_ui_active: bool,
+    /// A WOLF dialogue message box is currently active.
+    pub message_active: bool,
+}
+
+/// Semantic action returned by [`route_wheel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelAction {
+    /// Move the WOLF choice cursor (`-1` up, `+1` down).
+    ChoiceMove(i32),
+    /// Flip the 12xxx save-grid page (`-1` previous page, `+1` next page).
+    SaveGridPage(i32),
+    /// Open the dialogue backlog (triggered by scrolling up during dialogue).
+    OpenBacklog,
+    /// Scroll the already-open backlog (`>0` scroll up toward older, `<0` down).
+    BacklogScroll(i32),
+    /// No wheel action applies in the current state.
+    None,
+}
+
+/// Routes a discrete mouse wheel delta (`delta > 0` = scroll up, `delta < 0` = scroll down).
+#[must_use]
+pub const fn route_wheel(delta: i32, ctx: WheelContext) -> WheelAction {
+    if delta == 0 || ctx.modal_open || ctx.quick_settings_open || ctx.clean_view {
+        return WheelAction::None;
+    }
+    if ctx.backlog_open {
+        return WheelAction::BacklogScroll(delta);
+    }
+    if ctx.choices_active {
+        return WheelAction::ChoiceMove(if delta > 0 { -1 } else { 1 });
+    }
+    if ctx.save_ui_active {
+        return WheelAction::SaveGridPage(if delta > 0 { -1 } else { 1 });
+    }
+    if ctx.message_active && delta > 0 {
+        return WheelAction::OpenBacklog;
+    }
+    WheelAction::None
+}
+
+/// Returns true if `code` toggles clean-view mode (`H`).
+#[must_use]
+pub const fn is_clean_view_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::KeyH)
+}
+
+/// Returns true if `button` toggles clean-view mode (middle mouse button).
+#[must_use]
+pub const fn is_clean_view_mouse(button: MouseButton) -> bool {
+    matches!(button, MouseButton::Middle)
+}
+
+/// Translates a `winit` mouse button to the WOLF button bitmask (`1` left, `2` right, `4` middle).
+#[must_use]
+pub const fn mouse_button_mask(button: MouseButton) -> u32 {
+    match button {
+        MouseButton::Left => MOUSE_LEFT,
+        MouseButton::Right => MOUSE_RIGHT,
+        MouseButton::Middle => MOUSE_MIDDLE,
+        MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => 0,
+    }
+}
+
+/// Maps a physical `winit::keyboard::KeyCode` to WOLF's raw keyboard code
+/// (DirectInput set-1 scancode + 100), matching `wolf-cli/src/play.rs` and `WolfKeys.gd`.
+#[must_use]
+pub const fn keycode_to_raw_wolf_code(code: KeyCode) -> Option<i32> {
+    use KeyCode as K;
+    let scancode: u8 = match code {
+        K::Escape => 0x01,
+        K::Digit1 => 0x02,
+        K::Digit2 => 0x03,
+        K::Digit3 => 0x04,
+        K::Digit4 => 0x05,
+        K::Digit5 => 0x06,
+        K::Digit6 => 0x07,
+        K::Digit7 => 0x08,
+        K::Digit8 => 0x09,
+        K::Digit9 => 0x0A,
+        K::Digit0 => 0x0B,
+        K::Minus => 0x0C,
+        K::Equal => 0x0D,
+        K::Backspace => 0x0E,
+        K::Tab => 0x0F,
+        K::KeyQ => 0x10,
+        K::KeyW => 0x11,
+        K::KeyE => 0x12,
+        K::KeyR => 0x13,
+        K::KeyT => 0x14,
+        K::KeyY => 0x15,
+        K::KeyU => 0x16,
+        K::KeyI => 0x17,
+        K::KeyO => 0x18,
+        K::KeyP => 0x19,
+        K::BracketLeft => 0x1A,
+        K::BracketRight => 0x1B,
+        K::Enter | K::NumpadEnter => 0x1C,
+        K::ControlLeft | K::ControlRight => 0x1D,
+        K::KeyA => 0x1E,
+        K::KeyS => 0x1F,
+        K::KeyD => 0x20,
+        K::KeyF => 0x21,
+        K::KeyG => 0x22,
+        K::KeyH => 0x23,
+        K::KeyJ => 0x24,
+        K::KeyK => 0x25,
+        K::KeyL => 0x26,
+        K::Semicolon => 0x27,
+        K::Quote => 0x28,
+        K::Backquote => 0x29,
+        K::ShiftLeft => 0x2A,
+        K::Backslash => 0x2B,
+        K::KeyZ => 0x2C,
+        K::KeyX => 0x2D,
+        K::KeyC => 0x2E,
+        K::KeyV => 0x2F,
+        K::KeyB => 0x30,
+        K::KeyN => 0x31,
+        K::KeyM => 0x32,
+        K::Comma => 0x33,
+        K::Period => 0x34,
+        K::Slash => 0x35,
+        K::ShiftRight => 0x36,
+        K::NumpadMultiply => 0x37,
+        K::AltLeft | K::AltRight => 0x38,
+        K::Space => 0x39,
+        K::CapsLock => 0x3A,
+        K::F1 => 0x3B,
+        K::F2 => 0x3C,
+        K::F3 => 0x3D,
+        K::F4 => 0x3E,
+        K::F5 => 0x3F,
+        K::F6 => 0x40,
+        K::F7 => 0x41,
+        K::F8 => 0x42,
+        K::F9 => 0x43,
+        K::F10 => 0x44,
+        K::NumLock => 0x45,
+        K::ScrollLock => 0x46,
+        K::Numpad7 | K::Home => 0x47,
+        K::Numpad8 | K::ArrowUp => 0x48,
+        K::Numpad9 | K::PageUp => 0x49,
+        K::NumpadSubtract => 0x4A,
+        K::Numpad4 | K::ArrowLeft => 0x4B,
+        K::Numpad5 => 0x4C,
+        K::Numpad6 | K::ArrowRight => 0x4D,
+        K::NumpadAdd => 0x4E,
+        K::Numpad1 | K::End => 0x4F,
+        K::Numpad2 | K::ArrowDown => 0x50,
+        K::Numpad3 | K::PageDown => 0x51,
+        K::Numpad0 | K::Insert => 0x52,
+        K::NumpadDecimal | K::Delete => 0x53,
+        K::F11 => 0x57,
+        K::F12 => 0x58,
+        _ => return None,
+    };
+    Some(key::keyboard_code(scancode))
+}
+
+/// Maps a physical `winit::keyboard::KeyCode` to fixed `wolf_game::key::*` bits
+/// (arrows, Enter, Backspace, Escape).
+#[must_use]
+pub const fn fixed_wolf_bit(code: KeyCode) -> u32 {
+    use KeyCode as K;
+    match code {
+        K::ArrowUp => key::UP,
+        K::ArrowDown => key::DOWN,
+        K::ArrowLeft => key::LEFT,
+        K::ArrowRight => key::RIGHT,
+        K::Enter | K::NumpadEnter => key::OK,
+        K::Backspace | K::Escape => key::CANCEL,
+        _ => 0,
+    }
+}
+
+/// Translates a `winit::keyboard::KeyCode` to the full `wolf_game::key::*` bitmask
+/// using live `Sys52..57` bindings (`key_config[0/2/4]` = decide/cancel/sub).
+#[must_use]
+pub const fn keycode_to_wolf_bit(code: KeyCode, key_config: &[u32; 6]) -> u32 {
+    let mut bits = fixed_wolf_bit(code);
+    if let Some(raw) = keycode_to_raw_wolf_code(code) {
+        let raw_u32 = raw as u32;
+        if raw_u32 == key_config[0] || raw_u32 == WOLF_ENTER {
+            bits |= key::OK;
+        }
+        if raw_u32 == key_config[2] || raw_u32 == WOLF_BACKSPACE || raw_u32 == WOLF_ESCAPE {
+            bits |= key::CANCEL;
+        }
+        if raw_u32 == key_config[4] {
+            bits |= key::SUB;
+        }
+    }
+    bits
+}
+
+/// Translates a slice of held WOLF raw key codes into the `wolf_game::key::*` bitmask.
+#[must_use]
+pub fn bits_for_raw_codes(raw_codes: &[i32], key_config: &[u32; 6]) -> u32 {
+    let mut bits = 0u32;
+    for &raw in raw_codes {
+        let code = raw as u32;
+        match code {
+            WOLF_UP => bits |= key::UP,
+            WOLF_DOWN => bits |= key::DOWN,
+            WOLF_LEFT => bits |= key::LEFT,
+            WOLF_RIGHT => bits |= key::RIGHT,
+            WOLF_ENTER => bits |= key::OK,
+            WOLF_BACKSPACE | WOLF_ESCAPE => bits |= key::CANCEL,
+            _ => {}
+        }
+        if code == key_config[0] {
+            bits |= key::OK;
+        }
+        if code == key_config[2] {
+            bits |= key::CANCEL;
+        }
+        if code == key_config[4] {
+            bits |= key::SUB;
+        }
+    }
+    bits
+}
+
+/// Completed touch gesture reported when the final finger lifts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchGesture {
+    /// No discrete gesture emitted (drag, cancelled, or hold-skip release).
+    None,
+    /// Single-finger tap mapped to a logical left click at `[x, y]`.
+    SingleTap([i32; 2]),
+    /// Two-finger tap mapped to a right-click cancel.
+    TwoFingerCancel,
+}
+
+/// Input snapshot consumed once per 60 Hz logic frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameInputSnapshot {
+    /// Logical WOLF key bitmask (`wolf_game::key::*`).
+    pub key_bits: u32,
+    /// Raw WOLF key codes in press order (`scancode + 100`).
+    pub raw_keys: Vec<i32>,
+    /// Pointer position in `1024x576` logical coordinates (or `[-1, -1]` outside).
+    pub mouse_pos: [i32; 2],
+    /// Mouse button bitmask (`1` left, `2` right, `4` middle).
+    pub mouse_buttons: u32,
+    /// Accumulated discrete wheel notches since the previous logic tick.
+    pub wheel_delta: i32,
+    /// True while touch long-press fast-forward is engaged.
+    pub hold_skip_active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TouchContact {
+    id: u64,
+    start: [f32; 2],
+    started_at: Instant,
+    last_seen: Instant,
+}
+
+/// Stateful host input router with inter-frame edge latching and touch self-healing.
+#[derive(Debug)]
+pub struct InputRouter {
+    held_keys: Vec<KeyCode>,
+    latched_keys: Vec<KeyCode>,
+    mouse_pos: [i32; 2],
+    mouse_held: u32,
+    mouse_latched: u32,
+    mouse_latched_pos: Option<[i32; 2]>,
+    wheel_delta: i32,
+    key_config: [u32; 6],
+    touches: Vec<TouchContact>,
+    touch_max_fingers: usize,
+    touch_max_move: f32,
+    hold_skip_active: bool,
+    hold_skip_fired: bool,
+}
+
+impl Default for InputRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputRouter {
+    /// Creates an empty input router with shipped `Sys52..57` defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            held_keys: Vec::new(),
+            latched_keys: Vec::new(),
+            mouse_pos: [-1, -1],
+            mouse_held: 0,
+            mouse_latched: 0,
+            mouse_latched_pos: None,
+            wheel_delta: 0,
+            key_config: DEFAULT_KEY_CONFIG,
+            touches: Vec::new(),
+            touch_max_fingers: 0,
+            touch_max_move: 0.0,
+            hold_skip_active: false,
+            hold_skip_fired: false,
+        }
+    }
+
+    /// Updates live `Sys52..57` key bindings from `Game::live_settings().key_config`.
+    pub fn set_key_config(&mut self, config: [u32; 6]) {
+        self.key_config = config;
+    }
+
+    /// Latches a physical key press so even a sub-16.67 ms press+release is seen by
+    /// the next logic frame.
+    pub fn latch_key_press(&mut self, code: KeyCode) {
+        if !self.held_keys.contains(&code) {
+            self.held_keys.push(code);
+        }
+        if !self.latched_keys.contains(&code) {
+            self.latched_keys.push(code);
+        }
+    }
+
+    /// Releases a held physical key while keeping any unconsumed frame-edge latch intact.
+    pub fn release_key(&mut self, code: KeyCode) {
+        self.held_keys.retain(|&held| held != code);
+    }
+
+    /// Updates the current pointer position in `1024x576` logical coordinates.
+    pub fn set_mouse_pos(&mut self, pos: [i32; 2]) {
+        self.mouse_pos = pos;
+    }
+
+    /// Latches a mouse button press and its logical coordinate so a fast click+release
+    /// within one logic tick never drops an edge.
+    pub fn latch_mouse_click(&mut self, button_mask: u32, pos: [i32; 2]) {
+        if button_mask == 0 {
+            return;
+        }
+        self.mouse_pos = pos;
+        self.mouse_held |= button_mask;
+        self.mouse_latched |= button_mask;
+        self.mouse_latched_pos = Some(pos);
+    }
+
+    /// Releases a held mouse button while keeping any unconsumed frame-edge latch intact.
+    pub fn release_mouse_button(&mut self, button_mask: u32) {
+        self.mouse_held &= !button_mask;
+    }
+
+    /// Accumulates discrete scroll-wheel notches (`>0` up, `<0` down).
+    pub fn accumulate_wheel(&mut self, delta: i32) {
+        self.wheel_delta = self.wheel_delta.saturating_add(delta);
+    }
+
+    /// Consumes the combined held + latched state for one 60 Hz logic frame and clears
+    /// one-shot latches and wheel deltas.
+    pub fn consume_logic_frame_input(&mut self) -> FrameInputSnapshot {
+        let mut raw_keys = Vec::with_capacity(self.held_keys.len() + self.latched_keys.len() + 1);
+        let mut key_bits = 0u32;
+
+        for &code in self.held_keys.iter().chain(self.latched_keys.iter()) {
+            key_bits |= keycode_to_wolf_bit(code, &self.key_config);
+            if let Some(raw) = keycode_to_raw_wolf_code(code) {
+                if !raw_keys.contains(&raw) {
+                    raw_keys.push(raw);
+                }
+            }
+        }
+
+        if self.hold_skip_active && !raw_keys.contains(&WOLF_KEY_CTRL_SKIP) {
+            raw_keys.push(WOLF_KEY_CTRL_SKIP);
+        }
+
+        let mouse_buttons = self.mouse_held | self.mouse_latched;
+        let mouse_pos = self.mouse_latched_pos.unwrap_or(self.mouse_pos);
+        let wheel_delta = self.wheel_delta;
+
+        self.latched_keys.clear();
+        self.mouse_latched = 0;
+        self.mouse_latched_pos = None;
+        self.wheel_delta = 0;
+
+        FrameInputSnapshot {
+            key_bits,
+            raw_keys,
+            mouse_pos,
+            mouse_buttons,
+            wheel_delta,
+            hold_skip_active: self.hold_skip_active,
+        }
+    }
+
+    /// Resets all held/latched keyboard, mouse, wheel, and touch states on window focus
+    /// loss or background suspension.
+    pub fn clear_on_focus_loss(&mut self) {
+        self.held_keys.clear();
+        self.latched_keys.clear();
+        self.mouse_held = 0;
+        self.mouse_latched = 0;
+        self.mouse_latched_pos = None;
+        self.wheel_delta = 0;
+        self.reset_touch_state();
+    }
+
+    /// Records a new touch contact at `pos` (in logical pixels).
+    pub fn on_touch_start(&mut self, id: u64, pos: [f32; 2], now: Instant) {
+        if self.touches.is_empty() {
+            self.reset_touch_state();
+        }
+        if let Some(existing) = self.touches.iter_mut().find(|c| c.id == id) {
+            existing.last_seen = now;
+        } else {
+            self.touches.push(TouchContact {
+                id,
+                start: pos,
+                started_at: now,
+                last_seen: now,
+            });
+        }
+        self.touch_max_fingers = self.touch_max_fingers.max(self.touches.len());
+        if self.touch_max_fingers >= 2 {
+            self.hold_skip_active = false;
+        }
+    }
+
+    /// Updates an active touch contact position and travel distance.
+    pub fn on_touch_move(&mut self, id: u64, pos: [f32; 2], now: Instant) {
+        if let Some(contact) = self.touches.iter_mut().find(|c| c.id == id) {
+            contact.last_seen = now;
+            let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
+            if dist > self.touch_max_move {
+                self.touch_max_move = dist;
+            }
+            if self.touch_max_move >= TOUCH_TAP_MAX_MOVE && self.hold_skip_active {
+                self.hold_skip_active = false;
+            }
+        }
+    }
+
+    /// Ends a touch contact and evaluates single-tap / two-finger cancel gestures when
+    /// the last finger lifts.
+    pub fn on_touch_end(&mut self, id: u64, pos: [f32; 2], _now: Instant) -> TouchGesture {
+        let Some(idx) = self.touches.iter().position(|c| c.id == id) else {
+            return TouchGesture::None;
+        };
+        let contact = self.touches.remove(idx);
+        let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
+        if dist > self.touch_max_move {
+            self.touch_max_move = dist;
+        }
+        if !self.touches.is_empty() {
+            return TouchGesture::None;
+        }
+
+        let max_fingers = self.touch_max_fingers;
+        let max_move = self.touch_max_move;
+        let hold_consumed = self.hold_skip_active || self.hold_skip_fired;
+        self.reset_touch_state();
+
+        if hold_consumed {
+            return TouchGesture::None;
+        }
+        if max_fingers >= 2 && max_move < TOUCH_TWO_FINGER_MAX_MOVE {
+            self.mouse_latched |= MOUSE_RIGHT;
+            return TouchGesture::TwoFingerCancel;
+        }
+        if max_fingers == 1 && max_move < TOUCH_TAP_MAX_MOVE {
+            let tap = [
+                (pos[0].round() as i32).clamp(0, 1023),
+                (pos[1].round() as i32).clamp(0, 575),
+            ];
+            self.mouse_pos = tap;
+            self.mouse_latched |= MOUSE_LEFT;
+            self.mouse_latched_pos = Some(tap);
+            return TouchGesture::SingleTap(tap);
+        }
+        TouchGesture::None
+    }
+
+    /// Cancels a touch contact (e.g. OS gesture interruption).
+    pub fn on_touch_cancel(&mut self, id: u64) {
+        self.touches.retain(|c| c.id != id);
+        if self.touches.is_empty() {
+            self.reset_touch_state();
+        }
+    }
+
+    /// Prunes any touch contacts idle for longer than [`ORPHAN_TOUCH_TIMEOUT`] (15 s).
+    ///
+    /// Returns the number of pruned contacts. When pruning clears the last contact,
+    /// gesture state and hold-to-skip are automatically healed.
+    pub fn prune_orphan_touches(&mut self, now: Instant) -> usize {
+        if self.touches.is_empty() {
+            return 0;
+        }
+        let before = self.touches.len();
+        self.touches
+            .retain(|c| now.saturating_duration_since(c.last_seen) <= ORPHAN_TOUCH_TIMEOUT);
+        let pruned = before - self.touches.len();
+        if pruned > 0 && self.touches.is_empty() {
+            self.reset_touch_state();
+        }
+        pruned
+    }
+
+    /// Advances touch long-press fast-forward detection and orphan pruning.
+    ///
+    /// Engages hold-to-skip after [`LONG_PRESS_THRESHOLD`] (380 ms) of a stationary
+    /// single finger while dialogue is active, and suppresses/stops it whenever
+    /// `choices_active` or `overlay_open` is true.
+    pub fn update_touch_hold(
+        &mut self,
+        now: Instant,
+        choices_active: bool,
+        message_active: bool,
+        overlay_open: bool,
+    ) -> bool {
+        self.prune_orphan_touches(now);
+
+        if choices_active || overlay_open {
+            self.hold_skip_active = false;
+            return false;
+        }
+
+        if self.hold_skip_active {
+            if self.touches.len() != 1 {
+                self.hold_skip_active = false;
+            }
+            return self.hold_skip_active;
+        }
+
+        if self.touches.len() == 1
+            && self.touch_max_fingers == 1
+            && self.touch_max_move < TOUCH_TAP_MAX_MOVE
+            && message_active
+            && !self.hold_skip_fired
+        {
+            let contact = self.touches[0];
+            if now.saturating_duration_since(contact.started_at) >= LONG_PRESS_THRESHOLD {
+                self.hold_skip_active = true;
+                self.hold_skip_fired = true;
+            }
+        }
+        self.hold_skip_active
+    }
+
+    /// Number of currently tracked touch contacts.
+    #[must_use]
+    pub fn active_touch_count(&self) -> usize {
+        self.touches.len()
+    }
+
+    /// Whether touch long-press fast-forward is currently active.
+    #[must_use]
+    pub const fn is_hold_skip_active(&self) -> bool {
+        self.hold_skip_active
+    }
+
+    fn reset_touch_state(&mut self) {
+        self.touches.clear();
+        self.touch_max_fingers = 0;
+        self.touch_max_move = 0.0;
+        self.hold_skip_active = false;
+        self.hold_skip_fired = false;
+    }
+}
+
+fn hypot(dx: f32, dy: f32) -> f32 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keycode_translation_matches_retail_defaults_and_custom_bindings() {
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::KeyZ), Some(144));
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::KeyX), Some(145));
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::KeyC), Some(146));
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::Enter), Some(128));
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::NumpadEnter), Some(128));
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::Backspace), Some(114));
+
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::KeyZ, &DEFAULT_KEY_CONFIG),
+            key::OK
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::KeyX, &DEFAULT_KEY_CONFIG),
+            key::CANCEL
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::KeyC, &DEFAULT_KEY_CONFIG),
+            key::SUB
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::ArrowUp, &DEFAULT_KEY_CONFIG),
+            key::UP
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::ArrowDown, &DEFAULT_KEY_CONFIG),
+            key::DOWN
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::ArrowLeft, &DEFAULT_KEY_CONFIG),
+            key::LEFT
+        );
+        assert_eq!(
+            keycode_to_wolf_bit(KeyCode::ArrowRight, &DEFAULT_KEY_CONFIG),
+            key::RIGHT
+        );
+
+        // Rebinding decide from Z (144) to A (130) via live Sys52.
+        let custom = [130, 16, 145, 32, 146, 64];
+        assert_eq!(keycode_to_wolf_bit(KeyCode::KeyA, &custom), key::OK);
+        assert_eq!(keycode_to_wolf_bit(KeyCode::KeyZ, &custom), 0);
+        // Enter remains a fixed decide alias.
+        assert_eq!(keycode_to_wolf_bit(KeyCode::Enter, &custom), key::OK);
+    }
+
+    #[test]
+    fn fast_press_and_release_between_frames_stays_latched() {
+        let mut router = InputRouter::new();
+        router.latch_key_press(KeyCode::KeyZ);
+        router.release_key(KeyCode::KeyZ);
+        router.latch_mouse_click(MOUSE_LEFT, [320, 240]);
+        router.release_mouse_button(MOUSE_LEFT);
+        // Moving cursor after click should not overwrite the latched click coordinate.
+        router.set_mouse_pos([900, 500]);
+
+        let frame1 = router.consume_logic_frame_input();
+        assert_eq!(frame1.key_bits, key::OK);
+        assert_eq!(frame1.raw_keys, vec![144]);
+        assert_eq!(frame1.mouse_buttons, MOUSE_LEFT);
+        assert_eq!(frame1.mouse_pos, [320, 240]);
+
+        // Second frame has cleared latches and sees the latest pointer position.
+        let frame2 = router.consume_logic_frame_input();
+        assert_eq!(frame2.key_bits, 0);
+        assert!(frame2.raw_keys.is_empty());
+        assert_eq!(frame2.mouse_buttons, 0);
+        assert_eq!(frame2.mouse_pos, [900, 500]);
+    }
+
+    #[test]
+    fn focus_loss_clears_keys_mouse_wheel_and_touches() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+        router.latch_key_press(KeyCode::ArrowRight);
+        router.latch_mouse_click(MOUSE_RIGHT, [100, 100]);
+        router.accumulate_wheel(3);
+        router.on_touch_start(1, [500.0, 300.0], t0);
+        router.update_touch_hold(t0 + LONG_PRESS_THRESHOLD, false, true, false);
+        assert!(router.is_hold_skip_active());
+
+        router.clear_on_focus_loss();
+        assert_eq!(router.active_touch_count(), 0);
+        assert!(!router.is_hold_skip_active());
+
+        let snap = router.consume_logic_frame_input();
+        assert_eq!(snap.key_bits, 0);
+        assert_eq!(snap.mouse_buttons, 0);
+        assert_eq!(snap.wheel_delta, 0);
+        assert!(!snap.hold_skip_active);
+    }
+
+    #[test]
+    fn escape_router_covers_all_six_branches_in_priority_order() {
+        assert_eq!(
+            route_escape(EscapeContext {
+                modal_open: true,
+                quick_settings_open: true,
+                backlog_open: true,
+                clean_view: true,
+                in_submenu: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::CloseModal
+        );
+        assert_eq!(
+            route_escape(EscapeContext {
+                quick_settings_open: true,
+                backlog_open: true,
+                clean_view: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::CloseQuickSettings
+        );
+        assert_eq!(
+            route_escape(EscapeContext {
+                backlog_open: true,
+                clean_view: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::CloseBacklog
+        );
+        assert_eq!(
+            route_escape(EscapeContext {
+                clean_view: true,
+                in_submenu: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::ExitCleanView
+        );
+        assert_eq!(
+            route_escape(EscapeContext {
+                in_submenu: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::ForwardCancelToGame
+        );
+        assert_eq!(
+            route_escape(EscapeContext {
+                save_ui_active: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::ForwardCancelToGame
+        );
+        assert_eq!(
+            route_escape(EscapeContext::default()),
+            EscapeAction::OpenQuickSettings
+        );
+    }
+
+    #[test]
+    fn wheel_router_covers_all_contexts() {
+        assert_eq!(route_wheel(0, WheelContext::default()), WheelAction::None);
+        assert_eq!(
+            route_wheel(
+                2,
+                WheelContext {
+                    backlog_open: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::BacklogScroll(2)
+        );
+        assert_eq!(
+            route_wheel(
+                1,
+                WheelContext {
+                    choices_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::ChoiceMove(-1)
+        );
+        assert_eq!(
+            route_wheel(
+                -1,
+                WheelContext {
+                    choices_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::ChoiceMove(1)
+        );
+        assert_eq!(
+            route_wheel(
+                1,
+                WheelContext {
+                    save_ui_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::SaveGridPage(-1)
+        );
+        assert_eq!(
+            route_wheel(
+                1,
+                WheelContext {
+                    message_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::OpenBacklog
+        );
+        assert_eq!(
+            route_wheel(
+                -1,
+                WheelContext {
+                    message_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::None
+        );
+        assert_eq!(
+            route_wheel(
+                1,
+                WheelContext {
+                    modal_open: true,
+                    message_active: true,
+                    ..WheelContext::default()
+                }
+            ),
+            WheelAction::None
+        );
+    }
+
+    #[test]
+    fn clean_view_triggers_on_h_and_middle_click() {
+        assert!(is_clean_view_key(KeyCode::KeyH));
+        assert!(!is_clean_view_key(KeyCode::KeyL));
+        assert!(is_clean_view_mouse(MouseButton::Middle));
+        assert!(!is_clean_view_mouse(MouseButton::Left));
+    }
+
+    #[test]
+    fn touch_long_press_engages_after_380ms_and_suppresses_during_choices() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+        router.on_touch_start(1, [400.0, 300.0], t0);
+
+        // Before 380 ms: not yet active.
+        assert!(!router.update_touch_hold(t0 + Duration::from_millis(300), false, true, false));
+
+        // Suppressed when choices are active even past threshold.
+        assert!(!router.update_touch_hold(t0 + Duration::from_millis(450), true, true, false));
+
+        // Engages once choices are inactive and message is active.
+        assert!(router.update_touch_hold(t0 + Duration::from_millis(450), false, true, false));
+        let snap = router.consume_logic_frame_input();
+        assert!(snap.hold_skip_active);
+        assert!(snap.raw_keys.contains(&WOLF_KEY_CTRL_SKIP));
+
+        // Appearing choices immediately stops active hold-skip.
+        assert!(!router.update_touch_hold(t0 + Duration::from_millis(500), true, true, false));
+
+        // Lifting after hold-skip was fired must not emit a spurious tap.
+        let gesture = router.on_touch_end(1, [400.0, 300.0], t0 + Duration::from_millis(520));
+        assert_eq!(gesture, TouchGesture::None);
+    }
+
+    #[test]
+    fn two_finger_tap_latches_right_click_cancel() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+        router.on_touch_start(1, [300.0, 200.0], t0);
+        router.on_touch_start(2, [500.0, 220.0], t0 + Duration::from_millis(20));
+
+        assert_eq!(
+            router.on_touch_end(1, [305.0, 202.0], t0 + Duration::from_millis(80)),
+            TouchGesture::None
+        );
+        assert_eq!(
+            router.on_touch_end(2, [504.0, 218.0], t0 + Duration::from_millis(90)),
+            TouchGesture::TwoFingerCancel
+        );
+
+        let snap = router.consume_logic_frame_input();
+        assert_eq!(snap.mouse_buttons, MOUSE_RIGHT);
+    }
+
+    #[test]
+    fn orphan_touch_contacts_self_heal_after_15_seconds() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+        router.on_touch_start(7, [200.0, 200.0], t0);
+        assert_eq!(router.active_touch_count(), 1);
+
+        // At 14.9 s: still alive.
+        assert_eq!(
+            router.prune_orphan_touches(t0 + Duration::from_millis(14_900)),
+            0
+        );
+        assert_eq!(router.active_touch_count(), 1);
+
+        // Past 15.0 s: pruned and state reset.
+        assert_eq!(
+            router.prune_orphan_touches(t0 + Duration::from_millis(15_001)),
+            1
+        );
+        assert_eq!(router.active_touch_count(), 0);
+        assert!(!router.is_hold_skip_active());
+    }
+}

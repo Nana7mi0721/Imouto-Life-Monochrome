@@ -3310,6 +3310,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolf-shell"
+version = "0.1.5"
+dependencies = [
+ "image",
+ "memmap2",
+ "winit",
+ "wolf-audio",
+ "wolf-format",
+ "wolf-game",
+ "wolf-render",
+ "wolf-save",
+ "wolf-vm",
+]
+
+[[package]]
 name = "wolf-vm"
 version = "0.1.5"
 dependencies = [

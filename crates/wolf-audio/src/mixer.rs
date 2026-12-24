@@ -1,11 +1,12 @@
-//! Software mixer: 1 looping BGM voice + up to [`MAX_SE_VOICES`] concurrent SE voices.
+//! Software mixer: 1 BGM voice + 1 BGS ambience voice + up to [`MAX_SE_VOICES`] concurrent SE voices.
 //!
 //! The mixer is completely independent of any audio device. `render(frames)` produces the next
 //! chunk of interleaved f32 output, so it can be unit-tested offline and also drives the cpal
-//! callback. Sample-rate conversion is done per voice with linear interpolation, so sources whose
-//! sample rate differs from the output device mix correctly.
+//! callback. Sample-rate conversion and pitch scaling are done per voice with linear
+//! interpolation, so sources whose sample rate or pitch differs from the output device mix
+//! cleanly whether backed by a buffered [`DecodedAudio`] or a [`StreamingAudio`] source.
 //!
-//! Contract (pinned by `tests/mixer_contract.rs`):
+//! Contract (pinned by `tests/mixer_contract.rs` and `tests/streaming_and_lru.rs`):
 //! * per-voice volume and the master BGM/SE volumes multiply, and both are clamped to 0..=1;
 //! * BGM is a single replaceable voice; a non-looping voice ends and is dropped;
 //! * a BGM started with a fade-in ramps monotonically from near-silence up to full gain and
@@ -16,11 +17,13 @@
 //!   that chunk (a finished one-shot SE must not hold its last sample as a DC tail);
 //! * the BGM master volume multiplies only the BGM bus; the BGS ambience bus has its own
 //!   per-voice gain and is never muted by the BGM master;
+//! * while paused, rendering emits silence without advancing voice cursors or envelopes;
 //! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
 
 use std::sync::Arc;
 
 use crate::decode::DecodedAudio;
+use crate::stream::{StreamVoiceSource, StreamingAudio};
 
 /// The rate at which WOLF RPG Editor advances game frames. Used to translate `SoundCmd.frames`
 /// (a fade length in game frames) into output samples.
@@ -32,6 +35,33 @@ pub const GAME_FPS: f32 = 60.0;
 /// one: a script that fires dozens of one-frame UI sounds must not grow the mix
 /// without bound, and dropping a tail is less audible than rejecting a new cue.
 pub const MAX_SE_VOICES: usize = 32;
+
+/// Minimum allowed playback pitch ratio (25% speed).
+pub const MIN_PITCH: f32 = 0.25;
+
+/// Maximum allowed playback pitch ratio (400% speed).
+pub const MAX_PITCH: f32 = 4.0;
+
+/// Clamp a playback pitch ratio into `[MIN_PITCH, MAX_PITCH]`, falling back to `1.0` for
+/// non-positive or non-finite values.
+pub fn sanitize_pitch(pitch: f32) -> f32 {
+    if !pitch.is_finite() || pitch <= 0.0 {
+        1.0
+    } else {
+        pitch.clamp(MIN_PITCH, MAX_PITCH)
+    }
+}
+
+/// Convert a WOLF `SoundCmd.pitch` percentage (`100` = normal speed) to a clamped playback ratio.
+///
+/// Values `<= 0` safely map to `1.0`.
+pub fn wolf_pitch_to_ratio(wolf_pitch: i32) -> f32 {
+    if wolf_pitch <= 0 {
+        1.0
+    } else {
+        sanitize_pitch(wolf_pitch as f32 / 100.0)
+    }
+}
 
 /// Translate a length in game frames (60 fps) to output frames at `out_rate` Hz.
 ///
@@ -64,9 +94,8 @@ impl FadeOut {
     }
 }
 
-/// Linear fade-in envelope for a BGM voice. One step per output frame so it reaches full
-/// gain exactly after `frames_total` output frames (a SoundCmd fade length in game frames,
-/// converted by the mixer when the voice is created).
+/// Linear fade-in envelope for a BGM/BGS voice. One step per output frame so it reaches full
+/// gain exactly after `frames_total` output frames.
 struct FadeIn {
     frames_left: u32,
     frames_total: u32,
@@ -92,14 +121,89 @@ impl FadeIn {
     }
 }
 
+enum VoiceSource {
+    Buffered {
+        audio: Arc<DecodedAudio>,
+        /// Playback position in source frames (fractional for resampling).
+        pos: f64,
+    },
+    Streaming(StreamVoiceSource),
+}
+
+impl VoiceSource {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            VoiceSource::Buffered { audio, .. } => audio.sample_rate,
+            VoiceSource::Streaming(stream) => stream.sample_rate(),
+        }
+    }
+
+    fn prepare(&mut self, wait_for_stream: bool) {
+        if let VoiceSource::Streaming(stream) = self {
+            stream.prepare(wait_for_stream);
+        }
+    }
+
+    fn sample(&self, out_ch: usize) -> f32 {
+        match self {
+            VoiceSource::Buffered { audio, pos } => {
+                let total = audio.frames();
+                if total == 0 {
+                    return 0.0;
+                }
+                let pos = pos.max(0.0);
+                let i0 = (pos.floor() as usize).min(total - 1);
+                let frac = (pos - i0 as f64) as f32;
+                let i1 = (i0 + 1).min(total - 1);
+                let s0 = audio.sample(i0, out_ch);
+                let s1 = audio.sample(i1, out_ch);
+                s0 + (s1 - s0) * frac
+            }
+            VoiceSource::Streaming(stream) => stream.sample(out_ch),
+        }
+    }
+
+    fn advance(&mut self, step: f64, looping: bool, wait_for_stream: bool) -> bool {
+        match self {
+            VoiceSource::Buffered { audio, pos } => {
+                *pos += step;
+                let total = audio.frames() as f64;
+                if total <= 0.0 {
+                    return false;
+                }
+                if looping {
+                    *pos = wrap_loop_position(*pos, audio.loop_start, audio.loop_end, total);
+                    true
+                } else {
+                    *pos < total
+                }
+            }
+            VoiceSource::Streaming(stream) => stream.advance(step, wait_for_stream),
+        }
+    }
+
+    fn stream_memory_bytes(&self) -> Option<usize> {
+        match self {
+            VoiceSource::Buffered { .. } => None,
+            VoiceSource::Streaming(stream) => Some(stream.ring_memory_bytes()),
+        }
+    }
+
+    fn stream_generation(&self) -> Option<u64> {
+        match self {
+            VoiceSource::Buffered { .. } => None,
+            VoiceSource::Streaming(stream) => Some(stream.generation()),
+        }
+    }
+}
+
 struct Voice {
-    audio: Arc<DecodedAudio>,
-    /// Playback position in source frames (fractional for resampling).
-    pos: f64,
+    source: VoiceSource,
     looping: bool,
     volume: f32,
+    pitch: f32,
     fade: Option<FadeOut>,
-    /// BGM fade-in envelope (None = play at full gain immediately).
+    /// Fade-in envelope (None = play at full gain immediately).
     fade_in: Option<FadeIn>,
     /// SE start delay in output frames: the voice emits silence and does not advance while
     /// this is non-zero (0 = start immediately).
@@ -108,12 +212,12 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(audio: DecodedAudio, looping: bool, volume: f32) -> Self {
+    fn from_shared_audio(audio: Arc<DecodedAudio>, looping: bool, volume: f32, pitch: f32) -> Self {
         Voice {
-            audio: Arc::new(audio),
-            pos: 0.0,
+            source: VoiceSource::Buffered { audio, pos: 0.0 },
             looping,
             volume: volume.clamp(0.0, 1.0),
+            pitch: sanitize_pitch(pitch),
             fade: None,
             fade_in: None,
             delay_left: 0,
@@ -121,42 +225,45 @@ impl Voice {
         }
     }
 
+    fn from_stream(stream: StreamingAudio, volume: f32, pitch: f32) -> Self {
+        Voice {
+            source: VoiceSource::Streaming(StreamVoiceSource::new(stream)),
+            // StreamingAudio's background decoder owns looping and EOF.
+            looping: false,
+            volume: volume.clamp(0.0, 1.0),
+            pitch: sanitize_pitch(pitch),
+            fade: None,
+            fade_in: None,
+            delay_left: 0,
+            done: false,
+        }
+    }
+
+    fn with_fade_in(mut self, fade_frames: u32, out_rate: u32) -> Self {
+        if fade_frames > 0 {
+            let total = game_frames_to_output(fade_frames, out_rate);
+            self.fade_in = Some(FadeIn {
+                frames_left: total,
+                frames_total: total,
+            });
+        }
+        self
+    }
+
     /// Read the interpolated sample at the current position for output channel `out_ch`.
     fn sample(&self, out_ch: usize) -> f32 {
-        let audio = &*self.audio;
-        let total = audio.frames();
-        if total == 0 {
-            return 0.0;
-        }
-        let pos = self.pos.max(0.0);
-        let i0 = (pos.floor() as usize).min(total - 1);
-        let frac = (pos - i0 as f64) as f32;
-        let i1 = (i0 + 1).min(total - 1);
-        let s0 = audio.sample(i0, out_ch);
-        let s1 = audio.sample(i1, out_ch);
-        s0 + (s1 - s0) * frac
+        self.source.sample(out_ch)
     }
 
     /// Advance the playback cursor. Returns `false` when a non-looping voice has finished.
-    fn advance(&mut self, out_rate: u32) -> bool {
-        let step = if out_rate == 0 {
+    fn advance(&mut self, out_rate: u32, wait_for_stream: bool) -> bool {
+        let base_step = if out_rate == 0 {
             1.0
         } else {
-            self.audio.sample_rate as f64 / out_rate as f64
+            self.source.sample_rate() as f64 / out_rate as f64
         };
-        self.pos += step;
-        let total = self.audio.frames() as f64;
-        if total <= 0.0 {
-            return false;
-        }
-
-        if self.looping {
-            self.pos =
-                wrap_loop_position(self.pos, self.audio.loop_start, self.audio.loop_end, total);
-            true
-        } else {
-            self.pos < total
-        }
+        let step = base_step * f64::from(self.pitch);
+        self.source.advance(step, self.looping, wait_for_stream)
     }
 }
 
@@ -195,6 +302,7 @@ pub struct Mixer {
     ses: Vec<Voice>,
     bgm_volume: f32,
     se_volume: f32,
+    paused: bool,
 }
 
 impl Mixer {
@@ -208,6 +316,7 @@ impl Mixer {
             ses: Vec::new(),
             bgm_volume: 1.0,
             se_volume: 1.0,
+            paused: false,
         }
     }
 
@@ -219,6 +328,22 @@ impl Mixer {
         self.out_channels
     }
 
+    /// Update the output sample rate and channel count (used after audio device recovery).
+    pub fn set_output_format(&mut self, out_rate: u32, out_channels: u16) {
+        self.out_rate = out_rate;
+        self.out_channels = out_channels.max(1);
+    }
+
+    /// Pause or resume mixing. While paused, `render` / `render_into` emit silence without
+    /// advancing any voice cursors, fades, or start delays.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     /// Start (or replace) the single BGM voice at full gain immediately.
     pub fn play_bgm(&mut self, audio: DecodedAudio, looping: bool, volume: f32) {
         self.play_bgm_with_fade(audio, looping, volume, 0);
@@ -227,7 +352,7 @@ impl Mixer {
     /// Start (or replace) the single BGM voice with an optional linear fade-in.
     ///
     /// `fade_frames` is a length in game frames (60 fps), matching `SoundCmd.frames`; 0 plays
-    /// at full gain immediately (the historical behaviour).
+    /// at full gain immediately.
     pub fn play_bgm_with_fade(
         &mut self,
         audio: DecodedAudio,
@@ -235,14 +360,34 @@ impl Mixer {
         volume: f32,
         fade_frames: u32,
     ) {
-        let mut voice = Voice::new(audio, looping, volume);
-        if fade_frames > 0 {
-            let total = game_frames_to_output(fade_frames, self.out_rate);
-            voice.fade_in = Some(FadeIn {
-                frames_left: total,
-                frames_total: total,
-            });
-        }
+        self.play_bgm_with_options(audio, looping, volume, fade_frames, 1.0);
+    }
+
+    /// Start (or replace) the single BGM voice from a buffered [`DecodedAudio`] with fade-in
+    /// and pitch scaling.
+    pub fn play_bgm_with_options(
+        &mut self,
+        audio: DecodedAudio,
+        looping: bool,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) {
+        let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
+            .with_fade_in(fade_frames, self.out_rate);
+        self.bgm = Some(voice);
+    }
+
+    /// Start (or replace) the single BGM voice from a bounded-memory [`StreamingAudio`] source.
+    pub fn play_bgm_stream(
+        &mut self,
+        stream: StreamingAudio,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) {
+        let voice =
+            Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         self.bgm = Some(voice);
     }
 
@@ -254,11 +399,22 @@ impl Mixer {
     /// Start a new SE voice that stays silent for `delay_frames` game frames before it begins.
     ///
     /// `delay_frames` is the `SoundCmd.frames` start delay in game frames (60 fps); 0 starts
-    /// immediately (the historical behaviour). The source cursor is not advanced while the
-    /// voice is still delayed, so no audio is skipped. At [`MAX_SE_VOICES`] concurrent
-    /// voices the oldest one is dropped to make room for this one.
+    /// immediately. The source cursor is not advanced while the voice is still delayed, so no
+    /// audio is skipped. At [`MAX_SE_VOICES`] concurrent voices the oldest one is dropped to
+    /// make room for this one.
     pub fn play_se_delayed(&mut self, audio: DecodedAudio, volume: f32, delay_frames: u32) {
-        let mut voice = Voice::new(audio, false, volume);
+        self.play_se_shared(Arc::new(audio), volume, delay_frames, 1.0);
+    }
+
+    /// Start a new SE voice backed by a shared `Arc<DecodedAudio>` without cloning PCM samples.
+    pub fn play_se_shared(
+        &mut self,
+        audio: Arc<DecodedAudio>,
+        volume: f32,
+        delay_frames: u32,
+        pitch: f32,
+    ) {
+        let mut voice = Voice::from_shared_audio(audio, false, volume, pitch);
         if delay_frames > 0 {
             voice.delay_left = game_frames_to_output(delay_frames, self.out_rate);
         }
@@ -295,14 +451,34 @@ impl Mixer {
         volume: f32,
         fade_frames: u32,
     ) {
-        let mut voice = Voice::new(audio, looping, volume);
-        if fade_frames > 0 {
-            let total = game_frames_to_output(fade_frames, self.out_rate);
-            voice.fade_in = Some(FadeIn {
-                frames_left: total,
-                frames_total: total,
-            });
-        }
+        self.play_bgs_with_options(audio, looping, volume, fade_frames, 1.0);
+    }
+
+    /// Start (or replace) the single BGS voice from a buffered [`DecodedAudio`] with fade-in
+    /// and pitch scaling.
+    pub fn play_bgs_with_options(
+        &mut self,
+        audio: DecodedAudio,
+        looping: bool,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) {
+        let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
+            .with_fade_in(fade_frames, self.out_rate);
+        self.bgs = Some(voice);
+    }
+
+    /// Start (or replace) the single BGS voice from a bounded-memory [`StreamingAudio`] source.
+    pub fn play_bgs_stream(
+        &mut self,
+        stream: StreamingAudio,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) {
+        let voice =
+            Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         self.bgs = Some(voice);
     }
 
@@ -346,10 +522,24 @@ impl Mixer {
         }
     }
 
+    /// Update the playback pitch of the currently playing BGM voice without restarting it.
+    pub fn set_bgm_voice_pitch(&mut self, pitch: f32) {
+        if let Some(voice) = self.bgm.as_mut() {
+            voice.pitch = sanitize_pitch(pitch);
+        }
+    }
+
     /// Update the gain of the currently playing BGS voice without restarting it.
     pub fn set_bgs_voice_volume(&mut self, volume: f32) {
         if let Some(voice) = self.bgs.as_mut() {
             voice.volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Update the playback pitch of the currently playing BGS voice without restarting it.
+    pub fn set_bgs_voice_pitch(&mut self, pitch: f32) {
+        if let Some(voice) = self.bgs.as_mut() {
+            voice.pitch = sanitize_pitch(pitch);
         }
     }
 
@@ -377,12 +567,55 @@ impl Mixer {
         self.ses.len()
     }
 
-    /// Render the next frames of interleaved output into `out` without allocating.
+    /// Ring-buffer byte size of the active BGM voice when backed by a streaming decoder.
+    pub fn bgm_stream_memory_bytes(&self) -> Option<usize> {
+        self.bgm.as_ref()?.source.stream_memory_bytes()
+    }
+
+    /// Ring-buffer byte size of the active BGS voice when backed by a streaming decoder.
+    pub fn bgs_stream_memory_bytes(&self) -> Option<usize> {
+        self.bgs.as_ref()?.source.stream_memory_bytes()
+    }
+
+    /// Generation token of the active BGM voice when backed by a streaming decoder.
+    pub fn bgm_stream_generation(&self) -> Option<u64> {
+        self.bgm.as_ref()?.source.stream_generation()
+    }
+
+    /// Generation token of the active BGS voice when backed by a streaming decoder.
+    pub fn bgs_stream_generation(&self) -> Option<u64> {
+        self.bgs.as_ref()?.source.stream_generation()
+    }
+
+    /// Render the next frames of interleaved output into `out` without allocating or blocking.
     ///
     /// `out.len()` is treated as `frames * out_channels`; a trailing partial frame is
     /// zeroed. The buffer is overwritten, not mixed into. Mixed samples are clamped to
-    /// [-1.0, 1.0].
+    /// [-1.0, 1.0]. Used directly by the real-time cpal callback.
     pub fn render_into(&mut self, out: &mut [f32]) {
+        self.render_into_inner(out, false);
+    }
+
+    /// Render the next `frames` frames of interleaved output for offline / deterministic use.
+    ///
+    /// Length is `frames * out_channels`, or empty if the sample count overflows `usize`.
+    /// Mixed samples are clamped to [-1.0, 1.0]. Streaming voices wait briefly for their
+    /// background decoder to refill the ring buffer so offline renders never race decoding.
+    pub fn render(&mut self, frames: usize) -> Vec<f32> {
+        let ch = self.out_channels as usize;
+        let Some(total) = frames.checked_mul(ch) else {
+            return Vec::new();
+        };
+        let mut out = vec![0.0f32; total];
+        self.render_into_inner(&mut out, true);
+        out
+    }
+
+    fn render_into_inner(&mut self, out: &mut [f32], wait_for_stream: bool) {
+        if self.paused {
+            out.fill(0.0);
+            return;
+        }
         let ch = self.out_channels as usize;
         if ch == 0 {
             out.fill(0.0);
@@ -400,14 +633,14 @@ impl Mixer {
         for frame in out[..used].chunks_exact_mut(ch) {
             frame.fill(0.0);
             if let Some(voice) = self.bgm.as_mut() {
-                mix_voice(voice, bgm_volume, frame, out_rate);
+                mix_voice(voice, bgm_volume, frame, out_rate, wait_for_stream);
             }
             if let Some(voice) = self.bgs.as_mut() {
                 // BGS is its own ambience bus: the BGM master gain must not mute it.
-                mix_voice(voice, 1.0, frame, out_rate);
+                mix_voice(voice, 1.0, frame, out_rate, wait_for_stream);
             }
             for voice in self.ses.iter_mut() {
-                mix_voice(voice, se_volume, frame, out_rate);
+                mix_voice(voice, se_volume, frame, out_rate, wait_for_stream);
             }
             for sample in frame.iter_mut() {
                 *sample = sample.clamp(-1.0, 1.0);
@@ -425,23 +658,16 @@ impl Mixer {
         }
         self.ses.retain(|voice| !voice.done);
     }
-
-    /// Render the next `frames` frames of interleaved output. Length is
-    /// `frames * out_channels`, or empty if the sample count overflows `usize`.
-    /// Mixed samples are clamped to [-1.0, 1.0].
-    pub fn render(&mut self, frames: usize) -> Vec<f32> {
-        let ch = self.out_channels as usize;
-        let Some(total) = frames.checked_mul(ch) else {
-            return Vec::new();
-        };
-        let mut out = vec![0.0f32; total];
-        self.render_into(&mut out);
-        out
-    }
 }
 
 /// Mix one voice into one interleaved output frame.
-fn mix_voice(voice: &mut Voice, master: f32, frame: &mut [f32], out_rate: u32) {
+fn mix_voice(
+    voice: &mut Voice,
+    master: f32,
+    frame: &mut [f32],
+    out_rate: u32,
+    wait_for_stream: bool,
+) {
     // A voice that ended earlier in this chunk must not hold its clamped last
     // sample for the rest of the buffer: that would emit a DC tail (up to a whole
     // callback) after a one-shot SE has finished.
@@ -453,6 +679,7 @@ fn mix_voice(voice: &mut Voice, master: f32, frame: &mut [f32], out_rate: u32) {
         voice.delay_left -= 1;
         return;
     }
+    voice.source.prepare(wait_for_stream);
     let fade_gain = match voice.fade.as_mut() {
         Some(fade) => fade.next_gain(),
         None => 1.0,
@@ -468,7 +695,7 @@ fn mix_voice(voice: &mut Voice, master: f32, frame: &mut [f32], out_rate: u32) {
     for (channel, sample) in frame.iter_mut().enumerate() {
         *sample += voice.sample(channel) * gain;
     }
-    if !voice.advance(out_rate) {
+    if !voice.advance(out_rate, wait_for_stream) {
         voice.done = true;
     }
     if voice.fade.as_ref().is_some_and(|fade| fade.is_done()) {
@@ -500,5 +727,18 @@ mod tests {
     fn render_overflow_returns_empty_without_panicking() {
         let mut mixer = Mixer::new(48_000, 2);
         assert!(mixer.render(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn pitch_helpers_clamp_and_handle_non_positive_values() {
+        assert_eq!(wolf_pitch_to_ratio(100), 1.0);
+        assert_eq!(wolf_pitch_to_ratio(200), 2.0);
+        assert_eq!(wolf_pitch_to_ratio(50), 0.5);
+        assert_eq!(wolf_pitch_to_ratio(0), 1.0);
+        assert_eq!(wolf_pitch_to_ratio(-50), 1.0);
+        assert_eq!(wolf_pitch_to_ratio(1000), MAX_PITCH);
+        assert_eq!(wolf_pitch_to_ratio(5), MIN_PITCH);
+        assert_eq!(sanitize_pitch(f32::NAN), 1.0);
+        assert_eq!(sanitize_pitch(f32::INFINITY), 1.0);
     }
 }

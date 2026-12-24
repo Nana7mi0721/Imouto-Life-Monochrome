@@ -1,0 +1,1133 @@
+//! Pure frontend overlay state, layout geometry, hit-testing, and `_bg_resume.sav` freshness checks.
+//!
+//! Operates strictly in `1024x576` logical coordinates without GPU or window dependencies
+//! so every overlay interaction is unit-testable headlessly.
+
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use crate::cli::{EyeCarePreset, ScalePreset};
+use crate::config::{FrontendConfig, AUTO_SAVE_SLOT_MAX, AUTO_SAVE_SLOT_MIN};
+use crate::input::{EscapeContext, WheelContext};
+
+/// Filename of the background suspension recovery snapshot.
+pub const BG_RESUME_FILENAME: &str = "_bg_resume.sav";
+
+/// Axis-aligned rectangle in `1024x576` logical coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    /// Left edge X.
+    pub x: f32,
+    /// Top edge Y.
+    pub y: f32,
+    /// Width.
+    pub w: f32,
+    /// Height.
+    pub h: f32,
+}
+
+impl Rect {
+    /// Constructs a new rectangle.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns true if `(px, py)` lies within `[x, x + w) x [y, y + h)`.
+    #[must_use]
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// The five rows of the quick-settings panel (`F2` / `Esc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSettingsRow {
+    /// Row 0: Eye-care multiplicative tone (`Off / WarmPaper / Night`).
+    EyeCare = 0,
+    /// Row 1: Display scaling preset (`Integer / FitNearest / FitLinear`).
+    ScaleMode = 1,
+    /// Row 2: Daily auto-save slot (`Off` or `1..=4`).
+    AutoSaveSlot = 2,
+    /// Row 3: Remember desktop window geometry (`On / Off`).
+    RememberWindow = 3,
+    /// Row 4: Static-scene idle throttle (`On / Off`).
+    IdleThrottle = 4,
+}
+
+impl QuickSettingsRow {
+    /// Total number of quick-settings rows.
+    pub const COUNT: usize = 5;
+
+    /// Converts a row index `0..5` to [`QuickSettingsRow`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::EyeCare),
+            1 => Some(Self::ScaleMode),
+            2 => Some(Self::AutoSaveSlot),
+            3 => Some(Self::RememberWindow),
+            4 => Some(Self::IdleThrottle),
+            _ => None,
+        }
+    }
+
+    /// Number of discrete segments for segmented-control rows (`0` for the stepper row).
+    #[must_use]
+    pub const fn segment_count(self) -> usize {
+        match self {
+            Self::EyeCare | Self::ScaleMode => 3,
+            Self::AutoSaveSlot => 0,
+            Self::RememberWindow | Self::IdleThrottle => 2,
+        }
+    }
+}
+
+/// Setting mutation emitted when a quick-settings row changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSettingsChange {
+    /// Eye-care preset updated.
+    EyeCare(EyeCarePreset),
+    /// Scale preset updated.
+    ScaleMode(ScalePreset),
+    /// Auto-save slot updated (`None` = off, `Some(1..=4)` = slot).
+    AutoSaveSlot(Option<u32>),
+    /// Remember-window toggle updated.
+    RememberWindow(bool),
+    /// Idle-throttle toggle updated.
+    IdleThrottle(bool),
+}
+
+/// Outcome of a mouse click on the quick-settings overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSettingsClick {
+    /// Clicked the close button or outside the panel.
+    Closed,
+    /// Activated a control and changed a preference.
+    Changed(QuickSettingsChange),
+    /// Clicked inside the panel without changing any value.
+    Ignored,
+}
+
+/// State and hit-test geometry of the 5-row quick-settings panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickSettingsState {
+    /// Whether the panel is currently open.
+    pub open: bool,
+    /// Focused row index (`0..5`).
+    pub cursor: usize,
+    /// Hovered row index, if any.
+    pub hover_row: Option<usize>,
+    /// Hovered segment within `hover_row`, if any.
+    pub hover_segment: Option<usize>,
+    /// Whether the pointer is hovering the close button.
+    pub hover_close: bool,
+    /// Current eye-care tone preset.
+    pub eye_care: EyeCarePreset,
+    /// Current scale preset.
+    pub scale_mode: ScalePreset,
+    /// Daily auto-save slot (`None` = off, `Some(1..=4)`).
+    pub auto_save_slot: Option<u32>,
+    /// Whether window position/size memory is enabled.
+    pub remember_window: bool,
+    /// Whether idle throttling is enabled.
+    pub idle_throttle: bool,
+}
+
+impl Default for QuickSettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            cursor: 0,
+            hover_row: None,
+            hover_segment: None,
+            hover_close: false,
+            eye_care: EyeCarePreset::Off,
+            scale_mode: ScalePreset::Integer,
+            auto_save_slot: Some(1),
+            remember_window: true,
+            idle_throttle: false,
+        }
+    }
+}
+
+impl QuickSettingsState {
+    /// Panel bounding rectangle aligned with `QuickSettingsPanel.gd`.
+    pub const PANEL_RECT: Rect = Rect::new(222.0, 102.0, 580.0, 372.0);
+    /// Close button rectangle in the panel header.
+    pub const CLOSE_RECT: Rect = Rect::new(710.0, 116.0, 68.0, 28.0);
+    /// Top Y coordinate of row 0.
+    pub const ROW_TOP: f32 = 162.0;
+    /// Vertical stride per row.
+    pub const ROW_HEIGHT: f32 = 48.0;
+    /// Control column X coordinate.
+    pub const CONTROL_X: f32 = 430.0;
+    /// Control column width.
+    pub const CONTROL_WIDTH: f32 = 340.0;
+    /// Control box height.
+    pub const CONTROL_HEIGHT: f32 = 32.0;
+    /// Width of left/right arrow hit zones on the auto-save stepper row.
+    pub const STEPPER_ARROW_WIDTH: f32 = 44.0;
+
+    /// Initializes quick-settings values from a loaded [`FrontendConfig`].
+    #[must_use]
+    pub fn from_config(cfg: &FrontendConfig, resolved_idle_throttle: bool) -> Self {
+        Self {
+            open: false,
+            cursor: 0,
+            hover_row: None,
+            hover_segment: None,
+            hover_close: false,
+            eye_care: cfg.eye_care,
+            scale_mode: cfg.scale_mode,
+            auto_save_slot: cfg.auto_save_slot,
+            remember_window: cfg.remember_window,
+            idle_throttle: resolved_idle_throttle,
+        }
+    }
+
+    /// Writes current quick-settings values back into `cfg`.
+    pub fn apply_to_config(&self, cfg: &mut FrontendConfig) {
+        cfg.eye_care = self.eye_care;
+        cfg.scale_mode = self.scale_mode;
+        cfg.auto_save_slot = self.auto_save_slot;
+        cfg.remember_window = self.remember_window;
+        cfg.idle_throttle = Some(self.idle_throttle);
+    }
+
+    /// Opens the panel and resets focus/hover state.
+    pub fn open(&mut self) {
+        self.open = true;
+        self.cursor = 0;
+        self.clear_hover();
+    }
+
+    /// Closes the panel and clears hover state.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.clear_hover();
+    }
+
+    /// Clears pointer hover indicators.
+    pub fn clear_hover(&mut self) {
+        self.hover_row = None;
+        self.hover_segment = None;
+        self.hover_close = false;
+    }
+
+    /// Moves the focused row cursor by `delta` with wrap-around across the 5 rows.
+    pub fn move_cursor(&mut self, delta: i32) {
+        let count = QuickSettingsRow::COUNT as i32;
+        self.cursor = (self.cursor as i32 + delta).rem_euclid(count) as usize;
+    }
+
+    /// Steps the focused row left (`delta < 0`) or right (`delta > 0`).
+    pub fn step_current(&mut self, delta: i32) -> Option<QuickSettingsChange> {
+        let dir = if delta < 0 { -1 } else { 1 };
+        self.step_row(self.cursor, dir)
+    }
+
+    /// Activates the focused row with Enter/Space (cycles every row including the
+    /// auto-save slot `None -> 1 -> 2 -> 3 -> 4 -> None`).
+    pub fn activate_current(&mut self) -> Option<QuickSettingsChange> {
+        if self.cursor == QuickSettingsRow::AutoSaveSlot as usize {
+            let next = match self.auto_save_slot {
+                None => Some(AUTO_SAVE_SLOT_MIN),
+                Some(slot) if slot >= AUTO_SAVE_SLOT_MAX => None,
+                Some(slot) => Some(slot + 1),
+            };
+            self.auto_save_slot = next;
+            return Some(QuickSettingsChange::AutoSaveSlot(next));
+        }
+        self.step_row(self.cursor, 1)
+    }
+
+    /// Bounding rectangle for row `row` (`0..5`).
+    #[must_use]
+    pub fn row_rect(row: usize) -> Rect {
+        Rect::new(
+            Self::PANEL_RECT.x + 24.0,
+            Self::ROW_TOP + row as f32 * Self::ROW_HEIGHT,
+            Self::PANEL_RECT.w - 48.0,
+            Self::ROW_HEIGHT - 6.0,
+        )
+    }
+
+    /// Bounding rectangle for the interactive control in row `row` (`0..5`).
+    #[must_use]
+    pub fn control_rect(row: usize) -> Rect {
+        Rect::new(
+            Self::CONTROL_X,
+            Self::ROW_TOP + row as f32 * Self::ROW_HEIGHT + 5.0,
+            Self::CONTROL_WIDTH,
+            Self::CONTROL_HEIGHT,
+        )
+    }
+
+    /// Returns which row contains `(x, y)`, if any.
+    #[must_use]
+    pub fn row_at(x: f32, y: f32) -> Option<usize> {
+        (0..QuickSettingsRow::COUNT).find(|&row| Self::row_rect(row).contains(x, y))
+    }
+
+    /// Returns which segment inside `row`'s segmented control contains `(x, y)`.
+    #[must_use]
+    pub fn segment_at(row: usize, x: f32, y: f32) -> Option<usize> {
+        let count = QuickSettingsRow::from_index(row)?.segment_count();
+        if count == 0 {
+            return None;
+        }
+        let rect = Self::control_rect(row);
+        if !rect.contains(x, y) {
+            return None;
+        }
+        let seg_w = rect.w / count as f32;
+        let idx = ((x - rect.x) / seg_w).floor() as usize;
+        Some(idx.min(count - 1))
+    }
+
+    /// Updates hover state from logical pointer coordinates.
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if !self.open {
+            return;
+        }
+        self.hover_close = Self::CLOSE_RECT.contains(x, y);
+        self.hover_row = Self::row_at(x, y);
+        self.hover_segment = self.hover_row.and_then(|row| Self::segment_at(row, x, y));
+    }
+
+    /// Handles a left mouse click at logical coordinates `(x, y)`.
+    pub fn on_mouse_click(&mut self, x: f32, y: f32) -> QuickSettingsClick {
+        if !self.open {
+            return QuickSettingsClick::Ignored;
+        }
+        if Self::CLOSE_RECT.contains(x, y) || !Self::PANEL_RECT.contains(x, y) {
+            self.close();
+            return QuickSettingsClick::Closed;
+        }
+        let Some(row) = Self::row_at(x, y) else {
+            return QuickSettingsClick::Ignored;
+        };
+        self.cursor = row;
+
+        if let Some(seg) = Self::segment_at(row, x, y) {
+            if let Some(change) = self.set_segment(row, seg) {
+                return QuickSettingsClick::Changed(change);
+            }
+            return QuickSettingsClick::Ignored;
+        }
+
+        if row == QuickSettingsRow::AutoSaveSlot as usize {
+            let rect = Self::control_rect(row);
+            if rect.contains(x, y) {
+                if x < rect.x + Self::STEPPER_ARROW_WIDTH {
+                    if let Some(change) = self.step_auto_save(-1) {
+                        return QuickSettingsClick::Changed(change);
+                    }
+                } else if x >= rect.x + rect.w - Self::STEPPER_ARROW_WIDTH {
+                    if let Some(change) = self.step_auto_save(1) {
+                        return QuickSettingsClick::Changed(change);
+                    }
+                }
+            }
+        }
+        QuickSettingsClick::Ignored
+    }
+
+    fn set_segment(&mut self, row: usize, segment: usize) -> Option<QuickSettingsChange> {
+        match QuickSettingsRow::from_index(row)? {
+            QuickSettingsRow::EyeCare => {
+                let next = EyeCarePreset::from_index(segment.min(2));
+                if next == self.eye_care {
+                    return None;
+                }
+                self.eye_care = next;
+                Some(QuickSettingsChange::EyeCare(next))
+            }
+            QuickSettingsRow::ScaleMode => {
+                let next = ScalePreset::from_index(segment.min(2));
+                if next == self.scale_mode {
+                    return None;
+                }
+                self.scale_mode = next;
+                Some(QuickSettingsChange::ScaleMode(next))
+            }
+            QuickSettingsRow::AutoSaveSlot => None,
+            QuickSettingsRow::RememberWindow => {
+                let next = segment == 0;
+                if next == self.remember_window {
+                    return None;
+                }
+                self.remember_window = next;
+                Some(QuickSettingsChange::RememberWindow(next))
+            }
+            QuickSettingsRow::IdleThrottle => {
+                let next = segment == 0;
+                if next == self.idle_throttle {
+                    return None;
+                }
+                self.idle_throttle = next;
+                Some(QuickSettingsChange::IdleThrottle(next))
+            }
+        }
+    }
+
+    fn step_row(&mut self, row: usize, dir: i32) -> Option<QuickSettingsChange> {
+        let kind = QuickSettingsRow::from_index(row)?;
+        if kind == QuickSettingsRow::AutoSaveSlot {
+            return self.step_auto_save(dir);
+        }
+        let count = kind.segment_count() as i32;
+        let current = match kind {
+            QuickSettingsRow::EyeCare => self.eye_care.as_index(),
+            QuickSettingsRow::ScaleMode => self.scale_mode.as_index(),
+            QuickSettingsRow::RememberWindow => usize::from(!self.remember_window),
+            QuickSettingsRow::IdleThrottle => usize::from(!self.idle_throttle),
+            QuickSettingsRow::AutoSaveSlot => 0,
+        } as i32;
+        let next = (current + dir).rem_euclid(count) as usize;
+        self.set_segment(row, next)
+    }
+
+    fn step_auto_save(&mut self, dir: i32) -> Option<QuickSettingsChange> {
+        let current = self.auto_save_slot.unwrap_or(0) as i32;
+        let next_raw = (current + dir).clamp(0, AUTO_SAVE_SLOT_MAX as i32) as u32;
+        let next = (next_raw >= AUTO_SAVE_SLOT_MIN).then_some(next_raw);
+        if next == self.auto_save_slot {
+            return None;
+        }
+        self.auto_save_slot = next;
+        Some(QuickSettingsChange::AutoSaveSlot(next))
+    }
+}
+
+/// State and visible-window logic for the dialogue backlog overlay (`L` / wheel up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BacklogState {
+    /// Whether the backlog overlay is open.
+    pub open: bool,
+    /// Retained transcript entries (oldest first, capped at [`Self::MAX_ENTRIES`]).
+    pub entries: Vec<String>,
+    /// Index of the first visible entry (`0..=max_scroll()`).
+    pub scroll_offset: usize,
+    /// Maximum number of entries displayed simultaneously.
+    pub visible_rows: usize,
+}
+
+impl Default for BacklogState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BacklogState {
+    /// Maximum number of transcript lines retained in the backlog overlay.
+    pub const MAX_ENTRIES: usize = 200;
+    /// Default number of visible rows per page.
+    pub const DEFAULT_VISIBLE_ROWS: usize = 12;
+    /// Lines scrolled per wheel notch.
+    pub const WHEEL_STEP_ROWS: i32 = 3;
+
+    /// Creates a closed, empty backlog state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            entries: Vec::new(),
+            scroll_offset: 0,
+            visible_rows: Self::DEFAULT_VISIBLE_ROWS,
+        }
+    }
+
+    /// Opens the backlog populated with the newest non-empty entries from `history`
+    /// and scrolls to the bottom (most recent dialogue).
+    pub fn open_with(&mut self, history: &[String]) {
+        let non_empty: Vec<&String> = history.iter().filter(|s| !s.trim().is_empty()).collect();
+        let start = non_empty.len().saturating_sub(Self::MAX_ENTRIES);
+        self.entries = non_empty[start..].iter().map(|s| (*s).clone()).collect();
+        self.open = true;
+        self.scroll_offset = self.max_scroll();
+    }
+
+    /// Closes the backlog overlay.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Largest valid `scroll_offset`.
+    #[must_use]
+    pub fn max_scroll(&self) -> usize {
+        self.entries.len().saturating_sub(self.visible_rows.max(1))
+    }
+
+    /// Adjusts `scroll_offset` by `delta` (`<0` toward older entries, `>0` toward newer).
+    pub fn scroll_lines(&mut self, delta: i32) {
+        let max = self.max_scroll() as i64;
+        let next = (self.scroll_offset as i64 + i64::from(delta)).clamp(0, max);
+        self.scroll_offset = next as usize;
+    }
+
+    /// Applies mouse wheel input (`wheel_delta > 0` scrolls UP toward older entries).
+    pub fn scroll_wheel(&mut self, wheel_delta: i32) {
+        self.scroll_lines(-wheel_delta.saturating_mul(Self::WHEEL_STEP_ROWS));
+    }
+
+    /// Scrolls up by one full page toward older entries.
+    pub fn page_up(&mut self) {
+        let step = self.visible_rows.max(1) as i32;
+        self.scroll_lines(-step);
+    }
+
+    /// Scrolls down by one full page toward newer entries.
+    pub fn page_down(&mut self) {
+        let step = self.visible_rows.max(1) as i32;
+        self.scroll_lines(step);
+    }
+
+    /// Jumps to the oldest entry.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Jumps to the newest entries.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = self.max_scroll();
+    }
+
+    /// Index range of entries visible in the current viewport.
+    #[must_use]
+    pub fn visible_range(&self) -> Range<usize> {
+        let rows = self.visible_rows.max(1);
+        let start = self.scroll_offset.min(self.max_scroll());
+        let end = (start + rows).min(self.entries.len());
+        start..end
+    }
+
+    /// Slice of entries visible in the current viewport.
+    #[must_use]
+    pub fn visible_entries(&self) -> &[String] {
+        let range = self.visible_range();
+        &self.entries[range]
+    }
+}
+
+/// Modal confirmation dialog variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModalKind {
+    /// Confirmation before overwriting an occupied save slot.
+    OverwriteSave {
+        /// 1-based save slot number.
+        slot: u32,
+        /// Existing slot summary label.
+        label: String,
+    },
+    /// Prompt to recover an interrupted background snapshot (`_bg_resume.sav`).
+    RecoverBgResume {
+        /// Absolute path to `_bg_resume.sav`.
+        path: PathBuf,
+    },
+    /// Confirmation before returning to the title screen.
+    ConfirmReturnToTitle,
+    /// Confirmation before exiting the application.
+    ConfirmQuit,
+}
+
+/// Binary decision produced by a modal dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalDecision {
+    /// Player confirmed the modal action.
+    Confirm,
+    /// Player cancelled or dismissed the modal.
+    Cancel,
+}
+
+/// State and hit-test geometry of an active modal dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModalState {
+    /// Dialog variant and payload.
+    pub kind: ModalKind,
+    /// Focused button index (`0` = confirm, `1` = cancel).
+    pub selected: usize,
+    /// Hovered button index, if any.
+    pub hover_button: Option<usize>,
+}
+
+impl ModalState {
+    /// Standard modal panel rectangle aligned with `_ModalLayer`.
+    pub const PANEL_RECT: Rect = Rect::new(212.0, 160.0, 600.0, 250.0);
+    /// Button width.
+    pub const BUTTON_W: f32 = 160.0;
+    /// Button height.
+    pub const BUTTON_H: f32 = 44.0;
+    /// Horizontal gap between the confirm and cancel buttons.
+    pub const BUTTON_GAP: f32 = 30.0;
+
+    /// Constructs a modal dialog with focus on the confirm button (`0`).
+    #[must_use]
+    pub fn new(kind: ModalKind) -> Self {
+        Self {
+            kind,
+            selected: 0,
+            hover_button: None,
+        }
+    }
+
+    /// Modal header title text.
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        match &self.kind {
+            ModalKind::OverwriteSave { .. } => "覆盖存档确认",
+            ModalKind::RecoverBgResume { .. } => "恢复上次进度",
+            ModalKind::ConfirmReturnToTitle => "返回标题画面",
+            ModalKind::ConfirmQuit => "退出游戏",
+        }
+    }
+
+    /// Modal body message text.
+    #[must_use]
+    pub fn body(&self) -> String {
+        match &self.kind {
+            ModalKind::OverwriteSave { slot, label } => {
+                if label.is_empty() {
+                    format!("确认覆盖存档槽 {slot} 吗？")
+                } else {
+                    format!("确认覆盖存档槽 {slot}（{label}）吗？")
+                }
+            }
+            ModalKind::RecoverBgResume { .. } => {
+                "检测到上次在后台意外中断，是否从中断处继续？".to_owned()
+            }
+            ModalKind::ConfirmReturnToTitle => "未保存的进度将会丢失，确认返回标题吗？".to_owned(),
+            ModalKind::ConfirmQuit => "确认要退出游戏吗？".to_owned(),
+        }
+    }
+
+    /// Labels for `[confirm, cancel]` buttons.
+    #[must_use]
+    pub const fn button_labels(&self) -> [&'static str; 2] {
+        match &self.kind {
+            ModalKind::OverwriteSave { .. } => ["覆盖", "取消"],
+            ModalKind::RecoverBgResume { .. } => ["继续上次进度", "回到标题"],
+            ModalKind::ConfirmReturnToTitle => ["返回标题", "取消"],
+            ModalKind::ConfirmQuit => ["退出", "取消"],
+        }
+    }
+
+    /// Logical bounding rectangles for `[confirm_rect, cancel_rect]`.
+    #[must_use]
+    pub fn button_rects() -> [Rect; 2] {
+        let total_w = Self::BUTTON_W * 2.0 + Self::BUTTON_GAP;
+        let left = Self::PANEL_RECT.x + (Self::PANEL_RECT.w - total_w) * 0.5;
+        let top = Self::PANEL_RECT.y + Self::PANEL_RECT.h - Self::BUTTON_H - 18.0;
+        [
+            Rect::new(left, top, Self::BUTTON_W, Self::BUTTON_H),
+            Rect::new(
+                left + Self::BUTTON_W + Self::BUTTON_GAP,
+                top,
+                Self::BUTTON_W,
+                Self::BUTTON_H,
+            ),
+        ]
+    }
+
+    /// Toggles focused button selection (`0 <-> 1`).
+    pub fn move_selection(&mut self, delta: i32) {
+        self.selected = (self.selected as i32 + delta).rem_euclid(2) as usize;
+    }
+
+    /// Returns the decision corresponding to the currently focused button.
+    #[must_use]
+    pub const fn confirm_selected(&self) -> ModalDecision {
+        if self.selected == 0 {
+            ModalDecision::Confirm
+        } else {
+            ModalDecision::Cancel
+        }
+    }
+
+    /// Updates button hover state from logical coordinates `(x, y)`.
+    pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        let rects = Self::button_rects();
+        self.hover_button = if rects[0].contains(x, y) {
+            Some(0)
+        } else if rects[1].contains(x, y) {
+            Some(1)
+        } else {
+            None
+        };
+    }
+
+    /// Handles a left mouse click at `(x, y)`.
+    ///
+    /// Clicking outside the panel dismisses the modal as [`ModalDecision::Cancel`].
+    pub fn on_mouse_click(&mut self, x: f32, y: f32) -> Option<ModalDecision> {
+        let rects = Self::button_rects();
+        if rects[0].contains(x, y) {
+            self.selected = 0;
+            return Some(ModalDecision::Confirm);
+        }
+        if rects[1].contains(x, y) {
+            self.selected = 1;
+            return Some(ModalDecision::Cancel);
+        }
+        if !Self::PANEL_RECT.contains(x, y) {
+            return Some(ModalDecision::Cancel);
+        }
+        None
+    }
+}
+
+/// Short-lived notification banner with smooth tail fade-out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastState {
+    /// Banner message text.
+    pub message: String,
+    /// Remaining display duration in seconds.
+    pub remaining_secs: f32,
+    /// Initial display duration in seconds.
+    pub total_secs: f32,
+    /// Duration of the fade-out tail in seconds.
+    pub fade_secs: f32,
+}
+
+impl ToastState {
+    /// Creates a toast lasting `duration_secs` seconds.
+    #[must_use]
+    pub fn new(message: impl Into<String>, duration_secs: f32) -> Self {
+        let total = duration_secs.max(0.0);
+        Self {
+            message: message.into(),
+            remaining_secs: total,
+            total_secs: total,
+            fade_secs: 0.5_f32.min(total),
+        }
+    }
+
+    /// Creates a toast specified in 60 Hz logic frames.
+    #[must_use]
+    pub fn from_frames(message: impl Into<String>, frames: u32) -> Self {
+        Self::new(message, frames as f32 / 60.0)
+    }
+
+    /// Advances the toast timer by `dt_secs`. Returns `true` while still visible.
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        self.remaining_secs = (self.remaining_secs - dt_secs.max(0.0)).max(0.0);
+        !self.is_expired()
+    }
+
+    /// Advances the toast timer by one 60 Hz frame.
+    pub fn tick_frame(&mut self) -> bool {
+        self.tick(1.0 / 60.0)
+    }
+
+    /// Returns true once the toast has finished displaying.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.remaining_secs <= 0.0
+    }
+
+    /// Computes normalized opacity in `0.0..=1.0`.
+    #[must_use]
+    pub fn alpha(&self) -> f32 {
+        if self.remaining_secs <= 0.0 {
+            return 0.0;
+        }
+        if self.fade_secs <= 0.0 || self.remaining_secs >= self.fade_secs {
+            return 1.0;
+        }
+        (self.remaining_secs / self.fade_secs).clamp(0.0, 1.0)
+    }
+}
+
+/// Tracks one-time `_bg_resume.sav` recovery probing on the title screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BgResumeState {
+    /// Whether the title screen has already probed for `_bg_resume.sav`.
+    pub checked: bool,
+    /// Deferred deletion flag triggered once the player resumes or saves normally.
+    pub pending_delete: bool,
+}
+
+impl BgResumeState {
+    /// Probes `save_dir` at most once per session, returning `Some(path)` when a
+    /// fresh `_bg_resume.sav` should be offered to the player.
+    pub fn check_once(&mut self, save_dir: &Path) -> Option<PathBuf> {
+        if self.checked {
+            return None;
+        }
+        self.checked = true;
+        should_prompt_bg_resume(save_dir)
+    }
+}
+
+/// Determines whether `save_dir/_bg_resume.sav` is valid and strictly newer than
+/// every formal `SaveData*.sav` file in `save_dir`.
+///
+/// Mirrors `GameView.gd::_maybe_offer_bg_resume_on_title`: ignores `System.sav` and
+/// underscore-prefixed internal files, and suppresses recovery when any formal slot
+/// save has a modification time greater than or equal to `_bg_resume.sav`.
+#[must_use]
+pub fn should_prompt_bg_resume(save_dir: &Path) -> Option<PathBuf> {
+    let bg_path = save_dir.join(BG_RESUME_FILENAME);
+    let bg_meta = fs::metadata(&bg_path).ok()?;
+    if !bg_meta.is_file() || bg_meta.len() == 0 {
+        return None;
+    }
+    let bg_mtime = bg_meta.modified().ok()?;
+
+    if let Ok(entries) = fs::read_dir(save_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with('_') || lower == "system.sav" || !lower.ends_with(".sav") {
+                continue;
+            }
+            if !lower.starts_with("savedata") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    if let Ok(slot_mtime) = meta.modified() {
+                        if slot_mtime >= bg_mtime {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(bg_path)
+}
+
+/// Unified state container for all host shell overlays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayState {
+    /// 5-row quick-settings panel state.
+    pub quick_settings: QuickSettingsState,
+    /// Dialogue backlog overlay state.
+    pub backlog: BacklogState,
+    /// Currently open modal dialog, if any.
+    pub modal: Option<ModalState>,
+    /// Currently visible toast notification, if any.
+    pub toast: Option<ToastState>,
+    /// Background-resume recovery probe state.
+    pub bg_resume: BgResumeState,
+    /// Clean-view mode (UI layers hidden for unobstructed CG viewing).
+    pub clean_view: bool,
+    /// Whether desktop window title displays live FPS telemetry (`F8`).
+    pub show_fps_title: bool,
+}
+
+impl OverlayState {
+    /// Creates default overlay state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initializes overlay state from a loaded [`FrontendConfig`].
+    #[must_use]
+    pub fn from_config(cfg: &FrontendConfig, resolved_idle_throttle: bool) -> Self {
+        Self {
+            quick_settings: QuickSettingsState::from_config(cfg, resolved_idle_throttle),
+            backlog: BacklogState::new(),
+            modal: None,
+            toast: None,
+            bg_resume: BgResumeState::default(),
+            clean_view: false,
+            show_fps_title: cfg.show_fps_title,
+        }
+    }
+
+    /// Returns true if any modal, quick-settings, or backlog overlay is open and must
+    /// intercept game input.
+    #[must_use]
+    pub fn any_blocking_overlay(&self) -> bool {
+        self.modal.is_some() || self.quick_settings.open || self.backlog.open
+    }
+
+    /// Builds an [`EscapeContext`] from current overlay flags and runtime flags.
+    #[must_use]
+    pub fn escape_context(
+        &self,
+        in_submenu: bool,
+        save_ui_active: bool,
+        at_title: bool,
+    ) -> EscapeContext {
+        EscapeContext {
+            modal_open: self.modal.is_some(),
+            quick_settings_open: self.quick_settings.open,
+            backlog_open: self.backlog.open,
+            clean_view: self.clean_view,
+            in_submenu,
+            save_ui_active,
+            at_title,
+        }
+    }
+
+    /// Builds a [`WheelContext`] from current overlay flags and runtime flags.
+    #[must_use]
+    pub fn wheel_context(
+        &self,
+        choices_active: bool,
+        save_ui_active: bool,
+        message_active: bool,
+    ) -> WheelContext {
+        WheelContext {
+            modal_open: self.modal.is_some(),
+            quick_settings_open: self.quick_settings.open,
+            backlog_open: self.backlog.open,
+            clean_view: self.clean_view,
+            choices_active,
+            save_ui_active,
+            message_active,
+        }
+    }
+
+    /// Displays a toast notification replacing any active toast.
+    pub fn show_toast(&mut self, message: impl Into<String>, duration_secs: f32) {
+        self.toast = Some(ToastState::new(message, duration_secs));
+    }
+
+    /// Advances time-based overlay animations (toast expiration).
+    pub fn tick(&mut self, dt_secs: f32) {
+        if let Some(toast) = self.toast.as_mut() {
+            if !toast.tick(dt_secs) {
+                self.toast = None;
+            }
+        }
+    }
+
+    /// Toggles clean-view mode and returns the new state.
+    pub fn toggle_clean_view(&mut self) -> bool {
+        self.clean_view = !self.clean_view;
+        self.clean_view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_shell_ui_{label}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_file_with_mtime(path: &Path, data: &[u8], epoch_secs: u64) {
+        let mut f = File::create(path).expect("create test file");
+        f.write_all(data).expect("write test data");
+        f.flush().expect("flush");
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(epoch_secs))
+            .expect("set mtime");
+    }
+
+    #[test]
+    fn quick_settings_navigates_and_mutates_all_five_rows() {
+        let mut qs = QuickSettingsState::default();
+        qs.open();
+        assert_eq!(qs.cursor, 0);
+
+        // Row 0: Eye-care cycles Off -> WarmPaper -> Night -> Off.
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::EyeCare(EyeCarePreset::WarmPaper))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::EyeCare(EyeCarePreset::Night))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::EyeCare(EyeCarePreset::Off))
+        );
+
+        // Row 1: Scale mode cycles Integer -> FitNearest -> FitLinear.
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 1);
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::ScaleMode(ScalePreset::FitNearest))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::ScaleMode(ScalePreset::FitLinear))
+        );
+
+        // Row 2: Daily auto-save slot steps 1..=4 and 0 (None).
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 2);
+        assert_eq!(
+            qs.step_current(-1),
+            Some(QuickSettingsChange::AutoSaveSlot(None))
+        );
+        assert_eq!(qs.step_current(-1), None);
+        assert_eq!(
+            qs.activate_current(),
+            Some(QuickSettingsChange::AutoSaveSlot(Some(1)))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::AutoSaveSlot(Some(2)))
+        );
+
+        // Row 3: Remember window toggles.
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 3);
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::RememberWindow(false))
+        );
+
+        // Row 4: Idle throttle toggles.
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 4);
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::IdleThrottle(true))
+        );
+
+        // Cursor wraps around 5 rows.
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 0);
+        qs.move_cursor(-1);
+        assert_eq!(qs.cursor, 4);
+
+        // Mouse hit-testing: click row 0 segment 2 (Night), then close button.
+        let r0 = QuickSettingsState::control_rect(0);
+        let click = qs.on_mouse_click(r0.x + r0.w * 0.85, r0.y + r0.h * 0.5);
+        assert_eq!(
+            click,
+            QuickSettingsClick::Changed(QuickSettingsChange::EyeCare(EyeCarePreset::Night))
+        );
+
+        let close = QuickSettingsState::CLOSE_RECT;
+        qs.on_mouse_move(close.x + 10.0, close.y + 10.0);
+        assert!(qs.hover_close);
+        assert_eq!(
+            qs.on_mouse_click(close.x + 10.0, close.y + 10.0),
+            QuickSettingsClick::Closed
+        );
+        assert!(!qs.open);
+    }
+
+    #[test]
+    fn backlog_opens_at_bottom_and_scrolls_clamped() {
+        let history: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+        let mut bl = BacklogState::new();
+        bl.visible_rows = 10;
+        bl.open_with(&history);
+
+        assert!(bl.open);
+        assert_eq!(bl.visible_range(), 20..30);
+        assert_eq!(bl.visible_entries().first().unwrap(), "line 20");
+        assert_eq!(bl.visible_entries().last().unwrap(), "line 29");
+
+        bl.page_up();
+        assert_eq!(bl.visible_range(), 10..20);
+
+        bl.scroll_wheel(2); // 2 notches up = -6 lines
+        assert_eq!(bl.visible_range(), 4..14);
+
+        bl.page_up(); // clamps to 0
+        assert_eq!(bl.visible_range(), 0..10);
+
+        bl.scroll_to_bottom();
+        assert_eq!(bl.visible_range(), 20..30);
+
+        bl.close();
+        assert!(!bl.open);
+    }
+
+    #[test]
+    fn modal_selection_and_hit_testing() {
+        let mut modal = ModalState::new(ModalKind::OverwriteSave {
+            slot: 2,
+            label: "Day 5".to_owned(),
+        });
+        assert!(modal.body().contains("存档槽 2"));
+        assert_eq!(modal.confirm_selected(), ModalDecision::Confirm);
+
+        modal.move_selection(1);
+        assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+
+        let rects = ModalState::button_rects();
+        modal.on_mouse_move(rects[0].x + 5.0, rects[0].y + 5.0);
+        assert_eq!(modal.hover_button, Some(0));
+        assert_eq!(
+            modal.on_mouse_click(rects[0].x + 5.0, rects[0].y + 5.0),
+            Some(ModalDecision::Confirm)
+        );
+        assert_eq!(
+            modal.on_mouse_click(rects[1].x + 5.0, rects[1].y + 5.0),
+            Some(ModalDecision::Cancel)
+        );
+        // Outside panel dismisses as Cancel.
+        assert_eq!(modal.on_mouse_click(5.0, 5.0), Some(ModalDecision::Cancel));
+    }
+
+    #[test]
+    fn toast_fades_and_expires() {
+        let mut overlay = OverlayState::new();
+        overlay.show_toast("已自动保存到存档槽 1", 1.0);
+        assert_eq!(overlay.toast.as_ref().unwrap().alpha(), 1.0);
+
+        overlay.tick(0.75);
+        let alpha = overlay.toast.as_ref().unwrap().alpha();
+        assert!(
+            alpha > 0.4 && alpha < 0.6,
+            "expected ~0.5 fade alpha, got {alpha}"
+        );
+
+        overlay.tick(0.30);
+        assert!(overlay.toast.is_none());
+    }
+
+    #[test]
+    fn bg_resume_prompts_only_when_newer_than_all_savedata_files() {
+        let dir = unique_temp_dir("bg_resume");
+        assert_eq!(should_prompt_bg_resume(&dir), None);
+
+        let bg = dir.join(BG_RESUME_FILENAME);
+        let slot1 = dir.join("SaveData01.sav");
+        let system = dir.join("System.sav");
+
+        // _bg_resume.sav newer than SaveData01.sav (System.sav newer is ignored).
+        write_file_with_mtime(&slot1, b"slot1", 1_700_000_100);
+        write_file_with_mtime(&bg, b"resume", 1_700_000_200);
+        write_file_with_mtime(&system, b"sys", 1_700_000_500);
+        assert_eq!(should_prompt_bg_resume(&dir), Some(bg.clone()));
+
+        // Once SaveData01.sav is at least as new as _bg_resume.sav, suppress prompt.
+        write_file_with_mtime(&slot1, b"slot1-newer", 1_700_000_200);
+        assert_eq!(should_prompt_bg_resume(&dir), None);
+
+        write_file_with_mtime(&slot1, b"slot1-newest", 1_700_000_300);
+        assert_eq!(should_prompt_bg_resume(&dir), None);
+
+        // BgResumeState::check_once only returns Some once.
+        write_file_with_mtime(&bg, b"resume-newer", 1_700_000_400);
+        let mut state = BgResumeState::default();
+        assert_eq!(state.check_once(&dir), Some(bg));
+        assert_eq!(state.check_once(&dir), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -63,6 +63,13 @@ pub enum RenderError {
         /// Requested height in pixels.
         height: u32,
     },
+    /// `set_atlas_page` received a page index outside the pool limit.
+    AtlasPageOutOfRange {
+        /// Requested zero-based page index.
+        page: usize,
+        /// Exclusive upper bound (`MAX_ATLAS_PAGES`).
+        max: usize,
+    },
     /// A zero width or height reached the GPU side (surfaces must be `>= 1x1`).
     ZeroSizedSurface,
     /// Copying the offscreen frame back to CPU memory failed.
@@ -100,6 +107,9 @@ impl fmt::Display for RenderError {
             ),
             Self::AtlasSizeOverflow { width, height } => {
                 write!(f, "atlas {width}x{height} overflows its byte layout")
+            }
+            Self::AtlasPageOutOfRange { page, max } => {
+                write!(f, "atlas page {page} exceeds pool capacity ({max})")
             }
             Self::ZeroSizedSurface => write!(f, "surface size must be at least 1x1"),
             Self::ReadbackFailed(e) => write!(f, "failed to read the frame back: {e}"),

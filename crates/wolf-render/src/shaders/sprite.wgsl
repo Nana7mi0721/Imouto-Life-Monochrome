@@ -75,3 +75,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // darken the edges of 50%-alpha sprites.
     return vec4<f32>(texel.rgb, texel.a) * in.tint;
 }
+
+@fragment
+fn fs_mul(in: VsOut) -> @location(0) vec4<f32> {
+    // WOLF manual: Multiply blend (blend == 3) ignores picture opacity
+    // (`in.tint.a`), while transparent texels in the sprite PNG still leave
+    // the destination untouched via `mix(1.0, texel.rgb * tint.rgb, texel.a)`.
+    let texel = textureSample(atlas_tex, atlas_smp, in.uv);
+    let rgb = mix(vec3<f32>(1.0), texel.rgb * in.tint.rgb, texel.a);
+    return vec4<f32>(rgb, 1.0);
+}

@@ -1,11 +1,13 @@
-//! Output engine: owns a cpal output stream (or a silent null backend) and a [`Mixer`].
+//! Output engine: owns a cpal output stream (or a silent null backend), a [`Mixer`],
+//! a bounded SE LRU cache, and optional byte-source loader fallback (`media.pak`).
 //!
 //! `Engine::new()` never fails. If no audio device is available it logs a line and falls back to
 //! a null backend whose [`Engine::render_offline`] still produces mixed samples, so a headless CI
 //! run and a desktop run share the same code path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -13,9 +15,22 @@ use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
 use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
 
-use crate::decode::{decode_file, DecodedAudio};
-use crate::mixer::Mixer;
+use crate::decode::{decode_bytes_with_hint, decode_file, DecodedAudio};
+use crate::mixer::{wolf_pitch_to_ratio, Mixer};
+use crate::stream::StreamingAudio;
 use crate::AudioError;
+
+/// Byte-source loader callback for reading audio assets from packed archives (e.g. `media.pak`).
+///
+/// Called only when a safe relative path is not found in mod overlays or loose files under
+/// `asset_root` (`overlays > loose files > loader`).
+pub type AudioLoader = Arc<dyn Fn(&str) -> Result<Vec<u8>, AudioError> + Send + Sync>;
+
+/// Maximum number of decoded SE entries retained in the engine's LRU cache.
+pub const SE_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Maximum resident PCM byte budget for the engine's SE LRU cache (24 MiB).
+pub const SE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 enum Backend {
     Cpal,
@@ -25,8 +40,111 @@ enum Backend {
 /// Maximum distinct missing-audio warnings tracked per engine instance.
 const MAX_WARNED_PATHS: usize = 512;
 
-/// The M4 audio engine.
+enum ResolvedSource {
+    File(PathBuf),
+    Bytes { data: Vec<u8>, ext: Option<String> },
+}
+
+struct SeCacheEntry {
+    audio: Arc<DecodedAudio>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache for short decoded SE buffers (`SE_CACHE_MAX_ENTRIES` / `SE_CACHE_MAX_BYTES`).
+struct SeLruCache {
+    entries: HashMap<String, SeCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl SeLruCache {
+    fn new() -> Self {
+        SeLruCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.total_bytes)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<DecodedAudio>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(Arc::clone(&entry.audio))
+    }
+
+    fn insert(&mut self, key: String, audio: Arc<DecodedAudio>) {
+        let bytes = decoded_audio_bytes(&audio);
+        if bytes > SE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.entries.len() >= SE_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > SE_CACHE_MAX_BYTES
+        {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        if self.entries.len() >= SE_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > SE_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes += bytes;
+        self.entries.insert(
+            key,
+            SeCacheEntry {
+                audio,
+                bytes,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(victim_key) = victim else {
+            return false;
+        };
+        if let Some(removed) = self.entries.remove(&victim_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn decoded_audio_bytes(audio: &DecodedAudio) -> usize {
+    audio
+        .samples
+        .len()
+        .saturating_mul(std::mem::size_of::<f32>())
+}
+
+/// The audio engine.
 pub struct Engine {
+    // Declared before `mixer` so the cpal output stream stops and drops its callback's
+    // `Arc<Mutex<Mixer>>` clone before the engine releases the mixer and active streams.
+    stream: Option<Stream>,
     mixer: Arc<Mutex<Mixer>>,
     sample_rate: u32,
     channels: u16,
@@ -34,13 +152,18 @@ pub struct Engine {
     asset_root: PathBuf,
     /// Optional mod roots, highest priority last (a later overlay wins a name clash).
     overlays: Vec<PathBuf>,
-    _stream: Option<Stream>,
+    loader: Option<AudioLoader>,
+    se_cache: SeLruCache,
     warned: HashSet<String>,
     warned_suppressed: bool,
-    /// Path of the track currently on the BGM bus (for same-track no-restart).
+    /// Normalized path of the track currently on the BGM bus (for same-track no-restart).
     bgm_file: Option<String>,
-    /// Path of the track currently on the BGS bus.
+    /// Normalized path of the track currently on the BGS bus.
     bgs_file: Option<String>,
+    /// Monotonic generation counter assigned to each opened streaming voice.
+    next_generation: u64,
+    paused: bool,
+    stream_error: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -62,14 +185,33 @@ impl Engine {
     /// a later overlay has priority over an earlier one, and all overlays have priority
     /// over the base root. The first existing file wins.
     pub fn with_overlays(root: impl Into<PathBuf>, overlays: Vec<PathBuf>) -> Self {
-        let root = root.into();
-        match Self::try_cpal(root.clone(), overlays.clone()) {
+        Self::with_optional_loader(root.into(), overlays, None)
+    }
+
+    /// Create an engine rooted at `root` with mod overlays and a byte-source fallback loader
+    /// (e.g. `media.pak` via `Game::read_media_bytes`).
+    ///
+    /// Lookup priority is `overlays > loose files under asset_root > loader`.
+    pub fn with_loader(
+        root: impl Into<PathBuf>,
+        overlays: Vec<PathBuf>,
+        loader: AudioLoader,
+    ) -> Self {
+        Self::with_optional_loader(root.into(), overlays, Some(loader))
+    }
+
+    fn with_optional_loader(
+        root: PathBuf,
+        overlays: Vec<PathBuf>,
+        loader: Option<AudioLoader>,
+    ) -> Self {
+        match Self::try_cpal(root.clone(), overlays.clone(), loader.clone()) {
             Ok(engine) => engine,
             Err(err) => {
                 eprintln!(
                     "[wolf-audio] audio output unavailable ({err}); using silent null backend"
                 );
-                Self::null_with_root_and(48_000, 2, root, overlays)
+                Self::null_with_root_and(48_000, 2, root, overlays, loader)
             }
         }
     }
@@ -80,12 +222,23 @@ impl Engine {
     }
 
     pub fn null_with(sample_rate: u32, channels: u16) -> Self {
-        Self::null_with_root_and(sample_rate, channels, PathBuf::from("."), Vec::new())
+        Self::null_with_root_and(sample_rate, channels, PathBuf::from("."), Vec::new(), None)
     }
 
     /// A silent engine rooted at `root` with mod overlays; deterministic for tests.
     pub fn null_with_overlays(root: impl Into<PathBuf>, overlays: Vec<PathBuf>) -> Self {
-        Self::null_with_root_and(48_000, 2, root.into(), overlays)
+        Self::null_with_root_and(48_000, 2, root.into(), overlays, None)
+    }
+
+    /// A silent engine backed by a byte-source loader; deterministic for tests and headless runs.
+    pub fn null_with_loader(sample_rate: u32, channels: u16, loader: AudioLoader) -> Self {
+        Self::null_with_root_and(
+            sample_rate,
+            channels,
+            PathBuf::from("."),
+            Vec::new(),
+            Some(loader),
+        )
     }
 
     fn null_with_root_and(
@@ -93,51 +246,55 @@ impl Engine {
         channels: u16,
         root: PathBuf,
         overlays: Vec<PathBuf>,
+        loader: Option<AudioLoader>,
     ) -> Self {
         Engine {
+            stream: None,
             mixer: Arc::new(Mutex::new(Mixer::new(sample_rate, channels))),
             sample_rate,
             channels,
             backend: Backend::Null,
             asset_root: root,
             overlays,
-            _stream: None,
+            loader,
+            se_cache: SeLruCache::new(),
             warned: HashSet::new(),
             warned_suppressed: false,
             bgm_file: None,
             bgs_file: None,
+            next_generation: 0,
+            paused: false,
+            stream_error: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn try_cpal(root: PathBuf, overlays: Vec<PathBuf>) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "no default output device".to_string())?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("default_output_config: {e}"))?;
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let sample_rate = config.sample_rate;
-        let channels = config.channels;
-
-        let mixer = Arc::new(Mutex::new(Mixer::new(sample_rate, channels)));
-        let stream = build_stream(&device, &config, mixer.clone(), sample_format)?;
-        stream.play().map_err(|e| format!("play: {e}"))?;
+    fn try_cpal(
+        root: PathBuf,
+        overlays: Vec<PathBuf>,
+        loader: Option<AudioLoader>,
+    ) -> Result<Self, String> {
+        let stream_error = Arc::new(AtomicBool::new(false));
+        let mixer = Arc::new(Mutex::new(Mixer::new(48_000, 2)));
+        let (stream, sample_rate, channels) =
+            open_cpal_stream(&mixer, Arc::clone(&stream_error), false)?;
 
         Ok(Engine {
+            stream: Some(stream),
             mixer,
             sample_rate,
             channels,
             backend: Backend::Cpal,
             asset_root: root,
             overlays,
-            _stream: Some(stream),
+            loader,
+            se_cache: SeLruCache::new(),
             warned: HashSet::new(),
             warned_suppressed: false,
             bgm_file: None,
             bgs_file: None,
+            next_generation: 0,
+            paused: false,
+            stream_error,
         })
     }
 
@@ -146,10 +303,23 @@ impl Engine {
     /// Change the directory used to resolve relative audio paths (`BGM/foo.ogg`).
     pub fn set_asset_root(&mut self, root: impl Into<PathBuf>) {
         self.asset_root = root.into();
+        self.se_cache.clear();
     }
 
     pub fn asset_root(&self) -> &Path {
         &self.asset_root
+    }
+
+    /// Install or replace the byte-source fallback loader (`overlays > loose files > loader`).
+    pub fn set_loader(&mut self, loader: AudioLoader) {
+        self.loader = Some(loader);
+        self.se_cache.clear();
+    }
+
+    /// Remove any configured byte-source fallback loader.
+    pub fn clear_loader(&mut self) {
+        self.loader = None;
+        self.se_cache.clear();
     }
 
     /// The mod overlay roots, lowest priority first.
@@ -172,9 +342,78 @@ impl Engine {
         matches!(self.backend, Backend::Null)
     }
 
+    // --- lifecycle & recovery -----------------------------------------------
+
+    /// Pause audio output and freeze all mixer cursors/envelopes.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.lock().set_paused(true);
+        if matches!(self.backend, Backend::Cpal) {
+            if let Some(stream) = &self.stream {
+                if let Err(err) = stream.pause() {
+                    eprintln!("[wolf-audio] pause stream error: {err}");
+                    self.stream_error.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Resume audio output and unfreeze mixer playback from the exact paused position.
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.lock().set_paused(false);
+        if matches!(self.backend, Backend::Cpal) {
+            if let Some(stream) = &self.stream {
+                if let Err(err) = stream.play() {
+                    eprintln!("[wolf-audio] resume stream error: {err}");
+                    self.stream_error.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// True when the engine is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// True when the underlying cpal stream reported an error and needs recovery.
+    pub fn needs_recovery(&self) -> bool {
+        self.stream_error.load(Ordering::Acquire)
+    }
+
+    /// Attempt to rebuild the cpal output stream after a stream error.
+    ///
+    /// Returns `true` if a live cpal output stream was successfully rebuilt, or `false` if no
+    /// recovery was needed or no output device was available (in which case the engine falls
+    /// back to the silent null backend and clears the error flag).
+    pub fn poll_recovery(&mut self) -> bool {
+        if !self.stream_error.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        // Release the broken stream before opening the replacement device stream.
+        self.stream = None;
+        match open_cpal_stream(&self.mixer, Arc::clone(&self.stream_error), self.paused) {
+            Ok((stream, sample_rate, channels)) => {
+                self.stream = Some(stream);
+                self.sample_rate = sample_rate;
+                self.channels = channels;
+                self.backend = Backend::Cpal;
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "[wolf-audio] stream recovery unavailable ({err}); falling back to silent null backend"
+                );
+                self.backend = Backend::Null;
+                false
+            }
+        }
+    }
+
     // --- BGM ----------------------------------------------------------------
 
-    /// Start (replace) the BGM from a path relative to the asset root (or absolute).
+    /// Start (replace) the BGM from a path relative to the asset root (or loader/absolute).
     pub fn play_bgm(&mut self, file: &str, looping: bool) -> Result<(), AudioError> {
         self.play_bgm_with_volume(file, looping, 1.0)
     }
@@ -185,21 +424,7 @@ impl Engine {
         looping: bool,
         volume: f32,
     ) -> Result<(), AudioError> {
-        // Retail scripts re-issue the same BGM command from several update branches.
-        // Restarting the voice each time would produce an audible retrigger; only a
-        // genuinely different track replaces the current one. Volume-only repeats still
-        // take effect.
-        {
-            let mut mixer = self.lock();
-            if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(file) {
-                mixer.set_bgm_voice_volume(volume);
-                return Ok(());
-            }
-        }
-        let audio = self.load(file)?;
-        self.lock().play_bgm(audio, looping, volume);
-        self.bgm_file = Some(file.to_owned());
-        Ok(())
+        self.play_bgm_with_options(file, looping, volume, 0, 1.0)
     }
 
     /// Play an already-decoded BGM buffer.
@@ -210,7 +435,7 @@ impl Engine {
     }
 
     /// Start (replace) the BGM from a path with a linear fade-in of `fade_frames` game frames
-    /// (0 = immediate, the historical behaviour).
+    /// (0 = immediate). Uses bounded-memory streaming decoding by default.
     pub fn play_bgm_with_fade(
         &mut self,
         file: &str,
@@ -218,17 +443,36 @@ impl Engine {
         volume: f32,
         fade_frames: u32,
     ) -> Result<(), AudioError> {
+        self.play_bgm_with_options(file, looping, volume, fade_frames, 1.0)
+    }
+
+    /// Start (replace) the BGM from a path with full playback options (looping, volume,
+    /// fade-in in game frames, and pitch ratio). Uses streaming decoding by default.
+    pub fn play_bgm_with_options(
+        &mut self,
+        file: &str,
+        looping: bool,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) -> Result<(), AudioError> {
+        let key = normalize_key(file);
+        // Retail scripts re-issue the same BGM command from several update branches.
+        // Restarting the voice each time would produce an audible retrigger; only a
+        // genuinely different track replaces the current one. Volume/pitch repeats still
+        // take effect.
         {
             let mut mixer = self.lock();
-            if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(file) {
+            if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(key.as_str()) {
                 mixer.set_bgm_voice_volume(volume);
+                mixer.set_bgm_voice_pitch(pitch);
                 return Ok(());
             }
         }
-        let audio = self.load(file)?;
+        let stream = self.open_stream(file, looping)?;
         self.lock()
-            .play_bgm_with_fade(audio, looping, volume, fade_frames);
-        self.bgm_file = Some(file.to_owned());
+            .play_bgm_stream(stream, volume, fade_frames, pitch);
+        self.bgm_file = Some(key);
         Ok(())
     }
 
@@ -247,6 +491,7 @@ impl Engine {
 
     /// Stop the BGM. `fade_frames` is in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgm(&mut self, fade_frames: u32) {
+        self.next_generation = self.next_generation.wrapping_add(1);
         self.lock().stop_bgm(fade_frames);
         self.bgm_file = None;
     }
@@ -258,6 +503,7 @@ impl Engine {
     // --- BGS ----------------------------------------------------------------
 
     /// Start (replace) the BGS ambience from a path with an optional linear fade-in.
+    /// Uses bounded-memory streaming decoding by default.
     pub fn play_bgs_with_fade(
         &mut self,
         file: &str,
@@ -265,34 +511,51 @@ impl Engine {
         volume: f32,
         fade_frames: u32,
     ) -> Result<(), AudioError> {
-        if self.lock().bgs_playing() && self.bgs_file.as_deref() == Some(file) {
-            self.lock().set_bgs_voice_volume(volume);
-            return Ok(());
+        self.play_bgs_with_options(file, looping, volume, fade_frames, 1.0)
+    }
+
+    /// Start (replace) the BGS ambience from a path with full playback options (looping,
+    /// volume, fade-in in game frames, and pitch ratio). Uses streaming decoding by default.
+    pub fn play_bgs_with_options(
+        &mut self,
+        file: &str,
+        looping: bool,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) -> Result<(), AudioError> {
+        let key = normalize_key(file);
+        {
+            let mut mixer = self.lock();
+            if mixer.bgs_playing() && self.bgs_file.as_deref() == Some(key.as_str()) {
+                mixer.set_bgs_voice_volume(volume);
+                mixer.set_bgs_voice_pitch(pitch);
+                return Ok(());
+            }
         }
-        let audio = self.load(file)?;
+        let stream = self.open_stream(file, looping)?;
         self.lock()
-            .play_bgs_with_fade(audio, looping, volume, fade_frames);
-        self.bgs_file = Some(file.to_owned());
+            .play_bgs_stream(stream, volume, fade_frames, pitch);
+        self.bgs_file = Some(key);
         Ok(())
     }
 
     /// Stop the BGS. `fade_frames` is in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgs(&mut self, fade_frames: u32) {
+        self.next_generation = self.next_generation.wrapping_add(1);
         self.lock().stop_bgs(fade_frames);
         self.bgs_file = None;
     }
 
     // --- SE ----------------------------------------------------------------
 
-    /// Play a one-shot SE from a path relative to the asset root (or absolute).
+    /// Play a one-shot SE from a path relative to the asset root (or loader/absolute).
     pub fn play_se(&mut self, file: &str) -> Result<(), AudioError> {
         self.play_se_with_volume(file, 1.0)
     }
 
     pub fn play_se_with_volume(&mut self, file: &str, volume: f32) -> Result<(), AudioError> {
-        let audio = self.load(file)?;
-        self.lock().play_se(audio, volume);
-        Ok(())
+        self.play_se_with_options(file, volume, 0, 1.0)
     }
 
     /// Play an already-decoded SE buffer.
@@ -301,15 +564,31 @@ impl Engine {
     }
 
     /// Start a one-shot SE from a path after a `delay_frames` game-frame start delay
-    /// (0 = immediate, the historical behaviour).
+    /// (0 = immediate).
     pub fn play_se_with_delay(
         &mut self,
         file: &str,
         volume: f32,
         delay_frames: u32,
     ) -> Result<(), AudioError> {
-        let audio = self.load(file)?;
-        self.lock().play_se_delayed(audio, volume, delay_frames);
+        self.play_se_with_options(file, volume, delay_frames, 1.0)
+    }
+
+    /// Start a one-shot SE from a path with volume, start delay in game frames, and pitch ratio.
+    ///
+    /// Decoded PCM is retained in the bounded SE LRU cache (`SE_CACHE_MAX_ENTRIES` /
+    /// `SE_CACHE_MAX_BYTES`) so repeated cues share `Arc<DecodedAudio>` without re-decoding or
+    /// cloning sample buffers.
+    pub fn play_se_with_options(
+        &mut self,
+        file: &str,
+        volume: f32,
+        delay_frames: u32,
+        pitch: f32,
+    ) -> Result<(), AudioError> {
+        let audio = self.load_se_cached(file)?;
+        self.lock()
+            .play_se_shared(audio, volume, delay_frames, pitch);
         Ok(())
     }
 
@@ -321,6 +600,24 @@ impl Engine {
         delay_frames: u32,
     ) {
         self.lock().play_se_delayed(audio, volume, delay_frames);
+    }
+
+    /// Decode and insert high-frequency SE files into the bounded LRU cache ahead of playback.
+    ///
+    /// Returns the number of files from `files` successfully decoded (or already cached).
+    pub fn prewarm_se(&mut self, files: &[&str]) -> usize {
+        let mut warmed = 0usize;
+        for &file in files {
+            if self.load_se_cached(file).is_ok() {
+                warmed += 1;
+            }
+        }
+        warmed
+    }
+
+    /// Current `(entries, bytes)` occupancy of the bounded SE LRU cache.
+    pub fn se_cache_stats(&self) -> (usize, usize) {
+        self.se_cache.stats()
     }
 
     pub fn stop_all_se(&mut self) {
@@ -337,8 +634,32 @@ impl Engine {
         self.lock().bgm_playing()
     }
 
+    pub fn bgs_playing(&self) -> bool {
+        self.lock().bgs_playing()
+    }
+
     pub fn se_count(&self) -> usize {
         self.lock().se_count()
+    }
+
+    /// Ring-buffer byte size of the active streaming BGM voice, if any.
+    pub fn bgm_stream_memory_bytes(&self) -> Option<usize> {
+        self.lock().bgm_stream_memory_bytes()
+    }
+
+    /// Ring-buffer byte size of the active streaming BGS voice, if any.
+    pub fn bgs_stream_memory_bytes(&self) -> Option<usize> {
+        self.lock().bgs_stream_memory_bytes()
+    }
+
+    /// Generation token of the active streaming BGM voice, if any.
+    pub fn bgm_stream_generation(&self) -> Option<u64> {
+        self.lock().bgm_stream_generation()
+    }
+
+    /// Generation token of the active streaming BGS voice, if any.
+    pub fn bgs_stream_generation(&self) -> Option<u64> {
+        self.lock().bgs_stream_generation()
     }
 
     /// Pull mixed samples without an audio device (used by tests and headless runs).
@@ -350,24 +671,20 @@ impl Engine {
 
     /// Translate a VM [`SoundCmd`] (opcode 140 `Sound`) into play/stop calls.
     ///
-    /// * BGM Play  -> `play_bgm_with_fade(file, looping = true, frames)`
+    /// * BGM Play  -> `play_bgm_with_options(file, looping = true, volume, frames, pitch)`
     /// * BGM Stop  -> `stop_bgm(frames)` (fade-out length in game frames)
-    /// * SE  Play  -> `play_se_with_delay(file, frames)` (concurrent; frames = start delay)
-    /// * SE  Stop  -> `stop_all_se()` (stop-all by design, see below)
-    ///
-    /// `SoundCmd.frames` (opcode 140 intArgs[1], the "fade time / delay" slot) is honoured
-    /// on Play as well as Stop: a BGM Play fades in linearly over that many game frames, an
-    /// SE Play stays silent for that many game frames first, and a BGM Stop fades out over
-    /// them. `frames == 0` reproduces the old immediate-start behaviour. An SE Stop ignores
-    /// `frames`: retail encodes opcode 140 stops as `SoundFreeAll` / `SoundFreeAllVariable`,
-    /// which carry no file name or voice id (all 73 stops in the shipped data have empty
-    /// string lists), so a stop clears every concurrent SE on the channel.
+    /// * BGS Play  -> `play_bgs_with_options(file, looping = true, volume, frames, pitch)`
+    /// * BGS Stop  -> `stop_bgs(frames)`
+    /// * SE  Play  -> `play_se_with_options(file, volume, frames, pitch)` (frames = start delay)
+    /// * SE  Stop  -> `stop_all_se()` (stop-all by design: retail encodes SE stops as FreeAll)
     pub fn apply_sound_cmd(&mut self, cmd: &SoundCmd) {
         let volume = (cmd.volume.clamp(0, 100) as f32) / 100.0;
         let frames = cmd.frames.max(0) as u32;
+        let pitch = wolf_pitch_to_ratio(cmd.pitch);
         match (cmd.channel, cmd.action) {
             (SoundChannel::Bgm, SoundAction::Play) => {
-                if let Err(err) = self.play_bgm_with_fade(&cmd.file, true, volume, frames) {
+                if let Err(err) = self.play_bgm_with_options(&cmd.file, true, volume, frames, pitch)
+                {
                     self.warn_once(&cmd.file, &err);
                 }
             }
@@ -375,7 +692,8 @@ impl Engine {
                 self.stop_bgm(frames);
             }
             (SoundChannel::Bgs, SoundAction::Play) => {
-                if let Err(err) = self.play_bgs_with_fade(&cmd.file, true, volume, frames) {
+                if let Err(err) = self.play_bgs_with_options(&cmd.file, true, volume, frames, pitch)
+                {
                     self.warn_once(&cmd.file, &err);
                 }
             }
@@ -383,7 +701,7 @@ impl Engine {
                 self.stop_bgs(frames);
             }
             (SoundChannel::Se, SoundAction::Play) => {
-                if let Err(err) = self.play_se_with_delay(&cmd.file, volume, frames) {
+                if let Err(err) = self.play_se_with_options(&cmd.file, volume, frames, pitch) {
                     self.warn_once(&cmd.file, &err);
                 }
             }
@@ -399,6 +717,11 @@ impl Engine {
         self.mixer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
     }
 
     fn warn_once(&mut self, file: &str, err: &AudioError) {
@@ -486,14 +809,50 @@ impl Engine {
         None
     }
 
-    fn load(&self, file: &str) -> Result<DecodedAudio, AudioError> {
-        let path = self.resolve(file).ok_or_else(|| {
-            AudioError::Io(format!(
-                "audio file not found: {file} (asset root {})",
-                self.asset_root.display()
-            ))
-        })?;
-        decode_file(&path)
+    /// Resolve a file according to `overlays > loose files under asset_root > loader`.
+    fn resolve_source(&self, file: &str) -> Result<ResolvedSource, AudioError> {
+        if let Some(path) = self.resolve(file) {
+            return Ok(ResolvedSource::File(path));
+        }
+        if let Some(loader) = &self.loader {
+            if let Some(safe_key) = safe_relative_key(file) {
+                let data = loader(&safe_key)?;
+                let ext = Path::new(&safe_key)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_owned);
+                return Ok(ResolvedSource::Bytes { data, ext });
+            }
+        }
+        Err(AudioError::Io(format!(
+            "audio file not found: {file} (asset root {})",
+            self.asset_root.display()
+        )))
+    }
+
+    fn open_stream(&mut self, file: &str, looping: bool) -> Result<StreamingAudio, AudioError> {
+        let generation = self.alloc_generation();
+        match self.resolve_source(file)? {
+            ResolvedSource::File(path) => StreamingAudio::open_file(path, looping, generation),
+            ResolvedSource::Bytes { data, ext } => {
+                StreamingAudio::open_bytes(Arc::new(data), ext.as_deref(), looping, generation)
+            }
+        }
+    }
+
+    fn load_se_cached(&mut self, file: &str) -> Result<Arc<DecodedAudio>, AudioError> {
+        let key = normalize_key(file);
+        if let Some(hit) = self.se_cache.get(&key) {
+            return Ok(hit);
+        }
+        let mut decoded = match self.resolve_source(file)? {
+            ResolvedSource::File(path) => decode_file(&path)?,
+            ResolvedSource::Bytes { data, ext } => decode_bytes_with_hint(data, ext.as_deref())?,
+        };
+        decoded.samples.shrink_to_fit();
+        let shared = Arc::new(decoded);
+        self.se_cache.insert(key, Arc::clone(&shared));
+        Ok(shared)
     }
 }
 
@@ -501,6 +860,31 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn normalize_key(file: &str) -> String {
+    file.replace('\\', "/")
+}
+
+/// Validate that `file` is a safe relative path before passing it to a byte-source loader.
+fn safe_relative_key(file: &str) -> Option<String> {
+    if file.is_empty() || file.contains('\0') {
+        return None;
+    }
+    let normalized = normalize_key(file);
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return None;
+    }
+    for component in path.components() {
+        if matches!(
+            component,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        ) {
+            return None;
+        }
+    }
+    Some(normalized)
 }
 
 /// `root/relative` if it is an existing file whose canonical path stays under `root`.
@@ -520,21 +904,60 @@ fn contained_relative(root: &Path, relative: &Path) -> Option<PathBuf> {
         .then_some(canonical_candidate)
 }
 
+fn open_cpal_stream(
+    mixer: &Arc<Mutex<Mixer>>,
+    stream_error: Arc<AtomicBool>,
+    paused: bool,
+) -> Result<(Stream, u32, u16), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "no default output device".to_string())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("default_output_config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let sample_rate = config.sample_rate;
+    let channels = config.channels;
+
+    {
+        let mut guard = mixer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.set_output_format(sample_rate, channels);
+        guard.set_paused(paused);
+    }
+
+    let stream = build_stream(
+        &device,
+        &config,
+        Arc::clone(mixer),
+        sample_format,
+        stream_error,
+    )?;
+    if !paused {
+        stream.play().map_err(|e| format!("play: {e}"))?;
+    }
+    Ok((stream, sample_rate, channels))
+}
+
 fn build_stream(
     device: &cpal::Device,
     config: &StreamConfig,
     mixer: Arc<Mutex<Mixer>>,
     sample_format: SampleFormat,
+    stream_error: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => build_generic::<f32>(device, *config, mixer),
-        SampleFormat::I16 => build_generic::<i16>(device, *config, mixer),
-        SampleFormat::U16 => build_generic::<u16>(device, *config, mixer),
-        SampleFormat::I32 => build_generic::<i32>(device, *config, mixer),
-        SampleFormat::U32 => build_generic::<u32>(device, *config, mixer),
-        SampleFormat::I8 => build_generic::<i8>(device, *config, mixer),
-        SampleFormat::U8 => build_generic::<u8>(device, *config, mixer),
-        SampleFormat::F64 => build_generic::<f64>(device, *config, mixer),
+        SampleFormat::F32 => build_generic::<f32>(device, *config, mixer, stream_error),
+        SampleFormat::I16 => build_generic::<i16>(device, *config, mixer, stream_error),
+        SampleFormat::U16 => build_generic::<u16>(device, *config, mixer, stream_error),
+        SampleFormat::I32 => build_generic::<i32>(device, *config, mixer, stream_error),
+        SampleFormat::U32 => build_generic::<u32>(device, *config, mixer, stream_error),
+        SampleFormat::I8 => build_generic::<i8>(device, *config, mixer, stream_error),
+        SampleFormat::U8 => build_generic::<u8>(device, *config, mixer, stream_error),
+        SampleFormat::F64 => build_generic::<f64>(device, *config, mixer, stream_error),
         other => Err(format!("unsupported output sample format: {other}")),
     }
 }
@@ -543,6 +966,7 @@ fn build_generic<T>(
     device: &cpal::Device,
     config: StreamConfig,
     mixer: Arc<Mutex<Mixer>>,
+    stream_error: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -557,7 +981,10 @@ where
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 fill_output(&mixer, &mut scratch, channels, data);
             },
-            |err: cpal::Error| eprintln!("[wolf-audio] stream error: {err}"),
+            move |err: cpal::Error| {
+                eprintln!("[wolf-audio] stream error: {err}");
+                stream_error.store(true, Ordering::Release);
+            },
             None,
         )
         .map_err(|e| format!("build_output_stream: {e}"))?;
@@ -661,5 +1088,47 @@ mod tests {
         }
         assert_eq!(engine.warned.len(), MAX_WARNED_PATHS);
         assert!(engine.warned_suppressed);
+    }
+
+    #[test]
+    fn se_lru_cache_evicts_least_recently_used_and_skips_oversized() {
+        let mut cache = SeLruCache::new();
+        let a = Arc::new(constant(0.1, 16, 48_000, 1));
+        let b = Arc::new(constant(0.2, 16, 48_000, 1));
+        cache.insert("a".into(), Arc::clone(&a));
+        cache.insert("b".into(), Arc::clone(&b));
+        assert_eq!(cache.stats(), (2, 2 * 16 * 4));
+
+        // Touch `a` so `b` becomes least recently used.
+        assert!(cache.get("a").is_some());
+        for i in 0..SE_CACHE_MAX_ENTRIES {
+            cache.insert(format!("k{i}"), Arc::new(constant(0.3, 4, 48_000, 1)));
+        }
+        assert_eq!(cache.stats().0, SE_CACHE_MAX_ENTRIES);
+        assert!(cache.get("b").is_none());
+
+        // Single audio larger than SE_CACHE_MAX_BYTES is skipped without evicting cache.
+        let before = cache.stats();
+        let huge = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.0; SE_CACHE_MAX_BYTES / 4 + 1],
+            loop_start: None,
+            loop_end: None,
+        });
+        cache.insert("huge".into(), huge);
+        assert_eq!(cache.stats(), before);
+    }
+
+    #[test]
+    fn recovery_flag_is_cleared_by_poll_recovery() {
+        let mut engine = Engine::null();
+        assert!(!engine.needs_recovery());
+        assert!(!engine.poll_recovery());
+
+        engine.stream_error.store(true, Ordering::Release);
+        assert!(engine.needs_recovery());
+        let _ = engine.poll_recovery();
+        assert!(!engine.needs_recovery());
     }
 }
