@@ -447,6 +447,21 @@ fn capture_scene(baseline: &'static Baseline) -> Option<Metrics> {
         );
         return None;
     }
+    for required in [
+        "BasicData/Game.dat",
+        "BasicData/TileSetData.dat",
+        "BasicData/CommonEvent.dat",
+    ] {
+        if !root.join(required).is_file() {
+            eprintln!(
+                "skipping {}: required data file {} is missing under {}",
+                baseline.name,
+                required,
+                root.display()
+            );
+            return None;
+        }
+    }
     if baseline.load_save && !save_fixture().is_file() {
         eprintln!(
             "skipping {}: save fixture {} is missing",
