@@ -172,7 +172,8 @@ GDExtension 额外 API（GDScript/测试可用）：
    `sync_copy_us`/`sync_upload_us`/`upload_rebuilds`/`page_resizes` 哪一项突出。
    `upload_rebuilds`/`page_resizes` 同时升高 = 图集页在换档重建，属于跨 512 行的
    正常扩容；频繁来回才是问题。
-2. 图集页预算：桌面 `DESKTOP_ATLAS_MAX_PAGES := 24`（仅桌面下发）。页数打满后
+2. 图集页预算：桌面与移动端统一 `ATLAS_MAX_PAGES := 24`（按需懒分配），图集满页或拒绝打包时会经
+   `wolf-gdext` 输出 `wolf-gdext: atlas <reason>: <key>` 告警。页数打满后
    新页会挤掉旧页并触发重解码；`PagedAtlas` 的空闲回收阈值是
    `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12` / `IDLE_RECLAIM_AFTER_FRAMES=900`（15 秒），
    调低会引发周期性重解码与重上传尖刺，别为了“省内存”往下调。

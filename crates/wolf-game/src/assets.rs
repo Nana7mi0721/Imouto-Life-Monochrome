@@ -60,7 +60,7 @@ pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum entry count for negative and metadata caches (`missing`,
-/// `alpha_bounds_cache`, `delta_depths`, and `asset_sources`).
+/// `texture_sizes`, `alpha_bounds_cache`, `delta_depths`, and `asset_sources`).
 const MAX_METADATA_CACHE_ENTRIES: usize = 2_048;
 
 /// Oldest-entry batch evicted when a metadata or negative cache reaches
@@ -619,6 +619,11 @@ pub struct Assets {
     /// hash lookups.
     missing: HashSet<String>,
     missing_order: VecDeque<String>,
+    /// Memoised native pixel dimensions per requested asset name. Survives LRU
+    /// eviction so `texture_size()` does not re-decode images already resident
+    /// in `PagedAtlas`.
+    texture_sizes: HashMap<String, (u32, u32)>,
+    texture_sizes_order: VecDeque<String>,
     /// Asset names that were resolved through a fallback alias (currently the
     /// `Picture/word_effect* -> hword/` author typo). The game layer drains these into
     /// its diagnostics so a silent path fix stays visible.
@@ -694,6 +699,8 @@ impl Assets {
             cache_byte_limit: DEFAULT_CACHE_BYTES,
             missing: HashSet::new(),
             missing_order: VecDeque::new(),
+            texture_sizes: HashMap::new(),
+            texture_sizes_order: VecDeque::new(),
             fallbacks: Vec::new(),
             patches,
             alpha_bounds_cache: HashMap::new(),
@@ -776,6 +783,8 @@ impl Assets {
         self.cache.clear();
         self.missing.clear();
         self.missing_order.clear();
+        self.texture_sizes.clear();
+        self.texture_sizes_order.clear();
         self.alpha_bounds_cache.clear();
         self.alpha_bounds_order.clear();
         self.alpha_bounds_seq = 0;
@@ -1267,6 +1276,7 @@ impl Assets {
         delta_depth: u8,
     ) -> Arc<ImageData> {
         let shared = Arc::new(data);
+        self.record_texture_size(name, shared.size());
         self.cache.insert(
             name.to_owned(),
             Arc::clone(&shared),
@@ -1319,6 +1329,27 @@ impl Assets {
         let owned = name.to_owned();
         self.missing.insert(owned.clone());
         self.missing_order.push_back(owned);
+    }
+
+    fn record_texture_size(&mut self, name: &str, size: (u32, u32)) {
+        if let Some(existing) = self.texture_sizes.get_mut(name) {
+            *existing = size;
+            return;
+        }
+        if self.texture_sizes.len() >= MAX_METADATA_CACHE_ENTRIES {
+            let mut evicted = 0;
+            while evicted < METADATA_CACHE_EVICT_COUNT {
+                let Some(oldest) = self.texture_sizes_order.pop_front() else {
+                    break;
+                };
+                if self.texture_sizes.remove(&oldest).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        let owned = name.to_owned();
+        self.texture_sizes.insert(owned.clone(), size);
+        self.texture_sizes_order.push_back(owned);
     }
 
     fn record_asset_source(&mut self, key: String, source: AssetSource) {
@@ -1397,11 +1428,18 @@ impl Assets {
         if crate::sysgraphic::parse(name).is_some() {
             return None;
         }
+        if let Some(&size) = self.texture_sizes.get(name) {
+            return Some(size);
+        }
         if self.missing.contains(name) {
             return None;
         }
         match self.load(name) {
-            Ok(image) => Some(image.size()),
+            Ok(image) => {
+                let size = image.size();
+                self.record_texture_size(name, size);
+                Some(size)
+            }
             Err(err) => {
                 // Remember the miss so subsequent frames do not repeat the filesystem probe.
                 let _ = err;
@@ -2543,6 +2581,35 @@ mod tests {
         );
         assert!(assets.cached("Picture/base.png").is_none());
         assert!(assets.cached("Picture/other2.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn texture_size_uses_metadata_cache_after_eviction() {
+        let root = scratch_dir("texture-size-meta");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/cg.png"),
+            &[12u8, 34, 56, 255].repeat(8 * 6),
+            8,
+            6,
+            image::ColorType::Rgba8,
+        )
+        .expect("write cg");
+
+        let mut assets = Assets::new(&root);
+        assert_eq!(assets.texture_size("Picture/cg.png"), Some((8, 6)));
+        assert!(assets.evict_non_base("Picture/cg.png"));
+        assert_eq!(assets.cache_bytes(), 0);
+
+        // Removing the backing file guarantees a re-decode would fail.
+        std::fs::remove_file(root.join("Picture/cg.png")).expect("remove cg");
+        assert_eq!(assets.texture_size("Picture/cg.png"), Some((8, 6)));
+        assert_eq!(assets.cache_bytes(), 0);
+
+        assets.clear();
+        assert_eq!(assets.texture_size("Picture/cg.png"), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -403,7 +403,14 @@ impl PagedAtlas {
                 return None;
             }
         };
-        self.add_region_internal(name, &image, src)
+        let packed = self.add_region_internal(name, &image, src);
+        // Full-image pictures stay resident in the atlas; evicting non-base copies
+        // avoids holding decoded RGBA twice while multi-cell sprite sheets remain
+        // cached for neighboring frames.
+        if packed.is_some() && src == [0, 0, image.width, image.height] {
+            let _ = assets.evict_non_base(name);
+        }
+        packed
     }
 
     /// Renders a built-in `<...>` shape at `w x h` and packs it under its sysgraphic key.
@@ -1394,6 +1401,72 @@ mod tests {
             .expect("second cell");
         assert_eq!(assets.len(), 1);
         assert_eq!(assets.cache_bytes(), cached_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_asset_region_full_image_evicts_non_base_and_keeps_texture_size() {
+        let root = scratch_dir("asset-region-full");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/full.png"),
+            &[80u8, 90, 100, 255].repeat(16 * 12),
+            16,
+            12,
+            image::ColorType::Rgba8,
+        )
+        .expect("write full");
+
+        let mut assets = Assets::new(&root);
+        let mut atlas = PagedAtlas::with_limits(64, 4, 256);
+        let slot = atlas
+            .add_asset_region(&mut assets, "Picture/full.png", [0, 0, 16, 12])
+            .expect("pack full region");
+        assert_eq!(slot.page, 0);
+        assert_eq!(assets.cache_bytes(), 0);
+        assert!(assets.cached("Picture/full.png").is_none());
+        assert_eq!(assets.texture_size("Picture/full.png"), Some((16, 12)));
+        assert_eq!(
+            assets.cache_bytes(),
+            0,
+            "querying texture_size after full-image eviction must not re-decode"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_asset_region_full_delta_keeps_base_and_evicts_delta() {
+        let root = scratch_dir("asset-region-delta");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/base.png"),
+            &[10u8, 20, 30, 255].repeat(4 * 4),
+            4,
+            4,
+            image::ColorType::Rgba8,
+        )
+        .expect("write base");
+        let delta = rect_delta("Picture/base.png", 4, 4);
+        std::fs::write(root.join("Picture/delta1.png"), &delta).expect("write delta1");
+        std::fs::write(root.join("Picture/delta2.png"), &delta).expect("write delta2");
+
+        let mut assets = Assets::new(&root);
+        let mut atlas = PagedAtlas::with_limits(64, 4, 256);
+        atlas
+            .add_asset_region(&mut assets, "Picture/delta1.png", [0, 0, 4, 4])
+            .expect("pack delta1 region");
+        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/delta1.png").is_none());
+        assert_eq!(assets.len(), 1);
+
+        std::fs::remove_file(root.join("Picture/base.png")).expect("remove base");
+        atlas
+            .add_asset_region(&mut assets, "Picture/delta2.png", [0, 0, 4, 4])
+            .expect("delta2 region must reuse cached base");
+        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/delta2.png").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

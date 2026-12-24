@@ -399,6 +399,53 @@ func _check_atlas_sync_tiers() -> int:
 		view.free()
 		return 1
 
+	# Same-size dedicated 1024x576 pages must reuse the GPU texture via update()
+	# instead of rebuilding on every eviction, and must not evict the 1024x512
+	# scratch buffer from the per-size pool.
+	wolf.oversized = true
+	wolf.content_size = Vector2i(1024, 576)
+	wolf.revision += 1
+	wolf.generation += 1
+	view.call("_sync_atlas")
+	var dedicated_tex: ImageTexture = view.atlas_textures[0]
+	if (
+		dedicated_tex == null
+		or view.atlas_pixel_sizes[0] != Vector2i(1024, 576)
+		or int(view.get("perf_spike_upload_rebuilds")) != 1
+	):
+		push_error("smoke: switching a page slot to 1024x576 dedicated must resize once")
+		view.free()
+		return 1
+
+	wolf.fill_byte = 0x22
+	wolf.revision += 1
+	wolf.generation += 1
+	view.call("_sync_atlas")
+	if (
+		view.atlas_textures[0] != dedicated_tex
+		or int(view.get("perf_spike_upload_rebuilds")) != 0
+		or int(view.get("perf_spike_page_resizes")) != 0
+	):
+		push_error("smoke: replacing a 1024x576 dedicated page with 1024x576 must reuse ImageTexture.update()")
+		view.free()
+		return 1
+
+	wolf.oversized = false
+	wolf.content_size = Vector2i(1024, 512)
+	wolf.revision += 1
+	wolf.generation += 1
+	view.call("_sync_atlas")
+	if view.atlas_scratch_image != first_image:
+		push_error("smoke: returning to 1024x512 must reuse the pooled scratch Image")
+		view.free()
+		return 1
+
+	wolf.oversized = false
+	wolf.content_size = Vector2i(1024, 768)
+	wolf.revision += 1
+	wolf.generation += 1
+	view.call("_sync_atlas")
+
 	wolf.corrupt_next_pixels = true
 	wolf.revision += 1
 	wolf.generation += 1

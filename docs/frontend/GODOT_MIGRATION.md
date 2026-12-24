@@ -309,11 +309,12 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
   由两层判定：Rust 侧 `Game::can_idle_throttle()`（只在停等玩家输入、且无补间/淡入淡出/自动推进时为 true）+ GDScript 侧 `_update_idle_throttle`（无按键/触摸/滚轮、无浮层与模态、非 capture/自动/跳过模式、无 BGM/BGS 补间、音频未暂停）。覆盖顺序：命令行 `--idle-throttle` / `--no-idle-throttle` > `WOLF_IDLE_THROTTLE` > `user://frontend.cfg` > 平台默认（桌面关、触屏移动端开）。
 - **图集分页**：`crates/wolf-game/src/paged_atlas.rs` 的 `PagedAtlas` 接管图集页，
   空闲回收阈值 `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12`、`IDLE_RECLAIM_AFTER_FRAMES=900`
-  （15 秒）；桌面页预算 `DESKTOP_ATLAS_MAX_PAGES := 24`（`GameView.gd:136`，经
-  `WolfGame.set_atlas_max_pages` 下发）。页面纹理固定为 `1024×512` / `1024×1024`
-  两档，同档内容增长只做 `ImageTexture.update`，跨 512 行才重建一次；`_sync_atlas()`
-  用 total revision 做 `O(1)` 稳态早退。切图、回标题与读档会推进 `scene_epoch`，
-  主动回收非固定页。
+  （15 秒）；桌面与移动端统一页预算 `ATLAS_MAX_PAGES := 24`（`GameView.gd:138`，经
+  `WolfGame.set_atlas_max_pages` 下发，按需懒分配）。普通页面纹理固定为 `1024×512` /
+  `1024×1024` 两档，同尺寸内容更新（含 `1024×576` 独占页淘汰换图）均走
+  `ImageTexture.update` 复用显存纹理，临时 `Image` 按尺寸池化（上限 4 档）；`_sync_atlas()`
+  用 total revision 做 `O(1)` 稳态早退；`wolf-gdext` 消费 `atlas.take_warnings()` 进
+  `diagnostics` 并节流输出 `godot_warn!`。回标题与读档会推进 `scene_epoch`，主动回收非固定页。
 - **缓存上限**：资产缓存 `DESKTOP_ASSET_CACHE_BYTES = 64 MiB`（Android 128 MiB、
   iOS 64 MiB，可由 `--asset-cache-mb=` / `WOLF_ASSET_CACHE_MB` 覆盖，钳制
   16..512 MiB）；音频缓存 `AUDIO_CACHE_LIMIT := 64` 条 /
@@ -402,9 +403,8 @@ bash tools/parity-godot.sh --pixel-check=0   # 只比 VM 统计，不开窗口
 - **桌面资产缓存 64 MiB 是下限**：`DESKTOP_ASSET_CACHE_BYTES` 试降到 24 MiB 会让
   S3b 夜间 UI 从 60.00 FPS 退化到 3.45–3.47 FPS（资产反复重解码）；`--asset-cache-mb=`
   虽允许调到 16 MiB，但**不要**用它做长期配置。
-- **图集页预算**：桌面 `DESKTOP_ATLAS_MAX_PAGES := 24`（仅桌面下发，移动端用默认
-  预算）；空闲回收阈值 `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12` /
-  `IDLE_RECLAIM_AFTER_FRAMES=900`，调低会引发周期性重解码与重上传尖刺。
+- **图集页预算**：桌面与移动端统一 `ATLAS_MAX_PAGES := 24`（按需懒分配）；空闲回收阈值
+  `IDLE_RECLAIM_MIN_ACTIVE_PAGES=12` / `IDLE_RECLAIM_AFTER_FRAMES=900`，调低会引发周期性重解码与重上传尖刺。
 - **不要提交**：`godot/.godot/`、`godot/bin/*.dll`、`work/`。`.gdextension`
   配置文件要提交。
 - **数据根不要进工程**：`work/Data` 176 MB，继续 gitignore；玩家侧后续用外部

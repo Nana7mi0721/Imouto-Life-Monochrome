@@ -266,6 +266,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-24）
 
+* **2026-12-24 `v0.1.5` 移动端图集溢出与渲染卡顿四项热修（合入 0.1.5，用户手动重打包后再验收发版）**：
+  ① `GameView.gd` 将桌面与移动端统一为 `ATLAS_MAX_PAGES := 24`（按需懒分配），修复移动端沿用 16 页上限在夜间多图层过场触发 `AtlasMissReason::Full` 导致高 Z 衣服层延迟与连帧清表重传；② `wolf-gdext` 在 `frame()` / `prewarm_draw()` 消费 `atlas.take_warnings()` 写入 `game.diagnostics` 并按 `1 / 每 60 次` 节流输出 `godot_warn!`，补齐图集溢出静默盲区；③ `GameView.gd::_sync_atlas()` 移除 `is_oversized` / `atlas_oversized` 强制重建分支，同尺寸 `1024×576` 独占页换图复用 `ImageTexture.update()` 并按尺寸池化临时 `Image`（上限 4 档）；④ `Assets` 新增有界 `texture_sizes` 元数据缓存（2,048 条）使 `texture_size()` 淘汰后免重解码，`PagedAtlas::add_asset_region()` 在整图区域（`src == [0, 0, w, h]`）入图集后调用 `evict_non_base()`，消除非底图双份驻留且保留 `WOLFDLT1` 底图与多格精灵表。门禁：`cargo fmt --check`、桌面与 `aarch64-linux-android` `clippy -D warnings`、隔离根离线 `cargo test -q --workspace`（`wolf-game` 481、`wolf-gdext` 23，含 4 个新增单测）、`build-godot.sh` + `smoke-godot.sh` 27 套全绿（含 `1024×576` 独占页复用与池化回归）、`wolf-cli verify`（PASS 64 / 1 SKIP）、`release_audit --repo-scan`（`leaks=0`），`work/Data/Save/System.sav` 保持干净零售基线（`aaf62fc5…`）。未建 tag/Release、未重打包（待用户手动重打）。
+
 * **2026-12-24 新增统一玩家操作指南与 Release Note 口径约束（仅文档，不改包内二进制）**：新增根目录 `PLAYER_GUIDE.md`（仿姊妹作 7 章节结构，内容全部按本仓库源码核实：真实快捷键、触控阈值/手势、手柄映射与未接线边界、标题存档页导入导出规则、各平台真实存档目录、NSIS 卸载保留 `Save` 机制、Godot 前端不挂载 Mod 目录的边界与 `wolf-cli --mod` 目录规则、黑匣子 `user://` 路径与切后台恢复逻辑）。`README.md` / `README_EN.md` 与 `CHANGELOG.md` 同步链接并注明手柄适配为**试验性功能**。GitHub Release Note 草稿在 `work/out/RELEASE_NOTE_v0.1.5.md`（不入发布资产目录），顶部含 `PLAYER_GUIDE.md` 链接、手柄明确标试验性、全文不含基准验证/计分字样。仍遵守「用户人工验收通过后再发版」闸门。
 
 * **2026-12-24 `v0.1.5` 版本号升至 `0.1.5` 且三端正式包已重打（待用户人工验收，未发版）**：

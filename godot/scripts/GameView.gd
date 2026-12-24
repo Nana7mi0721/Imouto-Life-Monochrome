@@ -133,7 +133,10 @@ const ANDROID_STAGING_CHUNK_BYTES := 1024 * 1024
 const ANDROID_ASSET_CACHE_BYTES := 128 * 1024 * 1024
 ## S3b night UI keeps ~57 MiB decoded; 24 MiB thrashes to 3.5 FPS.
 const DESKTOP_ASSET_CACHE_BYTES := 64 * 1024 * 1024
-const DESKTOP_ATLAS_MAX_PAGES := 24
+## Shared lazy page budget across desktop and mobile so dense 1024x576 multi-layer
+## transitions do not hit AtlasMissReason::Full after 14 non-pinned pages.
+const ATLAS_MAX_PAGES := 24
+const ATLAS_SCRATCH_POOL_LIMIT := 4
 ## Non-oversized atlas pages keep one of two fixed GPU texture heights so growing
 ## content updates in place instead of recreating the texture at every 256-row step.
 const ATLAS_TEXTURE_WIDTH := 1024
@@ -584,8 +587,8 @@ var wolf: Object
 var atlas_textures: Array[ImageTexture] = []
 var atlas_revisions: Array[int] = []
 var atlas_pixel_sizes: Array[Vector2i] = []
-var atlas_oversized: Array[bool] = []
 var atlas_scratch_image: Image
+var atlas_scratch_images: Dictionary = {}
 var atlas_texture: ImageTexture
 var atlas_len: int = -1
 var atlas_pixel_size := Vector2i.ZERO
@@ -1013,8 +1016,8 @@ func _finish_startup(root: String, staged_save_dir: String, staged_media_path :=
 			wolf.set_touch_mode(true)
 	if wolf.has_method("set_asset_cache_bytes"):
 		wolf.set_asset_cache_bytes(_resolve_asset_cache_bytes())
-	if not _is_mobile_touch() and wolf.has_method("set_atlas_max_pages"):
-		wolf.set_atlas_max_pages(DESKTOP_ATLAS_MAX_PAGES)
+	if wolf.has_method("set_atlas_max_pages"):
+		wolf.set_atlas_max_pages(ATLAS_MAX_PAGES)
 	if wolf.has_method("set_flat_sprites"):
 		wolf.set_flat_sprites(true)
 	_enable_live_rng_for_play()
@@ -4613,8 +4616,8 @@ func _trim_memory_caches_for_background() -> void:
 	atlas_textures.clear()
 	atlas_revisions.clear()
 	atlas_pixel_sizes.clear()
-	atlas_oversized.clear()
 	atlas_scratch_image = null
+	atlas_scratch_images.clear()
 	atlas_texture = null
 	atlas_len = -1
 	atlas_pixel_size = Vector2i.ZERO
@@ -7036,8 +7039,8 @@ func _sync_atlas() -> void:
 			atlas_textures.clear()
 			atlas_revisions.clear()
 			atlas_pixel_sizes.clear()
-			atlas_oversized.clear()
 			atlas_scratch_image = null
+			atlas_scratch_images.clear()
 			atlas_texture = null
 			atlas_len = generation
 			atlas_pixel_size = Vector2i.ZERO
@@ -7048,13 +7051,11 @@ func _sync_atlas() -> void:
 			atlas_textures.resize(page_count)
 			atlas_revisions.resize(page_count)
 			atlas_pixel_sizes.resize(page_count)
-			atlas_oversized.resize(page_count)
 		else:
 			while atlas_textures.size() < page_count:
 				atlas_textures.append(null)
 				atlas_revisions.append(-1)
 				atlas_pixel_sizes.append(Vector2i.ZERO)
-				atlas_oversized.append(false)
 		var had_page_error := false
 		for page in range(page_count):
 			var rev := int(wolf.atlas_page_revision(page))
@@ -7068,7 +7069,6 @@ func _sync_atlas() -> void:
 				atlas_textures[page] = null
 				atlas_revisions[page] = rev
 				atlas_pixel_sizes[page] = Vector2i.ZERO
-				atlas_oversized[page] = false
 				continue
 			var is_oversized := (
 				bool(wolf.atlas_page_is_oversized(page))
@@ -7105,39 +7105,38 @@ func _sync_atlas() -> void:
 				atlas_textures[page] = null
 				atlas_revisions[page] = -1
 				atlas_pixel_sizes[page] = Vector2i.ZERO
-				atlas_oversized[page] = false
 				_atlas_sync_changed = true
 				continue
 			var spike_upload_started := Time.get_ticks_usec() if log_perf else 0
-			var image: Image = atlas_scratch_image
+			var image: Image = atlas_scratch_images.get(texture_size, null)
 			if image == null or image.get_size() != texture_size:
 				image = Image.create_from_data(
 					texture_size.x, texture_size.y, false, Image.FORMAT_RGBA8, bytes
 				)
-				atlas_scratch_image = image
+				if atlas_scratch_images.size() >= ATLAS_SCRATCH_POOL_LIMIT:
+					atlas_scratch_images.clear()
+				atlas_scratch_images[texture_size] = image
 			else:
 				image.set_data(texture_size.x, texture_size.y, false, Image.FORMAT_RGBA8, bytes)
+			atlas_scratch_image = image
 			var had_texture := atlas_textures[page] != null
 			var rebuild := (
 				not had_texture
 				or atlas_pixel_sizes[page] != texture_size
-				or is_oversized
-				or atlas_oversized[page]
 			)
 			if rebuild and had_texture and atlas_pixel_sizes[page] != texture_size and log_perf:
 				perf_spike_page_resizes += 1
-			# Oversized pages are immutable once created and must never receive update().
 			if rebuild:
 				atlas_textures[page] = ImageTexture.create_from_image(image)
 				atlas_pixel_sizes[page] = texture_size
 				if log_perf:
 					perf_spike_upload_rebuilds += 1
 			else:
-				# Reuse the GPU texture to avoid a full allocation per page revision.
+				# Reuse the GPU texture whenever dimensions match (including evicted
+				# 1024x576 dedicated pages replaced by another 1024x576 image).
 				atlas_textures[page].update(image)
 			if log_perf:
 				perf_spike_sync_upload_us += Time.get_ticks_usec() - spike_upload_started
-			atlas_oversized[page] = is_oversized
 			atlas_revisions[page] = rev
 			if wolf.has_method("ack_atlas_page_uploaded"):
 				wolf.ack_atlas_page_uploaded(page, rev)
@@ -7161,8 +7160,8 @@ func _sync_atlas() -> void:
 		atlas_textures.clear()
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
-		atlas_oversized.clear()
 		atlas_scratch_image = null
+		atlas_scratch_images.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		atlas_len = generation
@@ -7179,8 +7178,8 @@ func _sync_atlas() -> void:
 		atlas_textures.clear()
 		atlas_revisions.clear()
 		atlas_pixel_sizes.clear()
-		atlas_oversized.clear()
 		atlas_scratch_image = null
+		atlas_scratch_images.clear()
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
@@ -7198,9 +7197,8 @@ func _sync_atlas() -> void:
 	atlas_revisions.append(generation)
 	atlas_pixel_sizes.clear()
 	atlas_pixel_sizes.append(size)
-	atlas_oversized.clear()
-	atlas_oversized.append(false)
 	atlas_scratch_image = image
+	atlas_scratch_images.clear()
 	atlas_len = generation
 	_atlas_sync_changed = true
 	perf_sync_uploads += 1

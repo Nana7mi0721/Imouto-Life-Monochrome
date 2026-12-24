@@ -1193,6 +1193,7 @@ impl WolfGame {
         }
 
         scratch_sprites.sort_by_key(|(_, z)| *z);
+        drain_atlas_warnings(atlas, game);
 
         let game_texts = game.text_quads();
         let overlays_raw = game.screen_overlays();
@@ -1548,6 +1549,7 @@ impl WolfGame {
         };
         scratch_pic_quads.clear();
         game.picture_quads_paged_into(atlas, scratch_pic_quads);
+        drain_atlas_warnings(atlas, game);
         let _ = game.text_quads();
     }
 
@@ -2573,10 +2575,28 @@ fn install_android_font_metrics(game: &mut Game, root: &Path) -> bool {
     loaded
 }
 
+fn drain_atlas_warnings(atlas: &mut PagedAtlas, game: &mut Game) {
+    drain_atlas_warnings_into(atlas, &mut game.diagnostics);
+}
+
+fn drain_atlas_warnings_into(atlas: &mut PagedAtlas, diagnostics: &mut BTreeMap<String, u64>) {
+    for warning in atlas.take_warnings() {
+        let count = diagnostics.entry(warning.clone()).or_insert(0);
+        *count += 1;
+        let seen = *count;
+        if seen == 1 || seen.is_multiple_of(60) {
+            #[cfg(not(test))]
+            godot_warn!("wolf-gdext: {warning} (x{seen})");
+            #[cfg(test)]
+            let _ = (&warning, seen);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_cache_limit, collect_sorted_text_entries, hash_draw_state,
+        asset_cache_limit, collect_sorted_text_entries, drain_atlas_warnings_into, hash_draw_state,
         install_android_font_metrics, pack_flat_sprites_into, replace_file_atomic_in_roots,
         sprite_z, titlebar_icon_size_supported, DiagnosticsSnapshot, FlatSpriteSummary,
         TextEntrySource, TitlebarIconCache, MAX_ASSET_CACHE_BYTES, MAX_TITLEBAR_ICON_CACHE_ENTRIES,
@@ -2600,6 +2620,33 @@ mod tests {
         assert!(sprite_z(2998) > UI_Z);
         assert!(sprite_z(2999) > UI_Z);
         assert_eq!(sprite_z(2998), sprite_z(2999));
+    }
+
+    #[test]
+    fn drain_atlas_warnings_records_full_misses_into_diagnostics() {
+        let mut atlas = wolf_game::PagedAtlas::new();
+        atlas.set_max_pages(4);
+        let full = wolf_game::assets::ImageData::new(1024, 576, vec![255u8; 1024 * 576 * 4])
+            .expect("1024x576 image");
+        for idx in 0..4 {
+            assert!(
+                atlas
+                    .add(&format!("Picture/layer_{idx}.png"), &full)
+                    .is_some(),
+                "first four dedicated pages must fit in max_pages=4"
+            );
+        }
+        assert!(
+            atlas.add("Picture/clothes_overflow.png", &full).is_none(),
+            "fifth dedicated page in the same frame must report AtlasMissReason::Full"
+        );
+        let mut diagnostics = BTreeMap::new();
+        drain_atlas_warnings_into(&mut atlas, &mut diagnostics);
+        assert_eq!(
+            diagnostics.get("atlas full: Picture/clothes_overflow.png"),
+            Some(&1)
+        );
+        assert!(atlas.misses().is_empty());
     }
 
     #[test]

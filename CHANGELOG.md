@@ -7,7 +7,7 @@
 ## [0.1.5] - 2026-12-24
 
 ### 发布（Release）
-- **本地正式包（基于 `e7cf7c8` 全量重打并校验）**：Windows 与 Android 在本地以发布配置构建，
+- **本地正式包（基于 `e7cf7c8` 重打；合入下文移动端图集热修后需手动重打并刷新哈希）**：Windows 与 Android 在本地以发布配置构建，
   iOS 由 GitHub Actions `ios-unsigned.yml`（run `51595009646`，run #22，`head_sha = e7cf7c8`）
   构建 engine-only IPA 后于本地注入干净 Data 生成完整 IPA。各包内嵌扩展日志版本均为
   `build v0.1.5`；包内初始存档均为零售 `System.sav`（sha256 `aaf62fc5…`，无玩家槽位）。
@@ -45,6 +45,7 @@
 - **资产来源缓存与 Hide 范围**：`Assets` 元数据 FIFO 淘汰跳过仍驻留图像缓存的键，命中缓存时按缓存节点补录缺失的来源与差分深度，修复底图来源被挤出后 `media.pak` delta 被永久拒绝；非 span 形式 `150 Hide` 回退范围改为 `cmd.number`，不再用 `args[0]`（如 fade=0）误隐藏 `0..=number` 槽位。
 - **Android 字体指标、触控与冻屏浮层**：Android `install_font_metrics()` 仅同步读取随包 `Lolita.ttf`（772 KiB），移除对 `/system/fonts` 系统 CJK TTC（18–35 MB）的启动期读取，缺失或解析失败记录警告并回退 em/half-em；`QuickDock` 增加 15,000 ms 孤儿触点超时（`tick` / `handle_event` / `GameView._prune_orphan_touches` 触发，匹配按下/拖拽刷新时间戳、抬手与 `reset_input` 清零），修复系统手势吞掉抬手后的触控软锁；冻屏抓帧浮层恢复只针对抓帧前实际可见的浮层并校验当前逻辑可见态（`DisplayFilter` filter mode、QuickDock `mobile` / runtime 可用态），`_release_freeze_viewport()` 与 `_clear_frozen_frame()` 主动断开 `frame_post_draw` 并恢复浮层，保持 `UPDATE_ONCE` 纯 GPU 路径。
 - **离线测试基线**：`m14_visual_regression.rs` 在数据根缺少 `BasicData/Game.dat`、`TileSetData.dat`、`CommonEvent.dat` 时打印提示并跳过，修复 `work/out/no-data-for-tests` 空目录已存在时离线 `cargo test -q --workspace` 变红。
+- **移动端图集溢出、独占页复用与尺寸元数据缓存**：`GameView.gd` 将桌面与移动端统一为 `ATLAS_MAX_PAGES := 24`（取消移动端沿用 16 页上限的限制，修复夜间多图层过场触发 `AtlasMissReason::Full` 导致高 Z 衣服图层延迟与连帧清表重传）；`_sync_atlas()` 允许同尺寸 `1024×576` 独占页复用 `ImageTexture.update()` 并按尺寸池化临时 `Image`（上限 4 档），消除 GLES3 换图反复销毁重建纹理；`Assets` 新增有界 `texture_sizes` 元数据缓存（2,048 条）使 `texture_size()` 淘汰后免重解码，`PagedAtlas::add_asset_region()` 在整图区域（`src == [0, 0, w, h]`）成功入图集后调用 `evict_non_base()` 消除非底图双份驻留同时保留 `WOLFDLT1` 底图与多格精灵表；`wolf-gdext` 在 `frame()` 与 `prewarm_draw()` 消费 `atlas.take_warnings()` 写入 `diagnostics` 并按 `1 / 每 60 次` 节流输出 `godot_warn!`，补齐图集溢出可观测性。
 - **验证与边界**：`cargo fmt --check`、桌面与 Android 目标 `cargo clippy -D warnings`、隔离根离线 `cargo test -q --workspace`、真实数据 `wolf-cli verify`（PASS 64 / 1 SKIP）与 `m14` 基线、`release_audit --repo-scan`（`leaks=0`）、Python `tools`（49/49）与 `tools/package`（71/71）、Godot 无头冒烟（`smoke` `pictures=4 sprites=4`、含新增触控/冻屏回归及存档脚本）全部通过。新增 12 个 Rust 回归单测与 QuickDock/冻屏 GDScript 回归用例；Android 侧另通过 `aarch64-linux-android` 交叉 `clippy -D warnings` 与 `cargo check` 验证。
 
 ### 性能、内存与包体优化（2026-12-20 ~ 2026-12-24）
