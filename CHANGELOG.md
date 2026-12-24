@@ -6,6 +6,14 @@
 
 ## [未发布]
 
+### 0.1.5 发版前热修（基于 `a2f39dd` 复核工单，2026-12-24，**未发版**）
+
+- **存读档与重置**：`reset_to_title()` 不再清空存档模板，改为从已缓存 `system_save`、可写/只读数据目录的 `Save/System.sav` 或原 `base_save` 依次重建，「回标题 → 新游戏」后手动存档与 CE258 自动存档均可正常写入；`save_to()` 在当前有 BGM 而 `part2.bgm` 为空时重建 BGM 记录（NUL 终止 `path1`、`vars75_77=[音量,0,1]`），修复静音存档后后续存档永久丢音轨；`savegame::load_into()` 成功提交时重置 `ce258_running` / `auto_saved_frames`，避免跨档误触发自动存档覆盖；`reset_to_title()` 补清 `pointer` / `key_hold` / `repeat_bits` / `wheel` 与残留音效队列，回标题当帧立即 flush 三条 Stop，`boot()` 失败记入 `warnings` / `diagnostics`；`Game::load_save()` 成功分支同步重置突袭 HUD 跟踪（不误触 `CE279 v90` 下降沿清理）；`switch_map()` 移到目标地图读取解析成功后再 `stop_all()`，目标地图缺失/损坏不再软锁旧地图协程。
+- **资产来源缓存与 Hide 范围**：`Assets` 元数据 FIFO 淘汰跳过仍驻留图像缓存的键，命中缓存时按缓存节点补录缺失的来源与差分深度，修复底图来源被挤出后 `media.pak` delta 被永久拒绝；非 span 形式 `150 Hide` 回退范围改为 `cmd.number`，不再用 `args[0]`（如 fade=0）误隐藏 `0..=number` 槽位。
+- **Android 字体指标、触控与冻屏浮层**：Android `install_font_metrics()` 仅同步读取随包 `Lolita.ttf`（772 KiB），移除对 `/system/fonts` 系统 CJK TTC（18–35 MB）的启动期读取，缺失或解析失败记录警告并回退 em/half-em；`QuickDock` 增加 15,000 ms 孤儿触点超时（`tick` / `handle_event` / `GameView._prune_orphan_touches` 触发，匹配按下/拖拽刷新时间戳、抬手与 `reset_input` 清零），修复系统手势吞掉抬手后的触控软锁；冻屏抓帧浮层恢复只针对抓帧前实际可见的浮层并校验当前逻辑可见态（`DisplayFilter` filter mode、QuickDock `mobile` / runtime 可用态），`_release_freeze_viewport()` 与 `_clear_frozen_frame()` 主动断开 `frame_post_draw` 并恢复浮层，保持 `UPDATE_ONCE` 纯 GPU 路径。
+- **离线测试基线**：`m14_visual_regression.rs` 在数据根缺少 `BasicData/Game.dat`、`TileSetData.dat`、`CommonEvent.dat` 时打印提示并跳过，修复 `work/out/no-data-for-tests` 空目录已存在时离线 `cargo test -q --workspace` 变红。
+- **验证与边界**：`cargo fmt --check`、桌面与 Android 目标 `cargo clippy -D warnings`、隔离根离线 `cargo test -q --workspace`、真实数据 `wolf-cli verify`（PASS 64 / 1 SKIP）与 `m14` 基线、`release_audit --repo-scan`（`leaks=0`）、Python `tools`（49/49）与 `tools/package`（71/71）、Godot 无头冒烟（`smoke` `pictures=4 sprites=4`、含新增触控/冻屏回归及存档脚本）全部通过。新增 12 个 Rust 回归单测与 QuickDock/冻屏 GDScript 回归用例。**未创建 `v0.1.5` tag / Release、未上传任何发布资产**（待用户验收明示后再发版）。
+
 ### 0.1.5 性能与加固线（2026-12-20 ~ 2026-12-23，**未发版**）
 
 - **图集内存回收与桌面 S3a/S3b 收口**：`PagedAtlas` 空闲页回收

@@ -264,7 +264,27 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-23）
+### 11.1 当前状态（2026-12-24）
+
+* **2026-12-24 `v0.1.5` 发版前热修完成（基于 `a2f39dd` 工单 12 项，未发版，待验收后发版）**：
+  完成工单 Batch 1–4：`S3-01`/`S3-02`/`S3-03`/`S3-05`/`S3-06`/`S3-08`（回标题保留/重建
+  `base_save`、静音后 BGM 记录重建、读档重置 CE258 沿状态、输入与 SE flush 清理与
+  `boot` 错误留痕、直调 `load_save` 重置突袭 HUD、`switch_map` 成功解析后再停协程）、
+  `S4-01`（元数据淘汰保护缓存驻留键 + 命中补录来源/深度）、`SEAM-01`（非 span `Hide`
+  回退 `cmd.number` 不读 `args[0]`）、`S5-01`（Android 仅读随包 `Lolita.ttf`，不再启动读
+  `/system/fonts` 大 TTC）、`S6-08`（QuickDock 15s 孤儿触点超时）、`S6-01`/`S6-02`
+  （冻屏浮层按逻辑态恢复 + 释放视口断开 `frame_post_draw`）、`BASE-01`（缺
+  `BasicData/{Game,TileSetData,CommonEvent}.dat` 时跳过视觉基线，修复空目录已存在时
+  离线门禁变红）。门禁：桌面与 Android `clippy -D warnings`、隔离根离线
+  `cargo test -q --workspace`（exit 0）、12 个新增 Rust 单测与 GDScript 新增回归、
+  Godot 无头冒烟（`smoke` `pictures=4 sprites=4`，6 个存档脚本另用隔离夹具实跑全过）、
+  实数据 `wolf-cli verify`（PASS 64 / 1 SKIP）与 `m14` 两项像素基线、`release_audit`
+  `leaks=0`、`tools` 49/49、`tools/package` 71/71 全绿。`work/Data/Save/` 保持仅零售
+  `System.sav`（`aaf62fc5…`）。`godot/bin/wolf_gdext.dll` 已用 debug profile 同步重编
+  （gitignore，发版打包会重编发布 profile）。六条契约与性能红线均未破，`S4-04` 及剩余
+  P2/P3 延后至 `v0.1.6`；**未创建 `v0.1.5` tag / Release、未上传资产**。常规清理删除
+  `target/release`、`target/debug/incremental` 等可重建产物后 `du -sh .` = **2.3G**
+  （`work` 1.8G：`work/Data` 182M / `work/out` 1.6G；`target` 473M）。明细见 `HANDOFF_PROGRESS.md` 与 `CHANGELOG.md` 顶部条目。
 
 * **2026-12-23 文档对齐审计与屏蔽目录清理（未发版，不改玩法与存档语义）**：
   `docs/research/` 已加入 `.gitignore` 屏蔽清单（与 `plans/`、`reviews/`、`攻略文档/`、
