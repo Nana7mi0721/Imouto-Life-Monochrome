@@ -7,29 +7,36 @@
 ## [0.1.5] - 2026-12-24
 
 ### 发布（Release）
-- **本地正式包（基于 `e7cf7c8` 重打；合入下文移动端图集热修后需手动重打并刷新哈希）**：Windows 与 Android 在本地以发布配置构建，
-  iOS 由 GitHub Actions `ios-unsigned.yml`（run `51595009646`，run #22，`head_sha = e7cf7c8`）
-  构建 engine-only IPA 后于本地注入干净 Data 生成完整 IPA。各包内嵌扩展日志版本均为
-  `build v0.1.5`；包内初始存档均为零售 `System.sav`（sha256 `aaf62fc5…`，无玩家槽位）。
-  以下 4 项资产已就绪待人工验收（验收通过后创建注解标签 `v0.1.5` 与 GitHub Release，
-  仅上传这 4 项资产加 `SHA256SUMS.txt`）：
-  - `ImoutoLife-0.1.5-windows-amd64-setup.exe`（88,217,549 B，sha256
-    `e65c22f6b5d0d28d6f5ba65ed9bae12b8feb58235f1327b9524e474871d26815`）
-  - `ImoutoLife-0.1.5-windows-amd64.zip`（93,712,980 B，sha256
-    `4f34b19ff3d73f4b2849b32853a8600939152facaa95d9a729584fe8add03f79`）
-  - `ImoutoLife-0.1.5-android-arm64.apk`（91,721,600 B，sha256
-    `6e7ab1e23304ba8244811aa103a5b5019b30ec3923845bbaf137591f98109864`；release 证书
-    `568b54bb…`，`versionCode=105` / `versionName=0.1.5`）
-  - `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`（111,626,004 B，sha256
-    `8e43a05885a9562d72e5662991d478fb6cc369299ffccb0642cea314ddba4f9c`；已注入完整 Data 的
+- **正式候选包（基于 `e59f152` 重打，含下文移动端图集热修）**：Windows 与 Android 于 2026-12-24 23:43–23:47
+  在本地以 `release-dist` 发布配置（`standard-lossless`，T=0）从 `e59f152` 干净源码工作区重编
+  `wolf-gdext` 并导出（打包时 `crates/wolf-gdext`、`crates/wolf-game`、`godot/` 相对 `e59f152` 无差异）；
+  iOS 由 GitHub Actions `ios-unsigned.yml` run #23（run id `51617419600`，`head_sha = e59f152`，
+  `head_branch = master`，`conclusion = success`）构建 engine-only IPA 后，经本地 `inject-ios-data.sh`
+  以 `release_data.py` 干净 staging 注入零售 Data 生成完整 IPA。各包内嵌扩展日志版本均为
+  `build v0.1.5`；包内初始存档均只有零售 `System.sav`（sha256 `aaf62fc5…`，无玩家槽位）。
+  发布资产为以下 4 项安装包加 `SHA256SUMS.txt`（与 0.1.4 资产构成一致，LF 换行 415 B）：
+  - `ImoutoLife-0.1.5-windows-amd64-setup.exe`（88,222,604 B，sha256
+    `8e7354a9ca10404bcbd34a3e5677f0a683e6274c84592a0564d011c42d475315`）
+  - `ImoutoLife-0.1.5-windows-amd64.zip`（94,207,051 B，sha256
+    `32c993e29dba3d62bca9fc02efe92421de5d8e36175686c88636fda1dc01c366`）
+  - `ImoutoLife-0.1.5-android-arm64.apk`（91,729,792 B，sha256
+    `e03008bf0cda155964c6a7bcfaf1d0f0e42da9f70d26224eccb492a54872786e`；release 证书
+    `568b54bb…` 与 0.1.4 相同，`versionCode=105` / `versionName=0.1.5`）
+  - `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`（112,220,225 B，sha256
+    `e0e3f8d533219de0265d6e9bf9634f473b1ee0b292693d4b8d998dcaa1ad8534`；已注入完整 Data 的
     无签名完整 IPA，`0.1.5` / build `105`）
-- **本地包级验证**：`package_tui --profile release --verify` 严格校验 `checked=9 missing=0 failed=0`、
-  `audit_failed=0`；Windows `Imouto Life.exe` 版本资源 `0.1.5.0` 并在隔离副本上无头运行 180 帧
-  exit 0（日志含 `[build v0.1.5]`，无脚本错误）；Windows ZIP/目录、Android APK、iOS IPA 的
-  `release_audit` 均为 `RELEASE_AUDIT_OK`；Android `apksigner` 证书（`568b54bb…`）与 `aapt`
-  版本核验通过；iOS `Info.plist`（`0.1.5` / `105`、iPhone/iPad 双横屏、bundle id
-  `com.inusuku.imoutolife`）与 CRC/清单核验通过。engine-only IPA 仅留在 `work/out/ios-actions/`
-  作注入输入，不进入发布暂存目录（`work/out/release-upload-v0.1.5/`）。
+- **包级核验**：`tools/release_audit.py` 对 Windows 目录、Windows ZIP、Android 目录与 iOS 目录四路均返回
+  `RELEASE_AUDIT_OK`；Windows `Imouto Life.exe` 版本资源 `0.1.5.0`，`bin/wolf_gdext.dll`（2,691,072 B）
+  含 `build v0.1.5`，在隔离副本上以隔离 `APPDATA`/`LOCALAPPDATA` 无头运行 `--entry=menu --frames=180`
+  退出码 0（日志含 `[build v0.1.5]`，无 `SCRIPT ERROR`）；Android 内嵌 `libwolf_gdext.so` 为本次新编
+  （2,473,880 B，与构建日志 strip 后字节数一致，含 `build v0.1.5`），`aapt` 与 `apksigner` 版本/证书核验
+  通过（0.1.3/0.1.4 可直接覆盖安装）；iOS ZIP CRC 全过，`Info.plist` 为 `0.1.5` / `105`、
+  `com.inusuku.imoutolife`、iPhone/iPad 双横屏，IPA 哈希与 `work/out/dist/ios/0.1.5/SHA256SUMS.txt` 一致。
+  三端包内 `GameView.gdc` 解压后字节完全一致（605,644 B，sha256
+  `661cecf98a86b50afc49d8322803672a43fd5c110a5ed28a1f2265d8a9c3dcc7`），与热修前旧包
+  （605,772 B，`1511e1d4…`）不同，确认三端均包含 `e59f152` 新图集脚本。上传暂存目录
+  `work/out/release-upload-v0.1.5/` 仅含上述 4 个包与 `SHA256SUMS.txt`（`sha256sum -c` 全过；
+  engine-only IPA 与 `.idsig` 均不上传）。较 0.1.4 同口径资产体积缩小约 3.26%–4.41%。
 
 ### 版本与构建说明
 - **版本号提升到 0.1.5**：`Cargo.toml` 的 `[workspace.package].version`（含 `Cargo.lock`）、
