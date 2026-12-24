@@ -6,6 +6,31 @@
 
 ## [0.1.5] - 2026-12-24
 
+### 发布（Release）
+- **本地正式包（基于 `e7cf7c8` 全量重打并校验）**：Windows 与 Android 在本地以发布配置构建，
+  iOS 由 GitHub Actions `ios-unsigned.yml`（run `51595009646`，run #22，`head_sha = e7cf7c8`）
+  构建 engine-only IPA 后于本地注入干净 Data 生成完整 IPA。各包内嵌扩展日志版本均为
+  `build v0.1.5`；包内初始存档均为零售 `System.sav`（sha256 `aaf62fc5…`，无玩家槽位）。
+  以下 4 项资产已就绪待人工验收（验收通过后创建注解标签 `v0.1.5` 与 GitHub Release，
+  仅上传这 4 项资产加 `SHA256SUMS.txt`）：
+  - `ImoutoLife-0.1.5-windows-amd64-setup.exe`（88,217,549 B，sha256
+    `e65c22f6b5d0d28d6f5ba65ed9bae12b8feb58235f1327b9524e474871d26815`）
+  - `ImoutoLife-0.1.5-windows-amd64.zip`（93,712,980 B，sha256
+    `4f34b19ff3d73f4b2849b32853a8600939152facaa95d9a729584fe8add03f79`）
+  - `ImoutoLife-0.1.5-android-arm64.apk`（91,721,600 B，sha256
+    `6e7ab1e23304ba8244811aa103a5b5019b30ec3923845bbaf137591f98109864`；release 证书
+    `568b54bb…`，`versionCode=105` / `versionName=0.1.5`）
+  - `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`（111,626,004 B，sha256
+    `8e43a05885a9562d72e5662991d478fb6cc369299ffccb0642cea314ddba4f9c`；已注入完整 Data 的
+    无签名完整 IPA，`0.1.5` / build `105`）
+- **本地包级验证**：`package_tui --profile release --verify` 严格校验 `checked=9 missing=0 failed=0`、
+  `audit_failed=0`；Windows `Imouto Life.exe` 版本资源 `0.1.5.0` 并在隔离副本上无头运行 180 帧
+  exit 0（日志含 `[build v0.1.5]`，无脚本错误）；Windows ZIP/目录、Android APK、iOS IPA 的
+  `release_audit` 均为 `RELEASE_AUDIT_OK`；Android `apksigner` 证书（`568b54bb…`）与 `aapt`
+  版本核验通过；iOS `Info.plist`（`0.1.5` / `105`、iPhone/iPad 双横屏、bundle id
+  `com.inusuku.imoutolife`）与 CRC/清单核验通过。engine-only IPA 仅留在 `work/out/ios-actions/`
+  作注入输入，不进入发布暂存目录（`work/out/release-upload-v0.1.5/`）。
+
 ### 版本与构建说明
 - **版本号提升到 0.1.5**：`Cargo.toml` 的 `[workspace.package].version`（含 `Cargo.lock`）、
   `godot/export_presets.cfg`（Windows `file_version`/`product_version=0.1.5.0`、Android

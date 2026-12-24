@@ -266,6 +266,17 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-24）
 
+* **2026-12-24 `v0.1.5` 版本号升至 `0.1.5` 且三端正式包已重打（待用户人工验收，未发版）**：
+  `Cargo.toml`/`Cargo.lock`/`APP_VERSION_FALLBACK`/`export_presets.cfg`（`versionCode`/`build=105`）/
+  两份 README 已同步到 `0.1.5`，`CHANGELOG.md` 已改为 `## [0.1.5] - 2026-12-24` 并补齐缺漏条目。
+  版本提交 `e7cf7c8` 已推 `origin/master`。三端正式包经 `package_tui --profile release --version 0.1.5`
+  全量重打（iOS 用 `e7cf7c8` 上的 Actions run #22 + 本地干净 Data 注入），TUI `--verify` 与四路
+  `release_audit` 全绿；Windows 隔离副本无头 180 帧 `[build v0.1.5]` exit 0，Android 正式证书
+  `568b54bb…`（可直接覆盖 0.1.3/0.1.4），iOS 为 `0.1.5`/`105` 完整无签名 IPA 且只含零售 `System.sav`。
+  待上传的 5 个文件在 **`work/out/release-upload-v0.1.5/`**（字节数与 SHA-256 已回填 `CHANGELOG.md`）。
+  按用户要求**人工验收通过前不建 tag / Release、不上传资产**；验收后发版建议用注解标签，并仅上传
+  暂存目录 5 个文件（详见 `HANDOFF_PROGRESS.md` 最新条目）。
+
 * **2026-12-24 `v0.1.5` 发版前热修完成（基于 `a2f39dd` 工单 12 项，未发版，待验收后发版）**：
   完成工单 Batch 1–4：`S3-01`/`S3-02`/`S3-03`/`S3-05`/`S3-06`/`S3-08`（回标题保留/重建
   `base_save`、静音后 BGM 记录重建、读档重置 CE258 沿状态、输入与 SE flush 清理与
