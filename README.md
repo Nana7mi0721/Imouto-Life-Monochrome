@@ -8,15 +8,15 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.5-blueviolet.svg" alt="Version"></a>
 </p>
 
 《妹！生活 ～単色～》（いぬすく 2019，WOLF RPG Editor，zh-CN 汉化 2.03）的高性能现代化跨平台重构工程。
 
 基于 **Rust 核心字节码解释器** 与 **Godot 4 GDExtension 混合架构**，实现对原版底层逻辑与音画行为的高保真还原（标题界面像素一致度实测 **99.779%**），同时提供高分辨率无级缩放、跨平台三端原生运行、Mod 补丁扩展及多语言流式本地化能力。
 
-> **当前状态（2026-12-23）**：正式发布版为 **v0.1.4**；**v0.1.5 处于预发布阶段**
-> （性能与加固批次 A/B/C 已合入主干，尚未发版，没有 tag、Release 或发布资产）。
+> **当前状态（2026-12-24）**：最新正式版为 **v0.1.5**（性能与稳定性版本：图集与内存优化、
+> 三端包体瘦身、存读档与触控修复及全链路安全加固已合入）。
 
 </div>
 
@@ -60,23 +60,23 @@
 ### 1. 获取发行包
 
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
-按平台下载发行包。当前最新正式版为 `v0.1.4`，Windows、Android 与 iOS
+按平台下载发行包。当前最新正式版为 `v0.1.5`，Windows、Android 与 iOS
 三端均使用定制 Godot 4.7.2 导出模板与同一份 `standard-lossless`
 （`WOLFDLT1` v2）无损媒体包。
 
-> **Android 签名变更提醒**：`0.1.3` 与 `0.1.4` 使用同一 release 证书（可从
-> `0.1.3` 直接覆盖升级），但与 `0.1.2` 及更早版本不兼容。从 `0.1.2` 或更早
+> **Android 签名变更提醒**：`0.1.3`、`0.1.4` 与 `0.1.5` 使用同一 release 证书（可从
+> `0.1.3` / `0.1.4` 直接覆盖升级），但与 `0.1.2` 及更早版本不兼容。从 `0.1.2` 或更早
 > 版本升级前，请先备份存档、卸载旧版，再安装新版；直接覆盖会因签名不一致失败，
 > 卸载会删除应用私有目录中的存档。
 
 - **Windows 用户**：
-  - 提供安装程序 `ImoutoLife-0.1.4-windows-amd64-setup.exe` 与便携压缩包
-    `ImoutoLife-0.1.4-windows-amd64.zip`。
+  - 提供安装程序 `ImoutoLife-0.1.5-windows-amd64-setup.exe` 与便携压缩包
+    `ImoutoLife-0.1.5-windows-amd64.zip`。
 - **Android 用户**：
-  - 提供正式签名 arm64 安装包 `ImoutoLife-0.1.4-android-arm64.apk`。
+  - 提供正式签名 arm64 安装包 `ImoutoLife-0.1.5-android-arm64.apk`。
 - **iOS 用户**：
   - 提供已注入完整游戏数据与中文字体的无签名完整包
-    `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa`（0.1.4 / build 8），需通过
+    `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`（0.1.5 / build 105），需通过
     Sideloadly 等工具使用个人 Apple ID 重签名后安装（参见
     [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)）。
   - Release 资产校验和见同页 `SHA256SUMS.txt`；engine-only 构建中间产物不会挂到

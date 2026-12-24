@@ -4,18 +4,38 @@
 
 ---
 
-## [未发布]
+## [0.1.5] - 2026-12-24
 
-### 0.1.5 发版前热修（基于 `a2f39dd` 复核工单，2026-12-24，**未发版**）
+### 版本与构建说明
+- **版本号提升到 0.1.5**：`Cargo.toml` 的 `[workspace.package].version`（含 `Cargo.lock`）、
+  `godot/export_presets.cfg`（Windows `file_version`/`product_version=0.1.5.0`、Android
+  `versionCode=105` / `versionName=0.1.5`、iOS `short_version=0.1.5` / `version=105` 及各
+  `export_path`）与 `GameView.APP_VERSION_FALLBACK` 同步提升；`README.md` / `README_EN.md`
+  徽章、状态与下载说明同步到 `v0.1.5`（`0.1.3`/`0.1.4`/`0.1.5` 共用 release 证书可直接覆盖升级）。
+  Android `versionCode=105` 高于 `0.1.4` 的 `9`，iOS `CFBundleVersion=105` 高于 `0.1.4` 的 `8`。
+
+### 发版前热修（基于 `a2f39dd` 复核工单，2026-12-24）
 
 - **存读档与重置**：`reset_to_title()` 不再清空存档模板，改为从已缓存 `system_save`、可写/只读数据目录的 `Save/System.sav` 或原 `base_save` 依次重建，「回标题 → 新游戏」后手动存档与 CE258 自动存档均可正常写入；`save_to()` 在当前有 BGM 而 `part2.bgm` 为空时重建 BGM 记录（NUL 终止 `path1`、`vars75_77=[音量,0,1]`），修复静音存档后后续存档永久丢音轨；`savegame::load_into()` 成功提交时重置 `ce258_running` / `auto_saved_frames`，避免跨档误触发自动存档覆盖；`reset_to_title()` 补清 `pointer` / `key_hold` / `repeat_bits` / `wheel` 与残留音效队列，回标题当帧立即 flush 三条 Stop，`boot()` 失败记入 `warnings` / `diagnostics`；`Game::load_save()` 成功分支同步重置突袭 HUD 跟踪（不误触 `CE279 v90` 下降沿清理）；`switch_map()` 移到目标地图读取解析成功后再 `stop_all()`，目标地图缺失/损坏不再软锁旧地图协程。
 - **资产来源缓存与 Hide 范围**：`Assets` 元数据 FIFO 淘汰跳过仍驻留图像缓存的键，命中缓存时按缓存节点补录缺失的来源与差分深度，修复底图来源被挤出后 `media.pak` delta 被永久拒绝；非 span 形式 `150 Hide` 回退范围改为 `cmd.number`，不再用 `args[0]`（如 fade=0）误隐藏 `0..=number` 槽位。
 - **Android 字体指标、触控与冻屏浮层**：Android `install_font_metrics()` 仅同步读取随包 `Lolita.ttf`（772 KiB），移除对 `/system/fonts` 系统 CJK TTC（18–35 MB）的启动期读取，缺失或解析失败记录警告并回退 em/half-em；`QuickDock` 增加 15,000 ms 孤儿触点超时（`tick` / `handle_event` / `GameView._prune_orphan_touches` 触发，匹配按下/拖拽刷新时间戳、抬手与 `reset_input` 清零），修复系统手势吞掉抬手后的触控软锁；冻屏抓帧浮层恢复只针对抓帧前实际可见的浮层并校验当前逻辑可见态（`DisplayFilter` filter mode、QuickDock `mobile` / runtime 可用态），`_release_freeze_viewport()` 与 `_clear_frozen_frame()` 主动断开 `frame_post_draw` 并恢复浮层，保持 `UPDATE_ONCE` 纯 GPU 路径。
 - **离线测试基线**：`m14_visual_regression.rs` 在数据根缺少 `BasicData/Game.dat`、`TileSetData.dat`、`CommonEvent.dat` 时打印提示并跳过，修复 `work/out/no-data-for-tests` 空目录已存在时离线 `cargo test -q --workspace` 变红。
-- **验证与边界**：`cargo fmt --check`、桌面与 Android 目标 `cargo clippy -D warnings`、隔离根离线 `cargo test -q --workspace`、真实数据 `wolf-cli verify`（PASS 64 / 1 SKIP）与 `m14` 基线、`release_audit --repo-scan`（`leaks=0`）、Python `tools`（49/49）与 `tools/package`（71/71）、Godot 无头冒烟（`smoke` `pictures=4 sprites=4`、含新增触控/冻屏回归及存档脚本）全部通过。新增 12 个 Rust 回归单测与 QuickDock/冻屏 GDScript 回归用例。**未创建 `v0.1.5` tag / Release、未上传任何发布资产**（待用户验收明示后再发版）。
+- **验证与边界**：`cargo fmt --check`、桌面与 Android 目标 `cargo clippy -D warnings`、隔离根离线 `cargo test -q --workspace`、真实数据 `wolf-cli verify`（PASS 64 / 1 SKIP）与 `m14` 基线、`release_audit --repo-scan`（`leaks=0`）、Python `tools`（49/49）与 `tools/package`（71/71）、Godot 无头冒烟（`smoke` `pictures=4 sprites=4`、含新增触控/冻屏回归及存档脚本）全部通过。新增 12 个 Rust 回归单测与 QuickDock/冻屏 GDScript 回归用例；Android 侧另通过 `aarch64-linux-android` 交叉 `clippy -D warnings` 与 `cargo check` 验证。
 
-### 0.1.5 性能与加固线（2026-12-20 ~ 2026-12-23，**未发版**）
+### 性能、内存与包体优化（2026-12-20 ~ 2026-12-24）
 
+- **三端定制模板瘦身（`PERF-06`）**：`tools/build-godot-template.sh` 的 aggressive 模板
+  切换 `text_server_fb` 并裁剪 13 项 2D 零依赖模块；三端 `4.7.2-aggressive` 模板重编后，
+  Windows 模板 `52,120,576` → `40,628,224 B`（**-22.1%**）、Android 模板
+  `21,775,866` → `17,673,150 B`（**-18.8%**）、iOS 模板 zip `245,850,610` →
+  `226,600,724 B`（**-7.8%**）。
+- **全链路性能改造 Phase 1–3（`f9fea8f`）**：`wolf-gdext` 扁平精灵 FFI 通道（12 floats /
+  4 ints）+ Rust 侧稳定 `z` 排序；`GameView.gd` 零分配双指针归并绘制（移除 `sort_custom()`
+  与每帧字典包装）、`_BlendBatch` 签名脏重绘、按键掩码零分配短路；`DisplayFilterLayer`
+  改硬件 `BLEND_MODE_MUL` 消除全屏 `hint_screen_texture` 回拷；`Assets` 单次
+  `into_decoder()`、单遍掩码拷贝、O(1) 双向链表 LRU（差分命中 touch 底座）与 `media.pak`
+  快照跳过重复 `canonicalize`；`WorkerThreadPool` 异步 BGM/BGS 解码（带代际校验）与
+  常用 UI SE 延迟预热；`WolfText` 段落缓存按字体实例 ID 分键并在重载/退出时清空。
 - **图集内存回收与桌面 S3a/S3b 收口**：`PagedAtlas` 空闲页回收
   （`IDLE_RECLAIM_MIN_ACTIVE_PAGES=12`、`IDLE_RECLAIM_AFTER_FRAMES` 300→900），
   桌面 24 页上限；`Assets` 增加差分底座引用计数与 `load_for_atlas()` /
@@ -38,14 +58,11 @@
   CJK 校验同步加强。字体子集由 **11,949,844 B / 35,893 glyphs** 降到
   **772,332 B / 2,254 glyphs**（2,248 字符，约 -93.5%），原字体备份在
   `work/out/font_subset_backup/Lolita.full.ttf`。
-- **0.1.5 干净重打与计分 v2**：用当前源码重建 `work/out/dist/godot/0.1.5`，
-  `ImoutoLife-0.1.5-windows-amd64.zip` **93,703,769 B**、
-  `…-windows-amd64-setup.exe` **88,206,363 B**，包内 `Data/Save` 仅 `System.sav`；
-  Android 子集包 `ImoutoLife-0.1.5-android-arm64.apk` **91,713,408 B**。
-  基准计分新增独立 `scoring_version = 2.0`，冻结原始数据复算综合分 **112.65**
-  （load 115.25 / smoothness 125.17 / efficiency 95.67），v1.1 历史口径 97.23 保留；
-  PC v2 综合分 98.10。
-- **Batch A 发包前 14 项整改**：QuickDock / Toast / 徽章移出顶部 HUD 并补齐外边
+- **基准计分 v2**：ImoutoBench 保持采集 `spec_version = 1.1`，新增独立
+  `scoring_version = 2.0`（两种口径分开报告）；冻结 26 轮 PC 原始数据按 v2 复算综合分
+  **112.65**（load 115.25 / smoothness 125.17 / efficiency 95.67），v1.1 历史口径 **97.23**
+  保留；另一轮 PC v2 实测综合分 **98.10**（S1–S3b 约 60 FPS）。
+- **12-23 发包前 14 项整改（`b0ee5bb`）**：QuickDock / Toast / 徽章移出顶部 HUD 并补齐外边
   收起、抬手吞噬与多指吞并；Backlog 只由主滚动触点驱动并在 100 ms 停顿后清惯性；
   图集失败不再提交 generation；异步 BGM/BGS 后台取消后恢复实际播放曲目；
   前台低内存立即恢复渲染、后台仍只 trim；Android 仅在 `Lolita.ttf` 缺字时懒挂
@@ -53,12 +70,24 @@
   Rust 读档停旧 BGS、命令单路径消费；回标题补齐缓存 / 侧栏 / CE258 / 自动存档 /
   SE 清理；iOS 大存档导出复制移到后台队列并迁移 iOS 14+ 导出 API；打包审计强制
   iOS Data 验证、delta 媒体 staging 校验后原子替换、下载重定向强制 HTTPS。
-- **离线门禁**：`cargo fmt` / `cargo clippy`、隔离数据根的 `cargo test -q --workspace`、
-  Godot **27 套**无头脚本、`tools` 49/49、`tools/package` 71/71、
+- **离线门禁**：`cargo fmt` / 桌面与 Android 目标 `cargo clippy -D warnings`、隔离数据根的
+  `cargo test -q --workspace`、Godot **27 套**无头脚本、`tools` 49/49、`tools/package` 71/71、
   `release_audit --repo-scan`（`leaks=0`）全绿；`wolf-cli verify` PASS 64 / 1 SKIP。
-  **`needs-runtime`**：Android 子集 APK 的触控 / 懒字体 / 内存、PC S3a 滤镜与
-  1% Low / 读档 BGS、iOS Actions 编译与导出响应仍未实测。**未创建 tag / Release、
-  未上传任何发布资产。**
+  实机指标边界：Android 子集 APK 真机冷启动/内存与懒字体回退、PC S3a/S3b 1% Low 的实机探针
+  与 iOS 真机启动未在离线轮实测；原 235 MB / 300 MB / 100+ 计分目标未全部达成（见
+  `docs/milestones/M10_PERF_0.1.5.md` §6、§8）。
+
+### 12-20 三片安全加固与供应链收口（Batch A/B/C）
+- **三片加固（8 P1 + 25 P2，`e0b2891` / `48b9f2c` / `27123ce`）**：`wolf-format` /
+  `wolf-save` / `wolf-vm` / `wolf-audio` 解析边界、解压展开上限、`media.pak` 原子写与音频
+  声道/解码上限；`wolf-game` / `wolf-render` / `wolf-gdext` / `wolf-cli` /
+  `wolf-launcher` 原子替换根目录沙箱、图像/图标缓存与文件句柄上限、路径包含性收紧；
+  GitHub Actions 第三方 action 固定 commit SHA、从 `project.godot` 移除开发期调试插件配置
+  并不随包导出开发插件、`release_audit` 增强仓库与发布包扫描、RayBurst 下载与模态处理加固。
+- **注入与字体缓存修复**：iOS 注入前强制 `release_data.py stage-ios` 生成干净 staging
+  Data（manifest 白名单、零售 `System.sav`、必需含 `media.pak`，本地游玩过的 `Data/`
+  不会把玩家存档带进 IPA）；`WolfText` 缓存按 `font.get_instance_id()` 分键并在存档迁移
+  重载与退出时清空；`pack_review_bundle.py` 在 Python `tarfile` `data_filter` 解包前逐成员校验。
 
 ### 三端发布工具链与 iOS Actions 改造
 - **三端默认使用 aggressive 定制模板**：`package-godot.sh`、`package-android.sh`、
@@ -105,12 +134,12 @@
   补足四段，Android `version/name`/`version/code`，iOS
   `application/short_version`/`application/version`；Android versionCode 与
   iOS build 统一按 `major*10000 + minor*100 + patch` 计算（`0.1.5` → `105`）。
-  修复直接以 `--version 0.1.5` 打包 Godot Windows 时因预设仍为 `0.1.4.0`
+  修复直接以 `--version 0.1.5` 打包 Godot Windows 时因静态预设版本与目标版本不一致
   而中止的问题，无需先手工提交预设版本号。
 - **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
   新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
   版本，打包命令显式透传 `--version`。
-- **验证**：Python `tools` 37/37、`tools/package` 59/59；`py_compile`、全部
+- **验证**：Python `tools` 37/37、`tools/package` 59/59（当轮计数）；`py_compile`、全部
   `tools/**/*.sh` 的 `bash -n`、`ios-unsigned.yml` YAML 解析与
   `release_audit.py --repo-scan`（`leaks=0`）通过；`package_tui.py --profile ios
   --dry-run --force` 与 `--profile all --dry-run --force` 均 exit 0 且不联网；
@@ -119,13 +148,11 @@
   --no-setup` 与 `package-android.sh --version 0.1.5 --debug --skip-build`
   均通过默认定制模板真实导出：Windows exe `FileVersion`/`ProductVersion` 为
   `0.1.5.0`，Android `aapt` 读取 `versionCode=105` / `versionName=0.1.5`，
-  两端导出后 `export_presets.cfg` 均恢复为 `0.1.4.0` / `0.1.4` / `9` / `8`，
-  Android 临时 `godot/android_data` 自动清理；本机 RayBurst
-  探测可达（`rpc:29100`）；GitHub Actions 只读
-  认证解析成功（`source=git-credential`）。未创建 tag / Release、未上传发布资产、
-  未触发真实 Actions 运行。
+  两端导出后 `export_presets.cfg` 均由 trap 恢复原静态预设（当轮记录为当时的
+  `0.1.4.0` / `0.1.4` / `9` / `8`），Android 临时 `godot/android_data` 自动清理；
+  本机 RayBurst 探测可达（`rpc:29100`）；GitHub Actions 只读认证解析成功（`source=git-credential`）。
 
-### 安全纵深加固与长尾收口（两阶段整改 P1-W1–P2-W4）
+### 安全纵深加固与长尾收口（P1-W1–P2-W4，12-18）
 - **打包与发布（P1-W1/P1-W2）**：`package-godot.sh` 的排除过滤器改为逐 token 校验；
   `package-ios.sh`/`ios_inject_data.py`/`package-playable.sh` 强制 `release-data.manifest`
   白名单并拒绝 `SaveData*.sav`；`release_audit.py` 支持无 Git 目录安全遍历；所有打包入口统一
@@ -151,10 +178,10 @@
   随机临时名/配置锁/符号链接拦截/Keystore env/Godot 超时 `killpg`。
 - **验证**：`cargo fmt`/`cargo clippy --workspace --all-targets -D warnings`/零数据
   `cargo test --workspace` 全绿；`wolf-cli verify` PASS 64 / 1 SKIP；Python `tools` 25/25、
-  `tools/package` 27/27；`release_audit.py --repo-scan` `leaks=0`；`smoke-godot.sh` 27 套全绿
-  （`pictures=4 sprites=4`）；未创建 tag/Release 或上传发布资产。
+  `tools/package` 27/27（当轮计数）；`release_audit.py --repo-scan` `leaks=0`；`smoke-godot.sh`
+  27 套全绿（`pictures=4 sprites=4`）。
 
-### 修复与加固（`da945228` 全量审查复核整改 W1–W6）
+### 修复与加固（`da945228` 全量审查复核整改 W1–W6 与第二轮 R2-W1–W6）
 - **Rust 安全与边界防御（W1）**：`ios_file_picker` 增加 `cancel_pending()`、
   `ExtensionLibrary::on_stage_deinit(InitStage::Scene)` 清理挂起回调与
   `poll_result()` 有效性守卫，并在 `WolfCopyIntoAppTemp()` 限制拷贝文件
@@ -191,6 +218,13 @@
   兼容 Linux/macOS 并增加 `PARITY_MAX_MAE=2.0` 阈值；iOS 导出预设排除 Windows 图标；
   `tools/smoke-godot.sh` 接入 `android_staging_async.gd`、`android_touch.gd`、
   `startup_error_and_f11.gd` 与 `crash_flight_recorder.gd`（共 24 套无头脚本）。
+- **W6 同步**：文档、交接台账、脚本元数据与忽略规则同步（`397a382`，文档与配置整理）。
+- **第二轮复核整改（R2-W1–R2-W6，`7c6966f`–`d609302`）**：`wolf-save` 累计空 vardb 行数
+  上限、存档导入失败回滚与文件名规范化；`_bg_resume` 读写竞态修复、后台 trim 清空 VRAM
+  批次引用并抑制静止重绘；触控长按快进/鼠标与触控切换/浮层重置/Backlog 镜像与 Android
+  staging 取消加固；iOS 文件导入 `request_id` 关联、呈现看门狗、跨层取消与临时目录清理；
+  崩溃日志脱敏规则与发布审计正则、iOS CAS 缓存与打包脚本收紧；消除测试假绿 skip/断言、
+  接入 `text_probe` 与零数据 Godot CI（`d609302`）。
 
 ---
 

@@ -1,12 +1,11 @@
-# M10 — 0.1.5 性能与加固线（未发版）
+# M10 — 0.1.5 性能与加固线
 
-- **记录日期**：2026-12-23（收尾基线 `b0ee5bb`）
+- **记录日期**：2026-12-23（收尾基线 `b0ee5bb`；2026-12-24 版本号与发版热修补齐）
 - **基线提交**：`b0ee5bb`（Batch A 收尾）、`003fa45`（图集同步与空闲重传优化）、`c2e410b`（干净 0.1.5 包与计分 v2）、`5ed2203`（桌面缓存回退）、`85d07d6`（字体子集包记录）、`a952fab`（图集内存与 Android CJK 字体）、`50fa53b`（空闲降帧开关）、`efcea25`（iOS 注入干净 Data）、`5164993`（`WolfText` 按字体实例分键）、`3590f72`（iOS engine-only 审计）、`99b742a`（三端模板重建记录）、`f9fea8f`（Phase 1–3 性能改造）、`cdfe3ef`（tar 成员校验）、`80aaa46`（`PERF-06` 模板瘦身）、`ced588d`（Batch D：`PagedAtlas` / 缓存上限 / 性能埋点）、`27123ce`（Batch C）、`48b9f2c`（Batch B）、`e0b2891`（Batch A）
 - **规格来源**：`docs/release/PACKAGING.md` §8.20、`docs/release/PACKAGE_TUI.md`、`docs/frontend/GODOT_DEBUGGING.md`
-- **发布状态**：**未发版**。无 tag、无 GitHub Release、未上传任何资产；版本源
-  （`Cargo.toml` / `godot/export_presets.cfg` / `APP_VERSION_FALLBACK`）**仍为 `0.1.4`**，
-  0.1.5 产物是用 `--version 0.1.5` 在导出前临时改写预设版本字段得到的
-  （`tools/package/export_preset_template.py`，退出时由 trap 恢复）。
+- **发布状态**：版本源（`Cargo.toml`、`godot/export_presets.cfg`、`GameView.APP_VERSION_FALLBACK`）
+  已统一提升至 **`0.1.5`**（Android `versionCode` / iOS build `105`）；正式包从最终发版提交重打，
+  `v0.1.5` 注解标签与 GitHub Release 待用户验收后按发布闸门创建。
 
 ## 1. 范围
 

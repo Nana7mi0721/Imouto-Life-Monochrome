@@ -8,16 +8,16 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust%202021-orange.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Frontend-Godot%204.7.2-blue.svg" alt="Frontend"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.5-blueviolet.svg" alt="Version"></a>
 </p>
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
 
 Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hybrid frontend**, reproducing the original engine's logic and audiovisual behaviour with high fidelity (**99.779%** pixel match measured on the title screen) while providing modern enhancements such as arbitrary viewport scaling, Windows/Android/iOS support, mod patching, and runtime TSV localization.
 
-> **Status (2026-12-23)**: the latest published release is **v0.1.4**; **v0.1.5 is in
-> pre-release** (performance and hardening batches A/B/C are merged, but it is not
-> shipped yet — no tag, no Release, no published assets).
+> **Status (2026-12-24)**: the latest release is **v0.1.5** (performance and stability:
+> atlas and memory optimizations, smaller three-platform builds, save/load and touch
+> fixes, and end-to-end hardening).
 
 </div>
 
@@ -67,23 +67,23 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
 and choose the package for your platform. The current latest release is
-`v0.1.4`. All three platforms use custom Godot 4.7.2 export templates and the
+`v0.1.5`. All three platforms use custom Godot 4.7.2 export templates and the
 same `standard-lossless` (`WOLFDLT1` v2) media pack.
 
-> **Android signing note**: `0.1.3` and `0.1.4` share the same release
-> certificate (so `0.1.3 -> 0.1.4` upgrades directly), which is incompatible
+> **Android signing note**: `0.1.3`, `0.1.4`, and `0.1.5` share the same release
+> certificate (so `0.1.3` / `0.1.4` upgrades directly to `0.1.5`), which is incompatible
 > with `0.1.2` and earlier. When upgrading from `0.1.2` or older, back up your
 > saves, uninstall the old build, and then install the new package; installing
 > over an older signature will fail, and uninstalling removes saves stored in
 > the app-private directory.
 
 - **Windows**:
-  - `ImoutoLife-0.1.4-windows-amd64-setup.exe` (NSIS installer) and
-    `ImoutoLife-0.1.4-windows-amd64.zip` (portable archive).
+  - `ImoutoLife-0.1.5-windows-amd64-setup.exe` (NSIS installer) and
+    `ImoutoLife-0.1.5-windows-amd64.zip` (portable archive).
 - **Android**:
-  - `ImoutoLife-0.1.4-android-arm64.apk` (release-signed arm64 APK).
+  - `ImoutoLife-0.1.5-android-arm64.apk` (release-signed arm64 APK).
 - **iOS**:
-  - `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` (0.1.4 / build 8, full unsigned
+  - `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa` (0.1.5 / build 105, full unsigned
     IPA with game Data and CJK font injected); re-sign with your own Apple ID
     via Sideloadly before installing (see
     [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)).
