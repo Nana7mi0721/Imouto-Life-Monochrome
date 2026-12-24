@@ -3,10 +3,14 @@
 - **记录日期**：2026-12-23（收尾基线 `b0ee5bb`；2026-12-24 版本号与发版热修补齐）
 - **基线提交**：`b0ee5bb`（Batch A 收尾）、`003fa45`（图集同步与空闲重传优化）、`c2e410b`（干净 0.1.5 包与计分 v2）、`5ed2203`（桌面缓存回退）、`85d07d6`（字体子集包记录）、`a952fab`（图集内存与 Android CJK 字体）、`50fa53b`（空闲降帧开关）、`efcea25`（iOS 注入干净 Data）、`5164993`（`WolfText` 按字体实例分键）、`3590f72`（iOS engine-only 审计）、`99b742a`（三端模板重建记录）、`f9fea8f`（Phase 1–3 性能改造）、`cdfe3ef`（tar 成员校验）、`80aaa46`（`PERF-06` 模板瘦身）、`ced588d`（Batch D：`PagedAtlas` / 缓存上限 / 性能埋点）、`27123ce`（Batch C）、`48b9f2c`（Batch B）、`e0b2891`（Batch A）
 - **规格来源**：`docs/release/PACKAGING.md` §8.20、`docs/release/PACKAGE_TUI.md`、`docs/frontend/GODOT_DEBUGGING.md`
-- **发布状态**：版本源（`Cargo.toml`、`godot/export_presets.cfg`、`GameView.APP_VERSION_FALLBACK`）
-  已统一提升至 **`0.1.5`**（Android `versionCode` / iOS build `105`）；用户在实机验收中发现移动端多图层
-  过场图集溢出问题后，已合入 `e59f152` 图集热修并据其重打三端正式包（精确字节数与 SHA-256 见
-  `CHANGELOG.md` `[0.1.5]` 发布段），经用户确认发布授权后按发布闸门创建注解标签与 GitHub Release。
+- **发布状态（已发布）**：`v0.1.5` 已正式发布至 GitHub Release
+  <https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.5>（Release id `496328595`，
+  非草稿、非预发布、`latest`）；注解标签 `v0.1.5` 指向 `9913657`（出包二进制源码为 `e59f152`，含移动端
+  图集 24 页上限/独占页复用/尺寸缓存热修；`9913657` 相对 `e59f152` 仅改两份发版文档）。三端正式包为
+  2026-12-24 23:43–23:52 基于 `e59f152` 重打版本（iOS 来自 Actions run #23 `51617419600`，`head_sha=e59f152`），
+  Android `versionCode=105` / `0.1.5`（证书 `568b54bb…`），iOS `0.1.5` / build `105`。Release 上仅 4 个
+  安装包加 `SHA256SUMS.txt`（精确字节数与 SHA-256 见 `CHANGELOG.md` `[0.1.5]` 发布段），5 项资产服务端
+  `digest` 均已核对与本地一致，未上传任何 engine-only IPA。
 
 ## 1. 范围
 

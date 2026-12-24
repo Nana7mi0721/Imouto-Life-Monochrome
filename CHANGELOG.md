@@ -7,7 +7,13 @@
 ## [0.1.5] - 2026-12-24
 
 ### 发布（Release）
-- **正式候选包（基于 `e59f152` 重打，含下文移动端图集热修）**：Windows 与 Android 于 2026-12-24 23:43–23:47
+- **GitHub Release 已发布**：<https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases/tag/v0.1.5>
+  （Release id `496328595`，标题 `v0.1.5 — 性能与稳定性版本 (Windows / Android / iOS)`，`draft=false`、
+  `prerelease=false`，GitHub `latest` 已指向 `v0.1.5`）；注解标签 `v0.1.5`
+  （tag 对象 `313921366f612eed16914820628f2fbfda3d8bac`）指向提交
+  `9913657af9bad9d93a12aa2e17ecd46ad4271dda`（该提交相对出包源码 `e59f152` 仅修改 `CHANGELOG.md` 与
+  `docs/milestones/M10_PERF_0.1.5.md` 两份文档，代码、资源与 Cargo 配置与出包源码完全一致）。
+- **正式发布包（基于 `e59f152` 重打，含下文移动端图集热修）**：Windows 与 Android 于 2026-12-24 23:43–23:47
   在本地以 `release-dist` 发布配置（`standard-lossless`，T=0）从 `e59f152` 干净源码工作区重编
   `wolf-gdext` 并导出（打包时 `crates/wolf-gdext`、`crates/wolf-game`、`godot/` 相对 `e59f152` 无差异）；
   iOS 由 GitHub Actions `ios-unsigned.yml` run #23（run id `51617419600`，`head_sha = e59f152`，
@@ -35,8 +41,11 @@
   三端包内 `GameView.gdc` 解压后字节完全一致（605,644 B，sha256
   `661cecf98a86b50afc49d8322803672a43fd5c110a5ed28a1f2265d8a9c3dcc7`），与热修前旧包
   （605,772 B，`1511e1d4…`）不同，确认三端均包含 `e59f152` 新图集脚本。上传暂存目录
-  `work/out/release-upload-v0.1.5/` 仅含上述 4 个包与 `SHA256SUMS.txt`（`sha256sum -c` 全过；
-  engine-only IPA 与 `.idsig` 均不上传）。较 0.1.4 同口径资产体积缩小约 3.26%–4.41%。
+  `work/out/release-upload-v0.1.5/` 仅含上述 4 个包与 `SHA256SUMS.txt`（`sha256sum -c` 全过）。
+  上述 5 个资产已全部上传至 GitHub Release：GitHub 服务端返回的 `size` 与 `sha256` `digest` 与本地包
+  逐项一致（连续多次快照核验稳定），`SHA256SUMS.txt` 回读逐字节相同；engine-only IPA 与 `.idsig`
+  均未上传，Release 上无多余资产。Release Note 正文包含 `PLAYER_GUIDE.md` 链接与手柄试验性说明，
+  不含基准验证/计分内容。较 0.1.4 同口径资产体积缩小约 3.26%–4.41%。
 
 ### 版本与构建说明
 - **版本号提升到 0.1.5**：`Cargo.toml` 的 `[workspace.package].version`（含 `Cargo.lock`）、
