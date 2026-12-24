@@ -214,6 +214,8 @@ pub fn load_into(game: &mut Game, path: &Path) -> Result<LoadedSave, String> {
     let save =
         SaveFile::parse(&bytes).map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
     let loaded = apply(game, &save);
+    game.ce258_running = false;
+    game.auto_saved_frames = 0;
     if !loaded.checksum_valid {
         let message = format!(
             "SaveChecksum: {} has a mismatched checksum (stored {}, computed {}); loaded anyway",

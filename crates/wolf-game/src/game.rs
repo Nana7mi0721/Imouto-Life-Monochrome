@@ -1352,9 +1352,9 @@ pub struct Game {
     ///
     /// The auto-save fires on the edge where the event ends, so the flag has to
     /// remember the previous frame: an event that never ran must not save.
-    ce258_running: bool,
+    pub(crate) ce258_running: bool,
     /// Frames left of the "auto-saved" banner the front-end can show.
-    auto_saved_frames: u32,
+    pub(crate) auto_saved_frames: u32,
     /// True during the frame in which a script-driven manual save (`220` mode 0) wrote to disk.
     manual_saved_this_frame: bool,
     /// `130` teleports queued by the interpreter; applied after the VM step that asked.
@@ -2272,6 +2272,16 @@ impl Game {
         // track is unchanged (byte fidelity), but record a new track and its volume.
         // A silent session clears the stored BGM so a reload cannot restore the old track.
         if let Some((file, volume)) = &self.current_bgm {
+            if part2.bgm.is_none() {
+                let mut path1 = crate::savegame::encode_save_text(file);
+                path1.push(0);
+                part2.bgm = Some(wolf_save::part2::SavePart2Bgm {
+                    path1,
+                    vars75_77: [(*volume).clamp(0, 100) as u32, 0, 1],
+                    path2: Vec::new(),
+                    vars78_80: [0; 3],
+                });
+            }
             if let Some(bgm) = part2.bgm.as_mut() {
                 let current =
                     crate::savegame::decode_save_text(crate::savegame::strip_nul(&bgm.path1));
@@ -3012,7 +3022,17 @@ impl Game {
         self.current_map_path = None;
         self.tilemap = None;
         self.screen.clear();
-        self.base_save = None;
+        self.pointer.clear();
+        self.key_hold = [0; 8];
+        self.repeat_bits = 0;
+        self.wheel = 0;
+        let previous_base_save = self.base_save.take();
+        self.base_save = self
+            .system_save
+            .clone()
+            .or_else(|| crate::savegame::read_save(&self.save_dir.join("System.sav")).ok())
+            .or_else(|| crate::savegame::read_save(&self.root.join("Save").join("System.sav")).ok())
+            .or(previous_base_save);
         // The decoded-image cache is only useful while a session is running. Drop it
         // on the way back to the title so a long session cannot keep every viewed CG
         // and HUD frame resident; boot decodes what the title needs again.
@@ -3040,6 +3060,8 @@ impl Game {
         self.ce258_running = false;
         self.auto_saved_frames = 0;
 
+        self.sounds.clear();
+        self.pending_sounds.clear();
         self.current_bgm = None;
         self.dispatch_sound_command(SoundCmd {
             channel: SoundChannel::Bgm,
@@ -3084,7 +3106,13 @@ impl Game {
         self.reset_runtime_databases();
         self.auto_events.reset();
         self.engine_events_started = false;
-        let _ = self.boot();
+        if let Err(err) = self.boot() {
+            self.stats.warnings += 1;
+            *self
+                .diagnostics
+                .entry(format!("title: boot after reset failed: {err}"))
+                .or_insert(0) += 1;
+        }
         crate::raid_cleanup::reset_raid_hud_state(self);
         self.scene_epoch = self.scene_epoch.saturating_add(1);
     }
@@ -3453,8 +3481,9 @@ impl Game {
     /// Switches to the map at `path` and starts its automatic pages.
     ///
     /// `130 Teleport` runs on the same VM, so the current map coroutines are stopped
-    /// first: leaving them alive would keep a previous map parallel events
-    /// drawing into the new map. Engine events are session-wide and keep running.
+    /// once the target map is read and parsed: leaving them alive would keep a previous
+    /// map parallel events drawing into the new map, while a failed switch keeps them
+    /// running. Engine events are session-wide and keep running.
     ///
     /// Picture layers deliberately survive the switch. WOLF's `130` changes the map,
     /// not the picture store: the new-game processing map draws its black overlay
@@ -3462,9 +3491,9 @@ impl Game {
     /// layers here made the title background vanish before that overlay was opaque,
     /// so the title flashed back during the fade.
     fn switch_map(&mut self, path: &str) -> Result<(), GameError> {
-        self.runtime.stop_all(&mut self.vm);
         let bytes = self.read(path)?;
         let map = Map::parse(&bytes).map_err(GameError::Format)?;
+        self.runtime.stop_all(&mut self.vm);
         self.start_pages(&map, None);
         self.current_map_path = Some(path.to_owned());
         Ok(())
@@ -4391,6 +4420,7 @@ impl Game {
         let result = crate::savegame::load_into(self, path);
         if result.is_ok() {
             self.last_load_failure = None;
+            crate::raid_cleanup::reset_raid_hud_state(self);
         } else {
             self.last_load_failure = Some(path.to_path_buf());
         }
@@ -5981,6 +6011,7 @@ impl Game {
         // instance and reservation, so it wins over a pending reservation.
         if std::mem::take(&mut self.pending_return_to_title) {
             self.reset_to_title();
+            self.flush_pending_sounds();
         } else if !self.foreground_busy() {
             if let Some((event, args, strings)) = self.reserved_events.pop_front() {
                 if self
@@ -10444,8 +10475,8 @@ mod tests {
             "returning to title must advance the scene epoch"
         );
         assert!(
-            game.base_save.is_none(),
-            "returning to title drops the save template"
+            game.base_save.is_some(),
+            "returning to title keeps or rebuilds the save template"
         );
         assert_eq!(
             game.databases
@@ -11206,6 +11237,386 @@ mod tests {
             ),
             "a silent save must queue BGM Stop"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn save_template_for_reset_tests() -> wolf_save::SaveFile {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for candidate in [
+            repo_root.join("work/out/retail_saves/System.sav"),
+            repo_root.join("work/Data/Save/System.sav"),
+        ] {
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                if let Ok(save) = wolf_save::SaveFile::parse(&bytes) {
+                    return save;
+                }
+            }
+        }
+        crate::savegame::synthetic_save_with_bgm_for_tests("BGM/none.mp3", 70)
+    }
+
+    #[test]
+    fn reset_to_title_rebuilds_base_save_and_keeps_manual_and_auto_save_working() {
+        let (root, mut game) = synthetic_game("reset-title-save-template", Vec::new());
+        let template = save_template_for_reset_tests();
+        game.system_save = Some(template.clone());
+        game.base_save = Some(template.clone());
+
+        for round in 0..2 {
+            game.base_save = Some(template.clone());
+            game.boot_map_active = false;
+            game.set_playtime_frames(1000 + round * 50);
+            let before_title = root.join("Save").join(format!("before_title_{round}.sav"));
+            game.save_to(&before_title)
+                .expect("save before returning to title");
+
+            game.reset_to_title();
+            assert!(
+                game.base_save.is_some(),
+                "reset_to_title must rebuild base_save from the cached System.sav template"
+            );
+
+            game.boot_map_active = false;
+            let manual = root.join("Save").join(format!("manual_{round}.sav"));
+            let written = game
+                .save_to(&manual)
+                .expect("manual save after reset_to_title must succeed");
+            assert!(written > 0);
+            let parsed = wolf_save::SaveFile::parse(
+                &std::fs::read(&manual).expect("read manual save bytes"),
+            )
+            .expect("manual save parses with SaveFile::parse");
+            assert!(parsed.checksum_ok());
+
+            let slot = 4 + round;
+            game.set_auto_save_slot(Some(slot));
+            game.ce258_running = true;
+            game.auto_saved_frames = 0;
+            game.sync_auto_save();
+            let auto_path = game.save_dir().join(format!("SaveData{slot:02}.sav"));
+            assert!(
+                auto_path.is_file(),
+                "CE258 auto-save must still write after reset_to_title"
+            );
+            let auto_save = wolf_save::SaveFile::parse(
+                &std::fs::read(&auto_path).expect("read auto save bytes"),
+            )
+            .expect("auto save parses with SaveFile::parse");
+            assert!(auto_save.checksum_ok());
+            assert!(game.auto_saved_banner());
+        }
+
+        game.base_save = None;
+        game.reset_to_title();
+        assert!(game.base_save.is_some());
+
+        let (fallback_root, mut fallback) = synthetic_game("reset-title-base-fallback", Vec::new());
+        fallback.system_save = None;
+        fallback.base_save = Some(template.clone());
+        fallback.reset_to_title();
+        assert!(
+            fallback.base_save.is_some(),
+            "without system_save, reset_to_title keeps the previous base_save template"
+        );
+        fallback
+            .save_to(&fallback_root.join("Save").join("kept.sav"))
+            .expect("preserved base_save still saves");
+
+        let disk_system_path = fallback_root.join("Save").join("System.sav");
+        crate::savegame::write_save(&disk_system_path, &template)
+            .expect("write disk System.sav fixture");
+        fallback.base_save = None;
+        fallback.system_save = None;
+        fallback.reset_to_title();
+        assert!(
+            fallback.base_save.is_some(),
+            "without system_save and base_save, reset_to_title re-reads Save/System.sav"
+        );
+        fallback
+            .save_to(&fallback_root.join("Save").join("from_disk.sav"))
+            .expect("reloaded System.sav template saves");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fallback_root);
+    }
+
+    #[test]
+    fn save_to_recreates_missing_part2_bgm_after_silent_save() {
+        let (root, mut game) = synthetic_game("bgm-recover", Vec::new());
+        game.base_save = Some(crate::savegame::synthetic_save_with_bgm_for_tests(
+            "BGM/old_track.mp3",
+            80,
+        ));
+        game.current_bgm = None;
+
+        let slot1 = root.join("Save").join("SaveData11.sav");
+        game.save_to(&slot1).expect("slot1 silent save");
+        assert!(
+            game.base_save
+                .as_ref()
+                .expect("base_save after slot1")
+                .part2
+                .bgm
+                .is_none(),
+            "saving with current_bgm=None sets in-memory part2.bgm to None"
+        );
+        let slot1_parsed =
+            wolf_save::SaveFile::parse(&std::fs::read(&slot1).expect("read slot1 bytes"))
+                .expect("slot1 parses");
+        assert!(slot1_parsed.checksum_ok());
+        assert!(
+            slot1_parsed
+                .part2
+                .bgm
+                .as_ref()
+                .is_none_or(|bgm| crate::savegame::strip_nul(&bgm.path1).is_empty()),
+            "slot1 on disk carries no BGM track"
+        );
+
+        game.current_bgm = Some(("bgm01.ogg".to_owned(), 80));
+        let slot2 = root.join("Save").join("SaveData12.sav");
+        game.save_to(&slot2).expect("slot2 save with BGM");
+
+        let in_memory_bgm = game
+            .base_save
+            .as_ref()
+            .and_then(|save| save.part2.bgm.as_ref())
+            .expect("base_save part2.bgm restored in memory");
+        assert_eq!(in_memory_bgm.vars75_77[0], 80);
+
+        let slot2_bytes = std::fs::read(&slot2).expect("read slot2 bytes");
+        let slot2_parsed =
+            wolf_save::SaveFile::parse(&slot2_bytes).expect("slot2 parses with SaveFile::parse");
+        assert!(slot2_parsed.checksum_ok());
+        let bgm = slot2_parsed
+            .part2
+            .bgm
+            .as_ref()
+            .expect("slot2 part2.bgm exists after a silent slot1");
+        let track = crate::savegame::decode_save_text(crate::savegame::strip_nul(&bgm.path1));
+        assert_eq!(track, "bgm01.ogg");
+        assert_eq!(bgm.vars75_77, [80, 0, 1]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_save_resets_ce258_auto_save_edge_state_on_success_only() {
+        let (root, mut game) = synthetic_game("ce258-load-reset", Vec::new());
+        game.base_save = Some(crate::savegame::synthetic_save_with_bgm_for_tests(
+            "BGM/room.ogg",
+            70,
+        ));
+        game.set_auto_save_slot(Some(9));
+        game.boot_map_active = false;
+        game.pending_return_to_title = false;
+
+        let save_path = root.join("Save").join("slot_to_load.sav");
+        crate::savegame::write_save(&save_path, &crate::savegame::synthetic_save_for_tests())
+            .expect("write non-CE258 fixture save");
+
+        game.ce258_running = true;
+        game.auto_saved_frames = 12;
+        game.load_save(&save_path).expect("load non-CE258 save");
+        assert!(!game.ce258_running);
+        assert_eq!(game.auto_saved_frames, 0);
+        assert!(!game.auto_saved_banner());
+
+        game.sync_auto_save();
+        let auto_path = game.save_dir().join("SaveData09.sav");
+        assert!(
+            !auto_path.exists(),
+            "loading a non-CE258 save must not trigger a falling-edge auto-save"
+        );
+        assert!(!game.auto_saved_banner());
+        assert!(
+            !game
+                .diagnostics
+                .keys()
+                .any(|key| key.starts_with("auto save: wrote")),
+            "no auto-save diagnostic should be recorded after load"
+        );
+
+        game.ce258_running = true;
+        game.auto_saved_frames = 4;
+        let missing = root.join("Save").join("missing_slot.sav");
+        assert!(game.load_save(&missing).is_err());
+        assert!(
+            game.ce258_running && game.auto_saved_frames == 4,
+            "a failed load must not reset auto-save tracking"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_to_title_clears_pointer_and_key_residue_and_logs_boot_errors() {
+        let (root, mut game) = synthetic_game("reset-input-residue", Vec::new());
+        let mut pointer_picture = crate::picture::Picture::new(crate::pointer::POINTER_SLOT);
+        pointer_picture.file = crate::pointer::POINTER_FILE.to_owned();
+        game.pointer.insert(pointer_picture);
+        assert!(!game.pointer.is_empty());
+        game.key_hold = [7; 8];
+        game.repeat_bits = key::OK | key::UP;
+        game.wheel = 3;
+        game.system_save = None;
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+
+        game.reset_to_title();
+
+        assert!(game.pointer.is_empty(), "engine pointer sprite is cleared");
+        assert_eq!(game.key_hold, [0; 8]);
+        assert_eq!(game.repeat_bits, 0);
+        assert_eq!(game.wheel, 0);
+        assert!(
+            game.stats.warnings > 0,
+            "failed boot() after reset_to_title must increment warnings"
+        );
+        assert!(
+            game.diagnostics
+                .keys()
+                .any(|message| message.starts_with("title: boot after reset failed:")),
+            "boot() error must be recorded in diagnostics: {:?}",
+            game.diagnostics.keys()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frame_return_to_title_drops_stale_se_and_publishes_stops_immediately() {
+        let (root, mut game) = synthetic_game("frame-title-se-flush", Vec::new());
+        game.pending_sounds.push(SoundCmd {
+            channel: SoundChannel::Se,
+            action: SoundAction::Play,
+            file: "SE/stale_click.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        });
+        game.trigger_return_to_title();
+
+        let outcome = game.frame();
+
+        assert!(
+            !game
+                .sounds
+                .iter()
+                .any(|cmd| cmd.channel == SoundChannel::Se && cmd.action == SoundAction::Play),
+            "old-frame SE Play must not survive the return-to-title frame packet: {:?}",
+            game.sounds
+        );
+        for (channel, action) in [
+            (SoundChannel::Bgm, SoundAction::Stop),
+            (SoundChannel::Bgs, SoundAction::Stop),
+            (SoundChannel::Se, SoundAction::Stop),
+        ] {
+            assert!(
+                game.sounds
+                    .iter()
+                    .any(|cmd| cmd.channel == channel && cmd.action == action),
+                "return-to-title Stop must be in this frame's sounds packet immediately"
+            );
+        }
+        assert!(
+            game.pending_sounds.is_empty(),
+            "Stops were already flushed into the frame packet"
+        );
+        assert_eq!(outcome.sounds, game.sounds.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_save_resets_raid_hud_tracking_on_success_only() {
+        let (root, mut game) = synthetic_game("load-save-raid-hud", Vec::new());
+        let save_path = root.join("Save").join("SaveData22.sav");
+        crate::savegame::write_save(&save_path, &crate::savegame::synthetic_save_for_tests())
+            .expect("write synthetic save");
+
+        game.vm.vars.set(90, 0);
+        game.vm
+            .vars
+            .set(crate::raid_cleanup::NIGHT_INTERACTION_VAR, 0);
+        game.auto_events.set_raid_gate_mask(0xFF);
+        game.auto_events.set_raid_scene_active(true);
+
+        game.load_save(&save_path).expect("load synthetic save");
+        assert_eq!(
+            game.auto_events.raid_gate_mask(),
+            crate::raid_cleanup::current_gate_mask(&game.vm)
+        );
+        assert_eq!(game.auto_events.raid_gate_mask(), 0);
+        assert_eq!(
+            game.auto_events.raid_scene_active(),
+            crate::raid_cleanup::raid_scene_running(&game.vm)
+        );
+        assert!(!game.auto_events.raid_scene_active());
+
+        game.auto_events.set_raid_gate_mask(0x3C);
+        let missing = root.join("Save").join("missing_raid.sav");
+        assert!(game.load_save(&missing).is_err());
+        assert_eq!(
+            game.auto_events.raid_gate_mask(),
+            0x3C,
+            "failed load_save must leave raid HUD tracking untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_map_keeps_current_map_coroutines_alive_when_target_missing_or_corrupt() {
+        let (root, mut game) = synthetic_game("switch-map-keep-pages", Vec::new());
+        std::fs::create_dir_all(root.join("MapData")).expect("MapData dir");
+        std::fs::write(
+            root.join("MapData").join("old.mps"),
+            synthetic_mps(32, 32, &[(5, "loop", 2)]),
+        )
+        .expect("write old map");
+        game.switch_map("MapData/old.mps")
+            .expect("switch to old map");
+        assert_eq!(game.runtime.len(), 1);
+        let slots_before = game.runtime.slots();
+        assert_eq!(slots_before.len(), 1);
+        let instance_before = slots_before[0]
+            .instance()
+            .expect("parallel page started a coroutine");
+        assert!(game.vm.instance(instance_before).is_some());
+
+        let missing_err = game.switch_map("MapData/missing_target.mps");
+        assert!(missing_err.is_err());
+        assert_eq!(game.runtime.len(), 1, "failed read must not stop map pages");
+        assert_eq!(game.runtime.slots().len(), 1);
+        assert_eq!(game.runtime.slots()[0].instance(), Some(instance_before));
+        assert!(game.vm.instance(instance_before).is_some());
+        assert_eq!(game.current_map_path.as_deref(), Some("MapData/old.mps"));
+
+        std::fs::write(root.join("MapData").join("corrupt.mps"), b"not an mps map")
+            .expect("write corrupt map");
+        let parse_err = game.switch_map("MapData/corrupt.mps");
+        assert!(parse_err.is_err());
+        assert_eq!(
+            game.runtime.len(),
+            1,
+            "failed parse must not stop map pages"
+        );
+        assert_eq!(game.runtime.slots().len(), 1);
+        assert_eq!(game.runtime.slots()[0].instance(), Some(instance_before));
+        assert!(game.vm.instance(instance_before).is_some());
+        assert_eq!(game.current_map_path.as_deref(), Some("MapData/old.mps"));
+
+        std::fs::write(
+            root.join("MapData").join("next.mps"),
+            synthetic_mps(32, 32, &[(6, "next_loop", 2)]),
+        )
+        .expect("write next map");
+        game.switch_map("MapData/next.mps")
+            .expect("switch to next map succeeds");
+        assert_eq!(game.current_map_path.as_deref(), Some("MapData/next.mps"));
+        assert!(game.vm.instance(instance_before).is_none());
+        assert_eq!(game.runtime.len(), 1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
