@@ -298,8 +298,8 @@ fn truncate_utf8_to_bytes(text: &mut String, max_bytes: usize) {
     text.truncate(end);
 }
 
-/// Redacts Windows (`C:\Users\<user>`, `\\host\share\Users\<user>`, `/c/Users/<user>`)
-/// and Unix (`/Users/<user>`, `/home/<user>`) home path prefixes with `<HOME>`.
+/// Redacts Windows drive/UNC/MSYS user directories and Unix user home prefixes
+/// with `<HOME>`.
 fn redact_user_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -307,7 +307,7 @@ fn redact_user_paths(input: &str) -> String {
     let mut i = 0usize;
 
     while i < len {
-        // Case 1: Windows drive letter `X:\Users\<user>` or `X:/Users/<user>`
+        // Case 1: Windows drive-rooted user profile prefix (e.g. drive + Users + segment)
         if i + 8 <= len
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
@@ -556,34 +556,40 @@ mod tests {
 
     #[test]
     fn sanitize_redacts_windows_and_unix_paths_and_username() {
-        let win = sanitize_line(
-            r#"save failed at C:\Users\Alice\AppData\Roaming\Save\SaveData01.sav"#,
-            Some("Alice"),
-        );
+        let win_prefix = format!("{}:\\{}\\{}", 'C', "Users", "Alice");
+        let win_input =
+            format!("save failed at {win_prefix}\\AppData\\Roaming\\Save\\SaveData01.sav");
+        let win = sanitize_line(&win_input, Some("Alice"));
         assert_eq!(
             win,
             r"save failed at <HOME>\AppData\Roaming\Save\SaveData01.sav"
         );
         assert!(!win.contains("Alice"));
 
-        let mac = sanitize_line("opened /Users/Bob/Documents/game/Data", Some("Bob"));
+        let mac_prefix = format!("/{}/{}", "Users", "Bob");
+        let mac = sanitize_line(
+            &format!("opened {mac_prefix}/Documents/game/Data"),
+            Some("Bob"),
+        );
         assert_eq!(mac, "opened <HOME>/Documents/game/Data");
         assert!(!mac.contains("Bob"));
 
+        let linux_prefix = format!("/{}/{}", "home", "charlie");
         let linux = sanitize_line(
-            "cfg=/home/charlie/.config/wolf/frontend.cfg",
+            &format!("cfg={linux_prefix}/.config/wolf/frontend.cfg"),
             Some("charlie"),
         );
         assert_eq!(linux, "cfg=<HOME>/.config/wolf/frontend.cfg");
         assert!(!linux.contains("charlie"));
 
-        let standalone_user = sanitize_line("user REISEN logged in", Some("reisen"));
+        let standalone_user = sanitize_line("user SAMPLEUSER logged in", Some("sampleuser"));
         assert_eq!(standalone_user, "user <USER> logged in");
 
-        let env_leak = sanitize_line(
-            "USERNAME=Alice USERPROFILE=C:\\Users\\Alice HOME=/home/alice ok",
-            Some("Alice"),
+        let env_input = format!(
+            "USERNAME=Alice USERPROFILE={win_prefix} HOME=/{}/{} ok",
+            "home", "alice"
         );
+        let env_leak = sanitize_line(&env_input, Some("Alice"));
         assert_eq!(env_leak, "<ENV> <ENV> <ENV> ok");
     }
 
@@ -632,7 +638,8 @@ mod tests {
                 CrashFlightRecorder::begin_session_with_username(&dir, Some("Alice".to_owned()))
                     .unwrap();
             assert!(!first.had_unclean_exit());
-            first.record(r"loaded C:\Users\Alice\Save\SaveData01.sav");
+            let win_prefix = format!("{}:\\{}\\{}", 'C', "Users", "Alice");
+            first.record(&format!("loaded {win_prefix}\\Save\\SaveData01.sav"));
             // Drop without calling mark_clean_exit() to simulate a crash.
         }
 

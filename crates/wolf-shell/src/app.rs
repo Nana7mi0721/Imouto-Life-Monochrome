@@ -20,12 +20,12 @@ use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 use crate::cli::{FpsTier, LaunchOptions};
 use crate::config::WindowRect;
 use crate::input::{
-    is_clean_view_key, is_clean_view_mouse, mouse_button_mask, route_wheel, TouchGesture,
-    WheelAction,
+    is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
+    TouchGesture, WheelAction,
 };
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
-use crate::ui_state::{ModalDecision, QuickSettingsClick};
+use crate::ui_state::{ModalDecision, QuickSettingsClick, RETURN_TITLE_RECT};
 
 /// Base window title matching the retail game.
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
@@ -86,6 +86,8 @@ struct DesktopApp {
     last_idle_throttled: bool,
     wheel_pixel_accum: f64,
     touch_ripple: Option<TouchRipple>,
+    held_confirm_keys: Vec<KeyCode>,
+    left_mouse_held: bool,
     fps_frames: u32,
     fps_since: Instant,
     current_fps: u32,
@@ -104,10 +106,27 @@ impl DesktopApp {
             last_idle_throttled: false,
             wheel_pixel_accum: 0.0,
             touch_ripple: None,
+            held_confirm_keys: Vec::new(),
+            left_mouse_held: false,
             fps_frames: 0,
             fps_since: now,
             current_fps: 0,
         }
+    }
+
+    fn is_confirm_key(&self, code: KeyCode) -> bool {
+        if matches!(
+            code,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::KeyZ
+        ) {
+            return true;
+        }
+        let key_config = self.session.game.live_settings().key_config;
+        (keycode_to_wolf_bit(code, &key_config) & wolf_game::key::OK) != 0
+    }
+
+    fn any_confirm_or_left_held(&self) -> bool {
+        self.left_mouse_held || !self.held_confirm_keys.is_empty()
     }
 
     fn render_stride(&self) -> u64 {
@@ -306,6 +325,10 @@ impl DesktopApp {
             return;
         }
 
+        if !repeat && self.is_confirm_key(code) && self.session.try_intercept_save_confirm() {
+            return;
+        }
+
         self.session.input.latch_key_press(code);
     }
 
@@ -465,6 +488,10 @@ impl ApplicationHandler for DesktopApp {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.record_current_window_rect();
+        self.held_confirm_keys.clear();
+        self.left_mouse_held = false;
+        self.session.update_release_guard(false);
+        self.session.set_return_title_hovered(false);
         self.session.on_focus_lost(true);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.detach_surface();
@@ -489,6 +516,10 @@ impl ApplicationHandler for DesktopApp {
                 self.record_current_window_rect();
             }
             WindowEvent::Focused(false) => {
+                self.held_confirm_keys.clear();
+                self.left_mouse_held = false;
+                self.session.update_release_guard(false);
+                self.session.set_return_title_hovered(false);
                 self.session.on_focus_lost(false);
             }
             WindowEvent::Focused(true) => {
@@ -501,10 +532,16 @@ impl ApplicationHandler for DesktopApp {
                 };
                 match event.state {
                     ElementState::Pressed => {
+                        if self.is_confirm_key(code) && !self.held_confirm_keys.contains(&code) {
+                            self.held_confirm_keys.push(code);
+                        }
                         self.handle_key_press(event_loop, code, event.repeat);
                     }
                     ElementState::Released => {
+                        self.held_confirm_keys.retain(|&held| held != code);
                         self.session.input.release_key(code);
+                        self.session
+                            .update_release_guard(self.any_confirm_or_left_held());
                     }
                 }
             }
@@ -518,19 +555,32 @@ impl ApplicationHandler for DesktopApp {
                 let (lx, ly) = (logical[0] as f32, logical[1] as f32);
                 if let Some(modal) = self.session.overlay.modal.as_mut() {
                     modal.on_mouse_move(lx, ly);
+                    self.session.set_return_title_hovered(false);
                 } else if self.session.overlay.quick_settings.open {
                     self.session.overlay.quick_settings.on_mouse_move(lx, ly);
+                    self.session.set_return_title_hovered(false);
+                } else {
+                    let hovered = RETURN_TITLE_RECT.contains(lx, ly);
+                    if self.session.set_return_title_hovered(hovered) {
+                        self.had_input_since_step = true;
+                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.last_cursor = [-1, -1];
                 self.session.input.set_mouse_pos([-1, -1]);
                 self.session.overlay.quick_settings.clear_hover();
+                if self.session.set_return_title_hovered(false) {
+                    self.had_input_since_step = true;
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.had_input_since_step = true;
                 match state {
                     ElementState::Pressed => {
+                        if button == MouseButton::Left {
+                            self.left_mouse_held = true;
+                        }
                         if is_clean_view_mouse(button) {
                             if !self.session.overlay.any_blocking_overlay() {
                                 self.session.toggle_clean_view();
@@ -551,12 +601,30 @@ impl ApplicationHandler for DesktopApp {
                         {
                             return;
                         }
+                        if button == MouseButton::Left
+                            && self.session.return_title_button_visible()
+                            && RETURN_TITLE_RECT
+                                .contains(self.last_cursor[0] as f32, self.last_cursor[1] as f32)
+                        {
+                            self.session.open_return_to_title_modal();
+                            return;
+                        }
+                        if button == MouseButton::Left
+                            && self.session.try_intercept_save_click(self.last_cursor)
+                        {
+                            return;
+                        }
                         let mask = mouse_button_mask(button);
                         self.session.input.latch_mouse_click(mask, self.last_cursor);
                     }
                     ElementState::Released => {
+                        if button == MouseButton::Left {
+                            self.left_mouse_held = false;
+                        }
                         let mask = mouse_button_mask(button);
                         self.session.input.release_mouse_button(mask);
+                        self.session
+                            .update_release_guard(self.any_confirm_or_left_held());
                     }
                 }
             }
@@ -610,12 +678,25 @@ impl ApplicationHandler for DesktopApp {
                                     tap[0] as f32,
                                     tap[1] as f32,
                                 );
+                                self.session
+                                    .update_release_guard(self.any_confirm_or_left_held());
                             }
                             TouchGesture::TwoFingerCancel
                                 if self.session.overlay.any_blocking_overlay() =>
                             {
                                 self.session.input.clear_on_focus_loss();
                                 let _ = self.handle_overlay_right_click(event_loop);
+                                self.session
+                                    .update_release_guard(self.any_confirm_or_left_held());
+                            }
+                            TouchGesture::SingleTap(tap) => {
+                                if self.session.return_title_button_visible()
+                                    && RETURN_TITLE_RECT.contains(tap[0] as f32, tap[1] as f32)
+                                {
+                                    self.session.open_return_to_title_modal();
+                                } else {
+                                    let _ = self.session.try_intercept_save_click(tap);
+                                }
                             }
                             _ => {}
                         }

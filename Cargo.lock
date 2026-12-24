@@ -3313,6 +3313,8 @@ dependencies = [
 name = "wolf-shell"
 version = "0.1.5"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "image",
  "memmap2",
  "winit",

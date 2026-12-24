@@ -16,6 +16,7 @@ use wolf_render::{
 use crate::config::FrontendConfig;
 use crate::ui_state::{
     BacklogState, ModalState, OverlayState, QuickSettingsRow, QuickSettingsState, Rect, ToastState,
+    RETURN_TITLE_RECT,
 };
 
 /// Backlog panel bounding rectangle in `1024x576` logical coordinates.
@@ -26,6 +27,14 @@ pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
 pub const BACKLOG_CLOSE_RECT: Rect = Rect::new(856.0, 50.0, 68.0, 28.0);
 /// Backlog vertical scrollbar track rectangle in `1024x576` logical coordinates.
 pub const BACKLOG_SCROLL_TRACK_RECT: Rect = Rect::new(922.0, 96.0, 6.0, 396.0);
+/// Bottom safe-strip banner rectangle shown while the `12xxx` save/load grid is open.
+pub const SAVE_GRID_BANNER_RECT: Rect = Rect::new(232.0, 546.0, 560.0, 26.0);
+
+/// Save-mode warning banner text displayed below the `12xxx` save grid.
+pub const SAVE_GRID_SAVE_BANNER_TEXT: &str =
+    "保存模式：点击已有存档位将弹出覆盖确认 · 右键/Esc 返回";
+/// Load-mode hint banner text displayed below the `12xxx` save grid.
+pub const SAVE_GRID_LOAD_BANNER_TEXT: &str = "读取模式：点击存档位读取进度 · 右键/Esc 返回";
 
 /// Subtle full-surface backdrop scrim for blocking overlays.
 const INK_SCRIM: [f32; 4] = [0.00, 0.00, 0.00, 0.62];
@@ -59,6 +68,14 @@ const INK_ENTRY_BAR: [f32; 4] = [0.82, 0.84, 0.88, 0.50];
 const INK_ENTRY_TINT: [f32; 4] = [1.00, 1.00, 1.00, 0.03];
 /// Floating toast banner background base colour.
 const INK_TOAST_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
+/// Resting fill for the subtle in-game return-to-title pill.
+const INK_CHROME_PILL_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.72];
+/// Resting border for the subtle in-game return-to-title pill.
+const INK_CHROME_PILL_BORDER: [f32; 4] = [0.82, 0.84, 0.88, 0.48];
+/// Translucent bottom banner fill for the `12xxx` save/load grid mode hint.
+const INK_SAVE_BANNER_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.84];
+/// Border for the `12xxx` save/load grid mode hint banner.
+const INK_SAVE_BANNER_BORDER: [f32; 4] = [0.82, 0.84, 0.88, 0.50];
 /// Touch ripple ring stroke colour base.
 const INK_RIPPLE: [f32; 4] = [0.94, 0.95, 0.98, 0.78];
 /// Logical AP gauge empty track fill (`#646464` matching `v0.1.5`).
@@ -232,7 +249,26 @@ impl UiOverlayFrame {
     }
 }
 
-/// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items.
+/// Runtime chrome visibility context for non-blocking shell widgets (in-game
+/// return-to-title pill and `12xxx` save/load grid mode banner).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChromeContext {
+    /// True while the runtime is on the title screen.
+    pub on_title: bool,
+    /// True while the `12xxx` save/load grid (CE131) is open.
+    pub save_grid_open: bool,
+    /// True while the open save/load grid is in load mode (`CSelf600 == 1`).
+    pub save_grid_loading: bool,
+    /// True while a dialog, menu, or other secondary screen owns the input.
+    pub in_submenu: bool,
+    /// True when clean-view mode (`H` / middle-click) is active.
+    pub clean_view: bool,
+    /// True when the pointer is hovering over [`RETURN_TITLE_RECT`].
+    pub return_title_hovered: bool,
+}
+
+/// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items without
+/// in-game chrome widgets (backwards-compatible entry point).
 ///
 /// Blocking overlays follow `route_escape` precedence (`modal > quick_settings > backlog`)
 /// so Pass 4's single text-over-SDF draw order never bleeds lower-layer text through a
@@ -249,7 +285,42 @@ pub fn build_ui_overlay(
     viewport: ViewportTransform,
     touch_ripple: Option<([f32; 2], f32)>,
 ) -> UiOverlayFrame {
+    build_ui_overlay_with_chrome(
+        overlay,
+        config,
+        history,
+        idle_throttle_effective,
+        viewport,
+        touch_ripple,
+        ChromeContext {
+            on_title: true,
+            ..ChromeContext::default()
+        },
+    )
+}
+
+/// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items including
+/// non-blocking in-game chrome (return-to-title pill and save-grid mode banner).
+#[must_use]
+pub fn build_ui_overlay_with_chrome(
+    overlay: &OverlayState,
+    config: &FrontendConfig,
+    history: &[Message],
+    idle_throttle_effective: bool,
+    viewport: ViewportTransform,
+    touch_ripple: Option<([f32; 2], f32)>,
+    chrome: ChromeContext,
+) -> UiOverlayFrame {
     let mut frame = UiOverlayFrame::default();
+
+    // Non-blocking in-game chrome (hidden in clean-view and beneath blocking overlays).
+    if !chrome.clean_view && !overlay.any_blocking_overlay() {
+        if !chrome.on_title && !chrome.save_grid_open {
+            build_return_title_pill(chrome.return_title_hovered, viewport, &mut frame);
+        } else if chrome.save_grid_open {
+            build_save_grid_banner(chrome.save_grid_loading, viewport, &mut frame);
+        }
+    }
 
     // Blocking overlays (at most one active layer rendered, highest precedence wins).
     if let Some(modal) = overlay.modal.as_ref() {
@@ -1092,6 +1163,60 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
     frame.sdf_batches.push(SdfBatch::new(prims));
 }
 
+fn build_return_title_pill(hovered: bool, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+    let (fill, border, text_alpha) = if hovered {
+        (INK_CTRL_HOVER_BG, INK_BORDER_FOCUS, 1.0)
+    } else {
+        (INK_CHROME_PILL_BG, INK_CHROME_PILL_BORDER, 0.85)
+    };
+    frame
+        .sdf_batches
+        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            viewport.map_rect(RETURN_TITLE_RECT),
+            viewport.map_len(6.0),
+            fill,
+            viewport.stroke_px(1.0),
+            border,
+        )]));
+    frame.text_items.push(centered_text(
+        "返回标题",
+        RETURN_TITLE_RECT,
+        13.5,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        text_alpha,
+        viewport,
+    ));
+}
+
+fn build_save_grid_banner(loading: bool, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+    let label = if loading {
+        SAVE_GRID_LOAD_BANNER_TEXT
+    } else {
+        SAVE_GRID_SAVE_BANNER_TEXT
+    };
+    frame
+        .sdf_batches
+        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            viewport.map_rect(SAVE_GRID_BANNER_RECT),
+            viewport.map_len(SAVE_GRID_BANNER_RECT.h * 0.5),
+            INK_SAVE_BANNER_BG,
+            viewport.stroke_px(1.0),
+            INK_SAVE_BANNER_BORDER,
+        )]));
+    frame.text_items.push(centered_text(
+        label,
+        SAVE_GRID_BANNER_RECT,
+        13.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        0.95,
+        viewport,
+    ));
+}
+
 fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
     let alpha = toast.alpha().clamp(0.0, 1.0);
     if alpha <= 0.0 {
@@ -1596,5 +1721,197 @@ mod tests {
         // Zero current AP omits the fill bar while keeping track + dividers.
         let zero_ap = build_logical_hud(Some((0, 5)), false);
         assert_eq!(zero_ap[0].primitives.len(), 5);
+    }
+
+    #[test]
+    fn return_title_pill_renders_in_game_and_hides_on_title_save_grid_clean_view_and_modal() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+
+        // Active gameplay: pill renders at RETURN_TITLE_RECT and brightens on hover.
+        let in_game = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext::default(),
+        );
+        assert_eq!(in_game.sdf_batches.len(), 1);
+        approx_rect(
+            in_game.sdf_batches[0].primitives[0].rect,
+            viewport.map_rect(RETURN_TITLE_RECT),
+        );
+        assert_eq!(
+            in_game.sdf_batches[0].primitives[0].fill_color,
+            INK_CHROME_PILL_BG
+        );
+        assert!(in_game.text_items.iter().any(|t| t.text == "返回标题"));
+
+        let hovered = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                return_title_hovered: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(
+            hovered.sdf_batches[0].primitives[0].fill_color,
+            INK_CTRL_HOVER_BG
+        );
+
+        // Suppressed on title screen.
+        let on_title = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(on_title.is_empty());
+
+        // Suppressed in clean-view mode.
+        let clean = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                clean_view: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(clean.is_empty());
+
+        // Suppressed while save grid is open (replaced by save-grid banner).
+        let on_save = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                save_grid_open: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(!on_save.text_items.iter().any(|t| t.text == "返回标题"));
+
+        // Suppressed beneath blocking overlays (e.g. quick settings).
+        let mut qs_overlay = OverlayState::new();
+        qs_overlay.quick_settings.open();
+        let with_qs = build_ui_overlay_with_chrome(
+            &qs_overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext::default(),
+        );
+        assert!(!with_qs.text_items.iter().any(|t| t.text == "返回标题"));
+    }
+
+    #[test]
+    fn save_grid_banner_distinguishes_save_vs_load_and_hides_in_clean_view() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::identity();
+
+        let save_mode = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                save_grid_open: true,
+                save_grid_loading: false,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(save_mode.sdf_batches.len(), 1);
+        approx_rect(
+            save_mode.sdf_batches[0].primitives[0].rect,
+            viewport.map_rect(SAVE_GRID_BANNER_RECT),
+        );
+        assert!(save_mode
+            .text_items
+            .iter()
+            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
+
+        let load_mode = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: true,
+                save_grid_open: true,
+                save_grid_loading: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(load_mode.sdf_batches.len(), 1);
+        assert!(load_mode
+            .text_items
+            .iter()
+            .any(|t| t.text == SAVE_GRID_LOAD_BANNER_TEXT));
+
+        let clean = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                save_grid_open: true,
+                save_grid_loading: false,
+                clean_view: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(clean.is_empty());
+
+        let mut modal_overlay = OverlayState::new();
+        modal_overlay.modal = Some(ModalState::new(ModalKind::OverwriteSave {
+            slot: 1,
+            label: "存档槽 01".to_owned(),
+        }));
+        let blocked = build_ui_overlay_with_chrome(
+            &modal_overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                save_grid_open: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(!blocked
+            .text_items
+            .iter()
+            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
     }
 }

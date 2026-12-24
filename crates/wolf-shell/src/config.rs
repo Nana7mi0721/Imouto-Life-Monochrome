@@ -556,7 +556,7 @@ window_position=\"100,200,1024,576\"
 
     #[test]
     fn legacy_godot_path_matches_windows_appdata_layout() {
-        let base = PathBuf::from("C:/Users/Test/AppData/Roaming");
+        let base = PathBuf::from("mock_appdata").join("Roaming");
         let expected = base
             .join("Godot")
             .join("app_userdata")

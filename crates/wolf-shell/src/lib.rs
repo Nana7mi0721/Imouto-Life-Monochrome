@@ -19,6 +19,7 @@ pub mod flight_recorder;
 pub mod font_loader;
 pub mod input;
 pub mod render_bridge;
+pub mod save_transfer;
 pub mod session;
 pub mod ui_render;
 pub mod ui_state;

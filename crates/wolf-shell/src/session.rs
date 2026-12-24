@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::keyboard::KeyCode;
-use wolf_game::Game;
+use wolf_game::{key, Game, SaveSlotHit};
 use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 
 use crate::audio_bridge::AudioBridge;
@@ -18,9 +18,12 @@ use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePr
 use crate::config::{discover_legacy_godot_config, FrontendConfig, CONFIG_FILENAME};
 use crate::flight_recorder::CrashFlightRecorder;
 use crate::font_loader;
-use crate::input::{route_escape, EscapeAction, InputRouter, WheelContext};
+use crate::input::{
+    keycode_to_raw_wolf_code, route_escape, EscapeAction, FrameInputSnapshot, InputRouter,
+    WheelContext, MOUSE_LEFT, WOLF_ENTER,
+};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
-use crate::ui_render::{self, ViewportTransform};
+use crate::ui_render::{self, ChromeContext, ViewportTransform};
 use crate::ui_state::{
     ModalDecision, ModalKind, ModalState, OverlayState, QuickSettingsChange, QuickSettingsState,
     BG_RESUME_FILENAME,
@@ -140,6 +143,98 @@ fn platform_config_dir() -> Option<PathBuf> {
     )
 }
 
+/// Pure state machine for CE131 save-slot overwrite interception, 1-frame click replay,
+/// and modal release-guard input suppression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OverwriteGuard {
+    pending_overwrite_center: Option<[i32; 2]>,
+    confirmed_overwrite_click: Option<[i32; 2]>,
+    release_guard: bool,
+}
+
+impl OverwriteGuard {
+    /// Intercepts an occupied non-loading save slot, latching its logical center and
+    /// enabling `release_guard` until the modal finishes and held inputs are released.
+    fn begin_intercept(
+        &mut self,
+        slot: i32,
+        center: [i32; 2],
+        occupied: bool,
+        loading: bool,
+    ) -> Option<ModalKind> {
+        if !occupied || loading {
+            return None;
+        }
+        let slot_u32 = u32::try_from(slot).unwrap_or(0);
+        self.pending_overwrite_center = Some(center);
+        self.confirmed_overwrite_click = None;
+        self.release_guard = true;
+        Some(ModalKind::OverwriteSave {
+            slot: slot_u32,
+            label: format!("存档槽 {slot_u32:02}"),
+        })
+    }
+
+    /// Promotes the pending slot center into a 1-frame synthetic replay click upon Confirm.
+    fn confirm(&mut self) -> bool {
+        if let Some(center) = self.pending_overwrite_center.take() {
+            self.confirmed_overwrite_click = Some(center);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Discards any pending overwrite center on Cancel while holding `release_guard` active.
+    fn cancel(&mut self) {
+        self.pending_overwrite_center = None;
+        self.confirmed_overwrite_click = None;
+        self.release_guard = true;
+    }
+
+    /// Clears `release_guard` once no confirm key or left mouse button remains held.
+    fn update_release_guard(&mut self, any_confirm_or_left_held: bool) {
+        if !any_confirm_or_left_held {
+            self.release_guard = false;
+        }
+    }
+
+    /// Consumes a queued 1-frame overwrite replay click, clearing `release_guard`.
+    fn take_confirmed_click(&mut self) -> Option<[i32; 2]> {
+        let center = self.confirmed_overwrite_click.take()?;
+        self.release_guard = false;
+        Some(center)
+    }
+
+    /// Filters a `FrameInputSnapshot` while `release_guard` is active by masking out
+    /// left mouse button and confirm key bits/raw codes so dismissed modals cannot bleed
+    /// into CE131 or the scene underneath.
+    fn mask_guarded_input(
+        &self,
+        snap: &FrameInputSnapshot,
+        key_config: &[u32; 6],
+    ) -> (u32, Vec<i32>, u32) {
+        if !self.release_guard {
+            return (snap.key_bits, snap.raw_keys.clone(), snap.mouse_buttons);
+        }
+        let confirm_raw = key_config[0] as i32;
+        let enter_raw = WOLF_ENTER as i32;
+        let space_raw = keycode_to_raw_wolf_code(KeyCode::Space).unwrap_or(-1);
+        let z_raw = keycode_to_raw_wolf_code(KeyCode::KeyZ).unwrap_or(-1);
+        let key_bits = snap.key_bits & !key::OK;
+        let raw_keys = snap
+            .raw_keys
+            .iter()
+            .copied()
+            .filter(|&raw| {
+                raw != confirm_raw && raw != enter_raw && raw != space_raw && raw != z_raw
+            })
+            .collect();
+        let mouse_buttons = snap.mouse_buttons & !MOUSE_LEFT;
+        (key_bits, raw_keys, mouse_buttons)
+    }
+}
+
 /// Complete host runtime session shared by windowed and headless drivers.
 pub struct ShellSession {
     /// Parsed command-line launch options.
@@ -177,6 +272,8 @@ pub struct ShellSession {
     headless: bool,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
+    return_title_hovered: bool,
+    overwrite_guard: OverwriteGuard,
 }
 
 impl ShellSession {
@@ -336,6 +433,8 @@ impl ShellSession {
             headless,
             last_auto_saved_banner: false,
             shutdown_done: false,
+            return_title_hovered: false,
+            overwrite_guard: OverwriteGuard::default(),
         })
     }
 
@@ -359,6 +458,107 @@ impl ShellSession {
             self.game.save_grid_open(),
             self.game.message_active(),
         )
+    }
+
+    /// Builds the current [`ChromeContext`] for Pass 4 non-blocking shell chrome.
+    #[must_use]
+    pub fn chrome_context(&self) -> ChromeContext {
+        let on_title = self.game.on_title_screen();
+        let save_grid_open = self.game.save_grid_open();
+        let save_grid_loading = save_grid_open
+            && self
+                .game
+                .selected_save_slot()
+                .map_or(on_title, |hit| hit.loading);
+        ChromeContext {
+            on_title,
+            save_grid_open,
+            save_grid_loading,
+            in_submenu: self.game.in_submenu(),
+            clean_view: self.overlay.clean_view,
+            return_title_hovered: self.return_title_hovered,
+        }
+    }
+
+    /// Returns `true` when the subtle in-game return-to-title pill is visible and clickable.
+    #[must_use]
+    pub fn return_title_button_visible(&self) -> bool {
+        !self.game.on_title_screen()
+            && !self.game.save_grid_open()
+            && !self.overlay.clean_view
+            && !self.overlay.any_blocking_overlay()
+    }
+
+    /// Updates pointer hover state for the in-game return-to-title pill.
+    /// Returns `true` when the hover state changed.
+    pub fn set_return_title_hovered(&mut self, hovered: bool) -> bool {
+        let effective = hovered && self.return_title_button_visible();
+        if self.return_title_hovered == effective {
+            return false;
+        }
+        self.return_title_hovered = effective;
+        true
+    }
+
+    /// Opens the return-to-title confirmation modal and engages `release_guard` so
+    /// the triggering pointer press cannot bleed into the scene underneath.
+    pub fn open_return_to_title_modal(&mut self) {
+        if self.overlay.any_blocking_overlay() || self.game.on_title_screen() {
+            return;
+        }
+        self.return_title_hovered = false;
+        self.overwrite_guard.release_guard = true;
+        self.input.clear_on_focus_loss();
+        self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
+    }
+
+    /// Intercepts a left-click on an occupied CE131 save slot (save mode only),
+    /// opening [`ModalKind::OverwriteSave`] and returning `true` if consumed.
+    pub fn try_intercept_save_click(&mut self, logical_pos: [i32; 2]) -> bool {
+        if !self.game.save_grid_open() || self.overlay.any_blocking_overlay() {
+            return false;
+        }
+        let Some(hit) = self.game.save_slot_at(logical_pos[0], logical_pos[1]) else {
+            return false;
+        };
+        self.intercept_save_slot_hit(hit)
+    }
+
+    /// Intercepts a keyboard Confirm press on an occupied CE131 save slot (save mode only),
+    /// opening [`ModalKind::OverwriteSave`] and returning `true` if consumed.
+    pub fn try_intercept_save_confirm(&mut self) -> bool {
+        if !self.game.save_grid_open() || self.overlay.any_blocking_overlay() {
+            return false;
+        }
+        let Some(hit) = self.game.selected_save_slot() else {
+            return false;
+        };
+        self.intercept_save_slot_hit(hit)
+    }
+
+    fn intercept_save_slot_hit(&mut self, hit: SaveSlotHit) -> bool {
+        let Some(modal_kind) =
+            self.overwrite_guard
+                .begin_intercept(hit.slot, hit.center, hit.occupied, hit.loading)
+        else {
+            return false;
+        };
+        self.return_title_hovered = false;
+        self.input.clear_on_focus_loss();
+        self.overlay.modal = Some(ModalState::new(modal_kind));
+        true
+    }
+
+    /// Returns `true` while modal release-guard suppression is active.
+    #[must_use]
+    pub const fn release_guard_active(&self) -> bool {
+        self.overwrite_guard.release_guard
+    }
+
+    /// Clears `release_guard` once no confirm key or left mouse button remains held.
+    pub fn update_release_guard(&mut self, any_confirm_or_left_held: bool) {
+        self.overwrite_guard
+            .update_release_guard(any_confirm_or_left_held);
     }
 
     /// Advances one 60 Hz logic tick without submitting a GPU frame (used when `FpsTier`
@@ -398,13 +598,15 @@ impl ShellSession {
             self.render_bridge
                 .prepare_frame(&mut self.game, renderer, self.overlay.clean_view);
 
-        let ui = ui_render::build_ui_overlay(
+        let chrome = self.chrome_context();
+        let ui = ui_render::build_ui_overlay_with_chrome(
             &self.overlay,
             &self.config,
             self.game.message_history(),
             self.idle_throttle_effective,
             viewport,
             touch_ripple,
+            chrome,
         );
         if ui.is_empty() {
             renderer.clear_ui_overlay();
@@ -464,12 +666,32 @@ impl ShellSession {
             self.auto_new_game_done = true;
         }
 
+        let mut replayed_overwrite = false;
         if self.overlay.any_blocking_overlay() {
             self.game.key_bits = 0;
             self.game.raw_keys.clear();
             self.game.mouse = [-1, -1];
             self.game.mouse_buttons = 0;
             self.game.wheel = 0;
+        } else if let Some(center) = self.overwrite_guard.take_confirmed_click() {
+            // Replay a 1-frame synthetic left click at the confirmed save slot's center
+            // so CE131 executes its native save flow and updates System.sav metadata.
+            replayed_overwrite = true;
+            self.game.key_bits = 0;
+            self.game.raw_keys.clear();
+            self.game.mouse = center;
+            self.game.mouse_buttons = MOUSE_LEFT;
+            self.game.wheel = 0;
+        } else if self.overwrite_guard.release_guard {
+            let key_config = self.game.live_settings().key_config;
+            let (key_bits, raw_keys, mouse_buttons) =
+                self.overwrite_guard.mask_guarded_input(&snap, &key_config);
+            self.game.key_bits = key_bits;
+            self.game.raw_keys.clear();
+            self.game.raw_keys.extend_from_slice(&raw_keys);
+            self.game.mouse = snap.mouse_pos;
+            self.game.mouse_buttons = mouse_buttons;
+            self.game.wheel = snap.wheel_delta;
         } else {
             self.game.key_bits = snap.key_bits;
             self.game.raw_keys.clear();
@@ -528,6 +750,7 @@ impl ShellSession {
         }
 
         let active_input = had_input
+            || replayed_overwrite
             || snap.key_bits != 0
             || snap.mouse_buttons != 0
             || snap.wheel_delta != 0
@@ -560,13 +783,7 @@ impl ShellSession {
         let action = route_escape(ctx);
         match action {
             EscapeAction::CloseModal => {
-                if let Some(modal) = self.overlay.modal.take() {
-                    if matches!(modal.kind, ModalKind::RecoverBgResume { .. })
-                        && !self.overlay.bg_resume.pending_delete
-                    {
-                        self.delete_bg_resume_snapshot();
-                    }
-                }
+                let _ = self.handle_modal_decision(ModalDecision::Cancel);
             }
             EscapeAction::CloseQuickSettings => {
                 self.overlay.quick_settings.close();
@@ -668,20 +885,36 @@ impl ShellSession {
                 true
             }
             (ModalKind::OverwriteSave { slot, .. }, ModalDecision::Confirm) => {
-                let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
-                match self.game.save_to(&path) {
-                    Ok(_) => {
-                        self.delete_bg_resume_snapshot();
-                        self.overlay
-                            .show_toast(format!("已保存到存档槽 {slot}"), 2.0);
-                    }
-                    Err(_) => {
-                        self.overlay.show_toast("保存失败", 2.5);
+                if self.overwrite_guard.confirm() {
+                    self.delete_bg_resume_snapshot();
+                    self.flight
+                        .record(&format!("save overwrite_confirm slot={slot:02}"));
+                    self.overlay
+                        .show_toast(format!("已确认覆盖存档槽 {slot:02}"), 2.0);
+                } else {
+                    let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
+                    match self.game.save_to(&path) {
+                        Ok(_) => {
+                            self.delete_bg_resume_snapshot();
+                            self.overlay
+                                .show_toast(format!("已确认覆盖存档槽 {slot:02}"), 2.0);
+                        }
+                        Err(_) => {
+                            self.overlay.show_toast("保存失败", 2.5);
+                        }
                     }
                 }
                 false
             }
-            (_, ModalDecision::Cancel) => false,
+            (ModalKind::OverwriteSave { .. }, ModalDecision::Cancel) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                false
+            }
+            (_, ModalDecision::Cancel) => {
+                self.overwrite_guard.cancel();
+                false
+            }
         }
     }
 
@@ -901,5 +1134,91 @@ impl ShellSession {
             max_frame_us,
             captured_path,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{DEFAULT_KEY_CONFIG, MOUSE_RIGHT};
+
+    #[test]
+    fn overwrite_guard_ignores_empty_and_load_mode_slots() {
+        let mut guard = OverwriteGuard::default();
+
+        // Empty save slot passes straight through to CE131.
+        assert_eq!(guard.begin_intercept(1, [366, 140], false, false), None);
+        assert!(!guard.release_guard);
+        assert_eq!(guard.pending_overwrite_center, None);
+
+        // Occupied slot in load mode passes straight through to CE131.
+        assert_eq!(guard.begin_intercept(1, [366, 140], true, true), None);
+        assert!(!guard.release_guard);
+        assert_eq!(guard.pending_overwrite_center, None);
+    }
+
+    #[test]
+    fn overwrite_guard_confirm_queues_single_frame_replay_click_and_clears_guard() {
+        let mut guard = OverwriteGuard::default();
+
+        let modal = guard.begin_intercept(3, [366, 372], true, false);
+        assert_eq!(
+            modal,
+            Some(ModalKind::OverwriteSave {
+                slot: 3,
+                label: "存档槽 03".to_owned(),
+            })
+        );
+        assert!(guard.release_guard);
+        assert_eq!(guard.pending_overwrite_center, Some([366, 372]));
+
+        // Confirm promotes pending_overwrite_center into confirmed_overwrite_click.
+        assert!(guard.confirm());
+        assert_eq!(guard.pending_overwrite_center, None);
+        assert_eq!(guard.confirmed_overwrite_click, Some([366, 372]));
+
+        // Next logic frame consumes the 1-frame click and clears release_guard.
+        assert_eq!(guard.take_confirmed_click(), Some([366, 372]));
+        assert!(!guard.release_guard);
+        assert_eq!(guard.take_confirmed_click(), None);
+    }
+
+    #[test]
+    fn overwrite_guard_cancel_discards_replay_and_masks_held_inputs_until_release() {
+        let mut guard = OverwriteGuard::default();
+        assert!(guard.begin_intercept(2, [366, 256], true, false).is_some());
+
+        // Cancel drops the pending center but keeps release_guard active.
+        guard.cancel();
+        assert_eq!(guard.pending_overwrite_center, None);
+        assert_eq!(guard.confirmed_overwrite_click, None);
+        assert!(guard.release_guard);
+        assert_eq!(guard.take_confirmed_click(), None);
+
+        // While physical input is still held, update_release_guard(true) keeps it armed
+        // and masks out OK key bits, confirm raw keys, and MOUSE_LEFT.
+        guard.update_release_guard(true);
+        assert!(guard.release_guard);
+
+        let snap = FrameInputSnapshot {
+            key_bits: key::OK | key::UP,
+            raw_keys: vec![144, WOLF_ENTER as i32, 172],
+            mouse_pos: [366, 256],
+            mouse_buttons: MOUSE_LEFT | MOUSE_RIGHT,
+            wheel_delta: 0,
+            hold_skip_active: false,
+        };
+        let (bits, raw, buttons) = guard.mask_guarded_input(&snap, &DEFAULT_KEY_CONFIG);
+        assert_eq!(bits, key::UP);
+        assert_eq!(raw, vec![172]);
+        assert_eq!(buttons, MOUSE_RIGHT);
+
+        // Once all confirm keys and left mouse are released, guard clears and input flows normally.
+        guard.update_release_guard(false);
+        assert!(!guard.release_guard);
+        let (bits2, raw2, buttons2) = guard.mask_guarded_input(&snap, &DEFAULT_KEY_CONFIG);
+        assert_eq!(bits2, snap.key_bits);
+        assert_eq!(raw2, snap.raw_keys);
+        assert_eq!(buttons2, snap.mouse_buttons);
     }
 }

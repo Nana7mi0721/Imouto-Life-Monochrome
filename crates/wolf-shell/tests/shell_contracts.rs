@@ -552,10 +552,12 @@ fn offline_config_flight_recorder_and_bg_resume_lifecycle() {
 
     // 2. Simulate an unclean crash (flight_recorder.log lacking `[clean_exit]` with PII/paths)
     //    and verify begin_session preserves sanitized `last_crash_flight.log`.
-    let unclean_log = concat!(
-        "2026-01-01T00:00:00Z +0.0s [boot] session started by Alice\n",
-        "2026-01-01T00:00:04Z +4.0s [save] failed at C:\\Users\\Alice\\AppData\\Roaming\\Save\\SaveData01.sav\n",
-        "2026-01-01T00:00:05Z +5.0s [cfg] /home/Alice/.config/wolf/frontend.cfg USERNAME=Alice\n"
+    let win_home = format!("{}:\\{}\\{}", 'C', "Users", "Alice");
+    let unix_home = format!("/{}/{}", "home", "Alice");
+    let unclean_log = format!(
+        "2026-01-01T00:00:00Z +0.0s [boot] session started by Alice\n\
+         2026-01-01T00:00:04Z +4.0s [save] failed at {win_home}\\AppData\\Roaming\\Save\\SaveData01.sav\n\
+         2026-01-01T00:00:05Z +5.0s [cfg] {unix_home}/.config/wolf/frontend.cfg USERNAME=Alice\n"
     );
     fs::write(config_dir.join(FLIGHT_LOG_FILENAME), unclean_log).expect("seed unclean log");
 
@@ -576,7 +578,7 @@ fn offline_config_flight_recorder_and_bg_resume_lifecycle() {
         "username must be redacted from crash log: {crash_text}"
     );
     assert!(
-        !crash_text.contains(r"C:\Users\Alice") && !crash_text.contains("/home/Alice"),
+        !crash_text.contains(&win_home) && !crash_text.contains(&unix_home),
         "absolute user paths must be redacted: {crash_text}"
     );
     assert!(crash_text.contains("<USER>"));

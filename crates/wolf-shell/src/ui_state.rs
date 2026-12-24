@@ -14,6 +14,13 @@ use crate::input::{EscapeContext, WheelContext};
 /// Filename of the background suspension recovery snapshot.
 pub const BG_RESUME_FILENAME: &str = "_bg_resume.sav";
 
+/// Compact in-game "返回标题" button rectangle in `1024x576` logical coordinates.
+///
+/// Positioned below the 38 px top HUD bar and immediately left of the `同居 X 天`
+/// day badge (`x=930..1000, y=44..110`) so it stays clear of the HUD bar, day badge,
+/// character portraits, left-side item/status drawers, and bottom save/data icons.
+pub const RETURN_TITLE_RECT: Rect = Rect::new(824.0, 44.0, 92.0, 26.0);
+
 /// Axis-aligned rectangle in `1024x576` logical coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -1129,5 +1136,24 @@ mod tests {
         assert_eq!(state.check_once(&dir), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn return_title_rect_is_within_safe_bounds_and_hit_tests_accurately() {
+        const {
+            assert!(RETURN_TITLE_RECT.x >= 0.0);
+            assert!(RETURN_TITLE_RECT.y >= 38.0);
+            assert!(RETURN_TITLE_RECT.x + RETURN_TITLE_RECT.w <= 930.0);
+            assert!(RETURN_TITLE_RECT.y + RETURN_TITLE_RECT.h <= 110.0);
+        }
+
+        let cx = RETURN_TITLE_RECT.x + RETURN_TITLE_RECT.w * 0.5;
+        let cy = RETURN_TITLE_RECT.y + RETURN_TITLE_RECT.h * 0.5;
+        assert!(RETURN_TITLE_RECT.contains(cx, cy));
+        assert!(RETURN_TITLE_RECT.contains(RETURN_TITLE_RECT.x, RETURN_TITLE_RECT.y));
+        assert!(!RETURN_TITLE_RECT.contains(RETURN_TITLE_RECT.x - 1.0, cy));
+        assert!(!RETURN_TITLE_RECT.contains(RETURN_TITLE_RECT.x + RETURN_TITLE_RECT.w, cy));
+        assert!(!RETURN_TITLE_RECT.contains(cx, RETURN_TITLE_RECT.y - 1.0));
+        assert!(!RETURN_TITLE_RECT.contains(cx, RETURN_TITLE_RECT.y + RETURN_TITLE_RECT.h));
     }
 }
