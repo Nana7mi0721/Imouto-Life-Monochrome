@@ -266,6 +266,8 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-24）
 
+* **2026-12-24 新增统一玩家操作指南与 Release Note 口径约束（仅文档，不改包内二进制）**：新增根目录 `PLAYER_GUIDE.md`（仿姊妹作 7 章节结构，内容全部按本仓库源码核实：真实快捷键、触控阈值/手势、手柄映射与未接线边界、标题存档页导入导出规则、各平台真实存档目录、NSIS 卸载保留 `Save` 机制、Godot 前端不挂载 Mod 目录的边界与 `wolf-cli --mod` 目录规则、黑匣子 `user://` 路径与切后台恢复逻辑）。`README.md` / `README_EN.md` 与 `CHANGELOG.md` 同步链接并注明手柄适配为**试验性功能**。GitHub Release Note 草稿在 `work/out/RELEASE_NOTE_v0.1.5.md`（不入发布资产目录），顶部含 `PLAYER_GUIDE.md` 链接、手柄明确标试验性、全文不含基准验证/计分字样。仍遵守「用户人工验收通过后再发版」闸门。
+
 * **2026-12-24 `v0.1.5` 版本号升至 `0.1.5` 且三端正式包已重打（待用户人工验收，未发版）**：
   `Cargo.toml`/`Cargo.lock`/`APP_VERSION_FALLBACK`/`export_presets.cfg`（`versionCode`/`build=105`）/
   两份 README 已同步到 `0.1.5`，`CHANGELOG.md` 已改为 `## [0.1.5] - 2026-12-24` 并补齐缺漏条目。

@@ -65,6 +65,8 @@ Powered by a **Rust bytecode VM core** combined with a **Godot 4 GDExtension hyb
 
 ### 1. Download Release Packages
 
+> **📖 Player Guide (Simplified Chinese)**: For three-platform installation, keyboard/mouse and touch controls, gamepad bindings (**gamepad support is currently experimental**), `.sav` / ZIP save import & export, background-resume protection, and troubleshooting, see **[PLAYER_GUIDE.md](PLAYER_GUIDE.md)**.
+
 Head to the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
 and choose the package for your platform. The current latest release is
 `v0.1.5`. All three platforms use custom Godot 4.7.2 export templates and the
@@ -234,6 +236,7 @@ See [docs/release/PACKAGING.md](docs/release/PACKAGING.md) for full delivery pip
 
 ## 📚 Documentation Index
 
+- **[PLAYER_GUIDE.md](PLAYER_GUIDE.md)**: Unified player guide in Simplified Chinese (installation, keyboard/mouse, touch, experimental gamepad controls, save transfer, troubleshooting).
 - **[docs/README.md](docs/README.md)**: Master documentation index.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: Developer contribution guidelines.
 - **[AGENTS.md](AGENTS.md)**: Automation and multi-agent development guidelines.

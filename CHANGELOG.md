@@ -161,6 +161,7 @@
   iOS build 统一按 `major*10000 + minor*100 + patch` 计算（`0.1.5` → `105`）。
   修复直接以 `--version 0.1.5` 打包 Godot Windows 时因静态预设版本与目标版本不一致
   而中止的问题，无需先手工提交预设版本号。
+- **玩家操作指南与手柄定位**：新增根目录 `PLAYER_GUIDE.md`（三端安装、键鼠/触控快捷键与手势、手柄键位、存档导入导出、Mod/TSV 边界与黑匣子诊断指南），`README.md` / `README_EN.md` 下载说明与文档索引同步链接；手柄适配对外统一标注为**试验性功能**。
 - **CI 工作流（`.github/workflows/ios-unsigned.yml`）**：`workflow_dispatch`
   新增 `version` / `request_id` 输入与 `run-name` 标识，安装 Python 3.11 并校验
   版本，打包命令显式透传 `--version`。

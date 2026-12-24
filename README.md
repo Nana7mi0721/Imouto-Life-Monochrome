@@ -59,6 +59,8 @@
 
 ### 1. 获取发行包
 
+> **📖 玩家操作指南**：三端安装、键鼠/触控快捷键与手势、手柄键位（**手柄适配当前为试验性功能**）、原版 `.sav` 与 ZIP 跨端导入导出、切后台恢复与常见问题排查，请查阅 **[PLAYER_GUIDE.md](PLAYER_GUIDE.md)**。
+
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases)
 按平台下载发行包。当前最新正式版为 `v0.1.5`，Windows、Android 与 iOS
 三端均使用定制 Godot 4.7.2 导出模板与同一份 `standard-lossless`
@@ -222,6 +224,7 @@ graph TD
 
 ## 📚 文档与导航中心
 
+- **[PLAYER_GUIDE.md](PLAYER_GUIDE.md)**：三端统一玩家操作指南（安装、键鼠/触控/手柄键位、存档导入导出与故障排查；手柄适配为试验性功能）。
 - **[docs/README.md](docs/README.md)**：全量文档地图（现行事实、审计记录与历史归档）。
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**：开发者贡献指引与代码协作准则。
 - **[AGENTS.md](AGENTS.md)**：自动化开发与多代理协同契约。

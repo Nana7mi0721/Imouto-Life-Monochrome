@@ -4031,3 +4031,9 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     - `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa`：111,626,004 B，sha256 `8e43a05885a9562d72e5662991d478fb6cc369299ffccb0642cea314ddba4f9c`
     - 已把这 4 项字节数与完整 SHA-256 回填 `CHANGELOG.md` 顶部 `### 发布（Release）`。上述重打（release-dist）构建文件在 `dist` 原位，后续文档提交不再改动任何包内代码/资源。
   - **发布闸门**：用户明确指示「我人工验收通过后发版」。**未创建 `v0.1.5` tag、未创建或编辑 GitHub Release、未上传任何发布资产、未触发额外 Actions 任务**（除上述由打包脚本触发的 run #22）。用户验收通过并明确授权后再创建注解标签与 Release 并仅上传暂存目录的 5 个文件。
+
+
+* **2026-12-24 编写 `PLAYER_GUIDE.md` 与调整 Release Note 口径（纯文档，不影响已重打包哈希）**：
+  - 参照姊妹仓库 `Living-With-SIster-Monochrome-Fantasy` 的 `PLAYER_GUIDE.md` 7 章节结构与表格风格，新增根目录 `PLAYER_GUIDE.md`（本仓库 README 的文档索引与两份 README 下载段落均链接它）。内容逐条对照源码核实，未引入 LWSMF 独有功能（未写自动播放胶囊、局域网扫码传档、HBOX 互导、游戏内 Mod 管理器等）。
+  - 源码事实核验要点：快捷键 `F2`（仅自由行动画面可开的「显示与辅助设置」5 行：护眼色调/画面缩放/每日自动存档槽 0–20 默认槽位 1/记住窗口位置或触控工具栏/静止降帧）、`F4`/`F11`/`F5`/`F8`（显示信息栏时 `W` 同切档位）、`L` 与对话中滚轮上滚 Backlog、`H` 或鼠标中键隐藏 UI；手柄实际映射（十字键 `172/180/175/177`、`A` 确认/光标点击、`B` 取消、`RB` 光标点击、`LT` 光标右键、`RT` 快进、`LB`/`Back` Backlog、`Y` 隐藏 UI；左摇杆与 `Start` 未在前端映射，无 A/B 互换开关，如实列为试验性边界）；触控手势（轻点左键、双指轻点右键、0.38s 长按快进、左缘 y<210 / y≥210 两段右滑开状态/物品侧栏、左滑收起、工具栏 QuickDock 五按钮 `历史/自动/快进/隐藏/显示`、15s 孤儿触点清理）；存档目录（Windows `<Data>/Save` 且 NSIS 升级备份恢复 `System.sav`、卸载 Rename 移出 `Save` 再恢复故卸载保留存档；Android `user://Save` 私有目录；iOS `Documents/Save` 系统「文件」App 可见）；标题存档页才有「导入 / 导出」按钮（`.zip` 覆盖含移除压缩包中缺失槽位并先备份同级 `Save-backup-*`；单 `.sav` 可选系统或槽 1–4；导入成功弹窗建议点「重启游戏」）；Mod/TSV 仅在 `wolf-cli --mod` / `--translation` 挂载（Godot 前端 `open_impl` 固定 `Vec::new()` 覆盖层），`mod.ini` 依赖只校验不重排且无循环检测（已按实际代码写明）。
+  - Release Note 定稿草稿写入 `work/out/RELEASE_NOTE_v0.1.5.md`（脚本断言确认：不含任何「基准 / 计分 / ImoutoBench / 分数」字样，含 `PLAYER_GUIDE.md` 链接与手柄试验性声明）。`work/out/release-upload-v0.1.5/` 保持原 5 个发布文件不变（4 包 SHA-256 与 `SHA256SUMS.txt` 未变），仍未创建 tag / Release、未上传任何资产。
