@@ -34,7 +34,7 @@
    | 内存项 | 现状与约束 | RFC v2 改造要求 |
    | --- | --- | --- |
    | `wolf-game::Assets` 图像缓存 | 桌面 **64 MiB** 下限 / Android **128 MiB**；`M10_PERF_0.1.5.md` §3 已实测桌面降到 24 MiB 会使 S3b 从 60 FPS 暴跌至 `3.45–3.47 FPS` | 换壳**不可削减**，维持平台默认值与 `--asset-cache-mb` 覆盖 |
-   | `PagedAtlas` 图集缓冲 | 每页 `1024×1024` RGBA8 = **4 MiB**（桌面预算 24 页，按需分配） | 封页/超大页上传 GPU 后调用 `ack_page_uploaded()` 释放 CPU 侧缓冲；`scene_epoch` 推进时回收非固定页 |
+   | `PagedAtlas` 图集缓冲 | 每页 `1024×1024` RGBA8 = **4 MiB**（桌面预算 24 页，按需分配） | 封页/超大页上传 GPU 后调用 `ack_page_uploaded()` 释放 CPU 侧缓冲；`scene_epoch` 推进时回收非固定页；极端 `DeviceLost` / 设备重建时调用 `PagedAtlas::clear_preserving_revision()` 清空页表，下一帧按需从 `Assets` 重新编排上传防黑块 |
    | `wolf-audio` 音频缓冲 | **现行整轨解码 `Vec<f32>` PCM 常驻**：`work/Data/BGM/` 单曲达 `Nine_Jack.mp3`（8.67 MB）、`Luculia.ogg`（7.37 MB）、`none.mp3`（6.96 MB）、`Gentle_Lounge_2.ogg`（6.13 MB）、`karuizawa-birds-1.mp3`（4.32 MB）；一首展开占 **85–120 MB**，BGM+BGS 同播达 **120–180 MB**（反高于 Godot 流式播放） | **M0 必做**：BGM / BGS 改为后台流式解码环形缓冲（单轨 **< 2 MB**）；仅短音效 SE 保留有界 PCM LRU（上限 **64 条 / 24 MiB**） |
    | 字体文件常驻 | Windows `msyhbd.ttc` = **16.88 MB**，Android 懒回退 `NotoSansCJK*.ttc` = **18–35 MB**；现行 `text.rs` 使用 `load_font_data(ttf.to_vec())` 整份堆拷贝 | 桌面与 Android 懒回退系统大字体改为**文件映射（mmap）**，禁止整份 `Vec<u8>` 堆拷贝 |
    | `wgpu` 驱动与帧缓冲底噪 | Swapchain + `1024×576` 逻辑帧 + 冻屏纹理 + `glyphon` 图集（约 **25–50 MB**） | 保持无多余离屏副本与单一 `wgpu` 实例 |
@@ -104,6 +104,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | `gilrs` | 手柄事件与轴键输入 | 桌面 | 需核查特征裁剪与离线缓存 |
 | `rfd` | 系统原生文件选择/保存对话框 | 桌面 | 替代 Godot `FileDialog` |
+| `memmap2` | 大字体零拷贝文件映射（`msyhbd.ttc` / Android 系统 CJK TTC） | 全端 | `Cargo.lock` 中 `fontdb 0.23` 已间接引入；在 `wolf-shell` 中封装 `Arc<MmapFont(memmap2::Mmap)>`，经 `fontdb::Source::Binary(Arc<dyn AsRef<[u8]> + Send + Sync>)` 传给 `wolf-render`，将 `unsafe` 隔离在 `wolf-shell` 极薄包装层内，不破坏 `wolf-render` 的 `#![forbid(unsafe_code)]` |
 | `zip` | 存档 ZIP 整包导入导出 | 全端 | 关闭不需要的压缩后端以控体积 |
 | `android-activity` / `jni` / `ndk` | `GameActivity`、`AAssetManager`、SAF/Insets/AudioFocus 桥接 | Android | `Cargo.lock` 中 `winit`/`cpal` 已含相关底层版本，须严格对齐 |
 | `oboe`（待决策） | 兼容 Android API 24–25 音频输出 | Android（可选） | 若采用，会引入 C++ 构建与 `libc++_shared.so`；见 §4.4 |
@@ -138,22 +139,23 @@ flowchart TB
      2. **护眼 / 夜间滤镜 Pass**：独立全屏 quad，使用 `wgpu::BlendState` 乘法混合（`Src * Dst`，暖纸 `(0.96, 0.92, 0.84)` / 暗夜 `(0.78, 0.76, 0.72)`），等价于 Godot `BLEND_MODE_MUL`，零屏幕回拷；
      3. **Blit Pass**：按整数或等比缩放输出至 swapchain；
      4. **外壳浮层 UI Pass（物理原生分辨率 / HiDPI）**：在 Blit 之后直接按 swapchain 原生分辨率栅格化 6 个外壳浮层与 UI 文字，对齐 Godot `canvas_items` + `allow_hidpi=true` 的清晰度。游戏内 WOLF 文本默认仍绘于 `1024×576` 以对齐 `m14_visual_regression` 像素门禁，并保留原生 DPI 对话文字扩展位。
-4. **`Device` 与 `Surface` 生命周期解耦**：
+4. **`Device` 与 `Surface` 生命周期解耦及极端 `DeviceLost` 兜底**：
    - 现行 `Renderer` 既不保存 `wgpu::Instance` 也不保存 `wgpu::Adapter`，无法支持 Android 切后台仅重建 `Surface`。须持久化持有 `Instance` / `Adapter`，并拆分 `detach_surface()` / `attach_surface(window)`，使 Android `Suspended` / `Resumed` 保留 `Device`、管线与已上传图集纹理，只重建 `Surface` 并补交一帧重绘。
+   - **极端 `DeviceLost` / 设备重置兜底**：常规切后台仅重建 `Surface` 时 GPU 纹理保留；若低端机驱动触发 `DeviceLost` / 完整设备重建导致已通过 `ack_page_uploaded()` 释放 CPU 缓冲的纹理失效，在设备重建回调中调用 `PagedAtlas::clear_preserving_revision()` 清空全量图集页表（含固定页）并递增 revision，下一帧按需从 `Assets` 重新编排上传，避免黑块。
 5. **2D SDF 矢量与 Scissor 原语**：
    - 新增圆角矩形、描边与圆形涟漪的轻量 2D SDF 着色器管线及整数 `set_scissor_rect` 裁剪支持，用于 `QuickSettingsPanel`、`BacklogOverlay`（滚动裁剪）、`QuickDock`、`TouchFeedback`、`GamepadCursorOverlay`、模态框与 AP 体力槽。
 
 ### 4.3 文字排版与字体加载（`glyphon 0.12.0` / `cosmic-text 0.19`）
 
 - **选型与边界**：直接复用 `wolf-render::text`（`glyphon 0.12.0`、`cosmic-text 0.19`、`swash`、`fontdb 0.23.0`）。继续保留 `wolf-game::FontMetrics`（`ttf-parser` 提取紧凑字宽表并即刻丢弃原字体字节），不让 `wolf-game` 依赖 `fontdb` / `cosmic-text`；由 `wolf-shell` 保证渲染器与测宽器加载同一主字体并在懒回退后同步刷新。
-- **桌面端**：优先 `Microsoft YaHei UI Bold`（`msyhbd.ttc`，16.88 MB），改用**文件映射（mmap）**读取，避免 `load_font_data(ttf.to_vec())` 造成 17 MB 堆拷贝；不挂全局符号回退链，避免整体行高/基线漂移（`GODOT_MIGRATION.md` 已验证全局挂 `seguisym.ttf` 会令 MAE 从 0.368 恶化至 3.11）。
+- **桌面端**：优先 `Microsoft YaHei UI Bold`（`msyhbd.ttc`，16.88 MB），改用**文件映射（mmap）**读取，避免 `load_font_data(ttf.to_vec())` 造成 17 MB 堆拷贝；落地方式为利用 `fontdb 0.23` 原生 `Source::Binary(Arc<dyn AsRef<[u8]> + Send + Sync>)`，由 `wolf-shell` 侧封装 `Arc<MmapFont(memmap2::Mmap)>` 传入 `wolf-render`，既零堆拷贝又把 `unsafe` 严格隔离在 `wolf-shell` 内。不挂全局符号回退链，避免整体行高/基线漂移（`GODOT_MIGRATION.md` 已验证全局挂 `seguisym.ttf` 会令 MAE 从 0.368 恶化至 3.11）。
 - **Android 端**：
   - 启动期**仅加载随包 772 KB `Lolita.ttf`**，绝不预加载 18–35 MB 系统 `NotoSansCJK*.ttc`。
   - **明确合成粗体缺口与三选一方案**：`v0.1.5` 依赖 Godot/FreeType 的 `variation_embolden = 0.22` 生成零拷贝粗体，而 `cosmic-text 0.19` / `swash` 无等价参数——单一常规字重 `Lolita.ttf` 传 `Weight(700)` 会静默画成常规体，且偏移重影会与 WOLF `\E` 黑边描边冲突。M3 前须在以下三案中定型：
     - 方案 A：在 `swash` 字形位图掩码阶段对 bold 项做 1 px 轻量水平膨胀；
     - 方案 B：Android 端统一接受单字重常规显示；
     - 方案 C：单独随包裁剪轻量粗体子集（控制体积增量）。
-  - **懒回退内存红线**：仅当 `missing_glyphs()` 检出子集缺字时按需加载 `/system/fonts/NotoSansCJK*.ttc`，且**必须走 mmap**（封装在 `wolf-shell` 或受控适配边界内，保持 `wolf-render` `#![forbid(unsafe_code)]`），避免触发瞬间常驻 18–35 MB 堆内存。
+  - **懒回退内存红线**：仅当 `missing_glyphs()` 检出子集缺字时按需加载 `/system/fonts/NotoSansCJK*.ttc`，且**必须走 mmap**——同样经 `wolf-shell` 侧 `Arc<MmapFont(memmap2::Mmap)>` + `fontdb::Source::Binary(Arc<dyn AsRef<[u8]> + Send + Sync>)` 传入 `wolf-render`（保持 `wolf-render` `#![forbid(unsafe_code)]`），避免触发瞬间常驻 18–35 MB 堆内存。
 
 ### 4.4 音频管线（`crates/wolf-audio`，`symphonia 0.6.1` + `cpal 0.18.2`）
 
@@ -244,7 +246,7 @@ flowchart TB
 
 | 风险 | 影响 | 缓解策略 |
 | --- | --- | --- |
-| Android 切后台 / 锁屏后 `wgpu::Surface` 失效黑屏 | 玩家切应用返回后画面卡死 | 在 `Renderer` 持久化 `Instance`/`Adapter`，在 `Resumed`/`Suspended` 保留 `Device` 与图集纹理仅重建 `Surface`，重建后强制全量重绘 |
+| Android 切后台 / 锁屏后 `wgpu::Surface` 失效黑屏 | 玩家切应用返回后画面卡死 | 在 `Renderer` 持久化 `Instance`/`Adapter`，在 `Resumed`/`Suspended` 保留 `Device` 与图集纹理仅重建 `Surface`，重建后强制全量重绘；若极端低端机触发 `DeviceLost` / 驱动重置，则在重建 `Device` 回调中调用 `PagedAtlas::clear_preserving_revision()` 清空全量页表，由下一帧按需从 `Assets` 重新上传防黑块 |
 | BGM / BGS 整轨 PCM 常驻导致内存反弹 | 常驻 RSS 反超 Godot 壳（单曲 85–120 MB） | M0 强制改后台流式解码环形缓冲（单轨 < 2 MB），SE 仅允许 64 条 / 24 MiB LRU |
 | Android API 24 基线与 `cpal 0.18.2` AAudio 冲突 | Android 7.x 机型无法启动或无声 | M3 前明确拍板：引入 `oboe`（附 C++ 构建与 `libc++_shared.so`）或将 `v0.2.0` `minSdk` 提至 26/28 |
 | Android 懒加载系统 CJK TTC 堆拷贝与粗体缺失 | 遇生僻字瞬增 18–35 MB 内存；UI 粗体失效 | 系统回退 TTC 强制 mmap（守住 `wolf-render` `#![forbid(unsafe_code)]`）；M3 前定型粗体方案（位图膨胀 / 单字重 / 粗体子集） |
