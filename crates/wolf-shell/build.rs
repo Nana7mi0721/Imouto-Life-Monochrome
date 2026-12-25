@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../tools/package/icon_windows.ico");
     println!("cargo:rerun-if-env-changed=RC_EXE");
     println!("cargo:rerun-if-env-changed=WOLF_REQUIRE_WIN32_RES");
+    println!("cargo:rerun-if-env-changed=IMOUTO_PE_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -58,7 +59,18 @@ fn main() {
     };
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
-    let manifest_xml = render_windows_manifest(&pkg_version);
+    let imouto_pe_version = env::var("IMOUTO_PE_VERSION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    // Numeric core (e.g. "0.2.0" from "0.2.0-dev") keeps FILEVERSION, FileVersion strings and
+    // manifest assembly version identical to the package version's numeric prefix.
+    let pe_version_owned = match imouto_pe_version.as_deref() {
+        Some(v) => pe_numeric_core(v).unwrap_or_else(|| v.to_owned()),
+        None => pkg_version,
+    };
+    let pkg_version = pe_version_owned.as_str();
+    let manifest_xml = render_windows_manifest(pkg_version);
     let manifest_path = out_dir.join("wolf_shell.manifest");
     if let Err(err) = fs::write(&manifest_path, manifest_xml.as_bytes()) {
         let msg = format!("wolf-shell: failed to write Windows manifest: {err}");
@@ -72,7 +84,7 @@ fn main() {
     let rc_content = render_rc_script(
         has_icon.then_some(icon_path.as_path()),
         &manifest_path,
-        &pkg_version,
+        pkg_version,
     );
     let rc_path = out_dir.join("wolf_shell.rc");
     if let Err(err) = write_utf8_with_bom(&rc_path, &rc_content) {
@@ -237,6 +249,20 @@ fn parse_semver_quad(version: &str) -> (u16, u16, u16, u16) {
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
     (major, minor, patch, 0)
+}
+
+fn pe_numeric_core(raw: &str) -> Option<String> {
+    let core = raw.trim().split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(parts.join("."))
+    } else {
+        None
+    }
 }
 
 /// Lexically resolves `.` and `..` without introducing Windows `\\?\` verbatim prefixes

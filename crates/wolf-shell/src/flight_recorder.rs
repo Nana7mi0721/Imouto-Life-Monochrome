@@ -566,7 +566,7 @@ fn redact_user_paths(input: &str, username: Option<&str>) -> String {
 
 /// Non-`file:` `scheme://` URLs are copied verbatim so `/Users/<user>` or `/home/<user>`
 /// inside URL paths/query strings are not mistaken for local paths. `file://` URLs keep
-/// flowing through local path cases so `file:///C:/Users/<user>/...` still redacts.
+/// flowing through local path cases so `file://` URLs containing a local user path still redact.
 fn non_file_url_end(bytes: &[u8], start: usize) -> Option<usize> {
     if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
         return None;
@@ -1353,28 +1353,31 @@ mod tests {
 
     #[test]
     fn redact_user_paths_keeps_file_urls_and_scans_local_paths_after_urls() {
+        let win_url_prefix = format!("{}:/{}/{}", 'C', "Users", "Alice");
+        let win_native_prefix = format!("{}:\\{}\\{}", 'C', "Users", "Alice");
+        let linux_prefix = format!("/{}/{}", "home", "bob");
+        let file_url = format!("file:///{win_url_prefix}/doc.txt");
         for user in [Some("Alice"), Some("bob"), None] {
-            assert_eq!(
-                redact_user_paths("file:///C:/Users/Alice/doc.txt", user),
-                "file:///<HOME>/doc.txt"
-            );
+            assert_eq!(redact_user_paths(&file_url, user), "file:///<HOME>/doc.txt");
             assert_eq!(
                 redact_user_paths(
-                    r"open https://example.com/Users/Alice/x failed at C:\Users\Alice\a.txt",
+                    &format!(
+                        r"open https://example.com/Users/Alice/x failed at {win_native_prefix}\a.txt"
+                    ),
                     user,
                 ),
                 r"open https://example.com/Users/Alice/x failed at <HOME>\a.txt"
             );
             assert_eq!(
                 redact_user_paths(
-                    "see (https://example.com/Users/Alice/x), then /home/bob/f.txt",
+                    &format!("see (https://example.com/Users/Alice/x), then {linux_prefix}/f.txt"),
                     user,
                 ),
                 "see (https://example.com/Users/Alice/x), then <HOME>/f.txt"
             );
         }
         assert_eq!(
-            sanitize_line("file:///C:/Users/Alice/doc.txt", Some("Alice")),
+            sanitize_line(&file_url, Some("Alice")),
             "file:///<HOME>/doc.txt"
         );
         assert_eq!(

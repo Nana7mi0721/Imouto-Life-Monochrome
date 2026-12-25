@@ -62,7 +62,9 @@ usage() {
     cat <<'USAGE'
 Usage: tools/package-shell.sh [options]
 
-  --version <ver>       Package version (default: [workspace.package] in Cargo.toml)
+  --version <ver>       Package version (default: [workspace.package] in Cargo.toml);
+                        when building (not --skip-build/--exe), also sets IMOUTO_PE_VERSION
+                        so PE FileVersion/ProductVersion match the numeric prefix
   --data-root <dir>     Game data root directory (default: work/Data)
   --out-dir <dir>       Output directory (default: work/out/dist/shell/<version>)
   --system-save <file>  Clean System.sav template (default: work/out/retail_saves/System.sav,
@@ -541,7 +543,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ -n "$SHELL_BIN_OPT" ]; then
         echo "    would reuse: $SHELL_BIN (--exe)"
     elif [ "$SKIP_BUILD" -eq 0 ]; then
-        echo "    would run: cargo ${CARGO_BUILD_ARGS[*]}"
+        echo "    would run: IMOUTO_PE_VERSION=$VERSION cargo ${CARGO_BUILD_ARGS[*]}"
     else
         echo "    would reuse: $SHELL_BIN (--skip-build)"
     fi
@@ -631,7 +633,7 @@ elif [ "$SKIP_BUILD" -eq 0 ]; then
     echo "==> Step 1/$TOTAL_STEPS: cargo ${CARGO_BUILD_ARGS[*]}"
     # shellcheck source=/dev/null
     source "$REPO/tools/env.sh" >/dev/null 2>&1
-    cargo "${CARGO_BUILD_ARGS[@]}"
+    IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"
 else
     echo "==> Step 1/$TOTAL_STEPS: skipping build (--skip-build)"
 fi
