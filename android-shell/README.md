@@ -9,8 +9,8 @@ Minimal Gradle + Kotlin `GameActivity` wrapper that hosts `crates/wolf-shell` (`
   rustup target add aarch64-linux-android
   cargo install cargo-ndk
   ```
-- **Android SDK** (API 35 platform & build-tools) and **Android NDK** (r27+ recommended, matching `ANDROID_NDK_HOME`).
-- **JDK 17+** and **Gradle 8.9+** (or Gradle Wrapper once generated locally).
+- **Android SDK** (API 35/36 platform & build-tools) and **Android NDK** (r27+ recommended, matching `ANDROID_NDK_HOME`).
+- **JDK 17 or JDK 21** (Gradle 8.11.1 Wrapper is checked into `android-shell/gradlew` / `gradlew.bat` with SHA-256 verification; avoid JDK 25+ for Gradle 8.x).
 
 ## Decision Gate: `minSdk = 26` (AAudio) vs `oboe` (API 24–25)
 
@@ -63,9 +63,13 @@ This keeps `assets/media.pak` stored uncompressed inside the APK so Rust can ope
      build --release -p wolf-shell --lib
    ```
 2. Stage game assets into `android-shell/app/src/main/assets/` (`media.pak`, `BasicData/`, `MapData/`, `Lolita.ttf`, retail `Save/System.sav`).
-3. Assemble the APK from `android-shell/`:
+3. Assemble the APK from `android-shell/` (using the bundled Gradle 8.11.1 Wrapper):
    ```bash
-   gradle assembleDebug
+   ./gradlew :app:assembleDebug --no-daemon
    # or, with release signing environment variables set:
-   gradle assembleRelease
+   ./gradlew :app:assembleRelease --no-daemon
+   ```
+   Or invoke the end-to-end staging & packaging wrapper from the repository root:
+   ```bash
+   bash tools/package-shell-android.sh --debug
    ```

@@ -4146,3 +4146,14 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     - `tools/bench-shell.py` 5 场景实跑：`title_120f` 启动 **42.4 ms** / 均帧 **30 µs** / P99 **636 µs** / 1% Low **60.00 FPS** / 0 尖刺；`day1_900f` 启动 **45.0 ms** / 均帧 **68 µs** / P99 **557 µs** / 1% Low **60.00 FPS** / 8 图集页。
     - 全量门禁：`cargo fmt --all -- --check`、桌面（含 `windows-subsystem`）与 Android `clippy -D warnings`、隔离离线 `cargo test -q --workspace`（`wolf-shell` 149 单元 + 13 集成 = 162 项、`wolf-audio` 82 项）、实数据 `headless_smoke` (3/3) + `m2a_parity` (4/4)、`wolf-cli verify`（PASS 64 / 1 SKIP）、`smoke-godot.sh`（27 套）、`tools` 56/56、`tools/package` 89/89、`release_audit --repo-scan`（`leaks=0`）全绿；`work/Data/Save/` 保持仅零售 `System.sav`（`aaf62fc5…`）。
   - **空间清理**：清理 `target/debug/incremental`、`target/release`、`target/release-dist`、`target/aarch64-linux-android` 与 `android-shell/app/src/main/jniLibs/` 后 `du -sh .` = **2.9G**。
+
+
+* **2026-12-25 `android-shell/` 补齐官方 Gradle 8.11.1 Wrapper + 纯 Rust 引擎壳 5 路分片独立审查**：
+  - **Gradle Wrapper**：下载校验 `gradle-8.11.1-bin.zip`（SHA-256 `f397b287…`），在 `android-shell/` 生成标准 `gradlew`（LF `+x`）、`gradlew.bat`（CRLF）、`gradle/wrapper/gradle-wrapper.jar` 与含 `distributionSha256Sum` 的 `gradle-wrapper.properties`，并更新 `android-shell/README.md`。JDK `21.0.12.1` 下验证 `./gradlew --version`、`./gradlew :app:tasks --group=build --no-daemon`（8 s `BUILD SUCCESSFUL`）、`bash tools/package-shell-android.sh --dry-run --debug` 自动识别 `android-shell/gradlew`、`test_package_shell_android.py` 11/11 与 `release_audit --repo-scan`（`leaks=0`）。清理临时 `work/out/gradle-bootstrap/`。
+  - **5 路分片独立审查（只读，报告写本地 `docs/reviews/shell-audit-{S1..S5,SUMMARY}.md`，不入库）**：
+    - `S1`（会话循环/游戏本体通信）：2 P0 / 8 P1 / 5 P2（热重载跳过 `boot`/`prime_engine`、触屏 `release_guard` 永久锁死、`install_local_clock` 缺失、`_bg_resume` 未清、阻塞浮层未停帧等）；
+    - `S2`（渲染/图集/字体/GPU 生命周期）：3 P0 / 7 P1 / 4 P2（`DeviceLost` 未重建 `Device`、`request_device` 硬要桌面 `Limits::default()` 阻断 GLES 3.0、Pass 4 scissor 尺寸错配、`ColorMode::Accurate` 双重变暗、GPU 图集槽未释放等；并附 Android `Lolita.ttf` 粗体三方案对比）；
+    - `S3`（音频/MediaPack 线程/AudioFocus）：1 P0 / 6 P1 / 4 P2（APK 零拷贝双 FD `f_pos` 偏移竞态、AudioFocus 状态机冲突、热重载丢停音指令、`poll_recovery` 单次失败永久静音等）；
+    - `S4`（输入/触控/手柄/UI/传档安全）：0 P0 / 5 P1 / 6 P2（快进键码 `117=KeyW` 且 `wolf-game` 不读 `raw_keys`、标题 `in_submenu()` 恒真致返回退出/`Esc` 失效、Win32 对话框 `hwnd_owner=0`/CWD 漂移、ZIP 导入无回滚、左缘滑出未加安全区偏移）；
+    - `S5`（Android JNI/Staging/打包）：2 P0 / 6 P1 / 4 P2（交叉印证双 FD `f_pos` 竞态与 AudioFocus/Staging 后台外放、SAF 阻塞 UI 线程、JNI 异常清理、Staging `.tmp` 清理、`--stage-out` 护栏、`compileSdk 35` vs 本机 `android-36`、NSIS 模板残留）。
+    - 去重合计 **7 P0 / 30 P1 / 23 P2**，已按 3 个修复波次归档于 `docs/reviews/shell-audit-SUMMARY.md`，待用户确认后并行推进修复。
