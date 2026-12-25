@@ -1,11 +1,11 @@
 # RFC：纯 Rust 引擎壳架构设计（`crates/wolf-shell`）
 
 - **存放路径**：`docs/frontend/rust_shell_rfc.md`
-- **状态**：实施中（M0 底座、M1 Windows 闭环、M2a/M2b 桌面全量能力与 M3 Android 运行时 + `libwolf_shell.so` 链接验证已落地，零新增 `Cargo.lock` 外依赖；`wolf-gdext` 与 `godot/` 零回归并行共存）
+- **状态**：实施中（M0 底座、M1 Windows 闭环、M2a/M2b 桌面全量能力 + `windows-subsystem`、M3 Android 全量运行时与 `package-shell-android.sh` 打包脚本已落地，零新增 `Cargo.lock` 外依赖；`wolf-gdext` 与 `godot/` 零回归并行共存；下一步为 Gradle 真机 APK 打包与实机对照）
 - **基线版本**：`v0.1.5` 正式发版线 `3c9af31`（Godot 4.7.2 + GDExtension 三端壳出货线）
 - **阶段实测（2026-12-25）**：
-  - **Windows 单可执行文件（`release-dist`）**：`wolf-shell.exe` = **9,828,352 B（9.37 MiB / 9.83 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 **~78.5%**）；无头 `work/Data` 实跑标题 120 帧均值 **42 µs**（`sprites=4`）、`--auto-new-game` 900 帧进入 Day 1 实景房间均值 **63 µs**（最大 5.45 ms、0 次 >16 ms `perf-spike`、`sprites=7 texts=14 atlas_pages=8`）。
-  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,382,768 B（8.95 MiB / 9.38 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.8%**），`llvm-nm -D` 核验 `android_main` 与 4 个 `MainActivity` JNI 回调全部导出。
+  - **Windows 单可执行文件（`release-dist --features windows-subsystem`）**：`wolf-shell.exe` = **10,007,040 B（9.54 MiB / 10.01 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 **~77.2%**；双击无控制台窗口、CLI 参数自动 `AttachConsole` 回挂父控制台）；无头 `work/Data` 实跑标题 120 帧均值 **42 µs**（`sprites=4`）、`--auto-new-game` 900 帧进入 Day 1 实景房间均值 **63 µs**（最大 5.45 ms、0 次 >16 ms `perf-spike`、`sprites=7 texts=14 atlas_pages=8`）。
+  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,482,992 B（9.04 MiB / 9.48 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.6%**），`llvm-nm -D` 核验 `android_main` 与 4 个 `MainActivity` JNI 回调全部导出；已打通双零拷贝 APK `media.pak`（视觉 + 音频）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 进度画面与 `tools/package-shell-android.sh`。
 - **关联文档**：[`GODOT_MIGRATION.md`](GODOT_MIGRATION.md)、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
 
 ## 1. 背景与动机

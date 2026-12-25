@@ -13,7 +13,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window, WindowId};
 use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
@@ -82,7 +82,7 @@ pub fn run_android(
     android_app: android_activity::AndroidApp,
     opts: LaunchOptions,
 ) -> Result<(), String> {
-    run_android_with_media(android_app, opts, None)
+    run_android_with_media_and_audio(android_app, opts, None, None)
 }
 
 /// Runs the interactive `winit` event loop driven by Android `GameActivity`
@@ -93,19 +93,231 @@ pub fn run_android_with_media(
     opts: LaunchOptions,
     media_pack: Option<wolf_format::media_pack::MediaPack>,
 ) -> Result<(), String> {
+    run_android_with_media_and_audio(android_app, opts, media_pack, None)
+}
+
+/// Runs the interactive `winit` event loop driven by Android `GameActivity`
+/// with optional zero-copy visual [`wolf_format::media_pack::MediaPack`] and
+/// audio [`wolf_format::media_pack::PackSource`].
+#[cfg(target_os = "android")]
+pub fn run_android_with_media_and_audio(
+    android_app: android_activity::AndroidApp,
+    opts: LaunchOptions,
+    media_pack: Option<wolf_format::media_pack::MediaPack>,
+    audio_pack_source: Option<(String, Box<dyn wolf_format::media_pack::PackSource + Send>)>,
+) -> Result<(), String> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    let session = ShellSession::open_with_media_pack(&opts, false, media_pack)?;
+    let session =
+        ShellSession::open_with_media_and_audio_pack(&opts, false, media_pack, audio_pack_source)?;
     let event_loop = EventLoop::builder()
-        .with_android_app(android_app)
+        .with_android_app(android_app.clone())
         .build()
         .map_err(|err| format!("cannot create android winit event loop: {err}"))?;
-    let mut app = DesktopApp::new(session);
+    let mut app = DesktopApp::new(session).with_android_app(android_app);
     event_loop
         .run_app(&mut app)
         .map_err(|err| format!("android event loop failed: {err}"))?;
     app.session.shutdown_clean();
     Ok(())
+}
+
+/// Runs the Android `winit` event loop with a non-blocking first-launch staging
+/// progress overlay, transitioning seamlessly into the live game on the same
+/// window and renderer once `worker` finishes.
+#[cfg(target_os = "android")]
+pub fn run_android_with_staging(
+    android_app: android_activity::AndroidApp,
+    opts: LaunchOptions,
+    worker: crate::android_staging::StagingWorker,
+) -> Result<(), String> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    let event_loop = EventLoop::builder()
+        .with_android_app(android_app.clone())
+        .build()
+        .map_err(|err| format!("cannot create android winit event loop: {err}"))?;
+    let mut host = AndroidHost::Staging(Box::new(AndroidStagingState {
+        android_app,
+        opts,
+        worker,
+        window: None,
+        renderer: None,
+        next_poll: Instant::now(),
+        staging_font_loaded: false,
+        startup_error: None,
+    }));
+    event_loop
+        .run_app(&mut host)
+        .map_err(|err| format!("android staging event loop failed: {err}"))?;
+    if let AndroidHost::Running(mut app) = host {
+        app.session.shutdown_clean();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+struct AndroidStagingState {
+    android_app: android_activity::AndroidApp,
+    opts: LaunchOptions,
+    worker: crate::android_staging::StagingWorker,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    next_poll: Instant,
+    staging_font_loaded: bool,
+    startup_error: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+enum AndroidHost {
+    Staging(Box<AndroidStagingState>),
+    Running(Box<DesktopApp>),
+}
+
+#[cfg(target_os = "android")]
+impl ApplicationHandler for AndroidHost {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            Self::Running(app) => app.resumed(event_loop),
+            Self::Staging(state) => {
+                let attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
+                let win = match event_loop.create_window(attributes) {
+                    Ok(win) => Arc::new(win),
+                    Err(err) => {
+                        eprintln!("[wolf-shell] could not create staging window: {err}");
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                if let Some(r) = state.renderer.as_mut() {
+                    if let Err(err) = r.attach_surface(Arc::clone(&win)) {
+                        eprintln!("[wolf-shell] staging surface reattach failed: {err}");
+                        event_loop.exit();
+                        return;
+                    }
+                    r.resize(win.inner_size());
+                } else {
+                    let mut r = match Renderer::new(Arc::clone(&win)) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            eprintln!("[wolf-shell] staging renderer init failed: {err}");
+                            event_loop.exit();
+                            return;
+                        }
+                    };
+                    if !state.staging_font_loaded {
+                        if let Some(src) = crate::font_loader::discover_android_cjk_fallback()
+                            .and_then(|path| crate::font_loader::load_font_source(&path).ok())
+                        {
+                            let _ = r.set_font_source(src);
+                        }
+                        state.staging_font_loaded = true;
+                    }
+                    state.renderer = Some(r);
+                }
+                state.window = Some(win);
+                state.next_poll = Instant::now();
+            }
+        }
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            Self::Running(app) => app.suspended(event_loop),
+            Self::Staging(state) => {
+                if let Some(r) = state.renderer.as_mut() {
+                    r.detach_surface();
+                }
+                state.window = None;
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match self {
+            Self::Running(app) => app.window_event(event_loop, id, event),
+            Self::Staging(state) => match event {
+                WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::Resized(size) => {
+                    if let Some(r) = state.renderer.as_mut() {
+                        r.resize(size);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Some(r) = state.renderer.as_mut() {
+                        r.present();
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            Self::Running(app) => app.about_to_wait(event_loop),
+            Self::Staging(state) => {
+                let now = Instant::now();
+                let mut progress = state.worker.poll();
+                if let Some(err) = state.startup_error.as_ref() {
+                    progress.completed = true;
+                    progress.error = Some(err.clone());
+                }
+
+                if progress.is_ok() {
+                    let (media_pack, audio_pack_source) =
+                        crate::android_entry::platform::open_apk_media_and_audio(
+                            &state.android_app,
+                        );
+                    match ShellSession::open_with_media_and_audio_pack(
+                        &state.opts,
+                        false,
+                        media_pack,
+                        audio_pack_source,
+                    ) {
+                        Ok(mut session) => {
+                            let existing_window = state.window.take();
+                            let mut existing_renderer = state.renderer.take();
+                            if let Some(r) = existing_renderer.as_mut() {
+                                session.install_renderer_font(r);
+                                let viewport = DesktopApp::viewport_for_renderer(r);
+                                let _ = session.step_and_render(r, false, viewport, None);
+                            }
+                            let app = DesktopApp::new_with_android_surface(
+                                session,
+                                state.android_app.clone(),
+                                existing_window,
+                                existing_renderer,
+                            );
+                            *self = Self::Running(Box::new(app));
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                Instant::now() + LOGIC_FRAME_TIME,
+                            ));
+                            return;
+                        }
+                        Err(err) => {
+                            eprintln!("[wolf-shell] post-staging session init failed: {err}");
+                            state.startup_error = Some(err.clone());
+                            progress.completed = true;
+                            progress.error = Some(err);
+                            state.next_poll = now;
+                        }
+                    }
+                }
+
+                if now >= state.next_poll {
+                    if let Some(r) = state.renderer.as_mut() {
+                        let viewport = DesktopApp::viewport_for_renderer(r);
+                        let ui = crate::quick_dock::build_staging_overlay_sdf(&progress, viewport);
+                        r.set_ui_overlay(&ui.sdf_batches, &ui.text_items);
+                        r.present();
+                    }
+                    state.next_poll = now + IDLE_THROTTLE_WAIT;
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_poll));
+            }
+        }
+    }
 }
 
 struct TouchRipple {
@@ -115,6 +327,8 @@ struct TouchRipple {
 
 struct DesktopApp {
     session: ShellSession,
+    #[cfg(target_os = "android")]
+    android_app: Option<android_activity::AndroidApp>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     next_frame: Instant,
@@ -140,6 +354,8 @@ impl DesktopApp {
         let now = Instant::now();
         Self {
             session,
+            #[cfg(target_os = "android")]
+            android_app: None,
             window: None,
             renderer: None,
             next_frame: now,
@@ -159,6 +375,26 @@ impl DesktopApp {
             fps_since: now,
             current_fps: 0,
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn with_android_app(mut self, android_app: android_activity::AndroidApp) -> Self {
+        self.android_app = Some(android_app);
+        self
+    }
+
+    #[cfg(target_os = "android")]
+    fn new_with_android_surface(
+        session: ShellSession,
+        android_app: android_activity::AndroidApp,
+        window: Option<Arc<Window>>,
+        renderer: Option<Renderer>,
+    ) -> Self {
+        let mut app = Self::new(session).with_android_app(android_app);
+        app.window = window;
+        app.renderer = renderer;
+        app.next_frame = Instant::now() + LOGIC_FRAME_TIME;
+        app
     }
 
     fn is_confirm_key(&self, code: KeyCode) -> bool {
@@ -278,8 +514,16 @@ impl DesktopApp {
                     self.toggle_fullscreen();
                     return;
                 }
+                KeyCode::BrowserBack => {
+                    let _ = self.session.handle_android_back();
+                    return;
+                }
                 KeyCode::Escape => {
-                    self.session.handle_escape();
+                    if self.session.opts.touch_mode {
+                        let _ = self.session.handle_android_back();
+                    } else {
+                        self.session.handle_escape();
+                    }
                     return;
                 }
                 KeyCode::KeyL
@@ -771,6 +1015,12 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.had_input_since_step = true;
+                if matches!(event.logical_key, Key::Named(NamedKey::GoBack)) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        let _ = self.session.handle_android_back();
+                    }
+                    return;
+                }
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
@@ -1049,13 +1299,64 @@ impl ApplicationHandler for DesktopApp {
         }
 
         #[cfg(target_os = "android")]
-        if let Ok(bridge) = crate::android_entry::host_bridge().lock() {
-            if bridge.is_audio_focus_paused() {
+        {
+            if let Some(action) = self.session.take_pending_saf_action() {
+                if let Some(android_app) = self.android_app.as_ref() {
+                    let res = match action {
+                        crate::session::PendingSafAction::Import => {
+                            crate::android_entry::platform::call_launch_import_save_picker(
+                                android_app,
+                            )
+                        }
+                        crate::session::PendingSafAction::Export {
+                            suggested_name,
+                            payload,
+                        } => crate::android_entry::platform::call_launch_export_save_picker(
+                            android_app,
+                            &suggested_name,
+                            &payload,
+                        ),
+                    };
+                    if let Err(err) = res {
+                        self.session
+                            .overlay
+                            .show_toast(format!("无法打开系统文件管理器：{err}"), 3.5);
+                    }
+                } else {
+                    self.session
+                        .overlay
+                        .show_toast("无法打开系统文件管理器：Android 上下文不可用", 3.5);
+                }
+            }
+
+            let (audio_paused, safe_insets, saf_import, saf_export) = {
+                let mut bridge = crate::android_entry::host_bridge()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    bridge.is_audio_focus_paused(),
+                    bridge.safe_area_insets(),
+                    bridge.take_saf_import(),
+                    bridge.take_saf_export(),
+                )
+            };
+
+            if audio_paused {
                 if !self.session.audio_bridge.is_paused() {
                     self.session.audio_bridge.pause();
                 }
             } else if self.session.audio_bridge.is_paused() && self.window.is_some() {
                 self.session.audio_bridge.resume();
+            }
+
+            self.session.set_safe_area_insets(safe_insets);
+            if let Some(import_res) = saf_import {
+                self.session.handle_saf_import_result(import_res);
+                self.had_input_since_step = true;
+            }
+            if let Some(export_res) = saf_export {
+                self.session.handle_saf_export_result(export_res);
+                self.had_input_since_step = true;
             }
         }
 

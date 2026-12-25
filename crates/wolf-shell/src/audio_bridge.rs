@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use wolf_audio::{AudioError, AudioLoader, Engine};
-use wolf_format::media_pack::MediaPack;
+use wolf_format::media_pack::{MediaPack, MediaPackError, PackSource};
 use wolf_game::Game;
 use wolf_vm::SoundCmd;
 
@@ -35,24 +35,25 @@ struct PackReadRequest {
     reply: mpsc::SyncSender<Result<Vec<u8>, AudioError>>,
 }
 
-/// Spawns a single reader thread owning an opened [`MediaPack`] and returns a
-/// thread-safe [`AudioLoader`] paired with its worker handle.
+/// Spawns a single `"wolf-audio-pack"` worker thread owning an opened [`MediaPack`]
+/// and returns a thread-safe [`AudioLoader`] paired with its worker handle.
 ///
-/// Returns `None` if `pak_path` does not exist or fails to open (logging a single
-/// diagnostic line on failure so loose files and overlays keep working).
-fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<()>)> {
-    if !pak_path.is_file() {
-        return None;
-    }
-
+/// Returns `None` if opening the pack fails (logging a single diagnostic line on
+/// failure so loose files and overlays keep working).
+fn spawn_media_pack_loader<F>(
+    display_label: String,
+    open_pack: F,
+) -> Option<(AudioLoader, JoinHandle<()>)>
+where
+    F: FnOnce() -> Result<MediaPack, MediaPackError> + Send + 'static,
+{
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let (req_tx, req_rx) = mpsc::channel::<PackReadRequest>();
-    let display_path = pak_path.clone();
 
     let handle = thread::Builder::new()
         .name("wolf-audio-pack".to_owned())
         .spawn(move || {
-            let pack = match MediaPack::open(&pak_path) {
+            let pack = match open_pack() {
                 Ok(pack) => {
                     let _ = init_tx.send(Ok(()));
                     pack
@@ -106,10 +107,7 @@ fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<(
             Some((loader, handle))
         }
         Ok(Err(err)) => {
-            eprintln!(
-                "[wolf-shell] cannot open audio media pack {}: {err}",
-                display_path.display()
-            );
+            eprintln!("[wolf-shell] cannot open audio media pack {display_label}: {err}");
             let _ = handle.join();
             None
         }
@@ -118,6 +116,31 @@ fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<(
             None
         }
     }
+}
+
+/// Spawns a single reader thread owning an opened filesystem [`MediaPack`] and returns
+/// a thread-safe [`AudioLoader`] paired with its worker handle.
+///
+/// Returns `None` if `pak_path` does not exist or fails to open.
+fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<()>)> {
+    if !pak_path.is_file() {
+        return None;
+    }
+    let label = pak_path.display().to_string();
+    spawn_media_pack_loader(label, move || MediaPack::open(&pak_path))
+}
+
+/// Spawns a single reader thread owning a [`MediaPack`] opened from a caller-provided
+/// [`PackSource`] (e.g. an Android APK `OffsetReadPackSource<File>`).
+fn open_pack_source_loader(
+    name: String,
+    source: Box<dyn PackSource + Send>,
+) -> Option<(AudioLoader, JoinHandle<()>)> {
+    let label = name.clone();
+    spawn_media_pack_loader(label, move || {
+        let source: Box<dyn PackSource> = source;
+        MediaPack::open_source(&name, source)
+    })
 }
 
 /// Host audio bridge owning the live or null [`Engine`] and volume sync state.
@@ -141,35 +164,22 @@ impl Drop for AudioBridge {
 }
 
 impl AudioBridge {
-    /// Creates a new audio bridge.
-    ///
-    /// * When `enabled` is `false`, returns a disabled silent bridge (`engine: None`).
-    /// * Otherwise opens `media_pak` (or auto-probes `<data_root>/media.pak` when
-    ///   `media_pak` is `None`) as a byte-source fallback loader so lookup follows
-    ///   `overlays > loose files > media.pak`.
-    #[must_use]
-    pub fn new(
-        enabled: bool,
+    fn disabled() -> Self {
+        Self {
+            engine: None,
+            pack_worker: None,
+            last_bgm_vol: -1,
+            last_se_vol: -1,
+            prewarmed: false,
+        }
+    }
+
+    fn from_loader_opt(
         data_root: &Path,
         overlays: &[PathBuf],
-        media_pak: Option<PathBuf>,
+        loader_opt: Option<(AudioLoader, JoinHandle<()>)>,
     ) -> Self {
-        if !enabled {
-            return Self {
-                engine: None,
-                pack_worker: None,
-                last_bgm_vol: -1,
-                last_se_vol: -1,
-                prewarmed: false,
-            };
-        }
-
-        let resolved_pak = media_pak.or_else(|| {
-            let candidate = data_root.join("media.pak");
-            candidate.is_file().then_some(candidate)
-        });
-
-        let (engine, pack_worker) = match resolved_pak.and_then(open_media_pak_loader) {
+        let (engine, pack_worker) = match loader_opt {
             Some((loader, handle)) => (
                 Engine::with_loader(data_root, overlays.to_vec(), loader),
                 Some(handle),
@@ -184,6 +194,69 @@ impl AudioBridge {
             last_se_vol: -1,
             prewarmed: false,
         }
+    }
+
+    /// Creates a new audio bridge.
+    ///
+    /// * When `enabled` is `false`, returns a disabled silent bridge (`engine: None`).
+    /// * Otherwise opens `media_pak` (or auto-probes `<data_root>/media.pak` when
+    ///   `media_pak` is `None`) as a byte-source fallback loader so lookup follows
+    ///   `overlays > loose files > media.pak`.
+    #[must_use]
+    pub fn new(
+        enabled: bool,
+        data_root: &Path,
+        overlays: &[PathBuf],
+        media_pak: Option<PathBuf>,
+    ) -> Self {
+        if !enabled {
+            return Self::disabled();
+        }
+
+        let resolved_pak = media_pak.or_else(|| {
+            let candidate = data_root.join("media.pak");
+            candidate.is_file().then_some(candidate)
+        });
+
+        Self::from_loader_opt(
+            data_root,
+            overlays,
+            resolved_pak.and_then(open_media_pak_loader),
+        )
+    }
+
+    /// Creates a new audio bridge backed by a caller-provided [`PackSource`] (for
+    /// example an Android zero-copy `OffsetReadPackSource<File>` pointing directly
+    /// at an uncompressed `media.pak` entry inside the APK).
+    ///
+    /// * When `enabled` is `false`, behaves identically to [`Self::new(false, ...)`].
+    /// * When `pack_source` is `Some((name, source))`, opens `MediaPack::open_source`
+    ///   inside the dedicated `"wolf-audio-pack"` worker thread so lookup follows
+    ///   `overlays > loose files > pack_source` without copying the pack.
+    /// * When `pack_source` is `None`, falls back to auto-probing `<data_root>/media.pak`.
+    #[must_use]
+    pub fn new_with_pack_source(
+        enabled: bool,
+        data_root: &Path,
+        overlays: &[PathBuf],
+        pack_source: Option<(String, Box<dyn PackSource + Send>)>,
+    ) -> Self {
+        if !enabled {
+            return Self::disabled();
+        }
+
+        let loader_opt = match pack_source {
+            Some((name, source)) => open_pack_source_loader(name, source),
+            None => {
+                let candidate = data_root.join("media.pak");
+                candidate
+                    .is_file()
+                    .then_some(candidate)
+                    .and_then(open_media_pak_loader)
+            }
+        };
+
+        Self::from_loader_opt(data_root, overlays, loader_opt)
     }
 
     /// Creates a silent null-backend bridge backed by `loader`, for deterministic
@@ -305,14 +378,32 @@ impl AudioBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
     use wolf_audio::{AudioError, AudioLoader};
     use wolf_format::media_pack::{CompressionPolicy, MediaPackWriter};
     use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
 
+    use crate::android_staging::OffsetReadPackSource;
+
     use super::{open_media_pak_loader, AudioBridge};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_shell_audio_{label}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     /// Synthesizes a minimal valid 48 kHz mono 16-bit PCM WAV buffer with constant amplitude.
     fn constant_pcm_wav(sample_i16: i16, frames: u32) -> Vec<u8> {
@@ -510,5 +601,199 @@ mod tests {
         drop(loader);
         handle.join().expect("reader thread exits cleanly");
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn new_with_pack_source_offset_reader_honors_precedence_and_joins_on_drop() {
+        let dir = unique_temp_dir("offset_pack_source");
+        let staging = dir.join("staging");
+        let data_root = dir.join("Data");
+        let overlay = dir.join("Overlay");
+        fs::create_dir_all(&staging).expect("create staging dir");
+        fs::create_dir_all(data_root.join("SE")).expect("create data SE dir");
+        fs::create_dir_all(overlay.join("SE")).expect("create overlay SE dir");
+
+        // Distinct frame counts distinguish pack (300) vs loose (200) vs overlay (100)
+        // via decoded PCM byte sizes in `se_cache_stats()`.
+        let pack_wav = constant_pcm_wav(4_096, 300);
+        let loose_wav = constant_pcm_wav(8_192, 200);
+        let overlay_wav = constant_pcm_wav(12_288, 100);
+
+        let src_pack = staging.join("pack_src.wav");
+        fs::write(&src_pack, &pack_wav).expect("write pack source wav");
+
+        let raw_pak = dir.join("raw.pak");
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        writer
+            .add_file("SE/pack_only.wav", &src_pack)
+            .expect("add pack_only");
+        writer
+            .add_file("SE/loose_wins.wav", &src_pack)
+            .expect("add loose_wins");
+        writer
+            .add_file("SE/overlay_wins.wav", &src_pack)
+            .expect("add overlay_wins");
+        writer.write(&raw_pak).expect("write raw media.pak");
+
+        let pak_bytes = fs::read(&raw_pak).expect("read raw media.pak");
+        let pak_len = pak_bytes.len() as u64;
+        let base_offset: u64 = 4096;
+
+        // Embed `media.pak` at a non-zero offset inside a simulated APK container.
+        let container_path = dir.join("simulated.apk");
+        {
+            let mut container = File::create(&container_path).expect("create container");
+            container
+                .write_all(&vec![0x5Au8; base_offset as usize])
+                .expect("write prefix padding");
+            container.write_all(&pak_bytes).expect("write pak payload");
+            container
+                .write_all(&[0xA5u8; 256])
+                .expect("write suffix padding");
+            container.sync_all().expect("sync container");
+        }
+
+        // Loose files and overlay overrides.
+        fs::write(data_root.join("SE").join("loose_wins.wav"), &loose_wav)
+            .expect("write loose_wins");
+        fs::write(data_root.join("SE").join("overlay_wins.wav"), &loose_wav)
+            .expect("write loose overlay_wins");
+        fs::write(overlay.join("SE").join("overlay_wins.wav"), &overlay_wav)
+            .expect("write overlay overlay_wins");
+
+        // Disabled mode must behave identically to `AudioBridge::new(false, ...)`.
+        let disabled_file = File::open(&container_path).expect("open container for disabled");
+        let disabled_src =
+            OffsetReadPackSource::checked(disabled_file, base_offset, pak_len).expect("checked");
+        let disabled = AudioBridge::new_with_pack_source(
+            false,
+            &data_root,
+            std::slice::from_ref(&overlay),
+            Some(("apk://assets/media.pak".to_owned(), Box::new(disabled_src))),
+        );
+        assert!(disabled.engine().is_none());
+        assert!(disabled.pack_worker.is_none());
+        assert!(disabled.is_silent());
+        drop(disabled);
+
+        // Live pack source mode.
+        let file = File::open(&container_path).expect("open container");
+        let source = OffsetReadPackSource::checked(file, base_offset, pak_len)
+            .expect("checked offset source");
+        let mut bridge = AudioBridge::new_with_pack_source(
+            true,
+            &data_root,
+            &[overlay],
+            Some(("apk://assets/media.pak".to_owned(), Box::new(source))),
+        );
+        assert!(bridge.pack_worker.is_some());
+        bridge.pause();
+        bridge.sync_volumes(0, 0);
+
+        let engine = bridge.engine_mut().expect("audio engine");
+        let f32_bytes = std::mem::size_of::<f32>();
+
+        assert_eq!(engine.prewarm_se(&["SE/pack_only.wav"]), 1);
+        assert_eq!(engine.se_cache_stats(), (1, 300 * f32_bytes));
+
+        assert_eq!(engine.prewarm_se(&["SE/loose_wins.wav"]), 1);
+        assert_eq!(engine.se_cache_stats(), (2, (300 + 200) * f32_bytes));
+
+        assert_eq!(engine.prewarm_se(&["SE/overlay_wins.wav"]), 1);
+        assert_eq!(engine.se_cache_stats(), (3, (300 + 200 + 100) * f32_bytes));
+
+        assert_eq!(engine.prewarm_se(&["SE/nonexistent.wav"]), 0);
+        assert_eq!(engine.se_cache_stats(), (3, (300 + 200 + 100) * f32_bytes));
+
+        // Dropping the bridge must join the worker thread and release the container file handle.
+        drop(bridge);
+        fs::remove_file(&container_path).expect("container file must be closed after Drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_pack_source_degrades_gracefully_and_preserves_loose_and_overlays() {
+        let dir = unique_temp_dir("corrupt_pack_source");
+        let data_root = dir.join("Data");
+        let overlay = dir.join("Overlay");
+        fs::create_dir_all(data_root.join("SE")).expect("create data SE dir");
+        fs::create_dir_all(overlay.join("SE")).expect("create overlay SE dir");
+
+        let corrupt_path = dir.join("corrupt.pak");
+        let garbage = b"not-a-valid-wolf-media-pack-header-at-all";
+        fs::write(&corrupt_path, garbage).expect("write corrupt file");
+
+        let loose_wav = constant_pcm_wav(4_096, 128);
+        let overlay_wav = constant_pcm_wav(8_192, 64);
+        fs::write(data_root.join("SE").join("loose.wav"), &loose_wav).expect("write loose wav");
+        fs::write(data_root.join("SE").join("override.wav"), &loose_wav)
+            .expect("write loose override wav");
+        fs::write(overlay.join("SE").join("override.wav"), &overlay_wav)
+            .expect("write overlay override wav");
+
+        let corrupt_file = File::open(&corrupt_path).expect("open corrupt file");
+        let corrupt_source = OffsetReadPackSource::new(corrupt_file, 0, garbage.len() as u64);
+
+        let mut bridge = AudioBridge::new_with_pack_source(
+            true,
+            &data_root,
+            &[overlay],
+            Some((
+                "apk://assets/corrupt.pak".to_owned(),
+                Box::new(corrupt_source),
+            )),
+        );
+        // Invalid pack source joins its worker and degrades to loose + overlay resolution.
+        assert!(bridge.pack_worker.is_none());
+        bridge.pause();
+        bridge.sync_volumes(0, 0);
+
+        // Corrupt file handle is already released even while the bridge is alive.
+        fs::remove_file(&corrupt_path).expect("corrupt pack file must already be closed");
+
+        let engine = bridge.engine_mut().expect("audio engine");
+        let f32_bytes = std::mem::size_of::<f32>();
+        assert_eq!(engine.prewarm_se(&["SE/loose.wav"]), 1);
+        assert_eq!(engine.se_cache_stats(), (1, 128 * f32_bytes));
+        assert_eq!(engine.prewarm_se(&["SE/override.wav"]), 1);
+        assert_eq!(engine.se_cache_stats(), (2, (128 + 64) * f32_bytes));
+
+        drop(bridge);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_with_pack_source_none_auto_probes_data_root_media_pak() {
+        let dir = unique_temp_dir("auto_probe_pak");
+        let data_root = dir.join("Data");
+        fs::create_dir_all(&data_root).expect("create data dir");
+
+        let wav = constant_pcm_wav(6_000, 96);
+        let src_wav = dir.join("auto.wav");
+        fs::write(&src_wav, &wav).expect("write wav");
+        let pak_path = data_root.join("media.pak");
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        writer
+            .add_file("SE/auto.wav", &src_wav)
+            .expect("add auto wav");
+        writer.write(&pak_path).expect("write data_root media.pak");
+
+        let mut bridge = AudioBridge::new_with_pack_source(true, &data_root, &[], None);
+        assert!(bridge.pack_worker.is_some());
+        bridge.pause();
+        bridge.sync_volumes(0, 0);
+
+        let engine = bridge.engine_mut().expect("audio engine");
+        assert_eq!(engine.prewarm_se(&["SE/auto.wav"]), 1);
+        assert_eq!(
+            engine.se_cache_stats(),
+            (1, 96 * std::mem::size_of::<f32>())
+        );
+
+        drop(bridge);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

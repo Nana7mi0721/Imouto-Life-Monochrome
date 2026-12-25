@@ -116,6 +116,13 @@ class PackageShellTests(unittest.TestCase):
         self.assertEqual(portable.returncode, 0, msg=portable.stderr)
         self.assertIn("[dry-run]", portable.stdout)
         self.assertIn("-shell-windows-amd64.zip", portable.stdout)
+        if sys.platform in ("win32", "cygwin", "msys"):
+            self.assertIn(
+                "cargo build --profile release-dist -p wolf-shell --bin wolf-shell --features windows-subsystem",
+                portable.stdout,
+            )
+        else:
+            self.assertNotIn("--features windows-subsystem", portable.stdout)
 
         nsis = subprocess.run(
             [bash, str(SCRIPT_PATH), "--nsis", "--dry-run", *extra_args],

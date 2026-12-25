@@ -8,9 +8,11 @@
 use std::time::{Duration, Instant};
 
 use wolf_render::{
-    SdfBatch, SdfPrimitive, TextAlign, TextItem, LINE_HEIGHT_FACTOR, MAX_SIZE_PX, MIN_SIZE_PX,
+    SdfBatch, SdfPrimitive, TextAlign, TextItem, LINE_HEIGHT_FACTOR, LOGICAL_H, LOGICAL_W,
+    MAX_SIZE_PX, MIN_SIZE_PX,
 };
 
+use crate::android_entry::SafeAreaInsets;
 use crate::android_staging::StagingProgress;
 use crate::input::EscapeContext;
 use crate::ui_render::{UiOverlayFrame, ViewportTransform};
@@ -52,6 +54,48 @@ const DOCK_BUTTON_W: f32 = 64.0;
 const DOCK_BUTTON_H: f32 = 32.0;
 const DOCK_BUTTON_GAP: f32 = 6.0;
 const DOCK_COLLAPSE_W: f32 = 32.0;
+
+/// Maximum horizontal logical safe-area inset applied inside the `1024x576` viewport.
+const MAX_SAFE_INSET_X_LOGICAL: f32 = 160.0;
+/// Maximum vertical logical safe-area inset applied inside the `1024x576` viewport.
+const MAX_SAFE_INSET_Y_LOGICAL: f32 = 96.0;
+
+/// Converts physical display-cutout / system-bar insets reported by Android into
+/// `[left, top, right, bottom]` logical pixel margins inside the `1024x576` viewport.
+///
+/// Any letterbox margin already outside the active game rectangle absorbs the
+/// corresponding physical cutout first; only the remaining overlap is scaled back to
+/// logical pixels and clamped (`<= 160.0` horizontally, `<= 96.0` vertically) so HUD
+/// chrome can never collapse.
+#[must_use]
+pub fn safe_area_insets_logical(insets: SafeAreaInsets, viewport: ViewportTransform) -> [f32; 4] {
+    let scale = viewport.scale;
+    if !scale.is_finite() || scale <= f32::EPSILON {
+        return [0.0; 4];
+    }
+
+    let sw = viewport.surface_size[0] as f32;
+    let sh = viewport.surface_size[1] as f32;
+    let game_w = LOGICAL_W as f32 * scale;
+    let game_h = LOGICAL_H as f32 * scale;
+
+    let lb_left = viewport.offset[0].max(0.0);
+    let lb_top = viewport.offset[1].max(0.0);
+    let lb_right = (sw - (viewport.offset[0] + game_w)).max(0.0);
+    let lb_bottom = (sh - (viewport.offset[1] + game_h)).max(0.0);
+
+    let left_phys = (insets.left.max(0) as f32 - lb_left).max(0.0);
+    let top_phys = (insets.top.max(0) as f32 - lb_top).max(0.0);
+    let right_phys = (insets.right.max(0) as f32 - lb_right).max(0.0);
+    let bottom_phys = (insets.bottom.max(0) as f32 - lb_bottom).max(0.0);
+
+    [
+        (left_phys / scale).clamp(0.0, MAX_SAFE_INSET_X_LOGICAL),
+        (top_phys / scale).clamp(0.0, MAX_SAFE_INSET_Y_LOGICAL),
+        (right_phys / scale).clamp(0.0, MAX_SAFE_INSET_X_LOGICAL),
+        (bottom_phys / scale).clamp(0.0, MAX_SAFE_INSET_Y_LOGICAL),
+    ]
+}
 
 /// Full-surface dark backdrop for the first-launch staging screen.
 const INK_STAGING_BACKDROP: [f32; 4] = [0.04, 0.04, 0.06, 0.96];
@@ -169,7 +213,7 @@ impl DockTouchOutcome {
 }
 
 /// State and touch lifecycle controller for the mobile floating quick-dock bar.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuickDockState {
     /// Whether the quick dock is visible and accepting touch input.
     pub visible: bool,
@@ -181,6 +225,8 @@ pub struct QuickDockState {
     pub skip_active: bool,
     /// Active visual highlight indicator for clean-view (UI hidden) mode.
     pub clean_view_active: bool,
+    /// Right-edge safe-area cutout shift in `1024x576` logical pixels (`0.0..=160.0`).
+    pub right_inset_logical: f32,
     /// Touch ID currently owned by the dock so its move/lift never leaks to the game.
     tracked_touch_id: Option<u64>,
     /// Last timestamp observed for `tracked_touch_id` (for 15 s orphan pruning).
@@ -210,9 +256,64 @@ impl QuickDockState {
             auto_active: false,
             skip_active: false,
             clean_view_active: false,
+            right_inset_logical: 0.0,
             tracked_touch_id: None,
             tracked_touch_last: None,
         }
+    }
+
+    /// Updates the right-edge safe-area inset in logical pixels (`0.0..=160.0`).
+    ///
+    /// Both hit-testing and SDF rendering shift the collapsed pill and expanded bar
+    /// leftward by this amount so right-edge display cutouts never clip the dock.
+    pub fn set_right_inset_logical(&mut self, inset: f32) {
+        self.right_inset_logical = if inset.is_finite() {
+            inset.clamp(0.0, MAX_SAFE_INSET_X_LOGICAL)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the active right-edge logical safe-area shift.
+    #[must_use]
+    pub const fn right_inset_logical(&self) -> f32 {
+        self.right_inset_logical
+    }
+
+    /// Collapsed floating pill rectangle shifted left by `right_inset_logical`.
+    #[must_use]
+    pub fn collapsed_rect(&self) -> Rect {
+        shift_rect_left(Self::COLLAPSED_RECT, self.right_inset_logical)
+    }
+
+    /// Expanded floating action bar rectangle shifted left by `right_inset_logical`.
+    #[must_use]
+    pub fn expanded_panel_rect(&self) -> Rect {
+        shift_rect_left(Self::EXPANDED_PANEL_RECT, self.right_inset_logical)
+    }
+
+    /// Expanded button `index` (`0..5`) rectangle shifted left by `right_inset_logical`.
+    #[must_use]
+    pub fn button_rect_shifted(&self, index: usize) -> Rect {
+        let base = Self::button_rect(index);
+        if base.w <= 0.0 || base.h <= 0.0 {
+            return base;
+        }
+        shift_rect_left(base, self.right_inset_logical)
+    }
+
+    /// Trailing `"×"` collapse button rectangle shifted left by `right_inset_logical`.
+    #[must_use]
+    pub fn collapse_button_rect_shifted(&self) -> Rect {
+        shift_rect_left(Self::collapse_button_rect(), self.right_inset_logical)
+    }
+
+    /// Returns which shifted expanded action button contains logical point `(x, y)`, if any.
+    #[must_use]
+    pub fn button_at_shifted(&self, x: f32, y: f32) -> Option<QuickDockButton> {
+        QuickDockButton::ALL
+            .into_iter()
+            .find(|btn| self.button_rect_shifted(btn.index()).contains(x, y))
     }
 
     /// Logical bounding rectangle for expanded button `index` (`0..5`).
@@ -310,7 +411,7 @@ impl QuickDockState {
         }
 
         if !self.expanded {
-            if Self::COLLAPSED_RECT.contains(x, y) {
+            if self.collapsed_rect().contains(x, y) {
                 self.expanded = true;
                 self.tracked_touch_id = Some(id);
                 self.tracked_touch_last = Some(now);
@@ -323,14 +424,14 @@ impl QuickDockState {
         self.tracked_touch_id = Some(id);
         self.tracked_touch_last = Some(now);
 
-        if Self::collapse_button_rect().contains(x, y) {
+        if self.collapse_button_rect_shifted().contains(x, y) {
             self.expanded = false;
             return DockTouchOutcome::SwallowedCollapse;
         }
-        if let Some(button) = Self::button_at(x, y) {
+        if let Some(button) = self.button_at_shifted(x, y) {
             return DockTouchOutcome::Triggered(button);
         }
-        if !Self::EXPANDED_PANEL_RECT.contains(x, y) {
+        if !self.expanded_panel_rect().contains(x, y) {
             self.expanded = false;
             return DockTouchOutcome::SwallowedCollapse;
         }
@@ -589,7 +690,7 @@ pub fn append_quick_dock_sdf(
     }
 
     if !dock.expanded {
-        let pill = QuickDockState::COLLAPSED_RECT;
+        let pill = dock.collapsed_rect();
         let any_active = dock.any_toggle_active();
         let (border_w, border_col) = if any_active {
             (stroke_px(viewport, 1.5), INK_BORDER_MAIN)
@@ -628,7 +729,7 @@ pub fn append_quick_dock_sdf(
         return;
     }
 
-    let panel = QuickDockState::EXPANDED_PANEL_RECT;
+    let panel = dock.expanded_panel_rect();
     let mut prims = Vec::with_capacity(QuickDockButton::COUNT + 2);
     prims.push(SdfPrimitive::rounded_rect(
         viewport.map_rect(panel),
@@ -639,7 +740,7 @@ pub fn append_quick_dock_sdf(
     ));
 
     for button in QuickDockButton::ALL {
-        let rect = QuickDockState::button_rect(button.index());
+        let rect = dock.button_rect_shifted(button.index());
         let active = dock.is_button_active(button);
         let (fill, border_w, border_col, text_col) = if active {
             (
@@ -676,7 +777,7 @@ pub fn append_quick_dock_sdf(
         ));
     }
 
-    let collapse_rect = QuickDockState::collapse_button_rect();
+    let collapse_rect = dock.collapse_button_rect_shifted();
     prims.push(SdfPrimitive::rounded_rect(
         viewport.map_rect(collapse_rect),
         viewport.map_len(6.0),
@@ -848,6 +949,10 @@ pub fn build_staging_overlay_sdf(
     ));
 
     frame
+}
+
+fn shift_rect_left(rect: Rect, shift_x: f32) -> Rect {
+    Rect::new((rect.x - shift_x).max(0.0), rect.y, rect.w, rect.h)
 }
 
 fn stroke_px(viewport: ViewportTransform, logical_px: f32) -> f32 {
@@ -1411,5 +1516,131 @@ mod tests {
             .any(|t| t.text.contains("disk full") && t.colour == TEXT_ERROR));
         assert_eq!(frame.text_items[0].text, "正在准备游戏数据...");
         assert_eq!(frame.text_items[0].colour, TEXT_ERROR);
+    }
+
+    #[test]
+    fn safe_area_insets_logical_subtracts_letterbox_and_clamps() {
+        // 2400x1080 ultrawide phone: 16:9 game fits height at scale 1.875 (width 1920),
+        // leaving 240 px horizontal letterbox on each side that absorbs a 96 px notch.
+        let letterboxed = ViewportTransform::new([2400, 1080], [240.0, 0.0], 1.875);
+        let absorbed = safe_area_insets_logical(
+            SafeAreaInsets {
+                left: 96,
+                top: 0,
+                right: 120,
+                bottom: 0,
+            },
+            letterboxed,
+        );
+        assert_eq!(absorbed, [0.0, 0.0, 0.0, 0.0]);
+
+        // Full-bleed 2048x1152 (scale 2.0, no letterbox): physical cutout shifts logical insets.
+        let full_bleed = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+        let shifted = safe_area_insets_logical(
+            SafeAreaInsets {
+                left: 60,
+                top: 40,
+                right: 88,
+                bottom: 24,
+            },
+            full_bleed,
+        );
+        assert_eq!(shifted, [30.0, 20.0, 44.0, 12.0]);
+
+        // Negative values clamp to 0 and huge values clamp to 160 / 96 logical px.
+        let clamped = safe_area_insets_logical(
+            SafeAreaInsets {
+                left: -20,
+                top: 900,
+                right: 1200,
+                bottom: -5,
+            },
+            ViewportTransform::identity(),
+        );
+        assert_eq!(clamped, [0.0, 96.0, 160.0, 0.0]);
+    }
+
+    #[test]
+    fn quick_dock_right_inset_shifts_hit_testing_and_sdf_geometry_in_lockstep() {
+        let mut dock = QuickDockState::new();
+        dock.set_right_inset_logical(40.0);
+        assert_eq!(dock.right_inset_logical(), 40.0);
+
+        let t0 = Instant::now();
+        // Original unshifted collapsed pill right half now lies inside the cutout and is ignored.
+        assert_eq!(
+            dock.on_touch_down(
+                1,
+                QuickDockState::COLLAPSED_RECT.x + QuickDockState::COLLAPSED_RECT.w - 4.0,
+                QuickDockState::COLLAPSED_RECT.y + 18.0,
+                t0,
+            ),
+            DockTouchOutcome::Ignored
+        );
+
+        // Shifted collapsed SDF rect matches shifted hit-test rect exactly.
+        let viewport = ViewportTransform::identity();
+        let mut collapsed_frame = UiOverlayFrame::default();
+        append_quick_dock_sdf(&mut collapsed_frame, &dock, viewport);
+        approx_rect(
+            collapsed_frame.sdf_batches[0].primitives[0].rect,
+            viewport.map_rect(dock.collapsed_rect()),
+        );
+        assert_eq!(
+            dock.collapsed_rect().x,
+            QuickDockState::COLLAPSED_RECT.x - 40.0
+        );
+
+        let (cx, cy) = rect_center(dock.collapsed_rect());
+        assert_eq!(
+            dock.on_touch_down(2, cx, cy, t0 + Duration::from_millis(20)),
+            DockTouchOutcome::SwallowedToggleExpand
+        );
+        assert_eq!(
+            dock.on_touch_up(2, cx, cy, t0 + Duration::from_millis(40)),
+            DockTouchOutcome::SwallowedPendingLift
+        );
+
+        // Expanded SDF panel and button rects align with shifted hit-testing.
+        let mut expanded_frame = UiOverlayFrame::default();
+        append_quick_dock_sdf(&mut expanded_frame, &dock, viewport);
+        approx_rect(
+            expanded_frame.sdf_batches[0].primitives[0].rect,
+            viewport.map_rect(dock.expanded_panel_rect()),
+        );
+        for (idx, button) in QuickDockButton::ALL.into_iter().enumerate() {
+            let shifted_btn = dock.button_rect_shifted(idx);
+            approx_rect(
+                expanded_frame.sdf_batches[0].primitives[idx + 1].rect,
+                viewport.map_rect(shifted_btn),
+            );
+            let (bx, by) = rect_center(shifted_btn);
+            assert_eq!(
+                dock.on_touch_down(
+                    10 + idx as u64,
+                    bx,
+                    by,
+                    t0 + Duration::from_millis(100 + idx as u64 * 40),
+                ),
+                DockTouchOutcome::Triggered(button)
+            );
+            assert_eq!(
+                dock.on_touch_up(
+                    10 + idx as u64,
+                    bx,
+                    by,
+                    t0 + Duration::from_millis(120 + idx as u64 * 40),
+                ),
+                DockTouchOutcome::SwallowedPendingLift
+            );
+        }
+
+        // Trailing shifted collapse button closes the dock.
+        let (rx, ry) = rect_center(dock.collapse_button_rect_shifted());
+        assert_eq!(
+            dock.on_touch_down(99, rx, ry, t0 + Duration::from_millis(400)),
+            DockTouchOutcome::SwallowedCollapse
+        );
+        assert!(!dock.expanded);
     }
 }

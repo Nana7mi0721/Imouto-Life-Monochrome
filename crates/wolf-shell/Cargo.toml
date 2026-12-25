@@ -15,6 +15,13 @@ crate-type = ["rlib", "cdylib"]
 name = "wolf-shell"
 path = "src/main.rs"
 
+[features]
+default = []
+# Suppress the Windows console window in release builds (used by tools/package-shell.sh).
+# When CLI arguments are passed, main.rs re-attaches to the parent console so --help / --capture
+# output remains visible.
+windows-subsystem = []
+
 [dependencies]
 wolf-format = { workspace = true }
 wolf-save = { workspace = true }

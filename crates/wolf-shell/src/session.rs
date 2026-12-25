@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::keyboard::KeyCode;
-use wolf_format::media_pack::MediaPack;
+use wolf_format::media_pack::{MediaPack, PackSource};
 use wolf_game::{key, Game, SaveSlotHit};
 use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 
+use crate::android_entry::{SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
 use crate::config::{discover_legacy_godot_config, FrontendConfig, CONFIG_FILENAME};
@@ -24,8 +25,11 @@ use crate::input::{
     keycode_to_raw_wolf_code, route_escape, EscapeAction, FrameInputSnapshot, InputRouter,
     WheelContext, MOUSE_LEFT, WOLF_ENTER, WOLF_KEY_CTRL_SKIP,
 };
+#[cfg(not(target_os = "android"))]
 use crate::platform_dialog::{self, FileDialogKind};
-use crate::quick_dock::{self, QuickDockButton, QuickDockState};
+use crate::quick_dock::{
+    self, AndroidBackAction, AndroidBackContext, QuickDockButton, QuickDockState,
+};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
 use crate::save_transfer::{self, SaveTarget};
 use crate::ui_render::{self, ChromeContext, ViewportTransform};
@@ -243,6 +247,21 @@ impl OverwriteGuard {
     }
 }
 
+/// Pending Android Storage Access Framework (SAF) picker request queued by
+/// [`ShellSession`] for the Android event loop to dispatch via JNI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingSafAction {
+    /// Launch `MainActivity.launchImportSavePicker(null)`.
+    Import,
+    /// Launch `MainActivity.launchExportSavePicker(suggested_name, payload)`.
+    Export {
+        /// Suggested document filename presented in Android's SAF save sheet.
+        suggested_name: String,
+        /// Complete `.zip` archive bytes to write to the picked SAF URI.
+        payload: Vec<u8>,
+    },
+}
+
 /// Complete host runtime session shared by windowed and headless drivers.
 pub struct ShellSession {
     /// Parsed command-line launch options.
@@ -273,6 +292,8 @@ pub struct ShellSession {
     pub quick_dock: QuickDockState,
     /// Zero-copy primary font bytes shared with `wolf-render`.
     pub font_source: Option<SharedFontBytes>,
+    /// Optional lazily memory-mapped CJK fallback font source shared with `wolf-render`.
+    pub fallback_font_source: Option<SharedFontBytes>,
     /// Total 60 Hz logic frames completed so far.
     pub frame_index: u64,
     /// Consecutive static frames eligible for idle throttling.
@@ -280,6 +301,9 @@ pub struct ShellSession {
     /// Whether `--auto-new-game` has already locked in the title new-game selection.
     pub auto_new_game_done: bool,
     headless: bool,
+    cjk_fallback_attempted: bool,
+    safe_area_insets: SafeAreaInsets,
+    pending_saf_action: Option<PendingSafAction>,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
     return_title_hovered: bool,
@@ -296,7 +320,7 @@ impl ShellSession {
     /// Opens a new runtime session for either interactive (`headless = false`) or
     /// offscreen bench/capture (`headless = true`) execution.
     pub fn open(opts: &LaunchOptions, headless: bool) -> Result<Self, String> {
-        Self::open_with_media_pack(opts, headless, None)
+        Self::open_with_media_and_audio_pack(opts, headless, None, None)
     }
 
     /// Opens a new runtime session with an optional host-provided zero-copy [`MediaPack`]
@@ -305,6 +329,17 @@ impl ShellSession {
         opts: &LaunchOptions,
         headless: bool,
         media_pack: Option<MediaPack>,
+    ) -> Result<Self, String> {
+        Self::open_with_media_and_audio_pack(opts, headless, media_pack, None)
+    }
+
+    /// Opens a new runtime session with optional zero-copy visual [`MediaPack`] and
+    /// independent zero-copy audio [`PackSource`] (e.g. Android APK `AAsset` descriptors).
+    pub fn open_with_media_and_audio_pack(
+        opts: &LaunchOptions,
+        headless: bool,
+        media_pack: Option<MediaPack>,
+        audio_pack_source: Option<(String, Box<dyn PackSource + Send>)>,
     ) -> Result<Self, String> {
         let data_root = resolve_data_root(opts);
         if !data_root.is_dir() {
@@ -407,14 +442,15 @@ impl ShellSession {
             game.auto_choice_delay = 0;
         }
 
-        let font_source = font_loader::discover_desktop_font(&data_root)
+        let font_source = font_loader::discover_primary_font(&data_root, opts.touch_mode)
             .and_then(|path| font_loader::load_font_source(&path).ok());
         if let Some(src) = font_source.as_ref() {
             let _ = game.set_font_metrics((**src).as_ref().to_vec());
         }
 
         let audio_enabled = !headless && !opts.no_audio;
-        let audio_bridge = AudioBridge::new(audio_enabled, &data_root, &[], None);
+        let audio_bridge =
+            AudioBridge::new_with_pack_source(audio_enabled, &data_root, &[], audio_pack_source);
         let render_bridge = RenderBridge::new();
 
         match opts.entry {
@@ -462,10 +498,14 @@ impl ShellSession {
             overlay,
             quick_dock,
             font_source,
+            fallback_font_source: None,
             frame_index: 0,
             idle_frames: 0,
             auto_new_game_done: false,
             headless,
+            cjk_fallback_attempted: false,
+            safe_area_insets: SafeAreaInsets::default(),
+            pending_saf_action: None,
             last_auto_saved_banner: false,
             shutdown_done: false,
             return_title_hovered: false,
@@ -479,16 +519,58 @@ impl ShellSession {
         })
     }
 
-    /// Installs the zero-copy primary font source, scaling mode, and eye-care filter
-    /// onto `renderer`.
+    /// Installs the zero-copy primary font source, optional lazy fallback font source,
+    /// scaling mode, and eye-care filter onto `renderer`.
     pub fn install_renderer_font(&self, renderer: &mut Renderer) {
         if let Some(src) = self.font_source.as_ref() {
             if let Err(err) = renderer.set_font_source(Arc::clone(src)) {
                 eprintln!("[wolf-shell] renderer rejected font source: {err}");
             }
         }
+        if let Some(fb) = self.fallback_font_source.as_ref() {
+            if let Err(err) = renderer.add_fallback_font_source(Arc::clone(fb)) {
+                eprintln!("[wolf-shell] renderer rejected fallback font source: {err}");
+            }
+        }
         renderer.set_scale_mode(self.config.scale_mode.to_render_mode());
         renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
+    }
+
+    /// Lazily loads a fallback font file (memory-mapped when >= 256 KiB) and registers it
+    /// onto `renderer` and this session. Returns `Ok(true)` when newly installed, or
+    /// `Ok(false)` if a fallback font was already installed.
+    pub fn try_install_fallback_font_path(
+        &mut self,
+        renderer: &mut Renderer,
+        path: &Path,
+    ) -> Result<bool, String> {
+        let installed =
+            install_fallback_font_path_into(renderer, &mut self.fallback_font_source, path)?;
+        if installed {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("fallback");
+            self.flight.record(&format!("font fallback_loaded {label}"));
+        }
+        Ok(installed)
+    }
+
+    /// Updates the physical-pixel safe-area cutout insets reported by Android `MainActivity`.
+    pub fn set_safe_area_insets(&mut self, insets: SafeAreaInsets) {
+        self.safe_area_insets = insets;
+    }
+
+    /// Returns the latest physical-pixel safe-area insets applied to the session.
+    #[must_use]
+    pub const fn safe_area_insets(&self) -> SafeAreaInsets {
+        self.safe_area_insets
+    }
+
+    /// Consumes any pending Android SAF picker request queued by the session.
+    #[must_use]
+    pub fn take_pending_saf_action(&mut self) -> Option<PendingSafAction> {
+        self.pending_saf_action.take()
     }
 
     /// Builds a [`WheelContext`] from the current overlay and WOLF runtime state.
@@ -616,22 +698,50 @@ impl ShellSession {
         true
     }
 
-    /// Opens the native save-file dialog to export all transferable saves into a `.zip` archive.
+    /// Exports all transferable `.sav` files from `self.save_dir` into a `.zip` byte buffer
+    /// (using a short-lived temporary file inside `self.config_dir` that is removed
+    /// immediately), returning `(zip_bytes, file_count)` for Android SAF export.
+    pub fn build_export_save_zip_bytes(&self) -> Result<(Vec<u8>, usize), String> {
+        build_export_save_zip_bytes_in(&self.save_dir, &self.config_dir)
+    }
+
+    /// Opens the native save-file dialog (or queues an Android SAF export picker request)
+    /// to export all transferable saves into a `.zip` archive.
     pub fn trigger_save_export(&mut self) {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
-        let dialog = FileDialogKind::SaveZip {
-            default_name: "ImoutoLife-saves.zip".to_owned(),
-        };
-        match platform_dialog::pick_file(dialog, Some(&self.save_dir)) {
-            Ok(Some(dest)) => self.export_saves_to_zip_path(&dest),
-            Ok(None) => {}
-            Err(err) => {
-                self.overlay
-                    .show_toast(format!("无法打开保存对话框：{err}"), 3.5);
+        #[cfg(target_os = "android")]
+        {
+            match self.build_export_save_zip_bytes() {
+                Ok((payload, file_count)) => {
+                    self.flight
+                        .record(&format!("save saf_export_queue files={file_count}"));
+                    self.pending_saf_action = Some(PendingSafAction::Export {
+                        suggested_name: "ImoutoLife-saves.zip".to_owned(),
+                        payload,
+                    });
+                }
+                Err(err) => {
+                    self.overlay.show_toast(format!("导出失败：{err}"), 3.5);
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let dialog = FileDialogKind::SaveZip {
+                default_name: "ImoutoLife-saves.zip".to_owned(),
+            };
+            match platform_dialog::pick_file(dialog, Some(&self.save_dir)) {
+                Ok(Some(dest)) => self.export_saves_to_zip_path(&dest),
+                Ok(None) => {}
+                Err(err) => {
+                    self.overlay
+                        .show_toast(format!("无法打开保存对话框：{err}"), 3.5);
+                }
             }
         }
     }
@@ -664,20 +774,52 @@ impl ShellSession {
         }
     }
 
-    /// Opens the native file picker for importing a `.zip` save archive or single `.sav` file.
+    /// Opens the native file picker (or queues an Android SAF import picker request)
+    /// for importing a `.zip` save archive or single `.sav` file.
     pub fn trigger_save_import(&mut self) {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
-        match platform_dialog::pick_file(FileDialogKind::OpenSaveOrZip, Some(&self.save_dir)) {
-            Ok(Some(path)) => self.begin_save_import_from_path(path),
-            Ok(None) => {}
-            Err(err) => {
-                self.overlay
-                    .show_toast(format!("无法打开文件对话框：{err}"), 3.5);
+        #[cfg(target_os = "android")]
+        {
+            self.flight.record("save saf_import_queue");
+            self.pending_saf_action = Some(PendingSafAction::Import);
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            match platform_dialog::pick_file(FileDialogKind::OpenSaveOrZip, Some(&self.save_dir)) {
+                Ok(Some(path)) => self.begin_save_import_from_path(path),
+                Ok(None) => {}
+                Err(err) => {
+                    self.overlay
+                        .show_toast(format!("无法打开文件对话框：{err}"), 3.5);
+                }
             }
+        }
+    }
+
+    /// Processes a SAF import callback payload delivered by Android `MainActivity`,
+    /// staging the bytes inside `self.config_dir` and feeding them through
+    /// [`Self::begin_save_import_from_path`] so validation, confirmation, and backup run
+    /// identically to desktop imports.
+    pub fn handle_saf_import_result(&mut self, result: SafImportResult) {
+        if let Some(staged_path) =
+            stage_saf_import_result(&self.config_dir, &mut self.overlay, result)
+        {
+            self.begin_save_import_from_path(staged_path);
+            if self.overlay.modal.is_none() {
+                cleanup_saf_import_staged_files_in(&self.config_dir);
+            }
+        }
+    }
+
+    /// Processes a SAF export callback result delivered by Android `MainActivity`.
+    pub fn handle_saf_export_result(&mut self, result: SafExportResult) {
+        if apply_saf_export_result(&mut self.overlay, result) {
+            self.flight.record("save saf_export_done");
         }
     }
 
@@ -723,6 +865,7 @@ impl ShellSession {
 
     /// Reloads save metadata and runtime title state after an external save import.
     pub fn reload_after_save_transfer(&mut self) {
+        cleanup_saf_import_staged_files_in(&self.config_dir);
         self.delete_bg_resume_snapshot();
         self.save_export_hovered = false;
         self.save_import_hovered = false;
@@ -914,6 +1057,8 @@ impl ShellSession {
             touch_ripple,
             chrome,
         );
+        let logical_insets = quick_dock::safe_area_insets_logical(self.safe_area_insets, viewport);
+        self.quick_dock.set_right_inset_logical(logical_insets[2]);
         self.sync_quick_dock_state();
         if self.quick_dock.visible {
             quick_dock::append_quick_dock_sdf(&mut ui, &self.quick_dock, viewport);
@@ -930,6 +1075,27 @@ impl ShellSession {
         let present_started = Instant::now();
         renderer.present();
         let present_us = present_started.elapsed().as_micros() as u64;
+
+        if !self.cjk_fallback_attempted
+            && !renderer.text_stats().missing.is_empty()
+            && (self.opts.touch_mode || cfg!(target_os = "android"))
+        {
+            self.cjk_fallback_attempted = true;
+            if let Some(path) = font_loader::discover_android_cjk_fallback() {
+                match self.try_install_fallback_font_path(renderer, &path) {
+                    Ok(true) => {
+                        eprintln!(
+                            "[wolf-shell] android CJK fallback loaded: {}",
+                            path.display()
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("[wolf-shell] android CJK fallback failed: {err}");
+                    }
+                }
+            }
+        }
 
         let idle_throttled = self.update_idle_tracking(
             active_input,
@@ -1096,6 +1262,22 @@ impl ShellSession {
         self.idle_throttle_effective && self.idle_frames >= IDLE_THROTTLE_AFTER_FRAMES
     }
 
+    /// Executes the 5-branch Android Back router and applies the resulting shell or game action.
+    pub fn handle_android_back(&mut self) -> AndroidBackAction {
+        let on_root_title =
+            self.game.on_title_screen() && !self.game.in_submenu() && !self.game.save_grid_open();
+        let action = dispatch_android_back_core(
+            &mut self.overlay,
+            &mut self.input,
+            &mut self.overwrite_guard,
+            on_root_title,
+        );
+        if action == AndroidBackAction::CloseModal {
+            let _ = self.handle_modal_decision(ModalDecision::Cancel);
+        }
+        action
+    }
+
     /// Executes the 6-branch Escape key router and applies the resulting shell or game action.
     pub fn handle_escape(&mut self) -> EscapeAction {
         let ctx = self.overlay.escape_context(
@@ -1238,7 +1420,9 @@ impl ShellSession {
             (ModalKind::ConfirmSaveImport { source_path, .. }, ModalDecision::Confirm) => {
                 self.overwrite_guard.release_guard = true;
                 self.input.clear_on_focus_loss();
-                match save_transfer::import_save_zip(&self.save_dir, &source_path) {
+                let res = save_transfer::import_save_zip(&self.save_dir, &source_path);
+                cleanup_saf_import_staged_files_in(&self.config_dir);
+                match res {
                     Ok(report) => {
                         self.game.invalidate_save_summaries();
                         self.flight.record(&format!(
@@ -1289,7 +1473,9 @@ impl ShellSession {
                     1..=4 => SaveTarget::Slot(target_index as u32),
                     _ => SaveTarget::Slot(1),
                 };
-                match save_transfer::import_single_sav(&self.save_dir, target, &source_path) {
+                let res = save_transfer::import_single_sav(&self.save_dir, target, &source_path);
+                cleanup_saf_import_staged_files_in(&self.config_dir);
+                match res {
                     Ok(report) => {
                         self.game.invalidate_save_summaries();
                         self.flight
@@ -1318,6 +1504,14 @@ impl ShellSession {
                         self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                     }
                 }
+                false
+            }
+            (
+                ModalKind::ConfirmSaveImport { .. } | ModalKind::SelectSavImportTarget { .. },
+                ModalDecision::Cancel,
+            ) => {
+                cleanup_saf_import_staged_files_in(&self.config_dir);
+                self.overwrite_guard.cancel();
                 false
             }
             (
@@ -1456,6 +1650,7 @@ impl ShellSession {
         if !self.headless && self.opts.capture.is_none() && self.game.settings_dirty() {
             let _ = self.game.save_system_settings();
         }
+        cleanup_saf_import_staged_files_in(&self.config_dir);
         self.save_config_best_effort();
         self.flight.mark_clean_exit();
     }
@@ -1563,6 +1758,144 @@ impl ShellSession {
             captured_path,
         })
     }
+}
+
+/// Removes any temporary `.saf_import_pending.*` file left inside `config_dir`.
+fn cleanup_saf_import_staged_files_in(config_dir: &Path) {
+    for ext in ["zip", "sav"] {
+        let staged = config_dir.join(format!(".saf_import_pending.{ext}"));
+        if staged.is_file() {
+            let _ = fs::remove_file(&staged);
+        }
+    }
+}
+
+/// Exports transferable saves from `save_dir` into a temporary ZIP inside `config_dir`,
+/// reads its bytes, and deletes the temporary file immediately.
+fn build_export_save_zip_bytes_in(
+    save_dir: &Path,
+    config_dir: &Path,
+) -> Result<(Vec<u8>, usize), String> {
+    fs::create_dir_all(config_dir).map_err(|err| format!("无法创建临时导出目录：{err}"))?;
+    let tmp_path = config_dir.join(format!(".saf_export_tmp_{}.zip", std::process::id()));
+    let report = save_transfer::export_save_zip(save_dir, &tmp_path)?;
+    let read_res = fs::read(&tmp_path).map_err(|err| format!("读取导出压缩包失败：{err}"));
+    let _ = fs::remove_file(&tmp_path);
+    let bytes = read_res?;
+    Ok((bytes, report.written_files.len()))
+}
+
+/// Stages an Android SAF import payload into `config_dir/.saf_import_pending.{zip|sav}`,
+/// showing an error toast on failure or returning `None` silently on user cancellation.
+fn stage_saf_import_result(
+    config_dir: &Path,
+    overlay: &mut OverlayState,
+    result: SafImportResult,
+) -> Option<PathBuf> {
+    if result.error.as_deref() == Some("cancelled") {
+        return None;
+    }
+    if let Some(err) = result.error {
+        overlay.show_toast(format!("导入失败：{err}"), 3.5);
+        return None;
+    }
+    let Some(bytes) = result.payload else {
+        overlay.show_toast("导入失败：未收到文件内容", 3.5);
+        return None;
+    };
+    let is_zip = result.display_name.to_ascii_lowercase().ends_with(".zip")
+        || bytes.starts_with(b"PK\x03\x04");
+    let ext = if is_zip { "zip" } else { "sav" };
+    if let Err(err) = fs::create_dir_all(config_dir) {
+        overlay.show_toast(format!("导入失败：无法创建临时目录：{err}"), 3.5);
+        return None;
+    }
+    cleanup_saf_import_staged_files_in(config_dir);
+    let staged_path = config_dir.join(format!(".saf_import_pending.{ext}"));
+    if let Err(err) = fs::write(&staged_path, &bytes) {
+        overlay.show_toast(format!("导入失败：无法写入暂存文件：{err}"), 3.5);
+        return None;
+    }
+    Some(staged_path)
+}
+
+/// Applies an Android SAF export callback result to `overlay`, returning `true` on success.
+fn apply_saf_export_result(overlay: &mut OverlayState, result: SafExportResult) -> bool {
+    if result.success {
+        overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+            title: "导出完成".to_owned(),
+            detail: "已通过系统文件管理器导出存档压缩包。".to_owned(),
+            can_restart: false,
+        }));
+        true
+    } else if result.error.as_deref() == Some("cancelled") {
+        false
+    } else {
+        let err = result.error.unwrap_or_else(|| "未知错误".to_owned());
+        overlay.show_toast(format!("导出失败：{err}"), 3.5);
+        false
+    }
+}
+
+/// Pure 5-branch Android Back dispatch over `overlay`, `input`, and `overwrite_guard`.
+///
+/// For `AndroidBackAction::CloseModal`, the caller finishes dismissal via
+/// `ShellSession::handle_modal_decision(ModalDecision::Cancel)`.
+fn dispatch_android_back_core(
+    overlay: &mut OverlayState,
+    input: &mut InputRouter,
+    overwrite_guard: &mut OverwriteGuard,
+    on_root_title: bool,
+) -> AndroidBackAction {
+    let ctx = AndroidBackContext {
+        modal_open: overlay.modal.is_some(),
+        quick_settings_open: overlay.quick_settings.open,
+        backlog_open: overlay.backlog.open,
+        clean_view: overlay.clean_view,
+    };
+    let action = quick_dock::route_android_back(ctx);
+    match action {
+        AndroidBackAction::CloseModal => {}
+        AndroidBackAction::CloseQuickSettings => {
+            overlay.quick_settings.close();
+        }
+        AndroidBackAction::CloseBacklog => {
+            overlay.backlog.close();
+        }
+        AndroidBackAction::ExitCleanView => {
+            overlay.clean_view = false;
+        }
+        AndroidBackAction::ForwardCancelOrConfirmExit => {
+            if on_root_title {
+                overwrite_guard.release_guard = true;
+                input.clear_on_focus_loss();
+                overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
+            } else {
+                input.latch_key_press(KeyCode::Escape);
+                input.release_key(KeyCode::Escape);
+            }
+        }
+    }
+    action
+}
+
+/// Loads `path` via [`font_loader::load_font_source`] and registers it onto `renderer`
+/// and `slot` when `slot` is still empty.
+fn install_fallback_font_path_into(
+    renderer: &mut Renderer,
+    slot: &mut Option<SharedFontBytes>,
+    path: &Path,
+) -> Result<bool, String> {
+    if slot.is_some() {
+        return Ok(false);
+    }
+    let src = font_loader::load_font_source(path)
+        .map_err(|err| format!("cannot load fallback font {}: {err}", path.display()))?;
+    renderer
+        .add_fallback_font_source(Arc::clone(&src))
+        .map_err(|err| format!("renderer rejected fallback font {}: {err}", path.display()))?;
+    *slot = Some(src);
+    Ok(true)
 }
 
 /// Validates a `.zip` archive in memory and counts its valid transferable `.sav` files
@@ -1744,5 +2077,317 @@ mod tests {
         assert!(inspect_zip_for_import(&empty_zip).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a minimal offline structurally valid encrypted WOLF `.sav` fixture.
+    fn synthetic_valid_save(label: &str) -> Vec<u8> {
+        let mut name_raw = label.as_bytes().to_vec();
+        name_raw.push(0);
+
+        let mut plain = vec![0u8; wolf_save::HEADER_LEN];
+        plain[0] = 0x11;
+        plain[3] = 0x22;
+        plain[6] = 0x55;
+        plain[9] = 0x33;
+        plain.push(wolf_save::START_BYTE);
+        plain.extend_from_slice(
+            &u16::try_from(name_raw.len())
+                .expect("label fits u16")
+                .to_le_bytes(),
+        );
+        plain.extend_from_slice(&name_raw);
+        plain.extend_from_slice(&0u16.to_le_bytes());
+        plain.extend_from_slice(&[0u8; 56]);
+        plain.extend_from_slice(&[0u8; 170]);
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&0u32.to_le_bytes());
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&2u32.to_le_bytes());
+        plain.extend_from_slice(&10u32.to_le_bytes());
+        plain.extend_from_slice(&20u32.to_le_bytes());
+        plain.extend_from_slice(&0u32.to_le_bytes());
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.push(1);
+        plain.extend_from_slice(&5u32.to_le_bytes());
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.push(1);
+        plain.extend_from_slice(&3u16.to_le_bytes());
+        plain.extend_from_slice(&[b'o', b'k', 0]);
+        plain.extend_from_slice(&[0u8; 82]);
+        plain.extend_from_slice(&[0u8; 2]);
+        plain.extend_from_slice(&[0x6F, 0, 0, 0, 0]);
+        plain.push(0);
+        plain.push(wolf_save::END_BYTE);
+
+        plain[2] = plain[wolf_save::CRYPT_START..]
+            .iter()
+            .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+
+        wolf_save::encrypt(&plain).expect("encrypt synthetic save")
+    }
+
+    #[test]
+    fn saf_import_result_handles_valid_zip_valid_sav_cancelled_and_corrupt() {
+        let dir =
+            std::env::temp_dir().join(format!("wolf_shell_saf_import_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let sys_sav = synthetic_valid_save("sys");
+        let slot1_sav = synthetic_valid_save("slot1");
+        let zip_bytes = save_transfer::write_zip_entries(&[
+            ("System.sav".to_owned(), sys_sav.clone()),
+            ("SaveData01.sav".to_owned(), slot1_sav.clone()),
+        ])
+        .expect("write zip");
+
+        // 1. Cancelled import is silent and writes nothing.
+        let mut overlay = OverlayState::new();
+        let res = stage_saf_import_result(
+            &dir,
+            &mut overlay,
+            SafImportResult {
+                display_name: String::new(),
+                payload: None,
+                error: Some("cancelled".to_owned()),
+            },
+        );
+        assert_eq!(res, None);
+        assert!(overlay.toast.is_none());
+        assert!(overlay.modal.is_none());
+
+        // 2. Explicit SAF error shows error toast.
+        let res = stage_saf_import_result(
+            &dir,
+            &mut overlay,
+            SafImportResult {
+                display_name: "broken.zip".to_owned(),
+                payload: None,
+                error: Some("read_failed".to_owned()),
+            },
+        );
+        assert_eq!(res, None);
+        assert!(overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("read_failed")));
+
+        // 3. Valid ZIP (detected by PK magic even without .zip filename) stages and validates.
+        overlay.toast = None;
+        let staged_zip = stage_saf_import_result(
+            &dir,
+            &mut overlay,
+            SafImportResult {
+                display_name: "picked_document".to_owned(),
+                payload: Some(zip_bytes),
+                error: None,
+            },
+        )
+        .expect("zip must stage");
+        assert!(staged_zip.ends_with(".saf_import_pending.zip"));
+        assert_eq!(inspect_zip_for_import(&staged_zip), Ok(2));
+
+        // 4. Valid single .sav replaces staged file and validates.
+        let staged_sav = stage_saf_import_result(
+            &dir,
+            &mut overlay,
+            SafImportResult {
+                display_name: "SaveData01.sav".to_owned(),
+                payload: Some(slot1_sav),
+                error: None,
+            },
+        )
+        .expect("sav must stage");
+        assert!(staged_sav.ends_with(".saf_import_pending.sav"));
+        assert!(!staged_zip.exists(), "previous staged zip must be cleaned");
+        assert_eq!(inspect_single_sav_for_import(&staged_sav), Ok(()));
+
+        // 5. Corrupt payload fails validation and cleanup deletes the pending file.
+        let corrupt = stage_saf_import_result(
+            &dir,
+            &mut overlay,
+            SafImportResult {
+                display_name: "corrupt.sav".to_owned(),
+                payload: Some(b"not a valid wolf save".to_vec()),
+                error: None,
+            },
+        )
+        .expect("corrupt bytes stage before validation");
+        assert!(inspect_single_sav_for_import(&corrupt).is_err());
+        cleanup_saf_import_staged_files_in(&dir);
+        assert!(!corrupt.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saf_export_result_and_zip_builder_handle_all_outcomes() {
+        let dir =
+            std::env::temp_dir().join(format!("wolf_shell_saf_export_test_{}", std::process::id()));
+        let save_dir = dir.join("Save");
+        let cfg_dir = dir.join("cfg");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&save_dir).expect("create save dir");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        fs::write(save_dir.join("System.sav"), synthetic_valid_save("sys")).expect("write sys");
+        fs::write(
+            save_dir.join("SaveData01.sav"),
+            synthetic_valid_save("slot1"),
+        )
+        .expect("write slot1");
+
+        let (zip_bytes, count) =
+            build_export_save_zip_bytes_in(&save_dir, &cfg_dir).expect("build export zip");
+        assert_eq!(count, 2);
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        let entries = save_transfer::read_zip_entries(&zip_bytes).expect("parse exported zip");
+        assert_eq!(entries.len(), 2);
+        // Temporary zip file inside config_dir must be removed immediately.
+        assert!(fs::read_dir(&cfg_dir)
+            .expect("read cfg dir")
+            .next()
+            .is_none());
+
+        // Success opens SaveTransferDone modal.
+        let mut overlay = OverlayState::new();
+        assert!(apply_saf_export_result(
+            &mut overlay,
+            SafExportResult {
+                success: true,
+                error: None,
+            }
+        ));
+        assert!(matches!(
+            overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::SaveTransferDone {
+                can_restart: false,
+                ..
+            })
+        ));
+
+        // Cancelled is silent.
+        let mut overlay = OverlayState::new();
+        assert!(!apply_saf_export_result(
+            &mut overlay,
+            SafExportResult {
+                success: false,
+                error: Some("cancelled".to_owned()),
+            }
+        ));
+        assert!(overlay.modal.is_none());
+        assert!(overlay.toast.is_none());
+
+        // Error shows error toast.
+        let mut overlay = OverlayState::new();
+        assert!(!apply_saf_export_result(
+            &mut overlay,
+            SafExportResult {
+                success: false,
+                error: Some("write_failed".to_owned()),
+            }
+        ));
+        assert!(overlay.modal.is_none());
+        assert!(overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("write_failed")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_back_core_routes_all_five_branches_and_title_confirm_quit() {
+        let mut overlay = OverlayState::new();
+        let mut input = InputRouter::new();
+        let mut guard = OverwriteGuard::default();
+
+        // Branch 1: modal highest priority.
+        overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
+        overlay.quick_settings.open();
+        overlay.backlog.open_with(&["line".to_owned()]);
+        overlay.clean_view = true;
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            AndroidBackAction::CloseModal
+        );
+
+        // Branch 2: quick settings next.
+        overlay.modal = None;
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            AndroidBackAction::CloseQuickSettings
+        );
+        assert!(!overlay.quick_settings.open);
+
+        // Branch 3: backlog next.
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            AndroidBackAction::CloseBacklog
+        );
+        assert!(!overlay.backlog.open);
+
+        // Branch 4: clean-view next.
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            AndroidBackAction::ExitCleanView
+        );
+        assert!(!overlay.clean_view);
+
+        // Branch 5a: root title opens ConfirmQuit modal and arms release_guard.
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            AndroidBackAction::ForwardCancelOrConfirmExit
+        );
+        assert!(matches!(
+            overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::ConfirmQuit)
+        ));
+        assert!(guard.release_guard);
+
+        // Branch 5b: non-root / in-game forwards cancel key press to InputRouter.
+        overlay.modal = None;
+        guard.release_guard = false;
+        assert_eq!(
+            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, false),
+            AndroidBackAction::ForwardCancelOrConfirmExit
+        );
+        assert!(overlay.modal.is_none());
+        let snap = input.consume_logic_frame_input();
+        assert_ne!(snap.key_bits & key::CANCEL, 0);
+    }
+
+    #[test]
+    fn install_fallback_font_path_into_works_on_offscreen_renderer() {
+        let Some(font_path) = font_loader::discover_desktop_font(Path::new(".")) else {
+            eprintln!("skipping fallback font test: no host system font found");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new_offscreen() else {
+            eprintln!("skipping fallback font test: offscreen renderer unavailable");
+            return;
+        };
+
+        let primary = font_loader::load_font_source(&font_path).expect("load primary font");
+        renderer
+            .set_font_source(primary)
+            .expect("install primary font");
+
+        let mut slot: Option<SharedFontBytes> = None;
+        let missing = Path::new("definitely_missing_fallback_font_file.ttf");
+        assert!(install_fallback_font_path_into(&mut renderer, &mut slot, missing).is_err());
+        assert!(slot.is_none());
+
+        assert_eq!(
+            install_fallback_font_path_into(&mut renderer, &mut slot, &font_path),
+            Ok(true)
+        );
+        assert!(slot.is_some());
+
+        // Second call is a no-op once fallback is already installed.
+        assert_eq!(
+            install_fallback_font_path_into(&mut renderer, &mut slot, &font_path),
+            Ok(false)
+        );
     }
 }

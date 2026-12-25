@@ -395,9 +395,10 @@ pub struct TextStats {
 /// which would turn a real coverage bug into a "looks fine on my machine" render.
 /// With a single-font database the platform fallback family names never resolve,
 /// so `LayoutGlyph::glyph_id == 0` means what it says.
-fn build_font_system(ttf: &[u8]) -> Result<(FontSystem, fontdb::ID, String), TextError> {
-    let (system, id, family, _fallback_ids) = build_font_system_with(ttf, &[])?;
-    Ok((system, id, family))
+fn build_font_system(
+    ttf: &[u8],
+) -> Result<(FontSystem, fontdb::ID, String, Vec<fontdb::ID>), TextError> {
+    build_font_system_with(ttf, &[])
 }
 
 /// Like [`build_font_system`], but adds extra blobs to the same private database.
@@ -443,13 +444,18 @@ fn build_font_system_sources(
         (face.id, family)
     };
     let mut fallback_ids: Vec<fontdb::ID> = Vec::new();
+    for fid in primary_ids {
+        if fid != id && !fallback_ids.contains(&fid) {
+            fallback_ids.push(fid);
+        }
+    }
     for source in fallbacks {
         if source.as_ref().as_ref().is_empty() {
             continue;
         }
         let added = db.load_font_source(fontdb::Source::Binary(Arc::clone(source)));
         for fid in added {
-            if fid != id && !primary_ids.contains(&fid) && !fallback_ids.contains(&fid) {
+            if fid != id && !fallback_ids.contains(&fid) {
                 fallback_ids.push(fid);
             }
         }
@@ -494,7 +500,7 @@ fn missing_chars(buffer: &Buffer, font_id: fontdb::ID, fallback_ids: &[fontdb::I
 /// `examples/text_blit.rs` does.
 #[must_use]
 pub fn missing_glyphs(font: &[u8], text: &str, size_px: f32) -> Vec<char> {
-    let Ok((mut system, font_id, family)) = build_font_system(font) else {
+    let Ok((mut system, font_id, family, fallback_ids)) = build_font_system(font) else {
         return Vec::new();
     };
     let size = size_px.clamp(MIN_SIZE_PX, MAX_SIZE_PX);
@@ -505,7 +511,7 @@ pub fn missing_glyphs(font: &[u8], text: &str, size_px: f32) -> Vec<char> {
         .color(Color::rgb(255, 255, 255));
     buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
     buffer.shape_until_scroll(&mut system, false);
-    missing_chars(&buffer, font_id, &[])
+    missing_chars(&buffer, font_id, &fallback_ids)
 }
 
 /// One shaped buffer placed on the canvas for this frame.
@@ -1215,6 +1221,91 @@ mod tests {
         assert!(
             missing_chars(&buffer, font_id, &fallback_ids).is_empty(),
             "cosmic-text did not borrow the named fallback for U+25B6"
+        );
+    }
+
+    /// Multi-face `.ttc` collections (such as `msyhbd.ttc`, `msgothic.ttc`, or
+    /// `NotoSansCJK-Regular.ttc`) register multiple `fontdb::ID`s from the primary
+    /// blob. Every sister face must be included in `fallback_ids` so `missing_chars`
+    /// treats glyphs drawn by sibling faces in the same `.ttc` as covered.
+    #[test]
+    fn multi_face_ttc_primary_registers_sister_faces_as_covered() {
+        let ttc = windows_font("msgothic.ttc")
+            .or_else(|| windows_font("msyhbd.ttc"))
+            .or_else(|| windows_font("msyh.ttc"))
+            .or_else(|| std::fs::read("/System/Library/Fonts/PingFang.ttc").ok())
+            .or_else(|| {
+                std::fs::read("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").ok()
+            })
+            .or_else(|| std::fs::read("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc").ok());
+        let Some(ttc_bytes) = ttc.filter(|b| !b.is_empty()) else {
+            eprintln!("skipping multi-face .ttc test: no multi-face system .ttc found");
+            return;
+        };
+
+        let primary: SharedFontBytes = Arc::new(ttc_bytes);
+        let (mut system, primary_id, _family, fallback_ids) =
+            build_font_system_sources(&primary, &[]).expect("parse multi-face .ttc");
+
+        let all_faces: Vec<(fontdb::ID, String, u16)> = system
+            .db()
+            .faces()
+            .map(|face| {
+                let name = face
+                    .families
+                    .first()
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_default();
+                (face.id, name, face.weight.0)
+            })
+            .collect();
+        assert!(
+            all_faces.len() > 1,
+            "expected a multi-face .ttc collection, got {} face(s)",
+            all_faces.len()
+        );
+        assert_eq!(fallback_ids.len(), all_faces.len() - 1);
+        assert!(!fallback_ids.contains(&primary_id));
+        for &(fid, _, _) in &all_faces {
+            assert!(
+                fid == primary_id || fallback_ids.contains(&fid),
+                "sister face {fid:?} from primary .ttc was missing from fallback_ids"
+            );
+        }
+
+        // Shape using a sister face from the same `.ttc` and verify `missing_chars`
+        // treats it as covered with `fallback_ids` (whereas an empty fallback list
+        // would falsely flag it as missing).
+        let (sister_id, sister_family, sister_weight) = all_faces
+            .iter()
+            .find(|(fid, name, _)| *fid != primary_id && !name.is_empty())
+            .cloned()
+            .expect("at least one named sister face in .ttc");
+        let size = 20.0_f32;
+        let mut buffer = Buffer::new(&mut system, Metrics::new(size, size * LINE_HEIGHT_FACTOR));
+        let attrs = Attrs::new()
+            .family(Family::Name(&sister_family))
+            .weight(Weight(sister_weight))
+            .color(Color::rgb(255, 255, 255));
+        buffer.set_text("A", &attrs, Shaping::Advanced, Some(Align::Left));
+        buffer.shape_until_scroll(&mut system, false);
+
+        let used_sister = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .any(|g| g.glyph_id != 0 && g.font_id == sister_id);
+        assert!(
+            used_sister,
+            "expected shaping with {sister_family:?} to select sister face {sister_id:?}"
+        );
+        assert_eq!(
+            missing_chars(&buffer, primary_id, &[]),
+            vec!['A'],
+            "without sister faces in fallback_ids, sister glyphs would be flagged missing"
+        );
+        assert!(
+            missing_chars(&buffer, primary_id, &fallback_ids).is_empty(),
+            "sister face from primary .ttc must be treated as covered"
         );
     }
 

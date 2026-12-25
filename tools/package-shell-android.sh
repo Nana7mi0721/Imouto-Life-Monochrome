@@ -1,0 +1,1054 @@
+#!/usr/bin/env bash
+# tools/package-shell-android.sh - standalone Android arm64-v8a APK packager for wolf-shell (android-shell/).
+#
+# Produces:
+#   <out-dir>/
+#     ImoutoLife-<version>-shell-android-arm64.apk   (when Gradle runs)
+#     SHA256SUMS.txt                                 (LF, double-space SHA-256 manifest)
+#
+# Staging contract (aligned with crates/wolf-shell/src/android_entry.rs & android_staging.rs):
+#   - Non-media allowlist staged via tools/package/release_data.py + release-data.manifest
+#     (excludes media prefixes and desktop-only oversized Japanese fonts; keeps Lolita.ttf
+#     and clean Save/System.sav with zero SaveData*.sav / *.prev / _bg_resume.sav)
+#   - Data/staging_manifest.txt (UTF-8, LF): sorted `<rel_posix_path>\t<byte_size>` entries
+#   - Data/.staging_stamp       (UTF-8, LF): `<version>-<12-hex SHA-256 over manifest + media.pak size>`
+#   - Data/media.pak            (uncompressed in APK via noCompress += listOf("pak"))
+#   - android-shell/app/src/main/assets/Data is ALWAYS removed on EXIT via trap.
+#
+# Usage:
+#   bash tools/package-shell-android.sh [options]
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO"
+
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
+VERSION=""
+DATA_ROOT="work/Data"
+OUT_DIR=""
+SYSTEM_SAVE_OPT=""
+MEDIA_PAK_OPT=""
+SO_OPT=""
+STAGE_OUT_OPT=""
+BUILD_MODE="debug"
+KEYSTORE_OPT=""
+KS_USER_OPT=""
+KS_PASS_OPT=""
+GRADLE_OPT=""
+SKIP_BUILD=0
+SKIP_GRADLE=0
+DRY_RUN=0
+
+MANIFEST="$REPO/tools/package/release-data.manifest"
+RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
+RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
+BUILD_SHELL_ANDROID_SCRIPT="$REPO/tools/build-shell-android.sh"
+
+ANDROID_SHELL_DIR="$REPO/android-shell"
+APP_MAIN_DIR="$ANDROID_SHELL_DIR/app/src/main"
+ASSETS_DIR="$APP_MAIN_DIR/assets"
+STAGE_DATA_DIR="$ASSETS_DIR/Data"
+JNILIBS_DIR="$APP_MAIN_DIR/jniLibs/arm64-v8a"
+JNILIBS_SO="$JNILIBS_DIR/libwolf_shell.so"
+DEFAULT_MEDIA_PAK="$REPO/work/out/android/media.pak"
+
+MEDIA_PREFIXES=(
+    "Picture/"
+    "cg/"
+    "BGM/"
+    "SE/"
+    "CharaChip/"
+    "SystemFile/"
+    "BalloonBase_CafeLatte/"
+)
+
+ANDROID_EXCLUDED_FONTS=(
+    "◆GenJyuuGothicX-P-Bold.ttf"
+    "07やさしさゴシックボールド.ttf"
+)
+
+ASSETS_DIR_EXISTED=1
+TMP_WORK_DIR=""
+
+usage() {
+    cat <<'USAGE'
+Usage: tools/package-shell-android.sh [options]
+
+  --version <ver>       Package version (default: [workspace.package] in Cargo.toml;
+                        must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$)
+  --data-root <dir>     Unpacked game data root (default: work/Data)
+  --out-dir <dir>       Output directory (default: work/out/dist/shell-android/<version>)
+  --system-save <file>  Clean retail System.sav (default: work/out/retail_saves/System.sav,
+                        fallback: <data-root>/Save/System.sav)
+  --media-pak <file>    Prebuilt media.pak to embed uncompressed as Data/media.pak
+                        (default: reuse work/out/android/media.pak with --skip-build,
+                        otherwise pack media prefixes from --data-root via media-pack)
+  --so <file>           Prebuilt libwolf_shell.so (implies skipping build-shell-android.sh)
+  --skip-build          Reuse existing libwolf_shell.so (or --so) and existing media.pak
+  --skip-gradle         Run full staging, manifest/stamp generation, and release_audit.py,
+                        then stop before invoking Gradle
+  --stage-out <dir>     Copy generated assets/Data tree to <dir>/Data before EXIT cleanup
+                        (useful with --skip-gradle for CI and offline verification)
+  --debug               Assemble debug APK via :app:assembleDebug (default)
+  --release             Assemble release APK via :app:assembleRelease
+                        (requires --keystore or IMOUTO_KEYSTORE_FILE)
+  --keystore <file>     Signing keystore path (mapped to IMOUTO_KEYSTORE_FILE)
+  --ks-user <alias>     Keystore key alias (mapped to IMOUTO_KEY_ALIAS)
+  --ks-pass <pass>      Keystore & key password (mapped to IMOUTO_KEYSTORE_PASSWORD
+                        and IMOUTO_KEY_PASSWORD)
+  --gradle <path>       Gradle or gradlew executable (auto-detects android-shell/gradlew,
+                        GRADLE_BIN, or gradle on PATH)
+  --dry-run             Validate inputs/paths and print planned steps without writing files
+  -h, --help            Show this help message
+USAGE
+}
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+need_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: option requires a non-empty value: $1" >&2
+        exit 2
+    fi
+}
+
+validate_version() {
+    local version="$1"
+    case "$version" in
+        ''|*..*|*[!0-9A-Za-z._+-]*)
+            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+    case "$version" in
+        [0-9A-Za-z]*) ;;
+        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
+    esac
+}
+
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+to_posix_path() {
+    local raw="$1"
+    [ -n "$raw" ] || return 0
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -u "$raw"
+    else
+        printf '%s\n' "$raw"
+    fi
+}
+
+to_native_path() {
+    local raw="$1"
+    [ -n "$raw" ] || return 0
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$raw"
+    else
+        printf '%s\n' "$raw"
+    fi
+}
+
+abs_path() {
+    local raw path
+    raw="$(to_posix_path "$1")"
+    case "$raw" in
+        /*) path="$raw" ;;
+        *) path="$REPO/$raw" ;;
+    esac
+    realpath -m -- "$path"
+}
+
+find_python() {
+    local candidate
+    for candidate in "${PYTHON_BIN:-}" "${PYTHON:-}" python3 python; do
+        [ -n "$candidate" ] || continue
+        if command -v "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+
+require_under_work_out() {
+    local label="$1"
+    local target
+    target="$(realpath -m -- "$2")"
+    case "$target" in
+        "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
+            die "refusing $label at work/out root: $target" ;;
+        "$WORK_OUT_ROOT/"*)
+            return 0 ;;
+    esac
+    if is_windows_host; then
+        local root_lower target_lower
+        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        case "$target_lower" in
+            "$root_lower"|"$root_lower/")
+                die "refusing $label at work/out root: $target" ;;
+            "$root_lower/"*)
+                return 0 ;;
+        esac
+    fi
+    die "refusing $label outside work/out: $target"
+}
+
+safe_rm_rf_work_out() {
+    require_under_work_out "deletion" "$1"
+    rm -rf -- "$(realpath -m -- "$1")"
+}
+
+windows_drive_roots() {
+    command -v mount >/dev/null 2>&1 || return 0
+    mount | sed -n 's/^\([A-Za-z]\): on \(\/[A-Za-z]\) .*/\2/p' | sort -u
+}
+
+is_valid_android_sdk_dir() {
+    local dir="$1"
+    [ -d "$dir/platform-tools" ] && [ -d "$dir/build-tools" ]
+}
+
+SDK_DIR=""
+find_android_sdk() {
+    local raw candidate
+
+    for raw in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+        [ -n "$raw" ] || continue
+        candidate="$(to_posix_path "$raw")"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+
+    for candidate in "/d/Program/Android/Sdk" "/d/ProgramData/android-sdk"; do
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+
+    for raw in "${PROGRAMDATA:-}"; do
+        [ -n "$raw" ] || continue
+        candidate="$(to_posix_path "$raw")/android-sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+
+    for raw in $(windows_drive_roots); do
+        candidate="$raw/ProgramData/android-sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    done
+
+    if [ -n "${LOCALAPPDATA:-}" ]; then
+        candidate="$(to_posix_path "$LOCALAPPDATA")/Android/Sdk"
+        if is_valid_android_sdk_dir "$candidate"; then
+            SDK_DIR="$candidate"
+            return 0
+        fi
+    fi
+
+    if [ -n "${HOME:-}" ]; then
+        for candidate in "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
+            if is_valid_android_sdk_dir "$candidate"; then
+                SDK_DIR="$candidate"
+                return 0
+            fi
+        done
+    fi
+
+    return 1
+}
+
+GRADLE_CMD=""
+find_gradle() {
+    local candidate
+
+    if [ -n "$GRADLE_OPT" ]; then
+        candidate="$(abs_path "$GRADLE_OPT")"
+        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]] || [[ "$candidate" == *.cmd ]]; }; then
+            GRADLE_CMD="$candidate"
+            return 0
+        fi
+        return 1
+    fi
+
+    if [ -x "$ANDROID_SHELL_DIR/gradlew" ]; then
+        GRADLE_CMD="$ANDROID_SHELL_DIR/gradlew"
+        return 0
+    fi
+    if is_windows_host && [ -f "$ANDROID_SHELL_DIR/gradlew.bat" ]; then
+        GRADLE_CMD="$ANDROID_SHELL_DIR/gradlew.bat"
+        return 0
+    fi
+
+    if [ -n "${GRADLE_BIN:-}" ]; then
+        candidate="$(to_posix_path "$GRADLE_BIN")"
+        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]] || [[ "$candidate" == *.cmd ]]; }; then
+            GRADLE_CMD="$candidate"
+            return 0
+        fi
+    fi
+
+    for candidate in gradle gradle.bat; do
+        local resolved
+        resolved="$(command -v "$candidate" 2>/dev/null || true)"
+        if [ -n "$resolved" ]; then
+            GRADLE_CMD="$resolved"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+find_media_pack_bin() {
+    local candidate
+    for candidate in \
+        "$REPO/target/release-dist/media-pack.exe" \
+        "$REPO/target/release-dist/media-pack"
+    do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version=*)     VERSION="${1#*=}"; [ -n "$VERSION" ] || die "--version requires a value"; shift ;;
+        --version)       need_arg "$@"; VERSION="$2"; shift 2 ;;
+        --data-root=*)   DATA_ROOT="${1#*=}"; [ -n "$DATA_ROOT" ] || die "--data-root requires a value"; shift ;;
+        --data-root)     need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
+        --out-dir=*)     OUT_DIR="${1#*=}"; [ -n "$OUT_DIR" ] || die "--out-dir requires a value"; shift ;;
+        --out-dir)       need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
+        --system-save=*) SYSTEM_SAVE_OPT="${1#*=}"; [ -n "$SYSTEM_SAVE_OPT" ] || die "--system-save requires a value"; shift ;;
+        --system-save)   need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
+        --media-pak=*)   MEDIA_PAK_OPT="${1#*=}"; [ -n "$MEDIA_PAK_OPT" ] || die "--media-pak requires a value"; shift ;;
+        --media-pak)     need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
+        --so=*)          SO_OPT="${1#*=}"; [ -n "$SO_OPT" ] || die "--so requires a value"; shift ;;
+        --so)            need_arg "$@"; SO_OPT="$2"; shift 2 ;;
+        --stage-out=*)   STAGE_OUT_OPT="${1#*=}"; [ -n "$STAGE_OUT_OPT" ] || die "--stage-out requires a value"; shift ;;
+        --stage-out)     need_arg "$@"; STAGE_OUT_OPT="$2"; shift 2 ;;
+        --keystore=*)    KEYSTORE_OPT="${1#*=}"; [ -n "$KEYSTORE_OPT" ] || die "--keystore requires a value"; shift ;;
+        --keystore)      need_arg "$@"; KEYSTORE_OPT="$2"; shift 2 ;;
+        --ks-user=*)     KS_USER_OPT="${1#*=}"; [ -n "$KS_USER_OPT" ] || die "--ks-user requires a value"; shift ;;
+        --ks-user)       need_arg "$@"; KS_USER_OPT="$2"; shift 2 ;;
+        --ks-pass=*)     KS_PASS_OPT="${1#*=}"; [ -n "$KS_PASS_OPT" ] || die "--ks-pass requires a value"; shift ;;
+        --ks-pass)       need_arg "$@"; KS_PASS_OPT="$2"; shift 2 ;;
+        --gradle=*)      GRADLE_OPT="${1#*=}"; [ -n "$GRADLE_OPT" ] || die "--gradle requires a value"; shift ;;
+        --gradle)        need_arg "$@"; GRADLE_OPT="$2"; shift 2 ;;
+        --debug)         BUILD_MODE="debug"; shift ;;
+        --release)       BUILD_MODE="release"; shift ;;
+        --skip-build)    SKIP_BUILD=1; shift ;;
+        --skip-gradle)   SKIP_GRADLE=1; shift ;;
+        --dry-run)       DRY_RUN=1; shift ;;
+        -h|--help)       usage; exit 0 ;;
+        *)               echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# 1. Validate version, Python, and required repo helpers.
+if [ -z "$VERSION" ]; then
+    VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' "$REPO/Cargo.toml" \
+        | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n1)"
+fi
+[ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
+validate_version "$VERSION"
+
+PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
+    die "Python 3.9 or newer is required: $PYTHON_BIN"
+
+[ -f "$MANIFEST" ] || die "release manifest not found: $MANIFEST"
+[ -f "$RELEASE_DATA_TOOL" ] || die "release data helper not found: $RELEASE_DATA_TOOL"
+[ -f "$RELEASE_AUDIT_TOOL" ] || die "release audit helper not found: $RELEASE_AUDIT_TOOL"
+[ -f "$ANDROID_SHELL_DIR/app/build.gradle.kts" ] || \
+    die "Android shell Gradle build file missing: $ANDROID_SHELL_DIR/app/build.gradle.kts"
+
+# 2. Validate signing options early so --release without keystore fails fast.
+KEYSTORE_PATH=""
+if [ -n "$KEYSTORE_OPT" ]; then
+    KEYSTORE_PATH="$(abs_path "$KEYSTORE_OPT")"
+    [ -f "$KEYSTORE_PATH" ] || die "keystore file not found: $KEYSTORE_PATH"
+elif [ -n "${IMOUTO_KEYSTORE_FILE:-}" ]; then
+    KEYSTORE_PATH="$(abs_path "$IMOUTO_KEYSTORE_FILE")"
+    [ -f "$KEYSTORE_PATH" ] || die "IMOUTO_KEYSTORE_FILE does not exist: $KEYSTORE_PATH"
+fi
+
+if [ "$BUILD_MODE" = "release" ] && [ -z "$KEYSTORE_PATH" ]; then
+    die "--release requires --keystore <file> (or IMOUTO_KEYSTORE_FILE); for unsigned/local builds use --debug"
+fi
+
+if [ "$BUILD_MODE" = "release" ]; then
+    GRADLE_TASK=":app:assembleRelease"
+    SO_PROFILE="release-dist"
+else
+    GRADLE_TASK=":app:assembleDebug"
+    SO_PROFILE="dev"
+fi
+
+# 3. Validate data root, System.sav, output paths, media.pak, and .so inputs.
+DATA_ROOT="$(abs_path "$DATA_ROOT")"
+[ -d "$DATA_ROOT/BasicData" ] || die "data root has no BasicData directory: $DATA_ROOT"
+
+if [ -z "$OUT_DIR" ]; then
+    OUT_DIR="$REPO/work/out/dist/shell-android/$VERSION"
+fi
+OUT_DIR="$(abs_path "$OUT_DIR")"
+
+STAGE_OUT_DIR=""
+if [ -n "$STAGE_OUT_OPT" ]; then
+    STAGE_OUT_DIR="$(abs_path "$STAGE_OUT_OPT")"
+    case "$STAGE_OUT_DIR" in
+        ""|"/"|"$REPO"|"$REPO/"|"$ASSETS_DIR"|"$STAGE_DATA_DIR")
+            die "refusing unsafe --stage-out path: $STAGE_OUT_DIR" ;;
+    esac
+fi
+
+SYSTEM_SAVE=""
+SYSTEM_SAVE_SOURCE=""
+if [ -n "$SYSTEM_SAVE_OPT" ]; then
+    SYSTEM_SAVE="$(abs_path "$SYSTEM_SAVE_OPT")"
+    SYSTEM_SAVE_SOURCE="--system-save"
+elif [ -f "$REPO/work/out/retail_saves/System.sav" ]; then
+    SYSTEM_SAVE="$REPO/work/out/retail_saves/System.sav"
+    SYSTEM_SAVE_SOURCE="work/out/retail_saves/System.sav"
+elif [ -f "$DATA_ROOT/Save/System.sav" ]; then
+    SYSTEM_SAVE="$DATA_ROOT/Save/System.sav"
+    SYSTEM_SAVE_SOURCE="$DATA_ROOT/Save/System.sav (fallback)"
+    echo "warning: clean retail System.sav not found at work/out/retail_saves/System.sav" >&2
+    echo "warning: falling back to $SYSTEM_SAVE" >&2
+else
+    die "no clean System.sav template found (checked work/out/retail_saves/System.sav and $DATA_ROOT/Save/System.sav)"
+fi
+[ -s "$SYSTEM_SAVE" ] || die "System.sav template is missing or empty: $SYSTEM_SAVE"
+[ "$(basename "$SYSTEM_SAVE" | tr '[:upper:]' '[:lower:]')" = "system.sav" ] || \
+    die "System.sav template must be named System.sav: $SYSTEM_SAVE"
+
+MEDIA_PAK_MODE=""
+MEDIA_PAK_SRC=""
+if [ -n "$MEDIA_PAK_OPT" ]; then
+    MEDIA_PAK_SRC="$(abs_path "$MEDIA_PAK_OPT")"
+    [ -s "$MEDIA_PAK_SRC" ] || die "specified --media-pak is missing or empty: $MEDIA_PAK_SRC"
+    MEDIA_PAK_MODE="prebuilt"
+elif [ "$SKIP_BUILD" -eq 1 ] && [ -s "$DEFAULT_MEDIA_PAK" ]; then
+    MEDIA_PAK_SRC="$DEFAULT_MEDIA_PAK"
+    MEDIA_PAK_MODE="reused"
+else
+    MEDIA_PAK_SRC="$DEFAULT_MEDIA_PAK"
+    MEDIA_PAK_MODE="build-pack"
+fi
+
+SO_SRC=""
+SO_MODE=""
+if [ -n "$SO_OPT" ]; then
+    SO_SRC="$(abs_path "$SO_OPT")"
+    [ -s "$SO_SRC" ] || die "specified --so is missing or empty: $SO_SRC"
+    SO_MODE="prebuilt"
+elif [ "$SKIP_BUILD" -eq 1 ]; then
+    SO_SRC="$JNILIBS_SO"
+    SO_MODE="reused"
+else
+    SO_SRC="$JNILIBS_SO"
+    SO_MODE="build"
+fi
+
+if [ -n "$GRADLE_OPT" ]; then
+    find_gradle || die "specified --gradle executable not found or not executable: $GRADLE_OPT"
+fi
+
+APK_NAME="ImoutoLife-${VERSION}-shell-android-arm64.apk"
+APK_PATH="$OUT_DIR/$APK_NAME"
+SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
+
+echo "==> wolf-shell Android APK packager"
+echo "    version     : $VERSION ($BUILD_MODE, task=$GRADLE_TASK)"
+echo "    data-root   : $DATA_ROOT"
+echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
+echo "    media-pak   : $MEDIA_PAK_SRC ($MEDIA_PAK_MODE)"
+echo "    native-so   : $SO_SRC ($SO_MODE)"
+echo "    stage-dir   : $STAGE_DATA_DIR (auto-cleaned on EXIT)"
+if [ -n "$STAGE_OUT_DIR" ]; then
+    echo "    stage-out   : $STAGE_OUT_DIR/Data"
+fi
+echo "    out-dir     : $OUT_DIR"
+if [ "$SKIP_GRADLE" -eq 0 ]; then
+    echo "    apk         : $APK_PATH"
+fi
+
+# 4. Dry-run mode: validate inputs and print planned pipeline without modifying any files.
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "==> [dry-run] Step 1/5: native library (libwolf_shell.so)"
+    case "$SO_MODE" in
+        prebuilt)
+            echo "    would copy prebuilt --so: $SO_SRC -> $JNILIBS_SO" ;;
+        reused)
+            if [ -s "$JNILIBS_SO" ]; then
+                echo "    would reuse existing: $JNILIBS_SO (--skip-build)"
+            else
+                echo "    would require existing: $JNILIBS_SO (--skip-build; currently absent)"
+            fi ;;
+        build)
+            echo "    would run: bash tools/build-shell-android.sh --profile $SO_PROFILE --out-dir $JNILIBS_DIR" ;;
+    esac
+
+    echo "==> [dry-run] Step 2/5: media.pak"
+    case "$MEDIA_PAK_MODE" in
+        prebuilt)
+            echo "    would embed prebuilt --media-pak: $MEDIA_PAK_SRC -> $STAGE_DATA_DIR/media.pak" ;;
+        reused)
+            echo "    would reuse existing media.pak: $MEDIA_PAK_SRC (--skip-build)" ;;
+        build-pack)
+            if MEDIA_PACK_BIN_FOUND="$(find_media_pack_bin)"; then
+                echo "    media-pack available: $MEDIA_PACK_BIN_FOUND"
+            else
+                echo "    would build: cargo build -q --profile release-dist -p wolf-format --bin media-pack"
+            fi
+            echo "    would pack media prefixes (${MEDIA_PREFIXES[*]}) from $DATA_ROOT -> $MEDIA_PAK_SRC" ;;
+    esac
+
+    echo "==> [dry-run] Step 3/5: stage assets/Data, generate manifest & stamp, audit"
+    if [ "$MEDIA_PAK_MODE" = "build-pack" ]; then
+        PLAN_ARGS=(
+            "$(to_native_path "$RELEASE_DATA_TOOL")" plan
+            --root "$(to_native_path "$DATA_ROOT")"
+            --manifest "$(to_native_path "$MANIFEST")"
+            --system-save "$(to_native_path "$SYSTEM_SAVE")"
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            PLAN_ARGS+=(--exclude-prefix "$prefix")
+        done
+        for font in "${ANDROID_EXCLUDED_FONTS[@]}"; do
+            if grep -Fqx -- "$font" "$MANIFEST"; then
+                PLAN_ARGS+=(--exclude-file "$font")
+            fi
+        done
+        "$PYTHON_BIN" "${PLAN_ARGS[@]}"
+    else
+        "$PYTHON_BIN" - \
+            "$(to_native_path "$REPO/tools/package")" \
+            "$(to_native_path "$DATA_ROOT")" \
+            "$(to_native_path "$MANIFEST")" \
+            "$(to_native_path "$SYSTEM_SAVE")" \
+            "$(to_native_path "$MEDIA_PAK_SRC")" \
+            "${MEDIA_PREFIXES[@]}" \
+            -- \
+            "${ANDROID_EXCLUDED_FONTS[@]}" <<'PY'
+import sys
+from pathlib import Path
+
+pkg_dir = Path(sys.argv[1])
+root = Path(sys.argv[2]).resolve()
+manifest = Path(sys.argv[3]).resolve()
+system_save = Path(sys.argv[4]).resolve()
+media_pak = Path(sys.argv[5]).resolve()
+rest = sys.argv[6:]
+sep = rest.index("--")
+prefixes = rest[:sep]
+excluded_fonts = rest[sep + 1 :]
+
+sys.path.insert(0, str(pkg_dir))
+import release_data  # noqa: E402
+
+excludes = release_data.normalize_prefixes(prefixes + excluded_fonts)
+entries = release_data.filter_entries(release_data.read_manifest(manifest), excludes)
+sizes, total = release_data.manifest_files(root, entries)
+save_size = release_data.validate_system_save(system_save).stat().st_size
+media_size = media_pak.stat().st_size
+print(
+    f"    non-media manifest plan: {len(entries)} files / {total} bytes "
+    f"(+ Save/System.sav {save_size} bytes, + media.pak {media_size} bytes)"
+)
+PY
+    fi
+    echo "    would generate: $STAGE_DATA_DIR/staging_manifest.txt (UTF-8, LF)"
+    echo "    would generate: $STAGE_DATA_DIR/.staging_stamp (<version>-<12hex>, LF)"
+    echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $STAGE_DATA_DIR --platform generic"
+    if [ -n "$STAGE_OUT_DIR" ]; then
+        echo "    would copy    : $STAGE_DATA_DIR -> $STAGE_OUT_DIR/Data"
+    fi
+
+    echo "==> [dry-run] Step 4/5: Gradle assembly"
+    if [ "$SKIP_GRADLE" -eq 1 ]; then
+        echo "    would skip Gradle (--skip-gradle)"
+    else
+        if find_gradle; then
+            echo "    gradle        : $GRADLE_CMD"
+        else
+            echo "    gradle        : not detected (real run needs android-shell/gradlew, --gradle, GRADLE_BIN, or gradle on PATH)"
+        fi
+        if find_android_sdk; then
+            echo "    android-sdk   : $SDK_DIR"
+        else
+            echo "    android-sdk   : not detected (real run needs ANDROID_HOME / ANDROID_SDK_ROOT)"
+        fi
+        echo "    would run     : (cd $ANDROID_SHELL_DIR && <gradle> $GRADLE_TASK --no-daemon)"
+    fi
+
+    echo "==> [dry-run] Step 5/5: APK verification, SHA256SUMS.txt, and audit"
+    if [ "$SKIP_GRADLE" -eq 1 ]; then
+        echo "    would skip APK export and SHA256SUMS.txt (--skip-gradle)"
+    else
+        echo "    would copy APK: <gradle-output> -> $APK_PATH"
+        echo "    would inspect : lib/arm64-v8a/libwolf_shell.so, uncompressed assets/Data/media.pak,"
+        echo "                    assets/Data/staging_manifest.txt, assets/Data/.staging_stamp,"
+        echo "                    assets/Data/Save/System.sav, zero SaveData*.sav"
+        echo "    would write   : $SUMS_PATH (LF, double-space SHA-256)"
+        echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $OUT_DIR --platform generic"
+    fi
+    echo "dry-run: exiting without modifying any files."
+    exit 0
+fi
+
+# 5. Real run: install strict EXIT cleanup trap before creating any staged or temp files.
+if [ -d "$ASSETS_DIR" ]; then
+    ASSETS_DIR_EXISTED=1
+else
+    ASSETS_DIR_EXISTED=0
+fi
+
+cleanup() {
+    local expected actual
+    expected="$(realpath -m -- "$REPO/android-shell/app/src/main/assets/Data")"
+    if [ -n "${STAGE_DATA_DIR:-}" ] && { [ -d "$STAGE_DATA_DIR" ] || [ -e "$STAGE_DATA_DIR" ]; }; then
+        actual="$(realpath -m -- "$STAGE_DATA_DIR")"
+        if [ "$actual" = "$expected" ]; then
+            rm -rf -- "$actual"
+            echo "==> cleaned temporary staging directory: $actual"
+        else
+            echo "warning: refusing to delete unexpected staging path: $actual" >&2
+        fi
+    fi
+    if [ "$ASSETS_DIR_EXISTED" -eq 0 ] && [ -d "$ASSETS_DIR" ]; then
+        rmdir -- "$ASSETS_DIR" 2>/dev/null || true
+    fi
+    if [ -n "$TMP_WORK_DIR" ] && [ -e "$TMP_WORK_DIR" ]; then
+        safe_rm_rf_work_out "$TMP_WORK_DIR"
+    fi
+}
+trap cleanup EXIT
+
+TMP_WORK_DIR="$REPO/work/out/shell-android-stage.$$"
+mkdir -p "$TMP_WORK_DIR"
+
+# 6. Prepare native library libwolf_shell.so (only required when Gradle will run).
+if [ "$SKIP_GRADLE" -eq 0 ]; then
+    case "$SO_MODE" in
+        prebuilt)
+            echo "==> Step 1/5: copying prebuilt libwolf_shell.so -> $JNILIBS_SO"
+            mkdir -p "$JNILIBS_DIR"
+            if [ "$(realpath -m -- "$SO_SRC")" != "$(realpath -m -- "$JNILIBS_SO")" ]; then
+                cp -f -- "$SO_SRC" "$JNILIBS_SO"
+            fi
+            ;;
+        reused)
+            echo "==> Step 1/5: reusing existing libwolf_shell.so (--skip-build)"
+            [ -s "$JNILIBS_SO" ] || \
+                die "existing libwolf_shell.so not found at $JNILIBS_SO (run without --skip-build or pass --so FILE)"
+            ;;
+        build)
+            echo "==> Step 1/5: building libwolf_shell.so via tools/build-shell-android.sh (--profile $SO_PROFILE)"
+            [ -f "$BUILD_SHELL_ANDROID_SCRIPT" ] || \
+                die "Android shell build script missing: $BUILD_SHELL_ANDROID_SCRIPT"
+            bash "$BUILD_SHELL_ANDROID_SCRIPT" --profile "$SO_PROFILE" --out-dir "$JNILIBS_DIR"
+            [ -s "$JNILIBS_SO" ] || die "build-shell-android.sh did not produce: $JNILIBS_SO"
+            ;;
+    esac
+else
+    echo "==> Step 1/5: skipping native .so installation (--skip-gradle)"
+fi
+
+# 7. Prepare media.pak (embed prebuilt, reuse, or pack from --data-root via media-pack).
+case "$MEDIA_PAK_MODE" in
+    prebuilt)
+        echo "==> Step 2/5: using prebuilt media.pak (--media-pak): $MEDIA_PAK_SRC"
+        ;;
+    reused)
+        echo "==> Step 2/5: reusing existing media.pak (--skip-build): $MEDIA_PAK_SRC"
+        ;;
+    build-pack)
+        echo "==> Step 2/5: packing media prefixes from $DATA_ROOT -> $MEDIA_PAK_SRC"
+        MEDIA_PACK_BIN=""
+        if ! MEDIA_PACK_BIN="$(find_media_pack_bin)"; then
+            echo "    building media-pack (release-dist)"
+            if [ -f "$REPO/tools/env.sh" ]; then
+                # shellcheck disable=SC1091
+                source "$REPO/tools/env.sh" >/dev/null 2>&1
+            fi
+            cargo build -q --profile release-dist -p wolf-format --bin media-pack
+            MEDIA_PACK_BIN="$(find_media_pack_bin)" || \
+                die "media-pack binary missing after cargo build"
+        fi
+        mkdir -p "$(dirname "$MEDIA_PAK_SRC")"
+        TMP_MEDIA_PAK="$TMP_WORK_DIR/media.pak"
+        PACK_ARGS=(
+            --root "$(to_native_path "$DATA_ROOT")"
+            --manifest "$(to_native_path "$MANIFEST")"
+            --output "$(to_native_path "$TMP_MEDIA_PAK")"
+            --compression auto
+            --zstd-level 9
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            PACK_ARGS+=(--include-prefix "$prefix")
+        done
+        "$MEDIA_PACK_BIN" "${PACK_ARGS[@]}"
+        [ -s "$TMP_MEDIA_PAK" ] || die "media-pack produced an empty archive: $TMP_MEDIA_PAK"
+        mv -f -- "$TMP_MEDIA_PAK" "$MEDIA_PAK_SRC"
+        ;;
+esac
+[ -s "$MEDIA_PAK_SRC" ] || die "media.pak is missing or empty: $MEDIA_PAK_SRC"
+
+# 8. Stage non-media data, embed media.pak, generate staging_manifest.txt & .staging_stamp, and audit.
+echo "==> Step 3/5: staging Data into $STAGE_DATA_DIR"
+if [ -e "$STAGE_DATA_DIR" ]; then
+    rm -rf -- "$STAGE_DATA_DIR"
+fi
+mkdir -p "$ASSETS_DIR"
+
+STAGE_ARGS=(
+    "$(to_native_path "$RELEASE_DATA_TOOL")" stage
+    --root "$(to_native_path "$DATA_ROOT")"
+    --manifest "$(to_native_path "$MANIFEST")"
+    --dest "$(to_native_path "$STAGE_DATA_DIR")"
+    --system-save "$(to_native_path "$SYSTEM_SAVE")"
+)
+for prefix in "${MEDIA_PREFIXES[@]}"; do
+    STAGE_ARGS+=(--exclude-prefix "$prefix")
+done
+for font in "${ANDROID_EXCLUDED_FONTS[@]}"; do
+    STAGE_ARGS+=(--exclude-prefix "$font")
+done
+"$PYTHON_BIN" "${STAGE_ARGS[@]}"
+
+cp -f -- "$MEDIA_PAK_SRC" "$STAGE_DATA_DIR/media.pak"
+
+"$PYTHON_BIN" - \
+    "$(to_native_path "$STAGE_DATA_DIR")" \
+    "$VERSION" \
+    "${ANDROID_EXCLUDED_FONTS[@]}" <<'PY'
+import hashlib
+import os
+import re
+import sys
+from pathlib import Path
+
+stage_dir = Path(sys.argv[1]).resolve()
+version = sys.argv[2]
+excluded_fonts = {name.casefold() for name in sys.argv[3:]}
+
+SKIP_MANIFEST_FILES = {"media.pak", "staging_manifest.txt", ".staging_stamp"}
+SAVEDATA_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def validate_rel(rel: str) -> None:
+    if not rel:
+        fail("staging manifest path must not be empty")
+    if "\x00" in rel or "\\" in rel or ":" in rel or rel.startswith("/"):
+        fail(f"invalid staging manifest path: {rel!r}")
+    for segment in rel.split("/"):
+        if segment in ("", ".", ".."):
+            fail(f"invalid staging manifest path segment in: {rel!r}")
+
+
+media_pak = stage_dir / "media.pak"
+if not media_pak.is_file() or media_pak.stat().st_size <= 0:
+    fail(f"staged Data/media.pak is missing or empty: {media_pak}")
+
+entries: list[tuple[str, int]] = []
+save_entries: list[str] = []
+
+for root, dirnames, filenames in os.walk(stage_dir):
+    dirnames.sort()
+    for dname in dirnames:
+        if Path(root, dname).is_symlink():
+            fail(f"staged Data contains symlink directory: {Path(root, dname)}")
+    for fname in sorted(filenames):
+        full = Path(root, fname)
+        if full.is_symlink():
+            fail(f"staged Data contains symlink file: {full}")
+        rel = full.relative_to(stage_dir).as_posix()
+        validate_rel(rel)
+        lower_name = fname.casefold()
+        if lower_name in excluded_fonts:
+            fail(f"excluded desktop font leaked into staged Data: {rel}")
+        if SAVEDATA_RE.match(fname) or lower_name.endswith(".prev") or lower_name == "_bg_resume.sav":
+            fail(f"dirty save artifact leaked into staged Data: {rel}")
+        if rel.startswith("Save/"):
+            save_entries.append(rel)
+        if rel in SKIP_MANIFEST_FILES:
+            continue
+        entries.append((rel, full.stat().st_size))
+
+entries.sort(key=lambda item: item[0])
+entry_names = [rel for rel, _ in entries]
+
+if "Save/System.sav" not in entry_names:
+    fail("staged Data is missing Save/System.sav")
+if save_entries != ["Save/System.sav"]:
+    fail(f"staged Data/Save/ must contain only System.sav, found: {save_entries}")
+if "Lolita.ttf" not in entry_names:
+    fail("staged Data is missing required font Lolita.ttf")
+
+manifest_lines = ["# Generated by tools/package-shell-android.sh\n"]
+for rel, size in entries:
+    manifest_lines.append(f"{rel}\t{size}\n")
+manifest_text = "".join(manifest_lines)
+manifest_bytes = manifest_text.encode("utf-8")
+
+manifest_path = stage_dir / "staging_manifest.txt"
+tmp_manifest = stage_dir / "staging_manifest.txt.new"
+with tmp_manifest.open("wb") as handle:
+    handle.write(manifest_bytes)
+os.replace(tmp_manifest, manifest_path)
+
+media_size = media_pak.stat().st_size
+stamp_hash = hashlib.sha256()
+stamp_hash.update(manifest_bytes)
+stamp_hash.update(b"\nmedia.pak\t")
+stamp_hash.update(str(media_size).encode("ascii"))
+stamp_hash.update(b"\n")
+stamp_value = f"{version}-{stamp_hash.hexdigest()[:12]}"
+
+stamp_path = stage_dir / ".staging_stamp"
+tmp_stamp = stage_dir / ".staging_stamp.new"
+with tmp_stamp.open("w", encoding="utf-8", newline="\n") as handle:
+    handle.write(f"{stamp_value}\n")
+os.replace(tmp_stamp, stamp_path)
+
+print(
+    f"generated Data/staging_manifest.txt ({len(entries)} entries) "
+    f"and Data/.staging_stamp ({stamp_value}, media.pak={media_size} bytes)"
+)
+PY
+
+echo "==> auditing staged Data directory with release_audit.py"
+"$PYTHON_BIN" "$(to_native_path "$RELEASE_AUDIT_TOOL")" \
+    --dist "$(to_native_path "$STAGE_DATA_DIR")" \
+    --platform generic
+
+if [ -n "$STAGE_OUT_DIR" ]; then
+    echo "==> copying staged Data tree to $STAGE_OUT_DIR/Data"
+    "$PYTHON_BIN" - \
+        "$(to_native_path "$STAGE_DATA_DIR")" \
+        "$(to_native_path "$STAGE_OUT_DIR/Data")" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+dst = Path(sys.argv[2]).resolve()
+dst.parent.mkdir(parents=True, exist_ok=True)
+if dst.exists():
+    shutil.rmtree(dst)
+shutil.copytree(src, dst)
+PY
+fi
+
+if [ "$SKIP_GRADLE" -eq 1 ]; then
+    echo "==> Step 4/5: skipping Gradle assembly (--skip-gradle)"
+    echo "==> Step 5/5: skipping APK verification and SHA256SUMS.txt (--skip-gradle)"
+    if [ -n "$STAGE_OUT_DIR" ]; then
+        echo "staged Data snapshot ready: $STAGE_OUT_DIR/Data"
+    fi
+    exit 0
+fi
+
+# 9. Resolve Gradle, Android SDK, signing environment, and assemble APK.
+echo "==> Step 4/5: assembling Android APK ($GRADLE_TASK)"
+find_gradle || die "Gradle executable not found (checked android-shell/gradlew, --gradle, GRADLE_BIN, and PATH)"
+
+if find_android_sdk; then
+    export ANDROID_HOME="$(to_native_path "$SDK_DIR")"
+    export ANDROID_SDK_ROOT="$ANDROID_HOME"
+    echo "    Android SDK : $SDK_DIR"
+else
+    echo "warning: Android SDK not auto-detected; relying on existing environment or local.properties" >&2
+fi
+
+if [ -n "$KEYSTORE_PATH" ]; then
+    export IMOUTO_KEYSTORE_FILE="$(to_native_path "$KEYSTORE_PATH")"
+fi
+if [ -n "$KS_USER_OPT" ]; then
+    export IMOUTO_KEY_ALIAS="$KS_USER_OPT"
+fi
+if [ -n "$KS_PASS_OPT" ]; then
+    export IMOUTO_KEYSTORE_PASSWORD="$KS_PASS_OPT"
+    export IMOUTO_KEY_PASSWORD="$KS_PASS_OPT"
+fi
+
+echo "    Gradle      : $GRADLE_CMD $GRADLE_TASK --no-daemon"
+(
+    cd "$ANDROID_SHELL_DIR"
+    "$GRADLE_CMD" "$GRADLE_TASK" --no-daemon
+)
+
+BUILT_APK=""
+if [ "$BUILD_MODE" = "release" ]; then
+    APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/release"
+    if [ -f "$APK_CANDIDATE_DIR/app-release.apk" ]; then
+        BUILT_APK="$APK_CANDIDATE_DIR/app-release.apk"
+    else
+        BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
+    fi
+    [ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
+        die "signed release APK not found in $APK_CANDIDATE_DIR (check signing credentials)"
+else
+    APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/debug"
+    if [ -f "$APK_CANDIDATE_DIR/app-debug.apk" ]; then
+        BUILT_APK="$APK_CANDIDATE_DIR/app-debug.apk"
+    else
+        BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
+    fi
+    [ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
+        die "debug APK not found in $APK_CANDIDATE_DIR"
+fi
+
+mkdir -p "$OUT_DIR"
+cp -f -- "$BUILT_APK" "$APK_PATH"
+[ -s "$APK_PATH" ] || die "failed to copy APK to: $APK_PATH"
+
+# 10. Inspect APK archive contents, generate SHA256SUMS.txt, and audit output dir.
+echo "==> Step 5/5: verifying APK, writing SHA256SUMS.txt, and auditing $OUT_DIR"
+"$PYTHON_BIN" - \
+    "$(to_native_path "$APK_PATH")" \
+    "${ANDROID_EXCLUDED_FONTS[@]}" <<'PY'
+import re
+import sys
+import zipfile
+from pathlib import Path, PurePosixPath
+
+apk_path = Path(sys.argv[1]).resolve()
+excluded_fonts = {name.casefold() for name in sys.argv[2:]}
+SAVEDATA_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+with zipfile.ZipFile(apk_path, "r") as zf:
+    bad = zf.testzip()
+    if bad is not None:
+        fail(f"APK zip integrity check failed on entry: {bad}")
+
+    entries = {
+        info.filename.replace("\\", "/"): info
+        for info in zf.infolist()
+        if not info.filename.endswith("/")
+    }
+
+    so_key = "lib/arm64-v8a/libwolf_shell.so"
+    if so_key not in entries or entries[so_key].file_size <= 0:
+        fail(f"APK is missing non-empty {so_key}")
+
+    media_key = "assets/Data/media.pak"
+    if media_key not in entries or entries[media_key].file_size <= 0:
+        fail(f"APK is missing non-empty {media_key}")
+    if entries[media_key].compress_type != zipfile.ZIP_STORED:
+        fail(
+            f"{media_key} must be stored uncompressed (compress_type=0), "
+            f"got {entries[media_key].compress_type}"
+        )
+
+    for required in (
+        "assets/Data/staging_manifest.txt",
+        "assets/Data/.staging_stamp",
+        "assets/Data/Save/System.sav",
+        "assets/Data/Lolita.ttf",
+    ):
+        if required not in entries or entries[required].file_size <= 0:
+            fail(f"APK is missing non-empty required asset: {required}")
+
+    manifest_raw = zf.read("assets/Data/staging_manifest.txt").decode("utf-8")
+    listed = 0
+    for raw_line in manifest_raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "\t" not in line:
+            fail(f"staging_manifest.txt line missing tab size: {line!r}")
+        rel, size_str = line.split("\t", 1)
+        expected_size = int(size_str)
+        apk_asset = f"assets/Data/{rel}"
+        if apk_asset not in entries:
+            fail(f"APK missing asset declared in staging_manifest.txt: {apk_asset}")
+        if entries[apk_asset].file_size != expected_size:
+            fail(
+                f"APK asset size mismatch for {apk_asset}: "
+                f"manifest={expected_size}, apk={entries[apk_asset].file_size}"
+            )
+        listed += 1
+
+    for name in sorted(entries):
+        if not name.startswith("assets/Data/"):
+            continue
+        base = PurePosixPath(name).name
+        lower = base.casefold()
+        if SAVEDATA_RE.match(base) or lower.endswith(".prev") or lower == "_bg_resume.sav":
+            fail(f"APK contains forbidden save artifact: {name}")
+        if lower in excluded_fonts:
+            fail(f"APK contains excluded desktop font: {name}")
+
+print(
+    f"verified APK: {apk_path.name} ({apk_path.stat().st_size} bytes, "
+    f"manifest_entries={listed}, media.pak=stored/{entries[media_key].file_size}B)"
+)
+PY
+
+"$PYTHON_BIN" - \
+    "$(to_native_path "$SUMS_PATH")" \
+    "$(to_native_path "$APK_PATH")" <<'PY'
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+sums_path = Path(sys.argv[1]).resolve()
+apk_path = Path(sys.argv[2]).resolve()
+
+digest = hashlib.sha256()
+with apk_path.open("rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+
+line = f"{digest.hexdigest()}  {apk_path.name}\n"
+tmp_sums = sums_path.with_suffix(".txt.tmp")
+with tmp_sums.open("w", encoding="utf-8", newline="\n") as handle:
+    handle.write(line)
+os.replace(tmp_sums, sums_path)
+print(f"sha256: {line.strip()}")
+PY
+
+"$PYTHON_BIN" "$(to_native_path "$RELEASE_AUDIT_TOOL")" \
+    --dist "$(to_native_path "$OUT_DIR")" \
+    --platform generic
+
+echo "==> Android shell APK package ready"
+echo "    apk  : $APK_PATH"
+echo "    sums : $SUMS_PATH"

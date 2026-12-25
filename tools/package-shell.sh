@@ -284,6 +284,11 @@ for doc in PLAYER_GUIDE.md LICENSE README.md; do
     fi
 done
 
+CARGO_BUILD_ARGS=(build --profile release-dist -p wolf-shell --bin wolf-shell)
+if is_windows_host; then
+    CARGO_BUILD_ARGS+=(--features windows-subsystem)
+fi
+
 TOTAL_STEPS=4
 if [ "$MAKE_NSIS" -eq 1 ]; then
     TOTAL_STEPS=5
@@ -306,7 +311,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ -n "$SHELL_BIN_OPT" ]; then
         echo "    would reuse: $SHELL_BIN (--exe)"
     elif [ "$SKIP_BUILD" -eq 0 ]; then
-        echo "    would run: cargo build -p wolf-shell --profile release-dist"
+        echo "    would run: cargo ${CARGO_BUILD_ARGS[*]}"
     else
         echo "    would reuse: $SHELL_BIN (--skip-build)"
     fi
@@ -378,10 +383,10 @@ fi
 if [ -n "$SHELL_BIN_OPT" ]; then
     echo "==> Step 1/$TOTAL_STEPS: using custom executable (--exe): $SHELL_BIN"
 elif [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "==> Step 1/$TOTAL_STEPS: cargo build -p wolf-shell --profile release-dist"
+    echo "==> Step 1/$TOTAL_STEPS: cargo ${CARGO_BUILD_ARGS[*]}"
     # shellcheck source=/dev/null
     source "$REPO/tools/env.sh" >/dev/null 2>&1
-    cargo build -p wolf-shell --profile release-dist
+    cargo "${CARGO_BUILD_ARGS[@]}"
 else
     echo "==> Step 1/$TOTAL_STEPS: skipping build (--skip-build)"
 fi

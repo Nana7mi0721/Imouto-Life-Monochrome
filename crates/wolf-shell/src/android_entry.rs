@@ -254,8 +254,8 @@ pub mod platform {
     use jni::errors::LogErrorAndDefault;
     use jni::objects::{JByteArray, JObject, JString};
     use jni::refs::Reference;
-    use jni::sys::{jboolean, jint};
-    use jni::EnvUnowned;
+    use jni::sys::{jboolean, jint, jobject};
+    use jni::{jni_sig, jni_str, EnvUnowned, JValue, JavaVM};
 
     use crate::android_staging::{
         is_save_rel_path, validate_staging_rel_path, AndroidUserPaths, OffsetReadPackSource,
@@ -369,6 +369,99 @@ pub mod platform {
         None
     }
 
+    /// Named zero-copy audio [`wolf_format::media_pack::PackSource`] passed to `AudioBridge`.
+    pub type AudioPackSource = (String, Box<dyn wolf_format::media_pack::PackSource + Send>);
+
+    /// Opens both the visual [`wolf_format::media_pack::MediaPack`] and an independent
+    /// audio [`wolf_format::media_pack::PackSource`] pointing at the uncompressed
+    /// `media.pak` entry inside the APK via separate `AAsset_openFileDescriptor64` handles.
+    #[must_use]
+    pub fn open_apk_media_and_audio(
+        app: &AndroidApp,
+    ) -> (
+        Option<wolf_format::media_pack::MediaPack>,
+        Option<AudioPackSource>,
+    ) {
+        let media_pack = open_apk_media_pak(app).and_then(|src| {
+            match wolf_format::media_pack::MediaPack::open_source("apk://media.pak", Box::new(src))
+            {
+                Ok(pack) => Some(pack),
+                Err(err) => {
+                    eprintln!("[wolf-shell] failed to open zero-copy APK media.pak: {err}");
+                    None
+                }
+            }
+        });
+        let audio_pack_source = open_apk_media_pak(app).map(|src| {
+            let boxed: Box<dyn wolf_format::media_pack::PackSource + Send> = Box::new(src);
+            ("apk://media.pak".to_owned(), boxed)
+        });
+        (media_pack, audio_pack_source)
+    }
+
+    /// Invokes `MainActivity.launchImportSavePicker(null)` via JNI so the user can pick
+    /// a `.zip` or `.sav` file through Android's Storage Access Framework.
+    #[allow(unsafe_code)]
+    pub fn call_launch_import_save_picker(app: &AndroidApp) -> Result<(), String> {
+        let vm_ptr = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
+        let activity_ptr = app.activity_as_ptr() as jobject;
+        if vm_ptr.is_null() || activity_ptr.is_null() {
+            return Err("Android JavaVM or Activity pointer is null".to_owned());
+        }
+        // SAFETY: `AndroidApp::vm_as_ptr()` returns the live process-wide `JavaVM*`
+        // owned by Android's `GameActivity` for the lifetime of the native process.
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // SAFETY: `AndroidApp::activity_as_ptr()` is a valid global `jobject`
+            // reference to `MainActivity` owned by `GameActivity`; `JObject` is a
+            // transparent non-owning wrapper with no `Drop` side effects.
+            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+            let null_mimes = JObject::null();
+            env.call_method(
+                &activity,
+                jni_str!("launchImportSavePicker"),
+                jni_sig!("([Ljava/lang/String;)V"),
+                &[JValue::Object(&null_mimes)],
+            )?;
+            Ok(())
+        })
+        .map_err(|err| format!("JNI launchImportSavePicker failed: {err}"))
+    }
+
+    /// Invokes `MainActivity.launchExportSavePicker(suggestedName, payload)` via JNI
+    /// so Android's Storage Access Framework writes the exported save archive.
+    #[allow(unsafe_code)]
+    pub fn call_launch_export_save_picker(
+        app: &AndroidApp,
+        suggested_name: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let vm_ptr = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
+        let activity_ptr = app.activity_as_ptr() as jobject;
+        if vm_ptr.is_null() || activity_ptr.is_null() {
+            return Err("Android JavaVM or Activity pointer is null".to_owned());
+        }
+        // SAFETY: `AndroidApp::vm_as_ptr()` returns the live process-wide `JavaVM*`
+        // owned by Android's `GameActivity` for the lifetime of the native process.
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // SAFETY: `AndroidApp::activity_as_ptr()` is a valid global `jobject`
+            // reference to `MainActivity` owned by `GameActivity`; `JObject` is a
+            // transparent non-owning wrapper with no `Drop` side effects.
+            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+            let j_name = env.new_string(suggested_name)?;
+            let j_payload = env.byte_array_from_slice(payload)?;
+            env.call_method(
+                &activity,
+                jni_str!("launchExportSavePicker"),
+                jni_sig!("(Ljava/lang/String;[B)V"),
+                &[JValue::Object(&j_name), JValue::Object(&j_payload)],
+            )?;
+            Ok(())
+        })
+        .map_err(|err| format!("JNI launchExportSavePicker failed: {err}"))
+    }
+
     fn resolve_apk_staging_stamp(app: &AndroidApp) -> String {
         let Ok(c_path) = CString::new(STAGING_STAMP_ASSET_PATH) else {
             return DEFAULT_STAGING_STAMP.to_owned();
@@ -402,28 +495,25 @@ pub mod platform {
         let paths = AndroidUserPaths::from_files_dir(files_dir);
         let stamp = resolve_apk_staging_stamp(&app);
         let source = Arc::new(ApkAssetSource::new(app.clone()));
-        let progress = StagingPlan::new(paths.clone(), stamp, source)
-            .start()
-            .wait();
-        if let Some(err) = progress.error {
-            eprintln!("[wolf-shell] Android asset staging failed: {err}");
+        let plan = StagingPlan::new(paths.clone(), stamp, source);
+        let opts = android_launch_options(&paths);
+
+        if !plan.needs_staging() {
+            let (media_pack, audio_pack_source) = open_apk_media_and_audio(&app);
+            if let Err(err) = crate::app::run_android_with_media_and_audio(
+                app,
+                opts,
+                media_pack,
+                audio_pack_source,
+            ) {
+                eprintln!("[wolf-shell] Android event loop exited with error: {err}");
+            }
             return;
         }
 
-        let media_pack = open_apk_media_pak(&app).and_then(|src| {
-            match wolf_format::media_pack::MediaPack::open_source("apk://media.pak", Box::new(src))
-            {
-                Ok(pack) => Some(pack),
-                Err(err) => {
-                    eprintln!("[wolf-shell] failed to open zero-copy APK media.pak: {err}");
-                    None
-                }
-            }
-        });
-
-        let opts = android_launch_options(&paths);
-        if let Err(err) = crate::app::run_android_with_media(app, opts, media_pack) {
-            eprintln!("[wolf-shell] Android event loop exited with error: {err}");
+        let worker = plan.start();
+        if let Err(err) = crate::app::run_android_with_staging(app, opts, worker) {
+            eprintln!("[wolf-shell] Android staging event loop exited with error: {err}");
         }
     }
 

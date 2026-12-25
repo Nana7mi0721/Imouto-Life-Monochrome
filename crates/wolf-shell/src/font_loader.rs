@@ -20,6 +20,15 @@ pub const MMAP_THRESHOLD_BYTES: u64 = 256 * 1024;
 pub const WINDOWS_FONT_CANDIDATES: &[&str] =
     &["msyhbd.ttc", "msyh.ttc", "YuGothB.ttc", "msgothic.ttc"];
 
+/// Standard Android system CJK font paths in descending priority for lazy fallback.
+pub const ANDROID_CJK_CANDIDATES: &[&str] = &[
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSansSC-Regular.otf",
+    "/system/fonts/NotoSansJP-Regular.otf",
+    "/system/fonts/DroidSansFallback.ttf",
+];
+
 /// Known bundled font filenames checked under `data_root` and `data_root/Font(s)`.
 pub const BUNDLED_FONT_CANDIDATES: &[&str] = &[
     "Lolita.ttf",
@@ -131,21 +140,69 @@ pub fn load_font_source(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + 
 #[must_use]
 pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
     let system_dirs = windows_system_font_dirs();
-    if let Some(found) = discover_font_in(data_root, &system_dirs) {
-        return Some(found);
-    }
+    discover_font_in(data_root, &system_dirs).or_else(discover_posix_cjk_font)
+}
 
-    for candidate in MACOS_CJK_CANDIDATES
-        .iter()
-        .chain(LINUX_CJK_CANDIDATES.iter())
-    {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
+/// Discovers the primary font file for `data_root`, taking mobile/touch startup latency
+/// into account.
+///
+/// * When `touch_mode || cfg!(target_os = "android")`, checks bundled fonts under
+///   `data_root`, `data_root/Font`, and `data_root/Fonts` FIRST (so mobile devices boot
+///   immediately with the lightweight bundled subset font instead of eagerly parsing an
+///   18–35 MB system `.ttc`), falling back to system CJK fonts only if no bundled font
+///   is present.
+/// * On desktop (`!touch_mode && !cfg!(target_os = "android")`), preserves the exact
+///   [`discover_desktop_font`] precedence (`system > bundled > POSIX CJK`).
+#[must_use]
+pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathBuf> {
+    if touch_mode || cfg!(target_os = "android") {
+        let system_dirs = windows_system_font_dirs();
+        discover_bundled_font(data_root)
+            .or_else(|| {
+                if cfg!(target_os = "android") {
+                    discover_android_cjk_fallback()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| discover_windows_font_in(&system_dirs))
+            .or_else(discover_posix_cjk_font)
+    } else {
+        discover_desktop_font(data_root)
     }
+}
 
-    None
+/// Deterministic primary font discovery over explicit system font directories and
+/// `data_root`, switching precedence between mobile (`bundled > system`) and desktop
+/// (`system > bundled`).
+///
+/// Exposed for unit testing without depending on host OS fonts.
+#[must_use]
+pub fn discover_primary_font_in(
+    data_root: &Path,
+    windows_font_dirs: &[PathBuf],
+    touch_mode: bool,
+) -> Option<PathBuf> {
+    if touch_mode || cfg!(target_os = "android") {
+        discover_bundled_font(data_root).or_else(|| discover_windows_font_in(windows_font_dirs))
+    } else {
+        discover_font_in(data_root, windows_font_dirs)
+    }
+}
+
+/// Returns the first candidate path that exists as a regular file, for lazy on-demand
+/// `mmap` CJK fallback loading when `TextStats::missing` reports uncovered code points.
+#[must_use]
+pub fn discover_cjk_fallback_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|path| path.is_file()).cloned()
+}
+
+/// Discovers the first available Android system CJK font from [`ANDROID_CJK_CANDIDATES`]
+/// for lazy on-demand `mmap` fallback loading.
+#[must_use]
+pub fn discover_android_cjk_fallback() -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = ANDROID_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
+    discover_cjk_fallback_in(&candidates)
 }
 
 /// Deterministic font discovery over explicit system font directories and `data_root`.
@@ -153,7 +210,10 @@ pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
 /// Exposed for unit testing without depending on host OS fonts.
 #[must_use]
 pub fn discover_font_in(data_root: &Path, windows_font_dirs: &[PathBuf]) -> Option<PathBuf> {
-    // 1. Windows system CJK faces.
+    discover_windows_font_in(windows_font_dirs).or_else(|| discover_bundled_font(data_root))
+}
+
+fn discover_windows_font_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in windows_font_dirs {
         for name in WINDOWS_FONT_CANDIDATES {
             let path = dir.join(name);
@@ -162,8 +222,11 @@ pub fn discover_font_in(data_root: &Path, windows_font_dirs: &[PathBuf]) -> Opti
             }
         }
     }
+    None
+}
 
-    // 2. Known bundled faces in `data_root`, `data_root/Font`, and `data_root/Fonts`.
+fn discover_bundled_font(data_root: &Path) -> Option<PathBuf> {
+    // 1. Known bundled faces in `data_root`, `data_root/Font`, and `data_root/Fonts`.
     let bundled_dirs = [
         data_root.to_path_buf(),
         data_root.join("Font"),
@@ -178,7 +241,7 @@ pub fn discover_font_in(data_root: &Path, windows_font_dirs: &[PathBuf]) -> Opti
         }
     }
 
-    // 3. Any remaining `.ttf` / `.ttc` / `.otf` inside `data_root/Font` or `data_root/Fonts`.
+    // 2. Any remaining `.ttf` / `.ttc` / `.otf` inside `data_root/Font` or `data_root/Fonts`.
     for dir in [data_root.join("Font"), data_root.join("Fonts")] {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -194,6 +257,19 @@ pub fn discover_font_in(data_root: &Path, windows_font_dirs: &[PathBuf]) -> Opti
         }
     }
 
+    None
+}
+
+fn discover_posix_cjk_font() -> Option<PathBuf> {
+    for candidate in MACOS_CJK_CANDIDATES
+        .iter()
+        .chain(LINUX_CJK_CANDIDATES.iter())
+    {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+    }
     None
 }
 
@@ -328,6 +404,94 @@ mod tests {
         fs::write(&msyhbd, b"dummy").unwrap();
         assert_eq!(discover_font_in(&data_root, &[sys_dir]), Some(msyhbd));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_primary_font_in_prefers_bundled_on_mobile_and_system_on_desktop() {
+        let dir = unique_temp_dir("primary_precedence");
+        let sys_dir = dir.join("sysfonts");
+        let data_root = dir.join("Data");
+        let font_sub = data_root.join("Font");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&font_sub).unwrap();
+
+        let msyhbd = sys_dir.join("msyhbd.ttc");
+        fs::write(&msyhbd, b"system-ttc").unwrap();
+
+        // With no bundled font present, mobile touch mode falls back to system font.
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(msyhbd.clone())
+        );
+
+        // Once a bundled font exists in data_root/Font, touch mode prefers it over system fonts.
+        let custom = font_sub.join("CustomSubset.ttf");
+        fs::write(&custom, b"bundled-custom").unwrap();
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(custom.clone())
+        );
+
+        // Named bundled Lolita.ttf wins over arbitrary Font/*.ttf in touch mode.
+        let lolita = data_root.join("Lolita.ttf");
+        fs::write(&lolita, b"bundled-lolita").unwrap();
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(lolita.clone())
+        );
+
+        // Desktop mode (when not compiled for Android) keeps system-first precedence.
+        if !cfg!(target_os = "android") {
+            assert_eq!(
+                discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
+                Some(msyhbd)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_cjk_fallback_in_selects_first_existing_and_roundtrips_mmap() {
+        let dir = unique_temp_dir("cjk_fallback");
+        let missing = dir.join("NotoSansCJK-Regular.ttc");
+        let present_first = dir.join("NotoSansCJK-Bold.ttc");
+        let present_second = dir.join("DroidSansFallback.ttf");
+
+        let payload_len = (MMAP_THRESHOLD_BYTES as usize) + 8192;
+        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 17) % 251) as u8).collect();
+        fs::write(&present_first, &payload).unwrap();
+        fs::write(&present_second, b"secondary-fallback").unwrap();
+
+        // Non-existent list returns None.
+        assert_eq!(
+            discover_cjk_fallback_in(std::slice::from_ref(&missing)),
+            None
+        );
+
+        // Directory entries are ignored; first existing regular file wins.
+        let found = discover_cjk_fallback_in(&[
+            dir.clone(),
+            missing,
+            present_first.clone(),
+            present_second,
+        ]);
+        assert_eq!(found, Some(present_first));
+
+        // Lazy-loaded fallback at or above MMAP_THRESHOLD_BYTES maps cleanly with zero-copy access.
+        let fallback_path = found.expect("fallback font path");
+        assert!(prefers_mmap(payload.len() as u64));
+        let mapped = load_font_source(&fallback_path).expect("mmap lazy CJK fallback");
+        assert_eq!((*mapped).as_ref(), payload.as_slice());
+
+        // Verify Android candidate table stays non-empty and rooted under `/system/fonts/`.
+        assert!(ANDROID_CJK_CANDIDATES.len() >= 5);
+        assert!(ANDROID_CJK_CANDIDATES
+            .iter()
+            .all(|p| p.starts_with("/system/fonts/")));
+
+        drop(mapped);
         let _ = fs::remove_dir_all(&dir);
     }
 }

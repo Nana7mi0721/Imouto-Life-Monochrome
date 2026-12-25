@@ -17,13 +17,20 @@ use wolf_audio::{AudioError, AudioLoader};
 use wolf_format::media_pack::{CompressionPolicy, MediaPack, MediaPackWriter};
 use wolf_game::{key, Game, ImageData, Message};
 use wolf_render::{rgba_at, EyeCareMode, Renderer, SdfBatch, SdfPrimitive, LOGICAL_H, LOGICAL_W};
+use wolf_shell::android_entry::SafeAreaInsets;
+use wolf_shell::android_staging::StagingProgress;
 use wolf_shell::audio_bridge::AudioBridge;
 use wolf_shell::cli::{EyeCarePreset, ScalePreset};
 use wolf_shell::config::{FrontendConfig, CONFIG_FILENAME};
 use wolf_shell::flight_recorder::{CrashFlightRecorder, CLEAN_EXIT_MARKER, FLIGHT_LOG_FILENAME};
+use wolf_shell::font_loader;
 use wolf_shell::input::{
     route_escape, EscapeAction, EscapeContext, InputRouter, LONG_PRESS_THRESHOLD, MOUSE_LEFT,
     MOUSE_RIGHT, ORPHAN_TOUCH_TIMEOUT, WOLF_KEY_CTRL_SKIP,
+};
+use wolf_shell::quick_dock::{
+    self, AndroidBackAction, AndroidBackContext, DockTouchOutcome, QuickDockButton, QuickDockState,
+    STAGING_BAR_RECT, STAGING_CARD_RECT,
 };
 use wolf_shell::render_bridge::RenderBridge;
 use wolf_shell::ui_render::{self, ViewportTransform, BACKLOG_CONTENT_RECT, BACKLOG_PANEL_RECT};
@@ -776,4 +783,175 @@ fn offline_input_router_escape_and_touch_orphan_contract() {
     let after_heal = router.consume_logic_frame_input();
     assert!(!after_heal.hold_skip_active);
     assert!(!after_heal.raw_keys.contains(&WOLF_KEY_CTRL_SKIP));
+}
+
+#[test]
+fn offline_safe_area_shifted_quick_dock_and_staging_overlay_gpu_contract() {
+    // 1. Letterbox absorbs horizontal cutout; full-bleed shifts right inset in logical px.
+    let letterboxed = ViewportTransform::new([2400, 1080], [240.0, 0.0], 1.875);
+    assert_eq!(
+        quick_dock::safe_area_insets_logical(
+            SafeAreaInsets {
+                left: 110,
+                top: 0,
+                right: 110,
+                bottom: 0,
+            },
+            letterboxed,
+        ),
+        [0.0, 0.0, 0.0, 0.0]
+    );
+
+    let full_bleed = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+    let shifted_insets = quick_dock::safe_area_insets_logical(
+        SafeAreaInsets {
+            left: 0,
+            top: 0,
+            right: 96,
+            bottom: 0,
+        },
+        full_bleed,
+    );
+    assert_eq!(shifted_insets, [0.0, 0.0, 48.0, 0.0]);
+
+    // 2. QuickDockState hit-testing matches shifted SDF geometry.
+    let mut dock = QuickDockState::new();
+    dock.set_right_inset_logical(shifted_insets[2]);
+    let shifted_pill = dock.collapsed_rect();
+    assert_eq!(shifted_pill.x, QuickDockState::COLLAPSED_RECT.x - 48.0);
+
+    let t0 = Instant::now();
+    assert_eq!(
+        dock.on_touch_down(
+            1,
+            shifted_pill.x + shifted_pill.w * 0.5,
+            shifted_pill.y + shifted_pill.h * 0.5,
+            t0,
+        ),
+        DockTouchOutcome::SwallowedToggleExpand
+    );
+    assert_eq!(
+        dock.on_touch_up(
+            1,
+            shifted_pill.x + shifted_pill.w * 0.5,
+            shifted_pill.y + shifted_pill.h * 0.5,
+            t0 + Duration::from_millis(20),
+        ),
+        DockTouchOutcome::SwallowedPendingLift
+    );
+    let settings_rect = dock.button_rect_shifted(QuickDockButton::Settings.index());
+    assert_eq!(
+        dock.on_touch_down(
+            2,
+            settings_rect.x + settings_rect.w * 0.5,
+            settings_rect.y + settings_rect.h * 0.5,
+            t0 + Duration::from_millis(40),
+        ),
+        DockTouchOutcome::Triggered(QuickDockButton::Settings)
+    );
+
+    // 3. All 5 Android Back routing branches.
+    assert_eq!(
+        quick_dock::route_android_back(AndroidBackContext {
+            modal_open: true,
+            quick_settings_open: true,
+            backlog_open: true,
+            clean_view: true,
+        }),
+        AndroidBackAction::CloseModal
+    );
+    assert_eq!(
+        quick_dock::route_android_back(AndroidBackContext::default()),
+        AndroidBackAction::ForwardCancelOrConfirmExit
+    );
+
+    let Some(mut renderer) = offscreen_or_skip() else {
+        return;
+    };
+    let logical_size = [LOGICAL_W, LOGICAL_H];
+    let viewport = ViewportTransform::identity();
+
+    // Render shifted collapsed quick dock offscreen and verify pixels appear inside shifted pill
+    // while the cutout-vacated right edge remains black.
+    dock.collapse();
+    let mut dock_ui = ui_render::UiOverlayFrame::default();
+    quick_dock::append_quick_dock_sdf(&mut dock_ui, &dock, viewport);
+    renderer.set_logical_sdf(&dock_ui.sdf_batches);
+    renderer.present();
+    let dock_rgba = renderer.capture_rgba().expect("capture shifted quick dock");
+    let shifted_px = rgba_at(
+        &dock_rgba,
+        logical_size,
+        (shifted_pill.x + shifted_pill.w * 0.5) as u32,
+        (shifted_pill.y + shifted_pill.h * 0.5) as u32,
+    );
+    assert!(
+        shifted_px[0] > 10 && shifted_px[1] > 10 && shifted_px[2] > 10,
+        "expected visible shifted quick dock pixel, got {shifted_px:?}"
+    );
+    let vacated_px = rgba_at(
+        &dock_rgba,
+        logical_size,
+        (QuickDockState::COLLAPSED_RECT.x + QuickDockState::COLLAPSED_RECT.w - 4.0) as u32,
+        (QuickDockState::COLLAPSED_RECT.y + 18.0) as u32,
+    );
+    assert_eq!(
+        vacated_px,
+        [0, 0, 0, 255],
+        "vacated right cutout area must stay unobstructed"
+    );
+
+    // Render staging progress overlay (50% fill) and verify progress bar fill vs track pixels.
+    let progress = StagingProgress {
+        done_files: 5,
+        total_files: 10,
+        done_bytes: 500,
+        total_bytes: 1000,
+        current_file: "BasicData/Game.dat".to_owned(),
+        completed: false,
+        skipped_up_to_date: false,
+        error: None,
+    };
+    let staging_ui = quick_dock::build_staging_overlay_sdf(&progress, viewport);
+    renderer.set_logical_sdf(&staging_ui.sdf_batches);
+    renderer.present();
+    let staging_rgba = renderer.capture_rgba().expect("capture staging overlay");
+    let card_px = rgba_at(
+        &staging_rgba,
+        logical_size,
+        (STAGING_CARD_RECT.x + 20.0) as u32,
+        (STAGING_CARD_RECT.y + 20.0) as u32,
+    );
+    assert!(card_px[0] > 10 && card_px[1] > 10 && card_px[2] > 10);
+    let bar_filled_px = rgba_at(
+        &staging_rgba,
+        logical_size,
+        (STAGING_BAR_RECT.x + STAGING_BAR_RECT.w * 0.25) as u32,
+        (STAGING_BAR_RECT.y + STAGING_BAR_RECT.h * 0.5) as u32,
+    );
+    assert!(
+        bar_filled_px[0] > 200 && bar_filled_px[1] > 200 && bar_filled_px[2] > 200,
+        "expected bright staging fill pixel at 25%, got {bar_filled_px:?}"
+    );
+    let bar_empty_px = rgba_at(
+        &staging_rgba,
+        logical_size,
+        (STAGING_BAR_RECT.x + STAGING_BAR_RECT.w * 0.75) as u32,
+        (STAGING_BAR_RECT.y + STAGING_BAR_RECT.h * 0.5) as u32,
+    );
+    assert!(
+        bar_empty_px[0] < 80 && bar_empty_px[1] < 80 && bar_empty_px[2] < 80,
+        "expected dark staging empty track at 75%, got {bar_empty_px:?}"
+    );
+
+    // Also verify lazy fallback font source registration on the offscreen renderer.
+    if let Some(font_path) = font_loader::discover_desktop_font(Path::new(".")) {
+        let primary = font_loader::load_font_source(&font_path).expect("load primary font");
+        let fallback = font_loader::load_font_source(&font_path).expect("load fallback font");
+        renderer.set_font_source(primary).expect("set primary font");
+        renderer
+            .add_fallback_font_source(fallback)
+            .expect("add lazy fallback font");
+        assert!(renderer.has_font());
+    }
 }
