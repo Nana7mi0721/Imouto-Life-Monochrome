@@ -16,7 +16,10 @@ use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
 use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
 
-use crate::decode::{decode_bytes_with_hint, decode_file, DecodedAudio};
+use crate::decode::{
+    decode_bytes_with_hint, decode_file, DecodedAudio, MAX_CHANNELS, MAX_SAMPLE_RATE,
+    MIN_SAMPLE_RATE,
+};
 use crate::mixer::{wolf_pitch_to_ratio, Mixer};
 use crate::stream::StreamingAudio;
 use crate::AudioError;
@@ -179,6 +182,9 @@ pub struct Engine {
     next_generation: u64,
     paused: bool,
     stream_error: Arc<AtomicBool>,
+    stream_error_count: Arc<AtomicU64>,
+    logged_stream_errors: u64,
+    rebuild_requested: bool,
     has_retired: Arc<AtomicBool>,
     retired_overflow_count: Arc<AtomicU64>,
     recovery_attempts: u32,
@@ -293,6 +299,9 @@ impl Engine {
             next_generation: 0,
             paused: false,
             stream_error: Arc::new(AtomicBool::new(false)),
+            stream_error_count: Arc::new(AtomicU64::new(0)),
+            logged_stream_errors: 0,
+            rebuild_requested: false,
             has_retired,
             retired_overflow_count,
             recovery_attempts: 0,
@@ -308,6 +317,7 @@ impl Engine {
         loader: Option<AudioLoader>,
     ) -> Result<Self, String> {
         let stream_error = Arc::new(AtomicBool::new(false));
+        let stream_error_count = Arc::new(AtomicU64::new(0));
         let has_retired = Arc::new(AtomicBool::new(false));
         let retired_overflow_count = Arc::new(AtomicU64::new(0));
         let mixer = Arc::new(Mutex::new(Mixer::new_with_retired_state(
@@ -316,8 +326,12 @@ impl Engine {
             Arc::clone(&has_retired),
             Arc::clone(&retired_overflow_count),
         )));
-        let (stream, sample_rate, channels) =
-            open_cpal_stream(&mixer, Arc::clone(&stream_error), false)?;
+        let (stream, sample_rate, channels) = open_cpal_stream(
+            &mixer,
+            Arc::clone(&stream_error),
+            Arc::clone(&stream_error_count),
+            false,
+        )?;
 
         Ok(Engine {
             stream: Some(stream),
@@ -336,6 +350,9 @@ impl Engine {
             next_generation: 0,
             paused: false,
             stream_error,
+            stream_error_count,
+            logged_stream_errors: 0,
+            rebuild_requested: false,
             has_retired,
             retired_overflow_count,
             recovery_attempts: 0,
@@ -419,19 +436,51 @@ impl Engine {
             self.recovery_attempts = 0;
             self.next_recovery_at = None;
             self.last_recovery_ok = None;
-            self.stream_error.store(true, Ordering::Release);
-        } else if self.stream_error.load(Ordering::Acquire) {
+            self.rebuild_requested = true;
+        } else if self.rebuild_requested || self.stream_error.load(Ordering::Acquire) {
             self.recovery_attempts = 0;
             self.next_recovery_at = None;
+            self.last_recovery_ok = None;
         }
-        if matches!(self.backend, Backend::Cpal) {
+        if matches!(self.backend, Backend::Cpal)
+            && !self.rebuild_requested
+            && !self.stream_error.load(Ordering::Acquire)
+        {
             if let Some(stream) = &self.stream {
                 if let Err(err) = stream.play() {
                     eprintln!("[wolf-audio] resume stream error: {err}");
                     self.stream_error.store(true, Ordering::Release);
                 }
+            } else {
+                self.rebuild_requested = true;
             }
         }
+    }
+
+    /// Resume audio output and optionally request an immediate stream rebuild on the next
+    /// [`Engine::poll_recovery`] call (useful when the audio route may have changed while suspended).
+    pub fn resume_with_rebuild(&mut self, rebuild_stream: bool) {
+        if rebuild_stream {
+            self.request_stream_rebuild();
+        }
+        self.resume();
+    }
+
+    /// Explicitly request rebuilding the cpal output stream on the next [`Engine::poll_recovery`]
+    /// call (e.g. after an OS audio route change). Resets any recovery backoff or exhaustion state.
+    pub fn request_stream_rebuild(&mut self) {
+        self.recovery_exhausted = false;
+        self.recovery_attempts = 0;
+        self.next_recovery_at = None;
+        self.last_recovery_ok = None;
+        self.rebuild_requested = true;
+    }
+
+    /// Notify the engine that the system audio route changed (headphones, Bluetooth, USB).
+    ///
+    /// Schedules an immediate output stream rebuild on the next [`Engine::poll_recovery`] tick.
+    pub fn on_route_changed(&mut self) {
+        self.request_stream_rebuild();
     }
 
     /// True when the engine is currently paused.
@@ -467,20 +516,21 @@ impl Engine {
         self.retired_overflow_count.load(Ordering::Acquire)
     }
 
-    /// True when the underlying cpal stream reported an error and recovery is pending.
+    /// True when the underlying cpal stream reported an error or an explicit rebuild is pending.
     pub fn needs_recovery(&self) -> bool {
-        self.stream_error.load(Ordering::Acquire)
+        self.rebuild_requested || self.stream_error.load(Ordering::Acquire)
     }
 
-    /// Attempt to rebuild the cpal output stream after a stream error, using exponential
-    /// backoff (`500 ms -> 1 s -> 2 s -> 4 s`, up to 8 attempts) so transient device switches
-    /// (e.g. plugging/unplugging headphones) recover automatically without permanently muting
-    /// or spinning at 60 Hz.
+    /// Attempt to rebuild the cpal output stream after a stream error or route change, using
+    /// exponential backoff (`500 ms -> 1 s -> 2 s -> 4 s`, up to 8 attempts) so transient device
+    /// switches (e.g. plugging/unplugging headphones) recover automatically without permanently
+    /// muting or spinning at 60 Hz.
     ///
     /// Returns `true` if a live cpal output stream was successfully rebuilt on this call.
     pub fn poll_recovery(&mut self) -> bool {
+        let error_count = Arc::clone(&self.stream_error_count);
         self.poll_recovery_with(Instant::now(), |mixer, err_flag, paused| {
-            open_cpal_stream(mixer, err_flag, paused)
+            open_cpal_stream(mixer, err_flag, error_count, paused)
                 .map(|(stream, rate, ch)| (Some(stream), rate, ch))
         })
     }
@@ -493,8 +543,20 @@ impl Engine {
             bool,
         ) -> Result<(Option<Stream>, u32, u16), String>,
     {
-        if !self.stream_error.load(Ordering::Acquire) {
+        let callback_error = self.stream_error.load(Ordering::Acquire);
+        let explicit_rebuild = self.rebuild_requested;
+        if !callback_error && !explicit_rebuild {
             return false;
+        }
+        // Deferred control-thread logging for errors recorded in the lock-free/I/O-free
+        // cpal RT error callback.
+        let observed_errors = self.stream_error_count.load(Ordering::Acquire);
+        if observed_errors > self.logged_stream_errors {
+            let delta = observed_errors - self.logged_stream_errors;
+            self.logged_stream_errors = observed_errors;
+            eprintln!(
+                "[wolf-audio] cpal stream error callback fired {delta} time(s) (total {observed_errors}); recovering"
+            );
         }
         // If a previously recovered stream ran cleanly beyond the stability window,
         // treat this error as a fresh incident with a full retry budget.
@@ -512,6 +574,7 @@ impl Engine {
         }
         if self.recovery_attempts >= RECOVERY_MAX_ATTEMPTS {
             self.stream_error.store(false, Ordering::Release);
+            self.rebuild_requested = false;
             self.recovery_exhausted = true;
             self.next_recovery_at = None;
             self.backend = Backend::Null;
@@ -520,9 +583,10 @@ impl Engine {
         }
 
         self.recovery_attempts += 1;
-        // Release the broken stream before opening the replacement device stream.
+        // Release the broken/stale stream before opening the replacement device stream.
         self.stream = None;
         self.stream_error.store(false, Ordering::Release);
+        self.rebuild_requested = false;
 
         match open_fn(&self.mixer, Arc::clone(&self.stream_error), self.paused) {
             Ok((stream, sample_rate, channels)) => {
@@ -547,6 +611,7 @@ impl Engine {
                     self.recovery_exhausted = true;
                     self.next_recovery_at = None;
                     self.stream_error.store(false, Ordering::Release);
+                    self.rebuild_requested = false;
                 } else {
                     let backoff = recovery_backoff(self.recovery_attempts);
                     eprintln!(
@@ -1112,9 +1177,24 @@ fn contained_relative(root: &Path, relative: &Path) -> Option<PathBuf> {
         .then_some(canonical_candidate)
 }
 
+fn validate_output_config(sample_rate: u32, channels: u16) -> Result<(), String> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(format!(
+            "invalid output sample_rate {sample_rate} Hz (expected {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE})"
+        ));
+    }
+    if channels == 0 || channels > MAX_CHANNELS {
+        return Err(format!(
+            "invalid output channel count {channels} (expected 1..={MAX_CHANNELS})"
+        ));
+    }
+    Ok(())
+}
+
 fn open_cpal_stream(
     mixer: &Arc<Mutex<Mixer>>,
     stream_error: Arc<AtomicBool>,
+    stream_error_count: Arc<AtomicU64>,
     paused: bool,
 ) -> Result<(Stream, u32, u16), String> {
     let host = cpal::default_host();
@@ -1128,6 +1208,7 @@ fn open_cpal_stream(
     let config: StreamConfig = supported.into();
     let sample_rate = config.sample_rate;
     let channels = config.channels;
+    validate_output_config(sample_rate, channels)?;
 
     let retired = {
         let mut guard = mixer
@@ -1144,6 +1225,7 @@ fn open_cpal_stream(
         Arc::clone(mixer),
         sample_format,
         stream_error,
+        stream_error_count,
     )?;
     if !paused {
         stream.play().map_err(|e| format!("play: {e}"))?;
@@ -1157,16 +1239,33 @@ fn build_stream(
     mixer: Arc<Mutex<Mixer>>,
     sample_format: SampleFormat,
     stream_error: Arc<AtomicBool>,
+    stream_error_count: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => build_generic::<f32>(device, *config, mixer, stream_error),
-        SampleFormat::I16 => build_generic::<i16>(device, *config, mixer, stream_error),
-        SampleFormat::U16 => build_generic::<u16>(device, *config, mixer, stream_error),
-        SampleFormat::I32 => build_generic::<i32>(device, *config, mixer, stream_error),
-        SampleFormat::U32 => build_generic::<u32>(device, *config, mixer, stream_error),
-        SampleFormat::I8 => build_generic::<i8>(device, *config, mixer, stream_error),
-        SampleFormat::U8 => build_generic::<u8>(device, *config, mixer, stream_error),
-        SampleFormat::F64 => build_generic::<f64>(device, *config, mixer, stream_error),
+        SampleFormat::F32 => {
+            build_generic::<f32>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::I16 => {
+            build_generic::<i16>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::U16 => {
+            build_generic::<u16>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::I32 => {
+            build_generic::<i32>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::U32 => {
+            build_generic::<u32>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::I8 => {
+            build_generic::<i8>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::U8 => {
+            build_generic::<u8>(device, *config, mixer, stream_error, stream_error_count)
+        }
+        SampleFormat::F64 => {
+            build_generic::<f64>(device, *config, mixer, stream_error, stream_error_count)
+        }
         other => Err(format!("unsupported output sample format: {other}")),
     }
 }
@@ -1176,6 +1275,7 @@ fn build_generic<T>(
     config: StreamConfig,
     mixer: Arc<Mutex<Mixer>>,
     stream_error: Arc<AtomicBool>,
+    stream_error_count: Arc<AtomicU64>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -1190,14 +1290,16 @@ where
         channels.saturating_mul(frames)
     };
     let mut scratch: Vec<f32> = vec![0.0; initial_samples];
+    // Both callbacks run on the OS real-time audio thread and must remain strictly
+    // lock-free, allocation-free, and I/O-free; error logging is deferred to poll_recovery().
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 fill_output(&mixer, &mut scratch, channels, data);
             },
-            move |err: cpal::Error| {
-                eprintln!("[wolf-audio] stream error: {err}");
+            move |_err: cpal::Error| {
+                stream_error_count.fetch_add(1, Ordering::Relaxed);
                 stream_error.store(true, Ordering::Release);
             },
             None,
@@ -1872,5 +1974,127 @@ mod tests {
         let bgs_steady = bgs.render_offline(frames_120);
         assert!(bgs.bgs_playing());
         assert!((bgs_steady[bgs_steady.len() - 1] - expected).abs() < 1e-2);
+    }
+
+    #[test]
+    fn validate_output_config_rejects_out_of_range_rates_and_channels() {
+        for (rate, ch) in [
+            (MIN_SAMPLE_RATE, 1),
+            (44_100, 2),
+            (48_000, 2),
+            (MAX_SAMPLE_RATE, MAX_CHANNELS),
+        ] {
+            assert!(
+                validate_output_config(rate, ch).is_ok(),
+                "expected ({rate}, {ch}) to be valid"
+            );
+        }
+
+        for (rate, ch) in [
+            (0, 2),
+            (MIN_SAMPLE_RATE - 1, 2),
+            (MAX_SAMPLE_RATE + 1, 2),
+            (u32::MAX, 2),
+            (48_000, 0),
+            (48_000, MAX_CHANNELS + 1),
+            (48_000, u16::MAX),
+        ] {
+            assert!(
+                validate_output_config(rate, ch).is_err(),
+                "expected ({rate}, {ch}) to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn route_change_and_resume_with_rebuild_trigger_immediate_stream_rebuild() {
+        let mut engine = Engine::null();
+        let t0 = Instant::now();
+
+        // Normal resume on a healthy null engine must not arm recovery.
+        engine.pause();
+        engine.resume();
+        assert!(!engine.needs_recovery());
+
+        // Route change schedules an immediate rebuild, bypassing backoff and exhaustion.
+        engine.recovery_exhausted = true;
+        engine.recovery_attempts = RECOVERY_MAX_ATTEMPTS;
+        engine.next_recovery_at = Some(t0 + Duration::from_secs(60));
+        engine.on_route_changed();
+        assert!(engine.needs_recovery());
+        assert!(!engine.recovery_exhausted);
+
+        let mut rebuild_calls = 0u32;
+        assert!(engine.poll_recovery_with(t0, |_, _, paused| {
+            rebuild_calls += 1;
+            assert!(!paused);
+            Ok((None, 96_000, 2))
+        }));
+        assert_eq!(rebuild_calls, 1);
+        assert!(!engine.needs_recovery());
+        assert_eq!(engine.sample_rate(), 96_000);
+        assert_eq!(engine.channels(), 2);
+
+        // Route change while paused + resume_with_rebuild(true) rebuilds immediately on poll.
+        engine.pause();
+        engine.resume_with_rebuild(true);
+        assert!(!engine.is_paused());
+        assert!(engine.needs_recovery());
+        assert!(
+            engine.poll_recovery_with(t0 + Duration::from_millis(5), |_, _, paused| {
+                rebuild_calls += 1;
+                assert!(!paused);
+                Ok((None, 44_100, 2))
+            })
+        );
+        assert_eq!(rebuild_calls, 2);
+        assert!(!engine.needs_recovery());
+        assert_eq!(engine.sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn cpal_rt_callbacks_contain_no_io_or_blocking_locks() {
+        let src = include_str!("engine.rs");
+        let build_start = src
+            .find("fn build_generic<T>(")
+            .expect("build_generic present");
+        let fill_start = src.find("fn fill_output<T>(").expect("fill_output present");
+        let tests_start = src.find("#[cfg(test)]").expect("tests module present");
+
+        let strip_comments = |section: &str| -> String {
+            section
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let build_body = strip_comments(&src[build_start..fill_start]);
+        let callback_start = build_body
+            .find(".build_output_stream")
+            .expect("build_output_stream call present");
+        let callback_region = &build_body[callback_start..];
+        assert!(
+            !callback_region.contains("eprintln!"),
+            "cpal callbacks must not call eprintln!"
+        );
+        assert!(
+            !callback_region.contains("println!"),
+            "cpal callbacks must not call println!"
+        );
+        assert!(
+            !callback_region.contains(".lock("),
+            "cpal callbacks must not acquire blocking locks"
+        );
+
+        let fill_body = strip_comments(&src[fill_start..tests_start]);
+        assert!(
+            !fill_body.contains("eprintln!") && !fill_body.contains("println!"),
+            "fill_output must not perform stdio I/O"
+        );
+        assert!(
+            !fill_body.contains(".lock("),
+            "fill_output must only use try_lock(), never blocking lock()"
+        );
     }
 }

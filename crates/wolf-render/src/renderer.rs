@@ -101,6 +101,45 @@ impl EyeCareMode {
             Self::Custom(rgb) => Some(rgb),
         }
     }
+
+    /// Per-channel RGB multiplier sanitized for GPU uniform upload (`NaN`/infinity -> `1.0`,
+    /// finite values clamped to `0.0..=1.0`), or `None` when [`Self::Off`].
+    #[must_use]
+    pub fn sanitized_tint(&self) -> Option<[f32; 3]> {
+        self.tint().map(sanitize_tint_rgb)
+    }
+}
+
+#[must_use]
+fn sanitize_tint_channel(c: f32) -> f32 {
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+#[must_use]
+fn sanitize_tint_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_tint_channel(rgb[0]),
+        sanitize_tint_channel(rgb[1]),
+        sanitize_tint_channel(rgb[2]),
+    ]
+}
+
+/// Rate-limit repetitive diagnostic logs: log occurrences 1..=3, then every 60th.
+#[must_use]
+fn should_log_rate_limited(count: u64) -> bool {
+    count <= 3 || count.is_multiple_of(60)
+}
+
+#[must_use]
+fn is_finite_sdf_primitive(p: &SdfPrimitive) -> bool {
+    p.rect.iter().all(|v| v.is_finite())
+        && p.fill_color.iter().all(|v| v.is_finite())
+        && p.border_color.iter().all(|v| v.is_finite())
+        && p.params.iter().all(|v| v.is_finite())
 }
 
 /// Validate an atlas upload against the device's texture-dimension limit and
@@ -346,6 +385,12 @@ pub struct Renderer {
     ui_text_layers: Vec<Vec<TextItem>>,
     /// Statistics of the last Pass 4 shell UI text `prepare_layers`.
     ui_text_stats: TextStats,
+    /// Last Pass 4 shell UI text error, kept instead of panicking or silently swallowing.
+    ui_text_error: Option<String>,
+    /// Rate-limit counter for Pass 4 shell UI text diagnostic warnings.
+    ui_text_error_count: u64,
+    /// Rate-limit counter for sprite instance-buffer overflow warnings.
+    instance_overflow_count: u64,
 }
 
 impl Renderer {
@@ -908,6 +953,9 @@ impl Renderer {
             ui_text: None,
             ui_text_layers: Vec::new(),
             ui_text_stats: TextStats::default(),
+            ui_text_error: None,
+            ui_text_error_count: 0,
+            instance_overflow_count: 0,
         })
     }
 
@@ -1099,7 +1147,9 @@ impl Renderer {
         text.set_font_sources(sources).map_err(RenderError::Text)?;
         self.installed_fonts = sources.to_vec();
         if let Some(ui_text) = self.ui_text.as_mut() {
-            let _ = ui_text.set_font_sources(&self.installed_fonts);
+            if let Err(err) = ui_text.set_font_sources(&self.installed_fonts) {
+                self.record_ui_text_error("set_font_sources", err);
+            }
         }
         Ok(())
     }
@@ -1115,7 +1165,9 @@ impl Renderer {
             .map_err(RenderError::Text)?;
         self.installed_fonts.push(Arc::clone(&source));
         if let Some(ui_text) = self.ui_text.as_mut() {
-            let _ = ui_text.add_fallback_font_source(source);
+            if let Err(err) = ui_text.add_fallback_font_source(source) {
+                self.record_ui_text_error("add_fallback_font_source", err);
+            }
         }
         Ok(())
     }
@@ -1192,6 +1244,42 @@ impl Renderer {
         self.text_error.as_deref()
     }
 
+    /// Last Pass 4 shell UI text error, if font setup, shaping, or rendering failed.
+    #[must_use]
+    pub fn ui_text_error(&self) -> Option<&str> {
+        self.ui_text_error.as_deref()
+    }
+
+    /// Number of times sprite instance upload overflowed the GPU buffer limit.
+    #[must_use]
+    pub fn instance_overflow_count(&self) -> u64 {
+        self.instance_overflow_count
+    }
+
+    fn record_ui_text_error(&mut self, stage: &str, err: impl std::fmt::Display) {
+        let msg = format!("{stage}: {err}");
+        self.ui_text_error_count = self.ui_text_error_count.saturating_add(1);
+        if should_log_rate_limited(self.ui_text_error_count) {
+            eprintln!(
+                "[wolf-render] ui_text {msg} (#{})",
+                self.ui_text_error_count
+            );
+        }
+        self.ui_text_error = Some(msg);
+    }
+
+    fn record_instance_overflow(&mut self, caller: &str, requested: usize, uploaded: u32) {
+        self.instance_overflow_count = self.instance_overflow_count.saturating_add(1);
+        if should_log_rate_limited(self.instance_overflow_count) {
+            eprintln!(
+                "[wolf-render] {caller} skipped draw: sprite instance buffer overflow \
+                 (requested={requested} uploaded={uploaded} max_buffer_size={}) (#{})",
+                self.device.limits().max_buffer_size,
+                self.instance_overflow_count,
+            );
+        }
+    }
+
     /// Drop glyph atlas entries that are no longer referenced.
     ///
     /// Call between screens. The atlas only grows while pictures keep appearing at
@@ -1230,6 +1318,11 @@ impl Renderer {
         self.validation_errors.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_device_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
     /// Drop the swapchain surface while keeping the GPU device, pipelines and
     /// uploaded atlas textures alive (e.g. on Android `Suspended`).
     pub fn detach_surface(&mut self) {
@@ -1240,6 +1333,9 @@ impl Renderer {
     /// Attach a fresh window surface to the existing GPU device without
     /// discarding uploaded atlas pages or logical pipelines (e.g. on Android `Resumed`).
     pub fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         let size = window.inner_size();
         let surface: wgpu::Surface<'static> = self
             .instance
@@ -1247,6 +1343,7 @@ impl Renderer {
             .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
         let config = configure_surface_for_adapter(&surface, &self.adapter, &self.device, size)?;
         let format = config.format;
+        let clamped_target = [config.width, config.height];
 
         self.size = size;
         self.scaler = Scaler::new(size.width, size.height);
@@ -1254,47 +1351,51 @@ impl Renderer {
         self.config = Some(config);
 
         if format != self.swapchain_format {
-            self.swapchain_format = format;
-            let (nearest, linear) = make_blit_binds(
-                &self.device,
-                &self.frame,
-                format,
-                self.supports_view_formats,
-                &self.blit_layout,
-                &self.blit_quad_buffer,
-                &self.blit_sampler_nearest,
-                &self.blit_sampler_linear,
-            );
-            self.blit_bind_nearest = nearest;
-            self.blit_bind_linear = linear;
-            self.blit_pipeline = build_blit_pipeline(
-                &self.device,
-                &self.blit_pipeline_layout,
-                &self.blit_shader,
-                format,
-            );
-            self.eyecare_swapchain_pipeline = build_eyecare_pipeline(
-                &self.device,
-                &self.eyecare_pipeline_layout,
-                &self.eyecare_shader,
-                format,
-            );
-            self.sdf_ui_pipeline = build_sdf_pipeline(
-                &self.device,
-                &self.sdf_pipeline_layout,
-                &self.sdf_shader,
-                format,
-            );
-            // Rebuild lazily for the new swapchain format on the next present.
-            self.ui_text = None;
+            self.sync_swapchain_format(format);
         } else if let Some(ui_text) = self.ui_text.as_mut() {
-            ui_text.set_screen_size(
-                &self.queue,
-                [self.size.width.max(1), self.size.height.max(1)],
-            );
+            ui_text.set_screen_size(&self.queue, clamped_target);
         }
 
         Ok(())
+    }
+
+    fn sync_swapchain_format(&mut self, format: wgpu::TextureFormat) {
+        if format == self.swapchain_format {
+            return;
+        }
+        self.swapchain_format = format;
+        let (nearest, linear) = make_blit_binds(
+            &self.device,
+            &self.frame,
+            format,
+            self.supports_view_formats,
+            &self.blit_layout,
+            &self.blit_quad_buffer,
+            &self.blit_sampler_nearest,
+            &self.blit_sampler_linear,
+        );
+        self.blit_bind_nearest = nearest;
+        self.blit_bind_linear = linear;
+        self.blit_pipeline = build_blit_pipeline(
+            &self.device,
+            &self.blit_pipeline_layout,
+            &self.blit_shader,
+            format,
+        );
+        self.eyecare_swapchain_pipeline = build_eyecare_pipeline(
+            &self.device,
+            &self.eyecare_pipeline_layout,
+            &self.eyecare_shader,
+            format,
+        );
+        self.sdf_ui_pipeline = build_sdf_pipeline(
+            &self.device,
+            &self.sdf_pipeline_layout,
+            &self.sdf_shader,
+            format,
+        );
+        // Rebuild lazily for the new swapchain format on the next present.
+        self.ui_text = None;
     }
 
     /// React to a window resize.
@@ -1307,29 +1408,34 @@ impl Renderer {
     /// are short-circuited so redundant `surface.configure` calls do not race with
     /// initial WGL/OpenGL driver setup.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
-        if should_skip_resize(self.size, self.config.as_ref(), size) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if should_skip_resize(self.size, self.config.as_ref(), size, max_dim) {
             return;
         }
         self.size = size;
         self.scaler = Scaler::new(size.width, size.height);
         self.reconfigure();
-        if size.width > 0 && size.height > 0 {
+        if !self.is_device_lost() && size.width > 0 && size.height > 0 {
+            let (clamped_w, clamped_h) = clamp_surface_dimensions(size, max_dim);
             if let Some(ui_text) = self.ui_text.as_mut() {
-                ui_text.set_screen_size(&self.queue, [size.width, size.height]);
+                ui_text.set_screen_size(&self.queue, [clamped_w, clamped_h]);
             }
         }
     }
 
     fn reconfigure(&mut self) {
-        if self.size.width == 0 || self.size.height == 0 {
+        if self.is_device_lost() || self.size.width == 0 || self.size.height == 0 {
             return;
         }
-        let (Some(surface), Some(config)) = (self.surface.as_ref(), self.config.as_mut()) else {
-            return;
-        };
-        config.width = self.size.width;
-        config.height = self.size.height;
-        surface.configure(&self.device, config);
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let (width, height) = clamp_surface_dimensions(self.size, max_dim);
+        if let Some(config) = self.config.as_mut() {
+            config.width = width;
+            config.height = height;
+            if let Some(surface) = self.surface.as_ref() {
+                surface.configure(&self.device, config);
+            }
+        }
     }
 
     /// Upload atlas page 0 (backwards-compatible single-atlas entry point).
@@ -1352,6 +1458,9 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(), RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         if page >= MAX_ATLAS_PAGES {
             return Err(RenderError::AtlasPageOutOfRange {
                 page,
@@ -1493,7 +1602,11 @@ impl Renderer {
         self.paged_mode = false;
         self.paged_ops.clear();
         self.paged_text_layers.clear();
-        self.instance_count = self.upload_sprite_instances(sprites);
+        let uploaded = self.upload_sprite_instances(sprites);
+        self.instance_count = uploaded;
+        if uploaded as usize != sprites.len() {
+            self.record_instance_overflow("draw", sprites.len(), uploaded);
+        }
     }
 
     /// Queue a multi-page, multi-blend, Z-interleaved logical scene for the next `present`.
@@ -1508,6 +1621,7 @@ impl Renderer {
         let uploaded = self.upload_sprite_instances(&packed_sprites);
         self.instance_count = uploaded;
         if uploaded as usize != packed_sprites.len() {
+            self.record_instance_overflow("draw_paged_scene", packed_sprites.len(), uploaded);
             self.paged_ops.clear();
             self.paged_text_layers.clear();
             return;
@@ -1586,7 +1700,7 @@ impl Renderer {
         for &(sdf_batches, ui_texts) in layers {
             let mut count = 0usize;
             for batch in sdf_batches {
-                if !batch.primitives.is_empty() {
+                if batch.primitives.iter().any(is_finite_sdf_primitive) {
                     flat_batches.push(batch.clone());
                     count += 1;
                 }
@@ -1869,7 +1983,7 @@ impl Renderer {
         }
 
         // Prepare swapchain-side uniforms and HiDPI shell UI text before opening the encoder.
-        let active_tint = self.eyecare_mode.tint();
+        let active_tint = self.eyecare_mode.sanitized_tint();
         self.ui_text_stats = TextStats::default();
         let has_ui_text = self.ui_text_layers.iter().any(|layer| !layer.is_empty());
         if frame.is_some() {
@@ -1877,14 +1991,7 @@ impl Renderer {
                 self.queue.write_buffer(
                     &self.eyecare_buffer,
                     0,
-                    bytemuck::bytes_of(&TintUniform {
-                        rgb: [
-                            rgb[0].clamp(0.0, 1.0),
-                            rgb[1].clamp(0.0, 1.0),
-                            rgb[2].clamp(0.0, 1.0),
-                        ],
-                        _pad: 0.0,
-                    }),
+                    bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
                 );
             }
             if !self.ui_sdf_ranges.is_empty() {
@@ -1902,6 +2009,7 @@ impl Renderer {
                     ui_text.clear();
                 }
             } else if !self.installed_fonts.is_empty() {
+                let mut ui_init_failed = false;
                 if self.ui_text.is_none() {
                     let mut created = TextRenderer::new(
                         &self.device,
@@ -1909,20 +2017,33 @@ impl Renderer {
                         self.swapchain_format,
                         ui_target,
                     );
-                    let _ = created.set_font_sources(&self.installed_fonts);
-                    self.ui_text = Some(created);
+                    if let Err(err) = created.set_font_sources(&self.installed_fonts) {
+                        self.record_ui_text_error("init_fonts", err);
+                        ui_init_failed = true;
+                    } else {
+                        self.ui_text = Some(created);
+                    }
                 }
-                if let Some(ui_text) = self.ui_text.as_mut() {
-                    ui_text.set_screen_size(&self.queue, ui_target);
+                if !ui_init_failed {
                     let layer_slices: Vec<&[TextItem]> =
                         self.ui_text_layers.iter().map(Vec::as_slice).collect();
-                    match ui_text.prepare_layers(&self.device, &self.queue, &layer_slices) {
-                        Ok(stats) => {
-                            self.ui_text_stats = stats;
-                        }
-                        Err(_) => {
+                    let prepare_result = self.ui_text.as_mut().map(|ui_text| {
+                        ui_text.set_screen_size(&self.queue, ui_target);
+                        let res = ui_text.prepare_layers(&self.device, &self.queue, &layer_slices);
+                        if res.is_err() {
                             ui_text.clear();
                         }
+                        res
+                    });
+                    match prepare_result {
+                        Some(Ok(stats)) => {
+                            self.ui_text_stats = stats;
+                            self.ui_text_error = None;
+                        }
+                        Some(Err(err)) => {
+                            self.record_ui_text_error("prepare_layers", err);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2026,6 +2147,7 @@ impl Renderer {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui_render_error: Option<String> = None;
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("wolf-render swapchain pass"),
@@ -2070,9 +2192,16 @@ impl Renderer {
                         ui_target,
                     );
                     if let Some(ui_text) = self.ui_text.as_ref() {
-                        let _ = ui_text.render_layer(layer_idx, &mut pass);
+                        if let Err(err) = ui_text.render_layer(layer_idx, &mut pass) {
+                            if ui_render_error.is_none() {
+                                ui_render_error = Some(err.to_string());
+                            }
+                        }
                     }
                 }
+            }
+            if let Some(err) = ui_render_error {
+                self.record_ui_text_error("render_layer", err);
             }
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
@@ -2087,6 +2216,9 @@ impl Renderer {
     /// mode is enabled); use [`Renderer::capture_rgba_filtered`] to read back with
     /// the active eye-care GPU multiply pass applied.
     pub fn capture_rgba(&mut self) -> Result<Vec<u8>, RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         readback_logical_texture(&self.device, &self.queue, &self.frame)
     }
 
@@ -2096,7 +2228,10 @@ impl Renderer {
     /// Leaves the logical framebuffer untouched so subsequent `freeze()` or
     /// `capture_rgba()` calls remain un-tinted.
     pub fn capture_rgba_filtered(&mut self) -> Result<Vec<u8>, RenderError> {
-        let Some(rgb) = self.eyecare_mode.tint() else {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        let Some(rgb) = self.eyecare_mode.sanitized_tint() else {
             return self.capture_rgba();
         };
         if self.filtered_frame.is_none() {
@@ -2124,14 +2259,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.eyecare_buffer,
             0,
-            bytemuck::bytes_of(&TintUniform {
-                rgb: [
-                    rgb[0].clamp(0.0, 1.0),
-                    rgb[1].clamp(0.0, 1.0),
-                    rgb[2].clamp(0.0, 1.0),
-                ],
-                _pad: 0.0,
-            }),
+            bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
         );
 
         let mut encoder = self
@@ -2186,22 +2314,46 @@ impl Renderer {
         // `take` rather than `as_ref` so the borrow checker lets us call
         // `surface.configure` (which needs `&self.device`) in the Outdated arm.
         let surface = self.surface.take()?;
+        let mut updated_format: Option<wgpu::TextureFormat> = None;
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             // Suboptimal still hands us a usable image; showing one slightly
             // mis-sized frame beats stalling the game loop.
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                if let Some(config) = self.config.as_ref() {
-                    surface.configure(&self.device, config);
+                let max_dim = self.device.limits().max_texture_dimension_2d;
+                let caps = surface.get_capabilities(&self.adapter);
+                if let Some(config) = self.config.as_mut() {
+                    if reconcile_surface_config(config, &caps, self.size, max_dim) {
+                        surface.configure(&self.device, config);
+                        if config.format != self.swapchain_format {
+                            updated_format = Some(config.format);
+                        }
+                    } else {
+                        let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
+                        if should_log_rate_limited(count) {
+                            eprintln!(
+                                "[wolf-render] surface reconfigure skipped after Outdated/Lost: \
+                                 adapter reported no compatible surface formats (#{count})"
+                            );
+                        }
+                    }
                 }
                 None
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => None,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
+                if should_log_rate_limited(count) {
+                    eprintln!("[wolf-render] surface acquire returned Validation error (#{count})");
+                }
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
         };
         self.surface = Some(surface);
+        if let Some(format) = updated_format {
+            self.sync_swapchain_format(format);
+        }
         frame
     }
 }
@@ -2604,30 +2756,37 @@ fn register_device_lost_callback(device: &wgpu::Device) -> (Arc<AtomicBool>, Arc
     (flag, validation_errors)
 }
 
-fn configure_surface_for_adapter(
-    surface: &wgpu::Surface<'static>,
-    adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
-    size: PhysicalSize<u32>,
-) -> Result<wgpu::SurfaceConfiguration, RenderError> {
-    let caps = surface.get_capabilities(adapter);
+#[must_use]
+fn clamp_surface_dimensions(size: PhysicalSize<u32>, max_dim: u32) -> (u32, u32) {
+    let max_dim = max_dim.max(1);
+    (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim))
+}
+
+#[must_use]
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
     // Prefer a NON-sRGB swapchain format so the blit is a byte-exact copy of
     // the gamma-encoded logical framebuffer; fall back to sRGB if needed (paired
     // with an Rgba8UnormSrgb view of `frame` in `make_blit_binds`).
-    let format = caps
-        .formats
+    formats
         .iter()
         .copied()
         .find(|format| !format.is_srgb())
-        .or_else(|| caps.formats.first().copied())
-        .ok_or(RenderError::UnsupportedSurface)?;
+        .or_else(|| formats.first().copied())
+}
 
-    let config = wgpu::SurfaceConfiguration {
+fn build_surface_configuration(
+    caps: &wgpu::SurfaceCapabilities,
+    size: PhysicalSize<u32>,
+    max_dim: u32,
+) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+    let format = select_surface_format(&caps.formats).ok_or(RenderError::UnsupportedSurface)?;
+    let (width, height) = clamp_surface_dimensions(size, max_dim);
+    Ok(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         color_space: wgpu::SurfaceColorSpace::Auto,
-        width: size.width.max(1),
-        height: size.height.max(1),
+        width,
+        height,
         present_mode: wgpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
         alpha_mode: caps
@@ -2636,7 +2795,56 @@ fn configure_surface_for_adapter(
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto),
         view_formats: vec![],
+    })
+}
+
+/// Reconcile an existing surface configuration against freshly queried adapter
+/// capabilities before calling `surface.configure` after `Outdated`/`Lost`.
+///
+/// Returns `false` if the surface currently reports no compatible formats.
+fn reconcile_surface_config(
+    config: &mut wgpu::SurfaceConfiguration,
+    caps: &wgpu::SurfaceCapabilities,
+    size: PhysicalSize<u32>,
+    max_dim: u32,
+) -> bool {
+    let Some(fallback_format) = select_surface_format(&caps.formats) else {
+        return false;
     };
+    if !caps.formats.contains(&config.format) {
+        config.format = fallback_format;
+    }
+    if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&config.alpha_mode) {
+        config.alpha_mode = caps.alpha_modes[0];
+    }
+    if !matches!(
+        config.present_mode,
+        wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
+    ) && !caps.present_modes.is_empty()
+        && !caps.present_modes.contains(&config.present_mode)
+    {
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+    }
+    let effective_size = if size.width > 0 && size.height > 0 {
+        size
+    } else {
+        PhysicalSize::new(config.width, config.height)
+    };
+    let (width, height) = clamp_surface_dimensions(effective_size, max_dim);
+    config.width = width;
+    config.height = height;
+    true
+}
+
+fn configure_surface_for_adapter(
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+    let caps = surface.get_capabilities(adapter);
+    let max_dim = device.limits().max_texture_dimension_2d;
+    let config = build_surface_configuration(&caps, size, max_dim)?;
     surface.configure(device, &config);
     Ok(config)
 }
@@ -2646,9 +2854,14 @@ fn should_skip_resize(
     current_size: PhysicalSize<u32>,
     config: Option<&wgpu::SurfaceConfiguration>,
     new_size: PhysicalSize<u32>,
+    max_dim: u32,
 ) -> bool {
+    if new_size.width == 0 || new_size.height == 0 {
+        return false;
+    }
+    let (clamped_w, clamped_h) = clamp_surface_dimensions(new_size, max_dim);
     new_size == current_size
-        && config.is_some_and(|c| c.width == new_size.width && c.height == new_size.height)
+        && config.is_some_and(|c| c.width == clamped_w && c.height == clamped_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2990,6 +3203,32 @@ fn plan_paged_scene(
     (packed_sprites, ops, text_layers)
 }
 
+/// Filter out non-finite `SdfPrimitive`s and pack surviving primitives with draw ranges.
+fn pack_sdf_batches(batches: &[SdfBatch]) -> Option<(Vec<SdfPrimitive>, Vec<SdfDrawRange>)> {
+    let total: usize = batches.iter().map(|b| b.primitives.len()).sum();
+    let mut packed: Vec<SdfPrimitive> = Vec::with_capacity(total);
+    let mut planned: Vec<SdfDrawRange> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let start = u32::try_from(packed.len()).ok()?;
+        packed.extend(
+            batch
+                .primitives
+                .iter()
+                .copied()
+                .filter(is_finite_sdf_primitive),
+        );
+        let end = u32::try_from(packed.len()).ok()?;
+        if end > start {
+            planned.push(SdfDrawRange {
+                clip: batch.clip,
+                start,
+                end,
+            });
+        }
+    }
+    Some((packed, planned))
+}
+
 fn upload_sdf_batches(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -3000,11 +3239,13 @@ fn upload_sdf_batches(
     label: &str,
 ) {
     ranges.clear();
-    let total: usize = batches.iter().map(|b| b.primitives.len()).sum();
-    if total == 0 {
+    let Some((packed, planned)) = pack_sdf_batches(batches) else {
+        return;
+    };
+    if packed.is_empty() {
         return;
     }
-    let Some(bytes_len) = u64::try_from(total)
+    let Some(bytes_len) = u64::try_from(packed.len())
         .ok()
         .and_then(|len| len.checked_mul(SdfPrimitive::SIZE as u64))
     else {
@@ -3013,26 +3254,6 @@ fn upload_sdf_batches(
     let max_buffer_size = device.limits().max_buffer_size;
     if bytes_len > max_buffer_size {
         return;
-    }
-
-    let mut packed: Vec<SdfPrimitive> = Vec::with_capacity(total);
-    let mut planned: Vec<SdfDrawRange> = Vec::with_capacity(batches.len());
-    for batch in batches {
-        if batch.primitives.is_empty() {
-            continue;
-        }
-        let Ok(start) = u32::try_from(packed.len()) else {
-            return;
-        };
-        packed.extend_from_slice(&batch.primitives);
-        let Ok(end) = u32::try_from(packed.len()) else {
-            return;
-        };
-        planned.push(SdfDrawRange {
-            clip: batch.clip,
-            start,
-            end,
-        });
     }
 
     if bytes_len > buffer.size() {
@@ -3727,27 +3948,242 @@ mod tests {
         let base = PhysicalSize::new(1024, 576);
         let other = PhysicalSize::new(1280, 720);
         let zero = PhysicalSize::new(0, 0);
+        let max_dim = 8192;
         let cfg_base = test_surface_config(1024, 576);
         let cfg_other = test_surface_config(800, 600);
 
         // (a) Same size and matching active surface configuration -> skip.
-        assert!(should_skip_resize(base, Some(&cfg_base), base));
+        assert!(should_skip_resize(base, Some(&cfg_base), base, max_dim));
 
         // (b) Same size but surface configuration has different dimensions -> reconfigure.
-        assert!(!should_skip_resize(base, Some(&cfg_other), base));
+        assert!(!should_skip_resize(base, Some(&cfg_other), base, max_dim));
 
         // (c) Same size without an active surface configuration (offscreen) -> do not skip.
-        assert!(!should_skip_resize(base, None, base));
+        assert!(!should_skip_resize(base, None, base, max_dim));
 
         // (d) Different size -> reconfigure.
-        assert!(!should_skip_resize(base, Some(&cfg_base), other));
+        assert!(!should_skip_resize(base, Some(&cfg_base), other, max_dim));
 
         // (e) Minimize to (0, 0), repeated (0, 0) while minimized, and restore back
         //     to original size must all return false so minimize/restore always runs
         //     the resize path and reconfigures on restore.
-        assert!(!should_skip_resize(base, Some(&cfg_base), zero));
-        assert!(!should_skip_resize(zero, Some(&cfg_base), zero));
-        assert!(!should_skip_resize(zero, Some(&cfg_base), base));
+        assert!(!should_skip_resize(base, Some(&cfg_base), zero, max_dim));
+        assert!(!should_skip_resize(zero, Some(&cfg_base), zero, max_dim));
+        assert!(!should_skip_resize(zero, Some(&cfg_base), base, max_dim));
+
+        // (f) Oversized window whose config is already clamped to max_dim -> skip.
+        let huge = PhysicalSize::new(16_384, 12_000);
+        let cfg_clamped = test_surface_config(max_dim, max_dim);
+        assert!(should_skip_resize(huge, Some(&cfg_clamped), huge, max_dim));
+    }
+
+    #[test]
+    fn device_lost_guards_block_gpu_operations_without_panicking() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.config = Some(test_surface_config(1024, 576));
+        renderer.device_lost.store(true, Ordering::Release);
+        assert!(renderer.is_device_lost());
+
+        renderer.resize(PhysicalSize::new(1280, 720));
+        renderer.reconfigure();
+        let cfg = renderer.config.as_ref().expect("synthetic config kept");
+        assert_eq!(
+            (cfg.width, cfg.height),
+            (1024, 576),
+            "reconfigure must early-return without mutating surface config when device is lost"
+        );
+
+        assert!(matches!(
+            renderer.set_atlas_page(0, &[255u8; 16], 2, 2),
+            Err(RenderError::DeviceLost)
+        ));
+        assert!(matches!(
+            renderer.capture_rgba(),
+            Err(RenderError::DeviceLost)
+        ));
+        renderer.set_eye_care(EyeCareMode::WarmPaper);
+        assert!(matches!(
+            renderer.capture_rgba_filtered(),
+            Err(RenderError::DeviceLost)
+        ));
+    }
+
+    #[test]
+    fn surface_dimensions_are_clamped_to_max_texture_dimension_2d() {
+        assert_eq!(
+            clamp_surface_dimensions(PhysicalSize::new(0, 0), 4096),
+            (1, 1)
+        );
+        assert_eq!(
+            clamp_surface_dimensions(PhysicalSize::new(99_999, 50_000), 4096),
+            (4096, 4096)
+        );
+        assert_eq!(
+            clamp_surface_dimensions(PhysicalSize::new(1920, 1080), 4096),
+            (1920, 1080)
+        );
+
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        };
+        let built =
+            build_surface_configuration(&caps, PhysicalSize::new(12_000, 9_000), 4096).unwrap();
+        assert_eq!(built.format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!((built.width, built.height), (4096, 4096));
+
+        // Reconciling against updated capabilities updates incompatible format/alpha/present_mode
+        // and clamps dimensions.
+        let mut cfg = test_surface_config(1024, 576);
+        cfg.format = wgpu::TextureFormat::Rgba8Unorm;
+        cfg.present_mode = wgpu::PresentMode::Mailbox;
+        cfg.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        assert!(reconcile_surface_config(
+            &mut cfg,
+            &caps,
+            PhysicalSize::new(10_000, 8_000),
+            4096
+        ));
+        assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(cfg.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(cfg.present_mode, wgpu::PresentMode::AutoVsync);
+        assert_eq!((cfg.width, cfg.height), (4096, 4096));
+
+        // Empty capability formats must return false instead of configuring an invalid surface.
+        let empty_caps = wgpu::SurfaceCapabilities {
+            formats: vec![],
+            present_modes: vec![],
+            alpha_modes: vec![],
+            usages: wgpu::TextureUsages::empty(),
+            ..Default::default()
+        };
+        assert!(!reconcile_surface_config(
+            &mut cfg,
+            &empty_caps,
+            PhysicalSize::new(1024, 576),
+            4096
+        ));
+
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        let max_dim = renderer.max_texture_dimension_2d();
+        renderer.config = Some(test_surface_config(1024, 576));
+        renderer.resize(PhysicalSize::new(
+            max_dim.saturating_add(1024),
+            max_dim.saturating_add(2048),
+        ));
+        let cfg = renderer.config.as_ref().expect("synthetic config kept");
+        assert!(cfg.width <= max_dim);
+        assert!(cfg.height <= max_dim);
+        assert_eq!((cfg.width, cfg.height), (max_dim, max_dim));
+    }
+
+    #[test]
+    fn eyecare_custom_tint_sanitizes_non_finite_and_out_of_range_channels() {
+        let sanitized = EyeCareMode::Custom([f32::NAN, 0.5, f32::INFINITY])
+            .sanitized_tint()
+            .expect("custom mode produces a tint");
+        assert_eq!(sanitized, [1.0, 0.5, 1.0]);
+        assert!(sanitized
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+
+        let clamped = EyeCareMode::Custom([f32::NEG_INFINITY, -0.5, 2.5])
+            .sanitized_tint()
+            .expect("custom mode produces a tint");
+        assert_eq!(clamped, [1.0, 0.0, 1.0]);
+        assert_eq!(EyeCareMode::Off.sanitized_tint(), None);
+
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.draw(&[]);
+        renderer.set_overlays(&[ScreenOverlay::colour([255, 255, 255], 1.0)]);
+        renderer.present();
+        renderer.set_eye_care(EyeCareMode::Custom([f32::NAN, 0.5, f32::INFINITY]));
+        let filtered = renderer
+            .capture_rgba_filtered()
+            .expect("filtered readback with sanitized custom tint");
+        let px = frame_pixel(&filtered, 512, 288);
+        assert_eq!(px[0], 255);
+        assert!(
+            (126..=129).contains(&px[1]),
+            "green channel should multiply by 0.5, got {px:?}"
+        );
+        assert_eq!(px[2], 255);
+        assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn non_finite_sdf_primitives_are_filtered_before_gpu_upload() {
+        let valid_a = SdfPrimitive::rounded_rect(
+            [10.0, 20.0, 40.0, 30.0],
+            4.0,
+            [1.0, 0.0, 0.0, 1.0],
+            1.0,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let valid_b = SdfPrimitive::circle([100.0, 100.0], 12.0, [0.0, 1.0, 0.0, 1.0]);
+        let bad_rect =
+            SdfPrimitive::rounded_rect([f32::NAN, 20.0, 40.0, 30.0], 4.0, [1.0; 4], 1.0, [1.0; 4]);
+        let bad_color = SdfPrimitive::rounded_rect(
+            [10.0, 20.0, 40.0, 30.0],
+            4.0,
+            [1.0, f32::INFINITY, 0.0, 1.0],
+            1.0,
+            [1.0; 4],
+        );
+        let bad_border = SdfPrimitive::rounded_rect(
+            [10.0, 20.0, 40.0, 30.0],
+            4.0,
+            [1.0; 4],
+            1.0,
+            [0.0, 0.0, f32::NEG_INFINITY, 1.0],
+        );
+        let bad_radius =
+            SdfPrimitive::rounded_rect([10.0, 20.0, 40.0, 30.0], f32::NAN, [1.0; 4], 1.0, [1.0; 4]);
+
+        assert!(is_finite_sdf_primitive(&valid_a));
+        assert!(!is_finite_sdf_primitive(&bad_rect));
+        assert!(!is_finite_sdf_primitive(&bad_color));
+        assert!(!is_finite_sdf_primitive(&bad_border));
+        assert!(!is_finite_sdf_primitive(&bad_radius));
+
+        let batches = [
+            SdfBatch::new(vec![bad_rect, bad_radius]),
+            SdfBatch::clipped(
+                [0, 0, 200, 200],
+                vec![bad_color, valid_a, bad_border, valid_b],
+            ),
+        ];
+        let (packed, ranges) = pack_sdf_batches(&batches).expect("packing succeeds");
+        assert_eq!(packed, vec![valid_a, valid_b]);
+        assert_eq!(
+            ranges,
+            vec![SdfDrawRange {
+                clip: Some([0, 0, 200, 200]),
+                start: 0,
+                end: 2,
+            }]
+        );
+
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        let bad_only = [SdfBatch::new(vec![bad_rect, bad_radius])];
+        let good_only = [SdfBatch::new(vec![valid_a])];
+        renderer.set_ui_overlay_layers(&[(&bad_only, &[]), (&good_only, &[])]);
+        assert_eq!(renderer.ui_sdf_ranges.len(), 1);
+        assert_eq!(renderer.ui_layer_sdf_ranges, vec![0..0, 0..1]);
     }
 
     #[test]

@@ -684,7 +684,13 @@ impl PreparedFrame {
 /// one load/clear, which is what keeps the 1024x576 canvas compositing right.
 pub struct TextRenderer {
     cache: Cache,
+    target_format: TextureFormat,
+    color_mode: glyphon::ColorMode,
     atlas: TextAtlas,
+    /// Set when `set_font_sources` replaces an already-loaded `fontdb::Database`
+    /// so the GPU glyph atlas is recreated before the next prepare and cannot
+    /// collide with recycled `fontdb::ID` keys.
+    atlas_dirty: bool,
     viewport: Viewport,
     glyphs: GlyphonTextRenderer,
     /// Reusable pool of per-layer glyph renderers sharing `self.atlas` for
@@ -706,6 +712,10 @@ pub struct TextRenderer {
     frame: PreparedFrame,
     /// Per-layer shaped buffers produced by `prepare_layers`.
     layer_frames: Vec<PreparedFrame>,
+    /// Number of active layers populated by the most recent `prepare_layers`
+    /// (`0` after `clear` or single-layer `prepare`). Used by `trim` to shrink
+    /// trailing idle `layer_glyphs` / `layer_frames`.
+    active_layers: usize,
 }
 
 impl TextRenderer {
@@ -747,7 +757,10 @@ impl TextRenderer {
         let font_system = FontSystem::new_with_locale_and_db(LOCALE.to_string(), empty_db);
         Self {
             cache,
+            target_format,
+            color_mode,
             atlas,
+            atlas_dirty: false,
             viewport,
             glyphs,
             layer_glyphs: Vec::new(),
@@ -760,6 +773,7 @@ impl TextRenderer {
             screen,
             frame: PreparedFrame::default(),
             layer_frames: Vec::new(),
+            active_layers: 0,
         }
     }
 
@@ -814,11 +828,17 @@ impl TextRenderer {
         };
         let (system, id, family, fallback_ids, primary_has_real_bold) =
             build_font_system_sources(primary, &sources[1..])?;
+        let had_font = self.font_id.is_some();
         self.font_system = system;
         self.font_id = Some(id);
         self.fallback_ids = fallback_ids;
         self.font_family = family;
         self.primary_has_real_bold = primary_has_real_bold;
+        self.swash = SwashCache::new();
+        self.atlas.trim();
+        if had_font {
+            self.atlas_dirty = true;
+        }
         self.clear();
         Ok(())
     }
@@ -848,6 +868,8 @@ impl TextRenderer {
                 self.fallback_ids.push(id);
             }
         }
+        self.swash = SwashCache::new();
+        self.atlas.trim();
         self.clear();
         Ok(())
     }
@@ -861,6 +883,20 @@ impl TextRenderer {
         self.frame.clear();
         for layer in &mut self.layer_frames {
             layer.clear();
+        }
+        self.active_layers = 0;
+    }
+
+    fn reset_atlas_if_dirty(&mut self, device: &Device, queue: &Queue) {
+        if self.atlas_dirty {
+            self.atlas = TextAtlas::with_color_mode(
+                device,
+                queue,
+                &self.cache,
+                self.target_format,
+                self.color_mode,
+            );
+            self.atlas_dirty = false;
         }
     }
 
@@ -909,6 +945,7 @@ impl TextRenderer {
     ) -> Result<TextStats, TextError> {
         let font_id = self.font_id.ok_or(TextError::NoFont)?;
         self.clear();
+        self.reset_atlas_if_dirty(device, queue);
 
         shape_items_into(
             &mut self.font_system,
@@ -970,6 +1007,7 @@ impl TextRenderer {
     ) -> Result<TextStats, TextError> {
         let font_id = self.font_id.ok_or(TextError::NoFont)?;
         self.clear();
+        self.reset_atlas_if_dirty(device, queue);
 
         while self.layer_glyphs.len() < layers.len() {
             self.layer_glyphs.push(GlyphonTextRenderer::new(
@@ -983,6 +1021,7 @@ impl TextRenderer {
             self.layer_frames
                 .resize_with(layers.len(), PreparedFrame::default);
         }
+        self.active_layers = layers.len();
 
         let mut total = TextStats::default();
         for (idx, items) in layers.iter().enumerate() {
@@ -1080,14 +1119,23 @@ impl TextRenderer {
         &self.frame.stats
     }
 
-    /// Release glyphs the atlas no longer needs.
+    /// Release glyphs the atlas no longer needs, reset the CPU swash cache, and
+    /// shrink trailing idle per-layer GPU text renderers.
     ///
     /// WHY it is not called per frame: trimming walks every cached glyph, so a
-    /// 0.5 s cadence keeps the atlas from growing under font-size churn without
-    /// paying for it on every frame.
+    /// 0.5 s cadence keeps the atlas and layer pool from growing under churn
+    /// without paying for it on every frame.
     pub fn trim(&mut self) {
         let _ = &self.cache;
+        self.swash = SwashCache::new();
         self.atlas.trim();
+        let keep = self.active_layers;
+        if self.layer_glyphs.len() > keep {
+            self.layer_glyphs.truncate(keep);
+        }
+        if self.layer_frames.len() > keep {
+            self.layer_frames.truncate(keep);
+        }
     }
 }
 
@@ -1975,5 +2023,136 @@ mod tests {
             lit(&bold),
             lit(&regular)
         );
+    }
+
+    fn any_test_font() -> Option<Vec<u8>> {
+        windows_font("msyhbd.ttc")
+            .or_else(|| windows_font("arial.ttf"))
+            .or_else(|| windows_font("segoeui.ttf"))
+            .or_else(|| std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok())
+            .or_else(|| std::fs::read("/System/Library/Fonts/Helvetica.ttc").ok())
+            .or_else(test_font)
+            .filter(|b| !b.is_empty())
+    }
+
+    fn second_test_font() -> Option<Vec<u8>> {
+        windows_font("segoeui.ttf")
+            .or_else(|| windows_font("times.ttf"))
+            .or_else(|| windows_font("consola.ttf"))
+            .filter(|b| !b.is_empty())
+    }
+
+    /// Hot-swapping fonts via `set_font_sources` must reset the CPU swash cache and
+    /// mark the GPU atlas dirty so subsequent `prepare` calls rebuild it instead of
+    /// reusing stale `fontdb::ID` bitmaps.
+    #[test]
+    fn font_hot_swap_recreates_swash_cache_and_rebuilds_atlas() {
+        let Some(font_a) = any_test_font() else {
+            eprintln!("skipping font hot-swap test: no system or game font found");
+            return;
+        };
+        let renderer = match crate::Renderer::new_offscreen() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("skipping font hot-swap test: {err}");
+                return;
+            }
+        };
+        let (device, queue) = renderer.test_device_queue();
+        let mut text = TextRenderer::new(device, queue, crate::FRAME_FORMAT, [1024, 576]);
+
+        let src_a: SharedFontBytes = Arc::new(font_a);
+        text.set_font_sources(&[Arc::clone(&src_a)])
+            .expect("initial font load");
+        assert!(
+            !text.atlas_dirty,
+            "initial font load should not mark freshly created atlas dirty"
+        );
+
+        let item = [TextItem::new("Hello M", BODY_RECT, 32.0)];
+        let stats_a = text
+            .prepare(device, queue, &item)
+            .expect("prepare with font A");
+        assert_eq!(stats_a.items, 1);
+
+        let src_b: SharedFontBytes = second_test_font()
+            .map(|b| Arc::new(b) as SharedFontBytes)
+            .unwrap_or(src_a);
+        text.set_font_sources(&[src_b]).expect("hot-swap font");
+        assert!(
+            text.atlas_dirty,
+            "hot-swapping font must mark atlas dirty for rebuild on next prepare"
+        );
+        assert_eq!(text.active_layers, 0);
+
+        let stats_b = text
+            .prepare(device, queue, &item)
+            .expect("prepare after hot-swap");
+        assert_eq!(stats_b.items, 1);
+        assert!(
+            !text.atlas_dirty,
+            "prepare must rebuild the dirty atlas and clear the dirty flag"
+        );
+    }
+
+    /// Dropping from 20 active text layers back to 1 and calling `trim()` must
+    /// truncate trailing idle `layer_glyphs` and `layer_frames` GPU objects.
+    #[test]
+    fn trim_shrinks_layer_glyphs_after_dropping_from_20_layers_to_1() {
+        let Some(font) = any_test_font() else {
+            eprintln!("skipping layer-shrink test: no system or game font found");
+            return;
+        };
+        let renderer = match crate::Renderer::new_offscreen() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("skipping layer-shrink test: {err}");
+                return;
+            }
+        };
+        let (device, queue) = renderer.test_device_queue();
+        let mut text = TextRenderer::new(device, queue, crate::FRAME_FORMAT, [1024, 576]);
+        text.set_font(&font).expect("font load");
+
+        let twenty_items: Vec<Vec<TextItem>> = (0..20)
+            .map(|i| {
+                vec![TextItem::new(
+                    format!("L{i}"),
+                    [10.0, (i as f32) * 24.0, 200.0, 24.0],
+                    16.0,
+                )]
+            })
+            .collect();
+        let twenty_slices: Vec<&[TextItem]> = twenty_items.iter().map(Vec::as_slice).collect();
+        let stats_20 = text
+            .prepare_layers(device, queue, &twenty_slices)
+            .expect("prepare 20 layers");
+        assert_eq!(stats_20.items, 20);
+        assert_eq!(text.layer_glyphs.len(), 20);
+        assert_eq!(text.layer_frames.len(), 20);
+
+        // Trimming while 20 layers are still active keeps all 20 renderers.
+        text.trim();
+        assert_eq!(text.layer_glyphs.len(), 20);
+        assert_eq!(text.layer_frames.len(), 20);
+
+        // Drop back to 1 layer; pool stays warm until `trim()` runs.
+        let one_slice = [twenty_items[0].as_slice()];
+        let stats_1 = text
+            .prepare_layers(device, queue, &one_slice)
+            .expect("prepare 1 layer");
+        assert_eq!(stats_1.items, 1);
+        assert_eq!(text.layer_glyphs.len(), 20);
+
+        // Trimming shrinks trailing idle layers down to the active count (1).
+        text.trim();
+        assert_eq!(text.layer_glyphs.len(), 1);
+        assert_eq!(text.layer_frames.len(), 1);
+
+        // Clearing all layers and trimming releases the final idle layer renderer.
+        text.clear();
+        text.trim();
+        assert_eq!(text.layer_glyphs.len(), 0);
+        assert_eq!(text.layer_frames.len(), 0);
     }
 }

@@ -191,7 +191,23 @@ fn replace_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
+    #[cfg(unix)]
+    sync_parent_dir(path);
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(handle) = std::fs::File::open(dir) {
+        // Best-effort directory entry durability after rename; filesystems
+        // that reject directory fsync (EINVAL, EROFS, EPERM, Unsupported)
+        // must not turn a completed save into an error.
+        let _ = handle.sync_all();
+    }
 }
 
 /// A `220` request that needs the whole `Game`, not just its picture layer.
@@ -235,6 +251,8 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
     // tint and transition belong to the previous scene too.
     game.clear_message_history();
     game.clear_transient_prompts();
+    game.clear_text_cache();
+    game.clear_map_requests();
     // Runtime database mutations from the previous session must not survive into a
     // slot that never carried them; the saved database below is the complete overlay.
     game.reset_runtime_databases();
@@ -374,6 +392,11 @@ pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
         }
     }
     loaded.pictures = game.screen.len();
+
+    // Sync raid HUD edge tracking against the restored variables so every load
+    // path (`Game::load_save`, opcode `220`, and direct `apply`) starts from
+    // the loaded session's baseline instead of firing a stale falling edge.
+    crate::raid_cleanup::reset_raid_hud_state(game);
 
     loaded
 }

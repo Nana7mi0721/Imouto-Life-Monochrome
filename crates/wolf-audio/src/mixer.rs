@@ -1083,7 +1083,12 @@ impl Mixer {
                 mix_voice(voice, se_volume, frame, out_rate, wait_for_stream);
             }
             for sample in frame.iter_mut() {
-                *sample = (*sample * duck_gain).clamp(-1.0, 1.0);
+                let s = *sample * duck_gain;
+                *sample = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
             }
         }
         for sample in out[used..].iter_mut() {
@@ -1523,5 +1528,81 @@ mod tests {
         let steady = bgs.render(long_run);
         assert!(bgs.bgs_playing());
         assert!((steady[steady.len() - 1] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mixer_sanitizes_nan_and_infinity_samples_to_finite_unit_range() {
+        let rate = 48_000;
+        let poisoned = DecodedAudio {
+            sample_rate: rate,
+            channels: 1,
+            samples: vec![
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                2.5,
+                -2.5,
+                0.5,
+                0.5,
+                f32::NAN,
+            ],
+            loop_start: None,
+            loop_end: None,
+        };
+
+        let mut mixer = Mixer::new(rate, 2);
+        mixer.play_bgm(poisoned.clone(), false, 1.0);
+        mixer.play_se(
+            DecodedAudio {
+                sample_rate: rate,
+                channels: 1,
+                samples: vec![0.25, f32::NAN, 0.25, 0.0, 0.0, 0.0, 0.0, f32::INFINITY],
+                loop_start: None,
+                loop_end: None,
+            },
+            1.0,
+        );
+
+        let rendered = mixer.render(8);
+        assert_eq!(rendered.len(), 16);
+        for (idx, &sample) in rendered.iter().enumerate() {
+            assert!(
+                sample.is_finite() && (-1.0..=1.0).contains(&sample),
+                "sample {idx} out of finite [-1.0, 1.0]: {sample:?}"
+            );
+        }
+        // Frame 0: NaN + 0.25 -> NaN -> sanitized to 0.0.
+        assert_eq!(rendered[0], 0.0);
+        assert_eq!(rendered[1], 0.0);
+        // Frame 1: +inf + NaN -> NaN -> sanitized to 0.0.
+        assert_eq!(rendered[2], 0.0);
+        // Frame 2: -inf + 0.25 -> -inf -> sanitized to 0.0.
+        assert_eq!(rendered[4], 0.0);
+        // Frame 3: 2.5 -> clamped to 1.0.
+        assert_eq!(rendered[6], 1.0);
+        // Frame 4: -2.5 -> clamped to -1.0.
+        assert_eq!(rendered[8], -1.0);
+        // Frame 5: finite 0.5 -> preserved.
+        assert!((rendered[10] - 0.5).abs() < 1e-6);
+        // Frame 6: 0.5 with next=NaN -> interpolation produces NaN -> sanitized to 0.0.
+        assert_eq!(rendered[12], 0.0);
+        // Frame 7: NaN + +inf -> sanitized to 0.0.
+        assert_eq!(rendered[14], 0.0);
+
+        // Also verify the real-time `render_into` path with ducking active.
+        let mut rt_mixer = Mixer::new(rate, 1);
+        rt_mixer.set_ducked(true);
+        rt_mixer.play_bgm(poisoned, false, 1.0);
+        let mut rt_out = [9.0f32; 8];
+        rt_mixer.render_into(&mut rt_out);
+        for (idx, &sample) in rt_out.iter().enumerate() {
+            assert!(
+                sample.is_finite() && (-1.0..=1.0).contains(&sample),
+                "rt sample {idx} out of finite [-1.0, 1.0]: {sample:?}"
+            );
+        }
+        assert_eq!(rt_out[0], 0.0);
+        assert_eq!(rt_out[1], 0.0);
+        assert_eq!(rt_out[2], 0.0);
     }
 }

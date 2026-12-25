@@ -23,6 +23,7 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use crate::decode::{
     check_stream_format, normalize_nonstandard_pcm_wav_slice, open_file_media_source,
     read_loop_tags, validate_channel_count, validate_sample_rate, MAX_CHANNELS,
+    MAX_CONSECUTIVE_NON_PROGRESS,
 };
 use crate::AudioError;
 
@@ -39,6 +40,12 @@ pub const STREAM_PREFILL_FRAMES: usize = 4_096;
 
 /// Batch size (in frames) pulled per lock acquisition by [`StreamVoiceSource`].
 const LOCAL_BATCH_FRAMES: usize = 256;
+
+/// Upper bound on source frames consumed per output sample in [`StreamVoiceSource::advance`].
+///
+/// Accommodates the maximum valid resampling and pitch ratio (`384_000 / 4_000 * 4.0 = 384`)
+/// while preventing extreme or malformed ratios from looping millions of times on the RT thread.
+const MAX_ADVANCE_FRAMES_PER_SAMPLE: usize = 512;
 
 /// Bounded sleep interval when the streaming ring buffer is full.
 ///
@@ -412,6 +419,7 @@ impl DecoderState {
 
     /// Decode the next usable chunk of frames into `self.scratch`, applying skip/loop rules.
     fn next_chunk(&mut self) -> Result<StepOutcome, AudioError> {
+        let mut consecutive_non_progress: usize = 0;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
@@ -437,16 +445,28 @@ impl DecoderState {
             };
 
             if packet.track_id != self.track_id {
+                consecutive_non_progress += 1;
+                if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                    return Ok(StepOutcome::Finished);
+                }
                 continue;
             }
 
             let decoded = match self.decoder.decode(&packet) {
                 Ok(buf) => buf,
                 Err(SymphoniaError::DecodeError(_)) => {
+                    consecutive_non_progress += 1;
+                    if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                        return Ok(StepOutcome::Finished);
+                    }
                     continue;
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
+                    consecutive_non_progress += 1;
+                    if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                        return Ok(StepOutcome::Finished);
+                    }
                     continue;
                 }
                 Err(e) => return Err(AudioError::Unsupported(format!("decode: {e}"))),
@@ -454,8 +474,13 @@ impl DecoderState {
 
             let packet_frames = decoded.frames();
             if packet_frames == 0 {
+                consecutive_non_progress += 1;
+                if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                    return Ok(StepOutcome::Finished);
+                }
                 continue;
             }
+            consecutive_non_progress = 0;
 
             let spec = decoded.spec();
             let rate = spec.rate();
@@ -1005,9 +1030,18 @@ impl StreamVoiceSource {
             return !self.eof || self.has_curr;
         }
 
-        self.frac += step.max(0.0);
-        let whole = self.frac.floor() as usize;
-        self.frac -= whole as f64;
+        if !self.frac.is_finite() || self.frac < 0.0 {
+            self.frac = 0.0;
+        }
+        let safe_step = if step.is_nan() || step <= 0.0 {
+            0.0
+        } else {
+            step.min(MAX_ADVANCE_FRAMES_PER_SAMPLE as f64)
+        };
+        self.frac += safe_step;
+        let raw_whole = self.frac.floor();
+        let whole = (raw_whole as usize).min(MAX_ADVANCE_FRAMES_PER_SAMPLE);
+        self.frac = (self.frac - raw_whole).clamp(0.0, 1.0 - f64::EPSILON);
 
         if whole == 0 {
             if !self.has_next && !self.eof {
@@ -1360,5 +1394,244 @@ mod tests {
             0,
             "parked streaming decoder thread must exit within < 100 ms after drain"
         );
+    }
+
+    #[test]
+    fn stream_voice_source_advance_clamps_extreme_and_non_finite_steps() {
+        let _serial = STREAM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Non-looping 2,000-frame mono WAV so a clamped single advance of 10_000 frames
+        // consumes at most MAX_ADVANCE_FRAMES_PER_SAMPLE (512) and does not jump to EOF.
+        let wav = Arc::new(const_wav_bytes(0.25, 2_000, 48_000, 1));
+        let stream = StreamingAudio::open_bytes(wav, Some("wav"), false, 301)
+            .expect("open non-looping stream");
+        let mut src = StreamVoiceSource::new(stream);
+        src.prepare(true);
+
+        let t0 = Instant::now();
+        assert!(
+            src.advance(10_000.0, true),
+            "extreme step must clamp to <= MAX_ADVANCE_FRAMES_PER_SAMPLE instead of jumping past 2,000 frames"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "clamped advance must return promptly"
+        );
+        assert!(src.frac.is_finite() && (0.0..1.0).contains(&src.frac));
+        assert!(src.sample(0).is_finite());
+
+        // Non-finite and negative steps must never hang or poison `frac`.
+        for bad_step in [f64::INFINITY, f64::NAN, -100.0, 1e12] {
+            let _ = src.advance(bad_step, false);
+            assert!(
+                src.frac.is_finite() && (0.0..1.0).contains(&src.frac),
+                "frac poisoned after step {bad_step:?}: {}",
+                src.frac
+            );
+            assert!(src.sample(0).is_finite());
+        }
+
+        drop(src);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
+    }
+
+    #[test]
+    fn corrupted_stream_terminates_decoder_thread_within_non_progress_cap() {
+        use symphonia::core::audio::{AudioBuffer, AudioSpec, Channels, GenericAudioBufferRef};
+        use symphonia::core::codecs::audio::{AudioCodecParameters, FinalizeResult};
+        use symphonia::core::codecs::CodecInfo;
+        use symphonia::core::errors::Result as SymphoniaResult;
+        use symphonia::core::formats::{FormatInfo, MediaInfo, SeekedTo, Track, FORMAT_ID_NULL};
+        use symphonia::core::meta::{Metadata, MetadataLog};
+        use symphonia::core::packet::{Packet, PacketRef};
+        use symphonia::core::units::Duration as SymDuration;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            DecodeError,
+            ZeroFrames,
+            ResetRequired,
+            OtherTrack,
+        }
+
+        struct InfiniteCorruptReader {
+            format_info: FormatInfo,
+            media_info: MediaInfo,
+            metadata: MetadataLog,
+            tracks: Vec<Track>,
+            mode: Mode,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl FormatReader for InfiniteCorruptReader {
+            fn format_info(&self) -> &FormatInfo {
+                &self.format_info
+            }
+            fn media_info(&self) -> &MediaInfo {
+                &self.media_info
+            }
+            fn metadata(&mut self) -> Metadata<'_> {
+                self.metadata.metadata()
+            }
+            fn seek(&mut self, _mode: SeekMode, _to: SeekTo) -> SymphoniaResult<SeekedTo> {
+                Err(SymphoniaError::Unsupported("mock seek"))
+            }
+            fn tracks(&self) -> &[Track] {
+                &self.tracks
+            }
+            fn next_packet(&mut self) -> SymphoniaResult<Option<Packet>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                let track_id = match self.mode {
+                    Mode::OtherTrack => 99,
+                    _ => 0,
+                };
+                Ok(Some(Packet::new(
+                    track_id,
+                    Timestamp::new(0),
+                    SymDuration::ZERO,
+                    vec![0u8],
+                )))
+            }
+            fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+            where
+                Self: 's,
+            {
+                MediaSourceStream::new(Box::new(Cursor::new(Vec::<u8>::new())), Default::default())
+            }
+        }
+
+        struct CorruptDecoder {
+            codec_info: CodecInfo,
+            params: AudioCodecParameters,
+            empty_buf: AudioBuffer<f32>,
+            mode: Mode,
+            resets: Arc<AtomicUsize>,
+        }
+
+        impl AudioDecoder for CorruptDecoder {
+            fn reset(&mut self) {
+                self.resets.fetch_add(1, Ordering::SeqCst);
+            }
+            fn codec_info(&self) -> &CodecInfo {
+                &self.codec_info
+            }
+            fn codec_params(&self) -> &AudioCodecParameters {
+                &self.params
+            }
+            fn decode_ref(
+                &mut self,
+                _packet: &PacketRef<'_>,
+            ) -> SymphoniaResult<GenericAudioBufferRef<'_>> {
+                match self.mode {
+                    Mode::DecodeError | Mode::OtherTrack => {
+                        Err(SymphoniaError::DecodeError("corrupt"))
+                    }
+                    Mode::ResetRequired => Err(SymphoniaError::ResetRequired),
+                    Mode::ZeroFrames => Ok(GenericAudioBufferRef::F32(&self.empty_buf)),
+                }
+            }
+            fn finalize(&mut self) -> FinalizeResult {
+                FinalizeResult::default()
+            }
+            fn last_decoded(&self) -> GenericAudioBufferRef<'_> {
+                GenericAudioBufferRef::F32(&self.empty_buf)
+            }
+        }
+
+        let _serial = STREAM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        for mode in [
+            Mode::DecodeError,
+            Mode::ZeroFrames,
+            Mode::ResetRequired,
+            Mode::OtherTrack,
+        ] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let resets = Arc::new(AtomicUsize::new(0));
+            let spec = AudioSpec::new(48_000, Channels::Discrete(1));
+            let mut params = AudioCodecParameters::new();
+            params
+                .with_sample_rate(48_000)
+                .with_channels(Channels::Discrete(1));
+
+            let reader = InfiniteCorruptReader {
+                format_info: FormatInfo {
+                    format: FORMAT_ID_NULL,
+                    short_name: "mock",
+                    long_name: "mock corrupt",
+                },
+                media_info: MediaInfo::default(),
+                metadata: MetadataLog::default(),
+                tracks: vec![Track::new(0)],
+                mode,
+                reads: Arc::clone(&reads),
+            };
+            let decoder = CorruptDecoder {
+                codec_info: CodecInfo {
+                    short_name: "mock",
+                    long_name: "mock corrupt decoder",
+                    profiles: &[],
+                },
+                params,
+                empty_buf: AudioBuffer::new(spec, 16),
+                mode,
+                resets: Arc::clone(&resets),
+            };
+
+            let state = DecoderState {
+                origin: StreamOrigin::Bytes {
+                    data: Arc::new(Vec::new()),
+                    ext: None,
+                },
+                format: Box::new(reader),
+                decoder: Box::new(decoder),
+                track_id: 0,
+                time_base: None,
+                start_ts: Timestamp::new(0),
+                fixed_format: Some((48_000, 1)),
+                sample_rate: 48_000,
+                channels: 1,
+                looping: true,
+                loop_start: None,
+                loop_end: None,
+                decoded_frame: 0,
+                skip_frames: 0,
+                frames_since_rewind: 0,
+                scratch: Vec::new(),
+            };
+
+            let ring = RingBuffer::new(1);
+            let free = ring.free_frames();
+            let cap = ring.capacity_samples();
+            let shared = Arc::new(StreamShared {
+                ring: Mutex::new(ring),
+                not_full: Condvar::new(),
+                not_empty: Condvar::new(),
+                cancel: AtomicBool::new(false),
+                worker_exited: AtomicBool::new(false),
+                ring_free_frames: AtomicUsize::new(free),
+                ring_capacity_samples: cap,
+            });
+            let worker_shared = Arc::clone(&shared);
+            let handle = std::thread::spawn(move || {
+                run_decoder_thread(state, worker_shared, Vec::new(), false);
+            });
+            handle.join().expect("decoder thread must exit cleanly");
+
+            assert!(shared.worker_exited.load(Ordering::Acquire));
+            assert_eq!(reads.load(Ordering::SeqCst), MAX_CONSECUTIVE_NON_PROGRESS);
+            if matches!(mode, Mode::ResetRequired) {
+                assert_eq!(resets.load(Ordering::SeqCst), MAX_CONSECUTIVE_NON_PROGRESS);
+            }
+            assert_eq!(StreamingAudio::active_decoder_threads(), 0);
+        }
     }
 }

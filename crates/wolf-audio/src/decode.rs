@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
@@ -28,6 +28,9 @@ pub const MAX_DURATION_SECS: f64 = 1_800.0;
 pub const MAX_FRAMES: u64 = 64 * 1024 * 1024;
 /// Maximum total interleaved samples retained in memory (64 Mi f32 = 256 MiB).
 pub const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+/// Maximum consecutive non-progressing packets (non-target track, `DecodeError`,
+/// `ResetRequired`, or zero-frame packets) tolerated before ending decode cleanly.
+pub(crate) const MAX_CONSECUTIVE_NON_PROGRESS: usize = 256;
 
 /// Decoded audio, always stored as interleaved `f32` samples.
 #[derive(Clone, Debug)]
@@ -402,6 +405,24 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| AudioError::Unsupported(format!("decoder: {e}")))?;
 
+    decode_packets(
+        format.as_mut(),
+        decoder.as_mut(),
+        track_id,
+        &params,
+        loop_start,
+        loop_length,
+    )
+}
+
+fn decode_packets(
+    format: &mut dyn FormatReader,
+    decoder: &mut dyn AudioDecoder,
+    track_id: u32,
+    params: &AudioCodecParameters,
+    loop_start: Option<u64>,
+    loop_length: Option<u64>,
+) -> Result<DecodedAudio, AudioError> {
     let mut samples: Vec<f32> = Vec::new();
     let mut scratch: Vec<f32> = Vec::new();
     let mut sample_rate = params.sample_rate.unwrap_or(0);
@@ -414,6 +435,7 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
     }
     let mut fixed_format: Option<(u32, usize)> = None;
     let mut frames_decoded: u64 = 0;
+    let mut consecutive_non_progress: usize = 0;
 
     loop {
         let packet = match format.next_packet() {
@@ -425,14 +447,23 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
         };
 
         if packet.track_id != track_id {
+            consecutive_non_progress += 1;
+            if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                break;
+            }
             continue;
         }
 
         match decoder.decode(&packet) {
             Ok(buf) => {
                 if buf.frames() == 0 {
+                    consecutive_non_progress += 1;
+                    if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_non_progress = 0;
                 let spec = buf.spec();
                 validate_sample_rate(spec.rate())?;
                 let packet_channels = spec.channels().count();
@@ -452,8 +483,19 @@ fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAud
                 buf.copy_to_slice_interleaved(&mut scratch);
                 samples.extend_from_slice(&scratch);
             }
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::ResetRequired) => continue,
+            Err(SymphoniaError::DecodeError(_)) => {
+                consecutive_non_progress += 1;
+                if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                    break;
+                }
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                consecutive_non_progress += 1;
+                if consecutive_non_progress >= MAX_CONSECUTIVE_NON_PROGRESS {
+                    break;
+                }
+            }
             Err(e) => return Err(AudioError::Unsupported(format!("decode: {e}"))),
         }
     }
@@ -1158,6 +1200,251 @@ mod tests {
                 assert!(audio.samples.iter().any(|&s| s.abs() > 1e-3));
             }
             assert_eq!(from_disk.samples, from_bytes.samples);
+        }
+    }
+
+    mod non_progress_guard_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use symphonia::core::audio::{AudioBuffer, AudioSpec, Channels, GenericAudioBufferRef};
+        use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, FinalizeResult};
+        use symphonia::core::codecs::CodecInfo;
+        use symphonia::core::errors::{Error as SymphoniaError, Result as SymphoniaResult};
+        use symphonia::core::formats::{
+            FormatInfo, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo, Track, FORMAT_ID_NULL,
+        };
+        use symphonia::core::meta::{Metadata, MetadataLog};
+        use symphonia::core::packet::{Packet, PacketRef};
+        use symphonia::core::units::{Duration, Timestamp};
+
+        #[derive(Clone, Copy)]
+        enum MockStep {
+            OtherTrack,
+            DecodeError,
+            ResetRequired,
+            ZeroFrames,
+            ValidFrames(usize),
+            Eof,
+        }
+
+        struct MockReader {
+            format_info: FormatInfo,
+            media_info: MediaInfo,
+            metadata: MetadataLog,
+            tracks: Vec<Track>,
+            target_track_id: u32,
+            script: Vec<MockStep>,
+            repeat_last: bool,
+            index: usize,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl MockReader {
+            fn new(
+                target_track_id: u32,
+                script: Vec<MockStep>,
+                repeat_last: bool,
+                reads: Arc<AtomicUsize>,
+            ) -> Self {
+                Self {
+                    format_info: FormatInfo {
+                        format: FORMAT_ID_NULL,
+                        short_name: "mock",
+                        long_name: "mock format",
+                    },
+                    media_info: MediaInfo::default(),
+                    metadata: MetadataLog::default(),
+                    tracks: vec![Track::new(target_track_id)],
+                    target_track_id,
+                    script,
+                    repeat_last,
+                    index: 0,
+                    reads,
+                }
+            }
+        }
+
+        impl FormatReader for MockReader {
+            fn format_info(&self) -> &FormatInfo {
+                &self.format_info
+            }
+            fn media_info(&self) -> &MediaInfo {
+                &self.media_info
+            }
+            fn metadata(&mut self) -> Metadata<'_> {
+                self.metadata.metadata()
+            }
+            fn seek(&mut self, _mode: SeekMode, _to: SeekTo) -> SymphoniaResult<SeekedTo> {
+                Err(SymphoniaError::Unsupported("mock seek"))
+            }
+            fn tracks(&self) -> &[Track] {
+                &self.tracks
+            }
+            fn next_packet(&mut self) -> SymphoniaResult<Option<Packet>> {
+                let step = if self.index < self.script.len() {
+                    let s = self.script[self.index];
+                    self.index += 1;
+                    s
+                } else if self.repeat_last {
+                    *self.script.last().unwrap_or(&MockStep::Eof)
+                } else {
+                    MockStep::Eof
+                };
+                if matches!(step, MockStep::Eof) {
+                    return Ok(None);
+                }
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                let (track_id, tag) = match step {
+                    MockStep::OtherTrack => (self.target_track_id.wrapping_add(1), 0u8),
+                    MockStep::DecodeError => (self.target_track_id, 1u8),
+                    MockStep::ResetRequired => (self.target_track_id, 2u8),
+                    MockStep::ZeroFrames => (self.target_track_id, 3u8),
+                    MockStep::ValidFrames(n) => (self.target_track_id, 100u8 + (n as u8)),
+                    MockStep::Eof => unreachable!(),
+                };
+                Ok(Some(Packet::new(
+                    track_id,
+                    Timestamp::new(0),
+                    Duration::ZERO,
+                    vec![tag],
+                )))
+            }
+            fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+            where
+                Self: 's,
+            {
+                MediaSourceStream::new(Box::new(Cursor::new(Vec::<u8>::new())), Default::default())
+            }
+        }
+
+        struct MockDecoder {
+            codec_info: CodecInfo,
+            params: AudioCodecParameters,
+            buf: AudioBuffer<f32>,
+            resets: Arc<AtomicUsize>,
+        }
+
+        impl MockDecoder {
+            fn new(resets: Arc<AtomicUsize>) -> Self {
+                let spec = AudioSpec::new(48_000, Channels::Discrete(1));
+                let mut params = AudioCodecParameters::new();
+                params
+                    .with_sample_rate(48_000)
+                    .with_channels(Channels::Discrete(1));
+                Self {
+                    codec_info: CodecInfo {
+                        short_name: "mock",
+                        long_name: "mock decoder",
+                        profiles: &[],
+                    },
+                    params,
+                    buf: AudioBuffer::new(spec, 64),
+                    resets,
+                }
+            }
+        }
+
+        impl AudioDecoder for MockDecoder {
+            fn reset(&mut self) {
+                self.resets.fetch_add(1, Ordering::SeqCst);
+                self.buf.clear();
+            }
+            fn codec_info(&self) -> &CodecInfo {
+                &self.codec_info
+            }
+            fn codec_params(&self) -> &AudioCodecParameters {
+                &self.params
+            }
+            fn decode_ref(
+                &mut self,
+                packet: &PacketRef<'_>,
+            ) -> SymphoniaResult<GenericAudioBufferRef<'_>> {
+                match packet.data.first().copied().unwrap_or(1) {
+                    1 => {
+                        self.buf.clear();
+                        Err(SymphoniaError::DecodeError("corrupted packet"))
+                    }
+                    2 => {
+                        self.buf.clear();
+                        Err(SymphoniaError::ResetRequired)
+                    }
+                    3 => {
+                        self.buf.clear();
+                        Ok(GenericAudioBufferRef::F32(&self.buf))
+                    }
+                    code if code >= 100 => {
+                        let frames = usize::from(code - 100);
+                        self.buf.resize_with_sample(frames, 0.25);
+                        Ok(GenericAudioBufferRef::F32(&self.buf))
+                    }
+                    _ => Err(SymphoniaError::DecodeError("unexpected")),
+                }
+            }
+            fn finalize(&mut self) -> FinalizeResult {
+                FinalizeResult::default()
+            }
+            fn last_decoded(&self) -> GenericAudioBufferRef<'_> {
+                GenericAudioBufferRef::F32(&self.buf)
+            }
+        }
+
+        #[test]
+        fn decode_packets_bounds_continuous_non_progress_conditions() {
+            for (name, step, expect_resets) in [
+                ("DecodeError", MockStep::DecodeError, 0usize),
+                ("ZeroFrames", MockStep::ZeroFrames, 0usize),
+                ("OtherTrack", MockStep::OtherTrack, 0usize),
+                (
+                    "ResetRequired",
+                    MockStep::ResetRequired,
+                    MAX_CONSECUTIVE_NON_PROGRESS,
+                ),
+            ] {
+                let reads = Arc::new(AtomicUsize::new(0));
+                let resets = Arc::new(AtomicUsize::new(0));
+                let mut reader = MockReader::new(0, vec![step], true, Arc::clone(&reads));
+                let mut decoder = MockDecoder::new(Arc::clone(&resets));
+                let params = decoder.params.clone();
+
+                let res = decode_packets(&mut reader, &mut decoder, 0, &params, None, None);
+                assert!(
+                    matches!(res, Err(AudioError::Empty(_))),
+                    "{name}: expected Empty error, got {res:?}"
+                );
+                assert_eq!(
+                    reads.load(Ordering::SeqCst),
+                    MAX_CONSECUTIVE_NON_PROGRESS,
+                    "{name}: decode loop must stop at MAX_CONSECUTIVE_NON_PROGRESS"
+                );
+                assert_eq!(
+                    resets.load(Ordering::SeqCst),
+                    expect_resets,
+                    "{name}: unexpected decoder.reset() count"
+                );
+            }
+        }
+
+        #[test]
+        fn decode_packets_resets_counter_on_valid_frames_and_calls_decoder_reset() {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let resets = Arc::new(AtomicUsize::new(0));
+            let mut script = Vec::new();
+            // 200 ResetRequired -> valid packet (resets counter!) -> 200 DecodeError -> valid packet -> EOF.
+            script.extend(std::iter::repeat_n(MockStep::ResetRequired, 200));
+            script.push(MockStep::ValidFrames(4));
+            script.extend(std::iter::repeat_n(MockStep::DecodeError, 200));
+            script.push(MockStep::ValidFrames(4));
+
+            let mut reader = MockReader::new(0, script, false, Arc::clone(&reads));
+            let mut decoder = MockDecoder::new(Arc::clone(&resets));
+            let params = decoder.params.clone();
+
+            let decoded = decode_packets(&mut reader, &mut decoder, 0, &params, None, None)
+                .expect("interleaved errors below cap must still decode");
+            assert_eq!(decoded.frames(), 8);
+            assert_eq!(resets.load(Ordering::SeqCst), 200);
+            assert_eq!(reads.load(Ordering::SeqCst), 402);
         }
     }
 }

@@ -83,6 +83,8 @@ pub enum RenderError {
     },
     /// A zero width or height reached the GPU side (surfaces must be `>= 1x1`).
     ZeroSizedSurface,
+    /// The underlying GPU device has been lost; caller must recreate the renderer.
+    DeviceLost,
     /// Copying the offscreen frame back to CPU memory failed.
     ReadbackFailed(String),
     /// The text pass failed (font loading, glyph layout or the glyph draw).
@@ -128,6 +130,7 @@ impl fmt::Display for RenderError {
                 write!(f, "atlas page {page} exceeds pool capacity ({max})")
             }
             Self::ZeroSizedSurface => write!(f, "surface size must be at least 1x1"),
+            Self::DeviceLost => write!(f, "GPU device was lost; renderer must be recreated"),
             Self::ReadbackFailed(e) => write!(f, "failed to read the frame back: {e}"),
             Self::Text(e) => write!(f, "text pass: {e}"),
         }

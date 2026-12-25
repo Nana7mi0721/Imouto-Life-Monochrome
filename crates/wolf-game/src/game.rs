@@ -3967,6 +3967,16 @@ impl Game {
         self.mouse_consumed_bits = 0;
     }
 
+    /// Drops cached text-picture layouts and resets hit/miss counters.
+    pub(crate) fn clear_text_cache(&mut self) {
+        self.text_cache.borrow_mut().clear();
+    }
+
+    /// Drops any queued `130 Teleport` requests from the replaced session.
+    pub(crate) fn clear_map_requests(&mut self) {
+        self.map_requests.clear();
+    }
+
     /// The newest 101 message, laid out with its inline styling.
     ///
     /// Colour escapes resolve through the SysDatabase palette the same way text
@@ -4497,7 +4507,6 @@ impl Game {
         let result = crate::savegame::load_into(self, path);
         if result.is_ok() {
             self.last_load_failure = None;
-            crate::raid_cleanup::reset_raid_hud_state(self);
         } else {
             self.last_load_failure = Some(path.to_path_buf());
         }
@@ -5968,6 +5977,9 @@ impl Game {
                                         .or_insert(0);
                                 }
                             }
+                            // `load_into` already synced raid HUD state against restored
+                            // variables; re-sync here in case map resume retired a pre-load
+                            // map coroutine that owned a raid scene common event.
                             crate::raid_cleanup::reset_raid_hud_state(self);
                         }
                         Err(err) => {
@@ -10537,6 +10549,13 @@ mod tests {
             game.side_panel_retract_armed = true;
             game.ce258_running = true;
             game.auto_saved_frames = 9;
+            game.map_requests.push(MapRequest {
+                target: -1,
+                map: 77,
+                x: 0,
+                y: 0,
+                options: 0,
+            });
         };
 
         seed_transient(&mut game);
@@ -10572,6 +10591,7 @@ mod tests {
         assert_eq!(game.pending_mouse_age, 0);
         assert_eq!(game.mouse_consumed_bits, 0);
         assert!(!game.frame_mouse_blocked);
+        assert!(game.map_requests.is_empty());
         assert_eq!(
             game.text_cache_stats(),
             TextCacheStats::default(),
@@ -10620,6 +10640,12 @@ mod tests {
         assert_eq!(game.pending_mouse_age, 0);
         assert_eq!(game.mouse_consumed_bits, 0);
         assert!(!game.frame_mouse_blocked);
+        assert!(game.map_requests.is_empty());
+        assert_eq!(
+            game.text_cache_stats(),
+            TextCacheStats::default(),
+            "loading a save must drop the text layout cache and its counters"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -11638,6 +11664,144 @@ mod tests {
             0x3C,
             "failed load_save must leave raid HUD tracking untouched"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_request_load_clears_raid_hud_map_requests_and_text_cache() {
+        let (root, mut game) = synthetic_game("save-request-load-cleanup", Vec::new());
+        let save_dir = root.join("Save");
+        let save_path = save_dir.join("SaveData23.sav");
+        let mut save = crate::savegame::synthetic_save_for_tests();
+        // Give the synthetic save a normal-variable bank (row 0) covering the
+        // raid gate vars and `v100` (all zero, matching a non-raid bedroom save).
+        let mut part3 = save.part3.clone();
+        part3.var3 = 1;
+        part3.row_counts = vec![200];
+        part3.row_words = vec![0; 200];
+        save.set_part3(&part3)
+            .expect("synthetic save with normal vars encodes");
+        crate::savegame::write_save(&save_path, &save).expect("write initial synthetic save");
+        crate::savegame::write_save(&save_path, &save).expect("overwrite synthetic save");
+
+        let stray_temps: Vec<_> = std::fs::read_dir(&save_dir)
+            .expect("list save dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect();
+        assert!(
+            stray_temps.is_empty(),
+            "save/replace must not leave .tmp files behind: {stray_temps:?}"
+        );
+
+        // Seed active raid HUD, a pending map switch, and a populated text cache.
+        game.vm
+            .vars
+            .set(crate::raid_cleanup::NIGHT_INTERACTION_VAR, 1);
+        game.vm.vars.set(90, 1);
+        game.vm.vars.set(154, 5);
+        game.auto_events.set_raid_scene_active(true);
+        game.auto_events.set_raid_gate_mask(0xFF);
+        game.screen.insert(crate::picture::Picture::new(500));
+        game.screen.insert(crate::picture::Picture::new(510));
+        game.map_requests.push(MapRequest {
+            target: -1,
+            map: 99,
+            x: 1,
+            y: 2,
+            options: 0,
+        });
+        game.text_cache.borrow_mut().hits = 7;
+        game.text_cache.borrow_mut().misses = 3;
+        game.text_cache.borrow_mut().pictures.insert(
+            42,
+            CachedTextQuads {
+                key: TextQuadKey {
+                    fingerprint: 42,
+                    x_bits: 0,
+                    y_bits: 0,
+                    anchor: 0,
+                    alpha_bits: 0,
+                    font_gen: 0,
+                },
+                quads: Vec::new(),
+            },
+        );
+
+        assert!(!game.map_requests.is_empty());
+        assert!(!game.text_cache.borrow().pictures.is_empty());
+
+        game.save_requests
+            .push(crate::savegame::SaveRequest::Load(save_path));
+        game.frame();
+
+        assert!(
+            !game.auto_events.raid_scene_active(),
+            "SaveRequest::Load must reset raid_scene_active"
+        );
+        assert_eq!(
+            game.auto_events.raid_gate_mask(),
+            0,
+            "SaveRequest::Load must reset raid_gate_mask"
+        );
+        assert!(game.screen.get(500).is_none());
+        assert!(game.screen.get(510).is_none());
+        assert!(
+            game.map_requests.is_empty(),
+            "SaveRequest::Load must clear pending map_requests"
+        );
+        assert!(
+            !game
+                .diagnostics
+                .keys()
+                .any(|key| key.starts_with("130 Teleport:")),
+            "cleared pre-load map_requests must not execute after the load: {:?}",
+            game.diagnostics.keys()
+        );
+        assert!(
+            game.text_cache.borrow().pictures.is_empty(),
+            "SaveRequest::Load must clear cached text pictures"
+        );
+        assert_eq!(
+            game.text_cache_stats(),
+            TextCacheStats::default(),
+            "SaveRequest::Load must reset text_cache counters"
+        );
+
+        // A failed SaveRequest::Load must not wipe active raid state or text cache.
+        game.vm
+            .vars
+            .set(crate::raid_cleanup::NIGHT_INTERACTION_VAR, 1);
+        game.vm.vars.set(90, 1);
+        game.auto_events.set_raid_scene_active(true);
+        game.auto_events.set_raid_gate_mask(1);
+        game.text_cache.borrow_mut().pictures.insert(
+            99,
+            CachedTextQuads {
+                key: TextQuadKey {
+                    fingerprint: 99,
+                    x_bits: 0,
+                    y_bits: 0,
+                    anchor: 0,
+                    alpha_bits: 0,
+                    font_gen: 0,
+                },
+                quads: Vec::new(),
+            },
+        );
+        let missing = save_dir.join("missing_slot.sav");
+        game.save_requests
+            .push(crate::savegame::SaveRequest::Load(missing));
+        game.frame();
+        assert!(game.auto_events.raid_scene_active());
+        assert_eq!(game.auto_events.raid_gate_mask(), 1);
+        assert_eq!(game.text_cache.borrow().pictures.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
