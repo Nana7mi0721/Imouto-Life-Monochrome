@@ -150,6 +150,7 @@ pub struct AudioBridge {
     last_bgm_vol: i32,
     last_se_vol: i32,
     prewarmed: bool,
+    ducked: bool,
 }
 
 impl Drop for AudioBridge {
@@ -171,6 +172,7 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
+            ducked: false,
         }
     }
 
@@ -193,6 +195,7 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
+            ducked: false,
         }
     }
 
@@ -269,6 +272,7 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
+            ducked: false,
         }
     }
 
@@ -361,6 +365,23 @@ impl AudioBridge {
     #[must_use]
     pub fn is_paused(&self) -> bool {
         self.engine.as_ref().is_some_and(Engine::is_paused)
+    }
+
+    /// Enables or disables master audio focus ducking.
+    ///
+    /// Tracks the ducking state even when audio is disabled (`engine: None`) and
+    /// forwards changes to [`Engine::set_ducked`] whenever an engine is present.
+    pub fn set_ducked(&mut self, ducked: bool) {
+        self.ducked = ducked;
+        if let Some(engine) = self.engine.as_ref() {
+            engine.set_ducked(ducked);
+        }
+    }
+
+    /// Returns `true` when master audio focus ducking is currently active.
+    #[must_use]
+    pub const fn is_ducked(&self) -> bool {
+        self.ducked
     }
 
     /// Current `(entries, bytes)` occupancy of the SE LRU cache, or `(0, 0)` when disabled.
@@ -795,5 +816,55 @@ mod tests {
 
         drop(bridge);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_bridge_tracks_ducked_state() {
+        let mut bridge = AudioBridge::new(false, Path::new("."), &[], None);
+        assert!(!bridge.is_ducked());
+        bridge.set_ducked(true);
+        assert!(bridge.is_ducked());
+        bridge.set_ducked(false);
+        assert!(!bridge.is_ducked());
+    }
+
+    #[test]
+    fn null_bridge_forwards_ducking_to_mixer_output() {
+        let wav = constant_pcm_wav(16_384, 512);
+        let mut bridge = AudioBridge::null_with_loader(memory_wav_loader(wav));
+        let mut cmds = vec![SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/duck_test.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        }];
+        bridge.drain_sound_commands(&mut cmds);
+
+        let full = bridge.engine().expect("engine").render_offline(32);
+        let full_amp = full[full.len() - 1];
+        assert!(full_amp > 0.45);
+
+        bridge.set_ducked(true);
+        assert!(bridge.is_ducked());
+        assert!(bridge.engine().expect("engine").is_ducked());
+        let ducked = bridge.engine().expect("engine").render_offline(2000);
+        let ducked_amp = ducked[ducked.len() - 1];
+        assert!(
+            (ducked_amp - full_amp * wolf_audio::mixer::DUCK_GAIN).abs() < 1e-3,
+            "expected ~{}, got {ducked_amp}",
+            full_amp * wolf_audio::mixer::DUCK_GAIN
+        );
+
+        bridge.set_ducked(false);
+        assert!(!bridge.is_ducked());
+        assert!(!bridge.engine().expect("engine").is_ducked());
+        let restored = bridge.engine().expect("engine").render_offline(2000);
+        let restored_amp = restored[restored.len() - 1];
+        assert!(
+            (restored_amp - full_amp).abs() < 1e-3,
+            "expected ~{full_amp}, got {restored_amp}"
+        );
     }
 }

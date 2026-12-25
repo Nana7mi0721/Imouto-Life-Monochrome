@@ -42,6 +42,13 @@ pub const MIN_PITCH: f32 = 0.25;
 /// Maximum allowed playback pitch ratio (400% speed).
 pub const MAX_PITCH: f32 = 4.0;
 
+/// Master output gain multiplier applied while audio focus ducking is active.
+pub const DUCK_GAIN: f32 = 0.25;
+
+/// Linear ramp duration (in milliseconds) when transitioning between unducked (`1.0`) and
+/// ducked ([`DUCK_GAIN`]) master gain to avoid audible clicks.
+pub const DUCK_RAMP_MS: f32 = 30.0;
+
 /// Clamp a playback pitch ratio into `[MIN_PITCH, MAX_PITCH]`, falling back to `1.0` for
 /// non-positive or non-finite values.
 pub fn sanitize_pitch(pitch: f32) -> f32 {
@@ -303,6 +310,8 @@ pub struct Mixer {
     bgm_volume: f32,
     se_volume: f32,
     paused: bool,
+    ducked: bool,
+    duck_gain: f32,
 }
 
 impl Mixer {
@@ -317,6 +326,8 @@ impl Mixer {
             bgm_volume: 1.0,
             se_volume: 1.0,
             paused: false,
+            ducked: false,
+            duck_gain: 1.0,
         }
     }
 
@@ -342,6 +353,24 @@ impl Mixer {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Enable or disable master audio focus ducking.
+    ///
+    /// When ducked, the master output smoothly ramps linearly over [`DUCK_RAMP_MS`] toward
+    /// [`DUCK_GAIN`]; when unducked, it ramps back toward `1.0`.
+    pub fn set_ducked(&mut self, ducked: bool) {
+        self.ducked = ducked;
+    }
+
+    /// True when master audio focus ducking is currently requested.
+    pub fn is_ducked(&self) -> bool {
+        self.ducked
+    }
+
+    /// Current smoothed master ducking multiplier in `[DUCK_GAIN, 1.0]`.
+    pub fn duck_gain(&self) -> f32 {
+        self.duck_gain
     }
 
     /// Start (or replace) the single BGM voice at full gain immediately.
@@ -629,8 +658,22 @@ impl Mixer {
         let out_rate = self.out_rate;
         let bgm_volume = self.bgm_volume;
         let se_volume = self.se_volume;
+        let duck_target = if self.ducked { DUCK_GAIN } else { 1.0 };
+        let duck_step = if out_rate == 0 {
+            1.0
+        } else {
+            let ramp_frames = (out_rate as f32 * (DUCK_RAMP_MS / 1000.0)).max(1.0);
+            (1.0 - DUCK_GAIN) / ramp_frames
+        };
 
         for frame in out[..used].chunks_exact_mut(ch) {
+            if self.duck_gain < duck_target {
+                self.duck_gain = (self.duck_gain + duck_step).min(duck_target);
+            } else if self.duck_gain > duck_target {
+                self.duck_gain = (self.duck_gain - duck_step).max(duck_target);
+            }
+            let duck_gain = self.duck_gain;
+
             frame.fill(0.0);
             if let Some(voice) = self.bgm.as_mut() {
                 mix_voice(voice, bgm_volume, frame, out_rate, wait_for_stream);
@@ -643,7 +686,7 @@ impl Mixer {
                 mix_voice(voice, se_volume, frame, out_rate, wait_for_stream);
             }
             for sample in frame.iter_mut() {
-                *sample = sample.clamp(-1.0, 1.0);
+                *sample = (*sample * duck_gain).clamp(-1.0, 1.0);
             }
         }
         for sample in out[used..].iter_mut() {
@@ -740,5 +783,70 @@ mod tests {
         assert_eq!(wolf_pitch_to_ratio(5), MIN_PITCH);
         assert_eq!(sanitize_pitch(f32::NAN), 1.0);
         assert_eq!(sanitize_pitch(f32::INFINITY), 1.0);
+    }
+
+    fn constant_audio(value: f32, frames: usize, rate: u32) -> DecodedAudio {
+        DecodedAudio {
+            sample_rate: rate,
+            channels: 1,
+            samples: vec![value; frames],
+            loop_start: None,
+            loop_end: None,
+        }
+    }
+
+    #[test]
+    fn ducking_ramps_smoothly_to_duck_gain_and_back_to_unity() {
+        let rate = 48_000;
+        let mut mixer = Mixer::new(rate, 2);
+        assert!(!mixer.is_ducked());
+        assert_eq!(mixer.duck_gain(), 1.0);
+
+        mixer.play_bgm(constant_audio(0.8, 64, rate), true, 1.0);
+
+        // Unducked steady state stays at full amplitude.
+        let unducked = mixer.render(32);
+        assert!(unducked.iter().all(|&s| (s - 0.8).abs() < 1e-5));
+
+        // Engage ducking and render across the ~30 ms ramp (1440 frames at 48 kHz) plus margin.
+        mixer.set_ducked(true);
+        assert!(mixer.is_ducked());
+        let duck_ramp = mixer.render(2000);
+        // First frame must be close to unity (no hard step click), last frame converged to 0.8 * DUCK_GAIN.
+        assert!(duck_ramp[0] > 0.79 && duck_ramp[0] < 0.8);
+        let expected_ducked = 0.8 * DUCK_GAIN;
+        let tail = &duck_ramp[duck_ramp.len() - 64..];
+        assert!(tail.iter().all(|&s| (s - expected_ducked).abs() < 1e-5));
+        assert!((mixer.duck_gain() - DUCK_GAIN).abs() < 1e-6);
+
+        // Monotonic non-increasing on left channel during ramp down.
+        let left_down: Vec<f32> = duck_ramp.iter().step_by(2).copied().collect();
+        assert!(left_down.windows(2).all(|w| w[1] <= w[0] + 1e-6));
+
+        // Release ducking and verify smooth convergence back to 1.0.
+        mixer.set_ducked(false);
+        assert!(!mixer.is_ducked());
+        let unduck_ramp = mixer.render(2000);
+        assert!(unduck_ramp[0] > expected_ducked && unduck_ramp[0] < expected_ducked + 0.01);
+        let restored_tail = &unduck_ramp[unduck_ramp.len() - 64..];
+        assert!(restored_tail.iter().all(|&s| (s - 0.8).abs() < 1e-5));
+        assert!((mixer.duck_gain() - 1.0).abs() < 1e-6);
+
+        // Monotonic non-decreasing on left channel during ramp up.
+        let left_up: Vec<f32> = unduck_ramp.iter().step_by(2).copied().collect();
+        assert!(left_up.windows(2).all(|w| w[1] >= w[0] - 1e-6));
+    }
+
+    #[test]
+    fn ducking_attenuates_bgs_and_se_buses_too() {
+        let rate = 48_000;
+        let mut mixer = Mixer::new(rate, 1);
+        mixer.play_bgs_with_fade(constant_audio(0.4, 64, rate), true, 1.0, 0);
+        mixer.play_se(constant_audio(0.4, 4000, rate), 1.0);
+
+        mixer.set_ducked(true);
+        let rendered = mixer.render(2000);
+        let expected = 0.8 * DUCK_GAIN;
+        assert!((rendered[rendered.len() - 1] - expected).abs() < 1e-5);
     }
 }

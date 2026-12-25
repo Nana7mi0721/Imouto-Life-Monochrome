@@ -239,6 +239,8 @@ pub struct Renderer {
     config: Option<wgpu::SurfaceConfiguration>,
     /// Target format currently baked into swapchain-side pipelines (`blit`, `eyecare`, `ui`).
     swapchain_format: wgpu::TextureFormat,
+    /// Whether the adapter supports `DownlevelFlags::VIEW_FORMATS` (false on GLES3/OpenGL).
+    supports_view_formats: bool,
 
     /// Current window size in physical pixels. Only affects the blit and HiDPI UI pass.
     size: PhysicalSize<u32>,
@@ -418,6 +420,13 @@ impl Renderer {
     ) -> Result<Self, RenderError> {
         use wgpu::util::DeviceExt as _;
 
+        // Guard sRGB view-format aliasing behind DownlevelFlags::VIEW_FORMATS so
+        // OpenGL / Android GLES3 adapters do not fail texture validation.
+        let supports_view_formats = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+
         let frame = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wolf-render logical frame"),
             size: wgpu::Extent3d {
@@ -434,7 +443,11 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: FRAME_VIEW_FORMATS,
+            view_formats: if supports_view_formats {
+                FRAME_VIEW_FORMATS
+            } else {
+                &[]
+            },
         });
         let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
         let swapchain_format = config.as_ref().map(|c| c.format).unwrap_or(FRAME_FORMAT);
@@ -650,6 +663,7 @@ impl Renderer {
             &device,
             &frame,
             swapchain_format,
+            supports_view_formats,
             &blit_layout,
             &blit_quad_buffer,
             &blit_sampler_nearest,
@@ -803,6 +817,7 @@ impl Renderer {
             surface,
             config,
             swapchain_format,
+            supports_view_formats,
             size,
             scaler,
             scale_mode: ScaleMode::Integer,
@@ -1164,6 +1179,7 @@ impl Renderer {
                 &self.device,
                 &self.frame,
                 format,
+                self.supports_view_formats,
                 &self.blit_layout,
                 &self.blit_quad_buffer,
                 &self.blit_sampler_nearest,
@@ -2271,16 +2287,18 @@ fn configure_surface_for_adapter(
     Ok(config)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_blit_binds(
     device: &wgpu::Device,
     frame: &wgpu::Texture,
     target_format: wgpu::TextureFormat,
+    supports_view_formats: bool,
     layout: &wgpu::BindGroupLayout,
     quad_buffer: &wgpu::Buffer,
     sampler_nearest: &wgpu::Sampler,
     sampler_linear: &wgpu::Sampler,
 ) -> (wgpu::BindGroup, wgpu::BindGroup) {
-    let blit_view = if target_format.is_srgb() {
+    let blit_view = if target_format.is_srgb() && supports_view_formats {
         frame.create_view(&wgpu::TextureViewDescriptor {
             label: Some("wolf-render frame blit view"),
             format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),

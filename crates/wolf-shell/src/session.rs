@@ -25,6 +25,7 @@ use crate::input::{
     keycode_to_raw_wolf_code, route_escape, EscapeAction, FrameInputSnapshot, InputRouter,
     WheelContext, MOUSE_LEFT, WOLF_ENTER, WOLF_KEY_CTRL_SKIP,
 };
+use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
 #[cfg(not(target_os = "android"))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{
@@ -40,9 +41,6 @@ use crate::ui_state::{
 
 /// Consecutive idle frames required before static-scene idle throttling engages (3 s at 60 Hz).
 pub const IDLE_THROTTLE_AFTER_FRAMES: u64 = 180;
-
-/// Microsecond budget above which `--log-perf` emits a `perf-spike:` diagnostic line.
-const PERF_SPIKE_THRESHOLD_US: u64 = 16_000;
 
 /// Maximum on-disk byte size accepted when pre-scanning a save transfer `.zip` archive (64 MiB).
 const MAX_IMPORT_ZIP_BYTES: usize = 64 * 1024 * 1024;
@@ -73,7 +71,7 @@ pub struct StepSummary {
 }
 
 /// Summary produced by [`ShellSession::run_headless`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeadlessReport {
     /// Total logic frames executed.
     pub frames_run: u64,
@@ -83,12 +81,28 @@ pub struct HeadlessReport {
     pub last_texts: usize,
     /// Resident GPU atlas page count after the final frame.
     pub atlas_pages: usize,
+    /// Session startup latency in milliseconds.
+    pub startup_ms: f64,
     /// Mean `Game::frame()` duration across executed frames, in microseconds.
     pub avg_frame_us: u64,
+    /// 95th percentile `Game::frame()` duration across executed frames, in microseconds.
+    pub p95_frame_us: u64,
+    /// 99th percentile `Game::frame()` duration across executed frames, in microseconds.
+    pub p99_frame_us: u64,
     /// Peak `Game::frame()` duration across executed frames, in microseconds.
     pub max_frame_us: u64,
+    /// 1% low FPS clamped to the 60 Hz logic frame floor.
+    pub one_percent_low_fps: f64,
+    /// Count of frames exceeding the 16 ms spike threshold.
+    pub perf_spike_count: u64,
+    /// Peak process RSS in bytes observed during the run, when available.
+    pub peak_rss_bytes: Option<u64>,
+    /// Final process RSS in bytes observed at session end, when available.
+    pub end_rss_bytes: Option<u64>,
     /// Written PNG screenshot path when `--capture` was supplied.
     pub captured_path: Option<PathBuf>,
+    /// Written JSON benchmark report path when `--bench-json` was supplied.
+    pub bench_json_path: Option<PathBuf>,
 }
 
 /// Converts a shell [`EyeCarePreset`] into `wolf_render::EyeCareMode`.
@@ -314,6 +328,9 @@ pub struct ShellSession {
     touch_skip_active: bool,
     overwrite_guard: OverwriteGuard,
     media_pack: Option<Arc<MediaPack>>,
+    perf_collector: PerfCollector,
+    last_sprites: usize,
+    last_texts: usize,
 }
 
 impl ShellSession {
@@ -341,6 +358,7 @@ impl ShellSession {
         media_pack: Option<MediaPack>,
         audio_pack_source: Option<(String, Box<dyn PackSource + Send>)>,
     ) -> Result<Self, String> {
+        let open_started = Instant::now();
         let data_root = resolve_data_root(opts);
         if !data_root.is_dir() {
             return Err(format!(
@@ -445,7 +463,7 @@ impl ShellSession {
         let font_source = font_loader::discover_primary_font(&data_root, opts.touch_mode)
             .and_then(|path| font_loader::load_font_source(&path).ok());
         if let Some(src) = font_source.as_ref() {
-            let _ = game.set_font_metrics((**src).as_ref().to_vec());
+            let _ = game.set_font_metrics_slice((**src).as_ref());
         }
 
         let audio_enabled = !headless && !opts.no_audio;
@@ -483,6 +501,10 @@ impl ShellSession {
             opts.touch_mode && config.dock_visible && !overlay.any_blocking_overlay();
         quick_dock.auto_active = game.auto_advance;
 
+        let startup_us = open_started.elapsed().as_micros() as u64;
+        let expected_frames = opts.frames.unwrap_or(256).min(1_000_000) as usize;
+        let perf_collector = PerfCollector::with_capacity(startup_us, expected_frames);
+
         Ok(Self {
             opts: opts.clone(),
             data_root,
@@ -516,6 +538,9 @@ impl ShellSession {
             touch_skip_active: false,
             overwrite_guard: OverwriteGuard::default(),
             media_pack,
+            perf_collector,
+            last_sprites: 0,
+            last_texts: 0,
         })
     }
 
@@ -898,7 +923,7 @@ impl ShellSession {
             }
             fresh_game.apply_settings();
             if let Some(src) = self.font_source.as_ref() {
-                let _ = fresh_game.set_font_metrics((**src).as_ref().to_vec());
+                let _ = fresh_game.set_font_metrics_slice((**src).as_ref());
             }
             if fresh_game.start_title().is_ok() {
                 // Stop any previously playing tracks before switching to the fresh Game.
@@ -1015,6 +1040,7 @@ impl ShellSession {
     pub fn step_logic_only(&mut self, had_input: bool) -> StepSummary {
         let (frame_us, active_input) = self.advance_logic_tick(had_input);
         let idle_throttled = self.update_idle_tracking(active_input, false);
+        self.perf_collector.record_frame(frame_us, frame_us, 0, 0);
         StepSummary {
             frame_index: self.frame_index,
             frame_us,
@@ -1105,6 +1131,14 @@ impl ShellSession {
         let total_us = frame_us
             .saturating_add(perf.atlas_sync_us)
             .saturating_add(present_us);
+        self.last_sprites = perf.sprite_count;
+        self.last_texts = perf.text_count;
+        self.perf_collector.record_frame(
+            frame_us,
+            total_us,
+            u64::from(perf.uploaded_pages),
+            u64::from(perf.page_rebuilds),
+        );
         if self.opts.log_perf && total_us > PERF_SPIKE_THRESHOLD_US {
             println!(
                 "perf-spike: frame={} total_us={} frame_us={} atlas_sync_us={} present_us={} uploaded_pages={} rebuilds={} sprites={} texts={}",
@@ -1387,6 +1421,7 @@ impl ShellSession {
                 false
             }
             (ModalKind::ConfirmQuit, ModalDecision::Confirm) => {
+                let _ = self.write_bench_json_if_requested();
                 self.shutdown_clean();
                 true
             }
@@ -1693,8 +1728,45 @@ impl ShellSession {
         }
     }
 
+    /// Builds a finalized [`BenchReport`] from the session's accumulated timing,
+    /// atlas, cache, and process RSS telemetry.
+    #[must_use]
+    pub fn build_bench_report(&mut self) -> BenchReport {
+        let atlas_pages = self.render_bridge.atlas().page_count();
+        let asset_cache_bytes = self.game.assets.cache_bytes();
+        self.perf_collector.finish(
+            self.opts.entry.as_str(),
+            atlas_pages,
+            self.last_sprites,
+            self.last_texts,
+            asset_cache_bytes,
+        )
+    }
+
+    /// Writes a [`BenchReport`] JSON file when `--bench-json <path>` was configured.
+    pub fn write_bench_json_if_requested(&mut self) -> Result<Option<PathBuf>, String> {
+        let Some(path) = self.opts.bench_json.clone() else {
+            return Ok(None);
+        };
+        let report = self.build_bench_report();
+        report.write_json(&path)?;
+        Ok(Some(path))
+    }
+
+    fn finish_bench_report_and_write(&mut self) -> Result<(BenchReport, Option<PathBuf>), String> {
+        let report = self.build_bench_report();
+        let written_path = if let Some(path) = self.opts.bench_json.clone() {
+            report.write_json(&path)?;
+            Some(path)
+        } else {
+            None
+        };
+        Ok((report, written_path))
+    }
+
     /// Runs a self-contained offscreen bench/capture session for `opts.frames.unwrap_or(120)`
-    /// frames, writes `opts.capture` as a `1024x576` RGBA PNG if configured, and shuts down cleanly.
+    /// frames, writes `opts.capture` as a `1024x576` RGBA PNG if configured, writes
+    /// `opts.bench_json` if configured, and shuts down cleanly.
     pub fn run_headless(opts: &LaunchOptions) -> Result<HeadlessReport, String> {
         let mut session = Self::open(opts, true)?;
         let mut renderer = Renderer::new_offscreen()
@@ -1704,21 +1776,8 @@ impl ShellSession {
         let target_frames = opts.frames.unwrap_or(120);
         let viewport = ViewportTransform::identity();
 
-        let mut frames_run = 0u64;
-        let mut sum_frame_us = 0u64;
-        let mut max_frame_us = 0u64;
-        let mut last_sprites = 0usize;
-        let mut last_texts = 0usize;
-
         for _ in 0..target_frames {
             let summary = session.step_and_render(&mut renderer, false, viewport, None);
-            frames_run += 1;
-            sum_frame_us = sum_frame_us.saturating_add(summary.frame_us);
-            if summary.frame_us > max_frame_us {
-                max_frame_us = summary.frame_us;
-            }
-            last_sprites = summary.sprite_count;
-            last_texts = summary.text_count;
             if summary.quit_requested {
                 break;
             }
@@ -1744,18 +1803,26 @@ impl ShellSession {
         };
 
         let atlas_pages = renderer.atlas_page_count();
-        let avg_frame_us = sum_frame_us.checked_div(frames_run).unwrap_or(0);
+        let (bench, bench_json_path) = session.finish_bench_report_and_write()?;
 
         session.shutdown_clean();
 
         Ok(HeadlessReport {
-            frames_run,
-            last_sprites,
-            last_texts,
+            frames_run: bench.frames_run,
+            last_sprites: bench.last_sprites,
+            last_texts: bench.last_texts,
             atlas_pages,
-            avg_frame_us,
-            max_frame_us,
+            startup_ms: bench.startup_ms,
+            avg_frame_us: bench.avg_frame_us,
+            p95_frame_us: bench.p95_frame_us,
+            p99_frame_us: bench.p99_frame_us,
+            max_frame_us: bench.max_frame_us,
+            one_percent_low_fps: bench.one_percent_low_fps,
+            perf_spike_count: bench.perf_spike_count,
+            peak_rss_bytes: bench.peak_rss_bytes,
+            end_rss_bytes: bench.end_rss_bytes,
             captured_path,
+            bench_json_path,
         })
     }
 }

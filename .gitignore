@@ -29,6 +29,11 @@
 /godot/bin/ios/
 /godot/android_data/
 /godot/.import/
+/android-shell/.gradle/
+/android-shell/build/
+/android-shell/app/build/
+/android-shell/app/src/main/jniLibs/
+/android-shell/app/src/main/assets/
 __pycache__/
 *.pyc
 

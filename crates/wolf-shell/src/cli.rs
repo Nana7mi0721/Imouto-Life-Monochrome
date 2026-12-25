@@ -274,6 +274,8 @@ pub struct LaunchOptions {
     pub frames: Option<u64>,
     /// Optional PNG screenshot capture output path.
     pub capture: Option<PathBuf>,
+    /// Optional structured JSON benchmark report output path.
+    pub bench_json: Option<PathBuf>,
     /// Enable per-frame performance logging including >16 ms spikes.
     pub log_perf: bool,
     /// Decoded image cache budget override in MiB.
@@ -310,6 +312,7 @@ pub const fn usage() -> &'static str {
        --auto-new-game               Drive title menu into a new game\n\
        --frames <n>                  Exit after running N frames\n\
        --capture <path.png>          Save final framebuffer as PNG\n\
+       --bench-json <path.json>      Write structured performance benchmark JSON\n\
        --log-perf                    Log frame timing and >16 ms spikes\n\
        --asset-cache-mb <n>          Decoded asset cache budget in MiB\n\
        --touch-mode                  Enable touch-first UI and gestures\n\
@@ -394,6 +397,9 @@ where
             }
             "--capture" => {
                 opts.capture = Some(PathBuf::from(take_value("--capture")?));
+            }
+            "--bench-json" => {
+                opts.bench_json = Some(PathBuf::from(take_value("--bench-json")?));
             }
             "--log-perf" => {
                 reject_inline("--log-perf")?;
@@ -515,6 +521,8 @@ mod tests {
             "--frames",
             "240",
             "--capture=work/out/shot.png",
+            "--bench-json",
+            "work/out/bench.json",
             "--log-perf",
             "--asset-cache-mb",
             "128",
@@ -536,6 +544,7 @@ mod tests {
         assert!(opts.auto_new_game);
         assert_eq!(opts.frames, Some(240));
         assert_eq!(opts.capture, Some(PathBuf::from("work/out/shot.png")));
+        assert_eq!(opts.bench_json, Some(PathBuf::from("work/out/bench.json")));
         assert!(opts.log_perf);
         assert_eq!(opts.asset_cache_mb, Some(128));
         assert!(opts.touch_mode);
@@ -575,6 +584,26 @@ mod tests {
         assert!(parse_args(s(&["--eye-care", "sepia"])).is_err());
         assert!(parse_args(s(&["--fullscreen=true"])).is_err());
         assert!(parse_args(s(&["--data-root="])).is_err());
+        assert!(parse_args(s(&["--bench-json"])).is_err());
+        assert!(parse_args(s(&["--bench-json="])).is_err());
+    }
+
+    #[test]
+    fn parses_bench_json_in_separate_and_equals_forms() {
+        let separate = parse_args(s(&["--bench-json", "work/out/perf.json"]))
+            .expect("parse separate --bench-json");
+        assert_eq!(
+            separate.bench_json,
+            Some(PathBuf::from("work/out/perf.json"))
+        );
+
+        let inline = parse_args(s(&["--bench-json=work/out/perf_eq.json"]))
+            .expect("parse inline --bench-json=");
+        assert_eq!(
+            inline.bench_json,
+            Some(PathBuf::from("work/out/perf_eq.json"))
+        );
+        assert!(usage().contains("--bench-json"));
     }
 
     #[test]

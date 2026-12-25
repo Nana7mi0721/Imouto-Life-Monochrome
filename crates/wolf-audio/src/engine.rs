@@ -377,6 +377,17 @@ impl Engine {
         self.paused
     }
 
+    /// Enable or disable master audio focus ducking (smoothly attenuates output toward
+    /// [`crate::mixer::DUCK_GAIN`]). Works on both live cpal and silent null engines.
+    pub fn set_ducked(&self, ducked: bool) {
+        self.lock().set_ducked(ducked);
+    }
+
+    /// True when master audio focus ducking is currently active.
+    pub fn is_ducked(&self) -> bool {
+        self.lock().is_ducked()
+    }
+
     /// True when the underlying cpal stream reported an error and needs recovery.
     pub fn needs_recovery(&self) -> bool {
         self.stream_error.load(Ordering::Acquire)
@@ -1130,5 +1141,26 @@ mod tests {
         assert!(engine.needs_recovery());
         let _ = engine.poll_recovery();
         assert!(!engine.needs_recovery());
+    }
+
+    #[test]
+    fn null_engine_supports_audio_focus_ducking() {
+        let mut engine = Engine::null_with(48_000, 2);
+        assert!(!engine.is_ducked());
+
+        engine.play_bgm_audio(constant(0.8, 64, 48_000, 1), true, 1.0);
+        let baseline = engine.render_offline(32);
+        assert!(baseline.iter().all(|&s| (s - 0.8).abs() < 1e-5));
+
+        engine.set_ducked(true);
+        assert!(engine.is_ducked());
+        let ducked = engine.render_offline(2000);
+        let expected_ducked = 0.8 * crate::mixer::DUCK_GAIN;
+        assert!((ducked[ducked.len() - 1] - expected_ducked).abs() < 1e-5);
+
+        engine.set_ducked(false);
+        assert!(!engine.is_ducked());
+        let restored = engine.render_offline(2000);
+        assert!((restored[restored.len() - 1] - 0.8).abs() < 1e-5);
     }
 }

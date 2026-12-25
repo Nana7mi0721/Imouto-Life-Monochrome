@@ -65,6 +65,49 @@ class PackageShellTests(unittest.TestCase):
         clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
         return mock_exe, mock_data, clean_sys
 
+    def _create_mock_unpacked_data(self) -> tuple[Path, Path, Path]:
+        mock_exe = self.root / "mock-wolf-shell-unpacked.exe"
+        mock_exe.write_bytes(b"MZmock-wolf-shell-binary-payload")
+
+        mock_data = self.root / "mock_unpacked_data"
+        for rel in release_data.read_manifest(MANIFEST_PATH):
+            target = mock_data.joinpath(*Path(rel).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(f"mock:{rel}".encode("utf-8"))
+
+        save_dir = mock_data / "Save"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "System.sav").write_bytes(b"DIRTY-LOCAL-SYSTEM-SAVE")
+        (save_dir / "SaveData01.sav").write_bytes(b"DIRTY-PLAYER-SAVE-SLOT-01")
+
+        clean_sys = self.root / "clean_saves_unpacked" / "System.sav"
+        clean_sys.parent.mkdir(parents=True, exist_ok=True)
+        clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
+        return mock_exe, mock_data, clean_sys
+
+    def _create_stub_media_pack(self) -> Path:
+        stub = self.root / "stub-media-pack.sh"
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "OUT=''\n"
+            "PREFIXES=()\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --output) OUT=\"$2\"; shift 2 ;;\n"
+            "    --include-prefix) PREFIXES+=(\"$2\"); shift 2 ;;\n"
+            "    --root|--manifest|--compression|--zstd-level) shift 2 ;;\n"
+            "    *) echo \"unexpected arg: $1\" >&2; exit 2 ;;\n"
+            "  esac\n"
+            "done\n"
+            "[ -n \"$OUT\" ] || { echo 'missing --output' >&2; exit 2; }\n"
+            "printf 'WOLFPAK-stub:%s\\n' \"${PREFIXES[*]}\" > \"$OUT\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub.chmod(0o755)
+        return stub
+
     def test_help_exits_zero(self) -> None:
         bash = _require_bash()
         result = subprocess.run(
@@ -81,6 +124,8 @@ class PackageShellTests(unittest.TestCase):
             "--out-dir",
             "--system-save",
             "--exe",
+            "--pack-media",
+            "--media-pack",
             "--nsis",
             "--skip-build",
             "--dry-run",
@@ -309,6 +354,123 @@ class PackageShellTests(unittest.TestCase):
             f"{setup_hash}  {setup_path.name}\n"
         )
         self.assertEqual(raw_sums.decode("utf-8"), expected)
+
+    def test_pack_media_dry_run_does_not_write_files(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        out_dir = self.root / "dist-pack-dry"
+
+        result = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-packdry",
+                "--dry-run",
+                "--pack-media",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertIn("[dry-run]", result.stdout)
+        self.assertIn("pack-media", result.stdout)
+        self.assertIn("temporary media.pak", result.stdout)
+        self.assertFalse(out_dir.exists(), msg="dry-run must not create out_dir")
+        self.assertFalse(
+            (mock_data / "media.pak").exists(),
+            msg="dry-run must not create media.pak in data_root",
+        )
+
+    def test_pack_media_end_to_end_packs_temporary_media_pak_and_excludes_loose_media(
+        self,
+    ) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        stub_media_pack = self._create_stub_media_pack()
+        out_dir = self.root / "dist-pack-media"
+        version = "9.9.9-pack"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+
+        before_tmp = set((REPO_ROOT / "work" / "out").glob("package-shell-media.*"))
+        result = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+                "--pack-media",
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+        # Source data_root must stay untouched and temporary media dir must be cleaned up.
+        self.assertFalse((mock_data / "media.pak").exists())
+        after_tmp = set((REPO_ROOT / "work" / "out").glob("package-shell-media.*"))
+        self.assertEqual(
+            after_tmp - before_tmp,
+            set(),
+            msg=f"temporary media-pack dir leaked: {after_tmp - before_tmp}",
+        )
+
+        zip_path = out_dir / f"{package_name}.zip"
+        self.assertTrue(zip_path.is_file(), msg=f"missing zip: {zip_path}")
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            names = set(zf.namelist())
+            pak_entry = f"{package_name}/Data/media.pak"
+            self.assertIn(pak_entry, names)
+            pak_bytes = zf.read(pak_entry)
+            self.assertTrue(pak_bytes.startswith(b"WOLFPAK-stub:"))
+            self.assertIn(b"Picture", pak_bytes)
+            self.assertIn(f"{package_name}/Data/BasicData/Game.dat", names)
+            self.assertIn(f"{package_name}/Data/Save/System.sav", names)
+            self.assertEqual(
+                zf.read(f"{package_name}/Data/Save/System.sav"),
+                clean_sys.read_bytes(),
+            )
+
+            for prefix in release_data.MEDIA_PREFIXES:
+                loose_prefix = f"{package_name}/Data/{prefix}/"
+                loose = [n for n in names if n.startswith(loose_prefix)]
+                self.assertEqual(
+                    loose,
+                    [],
+                    msg=f"loose media files under {prefix}/ must be excluded when --pack-media is used",
+                )
 
 
 if __name__ == "__main__":

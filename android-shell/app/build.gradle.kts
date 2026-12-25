@@ -13,8 +13,10 @@ android {
         minSdk = 26
         targetSdk = 35
         // Strictly greater than v0.1.5 (versionCode = 105) for seamless upgrade installs.
-        versionCode = 106
-        versionName = "0.2.0-dev"
+        val parsedVersionCode = System.getenv("IMOUTO_VERSION_CODE")?.toIntOrNull() ?: 106
+        require(parsedVersionCode >= 106) { "IMOUTO_VERSION_CODE must be >= 106 to upgrade over v0.1.5 (105), got $parsedVersionCode" }
+        versionCode = parsedVersionCode
+        versionName = System.getenv("IMOUTO_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.2.0-dev"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

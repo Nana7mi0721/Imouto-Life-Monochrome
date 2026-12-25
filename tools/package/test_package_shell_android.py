@@ -21,6 +21,16 @@ ASSETS_DATA_DIR = (
     REPO_ROOT / "android-shell" / "app" / "src" / "main" / "assets" / "Data"
 )
 ASSETS_DIR = ASSETS_DATA_DIR.parent
+ANDROID_APP_DIR = REPO_ROOT / "android-shell" / "app"
+ANDROID_MAIN_DIR = ANDROID_APP_DIR / "src" / "main"
+ANDROID_RES_DIR = ANDROID_MAIN_DIR / "res"
+ANDROID_MANIFEST_PATH = ANDROID_MAIN_DIR / "AndroidManifest.xml"
+ANDROID_BUILD_GRADLE_PATH = ANDROID_APP_DIR / "build.gradle.kts"
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 EXCLUDED_DESKTOP_FONTS = (
     "◆GenJyuuGothicX-P-Bold.ttf",
@@ -60,6 +70,8 @@ class PackageShellAndroidTests(unittest.TestCase):
             "IMOUTO_KEY_ALIAS",
             "IMOUTO_KEYSTORE_PASSWORD",
             "IMOUTO_KEY_PASSWORD",
+            "IMOUTO_VERSION_NAME",
+            "IMOUTO_VERSION_CODE",
             "GRADLE_BIN",
         ):
             env.pop(key, None)
@@ -125,6 +137,7 @@ class PackageShellAndroidTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, msg=result.stderr)
             for opt in (
                 "--version",
+                "--version-code",
                 "--data-root",
                 "--out-dir",
                 "--system-save",
@@ -450,6 +463,91 @@ class PackageShellAndroidTests(unittest.TestCase):
             ASSETS_DATA_DIR.exists(),
             msg=f"assets/Data was left behind after failure: {ASSETS_DATA_DIR}",
         )
+
+    def test_android_manifest_declares_adaptive_launcher_icons(self) -> None:
+        manifest_text = ANDROID_MANIFEST_PATH.read_text(encoding="utf-8")
+        self.assertIn('android:icon="@mipmap/ic_launcher"', manifest_text)
+        self.assertIn('android:roundIcon="@mipmap/ic_launcher_round"', manifest_text)
+
+    def test_adaptive_and_legacy_launcher_icon_resources(self) -> None:
+        bg_xml = ANDROID_RES_DIR / "values" / "ic_launcher_background.xml"
+        self.assertTrue(bg_xml.is_file(), msg=f"missing {bg_xml}")
+        bg_text = bg_xml.read_text(encoding="utf-8")
+        self.assertIn('name="ic_launcher_background"', bg_text)
+        self.assertIn("#DCDCDC", bg_text)
+
+        for xml_name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+            xml_path = ANDROID_RES_DIR / "mipmap-anydpi-v26" / xml_name
+            self.assertTrue(xml_path.is_file(), msg=f"missing {xml_path}")
+            xml_text = xml_path.read_text(encoding="utf-8")
+            self.assertIn("<adaptive-icon", xml_text)
+            self.assertIn("@color/ic_launcher_background", xml_text)
+            self.assertIn("@mipmap/ic_launcher_foreground", xml_text)
+
+        expected_buckets = (
+            ("mdpi", (48, 48), (108, 108)),
+            ("hdpi", (72, 72), (162, 162)),
+            ("xhdpi", (96, 96), (216, 216)),
+            ("xxhdpi", (144, 144), (324, 324)),
+            ("xxxhdpi", (192, 192), (432, 432)),
+        )
+        for bucket, legacy_size, fg_size in expected_buckets:
+            bucket_dir = ANDROID_RES_DIR / f"mipmap-{bucket}"
+            legacy_png = bucket_dir / "ic_launcher.png"
+            fg_png = bucket_dir / "ic_launcher_foreground.png"
+            self.assertTrue(legacy_png.is_file(), msg=f"missing {legacy_png}")
+            self.assertTrue(fg_png.is_file(), msg=f"missing {fg_png}")
+            if Image is not None:
+                with Image.open(legacy_png) as legacy_img:
+                    self.assertEqual(legacy_img.size, legacy_size)
+                with Image.open(fg_png) as fg_img:
+                    self.assertEqual(fg_img.size, fg_size)
+                    if bucket == "xxxhdpi":
+                        self.assertEqual(
+                            fg_img.convert("RGBA").getchannel("A").getbbox(),
+                            (60, 60, 372, 372),
+                        )
+
+    def test_version_code_validation_and_dry_run_output(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        base_args = [
+            "--version",
+            "0.2.0-vc",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--skip-build",
+            "--dry-run",
+        ]
+
+        for bad_code in ("105", "0", "abc"):
+            rejected = self._run_script([*base_args, "--version-code", bad_code])
+            self.assertNotEqual(
+                rejected.returncode,
+                0,
+                msg=f"--version-code {bad_code!r} should be rejected",
+            )
+            self.assertIn("version-code", rejected.stderr.lower())
+
+        accepted = self._run_script([*base_args, "--version-code", "107"])
+        self.assertEqual(
+            accepted.returncode,
+            0,
+            msg=f"stdout:\n{accepted.stdout}\nstderr:\n{accepted.stderr}",
+        )
+        self.assertIn("version-code: 107", accepted.stdout)
+        self.assertIn("IMOUTO_VERSION_CODE=107", accepted.stdout)
+
+    def test_build_gradle_uses_dynamic_version_env_and_106_guard(self) -> None:
+        gradle_text = ANDROID_BUILD_GRADLE_PATH.read_text(encoding="utf-8")
+        self.assertIn("IMOUTO_VERSION_NAME", gradle_text)
+        self.assertIn("IMOUTO_VERSION_CODE", gradle_text)
+        self.assertRegex(gradle_text, r"require\s*\(\s*parsedVersionCode\s*>=\s*106\s*\)")
 
 
 if __name__ == "__main__":

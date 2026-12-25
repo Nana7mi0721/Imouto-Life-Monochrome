@@ -22,62 +22,67 @@ pub struct FontMetrics {
 }
 
 impl FontMetrics {
-    /// Parses a TTF/OTF blob. Returns `None` when it is not a usable font.
+    /// Parses a TTF/OTF byte slice without copying the backing buffer (suitable for
+    /// memory-mapped system fonts). Returns `None` when it is not a usable font.
     #[must_use]
-    pub fn load(bytes: Vec<u8>) -> Option<Self> {
-        let (units_per_em, ascii_advances, non_ascii_advances) = {
-            let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
-            let units_per_em = f32::from(face.units_per_em());
-            if units_per_em <= 0.0 {
-                return None;
-            }
+    pub fn load_slice(bytes: &[u8]) -> Option<Self> {
+        let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+        let units_per_em = f32::from(face.units_per_em());
+        if units_per_em <= 0.0 {
+            return None;
+        }
 
-            let mut ascii_advances = [None; 128];
-            for byte in 0u8..128 {
-                let ch = char::from(byte);
-                ascii_advances[usize::from(byte)] = face
-                    .glyph_index(ch)
-                    .and_then(|glyph| face.glyph_hor_advance(glyph));
-            }
+        let mut ascii_advances = [None; 128];
+        for byte in 0u8..128 {
+            let ch = char::from(byte);
+            ascii_advances[usize::from(byte)] = face
+                .glyph_index(ch)
+                .and_then(|glyph| face.glyph_hor_advance(glyph));
+        }
 
-            let mut codepoints = Vec::new();
-            if let Some(cmap) = face.tables().cmap {
-                for subtable in cmap.subtables {
-                    if !subtable.is_unicode() {
-                        continue;
-                    }
-                    subtable.codepoints(|cp| {
-                        if cp >= 128 && char::from_u32(cp).is_some() {
-                            codepoints.push(cp);
-                        }
-                    });
+        let mut codepoints = Vec::new();
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                if !subtable.is_unicode() {
+                    continue;
                 }
+                subtable.codepoints(|cp| {
+                    if cp >= 128 && char::from_u32(cp).is_some() {
+                        codepoints.push(cp);
+                    }
+                });
             }
-            // Format-4 cmap iterators treat 0xFFFF as the terminator sentinel even when
-            // `Face::glyph_index('\u{FFFF}')` resolves it, so probe it explicitly.
-            codepoints.push(0xFFFF);
-            codepoints.sort_unstable();
-            codepoints.dedup();
+        }
+        // Format-4 cmap iterators treat 0xFFFF as the terminator sentinel even when
+        // `Face::glyph_index('\u{FFFF}')` resolves it, so probe it explicitly.
+        codepoints.push(0xFFFF);
+        codepoints.sort_unstable();
+        codepoints.dedup();
 
-            let non_ascii_advances: Box<[(u32, u16)]> = codepoints
-                .into_iter()
-                .filter_map(|cp| {
-                    let ch = char::from_u32(cp)?;
-                    let glyph = face.glyph_index(ch)?;
-                    let advance = face.glyph_hor_advance(glyph)?;
-                    Some((cp, advance))
-                })
-                .collect();
-
-            (units_per_em, ascii_advances, non_ascii_advances)
-        };
-        drop(bytes);
+        let non_ascii_advances: Box<[(u32, u16)]> = codepoints
+            .into_iter()
+            .filter_map(|cp| {
+                let ch = char::from_u32(cp)?;
+                let glyph = face.glyph_index(ch)?;
+                let advance = face.glyph_hor_advance(glyph)?;
+                Some((cp, advance))
+            })
+            .collect();
 
         Some(Self {
             units_per_em,
             ascii_advances,
             non_ascii_advances,
         })
+    }
+
+    /// Parses an owned TTF/OTF blob and immediately drops the raw bytes. Returns `None`
+    /// when it is not a usable font.
+    #[must_use]
+    pub fn load(bytes: Vec<u8>) -> Option<Self> {
+        let metrics = Self::load_slice(&bytes);
+        drop(bytes);
+        metrics
     }
 
     /// The em advance of `ch`, or `None` when the font has no glyph for it.

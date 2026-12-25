@@ -5,7 +5,6 @@
 //! window geometry, loads a DPI-appropriate titlebar icon, and routes keyboard, mouse,
 //! scroll wheel, and touch inputs cleanly across overlays and the WOLF runtime.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
 use crate::cli::{FpsTier, LaunchOptions};
@@ -30,6 +29,9 @@ use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT
 use crate::ui_state::{
     ModalDecision, ModalKind, QuickSettingsClick, RETURN_TITLE_RECT, SAVE_EXPORT_RECT,
     SAVE_IMPORT_RECT,
+};
+use crate::window_polish::{
+    clamp_window_rect_to_monitors, load_embedded_titlebar_icon, MonitorBounds,
 };
 
 /// Base window title matching the retail game.
@@ -907,14 +909,42 @@ impl ApplicationHandler for DesktopApp {
         let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
 
         let mut attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
-        if let Some(icon) = load_titlebar_icon(scale_factor) {
+        if let Some(icon) = load_embedded_titlebar_icon(scale_factor) {
             attributes = attributes.with_window_icon(Some(icon));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            if let Some(taskbar_icon) = crate::window_polish::load_embedded_taskbar_icon() {
+                attributes = attributes.with_taskbar_icon(Some(taskbar_icon));
+            }
         }
 
         if self.session.config.fullscreen {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
         } else if self.session.config.remember_window {
-            if let Some(rect) = self.session.config.window_rect.filter(|r| r.is_valid()) {
+            let restored = self
+                .session
+                .config
+                .window_rect
+                .filter(|r| r.is_valid())
+                .and_then(|saved| {
+                    let monitors: Vec<MonitorBounds> = event_loop
+                        .available_monitors()
+                        .map(|m| {
+                            let pos = m.position();
+                            let size = m.size();
+                            MonitorBounds {
+                                x: pos.x,
+                                y: pos.y,
+                                width: size.width,
+                                height: size.height,
+                            }
+                        })
+                        .collect();
+                    clamp_window_rect_to_monitors(saved, &monitors)
+                });
+            if let Some(rect) = restored {
                 attributes = attributes
                     .with_inner_size(PhysicalSize::new(rect.width, rect.height))
                     .with_position(PhysicalPosition::new(rect.x, rect.y));
@@ -987,8 +1017,16 @@ impl ApplicationHandler for DesktopApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.record_current_window_rect();
+                let _ = self.session.write_bench_json_if_requested();
                 self.session.shutdown_clean();
                 event_loop.exit();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(window) = self.window.as_ref() {
+                    if let Some(icon) = load_embedded_titlebar_icon(scale_factor) {
+                        window.set_window_icon(Some(icon));
+                    }
+                }
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -1329,12 +1367,13 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
 
-            let (audio_paused, safe_insets, saf_import, saf_export) = {
+            let (audio_paused, audio_ducked, safe_insets, saf_import, saf_export) = {
                 let mut bridge = crate::android_entry::host_bridge()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     bridge.is_audio_focus_paused(),
+                    bridge.is_audio_focus_ducked(),
                     bridge.safe_area_insets(),
                     bridge.take_saf_import(),
                     bridge.take_saf_export(),
@@ -1348,6 +1387,7 @@ impl ApplicationHandler for DesktopApp {
             } else if self.session.audio_bridge.is_paused() && self.window.is_some() {
                 self.session.audio_bridge.resume();
             }
+            self.session.audio_bridge.set_ducked(audio_ducked);
 
             self.session.set_safe_area_insets(safe_insets);
             if let Some(import_res) = saf_import {
@@ -1427,6 +1467,7 @@ impl ApplicationHandler for DesktopApp {
                         .is_some_and(|limit| self.session.frame_index >= limit)
                 {
                     self.record_current_window_rect();
+                    let _ = self.session.write_bench_json_if_requested();
                     self.session.shutdown_clean();
                     event_loop.exit();
                     return;
@@ -1453,67 +1494,4 @@ impl ApplicationHandler for DesktopApp {
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
-}
-
-/// Loads a DPI-appropriate PNG icon (`godot/icon_titlebar_*.png`) when present next to
-/// the executable or current working directory.
-fn load_titlebar_icon(scale_factor: f64) -> Option<Icon> {
-    let preferred: &[&str] = if scale_factor >= 2.25 {
-        &[
-            "icon_titlebar_48.png",
-            "icon_titlebar_32.png",
-            "icon_titlebar_24.png",
-            "icon_titlebar_16.png",
-        ]
-    } else if scale_factor >= 1.5 {
-        &[
-            "icon_titlebar_32.png",
-            "icon_titlebar_48.png",
-            "icon_titlebar_24.png",
-            "icon_titlebar_16.png",
-        ]
-    } else if scale_factor >= 1.25 {
-        &[
-            "icon_titlebar_24.png",
-            "icon_titlebar_32.png",
-            "icon_titlebar_16.png",
-            "icon_titlebar_48.png",
-        ]
-    } else {
-        &[
-            "icon_titlebar_32.png",
-            "icon_titlebar_16.png",
-            "icon_titlebar_24.png",
-            "icon_titlebar_48.png",
-        ]
-    };
-
-    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            search_dirs.push(dir.join("godot"));
-            search_dirs.push(dir.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        search_dirs.push(cwd.join("godot"));
-        search_dirs.push(cwd);
-    }
-
-    for dir in &search_dirs {
-        for filename in preferred {
-            let candidate = dir.join(filename);
-            if !candidate.is_file() {
-                continue;
-            }
-            if let Ok(img) = image::open(&candidate) {
-                let rgba = img.into_rgba8();
-                let (w, h) = rgba.dimensions();
-                if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), w, h) {
-                    return Some(icon);
-                }
-            }
-        }
-    }
-    None
 }

@@ -72,14 +72,28 @@ fn main() -> ExitCode {
     if opts.capture.is_some() {
         match ShellSession::run_headless(&opts) {
             Ok(report) => {
+                let peak_rss_suffix = match report.peak_rss_bytes {
+                    Some(bytes) => format!(" peak_rss_mb={:.1}", bytes as f64 / (1024.0 * 1024.0)),
+                    None => String::new(),
+                };
+                let bench_json_suffix = match report.bench_json_path.as_ref() {
+                    Some(path) => format!(" bench_json={}", path.display()),
+                    None => String::new(),
+                };
                 println!(
-                    "headless: frames={} sprites={} texts={} atlas_pages={} avg_frame_us={} max_frame_us={}",
+                    "headless: frames={} sprites={} texts={} atlas_pages={} startup_ms={:.2} avg_frame_us={} p99_us={} max_frame_us={} 1%_low_fps={:.1} spikes={}{}{}",
                     report.frames_run,
                     report.last_sprites,
                     report.last_texts,
                     report.atlas_pages,
+                    report.startup_ms,
                     report.avg_frame_us,
+                    report.p99_frame_us,
                     report.max_frame_us,
+                    report.one_percent_low_fps,
+                    report.perf_spike_count,
+                    peak_rss_suffix,
+                    bench_json_suffix,
                 );
                 if let Some(path) = report.captured_path {
                     println!("capture: {}", path.display());

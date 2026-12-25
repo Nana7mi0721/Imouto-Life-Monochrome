@@ -15,8 +15,9 @@
 #
 # Usage:
 #   bash tools/package-shell.sh [--version V] [--data-root DIR] [--out-dir DIR]
-#                               [--system-save FILE] [--exe FILE] [--nsis]
-#                               [--makensis FILE] [--skip-build] [--dry-run] [-h|--help]
+#                               [--system-save FILE] [--exe FILE] [--pack-media]
+#                               [--media-pack FILE] [--nsis] [--makensis FILE]
+#                               [--skip-build] [--dry-run] [-h|--help]
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,6 +28,10 @@ DATA_ROOT="work/Data"
 OUT_DIR=""
 SYSTEM_SAVE_OPT=""
 SHELL_BIN_OPT=""
+PACK_MEDIA=0
+MEDIA_PACK_BIN_OPT=""
+MEDIA_PACK_TOOL=""
+TMP_MEDIA_DIR=""
 MAKE_NSIS=0
 MAKENSIS_OPT=""
 MAKENSIS=""
@@ -64,6 +69,11 @@ Usage: tools/package-shell.sh [options]
                         falling back to <data-root>/Save/System.sav)
   --exe <path>          Executable to package (default: target/release-dist/wolf-shell.exe;
                         implies skipping cargo build)
+  --pack-media          Pack media prefixes into a temporary lossless Data/media.pak
+                        (reuses <data-root>/media.pak if it already exists)
+  --media-pack <path>   media-pack binary path (default: MEDIA_PACK_BIN,
+                        target/release-dist/media-pack(.exe), target/debug/media-pack(.exe),
+                        PATH, or auto-built via cargo -p wolf-format --bin media-pack)
   --nsis                Also build Windows NSIS installer
                         (ImoutoLife-<ver>-shell-windows-amd64-setup.exe)
   --makensis <path>     NSIS compiler path (default: MAKENSIS_BIN, bundled NSIS, or PATH)
@@ -77,6 +87,13 @@ die() {
     echo "error: $*" >&2
     exit 1
 }
+
+cleanup() {
+    if [ -n "$TMP_MEDIA_DIR" ] && [ -d "$TMP_MEDIA_DIR" ]; then
+        rm -rf -- "$TMP_MEDIA_DIR"
+    fi
+}
+trap cleanup EXIT
 
 need_arg() {
     if [ "$#" -lt 2 ] || [ -z "$2" ]; then
@@ -144,6 +161,39 @@ normalize_exe_integrity() {
     fi
 }
 
+find_media_pack_bin() {
+    local candidate
+    if [ -n "$MEDIA_PACK_BIN_OPT" ]; then
+        candidate="$(abs_path "$MEDIA_PACK_BIN_OPT")"
+        [ -x "$candidate" ] || return 1
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if [ -n "${MEDIA_PACK_BIN:-}" ]; then
+        candidate="$(abs_path "$MEDIA_PACK_BIN")"
+        [ -x "$candidate" ] || return 1
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in \
+        "$REPO/target/release-dist/media-pack.exe" \
+        "$REPO/target/release-dist/media-pack" \
+        "$REPO/target/debug/media-pack.exe" \
+        "$REPO/target/debug/media-pack"
+    do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    candidate="$(command -v media-pack.exe 2>/dev/null || command -v media-pack 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
 find_makensis() {
     local bundled candidate
     if [ -n "$MAKENSIS_OPT" ]; then
@@ -201,6 +251,9 @@ while [ "$#" -gt 0 ]; do
         --system-save)   need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
         --exe=*)         SHELL_BIN_OPT="${1#*=}"; [ -n "$SHELL_BIN_OPT" ] || die "--exe requires a value"; shift ;;
         --exe)           need_arg "$@"; SHELL_BIN_OPT="$2"; shift 2 ;;
+        --pack-media)    PACK_MEDIA=1; shift ;;
+        --media-pack=*)  MEDIA_PACK_BIN_OPT="${1#*=}"; [ -n "$MEDIA_PACK_BIN_OPT" ] || die "--media-pack requires a value"; shift ;;
+        --media-pack)    need_arg "$@"; MEDIA_PACK_BIN_OPT="$2"; shift 2 ;;
         --nsis)          MAKE_NSIS=1; shift ;;
         --makensis=*)    MAKENSIS_OPT="${1#*=}"; [ -n "$MAKENSIS_OPT" ] || die "--makensis requires a value"; shift ;;
         --makensis)      need_arg "$@"; MAKENSIS_OPT="$2"; shift 2 ;;
@@ -275,6 +328,8 @@ fi
 DATA_MODE="unpacked-manifest"
 if [ -f "$DATA_ROOT/media.pak" ]; then
     DATA_MODE="media-pak"
+elif [ "$PACK_MEDIA" -eq 1 ]; then
+    DATA_MODE="pack-media"
 fi
 
 DOC_FILES=()
@@ -322,7 +377,18 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if is_windows_host && [ -f "$INTEGRITY_FIXER" ]; then
         echo "    would normalize Windows integrity: $STAGE_DIR/Imouto Life.exe"
     fi
-    if [ "$DATA_MODE" = "media-pak" ]; then
+    if [ "$DATA_MODE" = "media-pak" ] || [ "$DATA_MODE" = "pack-media" ]; then
+        if [ "$DATA_MODE" = "pack-media" ]; then
+            if MEDIA_PACK_TOOL="$(find_media_pack_bin)"; then
+                echo "    would pack temporary media.pak via: $MEDIA_PACK_TOOL"
+            elif [ -n "$MEDIA_PACK_BIN_OPT" ]; then
+                echo "warning: a real --pack-media run would stop because --media-pack was not found: $MEDIA_PACK_BIN_OPT" >&2
+            else
+                echo "    would build: cargo build --profile release-dist -p wolf-format --bin media-pack"
+                echo "    would pack temporary media.pak via: target/release-dist/media-pack"
+            fi
+            echo "    would include prefixes: ${MEDIA_PREFIXES[*]}"
+        fi
         PLAN_ARGS=(
             "$(py_path "$RELEASE_DATA_TOOL")" plan
             --root "$(py_path "$DATA_ROOT")"
@@ -332,7 +398,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
         for prefix in "${MEDIA_PREFIXES[@]}"; do
             PLAN_ARGS+=(--exclude-prefix "$prefix")
         done
-        echo "    would stage Data/ via release_data.py stage-ios (media.pak + plaintext allowlist + System.sav)"
+        if [ "$DATA_MODE" = "pack-media" ]; then
+            echo "    would stage Data/ via release_data.py stage-ios (temporary media.pak + plaintext allowlist + System.sav)"
+        else
+            echo "    would stage Data/ via release_data.py stage-ios (media.pak + plaintext allowlist + System.sav)"
+        fi
     else
         PLAN_ARGS=(
             "$(py_path "$RELEASE_DATA_TOOL")" plan
@@ -414,6 +484,40 @@ if [ "$DATA_MODE" = "media-pak" ]; then
         --dest "$(py_path "$STAGE_DIR/Data")" \
         --system-save "$(py_path "$SYSTEM_SAVE")" \
         --media-pak "$(py_path "$DATA_ROOT/media.pak")"
+elif [ "$DATA_MODE" = "pack-media" ]; then
+    if [ -n "$MEDIA_PACK_BIN_OPT" ]; then
+        MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
+            die "--media-pack binary not found or not executable: $MEDIA_PACK_BIN_OPT"
+    elif ! MEDIA_PACK_TOOL="$(find_media_pack_bin)"; then
+        echo "    building media-pack (release-dist)"
+        # shellcheck source=/dev/null
+        source "$REPO/tools/env.sh" >/dev/null 2>&1
+        cargo build --profile release-dist -p wolf-format --bin media-pack
+        MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
+            die "media-pack binary missing after cargo build"
+    fi
+    mkdir -p "$REPO/work/out"
+    TMP_MEDIA_DIR="$(mktemp -d "$REPO/work/out/package-shell-media.XXXXXX")"
+    TMP_MEDIA_PAK="$TMP_MEDIA_DIR/media.pak"
+    PACK_ARGS=(
+        --root "$(py_path "$DATA_ROOT")"
+        --manifest "$(py_path "$MANIFEST")"
+        --output "$(py_path "$TMP_MEDIA_PAK")"
+        --compression auto
+        --zstd-level 9
+    )
+    for prefix in "${MEDIA_PREFIXES[@]}"; do
+        PACK_ARGS+=(--include-prefix "$prefix")
+    done
+    echo "    packing media prefixes via $MEDIA_PACK_TOOL -> $TMP_MEDIA_PAK"
+    "$MEDIA_PACK_TOOL" "${PACK_ARGS[@]}"
+    [ -s "$TMP_MEDIA_PAK" ] || die "media-pack produced an empty archive: $TMP_MEDIA_PAK"
+    "$PYTHON_BIN" "$(py_path "$RELEASE_DATA_TOOL")" stage-ios \
+        --root "$(py_path "$DATA_ROOT")" \
+        --manifest "$(py_path "$MANIFEST")" \
+        --dest "$(py_path "$STAGE_DIR/Data")" \
+        --system-save "$(py_path "$SYSTEM_SAVE")" \
+        --media-pak "$(py_path "$TMP_MEDIA_PAK")"
 else
     "$PYTHON_BIN" "$(py_path "$RELEASE_DATA_TOOL")" stage \
         --root "$(py_path "$DATA_ROOT")" \

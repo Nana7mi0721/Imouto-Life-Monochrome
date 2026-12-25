@@ -1,11 +1,15 @@
 # RFC：纯 Rust 引擎壳架构设计（`crates/wolf-shell`）
 
 - **存放路径**：`docs/frontend/rust_shell_rfc.md`
-- **状态**：实施中（M0 底座、M1 Windows 闭环、M2a/M2b 桌面全量能力 + `windows-subsystem`、M3 Android 全量运行时与 `package-shell-android.sh` 打包脚本已落地，零新增 `Cargo.lock` 外依赖；`wolf-gdext` 与 `godot/` 零回归并行共存；下一步为 Gradle 真机 APK 打包与实机对照）
+- **状态**：实施中（M0 底座、M1 Windows 闭环、M2a/M2b 桌面全量能力 + `windows-subsystem` + 原生 PE 资源/内嵌 DPI 图标/多屏钳位、`--pack-media`、M3 Android 全量运行时 + 自适应图标 + AudioFocus 避让 + GLES3 `VIEW_FORMATS` 兼容修复 + `package-shell-android.sh` + `tools/bench-shell.py` 自动化基准均已落地，零新增 `Cargo.lock` 外依赖；`wolf-gdext` 与 `godot/` 零回归并行共存；下一步为 Gradle 真机 APK 打包与实机对照）
 - **基线版本**：`v0.1.5` 正式发版线 `3c9af31`（Godot 4.7.2 + GDExtension 三端壳出货线）
 - **阶段实测（2026-12-25）**：
-  - **Windows 单可执行文件（`release-dist --features windows-subsystem`）**：`wolf-shell.exe` = **10,007,040 B（9.54 MiB / 10.01 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 **~77.2%**；双击无控制台窗口、CLI 参数自动 `AttachConsole` 回挂父控制台）；无头 `work/Data` 实跑标题 120 帧均值 **42 µs**（`sprites=4`）、`--auto-new-game` 900 帧进入 Day 1 实景房间均值 **63 µs**（最大 5.45 ms、0 次 >16 ms `perf-spike`、`sprites=7 texts=14 atlas_pages=8`）。
-  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,482,992 B（9.04 MiB / 9.48 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.6%**），`llvm-nm -D` 核验 `android_main` 与 4 个 `MainActivity` JNI 回调全部导出；已打通双零拷贝 APK `media.pak`（视觉 + 音频）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 进度画面与 `tools/package-shell-android.sh`。
+  - **Windows 单可执行文件（`release-dist --features windows-subsystem`）**：`wolf-shell.exe` = **10,048,000 B（9.58 MiB / 10.05 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 **~77.1%**；`build.rs` 已嵌入 `RT_ICON`/`RT_GROUP_ICON`、`0x0804 zh-CN` `VS_VERSIONINFO` 与 `PerMonitorV2` 清单，双击无黑框、CLI 参数自动 `AttachConsole`，内嵌 6 档 DPI 标题栏/任务栏图标）。
+  - **四后端实跑与零拷贝字体优化（`tools/bench-shell.py` 实测 `work/Data`）**：
+    - `default` / `vulkan` / `dx12` / `gl` 四后端全部通过，标题 120 帧均产出逐字节一致的 **541,933 B** 截图（修复 `wolf-render` 在无 `DownlevelFlags::VIEW_FORMATS` 时的 OpenGL / Android GLES3 校验 panic，并新增零拷贝 `FontMetrics::load_slice` 消除启动期 16.88 MiB 字体堆拷贝）；
+    - `title_120f`：启动 **42.4 ms**、均帧 **30 µs**（P99 **636 µs**、1% Low **60.00 FPS**、0 尖刺、2 图集页）；`day1_900f`：启动 **45.0 ms**、均帧 **68 µs**（P99 **557 µs**、1% Low **60.00 FPS**、8 图集页）；
+    - Windows `WorkingSetSize` 观测：单后端标题稳态 `gl` = **153.0 MiB**、`vulkan` = **158.2 MiB**、`dx12` = **172.7 MiB**；默认多后端探测（同时映射 Vulkan + DX12 驱动 DLL）为 **188.8 MiB**（Day 1 为 **222.8 MiB**），反映 Windows 共享 GPU 驱动 DLL 计入总工作集，后续真机实测需同步区分 Private Working Set 与共享驱动页。
+  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,367,712 B（8.93 MiB / 9.37 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.8%**），`android-shell/` 已补齐 5 档密度 + `mipmap-anydpi-v26` 自适应启动图标（72% 安全区 + `#DCDCDC` 底色）与动态 `IMOUTO_VERSION_NAME`/`IMOUTO_VERSION_CODE`（`>= 106`），已打通双零拷贝 APK `media.pak`、AudioFocus 30 ms 平滑 ducking（0.25×）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 与 `tools/package-shell-android.sh`。
 - **关联文档**：[`GODOT_MIGRATION.md`](GODOT_MIGRATION.md)、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
 
 ## 1. 背景与动机

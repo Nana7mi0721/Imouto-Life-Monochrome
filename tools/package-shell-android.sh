@@ -26,6 +26,7 @@ export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
 
 VERSION=""
+VERSION_CODE="${IMOUTO_VERSION_CODE:-106}"
 DATA_ROOT="work/Data"
 OUT_DIR=""
 SYSTEM_SAVE_OPT=""
@@ -48,6 +49,7 @@ BUILD_SHELL_ANDROID_SCRIPT="$REPO/tools/build-shell-android.sh"
 
 ANDROID_SHELL_DIR="$REPO/android-shell"
 APP_MAIN_DIR="$ANDROID_SHELL_DIR/app/src/main"
+RES_DIR="$APP_MAIN_DIR/res"
 ASSETS_DIR="$APP_MAIN_DIR/assets"
 STAGE_DATA_DIR="$ASSETS_DIR/Data"
 JNILIBS_DIR="$APP_MAIN_DIR/jniLibs/arm64-v8a"
@@ -78,6 +80,8 @@ Usage: tools/package-shell-android.sh [options]
 
   --version <ver>       Package version (default: [workspace.package] in Cargo.toml;
                         must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$)
+  --version-code <int>  Android versionCode (default: IMOUTO_VERSION_CODE or 106;
+                        must be integer >= 106 to upgrade over v0.1.5 versionCode=105)
   --data-root <dir>     Unpacked game data root (default: work/Data)
   --out-dir <dir>       Output directory (default: work/out/dist/shell-android/<version>)
   --system-save <file>  Clean retail System.sav (default: work/out/retail_saves/System.sav,
@@ -127,6 +131,17 @@ validate_version() {
         [0-9A-Za-z]*) ;;
         *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
     esac
+}
+
+validate_version_code() {
+    local code="$1"
+    case "$code" in
+        ''|*[!0-9]*)
+            die "invalid --version-code: $code (expected integer >= 106)" ;;
+    esac
+    if [ "$((10#$code))" -lt 106 ]; then
+        die "invalid --version-code: $code (must be >= 106 to upgrade over v0.1.5 versionCode=105)"
+    fi
 }
 
 is_windows_host() {
@@ -336,6 +351,8 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version=*)     VERSION="${1#*=}"; [ -n "$VERSION" ] || die "--version requires a value"; shift ;;
         --version)       need_arg "$@"; VERSION="$2"; shift 2 ;;
+        --version-code=*) VERSION_CODE="${1#*=}"; [ -n "$VERSION_CODE" ] || die "--version-code requires a value"; shift ;;
+        --version-code)  need_arg "$@"; VERSION_CODE="$2"; shift 2 ;;
         --data-root=*)   DATA_ROOT="${1#*=}"; [ -n "$DATA_ROOT" ] || die "--data-root requires a value"; shift ;;
         --data-root)     need_arg "$@"; DATA_ROOT="$2"; shift 2 ;;
         --out-dir=*)     OUT_DIR="${1#*=}"; [ -n "$OUT_DIR" ] || die "--out-dir requires a value"; shift ;;
@@ -374,6 +391,8 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
+validate_version_code "$VERSION_CODE"
+VERSION_CODE="$((10#$VERSION_CODE))"
 
 PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
 "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
@@ -384,6 +403,10 @@ PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
 [ -f "$RELEASE_AUDIT_TOOL" ] || die "release audit helper not found: $RELEASE_AUDIT_TOOL"
 [ -f "$ANDROID_SHELL_DIR/app/build.gradle.kts" ] || \
     die "Android shell Gradle build file missing: $ANDROID_SHELL_DIR/app/build.gradle.kts"
+[ -f "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml" ] || \
+    die "Android adaptive launcher icon XML missing: $RES_DIR/mipmap-anydpi-v26/ic_launcher.xml"
+[ -f "$RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png" ] || \
+    die "Android adaptive launcher foreground PNG missing: $RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png"
 
 # 2. Validate signing options early so --release without keystore fails fast.
 KEYSTORE_PATH=""
@@ -483,6 +506,7 @@ SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
 
 echo "==> wolf-shell Android APK packager"
 echo "    version     : $VERSION ($BUILD_MODE, task=$GRADLE_TASK)"
+echo "    version-code: $VERSION_CODE"
 echo "    data-root   : $DATA_ROOT"
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    media-pak   : $MEDIA_PAK_SRC ($MEDIA_PAK_MODE)"
@@ -602,7 +626,7 @@ PY
         else
             echo "    android-sdk   : not detected (real run needs ANDROID_HOME / ANDROID_SDK_ROOT)"
         fi
-        echo "    would run     : (cd $ANDROID_SHELL_DIR && <gradle> $GRADLE_TASK --no-daemon)"
+        echo "    would run     : (cd $ANDROID_SHELL_DIR && IMOUTO_VERSION_NAME=$VERSION IMOUTO_VERSION_CODE=$VERSION_CODE <gradle> $GRADLE_TASK --no-daemon)"
     fi
 
     echo "==> [dry-run] Step 5/5: APK verification, SHA256SUMS.txt, and audit"
@@ -889,6 +913,9 @@ if find_android_sdk; then
 else
     echo "warning: Android SDK not auto-detected; relying on existing environment or local.properties" >&2
 fi
+
+export IMOUTO_VERSION_NAME="$VERSION"
+export IMOUTO_VERSION_CODE="$VERSION_CODE"
 
 if [ -n "$KEYSTORE_PATH" ]; then
     export IMOUTO_KEYSTORE_FILE="$(to_native_path "$KEYSTORE_PATH")"

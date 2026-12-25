@@ -2198,13 +2198,22 @@ impl Game {
         })
     }
 
-    /// Installs real glyph advances for text-picture layout. Returns false when the blob
-    /// is not a usable font, in which case the half-em fallback stays in place.
-    pub fn set_font_metrics(&mut self, bytes: Vec<u8>) -> bool {
-        self.font_metrics = crate::fontmetrics::FontMetrics::load(bytes);
+    /// Installs real glyph advances for text-picture layout from a borrowed byte slice
+    /// (zero-copy for memory-mapped fonts). Returns false when the blob is not a usable
+    /// font, in which case the half-em fallback stays in place.
+    pub fn set_font_metrics_slice(&mut self, bytes: &[u8]) -> bool {
+        self.font_metrics = crate::fontmetrics::FontMetrics::load_slice(bytes);
         // Any change to the advance table invalidates every cached text layout.
         self.text_font_gen = self.text_font_gen.wrapping_add(1);
         self.font_metrics.is_some()
+    }
+
+    /// Installs real glyph advances for text-picture layout. Returns false when the blob
+    /// is not a usable font, in which case the half-em fallback stays in place.
+    pub fn set_font_metrics(&mut self, bytes: Vec<u8>) -> bool {
+        let ok = self.set_font_metrics_slice(&bytes);
+        drop(bytes);
+        ok
     }
 
     /// Frames of play time, as a save file stores them.
