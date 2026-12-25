@@ -1244,6 +1244,9 @@ where
             // `chunk_samples <= cap_aligned <= scratch.capacity()`, so this never reallocates.
             scratch.resize(chunk_samples, 0.0);
         }
+        // Slice once to the chunk size so `n <= chunk_samples` makes every `[..n]`
+        // below trivially in bounds, instead of re-bounds-checking each chunk.
+        let scratch = &mut scratch[..chunk_samples];
         for dst_chunk in data[..samples].chunks_mut(chunk_samples) {
             let n = dst_chunk.len();
             guard.render_into(&mut scratch[..n]);

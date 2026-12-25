@@ -611,6 +611,11 @@ find_media_raw_bin() {
             return 0
         fi
     done
+    candidate="$(command -v media-raw.exe 2>/dev/null || command -v media-raw 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
     return 1
 }
 
@@ -1099,6 +1104,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
                     --dest "$(to_native_path "$DELTA_TARGET_ROOT")"
                     --dry-run
                 )
+                if [ -n "$DELTA_SRC" ]; then
+                    DELTA_PLAN_ARGS+=(--verify-only)
+                fi
                 for prefix in "${MEDIA_PREFIXES[@]}"; do
                     DELTA_PLAN_ARGS+=(--include-prefix "$prefix")
                 done

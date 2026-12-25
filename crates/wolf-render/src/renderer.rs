@@ -355,7 +355,7 @@ impl Renderer {
     /// touching the window should clone the `Arc` first.
     pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window.inner_size();
-        let candidates = candidate_backends();
+        let candidates = candidate_backends()?;
         let renderer = probe_backends_with_deadline(
             &candidates,
             init_timeout(),
@@ -398,7 +398,7 @@ impl Renderer {
     /// `--out` mode of `examples/title_blit.rs` work on machines (or CI) with
     /// no window, no compositor and no display.
     pub fn new_offscreen() -> Result<Self, RenderError> {
-        let candidates = candidate_backends();
+        let candidates = candidate_backends()?;
         let renderer = probe_backends_with_deadline(
             &candidates,
             init_timeout(),
@@ -2399,8 +2399,28 @@ fn candidate_backends_from(override_backends: Option<wgpu::Backends>) -> Vec<wgp
     }
 }
 
-fn candidate_backends() -> Vec<wgpu::Backends> {
-    candidate_backends_from(backends_override())
+/// Backends actually compiled into this target build (union of [`default_backend_order`]).
+fn compiled_backends() -> wgpu::Backends {
+    default_backend_order()
+        .iter()
+        .fold(wgpu::Backends::empty(), |acc, &backends| acc | backends)
+}
+
+/// Candidate backends to probe, rejecting a `WOLF_RENDER_BACKEND` override that names
+/// only backends this build never linked. Surfacing [`RenderError::BackendNotCompiled`]
+/// here beats the downstream generic `NoAdapter`, which reads like "no GPU present".
+fn candidate_backends() -> Result<Vec<wgpu::Backends>, RenderError> {
+    let override_backends = backends_override();
+    if let Some(requested) = override_backends {
+        let compiled = compiled_backends();
+        if (requested & compiled).is_empty() {
+            return Err(RenderError::BackendNotCompiled {
+                requested: format!("{requested:?}"),
+                compiled: format!("{compiled:?}"),
+            });
+        }
+    }
+    Ok(candidate_backends_from(override_backends))
 }
 
 fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {

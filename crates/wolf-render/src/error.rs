@@ -20,6 +20,17 @@ pub enum RenderError {
         /// Which backends were asked for, for the log line.
         backends: String,
     },
+    /// `WOLF_RENDER_BACKEND` asked for a backend this build did not compile in.
+    ///
+    /// Without this the override probe would surface the generic [`Self::NoAdapter`],
+    /// which reads like "no GPU" even though the real cause is a backend the selected
+    /// target feature set never linked (e.g. `vulkan` on a GL-only Windows x64 build).
+    BackendNotCompiled {
+        /// Backends the caller requested via `WOLF_RENDER_BACKEND`.
+        requested: String,
+        /// Backends actually compiled into this target build.
+        compiled: String,
+    },
     /// `Adapter::request_device` failed.
     DeviceRequest(String),
     /// An async wgpu bring-up step did not finish inside its deadline.
@@ -87,6 +98,11 @@ impl fmt::Display for RenderError {
             Self::NoAdapter { backends } => {
                 write!(f, "no compatible GPU adapter found (backends: {backends})")
             }
+            Self::BackendNotCompiled { requested, compiled } => write!(
+                f,
+                "requested backend(s) {requested} are not compiled into this build \
+                 (compiled backends: {compiled}); unset WOLF_RENDER_BACKEND or choose a compiled backend"
+            ),
             Self::DeviceRequest(e) => write!(f, "failed to request a wgpu device: {e}"),
             Self::InitTimeout { stage, millis } => write!(
                 f,

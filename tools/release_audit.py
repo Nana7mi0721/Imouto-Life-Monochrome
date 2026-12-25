@@ -426,7 +426,7 @@ def _verify_android_shell_apk(
             or lower.endswith(".prev")
             or lower == "_bg_resume.sav"
             or (
-                name.startswith("assets/Data/Save/")
+                name.casefold().startswith("assets/data/save/")
                 and name != "assets/Data/Save/System.sav"
             )
         ):
