@@ -566,8 +566,7 @@ impl App {
         // retail game never shows, so the live window composites only the picture layer:
         // an uncovered moment (title fade-in, map switch) falls back to the renderer's
         // black clear instead of flashing green/beige placeholder tiles.
-        let quads = self.game.picture_quads(&mut self.atlas);
-        let mut sprites: Vec<SpriteInstance> = quads.iter().map(Self::tint_instance).collect();
+        let mut quads = self.game.picture_quads(&mut self.atlas);
         let mut texts = self.game.text_quads();
         if let Some(choices) = &self.game.choices {
             let options = choices.options.clone();
@@ -584,7 +583,7 @@ impl App {
                 y,
                 font_px,
             ) {
-                sprites.extend(panel.iter().map(Self::tint_instance));
+                quads.extend(panel);
                 texts.extend(rows);
             }
         }
@@ -615,12 +614,22 @@ impl App {
                         dst,
                         1.0,
                     ) {
-                        sprites.push(Self::tint_instance(&quad));
+                        quads.push(quad);
                     }
                 }
             }
         }
-        self.sprites = sprites;
+        let [_, atlas_h] = self.atlas.size();
+        let upload_h = self.atlas.allocated_height();
+        let v_scale = if upload_h > 0 && upload_h < atlas_h {
+            atlas_h as f32 / upload_h as f32
+        } else {
+            1.0
+        };
+        self.sprites = quads
+            .iter()
+            .map(|quad| Self::tint_instance(quad, v_scale))
+            .collect();
         self.texts = texts;
         for warning in self.atlas.take_warnings() {
             *self.game.diagnostics.entry(warning).or_insert(0) += 1;
@@ -632,8 +641,15 @@ impl App {
     /// The tone is per picture, not per frame: a 290 flash changes what one picture
     /// multiplies its texels by while everything else on screen keeps drawing at full
     /// brightness, so it has to ride on the instance rather than on a global draw state.
-    fn tint_instance(quad: &wolf_game::atlas::SpriteQuad) -> SpriteInstance {
-        SpriteInstance::new(quad.rect, quad.uv)
+    /// When the uploaded atlas texture is shorter than the logical page height, `v_scale`
+    /// rescales V coordinates to keep texel sampling exact.
+    fn tint_instance(quad: &wolf_game::atlas::SpriteQuad, v_scale: f32) -> SpriteInstance {
+        let mut uv = quad.uv;
+        if v_scale != 1.0 {
+            uv[1] *= v_scale;
+            uv[3] *= v_scale;
+        }
+        SpriteInstance::new(quad.rect, uv)
             .with_alpha(quad.alpha)
             .with_tint_rgb(quad.tint[0], quad.tint[1], quad.tint[2])
     }
@@ -739,11 +755,16 @@ impl App {
         if self.atlas.revision() == self.uploaded_revision {
             return;
         }
-        let [width, height] = self.atlas.size();
+        let [width, _] = self.atlas.size();
+        let upload_h = self.atlas.allocated_height();
+        if upload_h == 0 {
+            self.uploaded_revision = self.atlas.revision();
+            return;
+        }
         // The atlas is sent to the GPU only when the packed image set changes, so a steady
         // screen costs one instance-buffer write per frame and zero texture uploads.
         if renderer
-            .set_atlas(self.atlas.pixels(), width, height)
+            .set_atlas(self.atlas.pixels(), width, upload_h)
             .is_ok()
         {
             self.uploaded_revision = self.atlas.revision();

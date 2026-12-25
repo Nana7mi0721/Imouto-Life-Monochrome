@@ -1804,4 +1804,75 @@ mod tests {
             assert!(atlas.page_count() <= MOBILE_LOW_MEMORY_MAX_PAGES);
         }
     }
+
+    #[test]
+    fn title_like_pages_stay_compact_and_keep_byte_identical_lifecycle() {
+        let mut atlas = PagedAtlas::new();
+        // Title-like HUD/menu textures pack into pinned page 0 (1024x1024 logical,
+        // only 256 rows = 1 MiB allocated in CPU RAM).
+        let hud_a = ImageData::new(64, 64, [0x11, 0x22, 0x33, 0xFF].repeat(64 * 64)).expect("a");
+        let hud_b = ImageData::new(200, 48, [0x44, 0x55, 0x66, 0xFF].repeat(200 * 48)).expect("b");
+        let hud_c = ImageData::new(128, 32, [0x77, 0x88, 0x99, 0xFF].repeat(128 * 32)).expect("c");
+        let slot_a = atlas.add("hud_a", &hud_a).expect("hud_a");
+        let slot_b = atlas.add("hud_b", &hud_b).expect("hud_b");
+        let slot_c = atlas.add("hud_c", &hud_c).expect("hud_c");
+        assert_eq!(slot_a.page, 0);
+        assert_eq!(slot_b.page, 0);
+        assert_eq!(slot_c.page, 0);
+
+        let page0_bytes = atlas.pages[0].atlas.pixels().len();
+        assert_eq!(
+            page0_bytes,
+            PAGE_SIZE as usize * ATLAS_HEIGHT_ALIGN as usize * 4,
+            "small title page must allocate only one 256-row band (1 MiB)"
+        );
+        assert!(page0_bytes <= 16 * 1024 * 1024);
+
+        // Add a dedicated 1024x576 title backdrop on page 1 (sealed immediately).
+        let title_bg =
+            ImageData::new(1024, 576, [0xAA, 0xBB, 0xCC, 0xFF].repeat(1024 * 576)).expect("bg");
+        let slot_bg = atlas.add("title_bg", &title_bg).expect("title_bg");
+        assert_eq!(slot_bg.page, 1);
+        assert!(atlas.page_is_sealed(1));
+        let total_cpu_bytes: usize = atlas.pages.iter().map(|p| p.atlas.pixels().len()).sum();
+        assert!(
+            total_cpu_bytes <= 16 * 1024 * 1024,
+            "title-like pages used {total_cpu_bytes} bytes, expected <= 16 MiB"
+        );
+
+        // Upload ack drops page 1's CPU buffer while preserving lookup metadata.
+        let rev1 = atlas.page_revision(1);
+        assert!(atlas.ack_page_uploaded(1, rev1));
+        assert!(!atlas.page_has_pixels(1));
+        assert!(atlas.pages[1].atlas.pixels().is_empty());
+
+        // Reclaim and reuse page 1 with a new image, verifying byte-identical copy.
+        atlas.reclaim_non_pinned_pages();
+        assert!(!atlas.page_has_pixels(1));
+        assert!(atlas.page_has_pixels(0));
+
+        let next_bg =
+            ImageData::new(1024, 576, [0xDE, 0xAD, 0xBE, 0xEF].repeat(1024 * 576)).expect("next");
+        let reused = atlas.add("next_bg", &next_bg).expect("reuse page 1");
+        assert_eq!(reused.page, 1);
+        assert!(atlas.page_has_pixels(1));
+        let target = atlas.page_content_size(1);
+        assert_eq!(target, [1024, 576]);
+        let mut copied = vec![0u8; (target[0] * target[1] * 4) as usize];
+        assert!(atlas.copy_page_content_pixels(1, target, &mut copied));
+        assert_eq!(copied, next_bg.rgba);
+
+        // Pinned page 0 content also remains byte-identical.
+        let p0_target = atlas.page_content_size(0);
+        let mut p0_buf = vec![0u8; (p0_target[0] * p0_target[1] * 4) as usize];
+        assert!(atlas.copy_page_content_pixels(0, p0_target, &mut p0_buf));
+        for (slot, img) in [(slot_a, &hud_a), (slot_b, &hud_b), (slot_c, &hud_c)] {
+            for row in 0..img.height {
+                let dst = ((slot.rect.y + row) * p0_target[0] + slot.rect.x) as usize * 4;
+                let src = (row * img.width) as usize * 4;
+                let len = img.width as usize * 4;
+                assert_eq!(&p0_buf[dst..dst + len], &img.rgba[src..src + len]);
+            }
+        }
+    }
 }

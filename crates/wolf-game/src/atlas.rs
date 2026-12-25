@@ -260,6 +260,9 @@ pub struct Atlas {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    /// Set by [`Atlas::drop_pixels`] / [`Atlas::clear_to_empty`] so an unloaded page
+    /// rejects further writes or pixel copies until cleared for reuse.
+    pixels_dropped: bool,
     shelves: Vec<Shelf>,
     entries: HashMap<String, AtlasRect>,
     sources: HashMap<String, [u32; 2]>,
@@ -292,12 +295,16 @@ impl Atlas {
     }
 
     /// An empty atlas of an explicit size (tests use tiny ones).
+    ///
+    /// CPU pixel storage starts empty (`0` bytes) and grows on demand in multiples of
+    /// [`ATLAS_HEIGHT_ALIGN`] rows as images are blitted.
     #[must_use]
     pub fn with_size(width: u32, height: u32) -> Self {
         Self {
             width,
             height,
-            pixels: vec![0; width as usize * height as usize * 4],
+            pixels: Vec::new(),
+            pixels_dropped: false,
             shelves: Vec::new(),
             entries: HashMap::new(),
             sources: HashMap::new(),
@@ -325,14 +332,22 @@ impl Atlas {
         self.clear_page();
     }
 
-    /// Clears all packed entries and pixel storage while strictly advancing `revision`.
+    /// Clears all packed entries and releases CPU pixel storage while strictly advancing `revision`.
     ///
     /// Background memory trimming calls this instead of constructing a fresh `Atlas`
     /// so `revision` never resets back to `1` and collides with a cached GPU texture.
     pub fn clear_preserving_revision(&mut self) {
-        self.clear_page();
+        self.reset_pending = false;
+        self.entries.clear();
+        self.sources.clear();
+        self.shelves.clear();
+        self.used_area = 0;
+        self.content_extent = [0, 0];
         self.misses.clear();
         self.missed.clear();
+        self.pixels_dropped = false;
+        self.pixels = Vec::new();
+        self.revision = self.revision.wrapping_add(1).max(1);
     }
 
     fn clear_page(&mut self) {
@@ -342,6 +357,7 @@ impl Atlas {
     /// Releases the CPU RGBA8 backing buffer while keeping packed metadata intact.
     pub(crate) fn drop_pixels(&mut self) {
         self.pixels = Vec::new();
+        self.pixels_dropped = true;
     }
 
     /// Clears all packed state and releases the pixel buffer without reallocating it.
@@ -361,14 +377,16 @@ impl Atlas {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
-    /// True while the CPU RGBA8 backing buffer is resident.
+    /// True while the page accepts CPU pixel writes and reads (false after [`Self::drop_pixels`]).
     #[must_use]
     pub(crate) fn has_pixels(&self) -> bool {
-        !self.pixels.is_empty()
+        !self.pixels_dropped
     }
 
-    /// Resets packed state and clears pixel storage, reusing the existing buffer when
-    /// its length still matches the page size and reallocating only if pixels were dropped.
+    /// Resets packed state and zeroes only the currently allocated pixel rows.
+    ///
+    /// Does not expand a partially grown or dropped backing buffer back to full page
+    /// height; subsequent blits grow the buffer on demand.
     pub(crate) fn clear_page_reusing_buffer(&mut self) {
         self.reset_pending = false;
         self.entries.clear();
@@ -376,12 +394,8 @@ impl Atlas {
         self.shelves.clear();
         self.used_area = 0;
         self.content_extent = [0, 0];
-        let expected = self.width as usize * self.height as usize * 4;
-        if self.pixels.len() == expected {
-            self.pixels.fill(0);
-        } else {
-            self.pixels = vec![0; expected];
-        }
+        self.pixels_dropped = false;
+        self.pixels.fill(0);
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
@@ -421,7 +435,36 @@ impl Atlas {
         [self.width, self.height]
     }
 
-    /// The RGBA8 pixels, ready for `Renderer::set_atlas`.
+    /// Number of RGBA8 pixel rows currently allocated in CPU RAM (`0..=self.size()[1]`).
+    #[must_use]
+    pub fn allocated_height(&self) -> u32 {
+        if self.width == 0 {
+            return 0;
+        }
+        let row_bytes = (self.width as usize).saturating_mul(4);
+        if row_bytes == 0 {
+            return 0;
+        }
+        (self.pixels.len() / row_bytes) as u32
+    }
+
+    fn ensure_pixel_height(&mut self, required_height: u32) {
+        if required_height == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let aligned = align_up(required_height, ATLAS_HEIGHT_ALIGN).min(self.height);
+        let Some(needed_bytes) = (self.width as usize)
+            .checked_mul(aligned as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if self.pixels.len() < needed_bytes {
+            self.pixels.resize(needed_bytes, 0);
+        }
+    }
+
+    /// The RGBA8 pixels currently allocated (`width * allocated_height() * 4` bytes).
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
@@ -491,33 +534,33 @@ impl Atlas {
         if width == 0 || height == 0 {
             return true;
         }
-        if width > self.width || height > self.height {
+        if width > self.width || height > self.height || self.pixels_dropped {
             return false;
         }
-        let Some(expected_backing) = (self.width as usize)
-            .checked_mul(self.height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        let Some(source_stride) = (self.width as usize).checked_mul(4) else {
             return false;
         };
-        if self.pixels.len() < expected_backing {
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
             return false;
-        }
-        let row_bytes = width as usize * 4;
+        };
         let Some(needed) = row_bytes.checked_mul(height as usize) else {
             return false;
         };
         if out.len() < needed {
             return false;
         }
-        let source_stride = self.width as usize * 4;
-        for (row, dest) in self
-            .pixels
-            .chunks_exact(source_stride)
+        let allocated_rows = self.allocated_height() as usize;
+        for (y, dest) in out
+            .chunks_exact_mut(row_bytes)
             .take(height as usize)
-            .zip(out.chunks_exact_mut(row_bytes))
+            .enumerate()
         {
-            dest.copy_from_slice(&row[..row_bytes]);
+            if y < allocated_rows {
+                let src_start = y * source_stride;
+                dest.copy_from_slice(&self.pixels[src_start..src_start + row_bytes]);
+            } else {
+                dest.fill(0);
+            }
         }
         true
     }
@@ -825,11 +868,13 @@ impl Atlas {
     }
 
     fn blit(&mut self, image: &ImageData, x: u32, y: u32) {
+        self.ensure_pixel_height(y.saturating_add(image.height));
         self.blit_region(image, [0, 0, image.width, image.height], x, y);
     }
 
     fn blit_region(&mut self, image: &ImageData, src: [u32; 4], dst_x: u32, dst_y: u32) {
         let [src_x, src_y, w, h] = src;
+        self.ensure_pixel_height(dst_y.saturating_add(h));
         let dst_stride = self.width as usize * 4;
         let src_stride = image.width as usize * 4;
         let row_bytes = w as usize * 4;
@@ -1557,7 +1602,132 @@ mod tests {
         assert_eq!(ATLAS_SIZE, 4096);
         let atlas = Atlas::new();
         assert_eq!(atlas.size(), [4096, 4096]);
-        assert_eq!(atlas.pixels().len(), 4096 * 4096 * 4);
+        assert_eq!(atlas.pixels().len(), 0);
+        assert_eq!(atlas.pixels.capacity(), 0);
+        assert_eq!(atlas.allocated_height(), 0);
+    }
+
+    #[test]
+    fn atlas_cpu_buffer_starts_empty_and_grows_in_aligned_row_steps() {
+        let mut atlas = Atlas::new();
+        assert!(atlas.has_pixels());
+        assert_eq!(atlas.pixels().len(), 0);
+        assert_eq!(atlas.pixels.capacity(), 0);
+        assert_eq!(atlas.allocated_height(), 0);
+
+        let a = atlas.add("small", &image(100, 100, 0x3A)).expect("small");
+        assert_eq!(
+            a,
+            AtlasRect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100
+            }
+        );
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        assert_eq!(atlas.pixels().len(), 4096 * ATLAS_HEIGHT_ALIGN as usize * 4);
+
+        // Taller than shelf 0 (100 px), so this opens shelf 1 at y=100..300 (> 256).
+        let b = atlas.add("wide", &image(3000, 200, 0x7C)).expect("wide");
+        assert_eq!(
+            b,
+            AtlasRect {
+                x: 0,
+                y: 100,
+                w: 3000,
+                h: 200
+            }
+        );
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN * 2);
+        assert_eq!(
+            atlas.pixels().len(),
+            4096 * (ATLAS_HEIGHT_ALIGN as usize * 2) * 4
+        );
+
+        // Both packed entries retain their exact pixel bytes across buffer growth.
+        assert_eq!(&atlas.pixels()[..4], &[0x3A; 4]);
+        let b_offset = (100 * 4096) * 4;
+        assert_eq!(&atlas.pixels()[b_offset..b_offset + 4], &[0x7C; 4]);
+    }
+
+    #[test]
+    fn copy_content_pixels_size_zero_fills_rows_beyond_allocated_height() {
+        let mut atlas = Atlas::with_size(512, 1024);
+        atlas
+            .add(
+                "top",
+                &rgba_image(40, 30, &[12, 34, 56, 255].repeat(40 * 30)),
+            )
+            .expect("top");
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        assert_eq!(atlas.content_size_aligned(ATLAS_HEIGHT_ALIGN), [256, 256]);
+
+        let aligned = atlas.content_size_aligned(ATLAS_HEIGHT_ALIGN);
+        let mut aligned_out = vec![0xEEu8; (aligned[0] * aligned[1] * 4) as usize];
+        assert!(atlas.copy_content_pixels_size(aligned, &mut aligned_out));
+        assert_eq!(&aligned_out[..4], &[12, 34, 56, 255]);
+        assert_eq!(
+            &aligned_out[(30 * 256 * 4)..(30 * 256 * 4 + 4)],
+            &[0, 0, 0, 0]
+        );
+
+        // Requesting taller than `allocated_height()` (256 + 64 = 320, and full 1024)
+        // must never slice out of bounds and must cleanly zero-fill unwritten rows.
+        for target_h in [atlas.allocated_height() + 64, 1024] {
+            let mut out = vec![0xDDu8; (512 * target_h * 4) as usize];
+            assert!(atlas.copy_content_pixels_size([512, target_h], &mut out));
+            assert_eq!(&out[..4], &[12, 34, 56, 255]);
+            let last_packed = ((29 * 512) + 39) * 4;
+            assert_eq!(&out[last_packed..last_packed + 4], &[12, 34, 56, 255]);
+            let tail_start = (atlas.allocated_height() as usize) * 512 * 4;
+            assert!(out[tail_start..].iter().all(|&b| b == 0));
+        }
+
+        // Empty non-dropped page also zero-fills safely without allocating backing RAM.
+        let fresh = Atlas::new();
+        let mut out = vec![0xAAu8; 64 * 64 * 4];
+        assert!(fresh.copy_content_pixels_size([64, 64], &mut out));
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn clear_preserving_revision_and_clear_reusing_buffer_respect_memory_bounds() {
+        let mut atlas = Atlas::new();
+        atlas.add("tile", &image(100, 100, 0x55)).expect("tile");
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        assert_eq!(atlas.pixels().len(), 4096 * 256 * 4);
+
+        // Reusing buffer keeps only the 4 MiB already allocated and does not inflate to 64 MiB.
+        let ptr_before = atlas.pixels().as_ptr();
+        atlas.clear_page_reusing_buffer();
+        assert!(atlas.has_pixels());
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        assert_eq!(atlas.pixels().len(), 4096 * 256 * 4);
+        assert_eq!(atlas.pixels().as_ptr(), ptr_before);
+        assert!(atlas.pixels().iter().all(|&b| b == 0));
+
+        // Dropping pixels followed by clear_page_reusing_buffer stays empty until next pack.
+        atlas.drop_pixels();
+        assert!(!atlas.has_pixels());
+        atlas.clear_page_reusing_buffer();
+        assert!(atlas.has_pixels());
+        assert!(atlas.pixels().is_empty());
+        assert_eq!(atlas.allocated_height(), 0);
+
+        atlas.add("again", &image(100, 100, 0x99)).expect("again");
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        assert_eq!(atlas.pixels().len(), 4096 * 256 * 4);
+
+        // Background trim (`clear_preserving_revision`) releases backing capacity completely.
+        let rev_before = atlas.revision();
+        atlas.clear_preserving_revision();
+        assert!(atlas.has_pixels());
+        assert!(atlas.is_empty());
+        assert!(atlas.pixels().is_empty());
+        assert_eq!(atlas.pixels.capacity(), 0);
+        assert_eq!(atlas.allocated_height(), 0);
+        assert!(atlas.revision() > rev_before);
     }
 
     #[test]
@@ -2093,11 +2263,14 @@ mod tests {
         let rev_before = atlas.revision();
         atlas.clear_page_reusing_buffer();
         assert!(atlas.has_pixels());
+        assert!(atlas.pixels().is_empty());
+        assert_eq!(atlas.allocated_height(), 0);
         assert!(!atlas.is_nearly_full());
         assert_eq!(atlas.content_size(), [0, 0]);
         assert!(atlas.revision() > rev_before);
 
         atlas.add("next", &image(8, 8, 0xCD)).expect("next");
+        assert_eq!(atlas.allocated_height(), 64);
         let ptr_before = atlas.pixels().as_ptr();
         atlas.clear_page_reusing_buffer();
         assert_eq!(atlas.pixels().as_ptr(), ptr_before);

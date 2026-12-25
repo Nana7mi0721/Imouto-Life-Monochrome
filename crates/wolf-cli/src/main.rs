@@ -3691,8 +3691,15 @@ pub(crate) fn install_font_metrics(game: &mut Game, root: &Path) {
 /// The tone is per picture, not per frame: a `290` flash changes what one picture
 /// multiplies its texels by while everything else on screen keeps drawing at full
 /// brightness, so it has to ride on the instance rather than on a global draw state.
-fn tint_instance(quad: &wolf_game::atlas::SpriteQuad) -> SpriteInstance {
-    SpriteInstance::new(quad.rect, quad.uv)
+/// When the uploaded atlas texture is shorter than the logical page height, `v_scale`
+/// rescales V coordinates to keep texel sampling exact.
+fn tint_instance(quad: &wolf_game::atlas::SpriteQuad, v_scale: f32) -> SpriteInstance {
+    let mut uv = quad.uv;
+    if v_scale != 1.0 {
+        uv[1] *= v_scale;
+        uv[3] *= v_scale;
+    }
+    SpriteInstance::new(quad.rect, uv)
         .with_alpha(quad.alpha)
         .with_tint_rgb(quad.tint[0], quad.tint[1], quad.tint[2])
 }
@@ -3959,6 +3966,7 @@ fn render_capture_frame(
     texts: &[TextQuad],
 ) -> bool {
     let [atlas_w, atlas_h] = atlas.size();
+    let upload_h = atlas.allocated_height();
     let mut renderer = match Renderer::new_offscreen() {
         Ok(renderer) => renderer,
         Err(err) => {
@@ -3966,9 +3974,11 @@ fn render_capture_frame(
             return false;
         }
     };
-    if let Err(err) = renderer.set_atlas(atlas.pixels(), atlas_w, atlas_h) {
-        eprintln!("atlas upload failed: {err}");
-        return false;
+    if upload_h > 0 {
+        if let Err(err) = renderer.set_atlas(atlas.pixels(), atlas_w, upload_h) {
+            eprintln!("atlas upload failed: {err}");
+            return false;
+        }
     }
     // Text pictures need a font. Prefer the system family `Game.dat` names (retail
     // parity; the CN patch renders through Microsoft YaHei), then the bundled faces and
@@ -4000,7 +4010,15 @@ fn render_capture_frame(
         eprintln!("  font rejected ({}): {err}", path.display());
     }
 
-    let instances: Vec<SpriteInstance> = sprites.iter().map(tint_instance).collect();
+    let v_scale = if upload_h > 0 && upload_h < atlas_h {
+        atlas_h as f32 / upload_h as f32
+    } else {
+        1.0
+    };
+    let instances: Vec<SpriteInstance> = sprites
+        .iter()
+        .map(|quad| tint_instance(quad, v_scale))
+        .collect();
     renderer.draw(&instances);
     let mut items: Vec<TextItem> = texts
         .iter()
