@@ -1302,7 +1302,14 @@ impl Renderer {
     /// Only the blit and HiDPI shell UI change: the logical framebuffer is always
     /// 1024x576. Sizes of zero (minimised windows on Windows) leave the swapchain
     /// alone -- configuring a zero-sized surface is a validation error.
+    ///
+    /// Same-size notifications whose active surface configuration already matches
+    /// are short-circuited so redundant `surface.configure` calls do not race with
+    /// initial WGL/OpenGL driver setup.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        if should_skip_resize(self.size, self.config.as_ref(), size) {
+            return;
+        }
         self.size = size;
         self.scaler = Scaler::new(size.width, size.height);
         self.reconfigure();
@@ -2614,6 +2621,16 @@ fn configure_surface_for_adapter(
     Ok(config)
 }
 
+#[must_use]
+fn should_skip_resize(
+    current_size: PhysicalSize<u32>,
+    config: Option<&wgpu::SurfaceConfiguration>,
+    new_size: PhysicalSize<u32>,
+) -> bool {
+    new_size == current_size
+        && config.is_some_and(|c| c.width == new_size.width && c.height == new_size.height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_blit_binds(
     device: &wgpu::Device,
@@ -3669,5 +3686,79 @@ mod tests {
         handle_uncaptured_error(&internal, &device_lost, &validation_errors);
         assert!(device_lost.load(Ordering::Acquire));
         assert_eq!(validation_errors.load(Ordering::Acquire), 1);
+    }
+
+    fn test_surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: FRAME_FORMAT,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        }
+    }
+
+    #[test]
+    fn resize_short_circuits_only_when_size_and_surface_config_match() {
+        let base = PhysicalSize::new(1024, 576);
+        let other = PhysicalSize::new(1280, 720);
+        let zero = PhysicalSize::new(0, 0);
+        let cfg_base = test_surface_config(1024, 576);
+        let cfg_other = test_surface_config(800, 600);
+
+        // (a) Same size and matching active surface configuration -> skip.
+        assert!(should_skip_resize(base, Some(&cfg_base), base));
+
+        // (b) Same size but surface configuration has different dimensions -> reconfigure.
+        assert!(!should_skip_resize(base, Some(&cfg_other), base));
+
+        // (c) Same size without an active surface configuration (offscreen) -> do not skip.
+        assert!(!should_skip_resize(base, None, base));
+
+        // (d) Different size -> reconfigure.
+        assert!(!should_skip_resize(base, Some(&cfg_base), other));
+
+        // (e) Minimize to (0, 0), repeated (0, 0) while minimized, and restore back
+        //     to original size must all return false so minimize/restore always runs
+        //     the resize path and reconfigures on restore.
+        assert!(!should_skip_resize(base, Some(&cfg_base), zero));
+        assert!(!should_skip_resize(zero, Some(&cfg_base), zero));
+        assert!(!should_skip_resize(zero, Some(&cfg_base), base));
+    }
+
+    #[test]
+    fn offscreen_resize_preserves_dimensions_and_handles_zero_size() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        assert_eq!(renderer.size(), PhysicalSize::new(LOGICAL_W, LOGICAL_H));
+
+        let resized = PhysicalSize::new(2048, 1152);
+        renderer.resize(resized);
+        assert_eq!(renderer.size(), resized);
+        assert_eq!(renderer.scaler(), Scaler::new(2048, 1152));
+
+        // Repeating the same size keeps state intact.
+        renderer.resize(resized);
+        assert_eq!(renderer.size(), resized);
+        assert_eq!(renderer.scaler(), Scaler::new(2048, 1152));
+
+        // Minimizing to (0, 0) updates size/scaler without panicking or validating a 0x0 surface.
+        let zero = PhysicalSize::new(0, 0);
+        renderer.resize(zero);
+        assert_eq!(renderer.size(), zero);
+        assert_eq!(renderer.scaler(), Scaler::new(0, 0));
+
+        // Restoring back to a valid size updates size/scaler and keeps rendering operational.
+        let restored = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
+        renderer.resize(restored);
+        assert_eq!(renderer.size(), restored);
+        assert_eq!(renderer.scaler(), Scaler::new(LOGICAL_W, LOGICAL_H));
+        renderer.present();
+        assert_eq!(renderer.validation_error_count(), 0);
     }
 }

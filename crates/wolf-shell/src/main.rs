@@ -18,6 +18,7 @@ use std::process::ExitCode;
 
 use wolf_shell::app;
 use wolf_shell::cli;
+use wolf_shell::lifecycle::{self, ExitReason};
 use wolf_shell::session::ShellSession;
 
 const STARTUP_ERROR_DIALOG_TITLE: &str = "妹！生活 ～単色～ - 启动失败";
@@ -34,6 +35,8 @@ fn is_non_gui_cli_arg(arg: &OsString) -> bool {
             | "--capture-out"
             | "--frames"
             | "--auto-new-game"
+            | "--no-error-dialog"
+            | "--exit-reason-file"
             | "--help"
             | "-h"
             | "--version"
@@ -172,22 +175,41 @@ fn main() -> ExitCode {
     attach_parent_console_if_cli();
 
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let pre_exit_reason_file = cli::extract_exit_reason_file_from_raw_args(&raw_args);
+    lifecycle::init_process(pre_exit_reason_file);
+    lifecycle::install_panic_hook();
+    lifecycle::set_stage("cli_parse");
+
     let opts = match cli::parse_args_os(raw_args.iter().cloned()) {
         Ok(opts) => opts,
         Err(err) => {
+            lifecycle::record_exit_reason(
+                ExitReason::CliError,
+                ExitReason::CliError.default_exit_code(),
+                &err,
+            );
             let stderr_text = format!("wolf-shell: {err}\n\n{}", cli::usage());
             report_startup_error(&raw_args, &stderr_text, &err);
             return ExitCode::FAILURE;
         }
     };
 
+    if opts.exit_reason_file.is_some() {
+        lifecycle::set_exit_reason_file(opts.exit_reason_file.clone());
+    }
+
     if opts.help {
         println!("{}", cli::usage());
+        lifecycle::record_exit_reason(
+            ExitReason::CleanExit,
+            ExitReason::CleanExit.default_exit_code(),
+            "",
+        );
         return ExitCode::SUCCESS;
     }
 
     if opts.capture.is_some() {
-        match ShellSession::run_headless(&opts) {
+        match ShellSession::run_headless_detailed(&opts) {
             Ok(report) => {
                 let peak_rss_suffix = match report.peak_rss_bytes {
                     Some(bytes) => format!(" peak_rss_mb={:.1}", bytes as f64 / (1024.0 * 1024.0)),
@@ -215,20 +237,38 @@ fn main() -> ExitCode {
                 if let Some(path) = report.captured_path {
                     println!("capture: {}", path.display());
                 }
+                lifecycle::record_exit_reason(
+                    ExitReason::CleanExit,
+                    ExitReason::CleanExit.default_exit_code(),
+                    "",
+                );
                 ExitCode::SUCCESS
             }
-            Err(err) => {
+            Err((reason, err)) => {
+                lifecycle::record_exit_reason(reason, reason.default_exit_code(), &err);
                 let stderr_text = format!("wolf-shell: {err}");
                 report_startup_error(&raw_args, &stderr_text, &err);
                 ExitCode::FAILURE
             }
         }
     } else {
-        match app::run_windowed(opts) {
-            Ok(()) => ExitCode::SUCCESS,
+        match app::run_windowed_detailed(opts) {
+            Ok(()) => {
+                lifecycle::record_exit_reason(
+                    ExitReason::CleanExit,
+                    ExitReason::CleanExit.default_exit_code(),
+                    "",
+                );
+                ExitCode::SUCCESS
+            }
             Err(err) => {
-                let stderr_text = format!("wolf-shell: {err}");
-                report_startup_error(&raw_args, &stderr_text, &err);
+                lifecycle::record_exit_reason(
+                    err.reason,
+                    err.reason.default_exit_code(),
+                    &err.message,
+                );
+                let stderr_text = format!("wolf-shell: {}", err.message);
+                report_startup_error(&raw_args, &stderr_text, &err.message);
                 ExitCode::FAILURE
             }
         }
@@ -274,6 +314,11 @@ mod tests {
             &["--frames", "120"][..],
             &["--frames=120"][..],
             &["--auto-new-game"][..],
+            &["--no-error-dialog"][..],
+            &["--exit-reason-file", "exit.json"][..],
+            &["--exit-reason-file=exit.json"][..],
+            &["--data-root", "Data", "--no-error-dialog"][..],
+            &["--data-root", "Data", "--exit-reason-file=exit.json"][..],
             &["--help"][..],
             &["-h"][..],
             &["--version"][..],

@@ -258,6 +258,11 @@ impl ScalePreset {
     }
 }
 
+/// Minimum allowed `--window-size` dimension in pixels.
+const WINDOW_SIZE_MIN: u32 = 64;
+/// Maximum allowed `--window-size` dimension in pixels.
+const WINDOW_SIZE_MAX: u32 = 8192;
+
 /// Parsed command-line launch options for `wolf-shell`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
@@ -287,6 +292,14 @@ pub struct LaunchOptions {
     pub scale: Option<ScalePreset>,
     /// Launch directly into borderless fullscreen.
     pub fullscreen: bool,
+    /// Optional explicit client window size override (`WxH`, forces windowed mode).
+    pub window_size: Option<(u32, u32)>,
+    /// Optional path to write structured exit-reason JSON on termination.
+    pub exit_reason_file: Option<PathBuf>,
+    /// Suppress native startup error dialogs.
+    pub no_error_dialog: bool,
+    /// Optional path to write lightweight diagnostic phase state JSON.
+    pub bench_state_file: Option<PathBuf>,
     /// Explicit idle-throttle CLI override (`--idle-throttle` / `--no-idle-throttle`).
     pub idle_throttle: Option<bool>,
     /// Disable audio output and streaming decode.
@@ -314,12 +327,16 @@ pub const fn usage() -> &'static str {
        --frames <n>                  Exit after running N frames\n\
        --capture <path.png>          Save final framebuffer as PNG\n\
        --bench-json <path.json>      Write structured performance benchmark JSON\n\
+       --bench-state-file <path>     Write diagnostic phase state JSON on transitions\n\
        --log-perf                    Log frame timing and >16 ms spikes\n\
        --asset-cache-mb <n>          Decoded asset cache budget in MiB\n\
        --touch-mode                  Enable touch-first UI and gestures\n\
        --scale <integer|fit-nearest|fit-linear>\n\
                                      Scaling preset override\n\
        --fullscreen                  Start in borderless fullscreen\n\
+       --window-size <WxH>           Start windowed with fixed client size (64..=8192)\n\
+       --exit-reason-file <path>     Write structured exit-reason JSON on termination\n\
+       --no-error-dialog             Suppress native startup error dialogs\n\
        --idle-throttle               Force idle throttling on\n\
        --no-idle-throttle            Force idle throttling off\n\
        --no-audio                    Disable audio backend\n\
@@ -342,8 +359,8 @@ where
 /// non-UTF-8 path values.
 ///
 /// Path options (`--data-root`, `--save-dir`, `--config-dir`, `--capture`,
-/// `--bench-json`) preserve arbitrary OS paths losslessly in both `--flag <path>` and
-/// `--flag=<path>` forms.
+/// `--bench-json`, `--exit-reason-file`, `--bench-state-file`) preserve arbitrary OS
+/// paths losslessly in both `--flag <path>` and `--flag=<path>` forms.
 pub fn parse_args_os<I>(args: I) -> Result<LaunchOptions, String>
 where
     I: IntoIterator<Item = OsString>,
@@ -457,6 +474,20 @@ where
                 reject_inline("--fullscreen")?;
                 opts.fullscreen = true;
             }
+            "--window-size" => {
+                let raw = take_str_value("--window-size")?;
+                opts.window_size = Some(parse_window_size(&raw)?);
+            }
+            "--exit-reason-file" => {
+                opts.exit_reason_file = Some(PathBuf::from(take_os_value("--exit-reason-file")?));
+            }
+            "--no-error-dialog" => {
+                reject_inline("--no-error-dialog")?;
+                opts.no_error_dialog = true;
+            }
+            "--bench-state-file" => {
+                opts.bench_state_file = Some(PathBuf::from(take_os_value("--bench-state-file")?));
+            }
             "--idle-throttle" => {
                 reject_inline("--idle-throttle")?;
                 opts.idle_throttle = Some(true);
@@ -492,6 +523,70 @@ where
     }
 
     Ok(opts)
+}
+
+/// Extracts the last valid non-empty `--exit-reason-file` path from raw OS arguments,
+/// tolerating unknown or malformed sibling flags so CLI parse failures can still
+/// write an exit-reason record.
+#[must_use]
+pub fn extract_exit_reason_file_from_raw_args(args: &[OsString]) -> Option<PathBuf> {
+    let mut found = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if let Some((flag, val)) = split_long_flag_os(arg) {
+            if flag == "--exit-reason-file" && !val.is_empty() {
+                found = Some(PathBuf::from(val));
+            }
+            idx += 1;
+            continue;
+        }
+        if arg == OsStr::new("--exit-reason-file") {
+            idx += 1;
+            if let Some(next) = args.get(idx) {
+                if !next.is_empty() {
+                    found = Some(PathBuf::from(next));
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        idx += 1;
+    }
+    found
+}
+
+fn parse_window_size(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split(['x', 'X']);
+    let (Some(w_raw), Some(h_raw), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "invalid --window-size value '{raw}' (expected WxH, e.g. 1024x576)"
+        ));
+    };
+    if w_raw.is_empty()
+        || h_raw.is_empty()
+        || !w_raw.bytes().all(|b| b.is_ascii_digit())
+        || !h_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "invalid --window-size value '{raw}' (expected WxH with unsigned integer dimensions)"
+        ));
+    }
+    let width = w_raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --window-size value '{raw}' (width out of range)"))?;
+    let height = h_raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --window-size value '{raw}' (height out of range)"))?;
+    if !(WINDOW_SIZE_MIN..=WINDOW_SIZE_MAX).contains(&width)
+        || !(WINDOW_SIZE_MIN..=WINDOW_SIZE_MAX).contains(&height)
+    {
+        return Err(format!(
+            "invalid --window-size value '{raw}' (width and height must be within {WINDOW_SIZE_MIN}..={WINDOW_SIZE_MAX})"
+        ));
+    }
+    Ok((width, height))
 }
 
 /// Splits `--flag=<os_value>` without requiring `<os_value>` to be valid UTF-8.
@@ -782,5 +877,187 @@ mod tests {
 
         // Non-UTF-8 unknown flag returns an Err rather than panicking.
         assert!(parse_args_os([raw_path]).is_err());
+    }
+
+    #[test]
+    fn parses_valid_window_size_forms_and_bounds() {
+        let sep = parse_args(s(&["--window-size", "1024x576"])).expect("separate WxH");
+        assert_eq!(sep.window_size, Some((1024, 576)));
+
+        let inline = parse_args(s(&["--window-size=1024x576"])).expect("inline WxH");
+        assert_eq!(inline.window_size, Some((1024, 576)));
+
+        let upper_min = parse_args(s(&["--window-size", "64X64"])).expect("uppercase X min bound");
+        assert_eq!(upper_min.window_size, Some((64, 64)));
+
+        let max_bound =
+            parse_args(s(&["--window-size=8192x8192"])).expect("inline max bound 8192x8192");
+        assert_eq!(max_bound.window_size, Some((8192, 8192)));
+
+        assert!(usage().contains("--window-size"));
+    }
+
+    #[test]
+    fn rejects_invalid_or_out_of_range_window_size() {
+        for bad in [
+            "63x576",
+            "1024x63",
+            "8193x576",
+            "1024x8193",
+            "0x0",
+            "1024",
+            "1024x",
+            "x576",
+            "1024x576x2",
+            "abcxdef",
+            "",
+        ] {
+            assert!(
+                parse_args(s(&["--window-size", bad])).is_err(),
+                "separate --window-size {bad:?} should fail"
+            );
+            assert!(
+                parse_args(s(&[&format!("--window-size={bad}")])).is_err(),
+                "inline --window-size={bad:?} should fail"
+            );
+        }
+        assert!(parse_args(s(&["--window-size"])).is_err());
+    }
+
+    #[test]
+    fn parses_observability_flags_and_preserves_non_utf8_paths() {
+        let separate = parse_args(s(&[
+            "--exit-reason-file",
+            "work/out/exit.json",
+            "--no-error-dialog",
+            "--bench-state-file",
+            "work/out/state.json",
+        ]))
+        .expect("parse separate observability flags");
+        assert_eq!(
+            separate.exit_reason_file,
+            Some(PathBuf::from("work/out/exit.json"))
+        );
+        assert!(separate.no_error_dialog);
+        assert_eq!(
+            separate.bench_state_file,
+            Some(PathBuf::from("work/out/state.json"))
+        );
+
+        let inline = parse_args(s(&[
+            "--exit-reason-file=work/out/exit_eq.json",
+            "--bench-state-file=work/out/state_eq.json",
+        ]))
+        .expect("parse inline observability flags");
+        assert_eq!(
+            inline.exit_reason_file,
+            Some(PathBuf::from("work/out/exit_eq.json"))
+        );
+        assert_eq!(
+            inline.bench_state_file,
+            Some(PathBuf::from("work/out/state_eq.json"))
+        );
+
+        assert!(parse_args(s(&["--no-error-dialog=true"])).is_err());
+        assert!(parse_args(s(&["--exit-reason-file"])).is_err());
+        assert!(parse_args(s(&["--exit-reason-file="])).is_err());
+        assert!(parse_args(s(&["--bench-state-file"])).is_err());
+        assert!(parse_args(s(&["--bench-state-file="])).is_err());
+
+        assert!(usage().contains("--exit-reason-file"));
+        assert!(usage().contains("--no-error-dialog"));
+        assert!(usage().contains("--bench-state-file"));
+
+        #[cfg(windows)]
+        let raw_path = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'e' as u16])
+        };
+        #[cfg(unix)]
+        let raw_path = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(b"/tmp/obs_\xff_file.json").to_os_string()
+        };
+        #[cfg(not(any(windows, unix)))]
+        let raw_path = OsString::from("obs_fallback.json");
+
+        let opts_sep = parse_args_os([
+            OsString::from("--exit-reason-file"),
+            raw_path.clone(),
+            OsString::from("--bench-state-file"),
+            raw_path.clone(),
+        ])
+        .expect("separate non-UTF-8 observability paths should parse");
+        assert_eq!(opts_sep.exit_reason_file, Some(PathBuf::from(&raw_path)));
+        assert_eq!(opts_sep.bench_state_file, Some(PathBuf::from(&raw_path)));
+
+        let mut exit_eq = OsString::from("--exit-reason-file=");
+        exit_eq.push(&raw_path);
+        let mut state_eq = OsString::from("--bench-state-file=");
+        state_eq.push(&raw_path);
+        let opts_eq = parse_args_os([exit_eq, state_eq])
+            .expect("inline non-UTF-8 observability paths should parse");
+        assert_eq!(opts_eq.exit_reason_file, Some(PathBuf::from(&raw_path)));
+        assert_eq!(opts_eq.bench_state_file, Some(PathBuf::from(&raw_path)));
+    }
+
+    #[test]
+    fn extract_exit_reason_file_from_raw_args_tolerates_invalid_siblings() {
+        let raw: Vec<OsString> = [
+            "--unknown-flag",
+            "--window-size=bad",
+            "--exit-reason-file",
+            "work/out/first.json",
+            "--frames",
+            "not-a-number",
+            "--exit-reason-file=work/out/second.json",
+            "--exit-reason-file=",
+            "--exit-reason-file",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            extract_exit_reason_file_from_raw_args(&raw),
+            Some(PathBuf::from("work/out/second.json"))
+        );
+
+        let none_args: Vec<OsString> = ["--unknown", "--exit-reason-file=", "--exit-reason-file"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(extract_exit_reason_file_from_raw_args(&none_args), None);
+
+        #[cfg(windows)]
+        let raw_path = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[b'E' as u16, b':' as u16, b'\\' as u16, 0xD800, b'r' as u16])
+        };
+        #[cfg(unix)]
+        let raw_path = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(b"/tmp/raw_\xff_exit.json").to_os_string()
+        };
+        #[cfg(not(any(windows, unix)))]
+        let raw_path = OsString::from("raw_fallback.json");
+
+        let mut inline_non_utf8 = OsString::from("--exit-reason-file=");
+        inline_non_utf8.push(&raw_path);
+        assert_eq!(
+            extract_exit_reason_file_from_raw_args(&[
+                raw_path.clone(),
+                OsString::from("--bogus=1"),
+                inline_non_utf8,
+            ]),
+            Some(PathBuf::from(&raw_path))
+        );
+        assert_eq!(
+            extract_exit_reason_file_from_raw_args(&[
+                OsString::from("--bogus"),
+                OsString::from("--exit-reason-file"),
+                raw_path.clone(),
+            ]),
+            Some(PathBuf::from(&raw_path))
+        );
     }
 }

@@ -342,6 +342,8 @@ pub struct CliConfigOverrides {
     pub fps_tier: Option<FpsTier>,
     /// One-shot `--fullscreen` override.
     pub fullscreen: bool,
+    /// One-shot `--window-size` override (takes precedence over fullscreen).
+    pub window_size: Option<(u32, u32)>,
 }
 
 impl CliConfigOverrides {
@@ -353,6 +355,7 @@ impl CliConfigOverrides {
             eye_care: opts.eye_care,
             fps_tier: opts.fps_tier,
             fullscreen: opts.fullscreen,
+            window_size: opts.window_size,
         }
     }
 
@@ -371,6 +374,9 @@ impl CliConfigOverrides {
         }
         if self.fullscreen {
             effective.fullscreen = true;
+        }
+        if self.window_size.is_some() {
+            effective.fullscreen = false;
         }
         effective
     }
@@ -395,6 +401,10 @@ impl CliConfigOverrides {
             out.fps_tier = persisted.fps_tier;
         }
         if self.fullscreen {
+            out.fullscreen = persisted.fullscreen;
+        }
+        if self.window_size.is_some() {
+            out.window_rect = persisted.window_rect;
             out.fullscreen = persisted.fullscreen;
         }
         out
@@ -904,5 +914,46 @@ window_position=\"vector2i(-50, 40)\"
             .join("妹！生活 ～单色～")
             .join("frontend.cfg");
         assert_eq!(legacy_godot_config_in_appdata(&base), expected);
+    }
+
+    #[test]
+    fn window_size_override_forces_windowed_and_preserves_persisted_geometry_on_save() {
+        let saved_rect = WindowRect {
+            x: 120,
+            y: 80,
+            width: 1920,
+            height: 1080,
+        };
+        let persisted = FrontendConfig {
+            fullscreen: true,
+            window_rect: Some(saved_rect),
+            show_fps_title: false,
+            ..FrontendConfig::default()
+        };
+        let opts = LaunchOptions {
+            fullscreen: true,
+            window_size: Some((1024, 576)),
+            ..LaunchOptions::default()
+        };
+
+        let overrides = CliConfigOverrides::from_launch_options(&opts);
+        assert_eq!(overrides.window_size, Some((1024, 576)));
+
+        let mut runtime = overrides.apply(&persisted);
+        assert!(!runtime.fullscreen);
+
+        // Runtime resize/move and unrelated toggle during the CLI-overridden session.
+        runtime.window_rect = Some(WindowRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 576,
+        });
+        runtime.show_fps_title = true;
+
+        let to_save = overrides.merge_for_save(&persisted, &runtime);
+        assert!(to_save.fullscreen);
+        assert_eq!(to_save.window_rect, Some(saved_rect));
+        assert!(to_save.show_fps_title);
     }
 }

@@ -23,6 +23,7 @@ use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
     TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
+use crate::lifecycle::ExitReason;
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
@@ -149,20 +150,71 @@ const fn should_pause_audio(
     }
 }
 
-/// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
-pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
-    let session = ShellSession::open(&opts, false)?;
-    let event_loop =
-        EventLoop::new().map_err(|err| format!("cannot create winit event loop: {err}"))?;
+/// Deduplicates consecutive identical `WindowEvent::Resized` dimensions before
+/// recording them to `flight_recorder.log`.
+#[must_use]
+fn should_record_resize(last: &mut Option<(u32, u32)>, width: u32, height: u32) -> bool {
+    let next = (width, height);
+    if *last == Some(next) {
+        return false;
+    }
+    *last = Some(next);
+    true
+}
+
+/// Structured desktop event-loop failure carrying its [`ExitReason`] classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppExitError {
+    /// Machine-readable exit reason for `--exit-reason-file`.
+    pub reason: crate::lifecycle::ExitReason,
+    /// Human-readable error description for stderr and optional GUI dialog.
+    pub message: String,
+}
+
+impl AppExitError {
+    #[must_use]
+    pub fn new(reason: crate::lifecycle::ExitReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+/// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses,
+/// returning a structured [`AppExitError`] classification on failure.
+pub fn run_windowed_detailed(opts: LaunchOptions) -> Result<(), AppExitError> {
+    let mut session = ShellSession::open(&opts, false)
+        .map_err(|err| AppExitError::new(ExitReason::SessionOpenError, err))?;
+    let event_loop = match EventLoop::new() {
+        Ok(el) => el,
+        Err(err) => {
+            session.shutdown_clean_with_reason("event_loop_error");
+            return Err(AppExitError::new(
+                ExitReason::EventLoopError,
+                format!("cannot create winit event loop: {err}"),
+            ));
+        }
+    };
     let mut app = DesktopApp::new(session);
-    event_loop
-        .run_app(&mut app)
-        .map_err(|err| format!("event loop failed: {err}"))?;
-    app.session.shutdown_clean();
-    if let Some(err) = app.startup_error {
+    if let Err(err) = event_loop.run_app(&mut app) {
+        app.session.shutdown_clean_with_reason("event_loop_error");
+        return Err(AppExitError::new(
+            ExitReason::EventLoopError,
+            format!("event loop failed: {err}"),
+        ));
+    }
+    if let Some(err) = app.exit_error {
+        app.session.shutdown_clean_with_reason(err.reason.as_str());
         return Err(err);
     }
+    app.session.shutdown_clean_with_reason("clean_exit");
     Ok(())
+}
+
+/// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
+pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
+    run_windowed_detailed(opts).map_err(|err| err.message)
 }
 
 /// Runs the interactive `winit` event loop driven by Android `GameActivity`.
@@ -197,20 +249,28 @@ pub fn run_android_with_media_and_audio(
 ) -> Result<(), String> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    let session =
+    let mut session =
         ShellSession::open_with_media_and_audio_pack(&opts, false, media_pack, audio_pack_source)?;
-    let event_loop = EventLoop::builder()
+    let event_loop = match EventLoop::builder()
         .with_android_app(android_app.clone())
         .build()
-        .map_err(|err| format!("cannot create android winit event loop: {err}"))?;
+    {
+        Ok(el) => el,
+        Err(err) => {
+            session.shutdown_clean_with_reason("event_loop_error");
+            return Err(format!("cannot create android winit event loop: {err}"));
+        }
+    };
     let mut app = DesktopApp::new(session).with_android_app(android_app);
-    event_loop
-        .run_app(&mut app)
-        .map_err(|err| format!("android event loop failed: {err}"))?;
-    app.session.shutdown_clean();
-    if let Some(err) = app.startup_error {
-        return Err(err);
+    if let Err(err) = event_loop.run_app(&mut app) {
+        app.session.shutdown_clean_with_reason("event_loop_error");
+        return Err(format!("android event loop failed: {err}"));
     }
+    if let Some(err) = app.exit_error {
+        app.session.shutdown_clean_with_reason(err.reason.as_str());
+        return Err(err.message);
+    }
+    app.session.shutdown_clean_with_reason("clean_exit");
     Ok(())
 }
 
@@ -241,14 +301,18 @@ pub fn run_android_with_staging(
         window_focused: false,
         surface_attached: false,
     }));
-    event_loop
-        .run_app(&mut host)
-        .map_err(|err| format!("android staging event loop failed: {err}"))?;
-    if let AndroidHost::Running(mut app) = host {
-        app.session.shutdown_clean();
-        if let Some(err) = app.startup_error {
-            return Err(err);
+    if let Err(err) = event_loop.run_app(&mut host) {
+        if let AndroidHost::Running(mut app) = host {
+            app.session.shutdown_clean_with_reason("event_loop_error");
         }
+        return Err(format!("android staging event loop failed: {err}"));
+    }
+    if let AndroidHost::Running(mut app) = host {
+        if let Some(err) = app.exit_error {
+            app.session.shutdown_clean_with_reason(err.reason.as_str());
+            return Err(err.message);
+        }
+        app.session.shutdown_clean_with_reason("clean_exit");
     }
     Ok(())
 }
@@ -474,7 +538,9 @@ struct DesktopApp {
     surface_attached: bool,
     app_suspended: bool,
     modifiers: ModifiersState,
-    startup_error: Option<String>,
+    exit_error: Option<AppExitError>,
+    first_frame_recorded: bool,
+    last_recorded_resize: Option<(u32, u32)>,
     device_lost_rebuild_failures: u32,
     device_lost_next_retry: Option<Instant>,
     last_cursor: [i32; 2],
@@ -510,7 +576,9 @@ impl DesktopApp {
             surface_attached: false,
             app_suspended: false,
             modifiers: ModifiersState::empty(),
-            startup_error: None,
+            exit_error: None,
+            first_frame_recorded: false,
+            last_recorded_resize: None,
             device_lost_rebuild_failures: 0,
             device_lost_next_retry: None,
             last_cursor: [-1, -1],
@@ -554,6 +622,14 @@ impl DesktopApp {
         app.next_frame = Instant::now() + LOGIC_FRAME_TIME;
         app.next_wake = app.next_frame;
         app
+    }
+
+    fn record_first_frame_if_needed(&mut self) {
+        if !self.first_frame_recorded {
+            self.first_frame_recorded = true;
+            crate::lifecycle::set_stage("first_frame_done");
+            self.session.flight.record("first_frame_done");
+        }
     }
 
     fn owner_hwnd(&self) -> Option<isize> {
@@ -684,9 +760,17 @@ impl DesktopApp {
                     self.device_lost_rebuild_failures
                 );
                 if self.device_lost_rebuild_failures >= MAX_DEVICE_LOST_REBUILD_FAILURES {
+                    self.exit_error = Some(AppExitError::new(
+                        ExitReason::DeviceLostExhausted,
+                        format!(
+                            "renderer rebuild after DeviceLost failed {} times: {err}",
+                            self.device_lost_rebuild_failures
+                        ),
+                    ));
                     self.record_current_window_rect();
                     let _ = self.session.write_bench_json_if_requested();
-                    self.session.shutdown_clean();
+                    self.session
+                        .shutdown_clean_with_reason("device_lost_exhausted");
                     event_loop.exit();
                 } else {
                     self.device_lost_next_retry = Some(now + DEVICE_LOST_RETRY_BACKOFF);
@@ -734,6 +818,9 @@ impl DesktopApp {
     }
 
     fn record_current_window_rect(&mut self) {
+        if self.session.opts.window_size.is_some() {
+            return;
+        }
         let Some(window) = self.window.as_ref() else {
             return;
         };
@@ -1222,7 +1309,9 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        if self.session.config.fullscreen {
+        if let Some((w, h)) = self.session.opts.window_size {
+            attributes = attributes.with_inner_size(PhysicalSize::new(w, h));
+        } else if self.session.config.fullscreen {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
         } else if self.session.config.remember_window {
             let restored = self
@@ -1264,11 +1353,20 @@ impl ApplicationHandler for DesktopApp {
             Err(err) => {
                 let msg = format!("could not create window: {err}");
                 eprintln!("[wolf-shell] {msg}");
-                self.startup_error = Some(msg);
+                self.exit_error = Some(AppExitError::new(ExitReason::WindowCreateError, msg));
                 event_loop.exit();
                 return;
             }
         };
+
+        let win_size = window.inner_size();
+        let win_scale = window.scale_factor();
+        self.last_recorded_resize = Some((win_size.width, win_size.height));
+        crate::lifecycle::set_stage("window_created");
+        self.session.flight.record(&format!(
+            "window_created {}x{} scale={:.2}",
+            win_size.width, win_size.height, win_scale
+        ));
 
         let reattached = if let Some(renderer) = self.renderer.as_mut() {
             if renderer.is_device_lost() {
@@ -1294,23 +1392,30 @@ impl ApplicationHandler for DesktopApp {
         self.sync_audio_lifecycle();
 
         if !reattached {
+            crate::lifecycle::set_stage("renderer_init_begin");
+            self.session.flight.record("renderer_init_begin");
             let mut renderer = match Renderer::new(Arc::clone(&window)) {
                 Ok(r) => r,
                 Err(err) => {
                     let msg = format!("renderer init failed: {err}");
                     eprintln!("[wolf-shell] {msg}");
-                    self.startup_error = Some(msg);
+                    self.exit_error = Some(AppExitError::new(ExitReason::RendererInitError, msg));
                     event_loop.exit();
                     return;
                 }
             };
+            let backend_name = renderer.adapter_info().backend.to_str();
+            crate::lifecycle::set_stage("renderer_init_done");
+            self.session
+                .flight
+                .record(&format!("renderer_init_done backend={backend_name}"));
             self.session.install_renderer_font(&mut renderer);
             self.session.render_bridge.on_renderer_rebuilt();
             if self.session.opts.frames == Some(0) {
                 self.renderer = Some(renderer);
                 self.record_current_window_rect();
                 let _ = self.session.write_bench_json_if_requested();
-                self.session.shutdown_clean();
+                self.session.shutdown_clean_with_reason("frames_limit");
                 event_loop.exit();
                 return;
             }
@@ -1320,6 +1425,7 @@ impl ApplicationHandler for DesktopApp {
                 .step_and_render(&mut renderer, false, viewport, None);
             self.frames_since_render = 0;
             self.renderer = Some(renderer);
+            self.record_first_frame_if_needed();
             if summary.quit_requested
                 || self
                     .session
@@ -1329,7 +1435,12 @@ impl ApplicationHandler for DesktopApp {
             {
                 self.record_current_window_rect();
                 let _ = self.session.write_bench_json_if_requested();
-                self.session.shutdown_clean();
+                self.session
+                    .shutdown_clean_with_reason(if summary.quit_requested {
+                        "quit_requested"
+                    } else {
+                        "frames_limit"
+                    });
                 event_loop.exit();
                 return;
             }
@@ -1382,7 +1493,7 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::CloseRequested => {
                 self.record_current_window_rect();
                 let _ = self.session.write_bench_json_if_requested();
-                self.session.shutdown_clean();
+                self.session.shutdown_clean_with_reason("close_requested");
                 event_loop.exit();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1395,6 +1506,11 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size);
+                }
+                if should_record_resize(&mut self.last_recorded_resize, size.width, size.height) {
+                    self.session
+                        .flight
+                        .record(&format!("resize {}x{}", size.width, size.height));
                 }
                 self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
@@ -1915,6 +2031,7 @@ impl ApplicationHandler for DesktopApp {
                                 self.frames_since_render = 0;
                                 self.fps_frames += 1;
                             }
+                            self.record_first_frame_if_needed();
                             summary
                         } else {
                             self.session.step_logic_only(had_input)
@@ -1937,7 +2054,12 @@ impl ApplicationHandler for DesktopApp {
                 {
                     self.record_current_window_rect();
                     let _ = self.session.write_bench_json_if_requested();
-                    self.session.shutdown_clean();
+                    self.session
+                        .shutdown_clean_with_reason(if summary.quit_requested {
+                            "quit_requested"
+                        } else {
+                            "frames_limit"
+                        });
                     event_loop.exit();
                     return;
                 }
@@ -2135,5 +2257,37 @@ mod tests {
         assert!(should_pause_audio(true, true, true, false, true));
         // Android: detached surface pauses audio.
         assert!(should_pause_audio(true, true, false, false, false));
+    }
+
+    #[test]
+    fn app_exit_error_preserves_reason_and_message() {
+        let err = AppExitError::new(ExitReason::RendererInitError, "no compatible adapter");
+        assert_eq!(err.reason, ExitReason::RendererInitError);
+        assert_eq!(err.message, "no compatible adapter");
+        assert_eq!(err.reason.as_str(), "renderer_init_error");
+
+        let lost = AppExitError::new(
+            ExitReason::DeviceLostExhausted,
+            String::from("rebuild failed 5 times"),
+        );
+        assert_eq!(lost.reason, ExitReason::DeviceLostExhausted);
+        assert_eq!(lost.message, "rebuild failed 5 times");
+    }
+
+    #[test]
+    fn should_record_resize_deduplicates_identical_dimensions() {
+        let mut last = None;
+        // First resize is always recorded.
+        assert!(should_record_resize(&mut last, 1024, 576));
+        assert_eq!(last, Some((1024, 576)));
+        // Consecutive identical size is suppressed.
+        assert!(!should_record_resize(&mut last, 1024, 576));
+        // Changed width or height records again.
+        assert!(should_record_resize(&mut last, 1280, 720));
+        assert_eq!(last, Some((1280, 720)));
+        assert!(!should_record_resize(&mut last, 1280, 720));
+        // Returning to a previous size after a change records again.
+        assert!(should_record_resize(&mut last, 1024, 576));
+        assert_eq!(last, Some((1024, 576)));
     }
 }

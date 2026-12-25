@@ -26,6 +26,7 @@ pub mod flight_recorder;
 pub mod font_loader;
 pub mod gamepad;
 pub mod input;
+pub mod lifecycle;
 pub mod localclock;
 pub mod perf_stats;
 pub mod platform_dialog;

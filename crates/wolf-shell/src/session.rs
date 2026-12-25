@@ -345,6 +345,8 @@ pub struct ShellSession {
     perf_collector: PerfCollector,
     last_sprites: usize,
     last_texts: usize,
+    opened_at: Instant,
+    last_bench_state_key: Option<(&'static str, bool, u64)>,
 }
 
 impl ShellSession {
@@ -428,6 +430,8 @@ impl ShellSession {
                 config_dir.display()
             )
         })?;
+        crate::lifecycle::register_flight_log_path(flight.flight_log_path());
+        crate::lifecycle::set_stage("open");
         flight.record(&format!(
             "open entry={} headless={} touch={}",
             opts.entry.as_str(),
@@ -443,6 +447,8 @@ impl ShellSession {
             media_pack.clone(),
         )
         .map_err(|err| format!("cannot load game data from {}: {err}", data_root.display()))?;
+        crate::lifecycle::set_stage("game_data_loaded");
+        flight.record("game_data_loaded");
 
         if let Some(mb) = opts.asset_cache_mb {
             game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
@@ -481,10 +487,14 @@ impl ShellSession {
             installed_font_paths.push(path);
         }
         apply_session_font_metrics(&mut game, font_source.as_ref(), &[]);
+        crate::lifecycle::set_stage("font_loaded");
+        flight.record(&format!("font_loaded primary={}", font_source.is_some()));
 
         let audio_enabled = !headless && !opts.no_audio;
         let audio_bridge =
             AudioBridge::new_with_pack_source(audio_enabled, &data_root, &[], audio_pack_source);
+        crate::lifecycle::set_stage("audio_init_done");
+        flight.record(&format!("audio_init_done enabled={audio_enabled}"));
         let render_bridge = RenderBridge::new();
 
         match opts.entry {
@@ -501,6 +511,8 @@ impl ShellSession {
                     .map_err(|err| format!("start_title failed: {err}"))?;
             }
         }
+        crate::lifecycle::set_stage("boot_done");
+        flight.record(&format!("boot_done entry={}", opts.entry.as_str()));
 
         let mut overlay =
             OverlayState::from_config_for_mode(&config, idle_throttle_effective, opts.touch_mode);
@@ -521,7 +533,7 @@ impl ShellSession {
         let bench_mode = headless || opts.bench_json.is_some();
         let perf_collector = PerfCollector::with_mode(startup_us, expected_frames, bench_mode);
 
-        Ok(Self {
+        let mut session = Self {
             opts: opts.clone(),
             data_root,
             save_dir,
@@ -562,7 +574,11 @@ impl ShellSession {
             perf_collector,
             last_sprites: 0,
             last_texts: 0,
-        })
+            opened_at: open_started,
+            last_bench_state_key: None,
+        };
+        session.maybe_write_bench_state();
+        Ok(session)
     }
 
     /// Installs the zero-copy primary font source, any lazily loaded fallback font
@@ -1513,6 +1529,8 @@ impl ShellSession {
             }
         }
 
+        self.maybe_write_bench_state();
+
         let active_input = had_input
             || replayed_overwrite
             || ff_any_source_active
@@ -1522,6 +1540,26 @@ impl ShellSession {
             || !snap.raw_keys.is_empty()
             || snap.hold_skip_active;
         (frame_us, active_input)
+    }
+
+    fn maybe_write_bench_state(&mut self) {
+        let Some(path) = self.opts.bench_state_file.as_ref() else {
+            return;
+        };
+        let on_title = self.game.on_title_screen();
+        let save_grid_open = self.game.save_grid_open();
+        let title_menu_ready = self.game.is_on_root_title_menu() || self.game.choices_active();
+        let scene_epoch = self.game.scene_epoch();
+        let phase = classify_bench_phase(on_title, title_menu_ready, save_grid_open);
+        let key = (phase, on_title, scene_epoch);
+        if self.last_bench_state_key == Some(key) {
+            return;
+        }
+        self.last_bench_state_key = Some(key);
+        let elapsed_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let json =
+            format_bench_state_json(phase, self.frame_index, on_title, elapsed_ms, scene_epoch);
+        let _ = crate::config::write_text_atomic(path, &json);
     }
 
     fn update_idle_tracking(&mut self, active_input: bool, ripple_active: bool) -> bool {
@@ -1974,8 +2012,8 @@ impl ShellSession {
     }
 
     /// Persists settings, cleans temporary/background-resume files, and records a clean
-    /// shutdown marker in `flight_recorder.log`. Idempotent across multiple calls.
-    pub fn shutdown_clean(&mut self) {
+    /// shutdown marker in `flight_recorder.log` with an explicit reason tag. Idempotent.
+    pub fn shutdown_clean_with_reason(&mut self, reason: &str) {
         if self.shutdown_done {
             return;
         }
@@ -1990,7 +2028,14 @@ impl ShellSession {
         }
         let _ = sweep_saf_staging_files(&self.config_dir);
         self.persist_dirty_settings();
+        self.flight.record(&format!("shutdown reason={reason}"));
         self.flight.mark_clean_exit();
+    }
+
+    /// Persists settings, cleans temporary/background-resume files, and records a clean
+    /// shutdown marker in `flight_recorder.log`. Idempotent across multiple calls.
+    pub fn shutdown_clean(&mut self) {
+        self.shutdown_clean_with_reason("clean_exit");
     }
 
     /// Saves `frontend.cfg` atomically when running interactively or when `--config-dir`
@@ -2063,47 +2108,92 @@ impl ShellSession {
     }
 
     /// Runs a self-contained offscreen bench/capture session for `opts.frames.unwrap_or(120)`
-    /// frames, writes `opts.capture` as a `1024x576` RGBA PNG if configured, writes
-    /// `opts.bench_json` if configured, and shuts down cleanly.
-    pub fn run_headless(opts: &LaunchOptions) -> Result<HeadlessReport, String> {
-        let mut session = Self::open(opts, true)?;
-        let mut renderer = Renderer::new_offscreen()
-            .map_err(|err| format!("offscreen renderer init failed: {err}"))?;
+    /// frames, returning structured [`crate::lifecycle::ExitReason`] classification on failure.
+    pub fn run_headless_detailed(
+        opts: &LaunchOptions,
+    ) -> Result<HeadlessReport, (crate::lifecycle::ExitReason, String)> {
+        let mut session = Self::open(opts, true)
+            .map_err(|err| (crate::lifecycle::ExitReason::SessionOpenError, err))?;
+
+        crate::lifecycle::set_stage("renderer_init_begin");
+        session.flight.record("renderer_init_begin");
+        let mut renderer = match Renderer::new_offscreen() {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                session.shutdown_clean_with_reason("renderer_init_error");
+                return Err((
+                    crate::lifecycle::ExitReason::RendererInitError,
+                    format!("offscreen renderer init failed: {err}"),
+                ));
+            }
+        };
+        crate::lifecycle::set_stage("renderer_init_done");
+        session.flight.record(&format!(
+            "renderer_init_done backend={}",
+            renderer.adapter_info().backend.to_str()
+        ));
         session.install_renderer_font(&mut renderer);
 
         let target_frames = opts.frames.unwrap_or(120);
         let viewport = ViewportTransform::identity();
+        let mut first_frame_logged = false;
+        let mut quit_requested = false;
 
         for _ in 0..target_frames {
             let summary = session.step_and_render(&mut renderer, false, viewport, None);
+            if !first_frame_logged {
+                first_frame_logged = true;
+                crate::lifecycle::set_stage("first_frame_done");
+                session.flight.record("first_frame_done");
+            }
             if summary.quit_requested {
+                quit_requested = true;
                 break;
             }
         }
 
         let captured_path = if let Some(path) = opts.capture.clone() {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "cannot create capture parent directory {}: {err}",
-                        parent.display()
-                    )
-                })?;
+            let capture_res: Result<PathBuf, String> = (|| {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        format!(
+                            "cannot create capture parent directory {}: {err}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                let rgba = renderer
+                    .capture_rgba_filtered()
+                    .map_err(|err| format!("framebuffer readback failed: {err}"))?;
+                image::save_buffer(&path, &rgba, LOGICAL_W, LOGICAL_H, image::ColorType::Rgba8)
+                    .map_err(|err| format!("cannot save capture PNG {}: {err}", path.display()))?;
+                Ok(path)
+            })();
+            match capture_res {
+                Ok(saved) => Some(saved),
+                Err(err) => {
+                    session.shutdown_clean_with_reason("clean_exit");
+                    return Err((crate::lifecycle::ExitReason::EventLoopError, err));
+                }
             }
-            let rgba = renderer
-                .capture_rgba_filtered()
-                .map_err(|err| format!("framebuffer readback failed: {err}"))?;
-            image::save_buffer(&path, &rgba, LOGICAL_W, LOGICAL_H, image::ColorType::Rgba8)
-                .map_err(|err| format!("cannot save capture PNG {}: {err}", path.display()))?;
-            Some(path)
         } else {
             None
         };
 
         let atlas_pages = renderer.atlas_page_count();
-        let (bench, bench_json_path) = session.finish_bench_report_and_write()?;
+        let (bench, bench_json_path) = match session.finish_bench_report_and_write() {
+            Ok(res) => res,
+            Err(err) => {
+                session.shutdown_clean_with_reason("clean_exit");
+                return Err((crate::lifecycle::ExitReason::EventLoopError, err));
+            }
+        };
 
-        session.shutdown_clean();
+        session.shutdown_clean_with_reason(if quit_requested {
+            "quit_requested"
+        } else {
+            "clean_exit"
+        });
 
         Ok(HeadlessReport {
             frames_run: bench.frames_run,
@@ -2122,6 +2212,13 @@ impl ShellSession {
             captured_path,
             bench_json_path,
         })
+    }
+
+    /// Runs a self-contained offscreen bench/capture session for `opts.frames.unwrap_or(120)`
+    /// frames, writes `opts.capture` as a `1024x576` RGBA PNG if configured, writes
+    /// `opts.bench_json` if configured, and shuts down cleanly.
+    pub fn run_headless(opts: &LaunchOptions) -> Result<HeadlessReport, String> {
+        Self::run_headless_detailed(opts).map_err(|(_, err)| err)
     }
 }
 
@@ -2492,6 +2589,36 @@ fn install_fallback_font_path_into(
 /// prior to opening [`ModalKind::ConfirmSaveImport`].
 fn inspect_zip_for_import(path: &Path) -> Result<usize, String> {
     save_transfer::inspect_save_zip(path)
+}
+
+/// Classifies the current high-level diagnostic phase for `--bench-state-file`.
+fn classify_bench_phase(
+    on_title: bool,
+    title_menu_ready: bool,
+    save_grid_open: bool,
+) -> &'static str {
+    if !on_title {
+        "gameplay"
+    } else if save_grid_open {
+        "save_grid"
+    } else if title_menu_ready {
+        "title"
+    } else {
+        "boot"
+    }
+}
+
+/// Formats a minimal single-line JSON diagnostic snapshot for `--bench-state-file`.
+fn format_bench_state_json(
+    phase: &str,
+    frame_index: u64,
+    on_title: bool,
+    elapsed_ms: u64,
+    scene_epoch: u64,
+) -> String {
+    format!(
+        "{{\"phase\": \"{phase}\", \"frame_index\": {frame_index}, \"on_title\": {on_title}, \"elapsed_ms\": {elapsed_ms}, \"scene_epoch\": {scene_epoch}}}\n"
+    )
 }
 
 /// Validates a single `.sav` file in memory prior to opening [`ModalKind::SelectSavImportTarget`].
@@ -3806,5 +3933,87 @@ mod tests {
 
         let _ = fs::remove_dir_all(&desktop_root);
         let _ = fs::remove_dir_all(&touch_root);
+    }
+
+    #[test]
+    fn classify_bench_phase_transitions_boot_title_save_grid_gameplay() {
+        // Boot splash before root title menu or choices become active.
+        assert_eq!(classify_bench_phase(true, false, false), "boot");
+        // Root title menu or choices active.
+        assert_eq!(classify_bench_phase(true, true, false), "title");
+        // Save/load grid open from title takes precedence over title_menu_ready.
+        assert_eq!(classify_bench_phase(true, true, true), "save_grid");
+        assert_eq!(classify_bench_phase(true, false, true), "save_grid");
+        // Once out of title screen, gameplay takes precedence over all title flags.
+        assert_eq!(classify_bench_phase(false, false, false), "gameplay");
+        assert_eq!(classify_bench_phase(false, true, false), "gameplay");
+        assert_eq!(classify_bench_phase(false, true, true), "gameplay");
+    }
+
+    #[test]
+    fn format_bench_state_json_produces_valid_single_line_json() {
+        let json = format_bench_state_json("title", 42, true, 1850, 1);
+        assert_eq!(
+            json,
+            "{\"phase\": \"title\", \"frame_index\": 42, \"on_title\": true, \"elapsed_ms\": 1850, \"scene_epoch\": 1}\n"
+        );
+        assert_eq!(json.lines().count(), 1);
+        assert!(json.ends_with('\n'));
+
+        let gameplay = format_bench_state_json("gameplay", 300, false, 9500, 4);
+        assert_eq!(
+            gameplay,
+            "{\"phase\": \"gameplay\", \"frame_index\": 300, \"on_title\": false, \"elapsed_ms\": 9500, \"scene_epoch\": 4}\n"
+        );
+    }
+
+    #[test]
+    fn session_open_writes_startup_flight_markers_and_bench_state_and_shutdown_reason() {
+        let root = create_synthetic_bootable_data_root("flight_and_bench_state");
+        let cfg_dir = root.join("cfg");
+        let state_path = root.join("bench_state.json");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            bench_state_file: Some(state_path.clone()),
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // Initial bench state file is written immediately on session open.
+        let initial_state = fs::read_to_string(&state_path).expect("read initial bench state");
+        assert!(initial_state.contains("\"phase\": \"boot\""));
+        assert!(initial_state.contains("\"frame_index\": 0"));
+        assert!(initial_state.contains("\"on_title\": true"));
+        assert!(initial_state.contains("\"scene_epoch\": 0"));
+
+        // Ticking once with unchanged state does not fail and shutdown writes reason + [clean_exit].
+        let _ = session.step_logic_only(false);
+        session.shutdown_clean_with_reason("quit_requested");
+        // Idempotent second shutdown must not append another entry.
+        session.shutdown_clean();
+
+        let flight_log =
+            fs::read_to_string(cfg_dir.join(crate::flight_recorder::FLIGHT_LOG_FILENAME))
+                .expect("read flight_recorder.log");
+        assert!(flight_log.contains("open entry=boot headless=true touch=false"));
+        assert!(flight_log.contains("game_data_loaded"));
+        assert!(flight_log.contains("font_loaded primary="));
+        assert!(flight_log.contains("audio_init_done enabled=false"));
+        assert!(flight_log.contains("boot_done entry=boot"));
+        assert!(flight_log.contains("shutdown reason=quit_requested"));
+        assert!(flight_log.contains("[clean_exit]"));
+        assert!(
+            flight_log.find("shutdown reason=quit_requested").unwrap()
+                < flight_log.find("[clean_exit]").unwrap(),
+            "shutdown reason must appear before [clean_exit]: {flight_log}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
