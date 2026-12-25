@@ -484,6 +484,12 @@ fn redact_user_paths(input: &str, username: Option<&str>) -> String {
     let mut i = 0usize;
 
     while i < len {
+        if let Some(end) = non_file_url_end(bytes, i) {
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+
         // Case 0: Windows UNC (`\\<server>\<share>`, `//<server>/<share>`,
         // `\\?\UNC\<server>\<share>`) and device-prefixed drive user profiles
         // (`\\?\<drive>:\Users\<user>`, `\\.\<drive>:\Users\<user>`).
@@ -556,6 +562,51 @@ fn redact_user_paths(input: &str, username: Option<&str>) -> String {
     }
 
     out
+}
+
+/// Non-`file:` `scheme://` URLs are copied verbatim so `/Users/<user>` or `/home/<user>`
+/// inside URL paths/query strings are not mistaken for local paths. `file://` URLs keep
+/// flowing through local path cases so `file:///C:/Users/<user>/...` still redacts.
+fn non_file_url_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'.' | b'-') {
+            return None;
+        }
+    }
+
+    let mut scheme_end = start + 1;
+    while scheme_end < bytes.len()
+        && (bytes[scheme_end].is_ascii_alphanumeric()
+            || matches!(bytes[scheme_end], b'+' | b'.' | b'-'))
+    {
+        scheme_end += 1;
+    }
+    if scheme_end + 3 > bytes.len() || &bytes[scheme_end..scheme_end + 3] != b"://" {
+        return None;
+    }
+    if bytes[start..scheme_end].eq_ignore_ascii_case(b"file") {
+        return None;
+    }
+
+    let mut end = scheme_end + 3;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(
+                b,
+                b'"' | b'\'' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b',' | b';'
+            )
+        {
+            break;
+        }
+        end += 1;
+    }
+    Some(end)
 }
 
 /// Redacts Android sandbox prefixes (`/data/user/<n>/<pkg>`, `/data/data/<pkg>`,
@@ -1259,6 +1310,90 @@ mod tests {
         assert_eq!(
             sanitize_line(r"\\?\C:\Games\ImoutoLife\Data", None),
             r"\\?\C:\Games\ImoutoLife\Data"
+        );
+    }
+
+    #[test]
+    fn redact_user_paths_preserves_non_file_urls() {
+        for user in [Some("Alice"), Some("bob"), Some("other"), None] {
+            assert_eq!(
+                redact_user_paths("https://example.com/Users/Alice/x", user),
+                "https://example.com/Users/Alice/x"
+            );
+            assert_eq!(
+                redact_user_paths("https://example.com/api/home/bob?q=1", user),
+                "https://example.com/api/home/bob?q=1"
+            );
+            assert_eq!(
+                redact_user_paths("https://example.com/api/Users/123", user),
+                "https://example.com/api/Users/123"
+            );
+            assert_eq!(
+                redact_user_paths("HTTPS://EXAMPLE.COM/USERS/Alice/x", user),
+                "HTTPS://EXAMPLE.COM/USERS/Alice/x"
+            );
+            assert_eq!(
+                redact_user_paths("ftp://host/home/bob/f", user),
+                "ftp://host/home/bob/f"
+            );
+            assert_eq!(
+                redact_user_paths("ws://host/Users/bob", user),
+                "ws://host/Users/bob"
+            );
+            assert_eq!(
+                redact_user_paths("wss://host/home/bob?next=/Users/Alice", user),
+                "wss://host/home/bob?next=/Users/Alice"
+            );
+        }
+        assert_eq!(
+            sanitize_line("https://example.com/Users/Alice/x", None),
+            "https://example.com/Users/Alice/x"
+        );
+    }
+
+    #[test]
+    fn redact_user_paths_keeps_file_urls_and_scans_local_paths_after_urls() {
+        for user in [Some("Alice"), Some("bob"), None] {
+            assert_eq!(
+                redact_user_paths("file:///C:/Users/Alice/doc.txt", user),
+                "file:///<HOME>/doc.txt"
+            );
+            assert_eq!(
+                redact_user_paths(
+                    r"open https://example.com/Users/Alice/x failed at C:\Users\Alice\a.txt",
+                    user,
+                ),
+                r"open https://example.com/Users/Alice/x failed at <HOME>\a.txt"
+            );
+            assert_eq!(
+                redact_user_paths(
+                    "see (https://example.com/Users/Alice/x), then /home/bob/f.txt",
+                    user,
+                ),
+                "see (https://example.com/Users/Alice/x), then <HOME>/f.txt"
+            );
+        }
+        assert_eq!(
+            sanitize_line("file:///C:/Users/Alice/doc.txt", Some("Alice")),
+            "file:///<HOME>/doc.txt"
+        );
+        assert_eq!(
+            redact_user_paths(
+                r#"url="https://example.com/Users/Alice/x" path=\Users\Alice\f.txt"#,
+                Some("Alice"),
+            ),
+            r#"url="https://example.com/Users/Alice/x" path=<HOME>\f.txt"#
+        );
+        assert_eq!(
+            redact_user_paths(
+                r"\\server\share\file.txt and https://example.com/Users/Alice",
+                None,
+            ),
+            r"<UNC>\file.txt and https://example.com/Users/Alice"
+        );
+        assert_eq!(
+            redact_user_paths("//server/share/file.txt https://example.com/home/bob", None),
+            "<UNC>/file.txt https://example.com/home/bob"
         );
     }
 

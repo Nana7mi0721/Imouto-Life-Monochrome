@@ -4,6 +4,7 @@
 //! container sample format is normalised to interleaved `f32` in the range -1.0..=1.0.
 
 use std::fs::File;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -154,14 +155,98 @@ fn check_decode_budget(
     Ok(total_frames)
 }
 
+pub(crate) fn is_nonstandard_pcm_wav(bytes: &[u8]) -> bool {
+    nonstandard_pcm_wav_span(bytes).is_some()
+}
+
+/// Locate a PCM `fmt ` chunk needing rewrite as `(fmt_payload_start, tail_start)`, where
+/// `tail_start` is the original `fmt ` end including its odd-size pad byte. Returns `None`
+/// on non-WAVE input, `ckSize <= 18`, non-PCM `audio_format != 1`, or any RIFF chunk whose
+/// header, payload, or pad byte falls outside `bytes`.
+fn nonstandard_pcm_wav_span(bytes: &[u8]) -> Option<(usize, usize)> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut offset = 12usize;
+    loop {
+        let header_end = offset.checked_add(8)?;
+        if header_end > bytes.len() {
+            return None;
+        }
+        let ck_size = u32::from_le_bytes(bytes[offset + 4..header_end].try_into().ok()?) as usize;
+        let payload_start = header_end;
+        let padded_size = ck_size.checked_add(ck_size & 1)?;
+        let padded_end = payload_start.checked_add(padded_size)?;
+        if padded_end > bytes.len() {
+            return None;
+        }
+
+        if &bytes[offset..offset + 4] == b"fmt " {
+            if ck_size <= 18 {
+                return None;
+            }
+            let format_tag =
+                u16::from_le_bytes(bytes[payload_start..payload_start + 2].try_into().ok()?);
+            if format_tag != 1 {
+                return None;
+            }
+            return Some((payload_start, padded_end));
+        }
+
+        offset = padded_end;
+    }
+}
+
+/// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
+/// (such as 26). Keep `ckSize <= 18` and non-PCM WAV byte-identical (zero allocation); for
+/// PCM `ckSize > 18` emit `fmt ` with `ckSize = 16` and copy all bytes from `tail_start`
+/// onward unchanged so following chunks and odd-size pad bytes keep their alignment.
+/// Inputs whose rebuilt `riff_size` would not fit u32 are also returned unchanged.
+pub(crate) fn normalize_nonstandard_pcm_wav(bytes: Vec<u8>) -> Vec<u8> {
+    if !is_nonstandard_pcm_wav(&bytes) {
+        return bytes;
+    }
+    let Some((fmt_payload_start, tail_start)) = nonstandard_pcm_wav_span(&bytes) else {
+        return bytes;
+    };
+    let removed = tail_start - fmt_payload_start - 16;
+    let Some(new_len) = bytes.len().checked_sub(removed) else {
+        return bytes;
+    };
+    let Some(riff_size) = new_len
+        .checked_sub(8)
+        .and_then(|size| u32::try_from(size).ok())
+    else {
+        return bytes;
+    };
+
+    let mut out = Vec::with_capacity(new_len);
+    out.extend_from_slice(&bytes[..fmt_payload_start]);
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    out[fmt_payload_start - 4..fmt_payload_start].copy_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&bytes[fmt_payload_start..fmt_payload_start + 16]);
+    out.extend_from_slice(&bytes[tail_start..]);
+    debug_assert_eq!(out.len(), new_len);
+    out
+}
+
 /// Decode an audio file from disk.
 pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, AudioError> {
     let path = path.as_ref();
-    let file =
+    let mut file =
         File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    let ext = path.extension().and_then(|e| e.to_str());
+    if let Some(ext) = ext {
         hint.with_extension(ext);
+    }
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| AudioError::Io(format!("read {}: {e}", path.display())))?;
+        let bytes = normalize_nonstandard_pcm_wav(bytes);
+        return decode_source(Box::new(Cursor::new(bytes)), &hint);
     }
     decode_source(Box::new(file), &hint)
 }
@@ -181,7 +266,8 @@ pub fn decode_bytes_with_hint(
     if let Some(ext) = ext.filter(|s| !s.is_empty()) {
         hint.with_extension(ext);
     }
-    decode_source(Box::new(std::io::Cursor::new(bytes)), &hint)
+    let bytes = normalize_nonstandard_pcm_wav(bytes);
+    decode_source(Box::new(Cursor::new(bytes)), &hint)
 }
 
 fn decode_source(source: Box<dyn MediaSource>, hint: &Hint) -> Result<DecodedAudio, AudioError> {
@@ -477,5 +563,438 @@ mod tests {
             check_stream_format(&mut fixed, 48_000, 1),
             Err(AudioError::Unsupported(_))
         ));
+    }
+
+    fn push_test_chunk(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0x5A);
+        }
+    }
+
+    fn build_test_wav(
+        samples: &[i16],
+        rate: u32,
+        channels: u16,
+        format_tag: u16,
+        fmt_ck_size: u32,
+        pre_fmt_chunks: &[(&[u8; 4], &[u8])],
+        post_data_chunks: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        assert!(fmt_ck_size >= 16);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+
+        for &(id, payload) in pre_fmt_chunks {
+            push_test_chunk(&mut out, id, payload);
+        }
+
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&format_tag.to_le_bytes());
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&rate.to_le_bytes());
+        let block_align = channels * 2;
+        fmt.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+        fmt.extend_from_slice(&block_align.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        if fmt_ck_size >= 18 {
+            fmt.extend_from_slice(&0u16.to_le_bytes());
+        } else if fmt_ck_size == 17 {
+            fmt.push(0);
+        }
+        while (fmt.len() as u32) < fmt_ck_size {
+            let idx = fmt.len() as u8;
+            fmt.push(0xA0 ^ idx);
+        }
+        assert_eq!(fmt.len() as u32, fmt_ck_size);
+        push_test_chunk(&mut out, b"fmt ", &fmt);
+
+        let mut data = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        push_test_chunk(&mut out, b"data", &data);
+
+        for &(id, payload) in post_data_chunks {
+            push_test_chunk(&mut out, id, payload);
+        }
+
+        let riff_size = u32::try_from(out.len() - 8).unwrap();
+        out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        out
+    }
+
+    fn test_wav(samples: &[i16], rate: u32, channels: u16, fmt_ck_size: u32) -> Vec<u8> {
+        build_test_wav(samples, rate, channels, 1, fmt_ck_size, &[], &[])
+    }
+
+    fn pcm_samples(frames: usize, channels: u16) -> Vec<i16> {
+        (0..frames * usize::from(channels))
+            .map(|i| (((i * 7919 + 1234) % 65536) as i32 - 32768) as i16)
+            .collect()
+    }
+
+    fn assert_passthrough_untouched(original: Vec<u8>) {
+        assert!(!is_nonstandard_pcm_wav(&original));
+        let ptr = original.as_ptr();
+        let cap = original.capacity();
+        let out = normalize_nonstandard_pcm_wav(original);
+        assert_eq!(
+            out.as_ptr(),
+            ptr,
+            "pass-through must reuse the same allocation"
+        );
+        assert_eq!(out.capacity(), cap);
+    }
+
+    #[test]
+    fn nonstandard_pcm_wav_cksize_26_matches_standard_fmt() {
+        for (rate, channels, frames) in [
+            (8_000u32, 1u16, 1_000usize),
+            (44_100, 1, 3_000),
+            (44_100, 2, 2_500),
+        ] {
+            let samples = pcm_samples(frames, channels);
+            let standard = test_wav(&samples, rate, channels, 16);
+            let expected = decode_bytes_with_hint(standard, Some("wav")).expect("standard PCM wav");
+            assert_eq!(expected.sample_rate, rate);
+            assert_eq!(expected.channels, channels);
+            assert_eq!(expected.frames(), frames);
+            assert_eq!(expected.samples.len(), samples.len());
+            assert!((expected.samples[0] - f32::from(samples[0]) / 32768.0).abs() < 1e-6);
+
+            let nonstd = test_wav(&samples, rate, channels, 26);
+            assert!(is_nonstandard_pcm_wav(&nonstd));
+            let mut hint = Hint::new();
+            hint.with_extension("wav");
+            assert!(
+                decode_source(Box::new(Cursor::new(nonstd.clone())), &hint).is_err(),
+                "raw ckSize=26 fixture must reproduce Symphonia's fmt_pcm rejection"
+            );
+
+            let normalized = normalize_nonstandard_pcm_wav(nonstd.clone());
+            assert_eq!(normalized.len(), nonstd.len() - 10);
+            assert_eq!(&normalized[0..4], b"RIFF");
+            assert_eq!(&normalized[8..12], b"WAVE");
+            assert_eq!(&normalized[12..16], b"fmt ");
+            assert_eq!(
+                u32::from_le_bytes(normalized[16..20].try_into().unwrap()),
+                16
+            );
+            assert_eq!(
+                u32::from_le_bytes(normalized[4..8].try_into().unwrap()) as usize,
+                normalized.len() - 8
+            );
+            assert_eq!(&normalized[20..36], &nonstd[20..36]);
+            assert_eq!(&normalized[36..], &nonstd[46..]);
+            assert!(!is_nonstandard_pcm_wav(&normalized));
+            assert_eq!(
+                normalize_nonstandard_pcm_wav(normalized.clone()),
+                normalized
+            );
+
+            let decoded = decode_bytes_with_hint(nonstd.clone(), Some("wav"))
+                .expect("ckSize=26 wav decodes via decode_bytes_with_hint");
+            assert_eq!(decoded.sample_rate, expected.sample_rate);
+            assert_eq!(decoded.channels, expected.channels);
+            assert_eq!(decoded.frames(), expected.frames());
+            assert_eq!(decoded.samples.len(), expected.samples.len());
+            assert_eq!(decoded.samples, expected.samples);
+
+            let no_hint = decode_bytes(nonstd).expect("ckSize=26 wav decodes with no hint");
+            assert_eq!(no_hint.samples, expected.samples);
+        }
+    }
+
+    #[test]
+    fn nonstandard_pcm_wav_odd_cksize_27_and_surrounding_chunks() {
+        let samples = pcm_samples(777, 2);
+        let pre: &[(&[u8; 4], &[u8])] = &[(b"JUNK", b"abc"), (b"LIST", b"INFOtail")];
+        let post: &[(&[u8; 4], &[u8])] = &[(b"smpl", b"1234567"), (b"LIST", b"odd")];
+        let standard = build_test_wav(&samples, 22_050, 2, 1, 16, pre, post);
+        let expected = decode_bytes_with_hint(standard, Some("wav")).expect("standard reference");
+        assert_eq!(expected.frames(), 777);
+        assert_eq!(expected.channels, 2);
+
+        let nonstd = build_test_wav(&samples, 22_050, 2, 1, 27, pre, post);
+        assert!(is_nonstandard_pcm_wav(&nonstd));
+        let fmt_header = 12
+            + pre
+                .iter()
+                .map(|(_, p)| 8 + p.len() + (p.len() & 1))
+                .sum::<usize>();
+        assert_eq!(&nonstd[fmt_header..fmt_header + 4], b"fmt ");
+        let tail_start = fmt_header + 8 + 28;
+
+        let norm = normalize_nonstandard_pcm_wav(nonstd.clone());
+        assert_eq!(norm.len(), nonstd.len() - 12);
+        assert_eq!(
+            u32::from_le_bytes(norm[4..8].try_into().unwrap()) as usize,
+            norm.len() - 8
+        );
+        assert_eq!(&norm[..4], b"RIFF");
+        assert_eq!(&norm[8..fmt_header], &nonstd[8..fmt_header]);
+        assert_eq!(&norm[fmt_header..fmt_header + 8], b"fmt \x10\x00\x00\x00");
+        assert_eq!(
+            &norm[fmt_header + 8..fmt_header + 24],
+            &nonstd[fmt_header + 8..fmt_header + 24]
+        );
+        assert_eq!(&norm[fmt_header + 24..], &nonstd[tail_start..]);
+        assert_eq!((fmt_header + 24) % 2, 0);
+
+        let decoded =
+            decode_bytes_with_hint(nonstd.clone(), Some("wav")).expect("odd ckSize=27 wav decodes");
+        assert_eq!(decoded.sample_rate, 22_050);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.frames(), 777);
+        assert_eq!(decoded.samples, expected.samples);
+    }
+
+    #[test]
+    fn nonstandard_pcm_wav_pass_through_is_allocation_free() {
+        let samples = pcm_samples(64, 2);
+        assert_passthrough_untouched(test_wav(&samples, 44_100, 2, 16));
+
+        let wav18 = test_wav(&samples, 44_100, 2, 18);
+        let decoded18 = decode_bytes_with_hint(wav18.clone(), Some("wav"))
+            .expect("Symphonia accepts standard ckSize=18 WAVEFORMATEX");
+        assert_eq!(decoded18.frames(), 64);
+        assert_passthrough_untouched(wav18);
+
+        assert_passthrough_untouched(test_wav(&samples, 44_100, 2, 17));
+
+        let float_fmt26 = build_test_wav(&samples, 44_100, 2, 3, 26, &[], &[]);
+        assert_passthrough_untouched(float_fmt26);
+        let extensible_fmt40 = build_test_wav(&samples, 44_100, 2, 0xFFFE, 40, &[], &[]);
+        assert_passthrough_untouched(extensible_fmt40);
+
+        let mut ogg = b"OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        ogg.extend(0u8..100);
+        assert_passthrough_untouched(ogg);
+        assert_passthrough_untouched(b"RIFF\x04\x00\x00\x00AVI LIST".to_vec());
+        assert_passthrough_untouched(b"RIFX\x00\x00\x00\x04WAVE".to_vec());
+        assert_passthrough_untouched(Vec::new());
+        assert_passthrough_untouched(b"RIFF".to_vec());
+        assert_passthrough_untouched(b"RIFF\x00\x00\x00\x00WAV".to_vec());
+        assert_passthrough_untouched(vec![0x55; 512]);
+    }
+
+    #[test]
+    fn nonstandard_pcm_wav_truncated_and_malformed_are_safe() {
+        let samples = pcm_samples(10, 1);
+        let wav = build_test_wav(
+            &samples,
+            16_000,
+            1,
+            1,
+            27,
+            &[(b"JUNK", b"xyz")],
+            &[(b"LIST", b"abcde")],
+        );
+        let fmt_header = 12 + (8 + 3 + 1);
+        let fmt_padded_end = fmt_header + 8 + 28;
+        for len in 0..=wav.len() {
+            let prefix = wav[..len].to_vec();
+            if len < fmt_padded_end {
+                assert_passthrough_untouched(prefix.clone());
+            } else {
+                let _ = normalize_nonstandard_pcm_wav(prefix.clone());
+            }
+            let _ = decode_bytes_with_hint(prefix, Some("wav"));
+        }
+
+        let mut huge_fmt = test_wav(&samples, 16_000, 1, 26);
+        huge_fmt[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_passthrough_untouched(huge_fmt.clone());
+        assert!(decode_bytes_with_hint(huge_fmt, Some("wav")).is_err());
+
+        let mut huge_junk = test_wav(&samples, 16_000, 1, 26);
+        let mut with_junk = Vec::new();
+        with_junk.extend_from_slice(&huge_junk[..12]);
+        push_test_chunk(&mut with_junk, b"JUNK", b"1234");
+        let junk_size_offset = 12 + 4;
+        with_junk[junk_size_offset..junk_size_offset + 4]
+            .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        with_junk.extend_from_slice(&huge_junk[12..]);
+        huge_junk = with_junk;
+        assert_passthrough_untouched(huge_junk.clone());
+        assert!(decode_bytes_with_hint(huge_junk, Some("wav")).is_err());
+    }
+
+    #[test]
+    fn se_paths_decode_nonstandard_pcm_wav_from_disk_and_loader() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::engine::{AudioLoader, Engine};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-scratch/decode_nonstandard_wav")
+            .join(format!("{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(scratch.join("SE")).expect("create scratch SE dir");
+
+        let samples = pcm_samples(900, 1);
+        let wav26 = test_wav(&samples, 44_100, 1, 26);
+        let wav27 = test_wav(&samples, 44_100, 1, 27);
+        std::fs::write(scratch.join("SE/jump26.wav"), &wav26).expect("write jump26.wav");
+        std::fs::write(scratch.join("SE/jump27.wav"), &wav27).expect("write jump27.wav");
+
+        let expected = decode_bytes_with_hint(test_wav(&samples, 44_100, 1, 16), Some("wav"))
+            .expect("standard reference");
+        let from_disk = decode_file(scratch.join("SE/jump26.wav")).expect("decode_file ckSize=26");
+        assert_eq!(from_disk.samples, expected.samples);
+        assert_eq!(from_disk.frames(), 900);
+
+        let mut engine = Engine::null_with_overlays(&scratch, Vec::new());
+        assert_eq!(engine.prewarm_se(&["SE/jump26.wav", "SE/jump27.wav"]), 2);
+        engine
+            .play_se_with_options("SE/jump26.wav", 1.0, 0, 1.0)
+            .expect("engine play_se on disk ckSize=26");
+        assert_eq!(engine.se_count(), 1);
+
+        let mut pak = HashMap::new();
+        pak.insert("SE/pak_jump26.wav".to_owned(), wav26);
+        pak.insert("SE/pak_noext".to_owned(), wav27);
+        let pak = Arc::new(pak);
+        let loader: AudioLoader = Arc::new(move |key: &str| {
+            pak.get(key)
+                .cloned()
+                .ok_or_else(|| AudioError::Io(format!("not in pak: {key}")))
+        });
+        let empty_root = scratch.join("no_loose_files");
+        let mut pak_engine = Engine::null_with_loader(48_000, 2, loader);
+        pak_engine.set_asset_root(&empty_root);
+        assert_eq!(pak_engine.prewarm_se(&["SE/pak_jump26.wav"]), 1);
+        pak_engine
+            .play_se_with_options("SE/pak_jump26.wav", 1.0, 0, 1.0)
+            .expect("engine play_se from loader bytes ckSize=26");
+        assert_eq!(pak_engine.se_count(), 1);
+        pak_engine
+            .play_se("SE/pak_noext")
+            .expect("engine play_se from loader bytes without extension");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn retail_se_directory_decodes_all_214() {
+        use std::path::PathBuf;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let data_root = std::env::var_os("WOLF_DATA_ROOT")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| repo_root.join("work/Data"));
+        let se_dir = data_root.join("SE");
+        if !se_dir.is_dir() {
+            eprintln!(
+                "skipping retail_se_directory_decodes_all_214: SE directory missing at {}",
+                se_dir.display()
+            );
+            return;
+        }
+
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&se_dir)
+            .expect("read SE directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "wav" | "mp3" | "ogg" | "flac"
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        assert_eq!(
+            files.len(),
+            214,
+            "expected 214 audio files in {}",
+            se_dir.display()
+        );
+
+        let mut disk_ok = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for path in &files {
+            match decode_file(path) {
+                Ok(audio) => {
+                    if audio.sample_rate == 0 || audio.channels == 0 || audio.samples.is_empty() {
+                        failures.push(format!("{}: empty decoded audio", path.display()));
+                    } else {
+                        disk_ok += 1;
+                    }
+                }
+                Err(err) => failures.push(format!("{}: {err}", path.display())),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "SE decode_file failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert_eq!(disk_ok, 214);
+
+        let wav_files: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            })
+            .collect();
+        let mut wav_bytes_ok = 0usize;
+        for path in &wav_files {
+            let bytes = std::fs::read(path).expect("read wav bytes");
+            let decoded = decode_bytes_with_hint(bytes, Some("wav"))
+                .unwrap_or_else(|err| panic!("decode_bytes_with_hint {}: {err}", path.display()));
+            assert!(decoded.sample_rate > 0 && decoded.channels > 0);
+            assert!(!decoded.samples.is_empty());
+            wav_bytes_ok += 1;
+        }
+        eprintln!(
+            "SE decode summary: decode_file {disk_ok}/{} OK; decode_bytes_with_hint {wav_bytes_ok}/{} WAV OK",
+            files.len(),
+            wav_files.len()
+        );
+
+        for name in [
+            "(Action)jump.wav",
+            "\u{ff08}Action\u{ff09}\u{8df3}\u{306d}.wav",
+        ] {
+            let path = se_dir.join(name);
+            assert!(path.is_file(), "missing target SE file {}", path.display());
+            let from_disk = decode_file(&path).expect("decode target via decode_file");
+            let raw_bytes = std::fs::read(&path).expect("read target bytes");
+            let from_bytes = decode_bytes_with_hint(raw_bytes, Some("wav"))
+                .expect("decode target via decode_bytes_with_hint");
+            for audio in [&from_disk, &from_bytes] {
+                assert_eq!(audio.sample_rate, 44_100);
+                assert_eq!(audio.channels, 1);
+                assert_eq!(audio.samples.len(), 36_824);
+                assert_eq!(audio.frames(), 36_824);
+                assert!((audio.duration_secs() - 36_824.0 / 44_100.0).abs() < 1e-3);
+                assert!(audio.samples.iter().any(|&s| s.abs() > 1e-3));
+            }
+            assert_eq!(from_disk.samples, from_bytes.samples);
+        }
     }
 }
