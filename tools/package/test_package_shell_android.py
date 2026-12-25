@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 import re
@@ -70,9 +71,12 @@ class PackageShellAndroidTests(unittest.TestCase):
             "IMOUTO_KEY_ALIAS",
             "IMOUTO_KEYSTORE_PASSWORD",
             "IMOUTO_KEY_PASSWORD",
+            "IMOUTO_EXPECTED_CERT_SHA256",
+            "IMOUTO_JDK_SEARCH_ROOT",
             "IMOUTO_VERSION_NAME",
             "IMOUTO_VERSION_CODE",
             "IMOUTO_COMPILE_SDK",
+            "APKSIGNER",
             "GRADLE_BIN",
             "JAVA21_HOME",
             "JAVA17_HOME",
@@ -154,6 +158,7 @@ class PackageShellAndroidTests(unittest.TestCase):
                 "--keystore",
                 "--ks-user",
                 "--ks-pass",
+                "--expected-cert-sha256",
                 "--gradle",
                 "--dry-run",
                 "--help",
@@ -196,6 +201,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         self.assertIn("staging_manifest.txt", result.stdout)
         self.assertIn(".staging_stamp", result.stdout)
         self.assertIn("ImoutoLife-0.2.0-dry-shell-android-arm64.apk", result.stdout)
+        self.assertIn("--platform android-shell", result.stdout)
         self.assertFalse(ASSETS_DATA_DIR.exists())
         self.assertEqual(ASSETS_DIR.exists(), assets_existed_before)
         self.assertFalse(out_dir.exists())
@@ -730,6 +736,460 @@ class PackageShellAndroidTests(unittest.TestCase):
         self.assertEqual(res35.returncode, 0, msg=res35.stderr)
         self.assertIn("compile-sdk   : 35", res35.stdout)
         self.assertIn("IMOUTO_COMPILE_SDK=35", res35.stdout)
+
+    @contextmanager
+    def _preserve_android_shell_outputs(self):
+        """Back up and restore android-shell jniLibs/build APK paths mutated by mock-Gradle tests."""
+        jnilibs_dir = ANDROID_MAIN_DIR / "jniLibs"
+        jnilibs_so = jnilibs_dir / "arm64-v8a" / "libwolf_shell.so"
+        apk_outputs_dir = ANDROID_APP_DIR / "build" / "outputs" / "apk"
+        tracked = [
+            jnilibs_so,
+            apk_outputs_dir / "release" / "app-release.apk",
+            apk_outputs_dir / "debug" / "app-debug.apk",
+        ]
+        backups: dict[Path, bytes | None] = {
+            p: (p.read_bytes() if p.is_file() else None) for p in tracked
+        }
+        jnilibs_existed = jnilibs_dir.exists()
+        apk_outputs_existed = apk_outputs_dir.exists()
+        try:
+            yield
+        finally:
+            for p, old_bytes in backups.items():
+                if old_bytes is not None:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(old_bytes)
+                elif p.is_file():
+                    p.unlink()
+            if not jnilibs_existed and jnilibs_dir.exists():
+                shutil.rmtree(jnilibs_dir, ignore_errors=True)
+            if not apk_outputs_existed and apk_outputs_dir.exists():
+                shutil.rmtree(apk_outputs_dir, ignore_errors=True)
+
+    def _make_fake_jdk(self, jdk_dir: Path, version: str) -> Path:
+        java_bin = jdk_dir / "bin" / "java"
+        java_bin.parent.mkdir(parents=True, exist_ok=True)
+        java_bin.write_text(
+            f"#!/usr/bin/env bash\necho 'openjdk version \"{version}\"' >&2\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        java_bin.chmod(0o755)
+        return jdk_dir
+
+    def _make_mock_gradle(self, script_path: Path) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+task="${1:-:app:assembleDebug}"
+if [ "$task" = ":app:assembleRelease" ]; then
+    out_apk="app/build/outputs/apk/release/app-release.apk"
+else
+    out_apk="app/build/outputs/apk/debug/app-debug.apk"
+fi
+mkdir -p "$(dirname "$out_apk")"
+python_bin="${PYTHON_BIN:-python}"
+"$python_bin" - "$out_apk" <<'PY'
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+out_apk = Path(sys.argv[1])
+main_dir = Path("app/src/main")
+data_dir = main_dir / "assets" / "Data"
+so_path = main_dir / "jniLibs" / "arm64-v8a" / "libwolf_shell.so"
+
+with zipfile.ZipFile(out_apk, "w") as zf:
+    zf.write(so_path, "lib/arm64-v8a/libwolf_shell.so", compress_type=zipfile.ZIP_DEFLATED)
+    for root, _, files in os.walk(data_dir):
+        for fname in sorted(files):
+            full = Path(root) / fname
+            rel = full.relative_to(data_dir).as_posix()
+            comp = zipfile.ZIP_STORED if rel == "media.pak" else zipfile.ZIP_DEFLATED
+            zf.write(full, f"assets/Data/{rel}", compress_type=comp)
+PY
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        script_path.chmod(0o755)
+        return script_path
+
+    def _make_mock_apksigner(
+        self, script_path: Path, stdout_body: str, *, exit_code: int = 0
+    ) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        out_file = script_path.with_suffix(".out")
+        out_file.write_bytes(stdout_body.encode("utf-8"))
+        script_path.write_text(
+            f"""#!/usr/bin/env bash
+cat "$(dirname "$0")/{out_file.name}"
+exit {exit_code}
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        script_path.chmod(0o755)
+        return script_path
+
+    def _make_synthetic_sdk(self, sdk_dir: Path) -> Path:
+        (sdk_dir / "platform-tools").mkdir(parents=True, exist_ok=True)
+        (sdk_dir / "build-tools").mkdir(parents=True, exist_ok=True)
+        (sdk_dir / "platforms" / "android-35").mkdir(parents=True, exist_ok=True)
+        return sdk_dir
+
+    def test_release_apksigner_cert_fingerprint_match_mismatch_and_debug_skip(self) -> None:
+        default_cert = (
+            "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
+        )
+        default_cert_colons_upper = ":".join(
+            default_cert[i : i + 2].upper() for i in range(0, len(default_cert), 2)
+        )
+        wrong_cert = "de" * 32
+
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        ks_file = self.root / "release.jks"
+        ks_file.write_bytes(b"fake-release-keystore")
+        sdk_dir = self._make_synthetic_sdk(self.root / "sdk-cert-test")
+        jdk21 = self._make_fake_jdk(self.root / "jdk-21-cert", "21.0.5")
+        mock_gradle = self._make_mock_gradle(self.root / "mock-gradle")
+
+        apksigner_ok = self._make_mock_apksigner(
+            self.root / "apksigner-ok",
+            (
+                "Signer #1 certificate DN: CN=ImoutoLife\r\n"
+                f"Signer #1 certificate SHA-256 digest: {default_cert_colons_upper}\r\n"
+            ),
+        )
+        apksigner_bad = self._make_mock_apksigner(
+            self.root / "apksigner-bad",
+            f"Signer #1 certificate SHA-256 digest: {wrong_cert}\n",
+        )
+        apksigner_err = self._make_mock_apksigner(
+            self.root / "apksigner-err",
+            "DOES NOT VERIFY\nERROR: No JAR signatures\n",
+            exit_code=1,
+        )
+
+        def make_env(apksigner_path: Path | None) -> dict[str, str]:
+            env = self._clean_env()
+            env["ANDROID_HOME"] = str(sdk_dir)
+            env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+            env["JAVA_HOME"] = str(jdk21)
+            env["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+            env["IMOUTO_KEY_ALIAS"] = "imoutolife"
+            env["IMOUTO_KEYSTORE_PASSWORD"] = "test-pass"
+            if apksigner_path is not None:
+                env["APKSIGNER"] = str(apksigner_path)
+            return env
+
+        def run_pack(out_dir: Path, extra_args: list[str], env: dict[str, str]):
+            return self._run_script(
+                [
+                    "--version",
+                    "0.2.0-cert",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-pak",
+                    str(media_pak),
+                    "--so",
+                    str(dummy_so),
+                    "--out-dir",
+                    str(out_dir),
+                    "--gradle",
+                    str(mock_gradle),
+                    "--skip-build",
+                    *extra_args,
+                ],
+                env=env,
+            )
+
+        with self._preserve_android_shell_outputs():
+            # 1) Matching default v0.1.5 fingerprint -> succeeds and audits with android-shell.
+            out_ok = self.root / "dist-cert-ok"
+            res_ok = run_pack(out_ok, ["--release"], make_env(apksigner_ok))
+            self.assertEqual(
+                res_ok.returncode,
+                0,
+                msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
+            )
+            self.assertIn(f"verified APK signing cert SHA-256: {default_cert}", res_ok.stdout)
+            self.assertIn("RELEASE_AUDIT_OK", res_ok.stdout)
+            self.assertTrue((out_ok / "ImoutoLife-0.2.0-cert-shell-android-arm64.apk").is_file())
+            self.assertTrue((out_ok / "SHA256SUMS.txt").is_file())
+
+            # 2) Mismatched fingerprint -> fails before writing SHA256SUMS.txt.
+            out_bad = self.root / "dist-cert-bad"
+            res_bad = run_pack(out_bad, ["--release"], make_env(apksigner_bad))
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn(wrong_cert, res_bad.stderr)
+            self.assertIn(default_cert, res_bad.stderr)
+            self.assertIn("v0.1.5", res_bad.stderr)
+            self.assertFalse((out_bad / "SHA256SUMS.txt").exists())
+
+            # 3) apksigner verify exits non-zero -> fails before writing SHA256SUMS.txt.
+            out_err = self.root / "dist-cert-err"
+            res_err = run_pack(out_err, ["--release"], make_env(apksigner_err))
+            self.assertNotEqual(res_err.returncode, 0)
+            self.assertIn("apksigner verify failed", res_err.stderr)
+            self.assertFalse((out_err / "SHA256SUMS.txt").exists())
+
+            # 4) Missing apksigner -> fails with clear error.
+            out_missing = self.root / "dist-cert-missing"
+            res_missing = run_pack(
+                out_missing,
+                ["--release"],
+                make_env(self.root / "does-not-exist-apksigner"),
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("apksigner not found", res_missing.stderr)
+            self.assertFalse((out_missing / "SHA256SUMS.txt").exists())
+
+            # 5) --debug skips production fingerprint gate even if APKSIGNER is invalid.
+            out_debug = self.root / "dist-cert-debug"
+            res_debug = run_pack(
+                out_debug,
+                ["--debug"],
+                make_env(self.root / "does-not-exist-apksigner"),
+            )
+            self.assertEqual(
+                res_debug.returncode,
+                0,
+                msg=f"stdout:\n{res_debug.stdout}\nstderr:\n{res_debug.stderr}",
+            )
+            self.assertTrue((out_debug / "SHA256SUMS.txt").is_file())
+
+    def test_release_expected_cert_override_and_validation(self) -> None:
+        custom_cert = "ab" * 32
+        custom_cert_colons = ":".join(
+            custom_cert[i : i + 2].upper() for i in range(0, len(custom_cert), 2)
+        )
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        ks_file = self.root / "release-override.jks"
+        ks_file.write_bytes(b"fake-release-keystore")
+        sdk_dir = self._make_synthetic_sdk(self.root / "sdk-override")
+        jdk21 = self._make_fake_jdk(self.root / "jdk-21-override", "21.0.5")
+        mock_gradle = self._make_mock_gradle(self.root / "mock-gradle-override")
+        apksigner_custom = self._make_mock_apksigner(
+            self.root / "apksigner-custom",
+            f"Signer #1 certificate SHA-256 digest: {custom_cert}\n",
+        )
+
+        base_env = self._clean_env()
+        base_env["ANDROID_HOME"] = str(sdk_dir)
+        base_env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+        base_env["JAVA_HOME"] = str(jdk21)
+        base_env["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        base_env["IMOUTO_KEY_ALIAS"] = "imoutolife"
+        base_env["IMOUTO_KEYSTORE_PASSWORD"] = "test-pass"
+        base_env["APKSIGNER"] = str(apksigner_custom)
+
+        # Reject invalid/empty CLI and env overrides immediately (never silently skip).
+        dry_base = [
+            "--version",
+            "0.2.0-ov",
+            "--release",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--skip-build",
+            "--dry-run",
+        ]
+        for bad_val in ("", "abcd", "z" * 64, "   "):
+            r_cli = self._run_script(
+                [*dry_base, "--expected-cert-sha256", bad_val], env=base_env
+            )
+            self.assertNotEqual(
+                r_cli.returncode, 0, msg=f"CLI bad cert {bad_val!r} should fail"
+            )
+            env_bad = dict(base_env)
+            env_bad["IMOUTO_EXPECTED_CERT_SHA256"] = bad_val
+            r_env = self._run_script(dry_base, env=env_bad)
+            self.assertNotEqual(
+                r_env.returncode, 0, msg=f"env bad cert {bad_val!r} should fail"
+            )
+
+        with self._preserve_android_shell_outputs():
+            # CLI --expected-cert-sha256 override succeeds.
+            out_cli = self.root / "dist-override-cli"
+            res_cli = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-ov",
+                    "--release",
+                    "--expected-cert-sha256",
+                    custom_cert_colons,
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-pak",
+                    str(media_pak),
+                    "--so",
+                    str(dummy_so),
+                    "--out-dir",
+                    str(out_cli),
+                    "--gradle",
+                    str(mock_gradle),
+                    "--skip-build",
+                ],
+                env=base_env,
+            )
+            self.assertEqual(
+                res_cli.returncode,
+                0,
+                msg=f"stdout:\n{res_cli.stdout}\nstderr:\n{res_cli.stderr}",
+            )
+            self.assertIn(f"verified APK signing cert SHA-256: {custom_cert}", res_cli.stdout)
+
+            # Env IMOUTO_EXPECTED_CERT_SHA256 override succeeds.
+            out_env = self.root / "dist-override-env"
+            env_override = dict(base_env)
+            env_override["IMOUTO_EXPECTED_CERT_SHA256"] = custom_cert_colons
+            res_env = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-ov",
+                    "--release",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-pak",
+                    str(media_pak),
+                    "--so",
+                    str(dummy_so),
+                    "--out-dir",
+                    str(out_env),
+                    "--gradle",
+                    str(mock_gradle),
+                    "--skip-build",
+                ],
+                env=env_override,
+            )
+            self.assertEqual(
+                res_env.returncode,
+                0,
+                msg=f"stdout:\n{res_env.stdout}\nstderr:\n{res_env.stderr}",
+            )
+            self.assertIn(f"verified APK signing cert SHA-256: {custom_cert}", res_env.stdout)
+
+    def test_release_discovers_newest_apksigner_in_sdk_build_tools_with_spaces(self) -> None:
+        default_cert = (
+            "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
+        )
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        ks_file = self.root / "release-bt.jks"
+        ks_file.write_bytes(b"fake-release-keystore")
+        sdk_dir = self._make_synthetic_sdk(self.root / "Android SDK Space")
+        jdk21 = self._make_fake_jdk(self.root / "jdk-21-bt", "21.0.5")
+        mock_gradle = self._make_mock_gradle(self.root / "mock-gradle-bt")
+
+        # Older build-tools returns wrong cert; newest build-tools returns right cert.
+        self._make_mock_apksigner(
+            sdk_dir / "build-tools" / "34.0.0" / "apksigner",
+            f"Signer #1 certificate SHA-256 digest: {'11' * 32}\n",
+        )
+        self._make_mock_apksigner(
+            sdk_dir / "build-tools" / "36.0.0" / "apksigner",
+            f"Signer #1 certificate SHA-256 digest: {default_cert}\n",
+        )
+
+        env = self._clean_env()
+        env["ANDROID_HOME"] = str(sdk_dir)
+        env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+        env["JAVA_HOME"] = str(jdk21)
+        env["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env["IMOUTO_KEY_ALIAS"] = "imoutolife"
+        env["IMOUTO_KEYSTORE_PASSWORD"] = "test-pass"
+
+        with self._preserve_android_shell_outputs():
+            out_dir = self.root / "dist-bt"
+            res = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-bt",
+                    "--release",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-pak",
+                    str(media_pak),
+                    "--so",
+                    str(dummy_so),
+                    "--out-dir",
+                    str(out_dir),
+                    "--gradle",
+                    str(mock_gradle),
+                    "--skip-build",
+                ],
+                env=env,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+            )
+            self.assertIn("build-tools/36.0.0/apksigner", res.stdout)
+
+    def test_jdk_auto_discovery_handles_paths_with_spaces(self) -> None:
+        script_text = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("glob_matches=($pattern)", script_text)
+        self.assertNotIn("shellcheck disable=SC2206", script_text)
+
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        sdk_dir = self._make_synthetic_sdk(self.root / "sdk-jdk-space")
+        jdk27 = self._make_fake_jdk(self.root / "fake-jdk-27-space", "27.0.1")
+
+        space_root = self.root / "Windows Drive Space"
+        self._make_fake_jdk(
+            space_root / "Program Files" / "Java" / "jdk-21.0.4", "21.0.4"
+        )
+        self._make_fake_jdk(
+            space_root / "Program Files" / "Java" / "jdk-21.0.9", "21.0.9"
+        )
+
+        env = self._clean_env()
+        env["ANDROID_HOME"] = str(sdk_dir)
+        env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+        env["JAVA_HOME"] = str(jdk27)
+        env["IMOUTO_JDK_SEARCH_ROOT"] = str(space_root)
+
+        res = self._run_script(
+            [
+                "--version",
+                "0.2.0-jdk",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--media-pak",
+                str(media_pak),
+                "--so",
+                str(dummy_so),
+                "--skip-build",
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+        )
+        self.assertIn("Windows Drive Space/Program Files/Java/jdk-21.0.9", res.stdout)
+        self.assertIn("overriding incompatible JDK 27", res.stdout)
 
 
 if __name__ == "__main__":

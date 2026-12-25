@@ -99,6 +99,22 @@ REPO_PATH_PATTERNS = (
     RELEASE_PATH_PATTERNS[2],
 )
 CHECKSUM_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+ANDROID_SHELL_REQUIRED_ENTRIES = (
+    "lib/arm64-v8a/libwolf_shell.so",
+    "assets/Data/media.pak",
+    "assets/Data/staging_manifest.txt",
+    "assets/Data/.staging_stamp",
+    "assets/Data/Save/System.sav",
+    "assets/Data/Lolita.ttf",
+)
+ANDROID_SHELL_EXCLUDED_FONTS = frozenset(
+    name.casefold()
+    for name in (
+        "◆GenJyuuGothicX-P-Bold.ttf",
+        "07やさしさゴシックボールド.ttf",
+    )
+)
+FORBIDDEN_SAVE_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
 
 
 def _posix(path: Path, root: Path) -> str:
@@ -338,6 +354,49 @@ def _verify_ios_ipa_has_data(
         )
 
 
+def _verify_android_shell_apk(
+    infos: list[zipfile.ZipInfo], relative: str, errors: list[str]
+) -> None:
+    entries = {
+        info.filename.replace("\\", "/"): info
+        for info in infos
+        if not info.filename.endswith("/")
+    }
+    for required in ANDROID_SHELL_REQUIRED_ENTRIES:
+        info = entries.get(required)
+        if info is None or info.file_size <= 0:
+            errors.append(
+                f"{relative}: Android shell APK missing non-empty {required}"
+            )
+    media_info = entries.get("assets/Data/media.pak")
+    if media_info is not None and media_info.compress_type != zipfile.ZIP_STORED:
+        errors.append(
+            f"{relative}: assets/Data/media.pak must be uncompressed (STORE), "
+            f"got compress_type={media_info.compress_type}"
+        )
+    for name in sorted(entries):
+        if not name.startswith("assets/Data/"):
+            continue
+        base = PurePosixPath(name).name
+        lower = base.casefold()
+        if (
+            FORBIDDEN_SAVE_RE.match(base)
+            or lower.endswith(".prev")
+            or lower == "_bg_resume.sav"
+            or (
+                name.startswith("assets/Data/Save/")
+                and name != "assets/Data/Save/System.sav"
+            )
+        ):
+            errors.append(
+                f"{relative}: Android shell APK contains forbidden save artifact: {name}"
+            )
+        if lower in ANDROID_SHELL_EXCLUDED_FONTS:
+            errors.append(
+                f"{relative}: Android shell APK contains excluded desktop font: {name}"
+            )
+
+
 def _audit_archive(
     path: Path,
     relative: str,
@@ -356,6 +415,8 @@ def _audit_archive(
                 _verify_ios_ipa_has_data(
                     [info.filename for info in infos], relative, errors
                 )
+            elif platform == "android-shell" and path.suffix.lower() == ".apk":
+                _verify_android_shell_apk(infos, relative, errors)
             for info in infos:
                 name = info.filename.replace("\\", "/")
                 _scan_name(name, errors, f"{relative}!")
@@ -445,6 +506,11 @@ def _audit_path(
         for required in ("README_ANDROID.txt", "checksums.txt", "SHA256SUMS.txt"):
             if not (path / required).is_file():
                 errors.append(f"Android release missing: {required}")
+    elif platform == "android-shell":
+        if not any(path.glob("ImoutoLife-*-shell-android-arm64*.apk")):
+            errors.append("Android shell release has no arm64 APK")
+        if not (path / "SHA256SUMS.txt").is_file():
+            errors.append("Android shell release missing: SHA256SUMS.txt")
     elif platform == "ios":
         if not any(path.glob("ImoutoLife-*-ios-arm64-unsigned*.ipa")):
             errors.append("iOS release has no unsigned IPA")
@@ -536,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--platform",
-        choices=("windows", "windows-archive", "android", "ios", "generic"),
+        choices=("windows", "windows-archive", "android", "android-shell", "ios", "generic"),
         default="generic",
     )
     parser.add_argument("--repo-scan", action="store_true")

@@ -286,6 +286,153 @@ class ReleaseAuditTests(unittest.TestCase):
 
         self.assertTrue(any("big.txt" in e and "personal email" in e for e in errors))
 
+    def _write_android_shell_apk(
+        self,
+        apk_path: Path,
+        *,
+        media_compress: int = zipfile.ZIP_STORED,
+        extra_entries: dict[str, bytes] | None = None,
+        omit: set[str] | None = None,
+    ) -> None:
+        omit = omit or set()
+        required_entries: list[tuple[str, bytes, int]] = [
+            ("lib/arm64-v8a/libwolf_shell.so", b"\x7fELF-shell", zipfile.ZIP_DEFLATED),
+            ("assets/Data/media.pak", b"WOLFPAK-media", media_compress),
+            (
+                "assets/Data/staging_manifest.txt",
+                b"# manifest\nSave/System.sav\t16\nLolita.ttf\t12\n",
+                zipfile.ZIP_DEFLATED,
+            ),
+            ("assets/Data/.staging_stamp", b"0.2.0-dev-0123456789ab\n", zipfile.ZIP_DEFLATED),
+            ("assets/Data/Save/System.sav", b"CLEAN-SYSTEM-SAV", zipfile.ZIP_DEFLATED),
+            ("assets/Data/Lolita.ttf", b"LOLITA-FONT!", zipfile.ZIP_DEFLATED),
+        ]
+        with zipfile.ZipFile(apk_path, "w") as archive:
+            for name, body, comp in required_entries:
+                if name in omit:
+                    continue
+                archive.writestr(name, body, compress_type=comp)
+            for name, body in (extra_entries or {}).items():
+                archive.writestr(name, body, compress_type=zipfile.ZIP_DEFLATED)
+
+    def test_android_shell_platform_passes_on_valid_apk_and_sums(self) -> None:
+        shell_dir = self.root / "android-shell-ok"
+        shell_dir.mkdir()
+        apk = shell_dir / "ImoutoLife-0.2.0-dev-shell-android-arm64.apk"
+        self._write_android_shell_apk(apk)
+        sums = shell_dir / "SHA256SUMS.txt"
+        sums.write_text(f"{sha256(apk)}  {apk.name}\n", encoding="utf-8")
+
+        errors, stats = self.audit(shell_dir, "android-shell")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["archives"], 1)
+        self.assertEqual(stats["hashed"], 1)
+        self.assertEqual(
+            release_audit.main(["--dist", str(shell_dir), "--platform", "android-shell"]),
+            0,
+        )
+
+    def test_android_shell_platform_fails_when_apk_or_sums_missing(self) -> None:
+        # Missing APK (even if SHA256SUMS.txt exists or a non-shell APK is present).
+        no_apk_dir = self.root / "android-shell-no-apk"
+        no_apk_dir.mkdir()
+        wrong_apk = no_apk_dir / "ImoutoLife-0.2.0-android-arm64.apk"
+        self._write_android_shell_apk(wrong_apk)
+        (no_apk_dir / "SHA256SUMS.txt").write_text(
+            f"{sha256(wrong_apk)}  {wrong_apk.name}\n", encoding="utf-8"
+        )
+        errors, _stats = self.audit(no_apk_dir, "android-shell")
+        self.assertTrue(
+            any("Android shell release has no arm64 APK" in e for e in errors),
+            msg=errors,
+        )
+
+        # Missing SHA256SUMS.txt.
+        no_sums_dir = self.root / "android-shell-no-sums"
+        no_sums_dir.mkdir()
+        apk = no_sums_dir / "ImoutoLife-0.2.0-dev-shell-android-arm64.apk"
+        self._write_android_shell_apk(apk)
+        errors, _stats = self.audit(no_sums_dir, "android-shell")
+        self.assertTrue(
+            any("Android shell release missing: SHA256SUMS.txt" in e for e in errors),
+            msg=errors,
+        )
+
+    def test_android_shell_platform_rejects_apk_rule_violations(self) -> None:
+        cases = (
+            (
+                "forbidden-savedata",
+                {"extra_entries": {"assets/Data/Save/SaveData01.sav": b"DIRTY"}},
+                "forbidden save artifact",
+            ),
+            (
+                "forbidden-prev-and-bg",
+                {
+                    "extra_entries": {
+                        "assets/Data/Save/System.sav.prev": b"PREV",
+                        "assets/Data/Save/_bg_resume.sav": b"BG",
+                    }
+                },
+                "forbidden save artifact",
+            ),
+            (
+                "excluded-desktop-font",
+                {
+                    "extra_entries": {
+                        "assets/Data/◆GenJyuuGothicX-P-Bold.ttf": b"BIGFONT"
+                    }
+                },
+                "excluded desktop font",
+            ),
+            (
+                "compressed-media-pak",
+                {"media_compress": zipfile.ZIP_DEFLATED},
+                "must be uncompressed (STORE)",
+            ),
+            (
+                "missing-native-so",
+                {"omit": {"lib/arm64-v8a/libwolf_shell.so"}},
+                "missing non-empty lib/arm64-v8a/libwolf_shell.so",
+            ),
+        )
+        for name, kwargs, expected_error in cases:
+            with self.subTest(case=name):
+                out = self.root / f"android-shell-{name}"
+                out.mkdir()
+                apk = out / "ImoutoLife-0.2.0-dev-shell-android-arm64.apk"
+                self._write_android_shell_apk(apk, **kwargs)
+                (out / "SHA256SUMS.txt").write_text(
+                    f"{sha256(apk)}  {apk.name}\n", encoding="utf-8"
+                )
+                errors, _stats = self.audit(out, "android-shell")
+                self.assertTrue(
+                    any(expected_error in e for e in errors),
+                    msg=f"expected {expected_error!r} in {errors}",
+                )
+
+    def test_legacy_android_platform_remains_unchanged(self) -> None:
+        android_dir = self.root / "android-legacy"
+        android_dir.mkdir()
+        apk = android_dir / "ImoutoLife-0.1.5-android-arm64.apk"
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("AndroidManifest.xml", b"manifest")
+        readme = android_dir / "README_ANDROID.txt"
+        readme.write_text("Android readme\n", encoding="utf-8")
+        sums_line = f"{sha256(apk)}  {apk.name}\n"
+        (android_dir / "checksums.txt").write_text(sums_line, encoding="utf-8")
+        (android_dir / "SHA256SUMS.txt").write_text(sums_line, encoding="utf-8")
+
+        errors, _stats = self.audit(android_dir, "android")
+        self.assertEqual(errors, [])
+
+        readme.unlink()
+        errors, _stats = self.audit(android_dir, "android")
+        self.assertTrue(
+            any("Android release missing: README_ANDROID.txt" in e for e in errors),
+            msg=errors,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

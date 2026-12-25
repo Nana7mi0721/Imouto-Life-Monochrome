@@ -37,6 +37,9 @@ BUILD_MODE="debug"
 KEYSTORE_OPT=""
 KS_USER_OPT=""
 KS_PASS_OPT=""
+EXPECTED_RELEASE_CERT_SHA256="568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
+EXPECTED_CERT_SHA256_OPT=""
+EXPECTED_CERT_SHA256_SET=0
 GRADLE_OPT=""
 SKIP_BUILD=0
 SKIP_GRADLE=0
@@ -103,6 +106,10 @@ Usage: tools/package-shell-android.sh [options]
   --ks-user <alias>     Keystore key alias (mapped to IMOUTO_KEY_ALIAS)
   --ks-pass <pass>      Deprecated: keystore & key password on CLI (prefer
                         IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars)
+  --expected-cert-sha256 <hex>
+                        Expected --release APK signing certificate SHA-256 fingerprint
+                        (default: v0.1.5 release cert 568b54bb...d36f; also overridable
+                        via IMOUTO_EXPECTED_CERT_SHA256; empty/invalid values rejected)
   --gradle <path>       Gradle or gradlew executable (auto-detects android-shell/gradlew,
                         GRADLE_BIN, or gradle on PATH)
   --dry-run             Validate inputs/paths and print planned steps without writing files
@@ -143,6 +150,17 @@ validate_version_code() {
     if [ "$((10#$code))" -lt 106 ]; then
         die "invalid --version-code: $code (must be >= 106 to upgrade over v0.1.5 versionCode=105)"
     fi
+}
+
+normalize_cert_sha256() {
+    local raw="$1"
+    local norm
+    norm="$(printf '%s' "$raw" | tr -d ':\r\n' | tr '[:upper:]' '[:lower:]')"
+    case "$norm" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#norm}" -eq 64 ] || return 1
+    printf '%s\n' "$norm"
 }
 
 is_windows_host() {
@@ -414,45 +432,68 @@ resolve_compatible_jdk() {
 
     # Gradle 8.11.1 + AGP 8.7 require JDK 17-24 (JDK 25+ is incompatible); probe JDK 21 then 17.
     local candidates=()
-    local raw d
+    local raw
     for raw in "${JAVA21_HOME:-}" "${JAVA17_HOME:-}"; do
         [ -n "$raw" ] || continue
         candidates+=("$(to_posix_path "$raw")")
     done
+
+    append_glob_candidates() {
+        local pattern="$1"
+        local glob_matches=()
+        local m d
+        # Use compgen -G on the quoted pattern so spaces in Windows paths never word-split.
+        while IFS= read -r m; do
+            [ -n "$m" ] && glob_matches+=("$m")
+        done < <(compgen -G "$pattern" || true)
+        if [ "${#glob_matches[@]}" -gt 0 ]; then
+            while IFS= read -r d; do
+                [ -n "$d" ] && candidates+=("$d")
+            done < <(printf '%s\n' "${glob_matches[@]}" | sort -Vr)
+        fi
+    }
+
+    local pattern
+    if [ -n "${IMOUTO_JDK_SEARCH_ROOT:-}" ]; then
+        local custom_root
+        custom_root="$(to_posix_path "$IMOUTO_JDK_SEARCH_ROOT")"
+        for pattern in \
+            "$custom_root/Program Files/Java/jdk-21*" \
+            "$custom_root/Program Files/Eclipse Adoptium/jdk-21*" \
+            "$custom_root/Program Files/Microsoft/jdk-21*" \
+            "$custom_root/Program Files/Java/jdk-17*" \
+            "$custom_root/Program Files/Eclipse Adoptium/jdk-17*" \
+            "$custom_root/Program Files/Microsoft/jdk-17*"
+        do
+            append_glob_candidates "$pattern"
+        done
+    fi
 
     candidates+=(
         "/c/Program Files/Java/latest/jdk-21"
         "/c/Program Files/Java/latest/jdk-17"
     )
 
-    shopt -s nullglob
-    local glob_matches=()
-    for pattern in \
-        "/c/Program Files/Java/jdk-21*" \
-        "/d/Program Files/Java/jdk-21*" \
-        "/d/Program/Java/jdk-21*" \
-        "/c/Program Files/Eclipse Adoptium/jdk-21*" \
-        "/c/Program Files/Microsoft/jdk-21*" \
-        "/usr/lib/jvm/java-21-"* \
-        "/Library/Java/JavaVirtualMachines/jdk-21"*"/Contents/Home" \
-        "/c/Program Files/Java/jdk-17*" \
-        "/d/Program Files/Java/jdk-17*" \
-        "/d/Program/Java/jdk-17*" \
-        "/c/Program Files/Eclipse Adoptium/jdk-17*" \
-        "/c/Program Files/Microsoft/jdk-17*" \
-        "/usr/lib/jvm/java-17-"* \
-        "/Library/Java/JavaVirtualMachines/jdk-17"*"/Contents/Home"
-    do
-        glob_matches=()
-        # shellcheck disable=SC2206
-        glob_matches=($pattern)
-        if [ "${#glob_matches[@]}" -gt 0 ]; then
-            while IFS= read -r d; do
-                [ -n "$d" ] && candidates+=("$d")
-            done < <(printf '%s\n' "${glob_matches[@]}" | sort -Vr)
-        fi
+    local search_patterns=(
+        "/c/Program Files/Java/jdk-21*"
+        "/d/Program Files/Java/jdk-21*"
+        "/d/Program/Java/jdk-21*"
+        "/c/Program Files/Eclipse Adoptium/jdk-21*"
+        "/c/Program Files/Microsoft/jdk-21*"
+        "/usr/lib/jvm/java-21-*"
+        "/Library/Java/JavaVirtualMachines/jdk-21*/Contents/Home"
+        "/c/Program Files/Java/jdk-17*"
+        "/d/Program Files/Java/jdk-17*"
+        "/d/Program/Java/jdk-17*"
+        "/c/Program Files/Eclipse Adoptium/jdk-17*"
+        "/c/Program Files/Microsoft/jdk-17*"
+        "/usr/lib/jvm/java-17-*"
+        "/Library/Java/JavaVirtualMachines/jdk-17*/Contents/Home"
+    )
+
+    for pattern in "${search_patterns[@]}"; do
+        append_glob_candidates "$pattern"
     done
-    shopt -u nullglob
 
     for candidate in "${candidates[@]}"; do
         [ -d "$candidate" ] || continue
@@ -522,6 +563,121 @@ find_media_pack_bin() {
     return 1
 }
 
+APKSIGNER_BIN=""
+find_apksigner() {
+    APKSIGNER_BIN=""
+    local candidate bt_dir d resolved
+
+    if [ -n "${APKSIGNER:-}" ]; then
+        candidate="$(to_posix_path "$APKSIGNER")"
+        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]] || [[ "$candidate" == *.cmd ]]; }; then
+            APKSIGNER_BIN="$candidate"
+            return 0
+        fi
+        return 1
+    fi
+
+    local sdk_roots=()
+    [ -n "${SDK_DIR:-}" ] && sdk_roots+=("$SDK_DIR")
+    [ -n "${ANDROID_SDK_ROOT:-}" ] && sdk_roots+=("$(to_posix_path "$ANDROID_SDK_ROOT")")
+    [ -n "${ANDROID_HOME:-}" ] && sdk_roots+=("$(to_posix_path "$ANDROID_HOME")")
+
+    local sdk_root
+    for sdk_root in "${sdk_roots[@]}"; do
+        bt_dir="$sdk_root/build-tools"
+        [ -d "$bt_dir" ] || continue
+        local versions=()
+        local v
+        shopt -s nullglob
+        for v in "$bt_dir"/*; do
+            [ -d "$v" ] && versions+=("$v")
+        done
+        shopt -u nullglob
+        if [ "${#versions[@]}" -gt 0 ]; then
+            while IFS= read -r d; do
+                [ -n "$d" ] || continue
+                if is_windows_host; then
+                    for candidate in "$d/apksigner.bat" "$d/apksigner"; do
+                        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]]; }; then
+                            APKSIGNER_BIN="$candidate"
+                            return 0
+                        fi
+                    done
+                else
+                    for candidate in "$d/apksigner" "$d/apksigner.bat"; do
+                        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                            APKSIGNER_BIN="$candidate"
+                            return 0
+                        fi
+                    done
+                fi
+            done < <(printf '%s\n' "${versions[@]}" | sort -Vr)
+        fi
+    done
+
+    if is_windows_host; then
+        for candidate in apksigner.bat apksigner; do
+            resolved="$(command -v "$candidate" 2>/dev/null || true)"
+            if [ -n "$resolved" ]; then
+                APKSIGNER_BIN="$resolved"
+                return 0
+            fi
+        done
+    else
+        resolved="$(command -v apksigner 2>/dev/null || true)"
+        if [ -n "$resolved" ]; then
+            APKSIGNER_BIN="$resolved"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+verify_release_apk_cert() {
+    local apk_path="$1"
+    local expected_sha256="$2"
+    local apk_arg="$apk_path"
+    if is_windows_host; then
+        case "$APKSIGNER_BIN" in
+            *.bat|*.BAT|*.cmd|*.CMD|*.exe|*.EXE)
+                apk_arg="$(to_native_path "$apk_path")"
+                ;;
+        esac
+    fi
+
+    local verify_output status
+    set +e
+    verify_output="$("$APKSIGNER_BIN" verify --print-certs "$apk_arg" 2>&1)"
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        die "apksigner verify failed for $apk_path (exit $status):"$'\n'"$verify_output"
+    fi
+
+    local raw_digest actual_sha256
+    raw_digest="$(printf '%s\n' "$verify_output" \
+        | tr -d '\r' \
+        | { grep -iE '^[[:space:]]*Signer[[:space:]]+#1[[:space:]]+certificate[[:space:]]+SHA-256[[:space:]]+digest:' || true; } \
+        | head -n 1 \
+        | sed 's/^[^:]*:[[:space:]]*//' \
+        | tr -d '[:space:]')"
+
+    if [ -z "$raw_digest" ]; then
+        die "could not parse 'Signer #1 certificate SHA-256 digest:' from apksigner output:"$'\n'"$verify_output"
+    fi
+
+    if ! actual_sha256="$(normalize_cert_sha256 "$raw_digest")"; then
+        die "apksigner returned invalid Signer #1 SHA-256 digest '$raw_digest'"
+    fi
+
+    if [ "$actual_sha256" != "$expected_sha256" ]; then
+        die "APK signing certificate SHA-256 mismatch (incompatible with v0.1.5 upgrade signature):"$'\n'"  actual  : $actual_sha256"$'\n'"  expected: $expected_sha256 ($EXPECTED_CERT_SHA256_SOURCE)"
+    fi
+
+    echo "verified APK signing cert SHA-256: $actual_sha256 ($EXPECTED_CERT_SHA256_SOURCE)"
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version=*)     VERSION="${1#*=}"; [ -n "$VERSION" ] || die "--version requires a value"; shift ;;
@@ -546,6 +702,16 @@ while [ "$#" -gt 0 ]; do
         --ks-user)       need_arg "$@"; KS_USER_OPT="$2"; shift 2 ;;
         --ks-pass=*)     KS_PASS_OPT="${1#*=}"; [ -n "$KS_PASS_OPT" ] || die "--ks-pass requires a value"; shift ;;
         --ks-pass)       need_arg "$@"; KS_PASS_OPT="$2"; shift 2 ;;
+        --expected-cert-sha256=*)
+            EXPECTED_CERT_SHA256_SET=1
+            EXPECTED_CERT_SHA256_OPT="${1#*=}"
+            [ -n "$EXPECTED_CERT_SHA256_OPT" ] || die "--expected-cert-sha256 requires a non-empty 64-hex SHA-256 fingerprint"
+            shift ;;
+        --expected-cert-sha256)
+            need_arg "$@"
+            EXPECTED_CERT_SHA256_SET=1
+            EXPECTED_CERT_SHA256_OPT="$2"
+            shift 2 ;;
         --gradle=*)      GRADLE_OPT="${1#*=}"; [ -n "$GRADLE_OPT" ] || die "--gradle requires a value"; shift ;;
         --gradle)        need_arg "$@"; GRADLE_OPT="$2"; shift 2 ;;
         --debug)         BUILD_MODE="debug"; shift ;;
@@ -611,6 +777,22 @@ if [ "$BUILD_MODE" = "release" ]; then
     if [ -z "$KEYSTORE_PASS" ]; then
         die "--release requires IMOUTO_KEYSTORE_PASSWORD (env var recommended; or --ks-pass)"
     fi
+fi
+
+ACTIVE_EXPECTED_CERT_SHA256=""
+EXPECTED_CERT_SHA256_SOURCE=""
+if [ "$EXPECTED_CERT_SHA256_SET" -eq 1 ]; then
+    ACTIVE_EXPECTED_CERT_SHA256="$(normalize_cert_sha256 "$EXPECTED_CERT_SHA256_OPT")" || \
+        die "invalid --expected-cert-sha256: expected a non-empty 64-hex-char SHA-256 fingerprint (colons optional)"
+    EXPECTED_CERT_SHA256_SOURCE="--expected-cert-sha256"
+elif [ "${IMOUTO_EXPECTED_CERT_SHA256+set}" = "set" ]; then
+    ACTIVE_EXPECTED_CERT_SHA256="$(normalize_cert_sha256 "$IMOUTO_EXPECTED_CERT_SHA256")" || \
+        die "invalid IMOUTO_EXPECTED_CERT_SHA256: expected a non-empty 64-hex-char SHA-256 fingerprint (colons optional)"
+    EXPECTED_CERT_SHA256_SOURCE="IMOUTO_EXPECTED_CERT_SHA256 env"
+else
+    ACTIVE_EXPECTED_CERT_SHA256="$(normalize_cert_sha256 "$EXPECTED_RELEASE_CERT_SHA256")" || \
+        die "internal error: invalid default EXPECTED_RELEASE_CERT_SHA256"
+    EXPECTED_CERT_SHA256_SOURCE="default (v0.1.5 release cert)"
 fi
 
 if [ "$BUILD_MODE" = "release" ]; then
@@ -759,6 +941,9 @@ SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
 echo "==> wolf-shell Android APK packager"
 echo "    version     : $VERSION ($BUILD_MODE, task=$GRADLE_TASK)"
 echo "    version-code: $VERSION_CODE"
+if [ "$BUILD_MODE" = "release" ]; then
+    echo "    cert-sha256 : $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
+fi
 echo "    data-root   : $DATA_ROOT"
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    media-pak   : $MEDIA_PAK_SRC ($MEDIA_PAK_MODE)"
@@ -900,8 +1085,11 @@ PY
         echo "    would inspect : lib/arm64-v8a/libwolf_shell.so, uncompressed assets/Data/media.pak,"
         echo "                    assets/Data/staging_manifest.txt, assets/Data/.staging_stamp,"
         echo "                    assets/Data/Save/System.sav, zero SaveData*.sav"
+        if [ "$BUILD_MODE" = "release" ]; then
+            echo "    would verify  : apksigner certificate SHA-256 == $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
+        fi
         echo "    would write   : $SUMS_PATH (LF, double-space SHA-256)"
-        echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $OUT_DIR --platform generic"
+        echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $OUT_DIR --platform android-shell"
     fi
     echo "dry-run: exiting without modifying any files."
     exit 0
@@ -1335,6 +1523,14 @@ print(
 )
 PY
 
+if [ "$BUILD_MODE" = "release" ]; then
+    if ! find_apksigner; then
+        die "apksigner not found (checked APKSIGNER, Android SDK build-tools, and PATH); required to verify --release APK certificate fingerprint"
+    fi
+    echo "    apksigner   : $APKSIGNER_BIN"
+    verify_release_apk_cert "$APK_PATH" "$ACTIVE_EXPECTED_CERT_SHA256"
+fi
+
 "$PYTHON_BIN" - \
     "$(to_native_path "$SUMS_PATH")" \
     "$(to_native_path "$APK_PATH")" <<'PY'
@@ -1361,7 +1557,7 @@ PY
 
 "$PYTHON_BIN" "$(to_native_path "$RELEASE_AUDIT_TOOL")" \
     --dist "$(to_native_path "$OUT_DIR")" \
-    --platform generic
+    --platform android-shell
 
 echo "==> Android shell APK package ready"
 echo "    apk  : $APK_PATH"
