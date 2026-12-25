@@ -582,22 +582,29 @@ impl PagedAtlas {
             victim.sealed = dedicated;
             victim.last_used_frame = self.frame_counter;
             let packed = req.pack_into(&mut victim.atlas);
+            let Some(rect) = packed else {
+                victim.atlas.clear_to_empty();
+                victim.oversized = false;
+                victim.pinned = false;
+                victim.sealed = false;
+                victim.last_used_frame = 0;
+                let rev = self.bump_revision();
+                self.pages[victim_idx].revision = rev;
+                self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
+                return None;
+            };
             let page_size = victim.atlas.size();
-            if packed.is_some() && victim.atlas.is_nearly_full() {
+            if victim.atlas.is_nearly_full() {
                 victim.sealed = true;
             }
             let rev = self.bump_revision();
             self.pages[victim_idx].revision = rev;
-            if let Some(rect) = packed {
-                self.record_in_index(victim_idx, rect, &req);
-                return Some(AtlasSlot {
-                    page: victim_idx as u32,
-                    page_size,
-                    rect,
-                });
-            }
-            self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
-            return None;
+            self.record_in_index(victim_idx, rect, &req);
+            return Some(AtlasSlot {
+                page: victim_idx as u32,
+                page_size,
+                rect,
+            });
         }
 
         // Every non-pinned page was already drawn on this frame; evicting one now
@@ -1679,5 +1686,50 @@ mod tests {
         let mut out = vec![0u8; (target[0] * target[1] * 4) as usize];
         assert!(atlas.copy_page_content_pixels(1, target, &mut out));
         assert_eq!(&out[..4], &[0x88, 0x88, 0x88, 0x88]);
+    }
+
+    #[test]
+    fn eviction_reuse_pack_failure_resets_victim_page_to_clean_empty_state() {
+        let mut atlas = PagedAtlas::with_limits(64, 2, 256);
+        let p0 = atlas.add("p0", &solid_image(64, 64, 0x11)).expect("p0");
+        assert_eq!(p0.page, 0);
+        let rev0_before = atlas.page_revision(0);
+
+        atlas.begin_frame();
+        let p1 = atlas.add("p1", &solid_image(64, 64, 0x22)).expect("p1");
+        assert_eq!(p1.page, 1);
+
+        atlas.begin_frame();
+        let small = solid_image(64, 64, 0xFF);
+        // Oversized dedicated request (`128x128 > 64`) evicts page 0 and then fails inside
+        // `pack_into` because the source region extends beyond `small`.
+        let failed = atlas.pack_miss(PackRequest::Region {
+            name: "bad",
+            atlas_key: "bad#10,0,128,128",
+            image: &small,
+            src: [10, 0, 128, 128],
+        });
+        assert!(failed.is_none());
+        assert!(atlas.entry("p0").is_none());
+        assert_eq!(atlas.entry("p1"), Some(p1));
+        assert!(atlas.pages[0].atlas.is_empty());
+        assert!(!atlas.page_has_pixels(0));
+        assert_eq!(atlas.page_content_size(0), [0, 0]);
+        assert!(!atlas.page_is_oversized(0));
+        assert!(!atlas.pages[0].pinned);
+        assert!(!atlas.page_is_sealed(0));
+        assert_eq!(atlas.pages[0].last_used_frame, 0);
+        assert!(atlas.page_revision(0) > rev0_before);
+        assert_eq!(atlas.misses().len(), 1);
+        assert_eq!(atlas.misses()[0].key, "bad#10,0,128,128");
+        assert_eq!(atlas.misses()[0].reason, AtlasMissReason::TooLarge);
+
+        // The cleaned slot can be immediately reused on the same frame.
+        let reused = atlas
+            .add("p2", &solid_image(32, 32, 0x33))
+            .expect("cleaned victim slot is reusable");
+        assert_eq!(reused.page, 0);
+        assert!(atlas.page_has_pixels(0));
+        assert!(!atlas.page_is_oversized(0));
     }
 }

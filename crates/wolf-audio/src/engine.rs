@@ -1179,10 +1179,15 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    // Owned by the callback closure and reused, so steady-state callbacks do not
-    // allocate while converting the mixer's f32 output to the device format.
-    let initial_cap = channels.saturating_mul(4096).max(16_384);
-    let mut scratch: Vec<f32> = Vec::with_capacity(initial_cap);
+    // Owned by the callback closure and pre-sized up front on the control thread so
+    // the RT callback never allocates or grows the buffer even on bursty period sizes.
+    let initial_samples = if channels == 0 {
+        0
+    } else {
+        let frames = 16_384usize.div_ceil(channels).max(4096);
+        channels.saturating_mul(frames)
+    };
+    let mut scratch: Vec<f32> = vec![0.0; initial_samples];
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
@@ -1199,18 +1204,20 @@ where
     Ok(stream)
 }
 
-/// Fill one output callback from the mixer.
+/// Fill one output callback from the mixer without heap allocation or blocking.
 ///
 /// `try_lock` instead of `lock`: this runs on the audio thread, and blocking there
 /// while another thread holds the mixer can glitch the device. If the lock is busy,
-/// the callback emits silence instead of waiting. `scratch` is owned by the stream
-/// closure and reused across callbacks, so there is no per-callback allocation once
-/// it has grown to the largest callback seen.
+/// the callback emits silence instead of waiting.
+///
+/// `scratch` is pre-allocated on the control thread; if a callback buffer exceeds
+/// `scratch.capacity()`, output is rendered in channel-aligned chunks within the
+/// existing capacity so the RT thread never reallocates.
 fn fill_output<T>(mixer: &Mutex<Mixer>, scratch: &mut Vec<f32>, channels: usize, data: &mut [T])
 where
     T: SizedSample + FromSample<f32>,
 {
-    if channels == 0 {
+    if channels == 0 || data.len() < channels {
         for sample in data.iter_mut() {
             *sample = T::from_sample(0.0f32);
         }
@@ -1228,14 +1235,36 @@ where
             return;
         }
     };
-    if scratch.len() < samples {
-        scratch.resize(samples, 0.0);
+    let cap_aligned = (scratch.capacity() / channels) * channels;
+    if cap_aligned >= channels {
+        let chunk_samples = cap_aligned.min(samples);
+        if scratch.len() < chunk_samples {
+            // `chunk_samples <= cap_aligned <= scratch.capacity()`, so this never reallocates.
+            scratch.resize(chunk_samples, 0.0);
+        }
+        for dst_chunk in data[..samples].chunks_mut(chunk_samples) {
+            let n = dst_chunk.len();
+            guard.render_into(&mut scratch[..n]);
+            for (dst, &src) in dst_chunk.iter_mut().zip(scratch[..n].iter()) {
+                *dst = T::from_sample(src);
+            }
+        }
+    } else if channels <= usize::from(crate::decode::MAX_CHANNELS) {
+        // Under-capacity scratch buffer: render frame-by-frame on the stack so RT
+        // callbacks stay strictly allocation-free and cannot loop indefinitely.
+        let mut frame_buf = [0.0f32; crate::decode::MAX_CHANNELS as usize];
+        for dst_frame in data[..samples].chunks_exact_mut(channels) {
+            guard.render_into(&mut frame_buf[..channels]);
+            for (dst, &src) in dst_frame.iter_mut().zip(frame_buf[..channels].iter()) {
+                *dst = T::from_sample(src);
+            }
+        }
+    } else {
+        for dst in data[..samples].iter_mut() {
+            *dst = T::from_sample(0.0f32);
+        }
     }
-    guard.render_into(&mut scratch[..samples]);
     drop(guard);
-    for (dst, &src) in data[..samples].iter_mut().zip(scratch[..samples].iter()) {
-        *dst = T::from_sample(src);
-    }
     for dst in data[samples..].iter_mut() {
         *dst = T::from_sample(0.0f32);
     }
@@ -1277,14 +1306,78 @@ mod tests {
         let mut mixer = Mixer::new(48_000, 2);
         mixer.play_se(constant(0.25, 64, 48_000, 1), 1.0);
         let mixer = Mutex::new(mixer);
-        let mut scratch = Vec::new();
+        let mut scratch = vec![0.0f32; 8];
+        let cap_before = scratch.capacity();
         let mut data = [9.0f32; 5]; // two stereo frames plus one stranded sample
 
         fill_output(&mixer, &mut scratch, 2, &mut data);
 
         assert_eq!(&data[..4], &[0.25f32; 4]);
         assert_eq!(data[4], 0.0);
-        assert_eq!(scratch.len(), 4);
+        assert_eq!(scratch.capacity(), cap_before);
+    }
+
+    #[test]
+    fn fill_output_chunks_large_buffers_without_reallocating_scratch() {
+        let make_audio = |rate: u32, channels: u16, frames: usize, phase: f32| DecodedAudio {
+            sample_rate: rate,
+            channels,
+            samples: (0..frames * usize::from(channels))
+                .map(|i| ((i as f32 * 0.13 + phase).sin()) * 0.4)
+                .collect(),
+            loop_start: None,
+            loop_end: None,
+        };
+        let make_mixer = || {
+            let mut m = Mixer::new(48_000, 2);
+            m.play_bgm_with_options(make_audio(44_100, 2, 256, 0.0), true, 0.8, 2, 1.05);
+            m.play_se_shared(Arc::new(make_audio(48_000, 1, 90, 1.0)), 0.6, 1, 0.95);
+            m
+        };
+
+        let total_frames = 137;
+        let channels = 2usize;
+        let total_samples = total_frames * channels;
+        let mut expected = vec![0.0f32; total_samples];
+        make_mixer().render_into(&mut expected);
+
+        // Unaligned small capacity (11 samples -> 10 sample chunks = 5 stereo frames per chunk),
+        // with one trailing partial sample in `data` to verify tail zeroing too.
+        let mixer = Mutex::new(make_mixer());
+        let mut scratch = Vec::with_capacity(11);
+        let cap_before = scratch.capacity();
+        let ptr_before = scratch.as_ptr();
+        let mut data = vec![9.0f32; total_samples + 1];
+
+        fill_output(&mixer, &mut scratch, channels, &mut data);
+
+        assert_eq!(&data[..total_samples], expected.as_slice());
+        assert_eq!(data[total_samples], 0.0);
+        assert_eq!(
+            scratch.capacity(),
+            cap_before,
+            "RT fill_output must never grow scratch capacity"
+        );
+        assert_eq!(
+            scratch.as_ptr(),
+            ptr_before,
+            "RT fill_output must not reallocate scratch buffer"
+        );
+
+        // Also verify under-capacity scratch (`capacity < channels`) renders identically
+        // without allocating or looping indefinitely.
+        for cap in [0usize, 1] {
+            let mixer_small = Mutex::new(make_mixer());
+            let mut tiny_scratch = Vec::with_capacity(cap);
+            let tiny_cap = tiny_scratch.capacity();
+            let mut tiny_data = vec![9.0f32; total_samples + 1];
+
+            fill_output(&mixer_small, &mut tiny_scratch, channels, &mut tiny_data);
+
+            assert_eq!(&tiny_data[..total_samples], expected.as_slice());
+            assert_eq!(tiny_data[total_samples], 0.0);
+            assert_eq!(tiny_scratch.capacity(), tiny_cap);
+        }
     }
 
     #[test]

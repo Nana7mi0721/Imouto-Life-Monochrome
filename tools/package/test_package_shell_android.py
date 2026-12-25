@@ -78,6 +78,7 @@ class PackageShellAndroidTests(unittest.TestCase):
             "IMOUTO_COMPILE_SDK",
             "APKSIGNER",
             "GRADLE_BIN",
+            "MEDIA_PACK_BIN",
             "JAVA21_HOME",
             "JAVA17_HOME",
         ):
@@ -85,14 +86,21 @@ class PackageShellAndroidTests(unittest.TestCase):
         return env
 
     def _create_synthetic_inputs(
-        self, *, media_payload: bytes = b"WOLFPAK-synthetic-media-archive-v1"
+        self,
+        *,
+        media_payload: bytes = b"WOLFPAK-synthetic-media-archive-v1",
+        include_media: bool = False,
     ) -> tuple[Path, Path, Path, Path]:
         mock_data = self.root / "synthetic_data"
         entries = release_data.read_manifest(MANIFEST_PATH)
-        non_media = release_data.filter_entries(
-            entries, list(release_data.MEDIA_PREFIXES)
+        selected_entries = (
+            entries
+            if include_media
+            else release_data.filter_entries(
+                entries, list(release_data.MEDIA_PREFIXES)
+            )
         )
-        for rel in non_media:
+        for rel in selected_entries:
             target = mock_data.joinpath(*Path(rel).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(f"synthetic:{rel}\n".encode("utf-8"))
@@ -778,19 +786,68 @@ class PackageShellAndroidTests(unittest.TestCase):
         java_bin.chmod(0o755)
         return jdk_dir
 
-    def _make_mock_gradle(self, script_path: Path) -> Path:
+    @contextmanager
+    def _preserve_default_media_pak(self):
+        """Back up and restore work/out/android/media.pak when exercising build-pack."""
+        default_pak = REPO_ROOT / "work" / "out" / "android" / "media.pak"
+        backup_pak = self.root / "backup-default-media.pak"
+        had_pak = default_pak.is_file()
+        if had_pak:
+            shutil.move(str(default_pak), str(backup_pak))
+        try:
+            yield default_pak
+        finally:
+            if default_pak.is_file():
+                default_pak.unlink()
+            if had_pak and backup_pak.is_file():
+                default_pak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(backup_pak), str(default_pak))
+
+    def _make_stub_media_pack(self, script_path: Path, payload: bytes) -> Path:
         script_path.parent.mkdir(parents=True, exist_ok=True)
+        payload_file = script_path.with_suffix(".payload")
+        payload_file.write_bytes(payload)
         script_path.write_text(
-            """#!/usr/bin/env bash
+            f"""#!/usr/bin/env bash
 set -euo pipefail
-task="${1:-:app:assembleDebug}"
+OUT=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) OUT="$2"; shift 2 ;;
+        --root|--manifest|--compression|--zstd-level|--include-prefix) shift 2 ;;
+        *) echo "unexpected arg: $1" >&2; exit 2 ;;
+    esac
+done
+[ -n "$OUT" ] || {{ echo "missing --output" >&2; exit 2; }}
+cp -- "$(dirname "$0")/{payload_file.name}" "$OUT"
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        script_path.chmod(0o755)
+        return script_path
+
+    def _make_mock_gradle(
+        self,
+        script_path: Path,
+        *,
+        extra_apk_entries: dict[str, bytes] | None = None,
+    ) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_repr = repr(
+            {k: v.decode("latin1") for k, v in (extra_apk_entries or {}).items()}
+        )
+        script_path.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+task="${{1:-:app:assembleDebug}}"
 if [ "$task" = ":app:assembleRelease" ]; then
     out_apk="app/build/outputs/apk/release/app-release.apk"
 else
     out_apk="app/build/outputs/apk/debug/app-debug.apk"
 fi
 mkdir -p "$(dirname "$out_apk")"
-python_bin="${PYTHON_BIN:-python}"
+python_bin="${{PYTHON_BIN:-python}}"
 "$python_bin" - "$out_apk" <<'PY'
 import os
 import sys
@@ -801,6 +858,7 @@ out_apk = Path(sys.argv[1])
 main_dir = Path("app/src/main")
 data_dir = main_dir / "assets" / "Data"
 so_path = main_dir / "jniLibs" / "arm64-v8a" / "libwolf_shell.so"
+extra_entries = {extra_repr}
 
 with zipfile.ZipFile(out_apk, "w") as zf:
     zf.write(so_path, "lib/arm64-v8a/libwolf_shell.so", compress_type=zipfile.ZIP_DEFLATED)
@@ -809,7 +867,9 @@ with zipfile.ZipFile(out_apk, "w") as zf:
             full = Path(root) / fname
             rel = full.relative_to(data_dir).as_posix()
             comp = zipfile.ZIP_STORED if rel == "media.pak" else zipfile.ZIP_DEFLATED
-            zf.write(full, f"assets/Data/{rel}", compress_type=comp)
+            zf.write(full, f"assets/Data/{{rel}}", compress_type=comp)
+    for entry_name, raw_latin1 in extra_entries.items():
+        zf.writestr(entry_name, raw_latin1.encode("latin1"), compress_type=zipfile.ZIP_DEFLATED)
 PY
 """,
             encoding="utf-8",
@@ -1190,6 +1250,237 @@ exit {exit_code}
         )
         self.assertIn("Windows Drive Space/Program Files/Java/jdk-21.0.9", res.stdout)
         self.assertIn("overriding incompatible JDK 27", res.stdout)
+
+    def test_save_dir_only_allows_system_sav_in_stage_and_apk(self) -> None:
+        import zipfile
+
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        # Add miscellaneous files under source Save/ in addition to SaveData01.sav.
+        (mock_data / "Save" / "misc.dat").write_bytes(b"MISC-SAVE-JUNK")
+        (mock_data / "Save" / "System.sav.bak").write_bytes(b"BACKUP-JUNK")
+        nested_dir = mock_data / "Save" / "nested"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        (nested_dir / "notes.txt").write_bytes(b"NESTED-JUNK")
+
+        sdk_dir = self._make_synthetic_sdk(self.root / "sdk-save-check")
+        jdk21 = self._make_fake_jdk(self.root / "jdk-21-save", "21.0.5")
+        gradle_clean = self._make_mock_gradle(self.root / "gradle-clean")
+        gradle_misc = self._make_mock_gradle(
+            self.root / "gradle-misc",
+            extra_apk_entries={"assets/Data/Save/extra.dat": b"STRAY-FILE"},
+        )
+        gradle_savedata = self._make_mock_gradle(
+            self.root / "gradle-savedata",
+            extra_apk_entries={"assets/Data/Save/SaveData01.sav": b"STRAY-SLOT"},
+        )
+
+        env = self._clean_env()
+        env["ANDROID_HOME"] = str(sdk_dir)
+        env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+        env["JAVA_HOME"] = str(jdk21)
+
+        def run_with(gradle_bin: Path, out_dir: Path):
+            return self._run_script(
+                [
+                    "--version",
+                    "0.2.0-save",
+                    "--debug",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-pak",
+                    str(media_pak),
+                    "--so",
+                    str(dummy_so),
+                    "--out-dir",
+                    str(out_dir),
+                    "--gradle",
+                    str(gradle_bin),
+                    "--skip-build",
+                ],
+                env=env,
+            )
+
+        with self._preserve_android_shell_outputs():
+            # Clean build strips all source Save/ extras and ships only System.sav.
+            out_ok = self.root / "dist-save-ok"
+            res_ok = run_with(gradle_clean, out_ok)
+            self.assertEqual(
+                res_ok.returncode,
+                0,
+                msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
+            )
+            apk_ok = out_ok / "ImoutoLife-0.2.0-save-shell-android-arm64.apk"
+            with zipfile.ZipFile(apk_ok, "r") as zf:
+                save_entries = sorted(
+                    n for n in zf.namelist() if n.lower().startswith("assets/data/save/")
+                )
+                self.assertEqual(save_entries, ["assets/Data/Save/System.sav"])
+                self.assertEqual(
+                    zf.read("assets/Data/Save/System.sav"), clean_sys.read_bytes()
+                )
+
+            # APK with miscellaneous extra file under assets/Data/Save/ MUST fail.
+            out_misc = self.root / "dist-save-misc"
+            res_misc = run_with(gradle_misc, out_misc)
+            self.assertNotEqual(res_misc.returncode, 0)
+            self.assertIn("assets/Data/Save/ must contain only System.sav", res_misc.stderr)
+            self.assertIn("extra.dat", res_misc.stderr)
+            self.assertFalse((out_misc / "SHA256SUMS.txt").exists())
+
+            # APK with SaveData01.sav under assets/Data/Save/ MUST fail.
+            out_slot = self.root / "dist-save-slot"
+            res_slot = run_with(gradle_savedata, out_slot)
+            self.assertNotEqual(res_slot.returncode, 0)
+            self.assertIn("forbidden save artifact", res_slot.stderr)
+            self.assertFalse((out_slot / "SHA256SUMS.txt").exists())
+
+    def test_media_pack_bin_env_override_and_invalid_error(self) -> None:
+        mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
+        stub_payload = b"WOLFPAK-from-MEDIA_PACK_BIN-override-v1"
+        stub_bin = self._make_stub_media_pack(
+            self.root / "media pack dir" / "stub media-pack.sh", stub_payload
+        )
+
+        # 1) --dry-run respects MEDIA_PACK_BIN (including paths with spaces).
+        env_ok = self._clean_env()
+        env_ok["MEDIA_PACK_BIN"] = str(stub_bin)
+        res_dry = self._run_script(
+            [
+                "--version",
+                "0.2.0-mp",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--skip-gradle",
+                "--dry-run",
+            ],
+            env=env_ok,
+        )
+        self.assertEqual(
+            res_dry.returncode,
+            0,
+            msg=f"stdout:\n{res_dry.stdout}\nstderr:\n{res_dry.stderr}",
+        )
+        self.assertIn("media-pack available:", res_dry.stdout)
+        self.assertIn("stub media-pack.sh", res_dry.stdout)
+
+        # 2) Real build-pack run uses MEDIA_PACK_BIN without clobbering it.
+        stage_out = self.root / "stage media pack"
+        with self._preserve_default_media_pak():
+            res_real = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-mp",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--skip-gradle",
+                    "--stage-out",
+                    str(stage_out),
+                ],
+                env=env_ok,
+            )
+            self.assertEqual(
+                res_real.returncode,
+                0,
+                msg=f"stdout:\n{res_real.stdout}\nstderr:\n{res_real.stderr}",
+            )
+            self.assertEqual(
+                (stage_out / "Data" / "media.pak").read_bytes(), stub_payload
+            )
+
+        # 3) Non-existent MEDIA_PACK_BIN fails fast in real run and warns in dry-run.
+        env_bad = self._clean_env()
+        env_bad["MEDIA_PACK_BIN"] = str(self.root / "no-such-media-pack")
+        res_bad_dry = self._run_script(
+            [
+                "--version",
+                "0.2.0-mp",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--skip-gradle",
+                "--dry-run",
+            ],
+            env=env_bad,
+        )
+        self.assertEqual(res_bad_dry.returncode, 0, msg=res_bad_dry.stderr)
+        self.assertIn("MEDIA_PACK_BIN", res_bad_dry.stderr)
+
+        with self._preserve_default_media_pak():
+            res_bad_real = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-mp",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--skip-gradle",
+                ],
+                env=env_bad,
+            )
+            self.assertNotEqual(res_bad_real.returncode, 0)
+            self.assertIn("MEDIA_PACK_BIN", res_bad_real.stderr)
+
+    def test_script_hygiene_env_stderr_and_safe_drive_root_loop(self) -> None:
+        android_pkg_text = SCRIPT_PATH.read_text(encoding="utf-8")
+        build_android_text = (REPO_ROOT / "tools" / "build-shell-android.sh").read_text(
+            encoding="utf-8"
+        )
+
+        # Neither script may swallow env.sh stderr with 2>&1.
+        self.assertNotIn("env.sh >/dev/null 2>&1", android_pkg_text)
+        self.assertNotIn("env.sh >/dev/null 2>&1", build_android_text)
+
+        # windows_drive_roots must be read with while IFS= read -r raw (not unquoted word-split for).
+        self.assertNotIn("for raw in $(windows_drive_roots)", android_pkg_text)
+        self.assertIn("while IFS= read -r raw", android_pkg_text)
+        self.assertIn("< <(windows_drive_roots)", android_pkg_text)
+
+        # End-to-end staging with spaces in data-root, system-save, media-pak, and stage-out.
+        spaced_base = self.root / "dir with spaces"
+        spaced_base.mkdir(parents=True, exist_ok=True)
+        mock_data, clean_sys, media_pak, _ = self._create_synthetic_inputs()
+        spaced_data = spaced_base / "game data"
+        spaced_sys = spaced_base / "retail save" / "System.sav"
+        spaced_pak = spaced_base / "media archive.pak"
+        spaced_stage = spaced_base / "stage output"
+        shutil.move(str(mock_data), str(spaced_data))
+        spaced_sys.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(clean_sys, spaced_sys)
+        shutil.copy2(media_pak, spaced_pak)
+
+        res = self._run_script(
+            [
+                "--version",
+                "0.2.0-space",
+                "--data-root",
+                str(spaced_data),
+                "--system-save",
+                str(spaced_sys),
+                "--media-pak",
+                str(spaced_pak),
+                "--skip-build",
+                "--skip-gradle",
+                "--stage-out",
+                str(spaced_stage),
+            ]
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+        )
+        self.assertEqual(
+            sorted(p.name for p in (spaced_stage / "Data" / "Save").iterdir()),
+            ["System.sav"],
+        )
 
 
 if __name__ == "__main__":

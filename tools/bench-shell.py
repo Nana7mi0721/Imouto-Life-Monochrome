@@ -13,6 +13,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+import math
 import os
 import re
 import shlex
@@ -289,9 +290,30 @@ def parse_render_selection(stdout: Optional[str]) -> dict[str, str]:
 
 
 def bytes_to_mib(value: Optional[int | float]) -> Optional[float]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
-    return float(value) / float(BYTES_PER_MIB)
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric / float(BYTES_PER_MIB)
+
+
+def _resolve_peak_rss_mib(metrics: Mapping[str, Any]) -> Optional[float]:
+    if "peak_rss_bytes" in metrics and metrics["peak_rss_bytes"] is not None:
+        return bytes_to_mib(metrics["peak_rss_bytes"])
+    if "peak_rss_mib" in metrics:
+        raw_mib = metrics["peak_rss_mib"]
+        if raw_mib is None or isinstance(raw_mib, bool):
+            return None
+        try:
+            numeric = float(raw_mib)
+        except (TypeError, ValueError):
+            return None
+        return numeric if math.isfinite(numeric) else None
+    return None
 
 
 def evaluate_budget(
@@ -305,8 +327,11 @@ def evaluate_budget(
     failures: list[str] = []
     warnings: list[str] = []
 
-    peak_rss_mib = bytes_to_mib(metrics.get("peak_rss_bytes"))
-    if peak_rss_mib is not None:
+    peak_rss_mib = _resolve_peak_rss_mib(metrics)
+    if peak_rss_mib is None or not math.isfinite(peak_rss_mib):
+        if budget.max_rss_mib is not None:
+            failures.append("missing/invalid peak_rss_mib")
+    else:
         if budget.max_rss_mib is not None and peak_rss_mib > budget.max_rss_mib:
             failures.append(
                 f"peak_rss_mib {peak_rss_mib:.1f} > {budget.max_rss_mib:.1f}"
@@ -327,13 +352,20 @@ def evaluate_budget(
 
     if budget.min_one_percent_low_fps is not None:
         low_fps_raw = metrics.get("one_percent_low_fps")
-        if low_fps_raw is None:
+        if low_fps_raw is None or isinstance(low_fps_raw, bool):
             failures.append("missing one_percent_low_fps")
-        elif float(low_fps_raw) < budget.min_one_percent_low_fps:
-            failures.append(
-                f"one_percent_low_fps {float(low_fps_raw):.2f} < "
-                f"{budget.min_one_percent_low_fps:.2f}"
-            )
+        else:
+            try:
+                low_fps = float(low_fps_raw)
+            except (TypeError, ValueError):
+                low_fps = float("nan")
+            if not math.isfinite(low_fps):
+                failures.append("invalid one_percent_low_fps")
+            elif low_fps < budget.min_one_percent_low_fps:
+                failures.append(
+                    f"one_percent_low_fps {low_fps:.2f} < "
+                    f"{budget.min_one_percent_low_fps:.2f}"
+                )
 
     if failures:
         return "FAIL", failures + warnings
@@ -623,20 +655,17 @@ def run_scenario(
     if metrics is not None:
         enriched_metrics = dict(metrics)
         enriched_metrics.update(render_selection)
+        start_rss_mib = bytes_to_mib(metrics.get("start_rss_bytes"))
+        peak_rss_mib = bytes_to_mib(metrics.get("peak_rss_bytes"))
+        end_rss_mib = bytes_to_mib(metrics.get("end_rss_bytes"))
         enriched_metrics["start_rss_mib"] = (
-            round(bytes_to_mib(metrics.get("start_rss_bytes")), 3)
-            if metrics.get("start_rss_bytes") is not None
-            else None
+            round(start_rss_mib, 3) if start_rss_mib is not None else None
         )
         enriched_metrics["peak_rss_mib"] = (
-            round(bytes_to_mib(metrics.get("peak_rss_bytes")), 3)
-            if metrics.get("peak_rss_bytes") is not None
-            else None
+            round(peak_rss_mib, 3) if peak_rss_mib is not None else None
         )
         enriched_metrics["end_rss_mib"] = (
-            round(bytes_to_mib(metrics.get("end_rss_bytes")), 3)
-            if metrics.get("end_rss_bytes") is not None
-            else None
+            round(end_rss_mib, 3) if end_rss_mib is not None else None
         )
 
     return {

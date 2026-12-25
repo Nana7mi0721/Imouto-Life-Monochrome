@@ -577,12 +577,25 @@ fn base_can_be_evicted_and_reloaded_for_a_delta() {
     assets.set_cache_byte_limit(72);
     assets.load("Picture/filler.png").expect("filler loads");
     assert!(
+        assets.cached("Picture/delta.png").is_none(),
+        "the non-base delta must be evicted before its active base image"
+    );
+    assert!(
+        assets.cached("Picture/base.png").is_some(),
+        "the active delta base stays cached while a non-base entry can be evicted"
+    );
+    assets.set_cache_byte_limit(36);
+    let tight = assets
+        .load("Picture/delta.png")
+        .expect("delta reloads under tight budget");
+    assert_eq!(tight.rgba, expected_mode1());
+    assert!(
         assets.cached("Picture/base.png").is_none(),
-        "the base is the oldest entry and must be evicted first"
+        "when only the base can be evicted, the fallback pass evicts it"
     );
     assert!(
         assets.cached("Picture/delta.png").is_some(),
-        "the composed delta stays cached when only its base is evicted"
+        "the composed delta stays cached when its base is evicted"
     );
     assets.set_cache_byte_limit(0);
     assert!(assets.cached("Picture/delta.png").is_none());

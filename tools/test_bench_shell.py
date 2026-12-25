@@ -245,7 +245,7 @@ class BenchShellUnitTests(unittest.TestCase):
         self.assertEqual(status, "FAIL")
         self.assertEqual(len(reasons), 3)
 
-        # Missing RSS (unsupported platform) does not fail budget.
+        # Missing RSS fails explicitly when max_rss_mib is budgeted.
         status, reasons = bench_shell.evaluate_budget(
             {
                 "peak_rss_bytes": None,
@@ -254,8 +254,114 @@ class BenchShellUnitTests(unittest.TestCase):
             },
             title_budget,
         )
-        self.assertEqual(status, "PASS")
-        self.assertEqual(reasons, [])
+        self.assertEqual(status, "FAIL")
+        self.assertTrue(any("peak_rss_mib" in item for item in reasons))
+
+    def test_budget_evaluation_missing_and_non_finite_peak_rss(self) -> None:
+        title_budget = bench_shell.SCENARIOS_BY_NAME["title_120f"].budget
+        no_rss_budget = bench_shell.SCENARIOS_BY_NAME["eyecare_night_120f"].budget
+
+        bad_rss_cases = (
+            ("peak_rss_bytes=None", {"peak_rss_bytes": None}),
+            ("missing_rss_key", {}),
+            ("peak_rss_bytes=nan", {"peak_rss_bytes": float("nan")}),
+            ("peak_rss_bytes=inf", {"peak_rss_bytes": float("inf")}),
+            ("peak_rss_mib=None", {"peak_rss_mib": None}),
+            ("peak_rss_mib=nan", {"peak_rss_mib": float("nan")}),
+            ("peak_rss_mib=-inf", {"peak_rss_mib": float("-inf")}),
+        )
+
+        for label, rss_fields in bad_rss_cases:
+            metrics = {
+                **rss_fields,
+                "perf_spike_count": 0,
+                "one_percent_low_fps": 60.0,
+            }
+            with self.subTest(budget="max_rss_mib", case=label):
+                status, reasons = bench_shell.evaluate_budget(metrics, title_budget)
+                self.assertEqual(status, "FAIL")
+                self.assertTrue(
+                    any("missing/invalid peak_rss_mib" in item for item in reasons),
+                    msg=reasons,
+                )
+
+            with self.subTest(budget="no_max_rss_mib", case=label):
+                status, reasons = bench_shell.evaluate_budget(metrics, no_rss_budget)
+                self.assertEqual(status, "PASS")
+                self.assertEqual(reasons, [])
+
+    def test_end_to_end_null_rss_fails_rss_budget_but_passes_unbudgeted_scenario(
+        self,
+    ) -> None:
+        mock_bin, data_root, _source_sav, _out_dir = self._make_mock_fixture()
+        env = {
+            **{
+                k: v
+                for k, v in subprocess.os.environ.items()
+                if k != "MOCK_SHELL_MODE"
+            },
+            "MOCK_SHELL_MODE": "null_rss",
+        }
+
+        title_out = self.root / "bench_out_null_rss_title"
+        proc_title = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_SCRIPT),
+                "--bin",
+                str(mock_bin),
+                "--data-root",
+                str(data_root),
+                "--out-dir",
+                str(title_out),
+                "--scenarios",
+                "title_120f",
+                "--strict",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_title.returncode, 1)
+        title_payload = json.loads(
+            (title_out / "bench_summary.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(title_payload["overall_status"], "FAIL")
+        self.assertTrue(
+            any(
+                "missing/invalid peak_rss_mib" in reason
+                for reason in title_payload["scenarios"][0]["reasons"]
+            )
+        )
+
+        eyecare_out = self.root / "bench_out_null_rss_eyecare"
+        proc_eyecare = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_SCRIPT),
+                "--bin",
+                str(mock_bin),
+                "--data-root",
+                str(data_root),
+                "--out-dir",
+                str(eyecare_out),
+                "--scenarios",
+                "eyecare_night_120f",
+                "--strict",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_eyecare.returncode, 0, msg=proc_eyecare.stderr)
+        eyecare_payload = json.loads(
+            (eyecare_out / "bench_summary.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(eyecare_payload["overall_status"], "PASS")
 
     def test_binary_size_delta_and_markdown_table_formatting(self) -> None:
         delta_line = bench_shell.format_binary_size_delta(10_007_040)

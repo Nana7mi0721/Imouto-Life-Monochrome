@@ -2199,17 +2199,21 @@ impl Game {
     }
 
     /// Installs real glyph advances for text-picture layout from a borrowed byte slice
-    /// (zero-copy for memory-mapped fonts). Returns false when the blob is not a usable
-    /// font, in which case the half-em fallback stays in place.
+    /// (zero-copy for memory-mapped fonts). Returns `false` when the blob is not a usable
+    /// font, preserving any previously installed font metrics and generation counter.
     pub fn set_font_metrics_slice(&mut self, bytes: &[u8]) -> bool {
-        self.font_metrics = crate::fontmetrics::FontMetrics::load_slice(bytes);
+        let Some(metrics) = crate::fontmetrics::FontMetrics::load_slice(bytes) else {
+            return false;
+        };
+        self.font_metrics = Some(metrics);
         // Any change to the advance table invalidates every cached text layout.
         self.text_font_gen = self.text_font_gen.wrapping_add(1);
-        self.font_metrics.is_some()
+        true
     }
 
-    /// Installs real glyph advances for text-picture layout. Returns false when the blob
-    /// is not a usable font, in which case the half-em fallback stays in place.
+    /// Installs real glyph advances for text-picture layout. Returns `false` when the blob
+    /// is not a usable font, preserving any previously installed font metrics and generation
+    /// counter.
     pub fn set_font_metrics(&mut self, bytes: Vec<u8>) -> bool {
         let ok = self.set_font_metrics_slice(&bytes);
         drop(bytes);
@@ -11886,6 +11890,39 @@ mod tests {
                 .advance('妹', 20.0),
             17.0
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_font_metrics_slice_failure_preserves_existing_primary_fallback_and_generation() {
+        let (root, mut game) = synthetic_game("invalid-primary-font-metrics", Vec::new());
+        let primary = crate::fontmetrics::synthetic_ttf(1000, &[('A', 600)]);
+        let fallback = crate::fontmetrics::synthetic_ttf(1000, &[('A', 900), ('妹', 850)]);
+
+        assert!(game.set_font_metrics_slice(&primary));
+        assert!(game.add_fallback_font_metrics_slice(&fallback));
+        let gen_before = game.font_metrics_generation();
+
+        assert!(!game.set_font_metrics_slice(b"not-a-valid-font"));
+        assert_eq!(game.font_metrics_generation(), gen_before);
+        let metrics = game
+            .font_metrics
+            .as_ref()
+            .expect("existing primary + fallback must survive failed primary load");
+        assert_eq!(metrics.fallback_count(), 1);
+        assert_eq!(metrics.advance('A', 20.0), 12.0);
+        assert_eq!(metrics.advance('妹', 20.0), 17.0);
+
+        assert!(!game.set_font_metrics(b"still-invalid".to_vec()));
+        assert_eq!(game.font_metrics_generation(), gen_before);
+        let metrics = game
+            .font_metrics
+            .as_ref()
+            .expect("owned setter failure must also preserve metrics");
+        assert_eq!(metrics.fallback_count(), 1);
+        assert_eq!(metrics.advance('A', 20.0), 12.0);
+        assert_eq!(metrics.advance('妹', 20.0), 17.0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

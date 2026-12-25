@@ -4,7 +4,7 @@
 //! container sample format is normalised to interleaved `f32` in the range -1.0..=1.0.
 
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -155,6 +155,7 @@ fn check_decode_budget(
     Ok(total_frames)
 }
 
+#[cfg(test)]
 pub(crate) fn is_nonstandard_pcm_wav(bytes: &[u8]) -> bool {
     nonstandard_pcm_wav_span(bytes).is_some()
 }
@@ -198,28 +199,21 @@ fn nonstandard_pcm_wav_span(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+/// Maximum RIFF chunks inspected before `fmt ` when sniffing a disk file for
+/// non-standard PCM WAV headers, bounding syscalls on malformed inputs.
+const MAX_WAV_SNIFF_CHUNKS: usize = 4_096;
+
 /// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
-/// (such as 26). Keep `ckSize <= 18` and non-PCM WAV byte-identical (zero allocation); for
-/// PCM `ckSize > 18` emit `fmt ` with `ckSize = 16` and copy all bytes from `tail_start`
-/// onward unchanged so following chunks and odd-size pad bytes keep their alignment.
-/// Inputs whose rebuilt `riff_size` would not fit u32 are also returned unchanged.
-pub(crate) fn normalize_nonstandard_pcm_wav(bytes: Vec<u8>) -> Vec<u8> {
-    if !is_nonstandard_pcm_wav(&bytes) {
-        return bytes;
-    }
-    let Some((fmt_payload_start, tail_start)) = nonstandard_pcm_wav_span(&bytes) else {
-        return bytes;
-    };
+/// (such as 26). Returns `Some(normalized)` with `fmt ` `ckSize = 16` only for PCM
+/// `ckSize > 18` whose rebuilt `riff_size` fits `u32`; returns `None` without allocating for
+/// `ckSize <= 18`, non-PCM WAV, and non-WAV inputs.
+pub(crate) fn normalize_nonstandard_pcm_wav_slice(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (fmt_payload_start, tail_start) = nonstandard_pcm_wav_span(bytes)?;
     let removed = tail_start - fmt_payload_start - 16;
-    let Some(new_len) = bytes.len().checked_sub(removed) else {
-        return bytes;
-    };
-    let Some(riff_size) = new_len
+    let new_len = bytes.len().checked_sub(removed)?;
+    let riff_size = new_len
         .checked_sub(8)
-        .and_then(|size| u32::try_from(size).ok())
-    else {
-        return bytes;
-    };
+        .and_then(|size| u32::try_from(size).ok())?;
 
     let mut out = Vec::with_capacity(new_len);
     out.extend_from_slice(&bytes[..fmt_payload_start]);
@@ -228,27 +222,134 @@ pub(crate) fn normalize_nonstandard_pcm_wav(bytes: Vec<u8>) -> Vec<u8> {
     out.extend_from_slice(&bytes[fmt_payload_start..fmt_payload_start + 16]);
     out.extend_from_slice(&bytes[tail_start..]);
     debug_assert_eq!(out.len(), new_len);
-    out
+    Some(out)
+}
+
+/// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
+/// (such as 26). Keep `ckSize <= 18` and non-PCM WAV byte-identical (zero allocation); for
+/// PCM `ckSize > 18` emit `fmt ` with `ckSize = 16` and copy all bytes from `tail_start`
+/// onward unchanged so following chunks and odd-size pad bytes keep their alignment.
+/// Inputs whose rebuilt `riff_size` would not fit u32 are also returned unchanged.
+pub(crate) fn normalize_nonstandard_pcm_wav(bytes: Vec<u8>) -> Vec<u8> {
+    normalize_nonstandard_pcm_wav_slice(&bytes).unwrap_or(bytes)
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Sniff `file` from offset 0 for a `RIFF....WAVE` header with a non-standard PCM `fmt `
+/// chunk (`ckSize > 18`, `audio_format == 1`) without reading the full file into memory.
+fn file_needs_pcm_wav_normalization(file: &mut File) -> std::io::Result<bool> {
+    let mut hdr = [0u8; 12];
+    if read_exact_or_eof(file, &mut hdr)? < 12 {
+        return Ok(false);
+    }
+    if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return Ok(false);
+    }
+
+    let file_len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(12))?;
+
+    let mut offset = 12u64;
+    for _ in 0..MAX_WAV_SNIFF_CHUNKS {
+        let Some(header_end) = offset.checked_add(8) else {
+            return Ok(false);
+        };
+        if header_end > file_len {
+            return Ok(false);
+        }
+        let mut ck_hdr = [0u8; 8];
+        if read_exact_or_eof(file, &mut ck_hdr)? < 8 {
+            return Ok(false);
+        }
+        let ck_size = u64::from(u32::from_le_bytes(ck_hdr[4..8].try_into().unwrap()));
+        let Some(padded_size) = ck_size.checked_add(ck_size & 1) else {
+            return Ok(false);
+        };
+        let Some(padded_end) = header_end.checked_add(padded_size) else {
+            return Ok(false);
+        };
+        if padded_end > file_len {
+            return Ok(false);
+        }
+
+        if &ck_hdr[0..4] == b"fmt " {
+            if ck_size <= 18 {
+                return Ok(false);
+            }
+            let mut fmt_tag = [0u8; 2];
+            if read_exact_or_eof(file, &mut fmt_tag)? < 2 {
+                return Ok(false);
+            }
+            if u16::from_le_bytes(fmt_tag) != 1 {
+                return Ok(false);
+            }
+            let removed = padded_end - header_end - 16;
+            let Some(new_len) = file_len.checked_sub(removed) else {
+                return Ok(false);
+            };
+            let fits_u32 = new_len
+                .checked_sub(8)
+                .is_some_and(|size| u32::try_from(size).is_ok());
+            return Ok(fits_u32);
+        }
+
+        offset = padded_end;
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(false)
+}
+
+/// Open a disk file as a Symphonia [`MediaSource`], normalizing non-standard PCM WAVs into
+/// an in-memory `Cursor` while keeping standard WAVs and non-WAV formats (OGG/MP3/FLAC) as
+/// streaming `File` handles with zero full-file buffering.
+///
+/// Returns `(source, is_normalized_wav)`.
+pub(crate) fn open_file_media_source(
+    path: &Path,
+) -> Result<(Box<dyn MediaSource>, bool), AudioError> {
+    let mut file =
+        File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
+    let needs_norm = file_needs_pcm_wav_normalization(&mut file)
+        .map_err(|e| AudioError::Io(format!("probe {}: {e}", path.display())))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| AudioError::Io(format!("seek {}: {e}", path.display())))?;
+    if needs_norm {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| AudioError::Io(format!("read {}: {e}", path.display())))?;
+        let normalized = normalize_nonstandard_pcm_wav(bytes);
+        return Ok((Box::new(Cursor::new(normalized)), true));
+    }
+    Ok((Box::new(file), false))
 }
 
 /// Decode an audio file from disk.
 pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, AudioError> {
     let path = path.as_ref();
-    let mut file =
-        File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
+    let (source, is_normalized_wav) = open_file_media_source(path)?;
     let mut hint = Hint::new();
-    let ext = path.extension().and_then(|e| e.to_str());
-    if let Some(ext) = ext {
+    if is_normalized_wav {
+        hint.with_extension("wav");
+    } else if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+    {
         hint.with_extension(ext);
     }
-    if ext.is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| AudioError::Io(format!("read {}: {e}", path.display())))?;
-        let bytes = normalize_nonstandard_pcm_wav(bytes);
-        return decode_source(Box::new(Cursor::new(bytes)), &hint);
-    }
-    decode_source(Box::new(file), &hint)
+    decode_source(source, &hint)
 }
 
 /// Decode audio from an in-memory byte buffer (format probed by content).
@@ -880,6 +981,68 @@ mod tests {
         pak_engine
             .play_se("SE/pak_noext")
             .expect("engine play_se from loader bytes without extension");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn decode_file_sniffs_riff_wave_magic_without_wav_extension() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-scratch/decode_sniff_magic")
+            .join(format!("{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+
+        let samples = pcm_samples(640, 2);
+        let standard_bytes = test_wav(&samples, 44_100, 2, 16);
+        let expected =
+            decode_bytes_with_hint(standard_bytes.clone(), Some("wav")).expect("standard ref");
+        let wav26 = build_test_wav(
+            &samples,
+            44_100,
+            2,
+            1,
+            26,
+            &[(b"JUNK", b"pad")],
+            &[(b"LIST", b"end")],
+        );
+
+        let bin_path = scratch.join("sound.bin");
+        let noext_path = scratch.join("sound_noext");
+        let upper_path = scratch.join("SOUND.WAV");
+        let std_path = scratch.join("standard.bin");
+        let ogg_magic_path = scratch.join("not_wav.ogg");
+
+        std::fs::write(&bin_path, &wav26).expect("write .bin");
+        std::fs::write(&noext_path, &wav26).expect("write noext");
+        std::fs::write(&upper_path, &wav26).expect("write .WAV");
+        std::fs::write(&std_path, &standard_bytes).expect("write standard .bin");
+        std::fs::write(
+            &ogg_magic_path,
+            b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .expect("write non-wav");
+
+        // Verify sniffing avoids full-file buffering on standard WAV and non-WAV files.
+        let mut std_file = File::open(&std_path).expect("open standard");
+        assert!(!file_needs_pcm_wav_normalization(&mut std_file).expect("sniff standard"));
+        let mut ogg_file = File::open(&ogg_magic_path).expect("open ogg");
+        assert!(!file_needs_pcm_wav_normalization(&mut ogg_file).expect("sniff ogg"));
+        let mut nonstd_file = File::open(&bin_path).expect("open nonstd");
+        assert!(file_needs_pcm_wav_normalization(&mut nonstd_file).expect("sniff nonstd"));
+
+        for path in [&bin_path, &noext_path, &upper_path, &std_path] {
+            let decoded = decode_file(path)
+                .unwrap_or_else(|e| panic!("decode_file {} failed: {e}", path.display()));
+            assert_eq!(decoded.sample_rate, expected.sample_rate);
+            assert_eq!(decoded.channels, expected.channels);
+            assert_eq!(decoded.frames(), expected.frames());
+            assert_eq!(decoded.samples, expected.samples);
+        }
 
         let _ = std::fs::remove_dir_all(&scratch);
     }

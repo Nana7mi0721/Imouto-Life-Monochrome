@@ -27,9 +27,13 @@ TEXT_SUFFIXES = {
     ".gdextension",
     ".gdshader",
     ".godot",
+    ".gradle",
     ".import",
     ".ini",
+    ".java",
     ".json",
+    ".kt",
+    ".kts",
     ".md",
     ".mm",
     ".ps1",
@@ -41,6 +45,7 @@ TEXT_SUFFIXES = {
     ".tscn",
     ".tsv",
     ".txt",
+    ".xml",
     ".yaml",
     ".yml",
 }
@@ -106,6 +111,21 @@ ANDROID_SHELL_REQUIRED_ENTRIES = (
     "assets/Data/.staging_stamp",
     "assets/Data/Save/System.sav",
     "assets/Data/Lolita.ttf",
+)
+ANDROID_SHELL_STAGING_META_FILES = frozenset(
+    {
+        "media.pak",
+        "staging_manifest.txt",
+        ".staging_stamp",
+    }
+)
+ANDROID_SHELL_MANIFEST_REQUIRED_ENTRIES = (
+    "Save/System.sav",
+    "Lolita.ttf",
+)
+ANDROID_SHELL_STAGING_SIZE_RE = re.compile(r"^[0-9]+$")
+ANDROID_SHELL_STAGING_STAMP_RE = re.compile(
+    r"^[0-9A-Za-z][0-9A-Za-z._+-]*-[0-9a-f]{12}$"
 )
 ANDROID_SHELL_EXCLUDED_FONTS = frozenset(
     name.casefold()
@@ -354,8 +374,28 @@ def _verify_ios_ipa_has_data(
         )
 
 
+def _validate_staging_rel_path(rel_path: str) -> str | None:
+    if not rel_path:
+        return "empty staging path"
+    if rel_path != rel_path.strip():
+        return f"staging path has leading/trailing whitespace: {rel_path!r}"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel_path):
+        return f"staging path contains control character: {rel_path!r}"
+    if rel_path.startswith("/"):
+        return f"staging path must be relative: {rel_path!r}"
+    if "\\" in rel_path or ":" in rel_path:
+        return f"staging path contains forbidden separator: {rel_path!r}"
+    for segment in rel_path.split("/"):
+        if segment in ("", ".", ".."):
+            return f"staging path contains invalid segment: {rel_path!r}"
+    return None
+
+
 def _verify_android_shell_apk(
-    infos: list[zipfile.ZipInfo], relative: str, errors: list[str]
+    archive: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    relative: str,
+    errors: list[str],
 ) -> None:
     entries = {
         info.filename.replace("\\", "/"): info
@@ -374,6 +414,8 @@ def _verify_android_shell_apk(
             f"{relative}: assets/Data/media.pak must be uncompressed (STORE), "
             f"got compress_type={media_info.compress_type}"
         )
+
+    flagged_data_entries: set[str] = set()
     for name in sorted(entries):
         if not name.startswith("assets/Data/"):
             continue
@@ -388,13 +430,163 @@ def _verify_android_shell_apk(
                 and name != "assets/Data/Save/System.sav"
             )
         ):
+            flagged_data_entries.add(name)
             errors.append(
                 f"{relative}: Android shell APK contains forbidden save artifact: {name}"
             )
         if lower in ANDROID_SHELL_EXCLUDED_FONTS:
+            flagged_data_entries.add(name)
             errors.append(
                 f"{relative}: Android shell APK contains excluded desktop font: {name}"
             )
+
+    manifest_bytes: bytes | None = None
+    manifest_info = entries.get("assets/Data/staging_manifest.txt")
+    if manifest_info is not None and manifest_info.file_size > 0:
+        try:
+            manifest_bytes = archive.read(manifest_info)
+        except (KeyError, OSError, RuntimeError) as error:
+            errors.append(
+                f"{relative}: cannot read assets/Data/staging_manifest.txt: {error}"
+            )
+        else:
+            try:
+                manifest_text = manifest_bytes.decode("utf-8")
+            except UnicodeDecodeError as error:
+                errors.append(
+                    f"{relative}: assets/Data/staging_manifest.txt is not valid UTF-8: {error}"
+                )
+            else:
+                seen_rels: set[str] = set()
+                for lineno, raw_line in enumerate(manifest_text.splitlines(), 1):
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "\t" not in line:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"malformed entry (expected '<rel_path>\\t<byte_size>'): {line!r}"
+                        )
+                        continue
+                    rel, size_str = line.split("\t", 1)
+                    path_error = _validate_staging_rel_path(rel)
+                    if path_error is not None:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: {path_error}"
+                        )
+                        continue
+                    if rel in ANDROID_SHELL_STAGING_META_FILES:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"forbidden meta entry in manifest: {rel}"
+                        )
+                        continue
+                    if rel in seen_rels:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"duplicate manifest entry: {rel}"
+                        )
+                        continue
+                    seen_rels.add(rel)
+                    if ANDROID_SHELL_STAGING_SIZE_RE.fullmatch(size_str) is None:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"invalid byte size for {rel}: {size_str!r}"
+                        )
+                        continue
+                    expected_size = int(size_str)
+                    apk_asset = f"assets/Data/{rel}"
+                    asset_info = entries.get(apk_asset)
+                    if asset_info is None:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"declared asset missing from APK: {apk_asset}"
+                        )
+                    elif asset_info.file_size != expected_size:
+                        errors.append(
+                            f"{relative}: assets/Data/staging_manifest.txt:{lineno}: "
+                            f"asset size mismatch for {apk_asset}: "
+                            f"manifest={expected_size}, apk={asset_info.file_size}"
+                        )
+
+                if not seen_rels:
+                    errors.append(
+                        f"{relative}: assets/Data/staging_manifest.txt contains no file entries"
+                    )
+                else:
+                    for required_rel in ANDROID_SHELL_MANIFEST_REQUIRED_ENTRIES:
+                        if required_rel not in seen_rels:
+                            errors.append(
+                                f"{relative}: assets/Data/staging_manifest.txt missing "
+                                f"required entry: {required_rel}"
+                            )
+                    for name in sorted(entries):
+                        if not name.startswith("assets/Data/") or name in flagged_data_entries:
+                            continue
+                        rel = name[len("assets/Data/") :]
+                        if rel in ANDROID_SHELL_STAGING_META_FILES:
+                            continue
+                        if rel not in seen_rels:
+                            errors.append(
+                                f"{relative}: APK contains asset under assets/Data/ "
+                                f"not declared in staging_manifest.txt: {name}"
+                            )
+
+    stamp_info = entries.get("assets/Data/.staging_stamp")
+    if stamp_info is not None and stamp_info.file_size > 0:
+        try:
+            stamp_bytes = archive.read(stamp_info)
+        except (KeyError, OSError, RuntimeError) as error:
+            errors.append(
+                f"{relative}: cannot read assets/Data/.staging_stamp: {error}"
+            )
+        else:
+            try:
+                stamp_text = stamp_bytes.decode("utf-8")
+            except UnicodeDecodeError as error:
+                errors.append(
+                    f"{relative}: assets/Data/.staging_stamp is not valid UTF-8: {error}"
+                )
+            else:
+                stamp_body = stamp_text[:-1] if stamp_text.endswith("\n") else stamp_text
+                if not stamp_body or "\n" in stamp_body or "\r" in stamp_body:
+                    errors.append(
+                        f"{relative}: assets/Data/.staging_stamp must be a single "
+                        f"non-empty LF line: {stamp_text!r}"
+                    )
+                elif (
+                    stamp_body != stamp_body.strip()
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stamp_body)
+                ):
+                    errors.append(
+                        f"{relative}: assets/Data/.staging_stamp contains control "
+                        f"characters or surrounding whitespace: {stamp_body!r}"
+                    )
+                elif (
+                    ".." in stamp_body
+                    or ANDROID_SHELL_STAGING_STAMP_RE.fullmatch(stamp_body) is None
+                ):
+                    errors.append(
+                        f"{relative}: assets/Data/.staging_stamp has invalid format "
+                        f"(expected <version>-<12-hex>): {stamp_body!r}"
+                    )
+                elif (
+                    manifest_bytes is not None
+                    and media_info is not None
+                    and media_info.file_size > 0
+                ):
+                    expected_hash = hashlib.sha256()
+                    expected_hash.update(manifest_bytes)
+                    expected_hash.update(b"\nmedia.pak\t")
+                    expected_hash.update(str(media_info.file_size).encode("ascii"))
+                    expected_hash.update(b"\n")
+                    expected_suffix = expected_hash.hexdigest()[:12]
+                    actual_suffix = stamp_body.rsplit("-", 1)[1]
+                    if actual_suffix != expected_suffix:
+                        errors.append(
+                            f"{relative}: assets/Data/.staging_stamp digest mismatch: "
+                            f"stamp={actual_suffix}, expected={expected_suffix}"
+                        )
 
 
 def _audit_archive(
@@ -416,7 +608,7 @@ def _audit_archive(
                     [info.filename for info in infos], relative, errors
                 )
             elif platform == "android-shell" and path.suffix.lower() == ".apk":
-                _verify_android_shell_apk(infos, relative, errors)
+                _verify_android_shell_apk(archive, infos, relative, errors)
             for info in infos:
                 name = info.filename.replace("\\", "/")
                 _scan_name(name, errors, f"{relative}!")
@@ -542,7 +734,7 @@ def _audit_path(
                 _verify_checksums(item, errors, stats)
 
 
-REPO_WALK_SKIP_DIRS = frozenset({".git", "target", "work", "__pycache__"})
+REPO_WALK_SKIP_DIRS = frozenset({".git", ".gradle", "target", "work", "__pycache__"})
 
 
 def _walk_repo_files(repo: Path) -> list[str]:

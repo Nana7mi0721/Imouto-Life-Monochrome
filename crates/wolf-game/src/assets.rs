@@ -336,6 +336,7 @@ impl RootEntry {
 #[derive(Clone, Debug)]
 struct LruNode {
     key: String,
+    normalized_key: Option<String>,
     image: Arc<ImageData>,
     delta_base: Option<String>,
     source: AssetSource,
@@ -351,6 +352,7 @@ struct LruNode {
 #[derive(Clone, Debug, Default)]
 struct ImageLruCache {
     index: HashMap<String, usize>,
+    normalized_index: HashMap<String, Vec<usize>>,
     nodes: Vec<Option<LruNode>>,
     free_slots: Vec<usize>,
     head: Option<usize>,
@@ -378,36 +380,61 @@ impl ImageLruCache {
         Some(Arc::clone(&node.image))
     }
 
-    fn get_and_touch(&mut self, key: &str) -> Option<Arc<ImageData>> {
-        let &slot = self.index.get(key)?;
+    fn get_and_touch_by_normalized(
+        &mut self,
+        key: &str,
+        normalized_key: &str,
+    ) -> Option<(Arc<ImageData>, AssetSource, u8)> {
+        let slot = self
+            .index
+            .get(key)
+            .copied()
+            .or_else(|| self.normalized_index.get(normalized_key)?.first().copied())?;
         self.move_to_head(slot);
         let node = self.nodes[slot].as_ref()?;
-        Some(Arc::clone(&node.image))
+        Some((Arc::clone(&node.image), node.source, node.delta_depth))
     }
 
     fn get_and_touch_with_bases(&mut self, key: &str) -> Option<Arc<ImageData>> {
         let &root_slot = self.index.get(key)?;
-        let mut chain_slots = [0usize; MAX_DELTA_DEPTH as usize + 1];
-        let mut count = 0usize;
-        let mut current = root_slot;
-        loop {
-            chain_slots[count] = current;
-            count += 1;
-            if count > MAX_DELTA_DEPTH as usize {
+        if self.nodes[root_slot]
+            .as_ref()
+            .and_then(|node| node.delta_base.as_deref())
+            .is_none()
+        {
+            self.move_to_head(root_slot);
+            let node = self.nodes[root_slot].as_ref()?;
+            return Some(Arc::clone(&node.image));
+        }
+        let mut chain_slots = Vec::with_capacity(MAX_DELTA_DEPTH as usize + 1);
+        chain_slots.push(root_slot);
+        let mut frontier_start = 0usize;
+        for _ in 0..MAX_DELTA_DEPTH {
+            let frontier_end = chain_slots.len();
+            for idx in frontier_start..frontier_end {
+                let current = chain_slots[idx];
+                let Some(base_key) = self.nodes[current]
+                    .as_ref()
+                    .and_then(|node| node.delta_base.as_deref())
+                else {
+                    continue;
+                };
+                if let Some(slots) = self.normalized_index.get(base_key) {
+                    for &slot in slots {
+                        if !chain_slots.contains(&slot) {
+                            chain_slots.push(slot);
+                        }
+                    }
+                }
+            }
+            if chain_slots.len() == frontier_end {
                 break;
             }
-            let next_slot = self.nodes[current]
-                .as_ref()
-                .and_then(|node| node.delta_base.as_deref())
-                .and_then(|base_key| self.index.get(base_key).copied());
-            match next_slot {
-                Some(slot) if !chain_slots[..count].contains(&slot) => current = slot,
-                _ => break,
-            }
+            frontier_start = frontier_end;
         }
-        // Touch deepest ancestor first so `key` stays at MRU head while active
+        // Touch deepest ancestors first so `key` stays at MRU head while active
         // delta base images sit immediately behind it.
-        for &slot in chain_slots[..count].iter().rev() {
+        for &slot in chain_slots.iter().rev() {
             self.move_to_head(slot);
         }
         let node = self.nodes[root_slot].as_ref()?;
@@ -422,6 +449,7 @@ impl ImageLruCache {
         source: AssetSource,
         delta_depth: u8,
     ) {
+        let delta_base = delta_base.and_then(|base| delta_base_key(&base));
         let stored_bytes = image.rgba.len();
         if let Some(&slot) = self.index.get(&key) {
             let old_base = self.nodes[slot]
@@ -444,9 +472,11 @@ impl ImageLruCache {
             self.move_to_head(slot);
             return;
         }
+        let normalized_key = delta_base_key(&key);
         self.note_delta_base(delta_base.as_deref());
         let node = LruNode {
             key: key.clone(),
+            normalized_key: normalized_key.clone(),
             image,
             delta_base,
             source,
@@ -463,22 +493,35 @@ impl ImageLruCache {
             slot
         };
         self.index.insert(key, slot);
+        if let Some(norm) = normalized_key {
+            self.normalized_index.entry(norm).or_default().push(slot);
+        }
         self.bytes = self.bytes.saturating_add(stored_bytes);
         self.attach_head(slot);
     }
 
     fn pop_lru(&mut self, keep: Option<&str>) -> Option<String> {
         let mut cursor = self.tail;
+        let mut fallback_base_slot = None;
         while let Some(slot) = cursor {
-            let is_kept = self.nodes[slot]
-                .as_ref()
-                .is_some_and(|node| Some(node.key.as_str()) == keep);
-            if !is_kept {
-                return self.remove_slot(slot).map(|node| node.key);
+            let Some(node) = self.nodes[slot].as_ref() else {
+                break;
+            };
+            if Some(node.key.as_str()) != keep {
+                let is_base = node
+                    .normalized_key
+                    .as_deref()
+                    .is_some_and(|norm| self.is_delta_base_normalized(norm));
+                if !is_base {
+                    return self.remove_slot(slot).map(|removed| removed.key);
+                }
+                if fallback_base_slot.is_none() {
+                    fallback_base_slot = Some(slot);
+                }
             }
-            cursor = self.nodes[slot].as_ref().and_then(|node| node.prev);
+            cursor = node.prev;
         }
-        None
+        fallback_base_slot.and_then(|slot| self.remove_slot(slot).map(|removed| removed.key))
     }
 
     fn remove(&mut self, key: &str) -> Option<Arc<ImageData>> {
@@ -487,31 +530,35 @@ impl ImageLruCache {
     }
 
     fn is_delta_base(&self, key: &str) -> bool {
+        let Some(norm) = delta_base_key(key) else {
+            return false;
+        };
+        self.is_delta_base_normalized(&norm)
+    }
+
+    fn is_delta_base_normalized(&self, normalized_key: &str) -> bool {
         self.delta_base_refs
-            .get(key)
+            .get(normalized_key)
             .is_some_and(|&count| count > 0)
     }
 
     fn normalized_keys(&self) -> HashSet<String> {
-        self.index
-            .keys()
-            .filter_map(|name| normalize(name).map(|value| value.to_ascii_lowercase()))
-            .collect()
+        self.normalized_index.keys().cloned().collect()
     }
 
     fn note_delta_base(&mut self, base: Option<&str>) {
-        let Some(base) = base else {
+        let Some(base) = base.and_then(delta_base_key) else {
             return;
         };
-        let count = self.delta_base_refs.entry(base.to_owned()).or_insert(0);
+        let count = self.delta_base_refs.entry(base).or_insert(0);
         *count = count.saturating_add(1);
     }
 
     fn release_delta_base(&mut self, base: Option<&str>) {
-        let Some(base) = base else {
+        let Some(base) = base.and_then(delta_base_key) else {
             return;
         };
-        let remove = match self.delta_base_refs.get_mut(base) {
+        let remove = match self.delta_base_refs.get_mut(&base) {
             Some(count) if *count > 1 => {
                 *count -= 1;
                 false
@@ -520,12 +567,13 @@ impl ImageLruCache {
             None => false,
         };
         if remove {
-            self.delta_base_refs.remove(base);
+            self.delta_base_refs.remove(&base);
         }
     }
 
     fn clear(&mut self) {
         self.index.clear();
+        self.normalized_index.clear();
         self.nodes.clear();
         self.free_slots.clear();
         self.head = None;
@@ -586,6 +634,18 @@ impl ImageLruCache {
         self.detach(slot);
         let node = self.nodes[slot].take()?;
         self.index.remove(&node.key);
+        if let Some(norm) = node.normalized_key.as_deref() {
+            let mut remove_bucket = false;
+            if let Some(slots) = self.normalized_index.get_mut(norm) {
+                if let Some(pos) = slots.iter().position(|&entry| entry == slot) {
+                    slots.swap_remove(pos);
+                }
+                remove_bucket = slots.is_empty();
+            }
+            if remove_bucket {
+                self.normalized_index.remove(norm);
+            }
+        }
         self.bytes = self.bytes.saturating_sub(node.image.rgba.len());
         self.free_slots.push(slot);
         self.release_delta_base(node.delta_base.as_deref());
@@ -1064,15 +1124,18 @@ impl Assets {
             ));
         }
         if !chain.is_empty() {
-            if let Some(hit) = self.cache.get_and_touch(name) {
-                self.restore_cached_metadata(name);
+            if let Some((hit, source, delta_depth)) = self
+                .cache
+                .get_and_touch_by_normalized(name, &normalized_key)
+            {
+                self.restore_metadata_for_key(&normalized_key, source, delta_depth);
                 return Ok(hit);
             }
         }
         let (bytes, alias, source) = self.read_bytes(name)?;
         self.record_asset_source(normalized_key.clone(), source);
         if let Some(alias) = &alias {
-            if let Some(alias_key) = normalize(alias).map(|value| value.to_ascii_lowercase()) {
+            if let Some(alias_key) = delta_base_key(alias) {
                 self.record_asset_source(alias_key, source);
             }
             let message = format!("asset fallback: {name} -> {alias}");
@@ -1089,11 +1152,7 @@ impl Assets {
                 ));
             }
             let mut identity_keys = vec![normalized_key];
-            if let Some(alias_key) = alias
-                .as_deref()
-                .and_then(normalize)
-                .map(|value| value.to_ascii_lowercase())
-            {
+            if let Some(alias_key) = alias.as_deref().and_then(delta_base_key) {
                 if !identity_keys.contains(&alias_key) {
                     identity_keys.push(alias_key);
                 }
@@ -1114,7 +1173,9 @@ impl Assets {
             for key in identity_keys {
                 self.record_delta_depth(key, delta_depth);
             }
-            let delta_base = (!delta.base_path.is_empty()).then(|| delta.base_path.to_owned());
+            let delta_base = (!delta.base_path.is_empty())
+                .then(|| delta_base_key(delta.base_path))
+                .flatten();
             return Ok(self.cache_decoded(name, composed, delta_base, source, delta_depth));
         }
 
@@ -1182,8 +1243,7 @@ impl Assets {
                         .ok_or_else(|| delta_error(name, "delta depth overflow"))?,
                     chain,
                 )?;
-                let base_key = normalize(delta.base_path)
-                    .map(|value| value.to_ascii_lowercase())
+                let base_key = delta_base_key(delta.base_path)
                     .ok_or_else(|| delta_error(name, "delta base path is invalid"))?;
                 let base_source = self.asset_sources.get(&base_key).copied();
                 if delta_source == AssetSource::MediaPack
@@ -1299,14 +1359,18 @@ impl Assets {
             };
             (node.source, node.delta_depth)
         };
-        let Some(key) = normalize(name).map(|value| value.to_ascii_lowercase()) else {
+        let Some(key) = delta_base_key(name) else {
             return;
         };
-        if self.asset_sources.get(&key).copied() != Some(source) {
-            self.record_asset_source(key.clone(), source);
+        self.restore_metadata_for_key(&key, source, delta_depth);
+    }
+
+    fn restore_metadata_for_key(&mut self, key: &str, source: AssetSource, delta_depth: u8) {
+        if self.asset_sources.get(key).copied() != Some(source) {
+            self.record_asset_source(key.to_owned(), source);
         }
-        if delta_depth > 0 && self.delta_depths.get(&key).copied() != Some(delta_depth) {
-            self.record_delta_depth(key, delta_depth);
+        if delta_depth > 0 && self.delta_depths.get(key).copied() != Some(delta_depth) {
+            self.record_delta_depth(key.to_owned(), delta_depth);
         }
     }
 
@@ -1479,6 +1543,10 @@ fn evict_metadata_preserving_cached<V>(
         map.remove(&oldest);
         evicted += 1;
     }
+}
+
+fn delta_base_key(name: &str) -> Option<String> {
+    normalize(name).map(|value| value.to_ascii_lowercase())
 }
 
 /// Normalises a WOLF asset name, rejecting anything that could escape the data root.
@@ -2931,5 +2999,195 @@ mod tests {
         assert!(!assets.asset_sources.contains_key("picture/hot.png"));
         assert!(assets.asset_sources.len() <= MAX_METADATA_CACHE_ENTRIES);
         assert_eq!(assets.asset_sources_order.len(), assets.asset_sources.len());
+    }
+
+    #[test]
+    fn delta_base_protection_normalizes_mixed_case_and_backslashes() {
+        const PNG_1X1: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let root = scratch_dir("delta-base-norm");
+        std::fs::create_dir_all(root.join("chara")).expect("chara dir");
+        image::save_buffer(
+            root.join("chara/base.png"),
+            &[20u8, 40, 60, 255].repeat(4),
+            2,
+            2,
+            image::ColorType::Rgba8,
+        )
+        .expect("write base");
+
+        let make_delta = |base_ref: &[u8]| {
+            let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + PNG_1X1.len());
+            delta.extend_from_slice(DELTA_MAGIC);
+            delta.push(DELTA_MODE_RECT_PATCH);
+            delta.push(0);
+            for val in [2u16, 2u16, 0u16, 0u16, 1u16, 1u16, base_ref.len() as u16] {
+                delta.extend_from_slice(&val.to_le_bytes());
+            }
+            delta.extend_from_slice(base_ref);
+            delta.extend_from_slice(&PNG_1X1);
+            delta
+        };
+        std::fs::write(
+            root.join("chara/delta_lower_ref.png"),
+            make_delta(b"chara/base.png"),
+        )
+        .expect("write delta_lower_ref");
+        std::fs::write(
+            root.join("chara/delta_mixed_ref.png"),
+            make_delta(b"Chara/Base.PNG"),
+        )
+        .expect("write delta_mixed_ref");
+
+        // Case 1: base loaded with mixed case and backslash, delta references lowercase forward slash.
+        let mut assets = Assets::new(&root);
+        assets
+            .load(r"Chara\Base.PNG")
+            .expect("load base with backslash and mixed case");
+        assets
+            .load("Chara/delta_lower_ref.png")
+            .expect("load delta reusing normalized cached base");
+        assert_eq!(
+            assets.len(),
+            2,
+            "delta base lookup must reuse existing mixed-case cache entry"
+        );
+        assert!(
+            !assets.evict_non_base(r"Chara\Base.PNG"),
+            "mixed-case backslash base must not be evicted while delta is cached"
+        );
+        assert!(
+            !assets.evict_non_base("chara/base.png"),
+            "lowercase alias must also be recognized as an active delta base"
+        );
+        assert!(assets.cached(r"Chara\Base.PNG").is_some());
+
+        assert!(assets.evict_non_base("Chara/delta_lower_ref.png"));
+        assert!(
+            assets.evict_non_base(r"Chara\Base.PNG"),
+            "once delta is evicted, its base reference must be released"
+        );
+        assert!(assets.cached(r"Chara\Base.PNG").is_none());
+
+        // Case 2: delta references mixed-case base path; verify protection and touch across spellings.
+        assets.clear();
+        assets
+            .load("chara/delta_mixed_ref.png")
+            .expect("load delta with mixed-case base path");
+        assert!(assets.cached("Chara/Base.PNG").is_some());
+        assert!(!assets.evict_non_base("Chara/Base.PNG"));
+        assert!(!assets.evict_non_base("chara/base.png"));
+        assert!(!assets.evict_non_base(r"CHARA\base.PNG"));
+        // Cache hit on delta must resolve the normalized base key back to the cached slot.
+        assets
+            .load("chara/delta_mixed_ref.png")
+            .expect("cache hit touches mixed-case base");
+        assert!(assets.evict_non_base("chara/delta_mixed_ref.png"));
+        assert!(assets.evict_non_base("Chara/Base.PNG"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lru_byte_limit_evicts_non_base_before_older_base_and_falls_back_when_all_bases() {
+        const PNG_1X1: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let root = scratch_dir("lru-base-priority");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        for (name, px) in [
+            ("base.png", [10u8, 20, 30, 255]),
+            ("normal1.png", [40u8, 50, 60, 255]),
+            ("normal2.png", [70u8, 80, 90, 255]),
+        ] {
+            image::save_buffer(
+                root.join("Picture").join(name),
+                &px.repeat(4),
+                2,
+                2,
+                image::ColorType::Rgba8,
+            )
+            .expect("write 2x2 png");
+        }
+        let make_delta = |base_ref: &[u8]| {
+            let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + PNG_1X1.len());
+            delta.extend_from_slice(DELTA_MAGIC);
+            delta.push(DELTA_MODE_RECT_PATCH);
+            delta.push(0);
+            for val in [2u16, 2u16, 0u16, 0u16, 1u16, 1u16, base_ref.len() as u16] {
+                delta.extend_from_slice(&val.to_le_bytes());
+            }
+            delta.extend_from_slice(base_ref);
+            delta.extend_from_slice(&PNG_1X1);
+            delta
+        };
+        std::fs::write(root.join("Picture/d1.png"), make_delta(b"Picture/base.png"))
+            .expect("write d1");
+        std::fs::write(root.join("Picture/d2.png"), make_delta(b"Picture/d1.png"))
+            .expect("write d2");
+
+        // Part 1: When byte budget is exceeded, evict newer ordinary frames before older delta bases.
+        let mut assets = Assets::new(&root);
+        assets.set_cache_byte_limit(64); // 4 images x 16 bytes
+        assets
+            .load("Picture/d2.png")
+            .expect("load chain base -> d1 -> d2");
+        assets.load("Picture/normal1.png").expect("load normal1");
+        // Order (oldest -> newest): base (base), d1 (base), d2 (non-base), normal1 (non-base).
+        assets.load("Picture/normal2.png").expect("load normal2");
+        assert!(
+            assets.cached("Picture/base.png").is_some(),
+            "older delta base must survive while non-base entries exist"
+        );
+        assert!(
+            assets.cached("Picture/d1.png").is_some(),
+            "intermediate delta base must survive while non-base entries exist"
+        );
+        assert!(
+            assets.cached("Picture/d2.png").is_none(),
+            "oldest non-base entry must be evicted first"
+        );
+        assert!(assets.cached("Picture/normal1.png").is_some());
+        assert!(assets.cached("Picture/normal2.png").is_some());
+        assert_eq!(assets.cache_bytes(), 64);
+
+        // Part 2: When every evictable entry is a delta base, pass 2 falls back to evicting
+        // the oldest non-kept base without looping or stalling.
+        assets.clear();
+        assets.set_cache_byte_limit(32); // 2 images x 16 bytes
+        assets
+            .load("Picture/d2.png")
+            .expect("chain exceeds 32-byte cap and must fall back to evicting oldest base");
+        assert!(
+            assets.cached("Picture/base.png").is_none(),
+            "oldest base must be evicted via fallback pass"
+        );
+        assert!(assets.cached("Picture/d1.png").is_some());
+        assert!(assets.cached("Picture/d2.png").is_some());
+        assert_eq!(assets.cache_bytes(), 32);
+
+        // Extreme cap (16 bytes): only the kept newly loaded entry remains; both older bases evict.
+        assets.clear();
+        assets.set_cache_byte_limit(16);
+        assets
+            .load("Picture/d2.png")
+            .expect("chain exceeds 16-byte cap and must evict both older bases");
+        assert!(assets.cached("Picture/base.png").is_none());
+        assert!(assets.cached("Picture/d1.png").is_none());
+        assert!(assets.cached("Picture/d2.png").is_some());
+        assert_eq!(assets.cache_bytes(), 16);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

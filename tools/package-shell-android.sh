@@ -282,13 +282,14 @@ find_android_sdk() {
         fi
     done
 
-    for raw in $(windows_drive_roots); do
+    while IFS= read -r raw; do
+        [ -n "$raw" ] || continue
         candidate="$raw/ProgramData/android-sdk"
         if is_valid_android_sdk_dir "$candidate"; then
             SDK_DIR="$candidate"
             return 0
         fi
-    done
+    done < <(windows_drive_roots)
 
     if [ -n "${LOCALAPPDATA:-}" ]; then
         candidate="$(to_posix_path "$LOCALAPPDATA")/Android/Sdk"
@@ -551,11 +552,17 @@ resolve_compile_sdk() {
 
 find_media_pack_bin() {
     local candidate
+    if [ -n "${MEDIA_PACK_BIN:-}" ]; then
+        candidate="$(abs_path "$MEDIA_PACK_BIN")"
+        [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+        printf '%s\n' "$candidate"
+        return 0
+    fi
     for candidate in \
         "$REPO/target/release-dist/media-pack.exe" \
         "$REPO/target/release-dist/media-pack"
     do
-        if [ -x "$candidate" ]; then
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -982,6 +989,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
         build-pack)
             if MEDIA_PACK_BIN_FOUND="$(find_media_pack_bin)"; then
                 echo "    media-pack available: $MEDIA_PACK_BIN_FOUND"
+            elif [ -n "${MEDIA_PACK_BIN:-}" ]; then
+                echo "warning: a real run would stop because MEDIA_PACK_BIN is not an executable file: $MEDIA_PACK_BIN" >&2
             else
                 echo "    would build: cargo build -q --profile release-dist -p wolf-format --bin media-pack"
             fi
@@ -1163,15 +1172,18 @@ case "$MEDIA_PAK_MODE" in
         ;;
     build-pack)
         echo "==> Step 2/5: packing media prefixes from $DATA_ROOT -> $MEDIA_PAK_SRC"
-        MEDIA_PACK_BIN=""
-        if ! MEDIA_PACK_BIN="$(find_media_pack_bin)"; then
+        MEDIA_PACK_TOOL=""
+        if [ -n "${MEDIA_PACK_BIN:-}" ]; then
+            MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
+                die "MEDIA_PACK_BIN binary not found or not executable: $MEDIA_PACK_BIN"
+        elif ! MEDIA_PACK_TOOL="$(find_media_pack_bin)"; then
             echo "    building media-pack (release-dist)"
             if [ -f "$REPO/tools/env.sh" ]; then
                 # shellcheck disable=SC1091
-                source "$REPO/tools/env.sh" >/dev/null 2>&1
+                source "$REPO/tools/env.sh" >/dev/null
             fi
             cargo build -q --profile release-dist -p wolf-format --bin media-pack
-            MEDIA_PACK_BIN="$(find_media_pack_bin)" || \
+            MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
                 die "media-pack binary missing after cargo build"
         fi
         mkdir -p "$(dirname "$MEDIA_PAK_SRC")"
@@ -1186,7 +1198,7 @@ case "$MEDIA_PAK_MODE" in
         for prefix in "${MEDIA_PREFIXES[@]}"; do
             PACK_ARGS+=(--include-prefix "$prefix")
         done
-        "$MEDIA_PACK_BIN" "${PACK_ARGS[@]}"
+        "$MEDIA_PACK_TOOL" "${PACK_ARGS[@]}"
         [ -s "$TMP_MEDIA_PAK" ] || die "media-pack produced an empty archive: $TMP_MEDIA_PAK"
         mv -f -- "$TMP_MEDIA_PAK" "$MEDIA_PAK_SRC"
         ;;
@@ -1273,17 +1285,18 @@ for root, dirnames, filenames in os.walk(stage_dir):
             fail(f"excluded desktop font leaked into staged Data: {rel}")
         if SAVEDATA_RE.match(fname) or lower_name.endswith(".prev") or lower_name == "_bg_resume.sav":
             fail(f"dirty save artifact leaked into staged Data: {rel}")
-        if rel.startswith("Save/"):
+        if rel.split("/", 1)[0].casefold() == "save":
             save_entries.append(rel)
         if rel in SKIP_MANIFEST_FILES:
             continue
         entries.append((rel, full.stat().st_size))
 
 entries.sort(key=lambda item: item[0])
+entry_map = dict(entries)
 entry_names = [rel for rel, _ in entries]
 
-if "Save/System.sav" not in entry_names:
-    fail("staged Data is missing Save/System.sav")
+if "Save/System.sav" not in entry_map or entry_map["Save/System.sav"] <= 0:
+    fail("staged Data is missing non-empty Save/System.sav")
 if save_entries != ["Save/System.sav"]:
     fail(f"staged Data/Save/ must contain only System.sav, found: {save_entries}")
 if "Lolita.ttf" not in entry_names:
@@ -1507,15 +1520,25 @@ with zipfile.ZipFile(apk_path, "r") as zf:
             )
         listed += 1
 
+    save_entries: list[str] = []
     for name in sorted(entries):
         if not name.startswith("assets/Data/"):
             continue
+        rel = name[len("assets/Data/"):]
         base = PurePosixPath(name).name
         lower = base.casefold()
         if SAVEDATA_RE.match(base) or lower.endswith(".prev") or lower == "_bg_resume.sav":
             fail(f"APK contains forbidden save artifact: {name}")
         if lower in excluded_fonts:
             fail(f"APK contains excluded desktop font: {name}")
+        if rel.split("/", 1)[0].casefold() == "save":
+            save_entries.append(name)
+
+    if save_entries != ["assets/Data/Save/System.sav"]:
+        fail(
+            "APK assets/Data/Save/ must contain only System.sav, "
+            f"found: {save_entries}"
+        )
 
 print(
     f"verified APK: {apk_path.name} ({apk_path.stat().st_size} bytes, "

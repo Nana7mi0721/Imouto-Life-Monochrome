@@ -14,7 +14,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 if [ -f tools/env.sh ]; then
     # shellcheck disable=SC1091
-    source tools/env.sh >/dev/null 2>&1
+    source tools/env.sh >/dev/null
 fi
 
 TARGET="aarch64-linux-android"

@@ -343,13 +343,13 @@ find_media_pack_bin() {
     local candidate
     if [ -n "$MEDIA_PACK_BIN_OPT" ]; then
         candidate="$(abs_path "$MEDIA_PACK_BIN_OPT")"
-        [ -x "$candidate" ] || return 1
+        [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
         printf '%s\n' "$candidate"
         return 0
     fi
     if [ -n "${MEDIA_PACK_BIN:-}" ]; then
         candidate="$(abs_path "$MEDIA_PACK_BIN")"
-        [ -x "$candidate" ] || return 1
+        [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
         printf '%s\n' "$candidate"
         return 0
     fi
@@ -560,6 +560,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
                 echo "    would pack temporary media.pak via: $MEDIA_PACK_TOOL"
             elif [ -n "$MEDIA_PACK_BIN_OPT" ]; then
                 echo "warning: a real --pack-media run would stop because --media-pack was not found: $MEDIA_PACK_BIN_OPT" >&2
+            elif [ -n "${MEDIA_PACK_BIN:-}" ]; then
+                echo "warning: a real --pack-media run would stop because MEDIA_PACK_BIN was not found or not executable: $MEDIA_PACK_BIN" >&2
             else
                 echo "    would build: cargo build --profile release-dist -p wolf-format --bin media-pack"
                 echo "    would pack temporary media.pak via: target/release-dist/media-pack"
@@ -631,8 +633,10 @@ if [ -n "$SHELL_BIN_OPT" ]; then
     echo "==> Step 1/$TOTAL_STEPS: using custom executable (--exe): $SHELL_BIN"
 elif [ "$SKIP_BUILD" -eq 0 ]; then
     echo "==> Step 1/$TOTAL_STEPS: cargo ${CARGO_BUILD_ARGS[*]}"
-    # shellcheck source=/dev/null
-    source "$REPO/tools/env.sh" >/dev/null 2>&1
+    if [ -f "$REPO/tools/env.sh" ]; then
+        # shellcheck source=/dev/null
+        source "$REPO/tools/env.sh" >/dev/null
+    fi
     IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"
 else
     echo "==> Step 1/$TOTAL_STEPS: skipping build (--skip-build)"
@@ -665,10 +669,15 @@ elif [ "$DATA_MODE" = "pack-media" ]; then
     if [ -n "$MEDIA_PACK_BIN_OPT" ]; then
         MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
             die "--media-pack binary not found or not executable: $MEDIA_PACK_BIN_OPT"
+    elif [ -n "${MEDIA_PACK_BIN:-}" ]; then
+        MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
+            die "MEDIA_PACK_BIN binary not found or not executable: $MEDIA_PACK_BIN"
     elif ! MEDIA_PACK_TOOL="$(find_media_pack_bin)"; then
         echo "    building media-pack (release-dist)"
-        # shellcheck source=/dev/null
-        source "$REPO/tools/env.sh" >/dev/null 2>&1
+        if [ -f "$REPO/tools/env.sh" ]; then
+            # shellcheck source=/dev/null
+            source "$REPO/tools/env.sh" >/dev/null
+        fi
         cargo build --profile release-dist -p wolf-format --bin media-pack
         MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
             die "media-pack binary missing after cargo build"
@@ -704,19 +713,42 @@ else
 fi
 
 # Defensive verification: zero numbered saves anywhere in staged Data/, exact System.sav in Data/Save/.
-UNEXPECTED_SAVES="$(find "$STAGE_DIR/Data" -type f -iname 'SaveData*.sav' -print)"
-if [ -n "$UNEXPECTED_SAVES" ]; then
-    echo "unexpected SaveData*.sav in staged package:" >&2
-    printf '%s\n' "$UNEXPECTED_SAVES" >&2
-    exit 1
-fi
-[ -f "$STAGE_DIR/Data/Save/System.sav" ] || die "staged package is missing Data/Save/System.sav"
-SAVE_ENTRIES="$(find "$STAGE_DIR/Data/Save" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
-if [ "$SAVE_ENTRIES" != "System.sav" ]; then
-    echo "Data/Save/ must contain only System.sav, found:" >&2
-    printf '%s\n' "$SAVE_ENTRIES" >&2
-    exit 1
-fi
+"$PYTHON_BIN" - "$(py_path "$STAGE_DIR/Data")" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+data_dir = Path(sys.argv[1]).resolve()
+savedata_re = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+
+unexpected_saves: list[str] = []
+for root, dirnames, filenames in os.walk(data_dir):
+    dirnames.sort()
+    for fname in sorted(filenames):
+        if savedata_re.match(fname):
+            rel = (Path(root) / fname).relative_to(data_dir).as_posix()
+            unexpected_saves.append(rel)
+
+if unexpected_saves:
+    print("unexpected SaveData*.sav in staged package:", file=sys.stderr)
+    for rel in unexpected_saves:
+        print(rel, file=sys.stderr)
+    raise SystemExit(1)
+
+save_dir = data_dir / "Save"
+system_sav = save_dir / "System.sav"
+if not system_sav.is_file() or system_sav.stat().st_size <= 0:
+    print("error: staged package is missing non-empty Data/Save/System.sav", file=sys.stderr)
+    raise SystemExit(1)
+
+save_entries = sorted(p.name for p in save_dir.iterdir())
+if save_entries != ["System.sav"]:
+    print("Data/Save/ must contain only System.sav, found:", file=sys.stderr)
+    for name in save_entries:
+        print(name, file=sys.stderr)
+    raise SystemExit(1)
+PY
 
 for doc in "${DOC_FILES[@]}"; do
     cp -- "$REPO/$doc" "$STAGE_DIR/$doc"

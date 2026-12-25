@@ -5,7 +5,6 @@
 //! dedicated background thread into a fixed-capacity interleaved `f32` ring buffer
 //! strictly bounded below 2 MiB per active voice.
 
-use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +21,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 
 use crate::decode::{
-    check_stream_format, read_loop_tags, validate_channel_count, validate_sample_rate, MAX_CHANNELS,
+    check_stream_format, normalize_nonstandard_pcm_wav_slice, open_file_media_source,
+    read_loop_tags, validate_channel_count, validate_sample_rate, MAX_CHANNELS,
 };
 use crate::AudioError;
 
@@ -86,20 +86,28 @@ impl StreamOrigin {
         let mut hint = Hint::new();
         match self {
             StreamOrigin::File(path) => {
-                let file = File::open(path)
-                    .map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if !ext.is_empty() {
-                        hint.with_extension(ext);
-                    }
-                }
-                Ok((Box::new(file), hint))
-            }
-            StreamOrigin::Bytes { data, ext } => {
-                if let Some(ext) = ext.as_deref().filter(|s| !s.is_empty()) {
+                let (source, is_normalized_wav) = open_file_media_source(path)?;
+                if is_normalized_wav {
+                    hint.with_extension("wav");
+                } else if let Some(ext) = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|s| !s.is_empty())
+                {
                     hint.with_extension(ext);
                 }
-                Ok((Box::new(Cursor::new(SharedBytes(Arc::clone(data)))), hint))
+                Ok((source, hint))
+            }
+            StreamOrigin::Bytes { data, ext } => {
+                if let Some(normalized) = normalize_nonstandard_pcm_wav_slice(data) {
+                    hint.with_extension("wav");
+                    Ok((Box::new(Cursor::new(normalized)), hint))
+                } else {
+                    if let Some(ext) = ext.as_deref().filter(|s| !s.is_empty()) {
+                        hint.with_extension(ext);
+                    }
+                    Ok((Box::new(Cursor::new(SharedBytes(Arc::clone(data)))), hint))
+                }
             }
         }
     }
@@ -1110,32 +1118,119 @@ mod tests {
     use crate::mixer::Mixer;
     use std::time::Instant;
 
-    fn const_wav_bytes(value: f32, frames: usize, rate: u32, channels: u16) -> Vec<u8> {
-        let sample = (value.clamp(-1.0, 1.0) * 32_768.0)
-            .round()
-            .clamp(-32_768.0, 32_767.0) as i16;
-        let samples = vec![sample; frames * channels as usize];
+    fn wav_bytes_with_fmt_size(
+        samples: &[i16],
+        rate: u32,
+        channels: u16,
+        fmt_ck_size: u32,
+    ) -> Vec<u8> {
+        assert!(fmt_ck_size >= 16);
         let data_len = (samples.len() * 2) as u32;
         let byte_rate = rate * u32::from(channels) * 2;
         let block_align = channels * 2;
-        let mut out = Vec::with_capacity(44 + data_len as usize);
+        let fmt_pad = (fmt_ck_size & 1) as usize;
+        let mut out =
+            Vec::with_capacity(12 + 8 + fmt_ck_size as usize + fmt_pad + 8 + data_len as usize);
         out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(b"WAVE");
         out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&fmt_ck_size.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
         out.extend_from_slice(&channels.to_le_bytes());
         out.extend_from_slice(&rate.to_le_bytes());
         out.extend_from_slice(&byte_rate.to_le_bytes());
         out.extend_from_slice(&block_align.to_le_bytes());
         out.extend_from_slice(&16u16.to_le_bytes());
+        for i in 16..fmt_ck_size {
+            out.push(0xA0 ^ (i as u8));
+        }
+        if fmt_pad == 1 {
+            out.push(0);
+        }
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
-        for s in samples {
+        for &s in samples {
             out.extend_from_slice(&s.to_le_bytes());
         }
+        let riff_size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&riff_size.to_le_bytes());
         out
+    }
+
+    fn const_wav_bytes(value: f32, frames: usize, rate: u32, channels: u16) -> Vec<u8> {
+        let sample = (value.clamp(-1.0, 1.0) * 32_768.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16;
+        let samples = vec![sample; frames * channels as usize];
+        wav_bytes_with_fmt_size(&samples, rate, channels, 16)
+    }
+
+    #[test]
+    fn streaming_audio_decodes_nonstandard_26b_fmt_wav_from_bytes_and_file() {
+        let _serial = STREAM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let frames = 6_000usize;
+        let channels = 2u16;
+        let rate = 44_100u32;
+        let samples: Vec<i16> = (0..frames * usize::from(channels))
+            .map(|i| (((i * 3571 + 777) % 65_536) as i32 - 32_768) as i16)
+            .collect();
+        let wav16 = wav_bytes_with_fmt_size(&samples, rate, channels, 16);
+        let wav26 = wav_bytes_with_fmt_size(&samples, rate, channels, 26);
+
+        let expected = crate::decode::decode_bytes_with_hint(wav16, Some("wav"))
+            .expect("standard 16B fmt wav reference");
+
+        let drain_stream = |stream: StreamingAudio| -> Vec<f32> {
+            assert_eq!(stream.sample_rate(), rate);
+            assert_eq!(stream.channels(), channels);
+            let mut mixer = Mixer::new(rate, channels);
+            mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
+            mixer.render(frames)
+        };
+
+        // Bytes path: with "wav" hint, without hint, and with unrelated ".bin" hint.
+        let shared26 = Arc::new(wav26.clone());
+        for (gen, ext) in [(101, Some("wav")), (102, None), (103, Some("bin"))] {
+            let stream = StreamingAudio::open_bytes(Arc::clone(&shared26), ext, false, gen)
+                .unwrap_or_else(|e| panic!("open_bytes(ext={ext:?}) failed: {e}"));
+            let rendered = drain_stream(stream);
+            assert_eq!(rendered, expected.samples);
+        }
+
+        // File path: standard `.wav` extension and extensionless / `.bin` files.
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-scratch/stream_nonstandard_wav")
+            .join(format!("{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+
+        let wav_path = scratch.join("track26.wav");
+        let bin_path = scratch.join("track26.bin");
+        let noext_path = scratch.join("track26");
+        std::fs::write(&wav_path, &wav26).expect("write track26.wav");
+        std::fs::write(&bin_path, &wav26).expect("write track26.bin");
+        std::fs::write(&noext_path, &wav26).expect("write track26");
+
+        for (idx, path) in [&wav_path, &bin_path, &noext_path].iter().enumerate() {
+            let stream = StreamingAudio::open_file((*path).clone(), false, 200 + idx as u64)
+                .unwrap_or_else(|e| panic!("open_file({}) failed: {e}", path.display()));
+            let rendered = drain_stream(stream);
+            assert_eq!(rendered, expected.samples);
+        }
+
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
     }
 
     #[test]

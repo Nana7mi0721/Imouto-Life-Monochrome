@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -555,6 +556,147 @@ class PackageShellTests(unittest.TestCase):
         self.assertIn(r'Delete "$INSTDIR\README.md"', nsi_text)
         self.assertIn(r'Delete "$INSTDIR\LICENSE"', nsi_text)
         self.assertIn(r'Rename "$INSTDIR\Data\Save" "$INSTDIR\.save-keep"', nsi_text)
+
+    def test_media_pack_bin_env_override_with_spaces_and_invalid_error(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        stub_src = self._create_stub_media_pack()
+        spaced_stub = self.root / "media tools space" / "stub media-pack.sh"
+        spaced_stub.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stub_src, spaced_stub)
+        spaced_stub.chmod(0o755)
+
+        out_dir = self.root / "dist-env-media-pack"
+        version = "9.9.9-envmp"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+
+        env_ok = os.environ.copy()
+        env_ok["MEDIA_PACK_BIN"] = str(spaced_stub)
+        res_ok = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+                "--pack-media",
+            ],
+            cwd=REPO_ROOT,
+            env=env_ok,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_ok.returncode,
+            0,
+            msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
+        )
+        zip_path = out_dir / f"{package_name}.zip"
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            pak_bytes = zf.read(f"{package_name}/Data/media.pak")
+            self.assertTrue(pak_bytes.startswith(b"WOLFPAK-stub:"))
+
+        # Invalid MEDIA_PACK_BIN must fail fast with a clear message instead of building.
+        env_bad = os.environ.copy()
+        env_bad["MEDIA_PACK_BIN"] = str(self.root / "missing-media-pack")
+        res_bad = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(self.root / "dist-env-media-pack-bad"),
+                "--pack-media",
+            ],
+            cwd=REPO_ROOT,
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("MEDIA_PACK_BIN", res_bad.stderr)
+
+    def test_portable_save_check_without_gnu_find_printf_and_env_stderr_preserved(
+        self,
+    ) -> None:
+        bash = _require_bash()
+        script_text = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("-printf", script_text)
+        self.assertNotIn("env.sh >/dev/null 2>&1", script_text)
+
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        (mock_data / "Save" / "extra.tmp").write_bytes(b"EXTRA-TEMP-JUNK")
+        (mock_data / "Save" / "System.sav.prev").write_bytes(b"PREV-JUNK")
+
+        spaced_root = self.root / "portable path with spaces"
+        spaced_root.mkdir(parents=True, exist_ok=True)
+        spaced_exe = spaced_root / "mock wolf-shell.exe"
+        spaced_data = spaced_root / "mock data"
+        spaced_sys = spaced_root / "clean saves" / "System.sav"
+        spaced_out = spaced_root / "dist out"
+        shutil.copy2(mock_exe, spaced_exe)
+        shutil.move(str(mock_data), str(spaced_data))
+        spaced_sys.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(clean_sys, spaced_sys)
+
+        version = "9.9.9-portable"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        res = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(spaced_exe),
+                "--data-root",
+                str(spaced_data),
+                "--system-save",
+                str(spaced_sys),
+                "--out-dir",
+                str(spaced_out),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+        )
+        zip_path = spaced_out / f"{package_name}.zip"
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            save_entries = sorted(
+                n
+                for n in zf.namelist()
+                if n.lower().startswith(f"{package_name.lower()}/data/save/")
+            )
+            self.assertEqual(save_entries, [f"{package_name}/Data/Save/System.sav"])
+            self.assertEqual(
+                zf.read(f"{package_name}/Data/Save/System.sav"),
+                spaced_sys.read_bytes(),
+            )
 
 
 if __name__ == "__main__":
