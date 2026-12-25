@@ -1166,10 +1166,10 @@ pub fn sprites_with_panel_rect_excluding_paged_into<P: AtlasPacker>(
                     let Some(size) = assets.texture_size(&norm) else {
                         continue;
                     };
-                    lines
-                        .last_mut()
-                        .expect("the strip always has a current line")
-                        .push(([size.0 as f32, size.1 as f32], norm));
+                    let Some(current_line) = lines.last_mut() else {
+                        continue;
+                    };
+                    current_line.push(([size.0 as f32, size.1 as f32], norm));
                 }
                 _ => {}
             }

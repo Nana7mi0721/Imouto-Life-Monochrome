@@ -48,6 +48,21 @@ class _FrameCounterWolf extends RefCounted:
 		return {}
 
 
+class _SinglePageAtlasWolf extends RefCounted:
+	var generation := 0
+	var size := Vector2i(4, 4)
+	var pixels := PackedByteArray()
+
+	func atlas_len() -> int:
+		return generation
+
+	func atlas_size() -> Vector2i:
+		return size
+
+	func atlas_pixels() -> PackedByteArray:
+		return pixels
+
+
 var failures := 0
 var data_root := ""
 
@@ -66,6 +81,7 @@ func _init() -> void:
 	_check_frozen_capture_overlay_lifecycle()
 	_check_log_sanitization()
 	_check_ios_picker_pause()
+	_check_single_page_atlas_scratch_reuse()
 	if data_root.is_empty():
 		print("frontend_hardening: skip diagnostics (no --data-root)")
 	else:
@@ -395,6 +411,78 @@ func _check_ios_picker_pause() -> void:
 	probe.wolf = null
 	root.remove_child(probe)
 	probe.queue_free()
+
+
+func _make_solid_rgba8(size: Vector2i, r: int, g: int, b: int, a: int) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.resize(size.x * size.y * 4)
+	for i in range(0, bytes.size(), 4):
+		bytes[i] = r
+		bytes[i + 1] = g
+		bytes[i + 2] = b
+		bytes[i + 3] = a
+	return bytes
+
+
+func _check_single_page_atlas_scratch_reuse() -> void:
+	var probe := _Probe.new()
+	var fake := _SinglePageAtlasWolf.new()
+	probe.wolf = fake
+
+	fake.generation = 1
+	fake.size = Vector2i(4, 4)
+	fake.pixels = _make_solid_rgba8(fake.size, 255, 0, 0, 255)
+	probe._sync_atlas()
+	var first_image: Image = probe.atlas_scratch_image
+	_check(
+		first_image != null
+			and first_image.get_size() == Vector2i(4, 4)
+			and first_image.get_format() == Image.FORMAT_RGBA8
+			and first_image.get_pixel(0, 0).is_equal_approx(Color(1.0, 0.0, 0.0, 1.0)),
+		"single-page atlas creates initial RGBA8 scratch image"
+	)
+
+	fake.generation = 2
+	fake.pixels = _make_solid_rgba8(fake.size, 0, 255, 0, 255)
+	probe._sync_atlas()
+	_check(
+		probe.atlas_scratch_image == first_image
+			and probe.atlas_scratch_image.get_pixel(0, 0).is_equal_approx(
+				Color(0.0, 1.0, 0.0, 1.0)
+			),
+		"single-page atlas reuses scratch image via set_data when size and format match"
+	)
+
+	fake.generation = 3
+	fake.size = Vector2i(8, 4)
+	fake.pixels = _make_solid_rgba8(fake.size, 0, 0, 255, 255)
+	probe._sync_atlas()
+	var resized_image: Image = probe.atlas_scratch_image
+	_check(
+		resized_image != null
+			and resized_image != first_image
+			and resized_image.get_size() == Vector2i(8, 4)
+			and resized_image.get_pixel(0, 0).is_equal_approx(Color(0.0, 0.0, 1.0, 1.0)),
+		"single-page atlas recreates scratch image when dimensions change"
+	)
+
+	var wrong_format := Image.create_empty(8, 4, false, Image.FORMAT_RGB8)
+	probe.atlas_scratch_image = wrong_format
+	fake.generation = 4
+	fake.pixels = _make_solid_rgba8(fake.size, 255, 255, 0, 255)
+	probe._sync_atlas()
+	_check(
+		probe.atlas_scratch_image != null
+			and probe.atlas_scratch_image != wrong_format
+			and probe.atlas_scratch_image.get_format() == Image.FORMAT_RGBA8
+			and probe.atlas_scratch_image.get_pixel(0, 0).is_equal_approx(
+				Color(1.0, 1.0, 0.0, 1.0)
+			),
+		"single-page atlas recreates scratch image when format differs"
+	)
+
+	probe.wolf = null
+	probe.free()
 
 
 func _check_diagnostics_read_only() -> void:

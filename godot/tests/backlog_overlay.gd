@@ -85,6 +85,52 @@ func _init() -> void:
 	overlay.handle_event(_touch(0, false), Vector2(890.0, 64.0))
 	failures += _check(not overlay.is_open(), "the close button accepts a touch tap")
 
+	# Two fresh fingers tapping inside the panel close the overlay.
+	overlay.open(lines)
+	overlay.handle_event(_touch(0, true), Vector2(400.0, 300.0))
+	overlay.handle_event(_touch(1, true), Vector2(520.0, 300.0))
+	overlay.handle_event(_touch(0, false), Vector2(400.0, 300.0))
+	overlay.handle_event(_touch(1, false), Vector2(520.0, 300.0))
+	failures += _check(not overlay.is_open(), "a fresh two-finger tap closes the overlay")
+
+	# An orphaned touch older than TOUCH_ORPHAN_TIMEOUT_MS is pruned so a later
+	# single-finger tap inside the panel does not falsely trigger two-finger close.
+	overlay.open(lines)
+	overlay.handle_event(_touch(0, true), Vector2(400.0, 300.0))
+	overlay._touch_point_times[0] = (
+		Time.get_ticks_msec() - (OverlayScript.TOUCH_ORPHAN_TIMEOUT_MS + 1000)
+	)
+	overlay.handle_event(_touch(1, true), Vector2(520.0, 300.0))
+	overlay.handle_event(_touch(1, false), Vector2(520.0, 300.0))
+	failures += _check(
+		overlay.is_open(),
+		"an orphaned touch older than TOUCH_ORPHAN_TIMEOUT_MS does not trigger two-finger close"
+	)
+	failures += _check(
+		overlay._touch_points.is_empty() and overlay._touch_point_times.is_empty(),
+		"touch dictionaries are empty after pruning orphan and releasing single tap"
+	)
+
+	# Selective pruning drops only timed-out touches and keeps active ones.
+	overlay.handle_event(_touch(0, true), Vector2(400.0, 300.0))
+	overlay.handle_event(_touch(1, true), Vector2(520.0, 300.0))
+	var now_ms := Time.get_ticks_msec()
+	overlay._touch_point_times[0] = now_ms - (OverlayScript.TOUCH_ORPHAN_TIMEOUT_MS + 1000)
+	overlay._touch_point_times[1] = now_ms
+	overlay._prune_orphan_touches(now_ms)
+	failures += _check(
+		not overlay._touch_points.has(0)
+			and not overlay._touch_point_times.has(0)
+			and overlay._touch_points.has(1)
+			and overlay._touch_point_times.has(1),
+		"selective orphan pruning removes only timed-out fingers"
+	)
+	overlay.reset_input()
+	failures += _check(
+		overlay._touch_point_times.is_empty(),
+		"reset_input clears _touch_point_times"
+	)
+
 	overlay.open(lines)
 	failures += _check(
 		overlay.handle_event(_key(KEY_L), Vector2.ZERO),

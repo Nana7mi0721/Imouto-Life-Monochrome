@@ -336,13 +336,13 @@ pub fn layout_box(rect: [f32; 4], screen: [u32; 2]) -> Option<LayoutBox> {
 /// a no-op.
 fn expand_clip(clip: [i32; 4], pad: i32, screen: [u32; 2]) -> [i32; 4] {
     let pad = pad.max(0);
-    let width = screen[0] as i32;
-    let height = screen[1] as i32;
+    let width = i32::try_from(screen[0]).unwrap_or(i32::MAX);
+    let height = i32::try_from(screen[1]).unwrap_or(i32::MAX);
     [
-        (clip[0] - pad).clamp(0, width),
-        (clip[1] - pad).clamp(0, height),
-        (clip[2] + pad).clamp(0, width),
-        (clip[3] + pad).clamp(0, height),
+        clip[0].saturating_sub(pad).clamp(0, width),
+        clip[1].saturating_sub(pad).clamp(0, height),
+        clip[2].saturating_add(pad).clamp(0, width),
+        clip[3].saturating_add(pad).clamp(0, height),
     ]
 }
 
@@ -1289,10 +1289,11 @@ fn shape_items_into(
         });
         if use_synthetic_bold {
             let dx = synthetic_bold_offset(size);
+            let max_right = i32::try_from(screen[0]).unwrap_or(i32::MAX);
             let shifted_clip = [
                 bx.clip[0],
                 bx.clip[1],
-                (bx.clip[2] + dx.ceil() as i32).min(screen[0] as i32),
+                bx.clip[2].saturating_add(dx.ceil() as i32).min(max_right),
                 bx.clip[3],
             ];
             frame.placed.push(Placed {
@@ -1622,6 +1623,31 @@ mod tests {
             expand_clip([10, 10, 20, 20], 0, [1024, 576]),
             [10, 10, 20, 20]
         );
+    }
+
+    #[test]
+    fn expand_clip_saturates_extreme_bounds_without_wrap_or_panic() {
+        assert_eq!(
+            expand_clip([10, 20, 30, 40], 5, [u32::MAX, u32::MAX]),
+            [5, 15, 35, 45]
+        );
+        assert_eq!(
+            expand_clip([0, 0, i32::MAX - 1, i32::MAX], 16, [u32::MAX, u32::MAX]),
+            [0, 0, i32::MAX, i32::MAX]
+        );
+        assert_eq!(
+            expand_clip(
+                [i32::MIN, i32::MIN + 5, i32::MAX, i32::MAX],
+                i32::MAX,
+                [u32::MAX, u32::MAX]
+            ),
+            [0, 0, i32::MAX, i32::MAX]
+        );
+        assert_eq!(
+            expand_clip([10, 10, 20, 20], i32::MIN, [1024, 576]),
+            [10, 10, 20, 20]
+        );
+        assert_eq!(expand_clip([10, 10, 20, 20], 4, [0, 0]), [0, 0, 0, 0]);
     }
 
     /// The game's own font, if this checkout sits next to the data root.

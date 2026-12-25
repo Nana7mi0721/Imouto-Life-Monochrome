@@ -3164,17 +3164,19 @@ fn execute(
                                 let (file, cell_volume, cell_pitch) = split_sound_cell(&raw);
                                 let vol = if argc(cmd) >= 5 && raw_vol > 0 {
                                     raw_vol
-                                } else if cell_volume.unwrap_or(0) > 0 {
-                                    cell_volume.expect("checked above")
                                 } else {
-                                    100
+                                    match cell_volume {
+                                        Some(v) if v > 0 => v,
+                                        _ => 100,
+                                    }
                                 };
                                 let p = if argc(cmd) >= 6 && raw_pitch > 0 {
                                     raw_pitch
-                                } else if cell_pitch.unwrap_or(0) > 0 {
-                                    cell_pitch.expect("checked above")
                                 } else {
-                                    100
+                                    match cell_pitch {
+                                        Some(p) if p > 0 => p,
+                                        _ => 100,
+                                    }
                                 };
                                 (file.to_owned(), vol, p)
                             }

@@ -2146,18 +2146,12 @@ impl Game {
         settings: crate::settings::GlobalSettings,
     ) -> Result<(), GameError> {
         let settings = settings.clamped();
-        let mut part2 = self
-            .system_save
-            .as_ref()
-            .ok_or(GameError::MissingSettings)?
-            .part2
-            .clone();
+        let Some(system_save) = self.system_save.as_mut() else {
+            return Err(GameError::MissingSettings);
+        };
+        let mut part2 = system_save.part2.clone();
         settings.write_part2(&mut part2);
-        self.system_save
-            .as_mut()
-            .expect("checked above")
-            .set_part2(&part2)
-            .map_err(GameError::Format)?;
+        system_save.set_part2(&part2).map_err(GameError::Format)?;
 
         let [bgm, cancel, sub] = [
             settings.key_config[0],
@@ -2181,18 +2175,12 @@ impl Game {
     /// [`Self::save_system_settings`] can persist them.
     pub fn sync_live_settings(&mut self) -> Result<(), GameError> {
         let settings = self.live_settings();
-        let mut part2 = self
-            .system_save
-            .as_ref()
-            .ok_or(GameError::MissingSettings)?
-            .part2
-            .clone();
+        let Some(system_save) = self.system_save.as_mut() else {
+            return Err(GameError::MissingSettings);
+        };
+        let mut part2 = system_save.part2.clone();
         settings.write_part2(&mut part2);
-        self.system_save
-            .as_mut()
-            .expect("checked above")
-            .set_part2(&part2)
-            .map_err(GameError::Format)?;
+        system_save.set_part2(&part2).map_err(GameError::Format)?;
         Ok(())
     }
 
@@ -4449,10 +4437,14 @@ impl Game {
         } else {
             0.0
         };
-        let runs = if picture.number == HUD_ACTION_PICTURE && split_action_readout(text).is_some() {
+        let action_readout = if picture.number == HUD_ACTION_PICTURE {
+            split_action_readout(text)
+        } else {
+            None
+        };
+        let runs = if let Some((label, value)) = action_readout {
             // Keep the retail "行动力 current/max" text but reserve the middle
             // for the host-drawn gauge: 行动力 [bar] 60/65.
-            let (label, value) = split_action_readout(text).expect("checked action readout");
             let mut runs =
                 crate::textpic::layout_with(&label, HUD_ACTION_LABEL_X, y, anchor, ctx, &advance);
             // Right-anchor the value at its reserved column. The label/bar stay

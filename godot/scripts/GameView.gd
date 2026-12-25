@@ -7183,7 +7183,15 @@ func _sync_atlas() -> void:
 		atlas_texture = null
 		atlas_pixel_size = Vector2i.ZERO
 		return
-	var image := Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
+	var image := atlas_scratch_image
+	if (
+		image == null
+		or image.get_size() != size
+		or image.get_format() != Image.FORMAT_RGBA8
+	):
+		image = Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
+	else:
+		image.set_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
 	if atlas_texture == null or atlas_pixel_size != size:
 		atlas_texture = ImageTexture.create_from_image(image)
 		atlas_pixel_size = size

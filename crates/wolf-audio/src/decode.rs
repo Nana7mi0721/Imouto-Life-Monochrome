@@ -276,7 +276,9 @@ fn file_needs_pcm_wav_normalization(file: &mut File) -> std::io::Result<bool> {
         if read_exact_or_eof(file, &mut ck_hdr)? < 8 {
             return Ok(false);
         }
-        let ck_size = u64::from(u32::from_le_bytes(ck_hdr[4..8].try_into().unwrap()));
+        let ck_size = u64::from(u32::from_le_bytes([
+            ck_hdr[4], ck_hdr[5], ck_hdr[6], ck_hdr[7],
+        ]));
         let Some(padded_size) = ck_size.checked_add(ck_size & 1) else {
             return Ok(false);
         };

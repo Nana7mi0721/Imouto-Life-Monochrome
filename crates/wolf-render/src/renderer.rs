@@ -1135,15 +1135,14 @@ impl Renderer {
     /// Installed sources are mirrored lazily into the native-DPI shell UI text pass
     /// without duplicating the underlying bytes.
     pub fn set_font_sources(&mut self, sources: &[SharedFontBytes]) -> Result<(), RenderError> {
-        if self.text.is_none() {
-            self.text = Some(TextRenderer::new(
+        let text = self.text.get_or_insert_with(|| {
+            TextRenderer::new(
                 &self.device,
                 &self.queue,
                 FRAME_FORMAT,
                 [LOGICAL_W, LOGICAL_H],
-            ));
-        }
-        let text = self.text.as_mut().expect("text pass was just created");
+            )
+        });
         text.set_font_sources(sources).map_err(RenderError::Text)?;
         self.installed_fonts = sources.to_vec();
         if let Some(ui_text) = self.ui_text.as_mut() {
@@ -1768,7 +1767,7 @@ impl Renderer {
         if self.is_device_lost() {
             return;
         }
-        if self.frozen.is_none() {
+        let frozen: &wgpu::Texture = self.frozen.get_or_insert_with(|| {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("wolf-render frozen frame"),
                 size: wgpu::Extent3d {
@@ -1791,10 +1790,8 @@ impl Renderer {
                 &view,
                 &self.atlas_sampler,
             ));
-            self.frozen = Some(texture);
-        }
-
-        let frozen = self.frozen.as_ref().expect("frozen texture just created");
+            texture
+        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2234,8 +2231,8 @@ impl Renderer {
         let Some(rgb) = self.eyecare_mode.sanitized_tint() else {
             return self.capture_rgba();
         };
-        if self.filtered_frame.is_none() {
-            self.filtered_frame = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+        let target: &wgpu::Texture = self.filtered_frame.get_or_insert_with(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("wolf-render filtered scratch frame"),
                 size: wgpu::Extent3d {
                     width: LOGICAL_W,
@@ -2250,12 +2247,8 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
-            }));
-        }
-        let target = self
-            .filtered_frame
-            .as_ref()
-            .expect("filtered scratch frame was just created");
+            })
+        });
         self.queue.write_buffer(
             &self.eyecare_buffer,
             0,

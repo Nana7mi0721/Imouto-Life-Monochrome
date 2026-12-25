@@ -22,6 +22,7 @@ const SCROLL_BAR_X := 924.0
 const SCROLL_BAR_WIDTH := 4.0
 const SCROLL_BAR_MIN_HEIGHT := 28.0
 const MAX_ENTRIES := 200
+const TOUCH_ORPHAN_TIMEOUT_MS := 15000
 
 const INK_SCRIM := Color(0.0, 0.0, 0.0, 0.62)
 const INK_PANEL_BG := Color(0.09, 0.09, 0.11, 0.96)
@@ -72,6 +73,7 @@ var _hover_close := false
 var _bottom_notches := 0
 var _touch_points: Dictionary = {}
 var _touch_starts: Dictionary = {}
+var _touch_point_times: Dictionary = {}
 var _scroll_touch_index := -1
 var _touch_max_fingers := 0
 var _touch_max_move := 0.0
@@ -156,6 +158,7 @@ func reset_input() -> void:
 	_bottom_notches = 0
 	_touch_points.clear()
 	_touch_starts.clear()
+	_touch_point_times.clear()
 	_scroll_touch_index = -1
 	_touch_max_fingers = 0
 	_touch_max_move = 0.0
@@ -191,6 +194,7 @@ func max_scroll() -> float:
 func tick(delta: float) -> void:
 	if not _open:
 		return
+	_prune_orphan_touches(Time.get_ticks_msec())
 	var changed := false
 	if not _dragging and absf(_velocity) > 1.0:
 		_scroll += _velocity * delta
@@ -345,7 +349,29 @@ func _handle_mouse_motion(event: InputEventMouseMotion, local: Vector2) -> void:
 	_redraw_scrollbar()
 
 
+func _prune_orphan_touches(now_ms: int) -> void:
+	if _touch_points.is_empty():
+		return
+	var pruned_any := false
+	for idx in _touch_points.keys():
+		var last_ms := int(_touch_point_times.get(idx, 0))
+		if now_ms - last_ms > TOUCH_ORPHAN_TIMEOUT_MS:
+			_touch_points.erase(idx)
+			_touch_starts.erase(idx)
+			_touch_point_times.erase(idx)
+			if idx == _scroll_touch_index:
+				_scroll_touch_index = -1
+			pruned_any = true
+	if pruned_any and _touch_points.is_empty():
+		_scroll_touch_index = -1
+		_touch_max_fingers = 0
+		_touch_max_move = 0.0
+		_touch_last_usec = 0
+
+
 func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
+	var now_ms := Time.get_ticks_msec()
+	_prune_orphan_touches(now_ms)
 	var index := event.index
 	if event.pressed:
 		if _touch_points.is_empty():
@@ -355,6 +381,7 @@ func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
 			_touch_last_usec = Time.get_ticks_usec()
 		_touch_points[index] = local
 		_touch_starts[index] = local
+		_touch_point_times[index] = now_ms
 		_touch_max_fingers = maxi(_touch_max_fingers, _touch_points.size())
 		return
 	if not _touch_points.has(index):
@@ -363,6 +390,7 @@ func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	_touch_points.erase(index)
 	_touch_starts.erase(index)
+	_touch_point_times.erase(index)
 	if index == _scroll_touch_index:
 		if Time.get_ticks_usec() - _touch_last_usec > 100_000:
 			_velocity = 0.0
@@ -384,11 +412,14 @@ func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:
 
 
 func _handle_drag(event: InputEventScreenDrag, local: Vector2) -> void:
+	var now_ms := Time.get_ticks_msec()
+	_prune_orphan_touches(now_ms)
 	var index := event.index
 	if not _touch_points.has(index):
 		return
 	var previous: Vector2 = _touch_points[index]
 	_touch_points[index] = local
+	_touch_point_times[index] = now_ms
 	var start: Vector2 = _touch_starts.get(index, local)
 	_touch_max_move = maxf(_touch_max_move, local.distance_to(start))
 	if index != _scroll_touch_index:
