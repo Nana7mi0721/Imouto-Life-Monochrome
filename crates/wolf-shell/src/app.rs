@@ -24,6 +24,7 @@ use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
     TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
+use crate::quick_dock::{DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
@@ -75,6 +76,38 @@ pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs the interactive `winit` event loop driven by Android `GameActivity`.
+#[cfg(target_os = "android")]
+pub fn run_android(
+    android_app: android_activity::AndroidApp,
+    opts: LaunchOptions,
+) -> Result<(), String> {
+    run_android_with_media(android_app, opts, None)
+}
+
+/// Runs the interactive `winit` event loop driven by Android `GameActivity`
+/// with an optional host-provided zero-copy [`wolf_format::media_pack::MediaPack`].
+#[cfg(target_os = "android")]
+pub fn run_android_with_media(
+    android_app: android_activity::AndroidApp,
+    opts: LaunchOptions,
+    media_pack: Option<wolf_format::media_pack::MediaPack>,
+) -> Result<(), String> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    let session = ShellSession::open_with_media_pack(&opts, false, media_pack)?;
+    let event_loop = EventLoop::builder()
+        .with_android_app(android_app)
+        .build()
+        .map_err(|err| format!("cannot create android winit event loop: {err}"))?;
+    let mut app = DesktopApp::new(session);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|err| format!("android event loop failed: {err}"))?;
+    app.session.shutdown_clean();
+    Ok(())
+}
+
 struct TouchRipple {
     pos: [f32; 2],
     started_at: Instant,
@@ -90,6 +123,7 @@ struct DesktopApp {
     last_idle_throttled: bool,
     wheel_pixel_accum: f64,
     touch_ripple: Option<TouchRipple>,
+    edge_swipe: EdgeSwipeTracker,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
     gamepad_poller: NativeGamepadPoller,
@@ -114,6 +148,7 @@ impl DesktopApp {
             last_idle_throttled: false,
             wheel_pixel_accum: 0.0,
             touch_ripple: None,
+            edge_swipe: EdgeSwipeTracker::new(),
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
             gamepad_poller: NativeGamepadPoller::new(),
@@ -529,6 +564,25 @@ impl DesktopApp {
         self.session.set_gamepad_skip_held(false);
     }
 
+    fn handle_edge_swipe(&mut self, touch_id: u64, action: EdgeSwipeAction) {
+        match action {
+            EdgeSwipeAction::None => return,
+            EdgeSwipeAction::OpenStatusSidebar => {
+                let _ = self.session.game.open_side_panel(0);
+                self.session.input.set_mouse_pos([20, 120]);
+            }
+            EdgeSwipeAction::OpenItemSidebar => {
+                let _ = self.session.game.open_side_panel(1);
+                self.session.input.set_mouse_pos([20, 320]);
+            }
+            EdgeSwipeAction::CloseSidebar => {
+                let _ = self.session.game.close_side_panels();
+                self.session.input.set_mouse_pos([512, 288]);
+            }
+        }
+        self.session.input.on_touch_cancel(touch_id);
+    }
+
     fn handle_overlay_left_click(&mut self, event_loop: &ActiveEventLoop, x: f32, y: f32) -> bool {
         if self.session.overlay.modal.is_some() {
             let decision = self
@@ -673,6 +727,8 @@ impl ApplicationHandler for DesktopApp {
         self.held_confirm_keys.clear();
         self.left_mouse_held = false;
         self.clear_gamepad_state();
+        self.edge_swipe.reset();
+        self.session.quick_dock.reset_input();
         self.session.update_release_guard(false);
         self.session.set_return_title_hovered(false);
         self.session.set_save_transfer_hover(false, false);
@@ -703,6 +759,8 @@ impl ApplicationHandler for DesktopApp {
                 self.held_confirm_keys.clear();
                 self.left_mouse_held = false;
                 self.clear_gamepad_state();
+                self.edge_swipe.reset();
+                self.session.quick_dock.reset_input();
                 self.session.update_release_guard(false);
                 self.session.set_return_title_hovered(false);
                 self.session.set_save_transfer_hover(false, false);
@@ -834,8 +892,32 @@ impl ApplicationHandler for DesktopApp {
                 let logical = renderer.window_to_game(touch.location.x, touch.location.y);
                 let pos = [logical[0] as f32, logical[1] as f32];
                 let now = Instant::now();
+                let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
+                    && !self.session.overlay.clean_view;
+                let sidebar_open = allow_edge_swipe && self.session.game.any_side_panel_open();
                 match touch.phase {
                     TouchPhase::Started => {
+                        let dock_outcome = self
+                            .session
+                            .quick_dock
+                            .on_touch_down(touch.id, pos[0], pos[1], now);
+                        if let DockTouchOutcome::Triggered(btn) = dock_outcome {
+                            self.session.handle_quick_dock_button(btn);
+                        }
+                        if dock_outcome.is_consumed() {
+                            return;
+                        }
+                        if allow_edge_swipe {
+                            self.edge_swipe.on_touch_down(
+                                touch.id,
+                                pos[0],
+                                pos[1],
+                                sidebar_open,
+                                now,
+                            );
+                        } else {
+                            self.edge_swipe.reset();
+                        }
                         self.session.input.on_touch_start(touch.id, pos, now);
                         self.touch_ripple = Some(TouchRipple {
                             pos,
@@ -843,9 +925,50 @@ impl ApplicationHandler for DesktopApp {
                         });
                     }
                     TouchPhase::Moved => {
+                        self.session.quick_dock.on_touch_move(touch.id, now);
+                        if self.session.quick_dock.owns_touch(touch.id) {
+                            return;
+                        }
+                        if allow_edge_swipe {
+                            let swipe = self.edge_swipe.on_touch_move(
+                                touch.id,
+                                pos[0],
+                                pos[1],
+                                sidebar_open,
+                                now,
+                            );
+                            if swipe != EdgeSwipeAction::None {
+                                self.handle_edge_swipe(touch.id, swipe);
+                                return;
+                            }
+                        } else {
+                            self.edge_swipe.reset();
+                        }
                         self.session.input.on_touch_move(touch.id, pos, now);
                     }
                     TouchPhase::Ended => {
+                        let dock_outcome = self
+                            .session
+                            .quick_dock
+                            .on_touch_up(touch.id, pos[0], pos[1], now);
+                        if dock_outcome.is_consumed() {
+                            return;
+                        }
+                        if allow_edge_swipe {
+                            let swipe = self.edge_swipe.on_touch_up(
+                                touch.id,
+                                pos[0],
+                                pos[1],
+                                sidebar_open,
+                                now,
+                            );
+                            if swipe != EdgeSwipeAction::None {
+                                self.handle_edge_swipe(touch.id, swipe);
+                                return;
+                            }
+                        } else {
+                            self.edge_swipe.reset();
+                        }
                         match self.session.input.on_touch_end(touch.id, pos, now) {
                             TouchGesture::SingleTap(tap)
                                 if self.session.overlay.any_blocking_overlay() =>
@@ -890,6 +1013,11 @@ impl ApplicationHandler for DesktopApp {
                         }
                     }
                     TouchPhase::Cancelled => {
+                        let _ = self
+                            .session
+                            .quick_dock
+                            .on_touch_up(touch.id, pos[0], pos[1], now);
+                        self.edge_swipe.reset();
                         self.session.input.on_touch_cancel(touch.id);
                     }
                 }
@@ -905,6 +1033,9 @@ impl ApplicationHandler for DesktopApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.session.input.prune_orphan_touches(now);
+        self.session.quick_dock.prune_orphan_touch(now);
+        self.edge_swipe.prune_orphan(now);
         self.session.input.update_touch_hold(
             now,
             self.session.game.choices_active(),
@@ -915,6 +1046,17 @@ impl ApplicationHandler for DesktopApp {
         // Wake immediately from idle throttling if any fresh input arrived.
         if self.last_idle_throttled && self.had_input_since_step && now < self.next_frame {
             self.next_frame = now;
+        }
+
+        #[cfg(target_os = "android")]
+        if let Ok(bridge) = crate::android_entry::host_bridge().lock() {
+            if bridge.is_audio_focus_paused() {
+                if !self.session.audio_bridge.is_paused() {
+                    self.session.audio_bridge.pause();
+                }
+            } else if self.session.audio_bridge.is_paused() && self.window.is_some() {
+                self.session.audio_bridge.resume();
+            }
         }
 
         if now >= self.next_frame {

@@ -11,6 +11,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod android_entry;
 pub mod android_staging;
 pub mod app;
 pub mod audio_bridge;
@@ -21,6 +22,7 @@ pub mod font_loader;
 pub mod gamepad;
 pub mod input;
 pub mod platform_dialog;
+pub mod quick_dock;
 pub mod render_bridge;
 pub mod save_transfer;
 pub mod session;

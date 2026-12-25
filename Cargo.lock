@@ -3314,10 +3314,13 @@ dependencies = [
 name = "wolf-shell"
 version = "0.1.5"
 dependencies = [
+ "android-activity",
  "crc32fast",
  "flate2",
  "image",
+ "jni",
  "memmap2",
+ "ndk",
  "winit",
  "wolf-audio",
  "wolf-format",

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::keyboard::KeyCode;
+use wolf_format::media_pack::MediaPack;
 use wolf_game::{key, Game, SaveSlotHit};
 use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 
@@ -24,6 +25,7 @@ use crate::input::{
     WheelContext, MOUSE_LEFT, WOLF_ENTER, WOLF_KEY_CTRL_SKIP,
 };
 use crate::platform_dialog::{self, FileDialogKind};
+use crate::quick_dock::{self, QuickDockButton, QuickDockState};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
 use crate::save_transfer::{self, SaveTarget};
 use crate::ui_render::{self, ChromeContext, ViewportTransform};
@@ -267,6 +269,8 @@ pub struct ShellSession {
     pub input: InputRouter,
     /// Pure shell overlay UI state (quick settings, backlog, modal, toast, clean view).
     pub overlay: OverlayState,
+    /// Mobile floating 5-button quick-dock bar state and touch ownership controller.
+    pub quick_dock: QuickDockState,
     /// Zero-copy primary font bytes shared with `wolf-render`.
     pub font_source: Option<SharedFontBytes>,
     /// Total 60 Hz logic frames completed so far.
@@ -283,13 +287,25 @@ pub struct ShellSession {
     save_import_hovered: bool,
     gamepad_cursor_overlay: Option<([f32; 2], f32, bool)>,
     gamepad_skip_held: bool,
+    touch_skip_active: bool,
     overwrite_guard: OverwriteGuard,
+    media_pack: Option<Arc<MediaPack>>,
 }
 
 impl ShellSession {
     /// Opens a new runtime session for either interactive (`headless = false`) or
     /// offscreen bench/capture (`headless = true`) execution.
     pub fn open(opts: &LaunchOptions, headless: bool) -> Result<Self, String> {
+        Self::open_with_media_pack(opts, headless, None)
+    }
+
+    /// Opens a new runtime session with an optional host-provided zero-copy [`MediaPack`]
+    /// (for example, an uncompressed `media.pak` read straight out of an Android APK).
+    pub fn open_with_media_pack(
+        opts: &LaunchOptions,
+        headless: bool,
+        media_pack: Option<MediaPack>,
+    ) -> Result<Self, String> {
         let data_root = resolve_data_root(opts);
         if !data_root.is_dir() {
             return Err(format!(
@@ -358,11 +374,14 @@ impl ShellSession {
             opts.touch_mode
         ));
 
-        let mut game =
-            Game::with_overlays_and_save_dir_and_media(&data_root, Vec::new(), &save_dir, None)
-                .map_err(|err| {
-                    format!("cannot load game data from {}: {err}", data_root.display())
-                })?;
+        let media_pack = media_pack.map(Arc::new);
+        let mut game = Game::with_overlays_and_save_dir_and_media(
+            &data_root,
+            Vec::new(),
+            &save_dir,
+            media_pack.clone(),
+        )
+        .map_err(|err| format!("cannot load game data from {}: {err}", data_root.display()))?;
 
         if let Some(mb) = opts.asset_cache_mb {
             game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
@@ -423,6 +442,11 @@ impl ShellSession {
         let mut input = InputRouter::new();
         input.set_key_config(game.live_settings().key_config);
 
+        let mut quick_dock = QuickDockState::new();
+        quick_dock.visible =
+            opts.touch_mode && config.dock_visible && !overlay.any_blocking_overlay();
+        quick_dock.auto_active = game.auto_advance;
+
         Ok(Self {
             opts: opts.clone(),
             data_root,
@@ -436,6 +460,7 @@ impl ShellSession {
             audio_bridge,
             input,
             overlay,
+            quick_dock,
             font_source,
             frame_index: 0,
             idle_frames: 0,
@@ -448,7 +473,9 @@ impl ShellSession {
             save_import_hovered: false,
             gamepad_cursor_overlay: None,
             gamepad_skip_held: false,
+            touch_skip_active: false,
             overwrite_guard: OverwriteGuard::default(),
+            media_pack,
         })
     }
 
@@ -504,6 +531,66 @@ impl ShellSession {
     /// Sets whether gamepad `RT` fast-forward skip (`WOLF_KEY_CTRL_SKIP`) is currently held.
     pub fn set_gamepad_skip_held(&mut self, held: bool) {
         self.gamepad_skip_held = held;
+    }
+
+    /// Returns `true` when the touch quick-dock fast-forward skip toggle is active.
+    #[must_use]
+    pub const fn touch_skip_active(&self) -> bool {
+        self.touch_skip_active
+    }
+
+    /// Synchronizes [`QuickDockState`] visibility and toggle highlights with current
+    /// runtime and overlay state.
+    pub fn sync_quick_dock_state(&mut self) {
+        let visible = self.opts.touch_mode
+            && self.config.dock_visible
+            && !self.overlay.any_blocking_overlay();
+        self.quick_dock.visible = visible;
+        if !visible {
+            self.quick_dock.collapse();
+        }
+        self.quick_dock.auto_active = self.game.auto_advance;
+        self.quick_dock.skip_active = self.gamepad_skip_held || self.touch_skip_active;
+        self.quick_dock.clean_view_active = self.overlay.clean_view;
+    }
+
+    /// Executes an action triggered by tapping one of the 5 expanded quick-dock buttons.
+    pub fn handle_quick_dock_button(&mut self, btn: QuickDockButton) {
+        match btn {
+            QuickDockButton::History => {
+                self.quick_dock.collapse();
+                self.toggle_backlog();
+            }
+            QuickDockButton::Auto => {
+                self.game.auto_advance = !self.game.auto_advance;
+                let label = if self.game.auto_advance {
+                    "自动播放：开启"
+                } else {
+                    "自动播放：关闭"
+                };
+                self.overlay.show_toast(label, 1.8);
+            }
+            QuickDockButton::Skip => {
+                self.touch_skip_active = !self.touch_skip_active;
+                let label = if self.touch_skip_active {
+                    "快进：开启"
+                } else {
+                    "快进：关闭"
+                };
+                self.overlay.show_toast(label, 1.8);
+            }
+            QuickDockButton::HideUi => {
+                let active = self.toggle_clean_view();
+                if active {
+                    self.quick_dock.collapse();
+                }
+            }
+            QuickDockButton::Settings => {
+                self.quick_dock.collapse();
+                self.toggle_quick_settings();
+            }
+        }
+        self.sync_quick_dock_state();
     }
 
     /// Returns `true` when the title save-grid export/import pills are visible and clickable.
@@ -640,6 +727,9 @@ impl ShellSession {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.return_title_hovered = false;
+        self.touch_skip_active = false;
+        self.quick_dock.collapse();
+        self.quick_dock.reset_input();
         self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
@@ -647,7 +737,7 @@ impl ShellSession {
             &self.data_root,
             Vec::new(),
             &self.save_dir,
-            None,
+            self.media_pack.clone(),
         ) {
             if let Some(mb) = self.opts.asset_cache_mb {
                 fresh_game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
@@ -824,6 +914,10 @@ impl ShellSession {
             touch_ripple,
             chrome,
         );
+        self.sync_quick_dock_state();
+        if self.quick_dock.visible {
+            quick_dock::append_quick_dock_sdf(&mut ui, &self.quick_dock, viewport);
+        }
         if let Some((pos, alpha, pressed)) = self.gamepad_cursor_overlay {
             ui_render::append_gamepad_cursor(&mut ui, pos, alpha, pressed, viewport);
         }
@@ -918,7 +1012,9 @@ impl ShellSession {
             self.game.key_bits = snap.key_bits;
             self.game.raw_keys.clear();
             self.game.raw_keys.extend_from_slice(&snap.raw_keys);
-            if self.gamepad_skip_held && !self.game.raw_keys.contains(&WOLF_KEY_CTRL_SKIP) {
+            if (self.gamepad_skip_held || self.touch_skip_active)
+                && !self.game.raw_keys.contains(&WOLF_KEY_CTRL_SKIP)
+            {
                 self.game.raw_keys.push(WOLF_KEY_CTRL_SKIP);
             }
             self.game.mouse = snap.mouse_pos;
@@ -977,6 +1073,7 @@ impl ShellSession {
         let active_input = had_input
             || replayed_overwrite
             || self.gamepad_skip_held
+            || self.touch_skip_active
             || snap.key_bits != 0
             || snap.mouse_buttons != 0
             || snap.wheel_delta != 0
@@ -1101,6 +1198,7 @@ impl ShellSession {
                 false
             }
             (ModalKind::ConfirmReturnToTitle, ModalDecision::Confirm) => {
+                self.touch_skip_active = false;
                 self.delete_bg_resume_snapshot();
                 self.game.trigger_return_to_title();
                 self.flight.record("title return_to_title");
@@ -1335,6 +1433,7 @@ impl ShellSession {
     /// and optionally writes `_bg_resume.sav` when mid-gameplay.
     pub fn on_focus_lost(&mut self, save_bg_resume: bool) {
         self.input.clear_on_focus_loss();
+        self.quick_dock.reset_input();
         self.audio_bridge.pause();
         if save_bg_resume {
             self.save_bg_resume_snapshot();

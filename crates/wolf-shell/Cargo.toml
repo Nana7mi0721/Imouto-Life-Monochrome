@@ -9,6 +9,7 @@ description = "Standalone Rust host shell for Imouto Life Monochrome"
 [lib]
 name = "wolf_shell"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "wolf-shell"
@@ -29,3 +30,6 @@ crc32fast = "1.5.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30.13", features = ["android-game-activity"] }
+android-activity = { version = "0.6.1", features = ["game-activity"] }
+ndk = "0.9.0"
+jni = "0.22.4"
