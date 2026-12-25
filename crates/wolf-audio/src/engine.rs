@@ -620,8 +620,7 @@ impl Engine {
         {
             let mut mixer = self.lock();
             if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(key.as_str()) {
-                mixer.set_bgm_voice_volume(volume);
-                mixer.set_bgm_voice_pitch(pitch);
+                mixer.refresh_bgm_voice(volume, pitch, fade_frames);
                 let retired = mixer.take_retired();
                 drop(mixer);
                 drop(retired);
@@ -657,7 +656,9 @@ impl Engine {
         self.next_generation = self.next_generation.wrapping_add(1);
         let retired = self.lock().stop_bgm_detached(fade_frames);
         drop(retired);
-        self.bgm_file = None;
+        if fade_frames == 0 {
+            self.bgm_file = None;
+        }
     }
 
     pub fn set_bgm_volume(&mut self, volume: f32) {
@@ -693,8 +694,7 @@ impl Engine {
         {
             let mut mixer = self.lock();
             if mixer.bgs_playing() && self.bgs_file.as_deref() == Some(key.as_str()) {
-                mixer.set_bgs_voice_volume(volume);
-                mixer.set_bgs_voice_pitch(pitch);
+                mixer.refresh_bgs_voice(volume, pitch, fade_frames);
                 let retired = mixer.take_retired();
                 drop(mixer);
                 drop(retired);
@@ -715,7 +715,9 @@ impl Engine {
         self.next_generation = self.next_generation.wrapping_add(1);
         let retired = self.lock().stop_bgs_detached(fade_frames);
         drop(retired);
-        self.bgs_file = None;
+        if fade_frames == 0 {
+            self.bgs_file = None;
+        }
     }
 
     // --- SE ----------------------------------------------------------------
@@ -1665,5 +1667,207 @@ mod tests {
         assert!(!engine.is_ducked());
         let restored = engine.render_offline(2000);
         assert!((restored[restored.len() - 1] - 0.8).abs() < 1e-5);
+    }
+
+    fn constant_wav_bytes(value: f32, frames: usize, rate: u32) -> Vec<u8> {
+        let sample = (value.clamp(-1.0, 1.0) * 32_768.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16;
+        let data_len = (frames * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for _ in 0..frames {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    fn single_file_loader(
+        expected_key: &'static str,
+        bytes: Vec<u8>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> AudioLoader {
+        Arc::new(move |key: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if key == expected_key {
+                Ok(bytes.clone())
+            } else {
+                Err(AudioError::Io(format!("missing {key}")))
+            }
+        })
+    }
+
+    #[test]
+    fn replaying_same_bgm_during_fade_out_with_zero_fade_cancels_fade_and_restores_volume() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rate = 48_000u32;
+        let frames_10 = (rate as usize / 60) * 10;
+        let frames_120 = (rate as usize / 60) * 120;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let loader = single_file_loader(
+            "BGM/theme.wav",
+            constant_wav_bytes(0.8, 4_096, rate),
+            Arc::clone(&calls),
+        );
+        let mut engine = Engine::null_with_loader(rate, 1, loader);
+
+        engine
+            .play_bgm_with_options("BGM/theme.wav", true, 1.0, 0, 1.0)
+            .expect("initial bgm");
+        let gen0 = engine.bgm_stream_generation();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Fade out over 60 game frames, advance 10 game frames mid-fade.
+        engine.stop_bgm(60);
+        let mid = engine.render_offline(frames_10);
+        assert!(engine.bgm_playing());
+        assert!(
+            mid[mid.len() - 1] < 0.72,
+            "BGM should be attenuating mid-fade: {}",
+            mid[mid.len() - 1]
+        );
+
+        // Replay the same track with fade_frames = 0: must cancel fade-out in place.
+        engine
+            .play_bgm_with_options("BGM/theme.wav", true, 0.75, 0, 1.0)
+            .expect("replay same bgm");
+        assert_eq!(
+            engine.bgm_stream_generation(),
+            gen0,
+            "same-track replay during fade-out must keep the live voice"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Render 120 game frames (well past the original 60-frame fade-out).
+        let after = engine.render_offline(frames_120);
+        assert!(
+            engine.bgm_playing(),
+            "BGM must remain playing after old fade-out window passes"
+        );
+        let expected = 0.8 * 0.75;
+        assert!(
+            (after[0] - expected).abs() < 1e-2,
+            "BGM volume should recover immediately: got {}, want {expected}",
+            after[0]
+        );
+        assert!(
+            (after[after.len() - 1] - expected).abs() < 1e-2,
+            "BGM volume should stay at target: got {}, want {expected}",
+            after[after.len() - 1]
+        );
+    }
+
+    #[test]
+    fn replaying_same_bgs_during_fade_out_with_zero_fade_cancels_fade_and_restores_volume() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rate = 48_000u32;
+        let frames_10 = (rate as usize / 60) * 10;
+        let frames_120 = (rate as usize / 60) * 120;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let loader = single_file_loader(
+            "BGS/rain.wav",
+            constant_wav_bytes(0.8, 4_096, rate),
+            Arc::clone(&calls),
+        );
+        let mut engine = Engine::null_with_loader(rate, 1, loader);
+
+        engine
+            .play_bgs_with_options("BGS/rain.wav", true, 1.0, 0, 1.0)
+            .expect("initial bgs");
+        let gen0 = engine.bgs_stream_generation();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        engine.stop_bgs(60);
+        let mid = engine.render_offline(frames_10);
+        assert!(engine.bgs_playing());
+        assert!(mid[mid.len() - 1] < 0.72);
+
+        engine
+            .play_bgs_with_options("BGS/rain.wav", true, 0.75, 0, 1.0)
+            .expect("replay same bgs");
+        assert_eq!(engine.bgs_stream_generation(), gen0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let after = engine.render_offline(frames_120);
+        assert!(engine.bgs_playing());
+        let expected = 0.8 * 0.75;
+        assert!((after[0] - expected).abs() < 1e-2);
+        assert!((after[after.len() - 1] - expected).abs() < 1e-2);
+    }
+
+    #[test]
+    fn replaying_same_bgm_and_bgs_during_fade_out_with_positive_fade_restarts_fade_in() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rate = 48_000u32;
+        let frames_10 = (rate as usize / 60) * 10;
+        let frames_30 = (rate as usize / 60) * 30;
+        let frames_120 = (rate as usize / 60) * 120;
+        let expected = 0.8 * 0.75;
+
+        // BGM case
+        let calls = Arc::new(AtomicUsize::new(0));
+        let loader = single_file_loader(
+            "BGM/theme.wav",
+            constant_wav_bytes(0.8, 4_096, rate),
+            Arc::clone(&calls),
+        );
+        let mut bgm = Engine::null_with_loader(rate, 1, loader);
+        bgm.play_bgm_with_options("BGM/theme.wav", true, 1.0, 0, 1.0)
+            .expect("initial bgm");
+        let bgm_gen = bgm.bgm_stream_generation();
+        bgm.stop_bgm(60);
+        let _ = bgm.render_offline(frames_10);
+        bgm.play_bgm_with_options("BGM/theme.wav", true, 0.75, 30, 1.0)
+            .expect("replay bgm with fade-in");
+        assert_eq!(bgm.bgm_stream_generation(), bgm_gen);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let bgm_ramp = bgm.render_offline(frames_30);
+        assert!(bgm_ramp[0] > 0.0 && bgm_ramp[0] < 0.01);
+        assert!(bgm_ramp.windows(2).all(|w| w[1] >= w[0] - 1e-4));
+        assert!((bgm_ramp[bgm_ramp.len() - 1] - expected).abs() < 1e-2);
+        let bgm_steady = bgm.render_offline(frames_120);
+        assert!(bgm.bgm_playing());
+        assert!((bgm_steady[bgm_steady.len() - 1] - expected).abs() < 1e-2);
+
+        // BGS case
+        let bgs_calls = Arc::new(AtomicUsize::new(0));
+        let bgs_loader = single_file_loader(
+            "BGS/rain.wav",
+            constant_wav_bytes(0.8, 4_096, rate),
+            Arc::clone(&bgs_calls),
+        );
+        let mut bgs = Engine::null_with_loader(rate, 1, bgs_loader);
+        bgs.play_bgs_with_options("BGS/rain.wav", true, 1.0, 0, 1.0)
+            .expect("initial bgs");
+        let bgs_gen = bgs.bgs_stream_generation();
+        bgs.stop_bgs(60);
+        let _ = bgs.render_offline(frames_10);
+        bgs.play_bgs_with_options("BGS/rain.wav", true, 0.75, 30, 1.0)
+            .expect("replay bgs with fade-in");
+        assert_eq!(bgs.bgs_stream_generation(), bgs_gen);
+        assert_eq!(bgs_calls.load(Ordering::SeqCst), 1);
+
+        let bgs_ramp = bgs.render_offline(frames_30);
+        assert!(bgs_ramp[0] > 0.0 && bgs_ramp[0] < 0.01);
+        assert!(bgs_ramp.windows(2).all(|w| w[1] >= w[0] - 1e-4));
+        assert!((bgs_ramp[bgs_ramp.len() - 1] - expected).abs() < 1e-2);
+        let bgs_steady = bgs.render_offline(frames_120);
+        assert!(bgs.bgs_playing());
+        assert!((bgs_steady[bgs_steady.len() - 1] - expected).abs() < 1e-2);
     }
 }

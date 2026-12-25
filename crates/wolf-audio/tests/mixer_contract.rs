@@ -5,8 +5,8 @@
 //! data-dependent case (a shipped SE) skips when `work/Data` is absent.
 //!
 //! Contract pinned below:
-//! * master volumes (`set_bgm_volume`/`set_se_volume`) and the per-voice volume multiply, and
-//!   both are clamped to 0..=1 (a SoundCmd carrying 200 becomes 1.0, not 2.0);
+//! * master volumes (`set_bgm_volume`/`set_se_volume`, clamped to `0..=MAX_MASTER_VOLUME`) and
+//!   per-voice volume (clamped to `0..=1`, so a SoundCmd carrying 200 becomes 1.0) multiply;
 //! * `play_bgm` replaces the previous BGM voice; a non-looping BGM ends and is removed;
 //! * a fade-out is monotonically non-increasing, reaches silence and then clears the voice;
 //! * resampling is linear interpolation with step = source_rate / output_rate (up and down);
@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 
 use wolf_audio::decode::{decode_bytes, decode_file};
-use wolf_audio::mixer::{Mixer, GAME_FPS};
+use wolf_audio::mixer::{Mixer, GAME_FPS, MAX_MASTER_VOLUME};
 use wolf_audio::{DecodedAudio, Engine};
 use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
 
@@ -135,11 +135,11 @@ fn master_volumes_multiply_and_clamp() {
     assert!(mixer.render(4).iter().all(|s| s.abs() < 1e-9));
     assert!(mixer.bgm_playing());
 
-    // Out-of-range master values clamp instead of amplifying/inverting.
+    // Out-of-range master values clamp to 0.0..=MAX_MASTER_VOLUME instead of over-amplifying/inverting.
     mixer.set_bgm_volume(-3.0);
     assert_eq!(mixer.bgm_volume(), 0.0);
     mixer.set_bgm_volume(9.0);
-    assert_eq!(mixer.bgm_volume(), 1.0);
+    assert_eq!(mixer.bgm_volume(), MAX_MASTER_VOLUME);
 
     // SE volume behaves the same way.
     let mut mixer = Mixer::new(48_000, 1);

@@ -14,7 +14,7 @@ pub mod stream;
 
 pub use decode::{decode_bytes, decode_bytes_with_hint, decode_file, AudioSource, DecodedAudio};
 pub use engine::{AudioLoader, Engine, SE_CACHE_MAX_BYTES, SE_CACHE_MAX_ENTRIES};
-pub use mixer::{Mixer, MAX_SE_VOICES};
+pub use mixer::{Mixer, MAX_MASTER_VOLUME, MAX_SE_VOICES};
 pub use stream::{StreamLoop, StreamVoiceSource, StreamingAudio, STREAM_RING_CAPACITY_SAMPLES};
 
 use std::fmt;

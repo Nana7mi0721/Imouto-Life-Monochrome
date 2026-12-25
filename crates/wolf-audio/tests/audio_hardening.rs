@@ -140,25 +140,42 @@ fn repeating_a_bgm_fade_command_does_not_write_the_master_gain() {
 }
 
 #[test]
-fn bgm_master_zero_keeps_the_bgs_bus_audible() {
+fn bgm_master_volume_scales_and_mutes_the_bgs_bus() {
     let mut mixer = Mixer::new(48_000, 1);
-    mixer.play_bgm(constant(0.9, 4_800, 48_000, 1), true, 1.0);
-    mixer.play_bgs_with_fade(constant(0.3, 4_800, 48_000, 1), true, 1.0, 0);
-    mixer.set_bgm_volume(0.0);
+    mixer.play_bgm(constant(0.6, 4_800, 48_000, 1), true, 1.0);
+    mixer.play_bgs_with_fade(constant(0.4, 4_800, 48_000, 1), true, 1.0, 0);
 
+    // Master 0 silences both BGM and BGS ambience.
+    mixer.set_bgm_volume(0.0);
     for sample in mixer.render(8) {
         assert!(
-            (sample - 0.3).abs() < 1e-6,
-            "BGM master 0 must not mute the independent BGS bus: {sample}"
+            sample.abs() < 1e-6,
+            "BGM master 0 must mute the BGS bus too: {sample}"
         );
     }
 
-    // And the BGS gain remains untouched by a non-zero BGM master too.
+    // Master 0.5 halves both BGM (0.3) and BGS (0.2) -> 0.5 total.
     mixer.set_bgm_volume(0.5);
     for sample in mixer.render(8) {
         assert!(
-            (sample - 0.75).abs() < 1e-6,
-            "BGS should be 0.3 on top of the quieter BGM: {sample}"
+            (sample - 0.5).abs() < 1e-6,
+            "BGM master 0.5 must scale both BGM and BGS: {sample}"
+        );
+    }
+
+    // With BGM stopped, BGS alone is halved at master 0.5 and silent at master 0.0.
+    mixer.stop_bgm(0);
+    for sample in mixer.render(8) {
+        assert!(
+            (sample - 0.2).abs() < 1e-6,
+            "BGS amplitude must halve at BGM master 0.5: {sample}"
+        );
+    }
+    mixer.set_bgm_volume(0.0);
+    for sample in mixer.render(8) {
+        assert!(
+            sample.abs() < 1e-6,
+            "BGS alone must be completely silent at BGM master 0.0: {sample}"
         );
     }
 }

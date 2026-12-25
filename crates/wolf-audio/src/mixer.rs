@@ -7,7 +7,8 @@
 //! cleanly whether backed by a buffered [`DecodedAudio`] or a [`StreamingAudio`] source.
 //!
 //! Contract (pinned by `tests/mixer_contract.rs` and `tests/streaming_and_lru.rs`):
-//! * per-voice volume and the master BGM/SE volumes multiply, and both are clamped to 0..=1;
+//! * per-voice volume (clamped to 0..=1) and master BGM/SE volume (clamped to
+//!   `0..=MAX_MASTER_VOLUME`) multiply;
 //! * BGM is a single replaceable voice; a non-looping voice ends and is dropped;
 //! * a BGM started with a fade-in ramps monotonically from near-silence up to full gain and
 //!   then stays there; an SE started with a delay stays silent (and does not advance its
@@ -15,8 +16,7 @@
 //! * a fading BGM ramps monotonically to silence and is then dropped;
 //! * once a voice reports `done` inside a render chunk it contributes silence for the rest of
 //!   that chunk (a finished one-shot SE must not hold its last sample as a DC tail);
-//! * the BGM master volume multiplies only the BGM bus; the BGS ambience bus has its own
-//!   per-voice gain and is never muted by the BGM master;
+//! * the BGS ambience bus shares the BGM master volume bus (`bgm_volume`);
 //! * while paused, rendering emits silence without advancing voice cursors or envelopes;
 //! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
 
@@ -41,6 +41,10 @@ pub const MAX_SE_VOICES: usize = 32;
 /// deferred for drop on a non-real-time control thread.
 const MAX_RETIRED_VOICES: usize = 256;
 
+/// Maximum allowed master bus volume gain (`120%`), aligned with the game's `0..=120%`
+/// volume sliders while output clipping (`[-1.0, 1.0]`) prevents distortion.
+pub const MAX_MASTER_VOLUME: f32 = 1.2;
+
 /// Minimum allowed playback pitch ratio (25% speed).
 pub const MIN_PITCH: f32 = 0.25;
 
@@ -53,6 +57,25 @@ pub const DUCK_GAIN: f32 = 0.25;
 /// Linear ramp duration (in milliseconds) when transitioning between unducked (`1.0`) and
 /// ducked ([`DUCK_GAIN`]) master gain to avoid audible clicks.
 pub const DUCK_RAMP_MS: f32 = 30.0;
+
+/// Clamp a master bus volume into `[0.0, MAX_MASTER_VOLUME]`, mapping `NaN` to `0.0` so
+/// a non-finite gain can never poison mixed output.
+fn sanitize_master_volume(volume: f32) -> f32 {
+    if volume.is_nan() {
+        0.0
+    } else {
+        volume.clamp(0.0, MAX_MASTER_VOLUME)
+    }
+}
+
+/// Clamp a per-voice volume into `[0.0, 1.0]`, mapping `NaN` to `0.0`.
+fn sanitize_voice_volume(volume: f32) -> f32 {
+    if volume.is_nan() {
+        0.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
+}
 
 /// Clamp a playback pitch ratio into `[MIN_PITCH, MAX_PITCH]`, falling back to `1.0` for
 /// non-positive or non-finite values.
@@ -237,7 +260,7 @@ impl Voice {
         Voice {
             source: VoiceSource::Buffered { audio, pos: 0.0 },
             looping,
-            volume: volume.clamp(0.0, 1.0),
+            volume: sanitize_voice_volume(volume),
             pitch: sanitize_pitch(pitch),
             fade: None,
             fade_in: None,
@@ -252,7 +275,7 @@ impl Voice {
             source: VoiceSource::Streaming(StreamVoiceSource::new(stream)),
             // StreamingAudio's background decoder owns looping and EOF.
             looping: false,
-            volume: volume.clamp(0.0, 1.0),
+            volume: sanitize_voice_volume(volume),
             pitch: sanitize_pitch(pitch),
             fade: None,
             fade_in: None,
@@ -271,6 +294,21 @@ impl Voice {
             });
         }
         self
+    }
+
+    fn refresh(&mut self, volume: f32, pitch: f32, fade_in_frames: u32, out_rate: u32) {
+        self.volume = sanitize_voice_volume(volume);
+        self.pitch = sanitize_pitch(pitch);
+        let was_fading_out = self.fade.take().is_some();
+        if fade_in_frames == 0 {
+            self.fade_in = None;
+        } else if was_fading_out {
+            let total = game_frames_to_output(fade_in_frames, out_rate);
+            self.fade_in = Some(FadeIn {
+                frames_left: total,
+                frames_total: total,
+            });
+        }
     }
 
     /// Read the interpolated sample at the current position for output channel `out_ch`.
@@ -846,11 +884,11 @@ impl Mixer {
 
     pub fn set_bgm_volume(&mut self, volume: f32) {
         self.drain_retired();
-        self.bgm_volume = volume.clamp(0.0, 1.0);
+        self.bgm_volume = sanitize_master_volume(volume);
     }
 
     pub(crate) fn set_bgm_volume_detached(&mut self, volume: f32) -> Vec<Voice> {
-        self.bgm_volume = volume.clamp(0.0, 1.0);
+        self.bgm_volume = sanitize_master_volume(volume);
         self.take_retired()
     }
 
@@ -862,7 +900,7 @@ impl Mixer {
     /// second repeat would attenuate the track twice.
     pub fn set_bgm_voice_volume(&mut self, volume: f32) {
         if let Some(voice) = self.bgm.as_mut().filter(|v| !v.done) {
-            voice.volume = volume.clamp(0.0, 1.0);
+            voice.volume = sanitize_voice_volume(volume);
         }
     }
 
@@ -873,10 +911,22 @@ impl Mixer {
         }
     }
 
+    /// Refresh the currently playing BGM voice in place for a same-track replay.
+    ///
+    /// Updates per-voice volume and pitch, cancels any active fade-out so the track is not
+    /// stopped by a stale fade, clears an active fade-in when `fade_in_frames == 0`, and
+    /// restarts fade-in over `fade_in_frames` game frames when reviving a fading-out voice.
+    pub fn refresh_bgm_voice(&mut self, volume: f32, pitch: f32, fade_in_frames: u32) {
+        let out_rate = self.out_rate;
+        if let Some(voice) = self.bgm.as_mut().filter(|v| !v.done) {
+            voice.refresh(volume, pitch, fade_in_frames, out_rate);
+        }
+    }
+
     /// Update the gain of the currently playing BGS voice without restarting it.
     pub fn set_bgs_voice_volume(&mut self, volume: f32) {
         if let Some(voice) = self.bgs.as_mut().filter(|v| !v.done) {
-            voice.volume = volume.clamp(0.0, 1.0);
+            voice.volume = sanitize_voice_volume(volume);
         }
     }
 
@@ -887,13 +937,23 @@ impl Mixer {
         }
     }
 
+    /// Refresh the currently playing BGS voice in place for a same-track replay.
+    ///
+    /// Same envelope semantics as [`Mixer::refresh_bgm_voice`].
+    pub fn refresh_bgs_voice(&mut self, volume: f32, pitch: f32, fade_in_frames: u32) {
+        let out_rate = self.out_rate;
+        if let Some(voice) = self.bgs.as_mut().filter(|v| !v.done) {
+            voice.refresh(volume, pitch, fade_in_frames, out_rate);
+        }
+    }
+
     pub fn set_se_volume(&mut self, volume: f32) {
         self.drain_retired();
-        self.se_volume = volume.clamp(0.0, 1.0);
+        self.se_volume = sanitize_master_volume(volume);
     }
 
     pub(crate) fn set_se_volume_detached(&mut self, volume: f32) -> Vec<Voice> {
-        self.se_volume = volume.clamp(0.0, 1.0);
+        self.se_volume = sanitize_master_volume(volume);
         self.take_retired()
     }
 
@@ -1016,8 +1076,8 @@ impl Mixer {
                 mix_voice(voice, bgm_volume, frame, out_rate, wait_for_stream);
             }
             if let Some(voice) = self.bgs.as_mut() {
-                // BGS is its own ambience bus: the BGM master gain must not mute it.
-                mix_voice(voice, 1.0, frame, out_rate, wait_for_stream);
+                // BGS ambience shares the BGM master volume bus (the game exposes only BGM/SE sliders).
+                mix_voice(voice, bgm_volume, frame, out_rate, wait_for_stream);
             }
             for voice in self.ses.iter_mut() {
                 mix_voice(voice, se_volume, frame, out_rate, wait_for_stream);
@@ -1342,5 +1402,126 @@ mod tests {
         assert_eq!(mixer.retired_voice_count(), 0);
         assert_eq!(mixer.retired_voices.capacity(), initial_cap);
         assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn bgs_follows_bgm_master_volume() {
+        let rate = 48_000;
+        let mut mixer = Mixer::new(rate, 1);
+        mixer.play_bgs_with_fade(constant_audio(0.6, 64, rate), true, 1.0, 0);
+
+        mixer.set_bgm_volume(0.0);
+        let muted = mixer.render(8);
+        assert!(muted.iter().all(|&s| s == 0.0));
+
+        mixer.set_bgm_volume(0.5);
+        let halved = mixer.render(8);
+        assert!(halved.iter().all(|&s| (s - 0.3).abs() < 1e-6));
+
+        mixer.set_bgm_volume(1.0);
+        let full = mixer.render(8);
+        assert!(full.iter().all(|&s| (s - 0.6).abs() < 1e-6));
+    }
+
+    #[test]
+    fn master_volume_boost_120_percent_applies_to_bgm_bgs_and_se_with_clipping() {
+        let rate = 48_000;
+
+        // BGM boosted by 1.2x (0.5 * 1.2 = 0.6).
+        let mut bgm = Mixer::new(rate, 1);
+        bgm.play_bgm(constant_audio(0.5, 64, rate), true, 1.0);
+        bgm.set_bgm_volume(MAX_MASTER_VOLUME);
+        assert!((bgm.bgm_volume() - 1.2).abs() < 1e-6);
+        assert!(bgm.render(8).iter().all(|&s| (s - 0.6).abs() < 1e-6));
+
+        // BGS boosted by 1.2x via BGM master bus (0.5 * 1.2 = 0.6).
+        let mut bgs = Mixer::new(rate, 1);
+        bgs.play_bgs_with_fade(constant_audio(0.5, 64, rate), true, 1.0, 0);
+        bgs.set_bgm_volume(MAX_MASTER_VOLUME);
+        assert!(bgs.render(8).iter().all(|&s| (s - 0.6).abs() < 1e-6));
+
+        // SE boosted by 1.2x (0.5 * 1.2 = 0.6).
+        let mut se = Mixer::new(rate, 1);
+        se.play_se(constant_audio(0.5, 64, rate), 1.0);
+        se.set_se_volume(MAX_MASTER_VOLUME);
+        assert!((se.se_volume() - 1.2).abs() < 1e-6);
+        assert!(se.render(8).iter().all(|&s| (s - 0.6).abs() < 1e-6));
+
+        // Output clipping protects [-1.0, 1.0] when boosted samples exceed unity.
+        let mut clip_pos = Mixer::new(rate, 1);
+        clip_pos.play_bgm(constant_audio(0.9, 64, rate), true, 1.0);
+        clip_pos.set_bgm_volume(MAX_MASTER_VOLUME);
+        assert!(clip_pos.render(8).iter().all(|&s| (s - 1.0).abs() < 1e-6));
+
+        let mut clip_neg = Mixer::new(rate, 1);
+        clip_neg.play_se(constant_audio(-0.9, 64, rate), 1.0);
+        clip_neg.set_se_volume(MAX_MASTER_VOLUME);
+        assert!(clip_neg.render(8).iter().all(|&s| (s + 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn master_volume_clamps_out_of_range_and_non_finite_values() {
+        let rate = 48_000;
+        let mut mixer = Mixer::new(rate, 1);
+        mixer.play_bgm(constant_audio(0.5, 64, rate), true, 1.0);
+        mixer.play_se(constant_audio(0.5, 64, rate), 1.0);
+
+        for (input, expected) in [
+            (2.0, MAX_MASTER_VOLUME),
+            (f32::INFINITY, MAX_MASTER_VOLUME),
+            (-0.5, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::NAN, 0.0),
+        ] {
+            mixer.set_bgm_volume(input);
+            assert_eq!(mixer.bgm_volume(), expected);
+            mixer.set_se_volume(input);
+            assert_eq!(mixer.se_volume(), expected);
+
+            let _ = mixer.set_bgm_volume_detached(input);
+            assert_eq!(mixer.bgm_volume(), expected);
+            let _ = mixer.set_se_volume_detached(input);
+            assert_eq!(mixer.se_volume(), expected);
+
+            let out = mixer.render(4);
+            assert!(
+                out.iter().all(|s| s.is_finite()),
+                "non-finite master volume {input:?} must never poison output"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_bgm_and_bgs_cancel_active_fade_out() {
+        let rate = 48_000;
+        let ten_game_frames = game_frames_to_output(10, rate) as usize;
+        let fade_in_30 = game_frames_to_output(30, rate) as usize;
+        let long_run = game_frames_to_output(120, rate) as usize;
+
+        // 1) BGM: fade_in_frames == 0 cancels active fade-out and jumps to target volume.
+        let mut bgm = Mixer::new(rate, 1);
+        bgm.play_bgm(constant_audio(0.8, 64, rate), true, 1.0);
+        bgm.stop_bgm(60);
+        let mid = bgm.render(ten_game_frames);
+        assert!(mid[mid.len() - 1] < 0.7);
+        bgm.refresh_bgm_voice(0.75, 1.0, 0);
+        let after = bgm.render(long_run);
+        assert!(bgm.bgm_playing());
+        assert!((after[0] - 0.6).abs() < 1e-5);
+        assert!((after[after.len() - 1] - 0.6).abs() < 1e-5);
+
+        // 2) BGS: fade_in_frames > 0 cancels active fade-out and ramps back in cleanly.
+        let mut bgs = Mixer::new(rate, 1);
+        bgs.play_bgs_with_fade(constant_audio(0.8, 64, rate), true, 1.0, 0);
+        bgs.stop_bgs(60);
+        let _ = bgs.render(ten_game_frames);
+        bgs.refresh_bgs_voice(0.75, 1.0, 30);
+        let ramp = bgs.render(fade_in_30);
+        assert!(ramp[0] > 0.0 && ramp[0] < 0.01);
+        assert!(ramp.windows(2).all(|w| w[1] >= w[0] - 1e-6));
+        assert!((ramp[ramp.len() - 1] - 0.6).abs() < 1e-5);
+        let steady = bgs.render(long_run);
+        assert!(bgs.bgs_playing());
+        assert!((steady[steady.len() - 1] - 0.6).abs() < 1e-5);
     }
 }
