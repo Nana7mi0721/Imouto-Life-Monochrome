@@ -385,7 +385,7 @@ impl Header {
 /// implementation so the pack can be read without copying it to writable
 /// storage first.
 #[allow(clippy::len_without_is_empty)] // a zero-length pack source is invalid
-pub trait PackSource {
+pub trait PackSource: Send {
     /// Total number of bytes in the source.
     ///
     /// # Errors
@@ -1752,5 +1752,11 @@ mod tests {
             pack.read("Picture/entry_066.bin"),
             Err(MediaPackError::CrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn media_pack_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MediaPack>();
     }
 }

@@ -20,7 +20,7 @@
 //! * while paused, rendering emits silence without advancing voice cursors or envelopes;
 //! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::decode::DecodedAudio;
@@ -39,7 +39,7 @@ pub const MAX_SE_VOICES: usize = 32;
 
 /// Pre-allocated capacity for voices retired on the real-time audio callback thread and
 /// deferred for drop on a non-real-time control thread.
-const MAX_RETIRED_VOICES: usize = MAX_SE_VOICES + 8;
+const MAX_RETIRED_VOICES: usize = 256;
 
 /// Minimum allowed playback pitch ratio (25% speed).
 pub const MIN_PITCH: f32 = 0.25;
@@ -208,9 +208,9 @@ impl VoiceSource {
         }
     }
 
-    fn cancel_stream(&self) {
+    fn cancel_stream_rt(&self) {
         if let VoiceSource::Streaming(stream) = self {
-            stream.cancel();
+            stream.cancel_rt();
         }
     }
 }
@@ -227,6 +227,9 @@ pub(crate) struct Voice {
     /// this is non-zero (0 = start immediately).
     delay_left: u32,
     done: bool,
+    /// Set if the real-time callback parked this finished voice in-place because
+    /// `retired_voices` was already at capacity.
+    retirement_deferred: bool,
 }
 
 impl Voice {
@@ -240,6 +243,7 @@ impl Voice {
             fade_in: None,
             delay_left: 0,
             done: false,
+            retirement_deferred: false,
         }
     }
 
@@ -254,6 +258,7 @@ impl Voice {
             fade_in: None,
             delay_left: 0,
             done: false,
+            retirement_deferred: false,
         }
     }
 
@@ -321,9 +326,13 @@ pub struct Mixer {
     /// Bounded queue of voices finished during real-time `render_into` callbacks,
     /// deferred here so `drop(Voice)` never runs on the OS audio callback thread.
     retired_voices: Vec<Voice>,
-    /// Shared flag set whenever `retired_voices` becomes non-empty, allowing `Engine`
-    /// to skip locking `Mixer` on idle frames.
+    /// Shared flag set whenever `retired_voices` becomes non-empty or a finished voice is
+    /// parked awaiting control-thread cleanup, allowing `Engine` to skip locking `Mixer` on
+    /// idle frames.
     has_retired: Arc<AtomicBool>,
+    /// Count of real-time voice retirements that encountered a full `retired_voices` buffer
+    /// and had to park the finished voice in-place until the control thread drained it.
+    retired_overflow_count: Arc<AtomicU64>,
     bgm_volume: f32,
     se_volume: f32,
     paused: bool,
@@ -334,13 +343,19 @@ pub struct Mixer {
 impl Mixer {
     /// Create a mixer targeting `out_rate` Hz and `out_channels` channels.
     pub fn new(out_rate: u32, out_channels: u16) -> Self {
-        Self::new_with_retired_flag(out_rate, out_channels, Arc::new(AtomicBool::new(false)))
+        Self::new_with_retired_state(
+            out_rate,
+            out_channels,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
     }
 
-    pub(crate) fn new_with_retired_flag(
+    pub(crate) fn new_with_retired_state(
         out_rate: u32,
         out_channels: u16,
         has_retired: Arc<AtomicBool>,
+        retired_overflow_count: Arc<AtomicU64>,
     ) -> Self {
         Mixer {
             out_rate,
@@ -350,6 +365,7 @@ impl Mixer {
             ses: Vec::with_capacity(MAX_SE_VOICES),
             retired_voices: Vec::with_capacity(MAX_RETIRED_VOICES),
             has_retired,
+            retired_overflow_count,
             bgm_volume: 1.0,
             se_volume: 1.0,
             paused: false,
@@ -358,40 +374,132 @@ impl Mixer {
         }
     }
 
-    /// Move a finished voice into `retired_voices` without reallocating or dropping on
-    /// the real-time callback thread. Streaming voices are cancelled immediately (non-blocking)
-    /// so their background decoder threads wake promptly.
+    fn has_retirement_slot(&self) -> bool {
+        self.retired_voices.len() < self.retired_voices.capacity()
+    }
+
+    fn parked_done_count(&self) -> usize {
+        usize::from(self.bgm.as_ref().is_some_and(|v| v.done))
+            + usize::from(self.bgs.as_ref().is_some_and(|v| v.done))
+            + self.ses.iter().filter(|v| v.done).count()
+    }
+
+    /// Move a finished voice into `retired_voices` without reallocating, blocking, or
+    /// invoking `Condvar` wakeups on the real-time callback thread.
     fn retire_voice(&mut self, voice: Voice) {
-        voice.source.cancel_stream();
+        voice.source.cancel_stream_rt();
         if self.retired_voices.len() < self.retired_voices.capacity() {
             self.retired_voices.push(voice);
+            self.has_retired.store(true, Ordering::Release);
+        } else {
+            self.retired_overflow_count.fetch_add(1, Ordering::Relaxed);
             self.has_retired.store(true, Ordering::Release);
         }
     }
 
-    /// Number of finished voices currently awaiting control-thread drop.
+    /// Park a finished voice in-place when `retired_voices` is full so the real-time
+    /// callback never drops heap or streaming state on the OS audio thread.
+    fn defer_parked_voice(
+        voice: &mut Voice,
+        has_retired: &AtomicBool,
+        retired_overflow_count: &AtomicU64,
+    ) {
+        if !voice.retirement_deferred {
+            voice.retirement_deferred = true;
+            voice.source.cancel_stream_rt();
+            retired_overflow_count.fetch_add(1, Ordering::Relaxed);
+            has_retired.store(true, Ordering::Release);
+        }
+    }
+
+    fn sweep_parked_into(&mut self, out: &mut Vec<Voice>) {
+        if self.bgm.as_ref().is_some_and(|v| v.done) {
+            if let Some(voice) = self.bgm.take() {
+                voice.source.cancel_stream_rt();
+                out.push(voice);
+            }
+        }
+        if self.bgs.as_ref().is_some_and(|v| v.done) {
+            if let Some(voice) = self.bgs.take() {
+                voice.source.cancel_stream_rt();
+                out.push(voice);
+            }
+        }
+        let mut idx = 0;
+        while idx < self.ses.len() {
+            if self.ses[idx].done {
+                let voice = self.ses.remove(idx);
+                voice.source.cancel_stream_rt();
+                out.push(voice);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Number of finished voices currently awaiting control-thread drop (both queued in
+    /// `retired_voices` and any overflow voices parked in-place).
     pub fn retired_voice_count(&self) -> usize {
+        self.retired_voices.len() + self.parked_done_count()
+    }
+
+    /// Number of times real-time retirement encountered a full `retired_voices` queue.
+    pub fn retired_overflow_count(&self) -> u64 {
+        self.retired_overflow_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill_retired_for_test(&mut self) -> usize {
+        let silent = Arc::new(DecodedAudio {
+            sample_rate: self.out_rate,
+            channels: 1,
+            samples: vec![0.0; 2],
+            loop_start: None,
+            loop_end: None,
+        });
+        while self.retired_voices.len() < self.retired_voices.capacity() {
+            let mut v = Voice::from_shared_audio(Arc::clone(&silent), false, 1.0, 1.0);
+            v.done = true;
+            self.retired_voices.push(v);
+        }
+        self.has_retired.store(true, Ordering::Release);
         self.retired_voices.len()
     }
 
-    /// Drop all retired voices on the caller's (non-real-time) thread, returning how many
-    /// were released. Preserves `retired_voices`'s pre-allocated capacity.
+    /// Drop all retired and parked finished voices on the caller's (non-real-time) thread,
+    /// returning how many were released. Preserves `retired_voices`'s pre-allocated capacity.
     pub fn drain_retired(&mut self) -> usize {
-        let count = self.retired_voices.len();
+        let mut count = self.retired_voices.len();
         self.retired_voices.clear();
+        if self.bgm.as_ref().is_some_and(|v| v.done) {
+            self.bgm = None;
+            count += 1;
+        }
+        if self.bgs.as_ref().is_some_and(|v| v.done) {
+            self.bgs = None;
+            count += 1;
+        }
+        let before = self.ses.len();
+        self.ses.retain(|v| !v.done);
+        count += before - self.ses.len();
         self.has_retired.store(false, Ordering::Release);
         count
     }
 
-    /// Extract retired voices for dropping *outside* the `Mutex<Mixer>` critical section,
-    /// while preserving `retired_voices`'s pre-allocated capacity inside `Mixer`.
+    /// Extract retired and parked finished voices for dropping *outside* the `Mutex<Mixer>`
+    /// critical section, while preserving `retired_voices`'s pre-allocated capacity inside
+    /// `Mixer`.
     pub(crate) fn take_retired(&mut self) -> Vec<Voice> {
         self.has_retired.store(false, Ordering::Release);
-        if self.retired_voices.is_empty() {
+        let parked = self.parked_done_count();
+        if self.retired_voices.is_empty() && parked == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(self.retired_voices.len());
+        let mut out = Vec::with_capacity(self.retired_voices.len() + parked);
         out.append(&mut self.retired_voices);
+        if parked > 0 {
+            self.sweep_parked_into(&mut out);
+        }
         out
     }
 
@@ -496,7 +604,7 @@ impl Mixer {
         let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
             .with_fade_in(fade_frames, self.out_rate);
         if let Some(old) = self.bgm.replace(voice) {
-            old.source.cancel_stream();
+            old.source.cancel_stream_rt();
             out.push(old);
         }
         out
@@ -527,7 +635,7 @@ impl Mixer {
         let voice =
             Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         if let Some(old) = self.bgm.replace(voice) {
-            old.source.cancel_stream();
+            old.source.cancel_stream_rt();
             out.push(old);
         }
         out
@@ -607,7 +715,7 @@ impl Mixer {
         let mut out = self.take_retired();
         if fade_frames == 0 {
             if let Some(old) = self.bgm.take() {
-                old.source.cancel_stream();
+                old.source.cancel_stream_rt();
                 out.push(old);
             }
             return out;
@@ -678,7 +786,7 @@ impl Mixer {
         let voice =
             Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         if let Some(old) = self.bgs.replace(voice) {
-            old.source.cancel_stream();
+            old.source.cancel_stream_rt();
             out.push(old);
         }
         out
@@ -705,7 +813,7 @@ impl Mixer {
         let mut out = self.take_retired();
         if fade_frames == 0 {
             if let Some(old) = self.bgs.take() {
-                old.source.cancel_stream();
+                old.source.cancel_stream_rt();
                 out.push(old);
             }
             return out;
@@ -753,28 +861,28 @@ impl Mixer {
     /// track that is already playing must use this instead of the master gain, or a
     /// second repeat would attenuate the track twice.
     pub fn set_bgm_voice_volume(&mut self, volume: f32) {
-        if let Some(voice) = self.bgm.as_mut() {
+        if let Some(voice) = self.bgm.as_mut().filter(|v| !v.done) {
             voice.volume = volume.clamp(0.0, 1.0);
         }
     }
 
     /// Update the playback pitch of the currently playing BGM voice without restarting it.
     pub fn set_bgm_voice_pitch(&mut self, pitch: f32) {
-        if let Some(voice) = self.bgm.as_mut() {
+        if let Some(voice) = self.bgm.as_mut().filter(|v| !v.done) {
             voice.pitch = sanitize_pitch(pitch);
         }
     }
 
     /// Update the gain of the currently playing BGS voice without restarting it.
     pub fn set_bgs_voice_volume(&mut self, volume: f32) {
-        if let Some(voice) = self.bgs.as_mut() {
+        if let Some(voice) = self.bgs.as_mut().filter(|v| !v.done) {
             voice.volume = volume.clamp(0.0, 1.0);
         }
     }
 
     /// Update the playback pitch of the currently playing BGS voice without restarting it.
     pub fn set_bgs_voice_pitch(&mut self, pitch: f32) {
-        if let Some(voice) = self.bgs.as_mut() {
+        if let Some(voice) = self.bgs.as_mut().filter(|v| !v.done) {
             voice.pitch = sanitize_pitch(pitch);
         }
     }
@@ -798,35 +906,51 @@ impl Mixer {
     }
 
     pub fn bgm_playing(&self) -> bool {
-        self.bgm.is_some()
+        self.bgm.as_ref().is_some_and(|v| !v.done)
     }
 
     pub fn bgs_playing(&self) -> bool {
-        self.bgs.is_some()
+        self.bgs.as_ref().is_some_and(|v| !v.done)
     }
 
     pub fn se_count(&self) -> usize {
-        self.ses.len()
+        self.ses.iter().filter(|v| !v.done).count()
     }
 
     /// Ring-buffer byte size of the active BGM voice when backed by a streaming decoder.
     pub fn bgm_stream_memory_bytes(&self) -> Option<usize> {
-        self.bgm.as_ref()?.source.stream_memory_bytes()
+        self.bgm
+            .as_ref()
+            .filter(|v| !v.done)?
+            .source
+            .stream_memory_bytes()
     }
 
     /// Ring-buffer byte size of the active BGS voice when backed by a streaming decoder.
     pub fn bgs_stream_memory_bytes(&self) -> Option<usize> {
-        self.bgs.as_ref()?.source.stream_memory_bytes()
+        self.bgs
+            .as_ref()
+            .filter(|v| !v.done)?
+            .source
+            .stream_memory_bytes()
     }
 
     /// Generation token of the active BGM voice when backed by a streaming decoder.
     pub fn bgm_stream_generation(&self) -> Option<u64> {
-        self.bgm.as_ref()?.source.stream_generation()
+        self.bgm
+            .as_ref()
+            .filter(|v| !v.done)?
+            .source
+            .stream_generation()
     }
 
     /// Generation token of the active BGS voice when backed by a streaming decoder.
     pub fn bgs_stream_generation(&self) -> Option<u64> {
-        self.bgs.as_ref()?.source.stream_generation()
+        self.bgs
+            .as_ref()
+            .filter(|v| !v.done)?
+            .source
+            .stream_generation()
     }
 
     /// Render the next frames of interleaved output into `out` without allocating or blocking.
@@ -907,20 +1031,37 @@ impl Mixer {
         }
 
         if self.bgm.as_ref().is_some_and(|voice| voice.done) {
-            if let Some(voice) = self.bgm.take() {
-                self.retire_voice(voice);
+            if self.has_retirement_slot() {
+                if let Some(voice) = self.bgm.take() {
+                    self.retire_voice(voice);
+                }
+            } else if let Some(voice) = self.bgm.as_mut() {
+                Self::defer_parked_voice(voice, &self.has_retired, &self.retired_overflow_count);
             }
         }
         if self.bgs.as_ref().is_some_and(|voice| voice.done) {
-            if let Some(voice) = self.bgs.take() {
-                self.retire_voice(voice);
+            if self.has_retirement_slot() {
+                if let Some(voice) = self.bgs.take() {
+                    self.retire_voice(voice);
+                }
+            } else if let Some(voice) = self.bgs.as_mut() {
+                Self::defer_parked_voice(voice, &self.has_retired, &self.retired_overflow_count);
             }
         }
         let mut idx = 0;
         while idx < self.ses.len() {
             if self.ses[idx].done {
-                let voice = self.ses.remove(idx);
-                self.retire_voice(voice);
+                if self.has_retirement_slot() {
+                    let voice = self.ses.remove(idx);
+                    self.retire_voice(voice);
+                } else {
+                    Self::defer_parked_voice(
+                        &mut self.ses[idx],
+                        &self.has_retired,
+                        &self.retired_overflow_count,
+                    );
+                    idx += 1;
+                }
             } else {
                 idx += 1;
             }
@@ -1112,28 +1253,94 @@ mod tests {
     }
 
     #[test]
-    fn retired_voices_stay_bounded_and_take_retired_preserves_capacity() {
+    fn retired_voices_stay_bounded_and_park_overflow_without_rt_drop() {
         let mut mixer = Mixer::new(48_000, 1);
         let cap = mixer.retired_voices.capacity();
+        assert!(cap >= 128);
 
-        // Finish more voices than capacity without draining in between.
+        let shared = Arc::new(constant_audio(0.1, 2, 48_000));
+        let total_voices = MAX_RETIRED_VOICES + 10;
+
+        // Finish more voices than capacity without draining in between:
+        // first `cap` enter `retired_voices`, remaining 10 park in-place with zero RT drops.
         let mut buf = [0.0f32; 4];
-        for _ in 0..(MAX_RETIRED_VOICES + 10) {
+        for _ in 0..total_voices {
             mixer.ses.push(Voice::from_shared_audio(
-                Arc::new(constant_audio(0.1, 2, 48_000)),
+                Arc::clone(&shared),
                 false,
                 1.0,
                 1.0,
             ));
             mixer.render_into(&mut buf);
         }
-        assert_eq!(mixer.retired_voice_count(), cap);
+        assert_eq!(mixer.se_count(), 0);
+        assert_eq!(mixer.retired_voices.len(), cap);
         assert_eq!(mixer.retired_voices.capacity(), cap);
+        assert_eq!(mixer.retired_voice_count(), total_voices);
+        assert_eq!(mixer.retired_overflow_count(), 10);
+        assert_eq!(
+            Arc::strong_count(&shared),
+            1 + total_voices,
+            "zero voices may be dropped on the RT thread even when retired_voices saturates"
+        );
 
         let taken = mixer.take_retired();
-        assert_eq!(taken.len(), cap);
+        assert_eq!(taken.len(), total_voices);
         assert_eq!(mixer.retired_voice_count(), 0);
         assert_eq!(mixer.retired_voices.capacity(), cap);
+        assert!(mixer.ses.is_empty());
         drop(taken);
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn burst_of_over_64_short_se_voices_has_zero_rt_drops_and_single_drain_reclaims_all() {
+        let mut mixer = Mixer::new(48_000, 1);
+        let initial_cap = mixer.retired_voices.capacity();
+        assert!(initial_cap >= 128);
+
+        let shared = Arc::new(constant_audio(0.25, 2, 48_000));
+        let mut buf = [0.0f32; 4];
+
+        // 1) Control-thread preemption burst: push 80 short SEs without rendering; the first
+        // 48 preemptions return evicted voices directly to the control thread (never filling
+        // `retired_voices`).
+        let mut preempted = Vec::new();
+        for _ in 0..80 {
+            preempted.extend(mixer.push_se_shared(Arc::clone(&shared), 1.0, 0, 1.0));
+        }
+        assert_eq!(preempted.len(), 80 - MAX_SE_VOICES);
+        assert_eq!(mixer.se_count(), MAX_SE_VOICES);
+        assert_eq!(mixer.retired_overflow_count(), 0);
+        drop(preempted);
+
+        // 2) RT completion burst of > 64 (96) short SE voices without draining in between.
+        mixer.render_into(&mut buf);
+        assert_eq!(mixer.retired_voice_count(), MAX_SE_VOICES);
+        for _ in 0..64 {
+            mixer.ses.push(Voice::from_shared_audio(
+                Arc::clone(&shared),
+                false,
+                1.0,
+                1.0,
+            ));
+            mixer.render_into(&mut buf);
+        }
+        assert_eq!(mixer.se_count(), 0);
+        assert_eq!(mixer.retired_voice_count(), MAX_SE_VOICES + 64);
+        assert_eq!(mixer.retired_overflow_count(), 0);
+        assert_eq!(mixer.retired_voices.capacity(), initial_cap);
+        assert_eq!(
+            Arc::strong_count(&shared),
+            1 + MAX_SE_VOICES + 64,
+            "all 96 finished SE voices must remain deferred until control-thread drain"
+        );
+
+        // Single control-thread drain reclaims every retired voice cleanly.
+        let drained = mixer.drain_retired();
+        assert_eq!(drained, MAX_SE_VOICES + 64);
+        assert_eq!(mixer.retired_voice_count(), 0);
+        assert_eq!(mixer.retired_voices.capacity(), initial_cap);
+        assert_eq!(Arc::strong_count(&shared), 1);
     }
 }

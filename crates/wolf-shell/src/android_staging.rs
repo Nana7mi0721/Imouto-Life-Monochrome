@@ -847,7 +847,7 @@ impl<R: OffsetReader> OffsetReadPackSource<R> {
     }
 }
 
-impl<R: OffsetReader> PackSource for OffsetReadPackSource<R> {
+impl<R: OffsetReader + Send> PackSource for OffsetReadPackSource<R> {
     fn len(&mut self) -> io::Result<u64> {
         Ok(self.length)
     }

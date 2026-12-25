@@ -19,7 +19,7 @@
 //! `examples/title_blit.rs --out` and the integration tests use.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -233,6 +233,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
     device_lost: Arc<AtomicBool>,
+    validation_errors: Arc<AtomicU64>,
 
     /// `None` for the offscreen renderer or after `detach_surface`.
     surface: Option<wgpu::Surface<'static>>,
@@ -361,7 +362,7 @@ impl Renderer {
 
         let adapter = request_adapter(&instance, Some(&surface))?;
         let (device, queue) = request_device(&adapter)?;
-        let device_lost = register_device_lost_callback(&device);
+        let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
         let adapter_info = adapter.get_info();
         let config = configure_surface_for_adapter(&surface, &adapter, &device, size)?;
@@ -373,6 +374,7 @@ impl Renderer {
             queue,
             adapter_info,
             device_lost,
+            validation_errors,
             Some(surface),
             Some(config),
             size,
@@ -390,7 +392,7 @@ impl Renderer {
         let instance = new_instance();
         let adapter = request_adapter(&instance, None)?;
         let (device, queue) = request_device(&adapter)?;
-        let device_lost = register_device_lost_callback(&device);
+        let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
         let adapter_info = adapter.get_info();
         // Any non-zero size works: the scaler is only consulted for the blit,
@@ -404,6 +406,7 @@ impl Renderer {
             queue,
             adapter_info,
             device_lost,
+            validation_errors,
             None,
             None,
             size,
@@ -418,6 +421,7 @@ impl Renderer {
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
         device_lost: Arc<AtomicBool>,
+        validation_errors: Arc<AtomicU64>,
         surface: Option<wgpu::Surface<'static>>,
         config: Option<wgpu::SurfaceConfiguration>,
         size: PhysicalSize<u32>,
@@ -818,6 +822,7 @@ impl Renderer {
             queue,
             adapter_info,
             device_lost,
+            validation_errors,
             surface,
             config,
             swapchain_format,
@@ -1199,6 +1204,12 @@ impl Renderer {
     #[must_use]
     pub fn take_device_lost(&mut self) -> bool {
         self.device_lost.swap(false, Ordering::AcqRel)
+    }
+
+    /// Number of uncaptured `wgpu::Error::Validation` errors observed on this device.
+    #[must_use]
+    pub fn validation_error_count(&self) -> u64 {
+        self.validation_errors.load(Ordering::Acquire)
     }
 
     /// Drop the swapchain surface while keeping the GPU device, pipelines and
@@ -2386,8 +2397,30 @@ fn make_atlas_bind(
     make_sampled_bind(device, "wolf-render atlas bind", layout, view, sampler)
 }
 
-fn register_device_lost_callback(device: &wgpu::Device) -> Arc<AtomicBool> {
+fn uncaptured_error_requires_device_reset(error: &wgpu::Error) -> bool {
+    match error {
+        wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } => true,
+        wgpu::Error::Validation { .. } => false,
+    }
+}
+
+fn handle_uncaptured_error(
+    error: &wgpu::Error,
+    device_lost: &AtomicBool,
+    validation_errors: &AtomicU64,
+) {
+    if uncaptured_error_requires_device_reset(error) {
+        eprintln!("[wolf-render] uncaptured GPU error (marking device lost): {error}");
+        device_lost.store(true, Ordering::Release);
+    } else {
+        let count = validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!("[wolf-render] uncaptured GPU validation error (#{count}): {error}");
+    }
+}
+
+fn register_device_lost_callback(device: &wgpu::Device) -> (Arc<AtomicBool>, Arc<AtomicU64>) {
     let flag = Arc::new(AtomicBool::new(false));
+    let validation_errors = Arc::new(AtomicU64::new(0));
     let lost = Arc::clone(&flag);
     device.set_device_lost_callback(move |reason, _msg| {
         if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
@@ -2395,11 +2428,11 @@ fn register_device_lost_callback(device: &wgpu::Device) -> Arc<AtomicBool> {
         }
     });
     let uncaptured = Arc::clone(&flag);
+    let validation_counter = Arc::clone(&validation_errors);
     device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
-        eprintln!("[wolf-render] uncaptured GPU error (marking device lost): {err}");
-        uncaptured.store(true, Ordering::Release);
+        handle_uncaptured_error(&err, &uncaptured, &validation_counter);
     }));
-    flag
+    (flag, validation_errors)
 }
 
 fn configure_surface_for_adapter(
@@ -3271,5 +3304,40 @@ mod tests {
             [0, 0, 0, 255],
             "opaque blackout overlay must cover logical SDF HUD widgets"
         );
+    }
+
+    #[test]
+    fn uncaptured_error_classification_only_resets_for_oom_and_internal() {
+        let validation = wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("validation source")),
+            description: "invalid bind group".to_string(),
+        };
+        let oom = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("oom source")),
+        };
+        let internal = wgpu::Error::Internal {
+            source: Box::new(std::io::Error::other("internal source")),
+            description: "driver internal failure".to_string(),
+        };
+
+        assert!(!uncaptured_error_requires_device_reset(&validation));
+        assert!(uncaptured_error_requires_device_reset(&oom));
+        assert!(uncaptured_error_requires_device_reset(&internal));
+
+        let device_lost = AtomicBool::new(false);
+        let validation_errors = AtomicU64::new(0);
+
+        handle_uncaptured_error(&validation, &device_lost, &validation_errors);
+        assert!(!device_lost.load(Ordering::Acquire));
+        assert_eq!(validation_errors.load(Ordering::Acquire), 1);
+
+        handle_uncaptured_error(&oom, &device_lost, &validation_errors);
+        assert!(device_lost.load(Ordering::Acquire));
+        assert_eq!(validation_errors.load(Ordering::Acquire), 1);
+
+        device_lost.store(false, Ordering::Release);
+        handle_uncaptured_error(&internal, &device_lost, &validation_errors);
+        assert!(device_lost.load(Ordering::Acquire));
+        assert_eq!(validation_errors.load(Ordering::Acquire), 1);
     }
 }

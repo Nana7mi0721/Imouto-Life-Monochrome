@@ -1,11 +1,10 @@
 //! Audio bridge connecting `wolf_game::Game` sound commands and volume settings
 //! to `wolf_audio::Engine` with `overlays > loose files > media.pak` resolution.
 //!
-//! `wolf_format::media_pack::MediaPack` holds a host-agnostic `!Send` `PackSource`,
-//! while `wolf_audio::AudioLoader` requires `Send + Sync`. To stay 100% safe under
-//! `#![deny(unsafe_code)]` without reparsing the pack index per sound, an opened
-//! `media.pak` lives on a single lightweight reader thread driven over `mpsc` and
-//! joined cleanly when [`AudioBridge`] drops.
+//! An opened `media.pak` lives on a single lightweight reader thread driven over
+//! `mpsc` and joined cleanly when [`AudioBridge`] drops, isolating blocking pack
+//! I/O from `wolf_audio::AudioLoader` callers without reparsing the pack index
+//! per sound.
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};

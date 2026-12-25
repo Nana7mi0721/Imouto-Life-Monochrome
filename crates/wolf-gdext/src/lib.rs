@@ -235,10 +235,36 @@ unsafe impl ExtensionLibrary for WolfGdext {
 /// by the `Gd` handle for as long as the game session reads media.
 struct GodotFileSource {
     file: Gd<FileAccess>,
+    owner_thread: std::thread::ThreadId,
 }
+
+impl GodotFileSource {
+    fn new(file: Gd<FileAccess>) -> Self {
+        Self {
+            file,
+            owner_thread: std::thread::current().id(),
+        }
+    }
+
+    fn check_owner_thread(&self) -> io::Result<()> {
+        if std::thread::current().id() == self.owner_thread {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "GodotFileSource accessed off owner thread",
+            ))
+        }
+    }
+}
+
+// SAFETY: `WolfGame` owns and drops its `MediaPack` exclusively on Godot's
+// main thread, never shares it with background threads, and every `PackSource`
+// method verifies `owner_thread` before touching `Gd<FileAccess>`.
+unsafe impl Send for GodotFileSource {}
 
 impl PackSource for GodotFileSource {
     fn len(&mut self) -> io::Result<u64> {
+        self.check_owner_thread()?;
         let length = self.file.get_length();
         let error = self.file.get_error();
         if error == godot::global::Error::OK {
@@ -251,6 +277,7 @@ impl PackSource for GodotFileSource {
     }
 
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.check_owner_thread()?;
         self.file.seek(offset);
         let seek_error = self.file.get_error();
         if seek_error != godot::global::Error::OK {
@@ -581,7 +608,6 @@ impl WolfGame {
     /// random-access `FileAccess` and hands it here. The pack is read in place,
     /// so first launch no longer copies ~100 MB into `user://data`.
     #[func]
-    #[allow(clippy::arc_with_non_send_sync)] // host-bound PackSource, single-threaded session
     fn open_with_media_file(
         &mut self,
         root: GString,
@@ -596,7 +622,7 @@ impl WolfGame {
             PathBuf::from(save_str)
         };
         let label = PathBuf::from(media.get_path().to_string());
-        let source = GodotFileSource { file: media };
+        let source = GodotFileSource::new(media);
         match MediaPack::open_source(label, Box::new(source)) {
             Ok(pack) => self.open_impl(root_path, save_path, Some(Arc::new(pack))),
             Err(error) => {

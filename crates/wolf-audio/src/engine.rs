@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,7 @@ pub struct Engine {
     paused: bool,
     stream_error: Arc<AtomicBool>,
     has_retired: Arc<AtomicBool>,
+    retired_overflow_count: Arc<AtomicU64>,
     recovery_attempts: u32,
     next_recovery_at: Option<Instant>,
     last_recovery_ok: Option<Instant>,
@@ -269,12 +270,14 @@ impl Engine {
         loader: Option<AudioLoader>,
     ) -> Self {
         let has_retired = Arc::new(AtomicBool::new(false));
+        let retired_overflow_count = Arc::new(AtomicU64::new(0));
         Engine {
             stream: None,
-            mixer: Arc::new(Mutex::new(Mixer::new_with_retired_flag(
+            mixer: Arc::new(Mutex::new(Mixer::new_with_retired_state(
                 sample_rate,
                 channels,
                 Arc::clone(&has_retired),
+                Arc::clone(&retired_overflow_count),
             ))),
             sample_rate,
             channels,
@@ -291,6 +294,7 @@ impl Engine {
             paused: false,
             stream_error: Arc::new(AtomicBool::new(false)),
             has_retired,
+            retired_overflow_count,
             recovery_attempts: 0,
             next_recovery_at: None,
             last_recovery_ok: None,
@@ -305,10 +309,12 @@ impl Engine {
     ) -> Result<Self, String> {
         let stream_error = Arc::new(AtomicBool::new(false));
         let has_retired = Arc::new(AtomicBool::new(false));
-        let mixer = Arc::new(Mutex::new(Mixer::new_with_retired_flag(
+        let retired_overflow_count = Arc::new(AtomicU64::new(0));
+        let mixer = Arc::new(Mutex::new(Mixer::new_with_retired_state(
             48_000,
             2,
             Arc::clone(&has_retired),
+            Arc::clone(&retired_overflow_count),
         )));
         let (stream, sample_rate, channels) =
             open_cpal_stream(&mixer, Arc::clone(&stream_error), false)?;
@@ -331,6 +337,7 @@ impl Engine {
             paused: false,
             stream_error,
             has_retired,
+            retired_overflow_count,
             recovery_attempts: 0,
             next_recovery_at: None,
             last_recovery_ok: None,
@@ -453,6 +460,11 @@ impl Engine {
         }
         let retired = self.lock().take_retired();
         drop(retired);
+    }
+
+    /// Number of times real-time voice retirement encountered a full `retired_voices` buffer.
+    pub fn retired_overflow_count(&self) -> u64 {
+        self.retired_overflow_count.load(Ordering::Acquire)
     }
 
     /// True when the underlying cpal stream reported an error and recovery is pending.
@@ -610,6 +622,9 @@ impl Engine {
             if mixer.bgm_playing() && self.bgm_file.as_deref() == Some(key.as_str()) {
                 mixer.set_bgm_voice_volume(volume);
                 mixer.set_bgm_voice_pitch(pitch);
+                let retired = mixer.take_retired();
+                drop(mixer);
+                drop(retired);
                 return Ok(());
             }
         }
@@ -680,6 +695,9 @@ impl Engine {
             if mixer.bgs_playing() && self.bgs_file.as_deref() == Some(key.as_str()) {
                 mixer.set_bgs_voice_volume(volume);
                 mixer.set_bgs_voice_pitch(pitch);
+                let retired = mixer.take_retired();
+                drop(mixer);
+                drop(retired);
                 return Ok(());
             }
         }
@@ -1109,13 +1127,14 @@ fn open_cpal_stream(
     let sample_rate = config.sample_rate;
     let channels = config.channels;
 
-    {
+    let retired = {
         let mut guard = mixer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.set_output_format(sample_rate, channels);
-        guard.set_paused(paused);
-    }
+        guard.set_paused_detached(paused)
+    };
+    drop(retired);
 
     let stream = build_stream(
         &device,
@@ -1510,6 +1529,28 @@ mod tests {
         engine.drain_retired_voices();
         assert!(!engine.has_retired.load(Ordering::Acquire));
         assert_eq!(engine.lock().retired_voice_count(), 0);
+        assert_eq!(engine.retired_overflow_count(), 0);
+    }
+
+    #[test]
+    fn engine_se_burst_over_64_voices_never_overflows_rt_retirement() {
+        let mut engine = Engine::null_with(48_000, 1);
+        for i in 0..80 {
+            engine.play_se_audio(constant(0.1, 4, 48_000, 1), 1.0);
+            if i % 16 == 15 {
+                let mut buf = [0.0f32; 8];
+                engine.lock().render_into(&mut buf);
+            }
+        }
+        let mut buf = [0.0f32; 8];
+        engine.lock().render_into(&mut buf);
+        assert_eq!(engine.se_count(), 0);
+        assert_eq!(engine.retired_overflow_count(), 0);
+
+        engine.drain_retired_voices();
+        assert!(!engine.has_retired.load(Ordering::Acquire));
+        assert_eq!(engine.lock().retired_voice_count(), 0);
+        assert_eq!(engine.retired_overflow_count(), 0);
     }
 
     #[test]

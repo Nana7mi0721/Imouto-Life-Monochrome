@@ -663,7 +663,6 @@ impl Assets {
     /// newest overlay first, then in the base root. The first hit wins, so an overlay
     /// only has to carry the files it replaces.
     #[must_use]
-    #[allow(clippy::arc_with_non_send_sync)] // host-bound PackSource, single-threaded Assets
     pub fn with_overlays(root: impl Into<PathBuf>, overlays: Vec<PathBuf>) -> Self {
         let root = root.into();
         let media_path = root.join("media.pak");

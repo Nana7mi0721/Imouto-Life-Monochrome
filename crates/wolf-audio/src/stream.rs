@@ -40,8 +40,18 @@ pub const STREAM_PREFILL_FRAMES: usize = 4_096;
 /// Batch size (in frames) pulled per lock acquisition by [`StreamVoiceSource`].
 const LOCAL_BATCH_FRAMES: usize = 256;
 
+/// Bounded sleep interval when the streaming ring buffer is full.
+///
+/// The 256 KiB ring holds > 680 ms of 48 kHz stereo PCM (> 350 ms even at 44.1 kHz
+/// stereo / 2x pitch), so a 5 ms wake bound lets the real-time `pop_batch(..., false)`
+/// path avoid `Condvar` syscalls without risking underruns or hung decoder threads.
+const DECODER_FULL_WAIT: Duration = Duration::from_millis(5);
+
 /// Live count of background streaming decoder threads across the process.
 static ACTIVE_DECODER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) static STREAM_THREAD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Explicit loop region in source frames (`start` inclusive, `end` exclusive).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -182,6 +192,7 @@ struct StreamShared {
     not_empty: Condvar,
     cancel: AtomicBool,
     worker_exited: AtomicBool,
+    ring_free_frames: AtomicUsize,
     ring_capacity_samples: usize,
 }
 
@@ -628,6 +639,7 @@ impl StreamingAudio {
         let mut ring = RingBuffer::new(state.channels);
         let ring_capacity_samples = ring.capacity_samples();
         let pushed_frames = ring.push_frames(&prefill_samples);
+        let initial_free_frames = ring.free_frames();
         let overflow_samples = prefill_samples[pushed_frames * state.channels..].to_vec();
         let needs_worker = !hit_eof || !overflow_samples.is_empty();
         if !needs_worker {
@@ -640,6 +652,7 @@ impl StreamingAudio {
             not_empty: Condvar::new(),
             cancel: AtomicBool::new(false),
             worker_exited: AtomicBool::new(!needs_worker),
+            ring_free_frames: AtomicUsize::new(initial_free_frames),
             ring_capacity_samples,
         });
 
@@ -697,14 +710,32 @@ impl StreamingAudio {
         self.shared.ring_capacity_samples * std::mem::size_of::<f32>()
     }
 
-    /// Signal the background decoder thread to stop and wake it immediately.
-    pub fn cancel(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        if let Ok(mut ring) = self.shared.ring.try_lock() {
+    /// Lock-free, syscall-free cancellation signal safe to call on a real-time audio
+    /// callback thread. Only sets the atomic cancellation flag; waking blocked condition
+    /// variables is deferred to control-thread [`Self::notify_cancel`] / [`Drop`].
+    pub fn cancel_rt(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
+    }
+
+    /// Complete cancellation on a non-real-time control thread and wake any blocked
+    /// background decoder or offline consumer thread immediately.
+    pub fn notify_cancel(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
+        {
+            let mut ring = self
+                .shared
+                .ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             ring.eof = true;
         }
         self.shared.not_full.notify_all();
         self.shared.not_empty.notify_all();
+    }
+
+    /// Signal the background decoder thread to stop and wake it immediately (control thread).
+    pub fn cancel(&self) {
+        self.notify_cancel();
     }
 
     /// True once the background decoder thread has exited (or no thread was spawned).
@@ -714,7 +745,7 @@ impl StreamingAudio {
 
     /// Cancel and synchronously join the background decoder thread (for deterministic teardown).
     pub fn join(&mut self) {
-        self.cancel();
+        self.notify_cancel();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -727,20 +758,32 @@ impl StreamingAudio {
 
     /// Pop up to `dst.len() / channels` interleaved frames from the ring buffer.
     ///
-    /// When `wait == false` (real-time audio callback), never blocks: uses `try_lock`.
+    /// When `wait == false` (real-time audio callback), never blocks and never invokes
+    /// `Condvar` wakeups: uses `try_lock` and updates only the atomic ring watermark.
     /// When `wait == true` (offline rendering), waits for the background thread to refill.
     /// Returns `(frames_popped, reached_eof)`.
     fn pop_batch(&self, dst: &mut [f32], wait: bool) -> (usize, bool) {
         if !wait {
-            let Ok(mut ring) = self.shared.ring.try_lock() else {
+            let mut ring_guard = None;
+            for _ in 0..64 {
+                if let Ok(guard) = self.shared.ring.try_lock() {
+                    ring_guard = Some(guard);
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            let Some(mut ring) = ring_guard else {
                 return (0, false);
             };
             let popped = ring.pop_frames(dst);
-            let eof = ring.eof && ring.len_frames == 0;
             if popped > 0 {
-                self.shared.not_full.notify_one();
+                self.shared
+                    .ring_free_frames
+                    .store(ring.free_frames(), Ordering::Release);
+                return (popped, false);
             }
-            return (popped, eof);
+            let eof = ring.eof || self.shared.cancel.load(Ordering::Acquire);
+            return (0, eof);
         }
 
         let mut ring = self
@@ -752,6 +795,10 @@ impl StreamingAudio {
         loop {
             let popped = ring.pop_frames(dst);
             if popped > 0 {
+                self.shared
+                    .ring_free_frames
+                    .store(ring.free_frames(), Ordering::Release);
+                drop(ring);
                 self.shared.not_full.notify_one();
                 return (popped, false);
             }
@@ -777,15 +824,15 @@ impl StreamingAudio {
 
 impl Drop for StreamingAudio {
     fn drop(&mut self) {
-        // Never block in Drop because a finished voice may be dropped inside a real-time
-        // audio callback; cancelling wakes the background thread to exit promptly.
-        self.cancel();
+        // Voices are retired to the control thread before drop; notify without joining
+        // so teardown wakes the background decoder immediately without blocking on I/O.
+        self.notify_cancel();
     }
 }
 
 fn push_all_or_cancel(shared: &StreamShared, mut slice: &[f32], channels: usize) -> bool {
     while !slice.is_empty() {
-        if shared.cancel.load(Ordering::SeqCst) {
+        if shared.cancel.load(Ordering::Acquire) {
             return false;
         }
         let mut ring = shared
@@ -793,20 +840,24 @@ fn push_all_or_cancel(shared: &StreamShared, mut slice: &[f32], channels: usize)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if shared.cancel.load(Ordering::SeqCst) {
+            if shared.cancel.load(Ordering::Acquire) {
                 return false;
             }
             let pushed = ring.push_frames(slice);
             if pushed > 0 {
                 slice = &slice[pushed * channels..];
+                shared
+                    .ring_free_frames
+                    .store(ring.free_frames(), Ordering::Release);
+                drop(ring);
                 shared.not_empty.notify_one();
                 break;
             }
-            // Timed wait avoids any lost-wakeup window if `cancel()` fired between checking
-            // the atomic and entering `wait` while `try_lock` contended.
+            // Bounded wait eliminates RT `Condvar::notify_one()` syscalls while keeping
+            // wake latency (<= DECODER_FULL_WAIT) far below the 256 KiB ring capacity.
             let (guard, _) = shared
                 .not_full
-                .wait_timeout(ring, Duration::from_millis(10))
+                .wait_timeout(ring, DECODER_FULL_WAIT)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ring = guard;
         }
@@ -831,7 +882,7 @@ fn run_decoder_thread(
     }
 
     loop {
-        if shared.cancel.load(Ordering::SeqCst) {
+        if shared.cancel.load(Ordering::Acquire) {
             return;
         }
         match state.next_chunk() {
@@ -911,9 +962,9 @@ impl StreamVoiceSource {
         self.stream.generation()
     }
 
-    /// Non-blocking signal to stop the underlying background decoder thread early.
-    pub(crate) fn cancel(&self) {
-        self.stream.cancel();
+    /// Lock-free, syscall-free cancellation signal safe for real-time audio callbacks.
+    pub(crate) fn cancel_rt(&self) {
+        self.stream.cancel_rt();
     }
 
     /// Ensure `curr` and `next` are populated before sampling when recovering from underrun.
@@ -1050,5 +1101,169 @@ impl StreamVoiceSource {
 impl From<StreamingAudio> for StreamVoiceSource {
     fn from(stream: StreamingAudio) -> Self {
         Self::new(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixer::Mixer;
+    use std::time::Instant;
+
+    fn const_wav_bytes(value: f32, frames: usize, rate: u32, channels: u16) -> Vec<u8> {
+        let sample = (value.clamp(-1.0, 1.0) * 32_768.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16;
+        let samples = vec![sample; frames * channels as usize];
+        let data_len = (samples.len() * 2) as u32;
+        let byte_rate = rate * u32::from(channels) * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn rt_streaming_consumption_and_midstream_cancel_exits_decoder_promptly() {
+        let _serial = STREAM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // 1 second of 48 kHz stereo PCM (96,000 samples > 65,536 ring capacity).
+        let wav = Arc::new(const_wav_bytes(0.5, 48_000, 48_000, 2));
+        let stream = StreamingAudio::open_bytes(Arc::clone(&wav), Some("wav"), true, 1)
+            .expect("open streaming audio");
+        assert!(stream.ring_memory_bytes() < 2 * 1024 * 1024);
+
+        let mut mixer = Mixer::new(48_000, 2);
+        mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
+
+        // Consume > 1.1x the full ring capacity exclusively through the RT `render_into`
+        // (`wait == false`) path with zero `Condvar::notify_one()` calls from the consumer.
+        // 1,024 frames at 48 kHz is 21.3 ms of real audio; 6 ms pacing (~3.5x real-time)
+        // stresses refilling without outrunning OS scheduler/timer granularity under load.
+        let mut buf = vec![0.0f32; 1_024 * 2];
+        let mut total_frames = 0usize;
+        for iter in 0..38 {
+            mixer.render_into(&mut buf);
+            for (idx, &sample) in buf.iter().enumerate() {
+                assert!(
+                    (sample - 0.5).abs() < 1e-2,
+                    "underrun/stall at iter {iter} sample {idx}: got {sample}, expected ~0.5"
+                );
+            }
+            total_frames += 1_024;
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        assert!(total_frames * 2 > STREAM_RING_CAPACITY_SAMPLES);
+        assert!(mixer.bgm_playing());
+
+        // Mid-stream cancellation via RT fade-out completion -> control-thread retirement drop.
+        mixer.stop_bgm(1);
+        let mut fade_buf = vec![0.0f32; 1_024 * 2];
+        mixer.render_into(&mut fade_buf);
+        assert!(!mixer.bgm_playing());
+        assert_eq!(mixer.retired_voice_count(), 1);
+        assert_eq!(mixer.retired_overflow_count(), 0);
+
+        let t0 = Instant::now();
+        let retired = mixer.take_retired();
+        drop(retired);
+
+        let deadline = t0 + Duration::from_millis(100);
+        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            StreamingAudio::active_decoder_threads(),
+            0,
+            "decoder thread must exit within < 100 ms after control-thread drop (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        // Also verify pure atomic `cancel_rt()` (no Condvar wakeup at all) terminates a
+        // full-ring decoder thread within < 100 ms via `DECODER_FULL_WAIT`.
+        let stream2 = StreamingAudio::open_bytes(wav, Some("wav"), true, 2)
+            .expect("open second streaming audio");
+        std::thread::sleep(Duration::from_millis(20));
+        let t1 = Instant::now();
+        stream2.cancel_rt();
+        let deadline2 = t1 + Duration::from_millis(100);
+        while !stream2.is_finished() && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            stream2.is_finished(),
+            "cancel_rt() alone must stop a full-ring decoder within < 100 ms (elapsed {:?})",
+            t1.elapsed()
+        );
+        drop(stream2);
+        let deadline3 = Instant::now() + Duration::from_millis(100);
+        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline3 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
+    }
+
+    #[test]
+    fn parked_streaming_bgm_defers_drop_when_retired_queue_is_full() {
+        let _serial = STREAM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let wav = Arc::new(const_wav_bytes(0.4, 48_000, 48_000, 2));
+        let stream =
+            StreamingAudio::open_bytes(wav, Some("wav"), true, 3).expect("open streaming audio");
+
+        let mut mixer = Mixer::new(48_000, 2);
+        mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
+        // Arm fade-out first, then fill `retired_voices` to capacity so the RT callback
+        // encounters a full retirement queue when the fade finishes.
+        mixer.stop_bgm(1);
+        let filled = mixer.fill_retired_for_test();
+
+        let mut buf = vec![0.0f32; 1_024 * 2];
+        mixer.render_into(&mut buf);
+
+        assert!(!mixer.bgm_playing());
+        assert_eq!(mixer.retired_voice_count(), filled + 1);
+        assert_eq!(mixer.retired_overflow_count(), 1);
+
+        // Subsequent RT callback emits complete silence and does not double-count overflow.
+        mixer.render_into(&mut buf);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert_eq!(mixer.retired_overflow_count(), 1);
+
+        // Control-thread drain reclaims all retired + parked voices and exits decoder promptly.
+        let t0 = Instant::now();
+        let taken = mixer.take_retired();
+        assert_eq!(taken.len(), filled + 1);
+        assert_eq!(mixer.retired_voice_count(), 0);
+        drop(taken);
+
+        let deadline = t0 + Duration::from_millis(100);
+        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            StreamingAudio::active_decoder_threads(),
+            0,
+            "parked streaming decoder thread must exit within < 100 ms after drain"
+        );
     }
 }
