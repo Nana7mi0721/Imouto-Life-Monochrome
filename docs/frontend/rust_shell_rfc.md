@@ -1,7 +1,7 @@
 # RFC：纯 Rust 引擎壳架构设计（`crates/wolf-shell`）
 
 - **存放路径**：`docs/frontend/rust_shell_rfc.md`
-- **状态**：实施中（M0 引擎底座、M1 Windows 可玩/基准闭环、M2a 浮层/CE131 防误覆盖/自动化对等回归与 M2b 纯 Rust ZIP/单 `.sav` 传档引擎及单文件便携打包脚本已落地，基于 `v0.1.5` 正式发版线 `3c9af31`；`wolf-gdext` 与 `godot/` 零回归并行共存）
+- **状态**：实施中（M0 底座、M1 Windows 闭环、M2a/M2b 桌面全量能力与 M3 Android 交叉编译底座已落地，零新增 `Cargo.lock` 外依赖；`wolf-shell --lib --target aarch64-linux-android` `clippy -D warnings` 已通过，`wolf-gdext` 与 `godot/` 零回归并行共存）
 - **基线版本**：`v0.1.5` 正式发版线 `3c9af31`（Godot 4.7.2 + GDExtension 三端壳出货线）
 - **阶段实测（2026-12-25）**：`crates/wolf-shell` `release-dist` 单可执行文件实测 **9,828,352 B（9.37 MiB / 9.4 MB）**（优于 10–15 MB 目标，较 `v0.1.5` Windows `Imouto Life.exe` + `wolf_gdext.dll` 合计 43.8 MB 缩减 ~78.5%）；无头 `work/Data` 实跑标题 120 帧均值 **42 µs**（`sprites=4`）、`--auto-new-game` 900 帧进入 Day 1 实景房间均值 **63 µs**（最大 5.45 ms、0 次 >16 ms `perf-spike`、`sprites=7 texts=14 atlas_pages=8`）。
 - **关联文档**：[`GODOT_MIGRATION.md`](GODOT_MIGRATION.md)、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)

@@ -15,8 +15,8 @@ use wolf_render::{
 
 use crate::config::FrontendConfig;
 use crate::ui_state::{
-    BacklogState, ModalState, OverlayState, QuickSettingsRow, QuickSettingsState, Rect, ToastState,
-    RETURN_TITLE_RECT,
+    save_import_target_label, BacklogState, ModalKind, ModalState, OverlayState, QuickSettingsRow,
+    QuickSettingsState, Rect, ToastState, RETURN_TITLE_RECT, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
 };
 
 /// Backlog panel bounding rectangle in `1024x576` logical coordinates.
@@ -265,6 +265,10 @@ pub struct ChromeContext {
     pub clean_view: bool,
     /// True when the pointer is hovering over [`RETURN_TITLE_RECT`].
     pub return_title_hovered: bool,
+    /// True when the pointer is hovering over [`SAVE_EXPORT_RECT`].
+    pub save_export_hovered: bool,
+    /// True when the pointer is hovering over [`SAVE_IMPORT_RECT`].
+    pub save_import_hovered: bool,
 }
 
 /// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items without
@@ -318,7 +322,14 @@ pub fn build_ui_overlay_with_chrome(
         if !chrome.on_title && !chrome.save_grid_open {
             build_return_title_pill(chrome.return_title_hovered, viewport, &mut frame);
         } else if chrome.save_grid_open {
-            build_save_grid_banner(chrome.save_grid_loading, viewport, &mut frame);
+            build_save_grid_chrome(
+                chrome.on_title,
+                chrome.save_grid_loading,
+                chrome.save_export_hovered,
+                chrome.save_import_hovered,
+                viewport,
+                &mut frame,
+            );
         }
     }
 
@@ -1100,16 +1111,49 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
         1.0,
         viewport,
     ));
-    frame.text_items.push(
-        TextItem::new(
-            modal.body(),
-            viewport.map_rect(Rect::new(card.x + 32.0, card.y + 84.0, card.w - 64.0, 86.0)),
-            viewport.font_px(17.0),
-        )
-        .with_align(TextAlign::Center)
-        .with_colour(TEXT_PRIMARY)
-        .with_weight(400),
-    );
+
+    if let ModalKind::SelectSavImportTarget { target_index, .. } = &modal.kind {
+        frame.text_items.push(
+            TextItem::new(
+                modal.body(),
+                viewport.map_rect(Rect::new(card.x + 32.0, card.y + 72.0, card.w - 64.0, 50.0)),
+                viewport.font_px(15.5),
+            )
+            .with_align(TextAlign::Center)
+            .with_colour(TEXT_MUTED)
+            .with_weight(400),
+        );
+
+        let badge = ModalState::TARGET_BADGE_RECT;
+        prims.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(badge),
+            viewport.map_len(8.0),
+            INK_SURFACE_ALT,
+            viewport.stroke_px(1.5),
+            INK_BORDER_FOCUS,
+        ));
+        frame.text_items.push(centered_text(
+            format!("◀ {} ▶", save_import_target_label(*target_index)),
+            badge,
+            16.0,
+            TextAlign::Center,
+            TEXT_PRIMARY,
+            700,
+            1.0,
+            viewport,
+        ));
+    } else {
+        frame.text_items.push(
+            TextItem::new(
+                modal.body(),
+                viewport.map_rect(Rect::new(card.x + 32.0, card.y + 84.0, card.w - 64.0, 86.0)),
+                viewport.font_px(17.0),
+            )
+            .with_align(TextAlign::Center)
+            .with_colour(TEXT_PRIMARY)
+            .with_weight(400),
+        );
+    }
 
     // Confirm (0) and Cancel (1) buttons aligned with ModalState::button_rects().
     for idx in 0..2 {
@@ -1190,21 +1234,27 @@ fn build_return_title_pill(hovered: bool, viewport: ViewportTransform, frame: &m
     ));
 }
 
-fn build_save_grid_banner(loading: bool, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+fn build_save_grid_chrome(
+    on_title: bool,
+    loading: bool,
+    export_hovered: bool,
+    import_hovered: bool,
+    viewport: ViewportTransform,
+    frame: &mut UiOverlayFrame,
+) {
     let label = if loading {
         SAVE_GRID_LOAD_BANNER_TEXT
     } else {
         SAVE_GRID_SAVE_BANNER_TEXT
     };
-    frame
-        .sdf_batches
-        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
-            viewport.map_rect(SAVE_GRID_BANNER_RECT),
-            viewport.map_len(SAVE_GRID_BANNER_RECT.h * 0.5),
-            INK_SAVE_BANNER_BG,
-            viewport.stroke_px(1.0),
-            INK_SAVE_BANNER_BORDER,
-        )]));
+    let mut prims = Vec::with_capacity(if on_title { 3 } else { 1 });
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(SAVE_GRID_BANNER_RECT),
+        viewport.map_len(SAVE_GRID_BANNER_RECT.h * 0.5),
+        INK_SAVE_BANNER_BG,
+        viewport.stroke_px(1.0),
+        INK_SAVE_BANNER_BORDER,
+    ));
     frame.text_items.push(centered_text(
         label,
         SAVE_GRID_BANNER_RECT,
@@ -1215,6 +1265,85 @@ fn build_save_grid_banner(loading: bool, viewport: ViewportTransform, frame: &mu
         0.95,
         viewport,
     ));
+
+    if on_title {
+        for (rect, text, hovered) in [
+            (SAVE_EXPORT_RECT, "导出存档", export_hovered),
+            (SAVE_IMPORT_RECT, "导入存档", import_hovered),
+        ] {
+            let (fill, border, border_w, text_alpha) = if hovered {
+                (INK_CTRL_HOVER_BG, INK_BORDER_FOCUS, 1.5, 1.0)
+            } else {
+                (INK_CHROME_PILL_BG, INK_CHROME_PILL_BORDER, 1.0, 0.92)
+            };
+            prims.push(SdfPrimitive::rounded_rect(
+                viewport.map_rect(rect),
+                viewport.map_len(7.0),
+                fill,
+                viewport.stroke_px(border_w),
+                border,
+            ));
+            frame.text_items.push(centered_text(
+                text,
+                rect,
+                14.5,
+                TextAlign::Center,
+                TEXT_PRIMARY,
+                700,
+                text_alpha,
+                viewport,
+            ));
+        }
+    }
+
+    frame.sdf_batches.push(SdfBatch::new(prims));
+}
+
+/// Appends the double-ring virtual right-stick gamepad reticle matching
+/// `GamepadCursorOverlay.gd` (`ring_radius = 8.5` pressed / `10.5` idle, dark backing
+/// ring + bright white inner ring, dark backing center dot + white center dot).
+///
+/// Emits nothing when `alpha <= 0.0` or non-finite.
+pub fn append_gamepad_cursor(
+    frame: &mut UiOverlayFrame,
+    pos: [f32; 2],
+    alpha: f32,
+    pressed: bool,
+    viewport: ViewportTransform,
+) {
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let center = viewport.map_pt(pos[0], pos[1]);
+    let ring_radius_logical = if pressed { 8.5 } else { 10.5 };
+    let ring_radius_px = viewport.map_len(ring_radius_logical);
+
+    let outer_color = [0.04, 0.04, 0.06, 0.86 * a];
+    let inner_color = [1.0, 1.0, 1.0, 0.98 * a];
+
+    // SdfPrimitive::ring draws an inset band `[r - stroke, r]`, so add half the stroke width
+    // to center both rings on `ring_radius_px` matching Godot's `draw_arc`.
+    let outer_stroke = viewport.stroke_px(4.0);
+    let inner_stroke = viewport.stroke_px(1.8);
+    let outer_ring = SdfPrimitive::ring(
+        center,
+        ring_radius_px + outer_stroke * 0.5,
+        outer_stroke,
+        outer_color,
+    );
+    let inner_ring = SdfPrimitive::ring(
+        center,
+        ring_radius_px + inner_stroke * 0.5,
+        inner_stroke,
+        inner_color,
+    );
+    let outer_dot = SdfPrimitive::circle(center, viewport.map_len(2.8).max(1.0), outer_color);
+    let inner_dot = SdfPrimitive::circle(center, viewport.map_len(1.5).max(0.75), inner_color);
+
+    frame.sdf_batches.push(SdfBatch::new(vec![
+        outer_ring, inner_ring, outer_dot, inner_dot,
+    ]));
 }
 
 fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
@@ -1325,7 +1454,6 @@ mod tests {
 
     use super::*;
     use crate::cli::{EyeCarePreset, ScalePreset};
-    use crate::ui_state::ModalKind;
 
     fn sample_history(count: usize) -> Vec<Message> {
         (0..count)
@@ -1524,15 +1652,29 @@ mod tests {
             },
             ModalKind::ConfirmReturnToTitle,
             ModalKind::ConfirmQuit,
+            ModalKind::ConfirmSaveImport {
+                source_path: PathBuf::from("backup.zip"),
+                file_count: 2,
+            },
+            ModalKind::SelectSavImportTarget {
+                source_path: PathBuf::from("SaveData01.sav"),
+                target_index: 3,
+            },
+            ModalKind::SaveTransferDone {
+                title: "导入完成".to_owned(),
+                detail: "已导入 2 个存档。".to_owned(),
+                can_restart: true,
+            },
         ];
         let viewport = ViewportTransform::new([1920, 1080], [0.0, 0.0], 1.875);
         let expected_card = viewport.map_rect(ModalState::PANEL_RECT);
         let expected_buttons = ModalState::button_rects();
 
         for kind in kinds {
+            let is_select = matches!(kind, ModalKind::SelectSavImportTarget { .. });
             let mut modal = ModalState::new(kind);
             modal.selected = 1;
-            let expected_title = modal.title();
+            let expected_title = modal.title().to_owned();
             let expected_body = modal.body();
             let expected_labels = modal.button_labels();
 
@@ -1560,10 +1702,15 @@ mod tests {
                 .any(|p| p.rect == cancel_rect && p.fill_color == INK_CTRL_ACTIVE_BG));
 
             let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
-            assert!(texts.contains(&expected_title));
+            assert!(texts.contains(&expected_title.as_str()));
             assert!(texts.contains(&expected_body.as_str()));
             assert!(texts.contains(&expected_labels[0]));
             assert!(texts.contains(&expected_labels[1]));
+            if is_select {
+                assert!(texts
+                    .iter()
+                    .any(|t| t.contains("◀") && t.contains("SaveData03.sav") && t.contains("▶")));
+            }
         }
     }
 
@@ -1913,5 +2060,93 @@ mod tests {
             .text_items
             .iter()
             .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
+    }
+
+    #[test]
+    fn title_save_grid_renders_export_import_buttons_and_hides_them_in_game() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+
+        // Title save-grid shows both export and import pills alongside the mode banner.
+        let title_grid = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: true,
+                save_grid_open: true,
+                save_grid_loading: true,
+                save_export_hovered: true,
+                save_import_hovered: false,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(title_grid.sdf_batches.len(), 1);
+        let prims = &title_grid.sdf_batches[0].primitives;
+        assert_eq!(prims.len(), 3);
+        approx_rect(prims[1].rect, viewport.map_rect(SAVE_EXPORT_RECT));
+        approx_rect(prims[2].rect, viewport.map_rect(SAVE_IMPORT_RECT));
+        assert_eq!(prims[1].fill_color, INK_CTRL_HOVER_BG);
+        assert_eq!(prims[2].fill_color, INK_CHROME_PILL_BG);
+        assert!(title_grid.text_items.iter().any(|t| t.text == "导出存档"));
+        assert!(title_grid.text_items.iter().any(|t| t.text == "导入存档"));
+
+        // In-game save-grid hides the title-only transfer buttons.
+        let ingame_grid = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: false,
+                save_grid_open: true,
+                save_grid_loading: false,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(ingame_grid.sdf_batches.len(), 1);
+        assert_eq!(ingame_grid.sdf_batches[0].primitives.len(), 1);
+        assert!(!ingame_grid.text_items.iter().any(|t| t.text == "导出存档"));
+        assert!(!ingame_grid.text_items.iter().any(|t| t.text == "导入存档"));
+    }
+
+    #[test]
+    fn append_gamepad_cursor_emits_double_ring_reticle_and_skips_zero_alpha() {
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+
+        let mut hidden = UiOverlayFrame::default();
+        append_gamepad_cursor(&mut hidden, [512.0, 288.0], 0.0, false, viewport);
+        append_gamepad_cursor(&mut hidden, [512.0, 288.0], -0.5, false, viewport);
+        append_gamepad_cursor(&mut hidden, [512.0, 288.0], f32::NAN, false, viewport);
+        assert!(hidden.is_empty());
+
+        let mut idle = UiOverlayFrame::default();
+        append_gamepad_cursor(&mut idle, [512.0, 288.0], 1.0, false, viewport);
+        assert_eq!(idle.sdf_batches.len(), 1);
+        let idle_prims = &idle.sdf_batches[0].primitives;
+        assert_eq!(idle_prims.len(), 4);
+        assert_eq!(idle_prims[0].params[3], SdfPrimitive::SHAPE_RING);
+        assert_eq!(idle_prims[1].params[3], SdfPrimitive::SHAPE_RING);
+        assert_eq!(idle_prims[2].params[3], SdfPrimitive::SHAPE_CIRCLE);
+        assert_eq!(idle_prims[3].params[3], SdfPrimitive::SHAPE_CIRCLE);
+        assert!((idle_prims[0].border_color[3] - 0.86).abs() < 1e-4);
+        assert!((idle_prims[1].border_color[3] - 0.98).abs() < 1e-4);
+
+        let mut pressed = UiOverlayFrame::default();
+        append_gamepad_cursor(&mut pressed, [512.0, 288.0], 0.5, true, viewport);
+        let pressed_prims = &pressed.sdf_batches[0].primitives;
+        // Pressed ring shrinks (8.5 vs 10.5 logical px) and scales alpha by 0.5.
+        assert!(pressed_prims[0].params[0] < idle_prims[0].params[0]);
+        assert!(pressed_prims[1].params[0] < idle_prims[1].params[0]);
+        assert!((pressed_prims[0].border_color[3] - 0.86 * 0.5).abs() < 1e-4);
+        assert!((pressed_prims[1].border_color[3] - 0.98 * 0.5).abs() < 1e-4);
+        assert!((pressed_prims[2].fill_color[3] - 0.86 * 0.5).abs() < 1e-4);
+        assert!((pressed_prims[3].fill_color[3] - 0.98 * 0.5).abs() < 1e-4);
     }
 }

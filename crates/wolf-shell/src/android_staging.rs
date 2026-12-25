@@ -1,0 +1,1120 @@
+//! Android private storage layout, first-launch asynchronous asset staging, and
+//! offset-bounded zero-copy `media.pak` access.
+//!
+//! Storage layout aligns strictly with the `v0.1.5` Godot `user://` directory
+//! (`Context.getFilesDir()`):
+//! - `<files_dir>/Save/` — player saves (`System.sav`, `SaveData*.sav`)
+//! - `<files_dir>/data/` — staged non-media game data (`BasicData/`, `MapData/`, `Lolita.ttf`)
+//! - `<files_dir>/data/.staging_stamp` — atomic completion marker written last
+//! - `<files_dir>/frontend.cfg` — host shell preferences
+//! - `<files_dir>/flight_recorder.log` — sanitized lifecycle ring buffer
+//!
+//! Upgrade safety invariant: entries targeting `Save/` (notably `Save/System.sav`)
+//! are routed into `<files_dir>/Save/` with `preserve_if_exists = true`, so upgrading
+//! over an existing `v0.1.5` installation never overwrites player progress.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use wolf_format::media_pack::PackSource;
+
+/// Directory name for player save files under `Context.getFilesDir()`.
+pub const SAVE_DIR_NAME: &str = "Save";
+
+/// Directory name for staged read-only game data under `Context.getFilesDir()`.
+pub const DATA_DIR_NAME: &str = "data";
+
+/// Filename for frontend shell preferences under `Context.getFilesDir()`.
+pub const CONFIG_FILE_NAME: &str = "frontend.cfg";
+
+/// Filename for the sanitized crash flight log under `Context.getFilesDir()`.
+pub const FLIGHT_LOG_NAME: &str = "flight_recorder.log";
+
+/// Completion marker filename written inside `<files_dir>/data/` after full staging.
+pub const STAGING_STAMP_NAME: &str = ".staging_stamp";
+
+/// Sentinel file verifying that staged core game databases are present.
+pub const GAME_DAT_REL: &str = "BasicData/Game.dat";
+
+/// Initial retail system save relative path inside the asset bundle.
+pub const SYSTEM_SAVE_REL: &str = "Save/System.sav";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Android application-private paths aligned with `v0.1.5` Godot `user://`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidUserPaths {
+    /// Root private files directory (`Context.getFilesDir()`).
+    pub files_dir: PathBuf,
+    /// Player save directory (`<files_dir>/Save`).
+    pub save_dir: PathBuf,
+    /// Staged non-media game data directory (`<files_dir>/data`).
+    pub data_dir: PathBuf,
+    /// Host preferences file (`<files_dir>/frontend.cfg`).
+    pub config_file: PathBuf,
+    /// Sanitized crash flight log (`<files_dir>/flight_recorder.log`).
+    pub flight_log: PathBuf,
+    /// Atomic staging completion marker (`<files_dir>/data/.staging_stamp`).
+    pub staging_stamp: PathBuf,
+}
+
+impl AndroidUserPaths {
+    /// Builds the canonical Android storage layout rooted at `Context.getFilesDir()`.
+    #[must_use]
+    pub fn from_files_dir(files_dir: impl Into<PathBuf>) -> Self {
+        let files_dir = files_dir.into();
+        let save_dir = files_dir.join(SAVE_DIR_NAME);
+        let data_dir = files_dir.join(DATA_DIR_NAME);
+        let config_file = files_dir.join(CONFIG_FILE_NAME);
+        let flight_log = files_dir.join(FLIGHT_LOG_NAME);
+        let staging_stamp = data_dir.join(STAGING_STAMP_NAME);
+        Self {
+            files_dir,
+            save_dir,
+            data_dir,
+            config_file,
+            flight_log,
+            staging_stamp,
+        }
+    }
+
+    /// Returns `<files_dir>/data/BasicData/Game.dat`.
+    #[must_use]
+    pub fn game_dat_path(&self) -> PathBuf {
+        self.data_dir.join("BasicData").join("Game.dat")
+    }
+
+    /// Returns `<files_dir>/Save/System.sav`.
+    #[must_use]
+    pub fn system_save_path(&self) -> PathBuf {
+        self.save_dir.join("System.sav")
+    }
+
+    /// Returns true when the staging stamp matches `expected_stamp` and
+    /// `data/BasicData/Game.dat` exists as a regular file.
+    #[must_use]
+    pub fn is_up_to_date(&self, expected_stamp: &str) -> bool {
+        let expected = expected_stamp.trim();
+        if expected.is_empty() || !self.game_dat_path().is_file() {
+            return false;
+        }
+        match fs::read_to_string(&self.staging_stamp) {
+            Ok(actual) => actual.trim() == expected,
+            Err(_) => false,
+        }
+    }
+
+    /// Resolves a validated relative asset path into its destination path and
+    /// whether existing files at that destination must always be preserved.
+    ///
+    /// Any `Save/<...>` asset is routed into `self.save_dir` with `force_preserve = true`
+    /// so upgrading from `v0.1.5` never overwrites player `System.sav` or `SaveData*.sav`.
+    pub fn resolve_destination(&self, rel_path: &str) -> Result<(PathBuf, bool), String> {
+        let segments = validate_staging_rel_path(rel_path)?;
+        if segments.len() >= 2 && segments[0].eq_ignore_ascii_case(SAVE_DIR_NAME) {
+            let mut dest = self.save_dir.clone();
+            for segment in &segments[1..] {
+                dest.push(segment);
+            }
+            Ok((dest, true))
+        } else {
+            let mut dest = self.data_dir.clone();
+            for segment in &segments {
+                dest.push(segment);
+            }
+            Ok((dest, false))
+        }
+    }
+}
+
+/// Validates a relative staging path against traversal and platform-unsafe syntax.
+///
+/// Rejects empty paths, leading/trailing `/`, empty segments, `.` or `..` segments,
+/// backslashes (`\`), colons (`:`), and NUL bytes.
+pub fn validate_staging_rel_path(rel_path: &str) -> Result<Vec<&str>, String> {
+    if rel_path.is_empty() {
+        return Err("staging path must not be empty".to_owned());
+    }
+    if rel_path.contains('\0') {
+        return Err(format!("staging path contains NUL byte: {rel_path:?}"));
+    }
+    if rel_path.starts_with('/') {
+        return Err(format!(
+            "staging path must be relative (leading '/'): {rel_path:?}"
+        ));
+    }
+    if rel_path.contains('\\') {
+        return Err(format!(
+            "staging path must use '/' separators (found '\\'): {rel_path:?}"
+        ));
+    }
+    if rel_path.contains(':') {
+        return Err(format!("staging path must not contain ':': {rel_path:?}"));
+    }
+
+    let mut segments = Vec::new();
+    for segment in rel_path.split('/') {
+        if segment.is_empty() {
+            return Err(format!("staging path contains empty segment: {rel_path:?}"));
+        }
+        if segment == "." || segment == ".." {
+            return Err(format!(
+                "staging path contains forbidden traversal segment {segment:?}: {rel_path:?}"
+            ));
+        }
+        segments.push(segment);
+    }
+    Ok(segments)
+}
+
+/// Returns true if a validated relative path targets the `Save/` directory.
+#[must_use]
+pub fn is_save_rel_path(rel_path: &str) -> bool {
+    match validate_staging_rel_path(rel_path) {
+        Ok(segments) => segments.len() >= 2 && segments[0].eq_ignore_ascii_case(SAVE_DIR_NAME),
+        Err(_) => false,
+    }
+}
+
+/// Metadata for a single file to stage during first-launch initialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingEntry {
+    /// Forward-slash relative path inside the asset bundle (e.g. `"BasicData/Game.dat"`).
+    pub rel_path: String,
+    /// Uncompressed file size in bytes used for progress accounting.
+    pub size_bytes: u64,
+    /// When true, an existing file at the destination is left untouched.
+    pub preserve_if_exists: bool,
+}
+
+/// Abstract read-only asset source for staging (APK `AAssetManager` or local directory).
+pub trait StagingAssetSource: Send + Sync {
+    /// Enumerates all files to be staged.
+    fn list_entries(&self) -> Result<Vec<StagingEntry>, String>;
+
+    /// Reads the complete byte payload of `rel_path`.
+    fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String>;
+}
+
+/// Filesystem-backed [`StagingAssetSource`] for desktop simulation and offline tests.
+#[derive(Clone, Debug)]
+pub struct DirAssetSource {
+    root: PathBuf,
+}
+
+impl DirAssetSource {
+    /// Creates a directory-backed staging asset source rooted at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Returns the source root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn collect_dir(root: &Path, current: &Path, out: &mut Vec<StagingEntry>) -> Result<(), String> {
+        let read_dir = fs::read_dir(current).map_err(|err| {
+            format!(
+                "failed to read asset directory {}: {err}",
+                current.display()
+            )
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res
+                .map_err(|err| format!("failed to iterate {}: {err}", current.display()))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "refusing to stage symlink in asset directory: {}",
+                    path.display()
+                ));
+            }
+            if file_type.is_dir() {
+                Self::collect_dir(root, &path, out)?;
+            } else if file_type.is_file() {
+                let rel = path.strip_prefix(root).map_err(|err| {
+                    format!(
+                        "asset path {} escaped root {}: {err}",
+                        path.display(),
+                        root.display()
+                    )
+                })?;
+                let mut parts = Vec::new();
+                for comp in rel.components() {
+                    let part = comp
+                        .as_os_str()
+                        .to_str()
+                        .ok_or_else(|| format!("non-UTF-8 asset path in {}", path.display()))?;
+                    parts.push(part);
+                }
+                let rel_path = parts.join("/");
+                validate_staging_rel_path(&rel_path)?;
+                let size_bytes = entry
+                    .metadata()
+                    .map_err(|err| format!("failed to stat {}: {err}", path.display()))?
+                    .len();
+                let preserve_if_exists = is_save_rel_path(&rel_path);
+                out.push(StagingEntry {
+                    rel_path,
+                    size_bytes,
+                    preserve_if_exists,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StagingAssetSource for DirAssetSource {
+    fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+        if !self.root.is_dir() {
+            return Err(format!(
+                "asset source root is not a directory: {}",
+                self.root.display()
+            ));
+        }
+        let mut entries = Vec::new();
+        Self::collect_dir(&self.root, &self.root, &mut entries)?;
+        entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(entries)
+    }
+
+    fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+        let segments = validate_staging_rel_path(rel_path)?;
+        let mut path = self.root.clone();
+        for segment in segments {
+            path.push(segment);
+        }
+        fs::read(&path).map_err(|err| format!("failed to read staging asset {rel_path:?}: {err}"))
+    }
+}
+
+/// Snapshot of asynchronous staging progress polled by the foreground loading screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagingProgress {
+    /// Number of entries processed so far (copied or preserved).
+    pub done_files: usize,
+    /// Total number of entries scheduled in this staging run.
+    pub total_files: usize,
+    /// Cumulative bytes processed so far.
+    pub done_bytes: u64,
+    /// Cumulative bytes across all scheduled entries.
+    pub total_bytes: u64,
+    /// Relative path currently being processed (empty once finished).
+    pub current_file: String,
+    /// True once the staging worker has finished (with or without error).
+    pub completed: bool,
+    /// True when staging was skipped because the existing stamp matched.
+    pub skipped_up_to_date: bool,
+    /// Terminal error description if staging failed.
+    pub error: Option<String>,
+}
+
+impl StagingProgress {
+    /// Returns completion progress clamped to `0.0..=1.0`.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        if self.completed && self.error.is_none() {
+            return 1.0;
+        }
+        if self.total_bytes > 0 {
+            let ratio = (self.done_bytes as f64) / (self.total_bytes as f64);
+            return ratio.clamp(0.0, 1.0) as f32;
+        }
+        if self.total_files > 0 {
+            let ratio = (self.done_files as f64) / (self.total_files as f64);
+            return ratio.clamp(0.0, 1.0) as f32;
+        }
+        0.0
+    }
+
+    /// Returns true if staging finished without an error.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.completed && self.error.is_none()
+    }
+}
+
+/// Configuration describing one Android asset staging run.
+pub struct StagingPlan {
+    /// Target Android private directories.
+    pub paths: AndroidUserPaths,
+    /// Expected payload stamp (e.g. `"0.2.0-v1"` or version + payload digest).
+    pub expected_stamp: String,
+    /// Read-only asset provider.
+    pub source: Arc<dyn StagingAssetSource>,
+}
+
+impl StagingPlan {
+    /// Creates a new staging plan.
+    #[must_use]
+    pub fn new(
+        paths: AndroidUserPaths,
+        expected_stamp: impl Into<String>,
+        source: Arc<dyn StagingAssetSource>,
+    ) -> Self {
+        Self {
+            paths,
+            expected_stamp: expected_stamp.into(),
+            source,
+        }
+    }
+
+    /// Returns true if the target directory requires staging.
+    #[must_use]
+    pub fn needs_staging(&self) -> bool {
+        !self.paths.is_up_to_date(&self.expected_stamp)
+    }
+
+    /// Starts staging, returning immediately if already up to date or spawning a
+    /// background `"wolf-android-staging"` thread otherwise.
+    #[must_use]
+    pub fn start(self) -> StagingWorker {
+        StagingWorker::start(self)
+    }
+}
+
+/// Handle to an asynchronous (or fast-skipped) first-launch staging operation.
+pub struct StagingWorker {
+    progress: Arc<Mutex<StagingProgress>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StagingWorker {
+    /// Launches staging according to `plan`.
+    ///
+    /// When `plan.paths.staging_stamp` matches `plan.expected_stamp` and
+    /// `data/BasicData/Game.dat` already exists, returns immediately in the completed
+    /// `skipped_up_to_date` state without spawning a thread or copying any files.
+    #[must_use]
+    pub fn start(plan: StagingPlan) -> Self {
+        if plan.paths.is_up_to_date(&plan.expected_stamp) {
+            let done = StagingProgress {
+                done_files: 0,
+                total_files: 0,
+                done_bytes: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                completed: true,
+                skipped_up_to_date: true,
+                error: None,
+            };
+            return Self {
+                progress: Arc::new(Mutex::new(done)),
+                handle: None,
+            };
+        }
+
+        let progress = Arc::new(Mutex::new(StagingProgress::default()));
+        let worker_progress = Arc::clone(&progress);
+        let spawn_result = thread::Builder::new()
+            .name("wolf-android-staging".to_owned())
+            .spawn(move || {
+                run_staging(plan, &worker_progress);
+            });
+
+        match spawn_result {
+            Ok(handle) => Self {
+                progress,
+                handle: Some(handle),
+            },
+            Err(err) => {
+                if let Ok(mut guard) = progress.lock() {
+                    guard.completed = true;
+                    guard.error = Some(format!("failed to spawn staging thread: {err}"));
+                }
+                Self {
+                    progress,
+                    handle: None,
+                }
+            }
+        }
+    }
+
+    /// Returns a point-in-time snapshot of staging progress.
+    #[must_use]
+    pub fn poll(&self) -> StagingProgress {
+        match self.progress.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns true once staging has completed (either succeeded or failed).
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.poll().completed
+    }
+
+    /// Blocks until the background staging thread exits and returns the final progress.
+    #[must_use]
+    pub fn wait(mut self) -> StagingProgress {
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                if let Ok(mut guard) = self.progress.lock() {
+                    guard.completed = true;
+                    if guard.error.is_none() {
+                        guard.error = Some("staging worker thread panicked".to_owned());
+                    }
+                }
+            }
+        }
+        self.poll()
+    }
+}
+
+fn run_staging(plan: StagingPlan, progress: &Arc<Mutex<StagingProgress>>) {
+    let outcome = execute_staging(&plan, progress);
+    let mut guard = match progress.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.current_file.clear();
+    guard.completed = true;
+    if let Err(err) = outcome {
+        guard.error = Some(err);
+    }
+}
+
+fn execute_staging(
+    plan: &StagingPlan,
+    progress: &Arc<Mutex<StagingProgress>>,
+) -> Result<(), String> {
+    let stamp = plan.expected_stamp.trim();
+    if stamp.is_empty() {
+        return Err("expected staging stamp must not be empty".to_owned());
+    }
+
+    let entries = plan.source.list_entries()?;
+
+    // Pre-validate every entry before touching the filesystem so path traversal
+    // attempts fail fast without leaving partial output behind.
+    let mut resolved = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let (dest, force_preserve) = plan.paths.resolve_destination(&entry.rel_path)?;
+        total_bytes = total_bytes.saturating_add(entry.size_bytes);
+        let preserve = entry.preserve_if_exists || force_preserve;
+        resolved.push((entry, dest, preserve));
+    }
+
+    {
+        let mut guard = progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total_files = resolved.len();
+        guard.total_bytes = total_bytes;
+    }
+
+    fs::create_dir_all(&plan.paths.data_dir).map_err(|err| {
+        format!(
+            "failed to create data directory {}: {err}",
+            plan.paths.data_dir.display()
+        )
+    })?;
+    fs::create_dir_all(&plan.paths.save_dir).map_err(|err| {
+        format!(
+            "failed to create save directory {}: {err}",
+            plan.paths.save_dir.display()
+        )
+    })?;
+
+    let mut done_files = 0usize;
+    let mut done_bytes = 0u64;
+
+    for (entry, dest, preserve) in resolved {
+        {
+            let mut guard = progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.current_file.clone_from(&entry.rel_path);
+        }
+
+        if !(preserve && dest.exists()) {
+            let bytes = plan.source.read_entry(&entry.rel_path)?;
+            write_bytes_atomic(&dest, &bytes).map_err(|err| {
+                format!(
+                    "failed to stage {:?} -> {}: {err}",
+                    entry.rel_path,
+                    dest.display()
+                )
+            })?;
+        }
+
+        done_files += 1;
+        done_bytes = done_bytes.saturating_add(entry.size_bytes);
+        let mut guard = progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.done_files = done_files;
+        guard.done_bytes = done_bytes;
+    }
+
+    // Write the completion stamp strictly last so interrupted runs restage cleanly.
+    let stamp_payload = format!("{stamp}\n");
+    write_bytes_atomic(&plan.paths.staging_stamp, stamp_payload.as_bytes()).map_err(|err| {
+        format!(
+            "failed to write staging stamp {}: {err}",
+            plan.paths.staging_stamp.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `target` via a unique sibling temporary file.
+fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sibling_with_suffix(target, &format!(".{}.{nonce}.tmp", std::process::id()));
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    match fs::rename(&tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(_) if target.exists() => {
+            let swap_path =
+                sibling_with_suffix(target, &format!(".{}.{nonce}.swap.tmp", std::process::id()));
+            let _ = fs::remove_file(&swap_path);
+            if let Err(err) = fs::rename(target, &swap_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            match fs::rename(&tmp_path, target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&swap_path);
+                    Ok(())
+                }
+                Err(commit_err) => {
+                    let _ = fs::rename(&swap_path, target);
+                    let _ = fs::remove_file(&tmp_path);
+                    Err(commit_err)
+                }
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Zero-copy, offset-bounded [`PackSource`] over any `Read + Seek` handle.
+///
+/// Maps pack-relative offset `0..length` directly onto `base_offset..(base_offset + length)`
+/// of the underlying handle without copying the pack to writable storage. On Android,
+/// wrapping the `File` obtained from `AAssetManager::open_asset_fd` (`fd, start_offset, length`)
+/// allows `MediaPack::open_source` to stream uncompressed `media.pak` directly out of the APK.
+#[derive(Debug)]
+pub struct OffsetReadPackSource<R> {
+    reader: R,
+    base_offset: u64,
+    length: u64,
+}
+
+impl<R> OffsetReadPackSource<R> {
+    /// Creates an offset-bounded pack source over `reader` spanning
+    /// `[base_offset, base_offset + length)`.
+    #[must_use]
+    pub const fn new(reader: R, base_offset: u64, length: u64) -> Self {
+        Self {
+            reader,
+            base_offset,
+            length,
+        }
+    }
+
+    /// Returns the starting byte offset inside the container handle.
+    #[must_use]
+    pub const fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    /// Returns the bounded pack length in bytes.
+    #[must_use]
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// Consumes the adapter and returns the underlying reader.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+impl<R: Seek> OffsetReadPackSource<R> {
+    /// Creates an offset-bounded pack source after verifying that
+    /// `base_offset + length` fits within the underlying stream length.
+    pub fn checked(mut reader: R, base_offset: u64, length: u64) -> io::Result<Self> {
+        let end = base_offset.checked_add(length).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pack slice offset + length overflows u64",
+            )
+        })?;
+        let total_len = reader.seek(SeekFrom::End(0))?;
+        if end > total_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("pack slice [{base_offset}..{end}) exceeds underlying size {total_len}"),
+            ));
+        }
+        Ok(Self {
+            reader,
+            base_offset,
+            length,
+        })
+    }
+}
+
+impl<R: Read + Seek> PackSource for OffsetReadPackSource<R> {
+    fn len(&mut self) -> io::Result<u64> {
+        Ok(self.length)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let req_len = u64::try_from(buf.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read buffer length exceeds u64",
+            )
+        })?;
+        let req_end = offset.checked_add(req_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "pack read offset overflow")
+        })?;
+        if req_end > self.length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "pack read [{offset}..{req_end}) exceeds bounded length {}",
+                    self.length
+                ),
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let abs_offset = self.base_offset.checked_add(offset).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pack absolute read offset overflow",
+            )
+        })?;
+        self.reader.seek(SeekFrom::Start(abs_offset))?;
+        self.reader.read_exact(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use wolf_format::media_pack::{CompressionPolicy, MediaPack, MediaPackWriter};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_shell_android_staging_{label}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_fixture(root: &Path, rel: &str, bytes: &[u8]) {
+        let mut path = root.to_path_buf();
+        for seg in rel.split('/') {
+            path.push(seg);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture parent");
+        }
+        fs::write(&path, bytes).expect("write fixture file");
+    }
+
+    struct SlowAssetSource {
+        inner: DirAssetSource,
+        delay_per_read: Duration,
+    }
+
+    impl StagingAssetSource for SlowAssetSource {
+        fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+            self.inner.list_entries()
+        }
+
+        fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+            thread::sleep(self.delay_per_read);
+            self.inner.read_entry(rel_path)
+        }
+    }
+
+    struct CountingAssetSource {
+        inner: DirAssetSource,
+        list_calls: AtomicU64,
+        read_calls: AtomicU64,
+    }
+
+    impl StagingAssetSource for CountingAssetSource {
+        fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_entries()
+        }
+
+        fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_entry(rel_path)
+        }
+    }
+
+    struct BadEntrySource {
+        bad_path: String,
+    }
+
+    impl StagingAssetSource for BadEntrySource {
+        fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+            Ok(vec![
+                StagingEntry {
+                    rel_path: "BasicData/Game.dat".to_owned(),
+                    size_bytes: 4,
+                    preserve_if_exists: false,
+                },
+                StagingEntry {
+                    rel_path: self.bad_path.clone(),
+                    size_bytes: 4,
+                    preserve_if_exists: false,
+                },
+            ])
+        }
+
+        fn read_entry(&self, _rel_path: &str) -> Result<Vec<u8>, String> {
+            Ok(vec![1, 2, 3, 4])
+        }
+    }
+
+    #[test]
+    fn android_user_paths_align_with_v015_godot_user_dir() {
+        let base = PathBuf::from("mock_android_files");
+        let paths = AndroidUserPaths::from_files_dir(&base);
+        assert_eq!(paths.files_dir, base);
+        assert_eq!(paths.save_dir, base.join("Save"));
+        assert_eq!(paths.data_dir, base.join("data"));
+        assert_eq!(paths.config_file, base.join("frontend.cfg"));
+        assert_eq!(paths.flight_log, base.join("flight_recorder.log"));
+        assert_eq!(
+            paths.staging_stamp,
+            base.join("data").join(".staging_stamp")
+        );
+        assert_eq!(
+            paths.game_dat_path(),
+            base.join("data").join("BasicData").join("Game.dat")
+        );
+        assert_eq!(
+            paths.system_save_path(),
+            base.join("Save").join("System.sav")
+        );
+    }
+
+    #[test]
+    fn first_launch_async_staging_is_monotonic_and_writes_stamp_last() {
+        let dir = unique_temp_dir("first_launch");
+        let assets = dir.join("apk_assets");
+        let files_dir = dir.join("files");
+
+        write_fixture(&assets, "BasicData/Game.dat", b"GAME_DAT_PAYLOAD");
+        write_fixture(&assets, "BasicData/DataBase.dat", b"DB_BYTES_12345678");
+        write_fixture(&assets, "MapData/TitleMap.mps", &[0xAB; 256]);
+        write_fixture(&assets, "Lolita.ttf", &[0x55; 512]);
+        write_fixture(&assets, "Save/System.sav", b"RETAIL_SYSTEM_SAV");
+
+        let paths = AndroidUserPaths::from_files_dir(&files_dir);
+        let source = Arc::new(SlowAssetSource {
+            inner: DirAssetSource::new(&assets),
+            delay_per_read: Duration::from_millis(8),
+        });
+        let plan = StagingPlan::new(paths.clone(), "0.2.0-v1", source);
+        assert!(plan.needs_staging());
+
+        let worker = plan.start();
+        let mut last_files = 0usize;
+        let mut last_bytes = 0u64;
+        let mut last_frac = 0.0f32;
+        while !worker.is_done() {
+            let snap = worker.poll();
+            assert!(snap.done_files >= last_files);
+            assert!(snap.done_bytes >= last_bytes);
+            assert!(snap.fraction() >= last_frac - f32::EPSILON);
+            assert!((0.0..=1.0).contains(&snap.fraction()));
+            last_files = snap.done_files;
+            last_bytes = snap.done_bytes;
+            last_frac = snap.fraction();
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        let final_state = worker.wait();
+        assert!(
+            final_state.is_ok(),
+            "unexpected error: {:?}",
+            final_state.error
+        );
+        assert!(!final_state.skipped_up_to_date);
+        assert_eq!(final_state.done_files, 5);
+        assert_eq!(final_state.total_files, 5);
+        assert_eq!(final_state.done_bytes, final_state.total_bytes);
+        assert_eq!(final_state.fraction(), 1.0);
+        assert!(final_state.current_file.is_empty());
+
+        // Verify staged file routing and contents.
+        assert_eq!(
+            fs::read(paths.game_dat_path()).unwrap(),
+            b"GAME_DAT_PAYLOAD"
+        );
+        assert_eq!(
+            fs::read(paths.data_dir.join("Lolita.ttf")).unwrap(),
+            vec![0x55; 512]
+        );
+        assert_eq!(
+            fs::read(paths.system_save_path()).unwrap(),
+            b"RETAIL_SYSTEM_SAV"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.staging_stamp).unwrap().trim(),
+            "0.2.0-v1"
+        );
+        assert!(paths.is_up_to_date("0.2.0-v1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_preserves_existing_player_saves_byte_for_byte() {
+        let dir = unique_temp_dir("upgrade_preserve");
+        let assets = dir.join("apk_assets");
+        let files_dir = dir.join("files");
+        let paths = AndroidUserPaths::from_files_dir(&files_dir);
+
+        // Simulate existing v0.1.5 player saves before upgrading.
+        let player_system = b"PLAYER_SYSTEM_SAV_WITH_CG_UNLOCKS_V015";
+        let player_slot1 = b"PLAYER_SAVEDATA01_DAY14_PROGRESS";
+        fs::create_dir_all(&paths.save_dir).unwrap();
+        fs::write(paths.save_dir.join("System.sav"), player_system).unwrap();
+        fs::write(paths.save_dir.join("SaveData01.sav"), player_slot1).unwrap();
+
+        // Bundle ships retail System.sav and updated v0.2.0 data.
+        write_fixture(&assets, "BasicData/Game.dat", b"UPDATED_GAME_DAT");
+        write_fixture(&assets, "Save/System.sav", b"BLANK_RETAIL_SYSTEM_SAV");
+
+        let source = Arc::new(DirAssetSource::new(&assets));
+        let final_state = StagingPlan::new(paths.clone(), "0.2.0-v2", source)
+            .start()
+            .wait();
+        assert!(
+            final_state.is_ok(),
+            "unexpected error: {:?}",
+            final_state.error
+        );
+
+        // Core data updated, player saves preserved byte-for-byte.
+        assert_eq!(
+            fs::read(paths.game_dat_path()).unwrap(),
+            b"UPDATED_GAME_DAT"
+        );
+        assert_eq!(
+            fs::read(paths.save_dir.join("System.sav")).unwrap(),
+            player_system
+        );
+        assert_eq!(
+            fs::read(paths.save_dir.join("SaveData01.sav")).unwrap(),
+            player_slot1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_launch_fast_skips_when_stamp_matches() {
+        let dir = unique_temp_dir("fast_skip");
+        let assets = dir.join("apk_assets");
+        let files_dir = dir.join("files");
+        let paths = AndroidUserPaths::from_files_dir(&files_dir);
+
+        write_fixture(&assets, "BasicData/Game.dat", b"CORE_DATA");
+        write_fixture(&assets, "Save/System.sav", b"RETAIL_SYS");
+
+        // First launch stages everything.
+        let first = StagingPlan::new(
+            paths.clone(),
+            "0.2.0-stamp",
+            Arc::new(DirAssetSource::new(&assets)),
+        )
+        .start()
+        .wait();
+        assert!(first.is_ok());
+        assert!(!first.skipped_up_to_date);
+
+        // Second launch with matching stamp must skip with zero source calls.
+        let counter = Arc::new(CountingAssetSource {
+            inner: DirAssetSource::new(&assets),
+            list_calls: AtomicU64::new(0),
+            read_calls: AtomicU64::new(0),
+        });
+        let second_plan = StagingPlan::new(paths.clone(), "0.2.0-stamp", counter.clone());
+        assert!(!second_plan.needs_staging());
+        let second = second_plan.start().wait();
+        assert!(second.is_ok());
+        assert!(second.skipped_up_to_date);
+        assert_eq!(second.fraction(), 1.0);
+        assert_eq!(counter.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counter.read_calls.load(Ordering::SeqCst), 0);
+
+        // Changing stamp triggers restaging.
+        let third_plan = StagingPlan::new(paths.clone(), "0.2.0-stamp-next", counter.clone());
+        assert!(third_plan.needs_staging());
+        let third = third_plan.start().wait();
+        assert!(third.is_ok());
+        assert!(!third.skipped_up_to_date);
+        assert_eq!(counter.list_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_traversal_and_unsafe_paths_are_rejected_without_writing_stamp() {
+        let drive_like = format!("{}:/evil.dat", 'X');
+        let bad_paths = [
+            "",
+            "../escape.dat",
+            "BasicData/../../escape.dat",
+            "/leading/slash.dat",
+            r"BasicData\backslash.dat",
+            "BasicData/colon:stream.dat",
+            &drive_like,
+            "BasicData/nul\0byte.dat",
+            "BasicData//empty.dat",
+            "BasicData/./dot.dat",
+            "BasicData/",
+        ];
+
+        for bad in bad_paths {
+            assert!(
+                validate_staging_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let dir = unique_temp_dir("traversal");
+        let files_dir = dir.join("files");
+        let paths = AndroidUserPaths::from_files_dir(&files_dir);
+        let source = Arc::new(BadEntrySource {
+            bad_path: "../outside.sav".to_owned(),
+        });
+        let result = StagingPlan::new(paths.clone(), "0.2.0-bad", source)
+            .start()
+            .wait();
+        assert!(result.completed);
+        assert!(result.error.is_some());
+        assert!(!result.is_ok());
+        // Pre-validation failed fast: neither the valid entry nor the stamp was written.
+        assert!(!paths.game_dat_path().exists());
+        assert!(!paths.staging_stamp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offset_read_pack_source_reads_real_media_pack_at_nonzero_apk_offset() {
+        let dir = unique_temp_dir("offset_pack");
+        let src_dir = dir.join("media_src");
+        let raw_pack = dir.join("media.pak");
+        let mock_apk = dir.join("mock.apk");
+
+        let png_payload = b"\x89PNG\r\n\x1a\nmock-sprite-payload".to_vec();
+        let big_payload = vec![0x3Cu8; 2048];
+        write_fixture(&src_dir, "Picture/title.png", &png_payload);
+        write_fixture(&src_dir, "BGM/theme.ogg", &big_payload);
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Auto);
+        writer
+            .add_file("Picture/title.png", src_dir.join("Picture/title.png"))
+            .unwrap();
+        writer
+            .add_file("BGM/theme.ogg", src_dir.join("BGM/theme.ogg"))
+            .unwrap();
+        let stats = writer.write(&raw_pack).unwrap();
+        let pack_bytes = fs::read(&raw_pack).unwrap();
+        assert_eq!(pack_bytes.len() as u64, stats.output_bytes);
+
+        // Embed media.pak inside a mock APK container at an unaligned non-zero offset
+        // with trailing ZIP central-directory padding after it.
+        let prefix = vec![0x50u8; 4096 + 137];
+        let suffix = vec![0xEEu8; 777];
+        let base_offset = prefix.len() as u64;
+        let pack_len = pack_bytes.len() as u64;
+
+        {
+            let mut apk = File::create(&mock_apk).unwrap();
+            apk.write_all(&prefix).unwrap();
+            apk.write_all(&pack_bytes).unwrap();
+            apk.write_all(&suffix).unwrap();
+            apk.sync_all().unwrap();
+        }
+
+        // Open through OffsetReadPackSource<File> with bounds checking.
+        let apk_file = File::open(&mock_apk).unwrap();
+        let source = OffsetReadPackSource::checked(apk_file, base_offset, pack_len)
+            .expect("checked offset source");
+        assert_eq!(source.base_offset(), base_offset);
+        assert_eq!(source.length(), pack_len);
+
+        let pack = MediaPack::open_source("apk://assets/media.pak", Box::new(source))
+            .expect("open embedded media.pak");
+        assert_eq!(pack.len(), 2);
+        assert_eq!(
+            pack.read("Picture/title.png").unwrap().unwrap(),
+            png_payload
+        );
+        assert_eq!(pack.read("BGM/theme.ogg").unwrap().unwrap(), big_payload);
+        assert!(pack.read("Picture/missing.png").unwrap().is_none());
+
+        // Out-of-bounds slice creation and out-of-bounds reads must fail with UnexpectedEof.
+        let apk_file2 = File::open(&mock_apk).unwrap();
+        let oob = OffsetReadPackSource::checked(apk_file2, base_offset, pack_len + 10_000);
+        assert!(oob.is_err());
+
+        let apk_file3 = File::open(&mock_apk).unwrap();
+        let mut bounded = OffsetReadPackSource::new(apk_file3, base_offset, pack_len);
+        let mut scratch = [0u8; 16];
+        let err = bounded
+            .read_exact_at(pack_len.saturating_sub(4), &mut scratch)
+            .expect_err("read past slice end must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -21,6 +21,30 @@ pub const BG_RESUME_FILENAME: &str = "_bg_resume.sav";
 /// character portraits, left-side item/status drawers, and bottom save/data icons.
 pub const RETURN_TITLE_RECT: Rect = Rect::new(824.0, 44.0, 92.0, 26.0);
 
+/// Title save-grid "导出存档" pill rectangle in the right-hand safe column (`1024x576`).
+pub const SAVE_EXPORT_RECT: Rect = Rect::new(884.0, 304.0, 116.0, 34.0);
+
+/// Title save-grid "导入存档" pill rectangle in the right-hand safe column (`1024x576`).
+pub const SAVE_IMPORT_RECT: Rect = Rect::new(884.0, 348.0, 116.0, 34.0);
+
+/// Total number of target slots offered when importing a single `.sav` file
+/// (`0` = `System.sav`, `1..=4` = `SaveData01..04.sav`).
+pub const SAVE_IMPORT_TARGET_COUNT: usize = 5;
+
+/// Human-readable label for a single-`.sav` import target index (`0` = `System.sav`,
+/// `1..=4` = `SaveData01..04.sav`).
+#[must_use]
+pub const fn save_import_target_label(index: usize) -> &'static str {
+    match index {
+        0 => "系统设置 (System.sav)",
+        1 => "存档槽 01 (SaveData01.sav)",
+        2 => "存档槽 02 (SaveData02.sav)",
+        3 => "存档槽 03 (SaveData03.sav)",
+        4 => "存档槽 04 (SaveData04.sav)",
+        _ => "存档槽 01 (SaveData01.sav)",
+    }
+}
+
 /// Axis-aligned rectangle in `1024x576` logical coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -538,6 +562,29 @@ pub enum ModalKind {
     ConfirmReturnToTitle,
     /// Confirmation before exiting the application.
     ConfirmQuit,
+    /// Confirmation before importing a validated `.zip` save archive.
+    ConfirmSaveImport {
+        /// Selected source `.zip` path.
+        source_path: PathBuf,
+        /// Number of valid transferable `.sav` files detected inside the archive.
+        file_count: usize,
+    },
+    /// Target selector before importing a validated single `.sav` file.
+    SelectSavImportTarget {
+        /// Selected source `.sav` path.
+        source_path: PathBuf,
+        /// Selected destination index (`0` = `System.sav`, `1..=4` = `SaveData01..04.sav`).
+        target_index: usize,
+    },
+    /// Completion summary modal after a save export or import operation.
+    SaveTransferDone {
+        /// Modal header title.
+        title: String,
+        /// Multi-line transfer summary detail.
+        detail: String,
+        /// When true, confirm button offers hot-reloading the game to refresh saves.
+        can_restart: bool,
+    },
 }
 
 /// Binary decision produced by a modal dialog.
@@ -569,6 +616,8 @@ impl ModalState {
     pub const BUTTON_H: f32 = 44.0;
     /// Horizontal gap between the confirm and cancel buttons.
     pub const BUTTON_GAP: f32 = 30.0;
+    /// Highlighted target-selector badge rectangle inside [`ModalKind::SelectSavImportTarget`].
+    pub const TARGET_BADGE_RECT: Rect = Rect::new(282.0, 290.0, 460.0, 38.0);
 
     /// Constructs a modal dialog with focus on the confirm button (`0`).
     #[must_use]
@@ -582,12 +631,15 @@ impl ModalState {
 
     /// Modal header title text.
     #[must_use]
-    pub const fn title(&self) -> &'static str {
+    pub fn title(&self) -> &str {
         match &self.kind {
             ModalKind::OverwriteSave { .. } => "覆盖存档确认",
             ModalKind::RecoverBgResume { .. } => "恢复上次进度",
             ModalKind::ConfirmReturnToTitle => "返回标题画面",
             ModalKind::ConfirmQuit => "退出游戏",
+            ModalKind::ConfirmSaveImport { .. } => "导入存档确认",
+            ModalKind::SelectSavImportTarget { .. } => "选择导入目标",
+            ModalKind::SaveTransferDone { title, .. } => title.as_str(),
         }
     }
 
@@ -607,6 +659,17 @@ impl ModalState {
             }
             ModalKind::ConfirmReturnToTitle => "未保存的进度将会丢失，确认返回标题吗？".to_owned(),
             ModalKind::ConfirmQuit => "确认要退出游戏吗？".to_owned(),
+            ModalKind::ConfirmSaveImport { file_count, .. } => format!(
+                "压缩包内含 {file_count} 个有效存档。\n导入前会自动备份当前存档到 Save-backup-*，并清理压缩包中未包含的旧槽位存档。"
+            ),
+            ModalKind::SelectSavImportTarget { source_path, .. } => {
+                let name = source_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("存档文件");
+                format!("文件：{name}\n使用 ↑/↓ 选择目标位置（导入前自动备份现有存档）")
+            }
+            ModalKind::SaveTransferDone { detail, .. } => detail.clone(),
         }
     }
 
@@ -618,6 +681,23 @@ impl ModalState {
             ModalKind::RecoverBgResume { .. } => ["继续上次进度", "回到标题"],
             ModalKind::ConfirmReturnToTitle => ["返回标题", "取消"],
             ModalKind::ConfirmQuit => ["退出", "取消"],
+            ModalKind::ConfirmSaveImport { .. } => ["确认导入", "取消"],
+            ModalKind::SelectSavImportTarget { .. } => ["导入到当前目标", "取消"],
+            ModalKind::SaveTransferDone {
+                can_restart: true, ..
+            } => ["重启游戏", "稍后"],
+            ModalKind::SaveTransferDone {
+                can_restart: false, ..
+            } => ["确定", "关闭"],
+        }
+    }
+
+    /// Cycles the destination target (`0..=4`) when this modal is
+    /// [`ModalKind::SelectSavImportTarget`].
+    pub fn cycle_import_target(&mut self, delta: i32) {
+        if let ModalKind::SelectSavImportTarget { target_index, .. } = &mut self.kind {
+            let next = (*target_index as i32 + delta).rem_euclid(SAVE_IMPORT_TARGET_COUNT as i32);
+            *target_index = next as usize;
         }
     }
 
@@ -668,6 +748,8 @@ impl ModalState {
     /// Handles a left mouse click at `(x, y)`.
     ///
     /// Clicking outside the panel dismisses the modal as [`ModalDecision::Cancel`].
+    /// On [`ModalKind::SelectSavImportTarget`], clicking the left/right half of
+    /// [`Self::TARGET_BADGE_RECT`] cycles the destination slot in place.
     pub fn on_mouse_click(&mut self, x: f32, y: f32) -> Option<ModalDecision> {
         let rects = Self::button_rects();
         if rects[0].contains(x, y) {
@@ -677,6 +759,13 @@ impl ModalState {
         if rects[1].contains(x, y) {
             self.selected = 1;
             return Some(ModalDecision::Cancel);
+        }
+        if matches!(self.kind, ModalKind::SelectSavImportTarget { .. })
+            && Self::TARGET_BADGE_RECT.contains(x, y)
+        {
+            let mid = Self::TARGET_BADGE_RECT.x + Self::TARGET_BADGE_RECT.w * 0.5;
+            self.cycle_import_target(if x < mid { -1 } else { 1 });
+            return None;
         }
         if !Self::PANEL_RECT.contains(x, y) {
             return Some(ModalDecision::Cancel);
@@ -1155,5 +1244,110 @@ mod tests {
         assert!(!RETURN_TITLE_RECT.contains(RETURN_TITLE_RECT.x + RETURN_TITLE_RECT.w, cy));
         assert!(!RETURN_TITLE_RECT.contains(cx, RETURN_TITLE_RECT.y - 1.0));
         assert!(!RETURN_TITLE_RECT.contains(cx, RETURN_TITLE_RECT.y + RETURN_TITLE_RECT.h));
+    }
+
+    #[test]
+    fn save_transfer_rects_fit_right_safe_column_without_overlap() {
+        const {
+            assert!(SAVE_EXPORT_RECT.x >= 884.0);
+            assert!(SAVE_EXPORT_RECT.x + SAVE_EXPORT_RECT.w <= 1004.0);
+            assert!(SAVE_EXPORT_RECT.y >= 300.0);
+            assert!(SAVE_IMPORT_RECT.x >= 884.0);
+            assert!(SAVE_IMPORT_RECT.x + SAVE_IMPORT_RECT.w <= 1004.0);
+            assert!(SAVE_IMPORT_RECT.y + SAVE_IMPORT_RECT.h <= 388.0);
+            assert!(SAVE_EXPORT_RECT.y + SAVE_EXPORT_RECT.h < SAVE_IMPORT_RECT.y);
+        }
+        assert!(SAVE_EXPORT_RECT.contains(900.0, 320.0));
+        assert!(!SAVE_IMPORT_RECT.contains(900.0, 320.0));
+        assert!(SAVE_IMPORT_RECT.contains(900.0, 360.0));
+        assert!(!SAVE_EXPORT_RECT.contains(900.0, 360.0));
+    }
+
+    #[test]
+    fn select_sav_import_target_cycles_and_modal_button_labels_match_variants() {
+        let confirm_zip = ModalState::new(ModalKind::ConfirmSaveImport {
+            source_path: PathBuf::from("saves.zip"),
+            file_count: 3,
+        });
+        assert_eq!(confirm_zip.title(), "导入存档确认");
+        assert!(confirm_zip.body().contains("3"));
+        assert!(confirm_zip.body().contains("Save-backup-*"));
+        assert_eq!(confirm_zip.button_labels(), ["确认导入", "取消"]);
+
+        let mut select = ModalState::new(ModalKind::SelectSavImportTarget {
+            source_path: PathBuf::from("SaveData02.sav"),
+            target_index: 1,
+        });
+        assert_eq!(select.title(), "选择导入目标");
+        assert_eq!(select.button_labels(), ["导入到当前目标", "取消"]);
+        assert_eq!(save_import_target_label(0), "系统设置 (System.sav)");
+        assert_eq!(save_import_target_label(1), "存档槽 01 (SaveData01.sav)");
+        assert_eq!(save_import_target_label(4), "存档槽 04 (SaveData04.sav)");
+
+        select.cycle_import_target(-1);
+        assert!(matches!(
+            select.kind,
+            ModalKind::SelectSavImportTarget {
+                target_index: 0,
+                ..
+            }
+        ));
+        select.cycle_import_target(-1);
+        assert!(matches!(
+            select.kind,
+            ModalKind::SelectSavImportTarget {
+                target_index: 4,
+                ..
+            }
+        ));
+        select.cycle_import_target(1);
+        assert!(matches!(
+            select.kind,
+            ModalKind::SelectSavImportTarget {
+                target_index: 0,
+                ..
+            }
+        ));
+
+        // Clicking right/left half of TARGET_BADGE_RECT cycles without dismissing modal.
+        let badge = ModalState::TARGET_BADGE_RECT;
+        assert_eq!(
+            select.on_mouse_click(badge.x + badge.w * 0.75, badge.y + 10.0),
+            None
+        );
+        assert!(matches!(
+            select.kind,
+            ModalKind::SelectSavImportTarget {
+                target_index: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            select.on_mouse_click(badge.x + badge.w * 0.25, badge.y + 10.0),
+            None
+        );
+        assert!(matches!(
+            select.kind,
+            ModalKind::SelectSavImportTarget {
+                target_index: 0,
+                ..
+            }
+        ));
+
+        let done_restart = ModalState::new(ModalKind::SaveTransferDone {
+            title: "导入完成".to_owned(),
+            detail: "已导入 2 个存档".to_owned(),
+            can_restart: true,
+        });
+        assert_eq!(done_restart.title(), "导入完成");
+        assert_eq!(done_restart.body(), "已导入 2 个存档");
+        assert_eq!(done_restart.button_labels(), ["重启游戏", "稍后"]);
+
+        let done_export = ModalState::new(ModalKind::SaveTransferDone {
+            title: "导出完成".to_owned(),
+            detail: "已导出".to_owned(),
+            can_restart: false,
+        });
+        assert_eq!(done_export.button_labels(), ["确定", "关闭"]);
     }
 }

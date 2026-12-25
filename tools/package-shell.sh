@@ -10,11 +10,13 @@
 #       README.md            (if present)
 #       LICENSE              (if present)
 #     ImoutoLife-<version>-shell-windows-amd64.zip
+#     ImoutoLife-<version>-shell-windows-amd64-setup.exe  (optional, with --nsis)
 #     SHA256SUMS.txt         (LF, double-space SHA-256 manifest)
 #
 # Usage:
 #   bash tools/package-shell.sh [--version V] [--data-root DIR] [--out-dir DIR]
-#                               [--system-save FILE] [--skip-build] [--dry-run] [-h|--help]
+#                               [--system-save FILE] [--exe FILE] [--nsis]
+#                               [--makensis FILE] [--skip-build] [--dry-run] [-h|--help]
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,9 +26,20 @@ VERSION=""
 DATA_ROOT="work/Data"
 OUT_DIR=""
 SYSTEM_SAVE_OPT=""
+SHELL_BIN_OPT=""
+MAKE_NSIS=0
+MAKENSIS_OPT=""
+MAKENSIS=""
 MANIFEST="$REPO/tools/package/release-data.manifest"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
+NSIS_TEMPLATE="$REPO/tools/package/ImoutoLife.nsi.in"
+NSIS_RENDERER="$REPO/tools/package/render_nsis.py"
+SETUP_ICON="$REPO/tools/package/icon_windows.ico"
+INTEGRITY_FIXER="$REPO/tools/package/normalize_windows_integrity.sh"
+APP_NAME="妹！生活 ～单色～"
+APP_PUBLISHER="Inusuku"
+APP_COPYRIGHT="Copyright (c) 2026 Inusuku"
 SKIP_BUILD=0
 DRY_RUN=0
 
@@ -49,8 +62,13 @@ Usage: tools/package-shell.sh [options]
   --out-dir <dir>       Output directory (default: work/out/dist/shell/<version>)
   --system-save <file>  Clean System.sav template (default: work/out/retail_saves/System.sav,
                         falling back to <data-root>/Save/System.sav)
+  --exe <path>          Executable to package (default: target/release-dist/wolf-shell.exe;
+                        implies skipping cargo build)
+  --nsis                Also build Windows NSIS installer
+                        (ImoutoLife-<ver>-shell-windows-amd64-setup.exe)
+  --makensis <path>     NSIS compiler path (default: MAKENSIS_BIN, bundled NSIS, or PATH)
   --skip-build          Reuse existing target/release-dist/wolf-shell.exe without rebuilding
-  --dry-run             Print planned build/stage/zip/audit steps without writing files
+  --dry-run             Print planned build/stage/zip/nsis/audit steps without writing files
   -h, --help            Show this help message
 USAGE
 }
@@ -112,6 +130,65 @@ py_path() {
     fi
 }
 
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_exe_integrity() {
+    local target="$1"
+    if is_windows_host && [ -f "$INTEGRITY_FIXER" ]; then
+        bash "$INTEGRITY_FIXER" "$target"
+    fi
+}
+
+find_makensis() {
+    local bundled candidate
+    if [ -n "$MAKENSIS_OPT" ]; then
+        candidate="$(abs_path "$MAKENSIS_OPT")"
+        [ -x "$candidate" ] || return 1
+        MAKENSIS="$candidate"
+        return 0
+    fi
+    if [ -n "${MAKENSIS_BIN:-}" ]; then
+        candidate="$(abs_path "$MAKENSIS_BIN")"
+        [ -x "$candidate" ] || return 1
+        MAKENSIS="$candidate"
+        return 0
+    fi
+    bundled="$(printf '%s\n' "$REPO"/work/out/tools/nsis-*/nsis-*/makensis.exe 2>/dev/null |
+        LC_ALL=C sort -V | tail -n 1 || true)"
+    for candidate in \
+        "$bundled" \
+        "/c/Program Files (x86)/NSIS/makensis.exe" \
+        "/c/Program Files/NSIS/makensis.exe"
+    do
+        [ -n "$candidate" ] || continue
+        if [ -x "$candidate" ]; then
+            MAKENSIS="$candidate"
+            return 0
+        fi
+    done
+    candidate="$(command -v makensis.exe 2>/dev/null || command -v makensis 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        MAKENSIS="$candidate"
+        return 0
+    fi
+    return 1
+}
+
+check_makensis() {
+    if ! find_makensis; then
+        echo "error: --nsis requested, but NSIS compiler (makensis / makensis.exe) was not found." >&2
+        echo "       Install NSIS or pass --makensis PATH / set MAKENSIS_BIN." >&2
+        return 1
+    fi
+    MAKENSIS_VERSION="$("$MAKENSIS" -VERSION 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+    echo "    makensis    : $MAKENSIS (${MAKENSIS_VERSION:-unknown})"
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version=*)     VERSION="${1#*=}"; [ -n "$VERSION" ] || die "--version requires a value"; shift ;;
@@ -122,6 +199,11 @@ while [ "$#" -gt 0 ]; do
         --out-dir)       need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --system-save=*) SYSTEM_SAVE_OPT="${1#*=}"; [ -n "$SYSTEM_SAVE_OPT" ] || die "--system-save requires a value"; shift ;;
         --system-save)   need_arg "$@"; SYSTEM_SAVE_OPT="$2"; shift 2 ;;
+        --exe=*)         SHELL_BIN_OPT="${1#*=}"; [ -n "$SHELL_BIN_OPT" ] || die "--exe requires a value"; shift ;;
+        --exe)           need_arg "$@"; SHELL_BIN_OPT="$2"; shift 2 ;;
+        --nsis)          MAKE_NSIS=1; shift ;;
+        --makensis=*)    MAKENSIS_OPT="${1#*=}"; [ -n "$MAKENSIS_OPT" ] || die "--makensis requires a value"; shift ;;
+        --makensis)      need_arg "$@"; MAKENSIS_OPT="$2"; shift 2 ;;
         --skip-build)    SKIP_BUILD=1; shift ;;
         --dry-run)       DRY_RUN=1; shift ;;
         -h|--help)       usage; exit 0 ;;
@@ -155,8 +237,20 @@ PACKAGE_NAME="ImoutoLife-$VERSION-shell-windows-amd64"
 STAGE_DIR="$OUT_DIR/$PACKAGE_NAME"
 ZIP_NAME="$PACKAGE_NAME.zip"
 ZIP_PATH="$OUT_DIR/$ZIP_NAME"
+SETUP_NAME="$PACKAGE_NAME-setup.exe"
+SETUP_PATH="$OUT_DIR/$SETUP_NAME"
 SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
-SHELL_BIN="$REPO/target/release-dist/wolf-shell.exe"
+if [ -n "$SHELL_BIN_OPT" ]; then
+    SHELL_BIN="$(abs_path "$SHELL_BIN_OPT")"
+else
+    SHELL_BIN="$REPO/target/release-dist/wolf-shell.exe"
+fi
+
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    [ -f "$NSIS_TEMPLATE" ] || die "NSIS template not found: $NSIS_TEMPLATE"
+    [ -f "$NSIS_RENDERER" ] || die "NSIS renderer not found: $NSIS_RENDERER"
+    [ -f "$SETUP_ICON" ] || die "NSIS setup icon not found: $SETUP_ICON"
+fi
 
 SYSTEM_SAVE=""
 SYSTEM_SAVE_SOURCE=""
@@ -190,25 +284,39 @@ for doc in PLAYER_GUIDE.md LICENSE README.md; do
     fi
 done
 
+TOTAL_STEPS=4
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    TOTAL_STEPS=5
+fi
+
 echo "==> wolf-shell portable packager"
 echo "    version     : $VERSION"
+echo "    exe         : $SHELL_BIN"
 echo "    data-root   : $DATA_ROOT ($DATA_MODE)"
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    out-dir     : $OUT_DIR"
 echo "    stage-dir   : $STAGE_DIR"
 echo "    zip         : $ZIP_PATH"
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    echo "    setup-exe   : $SETUP_PATH"
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    echo "==> [dry-run] Step 1/4: build wolf-shell"
-    if [ "$SKIP_BUILD" -eq 0 ]; then
+    echo "==> [dry-run] Step 1/$TOTAL_STEPS: build wolf-shell"
+    if [ -n "$SHELL_BIN_OPT" ]; then
+        echo "    would reuse: $SHELL_BIN (--exe)"
+    elif [ "$SKIP_BUILD" -eq 0 ]; then
         echo "    would run: cargo build -p wolf-shell --profile release-dist"
     else
         echo "    would reuse: $SHELL_BIN (--skip-build)"
     fi
     echo "    would verify executable: $SHELL_BIN"
 
-    echo "==> [dry-run] Step 2/4: stage portable layout in $STAGE_DIR"
+    echo "==> [dry-run] Step 2/$TOTAL_STEPS: stage portable layout in $STAGE_DIR"
     echo "    would copy: $SHELL_BIN -> $STAGE_DIR/Imouto Life.exe"
+    if is_windows_host && [ -f "$INTEGRITY_FIXER" ]; then
+        echo "    would normalize Windows integrity: $STAGE_DIR/Imouto Life.exe"
+    fi
     if [ "$DATA_MODE" = "media-pak" ]; then
         PLAN_ARGS=(
             "$(py_path "$RELEASE_DATA_TOOL")" plan
@@ -234,30 +342,53 @@ if [ "$DRY_RUN" -eq 1 ]; then
         echo "    would copy docs: ${DOC_FILES[*]}"
     fi
 
-    echo "==> [dry-run] Step 3/4: compress zip via Python zipfile"
+    echo "==> [dry-run] Step 3/$TOTAL_STEPS: compress zip via Python zipfile"
     echo "    would create: $ZIP_PATH"
 
-    echo "==> [dry-run] Step 4/4: generate SHA256SUMS.txt and run release_audit.py"
+    if [ "$MAKE_NSIS" -eq 1 ]; then
+        echo "==> [dry-run] Step 4/$TOTAL_STEPS: build NSIS installer"
+        if check_makensis; then
+            echo "    would render: $REPO/work/out/nsis/ImoutoLife-$VERSION-shell.nsi"
+            echo "    would create: $SETUP_PATH"
+            if is_windows_host && [ -f "$INTEGRITY_FIXER" ]; then
+                echo "    would normalize Windows integrity: $SETUP_PATH"
+            fi
+        else
+            echo "warning: a real --nsis run would stop because makensis was not found" >&2
+        fi
+    fi
+
+    echo "==> [dry-run] Step $TOTAL_STEPS/$TOTAL_STEPS: generate SHA256SUMS.txt and run release_audit.py"
     echo "    would write : $SUMS_PATH (LF, double-space SHA-256)"
+    echo "    would hash  : $ZIP_NAME"
+    if [ "$MAKE_NSIS" -eq 1 ]; then
+        echo "    would hash  : $SETUP_NAME"
+    fi
     if [ -f "$RELEASE_AUDIT_TOOL" ]; then
         echo "    would run   : $PYTHON_BIN tools/release_audit.py --platform windows-archive --dist $OUT_DIR"
     fi
     exit 0
 fi
 
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    check_makensis || exit 1
+fi
+
 # Step 1: Build single-executable wolf-shell binary.
-if [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "==> Step 1/4: cargo build -p wolf-shell --profile release-dist"
+if [ -n "$SHELL_BIN_OPT" ]; then
+    echo "==> Step 1/$TOTAL_STEPS: using custom executable (--exe): $SHELL_BIN"
+elif [ "$SKIP_BUILD" -eq 0 ]; then
+    echo "==> Step 1/$TOTAL_STEPS: cargo build -p wolf-shell --profile release-dist"
     # shellcheck source=/dev/null
     source "$REPO/tools/env.sh" >/dev/null 2>&1
     cargo build -p wolf-shell --profile release-dist
 else
-    echo "==> Step 1/4: skipping build (--skip-build)"
+    echo "==> Step 1/$TOTAL_STEPS: skipping build (--skip-build)"
 fi
-[ -f "$SHELL_BIN" ] || die "built binary missing: $SHELL_BIN (run without --skip-build)"
+[ -f "$SHELL_BIN" ] || die "built binary missing: $SHELL_BIN (run without --skip-build or pass --exe PATH)"
 
 # Step 2: Stage output folder with Imouto Life.exe, clean Data/, and docs.
-echo "==> Step 2/4: staging $STAGE_DIR"
+echo "==> Step 2/$TOTAL_STEPS: staging $STAGE_DIR"
 case "$STAGE_DIR" in
     ""|"/"|"$REPO"|"$REPO/")
         die "refusing to clean unsafe staging path: $STAGE_DIR" ;;
@@ -269,6 +400,7 @@ fi
 mkdir -p "$STAGE_DIR"
 
 cp -- "$SHELL_BIN" "$STAGE_DIR/Imouto Life.exe"
+normalize_exe_integrity "$STAGE_DIR/Imouto Life.exe"
 
 if [ "$DATA_MODE" = "media-pak" ]; then
     "$PYTHON_BIN" "$(py_path "$RELEASE_DATA_TOOL")" stage-ios \
@@ -305,7 +437,7 @@ for doc in "${DOC_FILES[@]}"; do
 done
 
 # Step 3: Compress staged folder into a deterministic portable ZIP via Python zipfile.
-echo "==> Step 3/4: creating $ZIP_PATH"
+echo "==> Step 3/$TOTAL_STEPS: creating $ZIP_PATH"
 "$PYTHON_BIN" - "$(py_path "$STAGE_DIR")" "$(py_path "$ZIP_PATH")" <<'PY'
 import os
 import sys
@@ -338,28 +470,59 @@ os.replace(tmp_zip, zip_path)
 print(f"zipped {len(files)} file(s) -> {zip_path} ({zip_path.stat().st_size} bytes)")
 PY
 
-# Step 4: Write LF double-space SHA256SUMS.txt and audit the output payload.
-echo "==> Step 4/4: writing $SUMS_PATH and auditing payload"
-"$PYTHON_BIN" - "$(py_path "$ZIP_PATH")" "$(py_path "$SUMS_PATH")" <<'PY'
+HASH_TARGETS=("$(py_path "$ZIP_PATH")")
+
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    echo "==> Step 4/$TOTAL_STEPS: building NSIS installer $SETUP_PATH"
+    NSIS_BUILD_DIR="$REPO/work/out/nsis"
+    NSI_FILE="$NSIS_BUILD_DIR/ImoutoLife-$VERSION-shell.nsi"
+    NSIS_TEMP_DIR="$NSIS_BUILD_DIR/temp"
+    mkdir -p "$NSIS_BUILD_DIR" "$NSIS_TEMP_DIR"
+    "$PYTHON_BIN" "$(py_path "$NSIS_RENDERER")" \
+        --template "$(py_path "$NSIS_TEMPLATE")" \
+        --output "$(py_path "$NSI_FILE")" \
+        --source-dir "$(py_path "$STAGE_DIR")" \
+        --output-file "$(py_path "$SETUP_PATH")" \
+        --setup-icon "$(py_path "$SETUP_ICON")" \
+        --version "$VERSION" \
+        --app-name "$APP_NAME" \
+        --publisher "$APP_PUBLISHER" \
+        --copyright "$APP_COPYRIGHT"
+    NSI_WIN="$(py_path "$NSI_FILE")"
+    NSIS_TEMP_WIN="$(py_path "$NSIS_TEMP_DIR")"
+    rm -f -- "$SETUP_PATH"
+    TEMP="$NSIS_TEMP_WIN" TMP="$NSIS_TEMP_WIN" \
+        MSYS2_ARG_CONV_EXCL='*' "$MAKENSIS" /V2 "$NSI_WIN"
+    [ -f "$SETUP_PATH" ] || die "NSIS did not create: $SETUP_PATH"
+    normalize_exe_integrity "$SETUP_PATH"
+    HASH_TARGETS+=("$(py_path "$SETUP_PATH")")
+fi
+
+# Final step: Write LF double-space SHA256SUMS.txt and audit the output payload.
+echo "==> Step $TOTAL_STEPS/$TOTAL_STEPS: writing $SUMS_PATH and auditing payload"
+"$PYTHON_BIN" - "$(py_path "$SUMS_PATH")" "${HASH_TARGETS[@]}" <<'PY'
 import hashlib
 import os
 import sys
 from pathlib import Path
 
-zip_path = Path(sys.argv[1]).resolve()
-sums_path = Path(sys.argv[2]).resolve()
+sums_path = Path(sys.argv[1]).resolve()
+artifacts = [Path(arg).resolve() for arg in sys.argv[2:]]
 
-digest = hashlib.sha256()
-with zip_path.open("rb") as handle:
-    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-        digest.update(chunk)
+lines = []
+for artifact in artifacts:
+    digest = hashlib.sha256()
+    with artifact.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    lines.append(f"{digest.hexdigest()}  {artifact.name}\n")
 
-line = f"{digest.hexdigest()}  {zip_path.name}\n"
 tmp_sums = sums_path.with_suffix(".txt.tmp")
 with tmp_sums.open("w", encoding="utf-8", newline="\n") as handle:
-    handle.write(line)
+    handle.writelines(lines)
 os.replace(tmp_sums, sums_path)
-print(f"sha256: {line.strip()}")
+for line in lines:
+    print(f"sha256: {line.strip()}")
 PY
 
 if [ -f "$RELEASE_AUDIT_TOOL" ]; then
@@ -371,4 +534,7 @@ fi
 echo "==> portable shell package ready"
 echo "    folder : $STAGE_DIR"
 echo "    zip    : $ZIP_PATH"
+if [ "$MAKE_NSIS" -eq 1 ]; then
+    echo "    setup  : $SETUP_PATH"
+fi
 echo "    sums   : $SUMS_PATH"

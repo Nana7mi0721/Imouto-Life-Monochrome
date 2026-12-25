@@ -4,6 +4,7 @@
 //! Owns the WOLF `Game`, `RenderBridge`, `AudioBridge`, `InputRouter`, `OverlayState`,
 //! `FrontendConfig`, `CrashFlightRecorder`, and zero-copy primary font source.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,9 +21,11 @@ use crate::flight_recorder::CrashFlightRecorder;
 use crate::font_loader;
 use crate::input::{
     keycode_to_raw_wolf_code, route_escape, EscapeAction, FrameInputSnapshot, InputRouter,
-    WheelContext, MOUSE_LEFT, WOLF_ENTER,
+    WheelContext, MOUSE_LEFT, WOLF_ENTER, WOLF_KEY_CTRL_SKIP,
 };
+use crate::platform_dialog::{self, FileDialogKind};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
+use crate::save_transfer::{self, SaveTarget};
 use crate::ui_render::{self, ChromeContext, ViewportTransform};
 use crate::ui_state::{
     ModalDecision, ModalKind, ModalState, OverlayState, QuickSettingsChange, QuickSettingsState,
@@ -34,6 +37,9 @@ pub const IDLE_THROTTLE_AFTER_FRAMES: u64 = 180;
 
 /// Microsecond budget above which `--log-perf` emits a `perf-spike:` diagnostic line.
 const PERF_SPIKE_THRESHOLD_US: u64 = 16_000;
+
+/// Maximum on-disk byte size accepted when pre-scanning a save transfer `.zip` archive (64 MiB).
+const MAX_IMPORT_ZIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-frame timing, upload, and control summary returned by [`ShellSession::step_and_render`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,6 +279,10 @@ pub struct ShellSession {
     last_auto_saved_banner: bool,
     shutdown_done: bool,
     return_title_hovered: bool,
+    save_export_hovered: bool,
+    save_import_hovered: bool,
+    gamepad_cursor_overlay: Option<([f32; 2], f32, bool)>,
+    gamepad_skip_held: bool,
     overwrite_guard: OverwriteGuard,
 }
 
@@ -434,6 +444,10 @@ impl ShellSession {
             last_auto_saved_banner: false,
             shutdown_done: false,
             return_title_hovered: false,
+            save_export_hovered: false,
+            save_import_hovered: false,
+            gamepad_cursor_overlay: None,
+            gamepad_skip_held: false,
             overwrite_guard: OverwriteGuard::default(),
         })
     }
@@ -477,7 +491,209 @@ impl ShellSession {
             in_submenu: self.game.in_submenu(),
             clean_view: self.overlay.clean_view,
             return_title_hovered: self.return_title_hovered,
+            save_export_hovered: self.save_export_hovered,
+            save_import_hovered: self.save_import_hovered,
         }
+    }
+
+    /// Sets the virtual gamepad cursor state rendered atop Pass 4 overlays.
+    pub fn set_gamepad_cursor_overlay(&mut self, cursor: Option<([f32; 2], f32, bool)>) {
+        self.gamepad_cursor_overlay = cursor;
+    }
+
+    /// Sets whether gamepad `RT` fast-forward skip (`WOLF_KEY_CTRL_SKIP`) is currently held.
+    pub fn set_gamepad_skip_held(&mut self, held: bool) {
+        self.gamepad_skip_held = held;
+    }
+
+    /// Returns `true` when the title save-grid export/import pills are visible and clickable.
+    #[must_use]
+    pub fn save_transfer_buttons_visible(&self) -> bool {
+        self.game.on_title_screen()
+            && self.game.save_grid_open()
+            && !self.overlay.clean_view
+            && !self.overlay.any_blocking_overlay()
+    }
+
+    /// Updates pointer hover states for the title save-grid export and import buttons.
+    /// Returns `true` when either hover flag changed.
+    pub fn set_save_transfer_hover(&mut self, export_hovered: bool, import_hovered: bool) -> bool {
+        let visible = self.save_transfer_buttons_visible();
+        let next_export = visible && export_hovered;
+        let next_import = visible && import_hovered;
+        if self.save_export_hovered == next_export && self.save_import_hovered == next_import {
+            return false;
+        }
+        self.save_export_hovered = next_export;
+        self.save_import_hovered = next_import;
+        true
+    }
+
+    /// Opens the native save-file dialog to export all transferable saves into a `.zip` archive.
+    pub fn trigger_save_export(&mut self) {
+        self.save_export_hovered = false;
+        self.save_import_hovered = false;
+        self.overwrite_guard.release_guard = true;
+        self.input.clear_on_focus_loss();
+
+        let dialog = FileDialogKind::SaveZip {
+            default_name: "ImoutoLife-saves.zip".to_owned(),
+        };
+        match platform_dialog::pick_file(dialog, Some(&self.save_dir)) {
+            Ok(Some(dest)) => self.export_saves_to_zip_path(&dest),
+            Ok(None) => {}
+            Err(err) => {
+                self.overlay
+                    .show_toast(format!("无法打开保存对话框：{err}"), 3.5);
+            }
+        }
+    }
+
+    /// Exports all transferable `.sav` files from `self.save_dir` into `dest` and opens
+    /// a completion modal or error toast.
+    pub fn export_saves_to_zip_path(&mut self, dest: &Path) {
+        match save_transfer::export_save_zip(&self.save_dir, dest) {
+            Ok(report) => {
+                self.flight.record(&format!(
+                    "save export_zip files={}",
+                    report.written_files.len()
+                ));
+                let file_name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("ImoutoLife-saves.zip");
+                self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+                    title: "导出完成".to_owned(),
+                    detail: format!(
+                        "已导出 {} 个存档文件到 {file_name}。",
+                        report.written_files.len()
+                    ),
+                    can_restart: false,
+                }));
+            }
+            Err(err) => {
+                self.overlay.show_toast(format!("导出失败：{err}"), 3.5);
+            }
+        }
+    }
+
+    /// Opens the native file picker for importing a `.zip` save archive or single `.sav` file.
+    pub fn trigger_save_import(&mut self) {
+        self.save_export_hovered = false;
+        self.save_import_hovered = false;
+        self.overwrite_guard.release_guard = true;
+        self.input.clear_on_focus_loss();
+
+        match platform_dialog::pick_file(FileDialogKind::OpenSaveOrZip, Some(&self.save_dir)) {
+            Ok(Some(path)) => self.begin_save_import_from_path(path),
+            Ok(None) => {}
+            Err(err) => {
+                self.overlay
+                    .show_toast(format!("无法打开文件对话框：{err}"), 3.5);
+            }
+        }
+    }
+
+    /// Validates an already-chosen `.zip` or `.sav` path and opens the corresponding
+    /// confirmation or target-selection modal (or shows an error toast on failure).
+    pub fn begin_save_import_from_path(&mut self, path: PathBuf) {
+        self.save_export_hovered = false;
+        self.save_import_hovered = false;
+        self.overwrite_guard.release_guard = true;
+        self.input.clear_on_focus_loss();
+
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+
+        if is_zip {
+            match inspect_zip_for_import(&path) {
+                Ok(file_count) => {
+                    self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmSaveImport {
+                        source_path: path,
+                        file_count,
+                    }));
+                }
+                Err(err) => {
+                    self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                }
+            }
+        } else {
+            match inspect_single_sav_for_import(&path) {
+                Ok(()) => {
+                    self.overlay.modal = Some(ModalState::new(ModalKind::SelectSavImportTarget {
+                        source_path: path,
+                        target_index: 1,
+                    }));
+                }
+                Err(err) => {
+                    self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                }
+            }
+        }
+    }
+
+    /// Reloads save metadata and runtime title state after an external save import.
+    pub fn reload_after_save_transfer(&mut self) {
+        self.delete_bg_resume_snapshot();
+        self.save_export_hovered = false;
+        self.save_import_hovered = false;
+        self.return_title_hovered = false;
+        self.overwrite_guard.release_guard = true;
+        self.input.clear_on_focus_loss();
+
+        if let Ok(mut fresh_game) = Game::with_overlays_and_save_dir_and_media(
+            &self.data_root,
+            Vec::new(),
+            &self.save_dir,
+            None,
+        ) {
+            if let Some(mb) = self.opts.asset_cache_mb {
+                fresh_game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
+            }
+            if self.opts.touch_mode {
+                fresh_game.set_touch_mode(true);
+            }
+            let interactive_play =
+                !self.headless && self.opts.capture.is_none() && !self.opts.auto_new_game;
+            if interactive_play {
+                fresh_game.set_auto_save_slot(self.config.auto_save_slot);
+                fresh_game.set_live_rng(true);
+            } else {
+                fresh_game.set_auto_save_slot(None);
+            }
+            fresh_game.apply_settings();
+            if let Some(src) = self.font_source.as_ref() {
+                let _ = fresh_game.set_font_metrics((**src).as_ref().to_vec());
+            }
+            if fresh_game.start_title().is_ok() {
+                // Stop any previously playing tracks before switching to the fresh Game.
+                self.game.reset_to_title();
+                self.audio_bridge.pump_game_sounds(&mut self.game);
+
+                self.game = fresh_game;
+                self.render_bridge = RenderBridge::new();
+                self.input
+                    .set_key_config(self.game.live_settings().key_config);
+                self.audio_bridge.pump_game_sounds(&mut self.game);
+                self.idle_frames = 0;
+                self.last_auto_saved_banner = false;
+                self.overlay.bg_resume.checked = true;
+                self.flight.record("save reload_after_transfer");
+                self.overlay.show_toast("已重新加载存档", 2.2);
+                return;
+            }
+        }
+
+        // Fallback when reconstructing Game fails: refresh summaries and reset to title in-place.
+        self.game.invalidate_save_summaries();
+        self.game.reset_to_title();
+        self.input
+            .set_key_config(self.game.live_settings().key_config);
+        self.idle_frames = 0;
+        self.flight.record("save reload_after_transfer_fallback");
+        self.overlay.show_toast("已重新加载存档", 2.2);
     }
 
     /// Returns `true` when the subtle in-game return-to-title pill is visible and clickable.
@@ -599,7 +815,7 @@ impl ShellSession {
                 .prepare_frame(&mut self.game, renderer, self.overlay.clean_view);
 
         let chrome = self.chrome_context();
-        let ui = ui_render::build_ui_overlay_with_chrome(
+        let mut ui = ui_render::build_ui_overlay_with_chrome(
             &self.overlay,
             &self.config,
             self.game.message_history(),
@@ -608,6 +824,9 @@ impl ShellSession {
             touch_ripple,
             chrome,
         );
+        if let Some((pos, alpha, pressed)) = self.gamepad_cursor_overlay {
+            ui_render::append_gamepad_cursor(&mut ui, pos, alpha, pressed, viewport);
+        }
         if ui.is_empty() {
             renderer.clear_ui_overlay();
         } else {
@@ -618,7 +837,10 @@ impl ShellSession {
         renderer.present();
         let present_us = present_started.elapsed().as_micros() as u64;
 
-        let idle_throttled = self.update_idle_tracking(active_input, touch_ripple.is_some());
+        let idle_throttled = self.update_idle_tracking(
+            active_input,
+            touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
+        );
 
         let total_us = frame_us
             .saturating_add(perf.atlas_sync_us)
@@ -696,6 +918,9 @@ impl ShellSession {
             self.game.key_bits = snap.key_bits;
             self.game.raw_keys.clear();
             self.game.raw_keys.extend_from_slice(&snap.raw_keys);
+            if self.gamepad_skip_held && !self.game.raw_keys.contains(&WOLF_KEY_CTRL_SKIP) {
+                self.game.raw_keys.push(WOLF_KEY_CTRL_SKIP);
+            }
             self.game.mouse = snap.mouse_pos;
             self.game.mouse_buttons = snap.mouse_buttons;
             self.game.wheel = snap.wheel_delta;
@@ -751,6 +976,7 @@ impl ShellSession {
 
         let active_input = had_input
             || replayed_overwrite
+            || self.gamepad_skip_held
             || snap.key_bits != 0
             || snap.mouse_buttons != 0
             || snap.wheel_delta != 0
@@ -909,6 +1135,109 @@ impl ShellSession {
             (ModalKind::OverwriteSave { .. }, ModalDecision::Cancel) => {
                 self.overwrite_guard.cancel();
                 self.input.clear_on_focus_loss();
+                false
+            }
+            (ModalKind::ConfirmSaveImport { source_path, .. }, ModalDecision::Confirm) => {
+                self.overwrite_guard.release_guard = true;
+                self.input.clear_on_focus_loss();
+                match save_transfer::import_save_zip(&self.save_dir, &source_path) {
+                    Ok(report) => {
+                        self.game.invalidate_save_summaries();
+                        self.flight.record(&format!(
+                            "save import_zip written={} removed={}",
+                            report.written_files.len(),
+                            report.removed_files.len()
+                        ));
+                        let mut detail =
+                            format!("已导入 {} 个存档文件。", report.written_files.len());
+                        if !report.removed_files.is_empty() {
+                            detail.push_str(&format!(
+                                " 已清理 {} 个旧槽位。",
+                                report.removed_files.len()
+                            ));
+                        }
+                        if let Some(name) = report
+                            .backup_dir
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                        {
+                            detail.push_str(&format!("\n原存档已备份至 {name}。"));
+                        }
+                        detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
+                        self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+                            title: "导入完成".to_owned(),
+                            detail,
+                            can_restart: true,
+                        }));
+                    }
+                    Err(err) => {
+                        self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                    }
+                }
+                false
+            }
+            (
+                ModalKind::SelectSavImportTarget {
+                    source_path,
+                    target_index,
+                },
+                ModalDecision::Confirm,
+            ) => {
+                self.overwrite_guard.release_guard = true;
+                self.input.clear_on_focus_loss();
+                let target = match target_index {
+                    0 => SaveTarget::System,
+                    1..=4 => SaveTarget::Slot(target_index as u32),
+                    _ => SaveTarget::Slot(1),
+                };
+                match save_transfer::import_single_sav(&self.save_dir, target, &source_path) {
+                    Ok(report) => {
+                        self.game.invalidate_save_summaries();
+                        self.flight
+                            .record(&format!("save import_single target={target_index}"));
+                        let written = report
+                            .written_files
+                            .first()
+                            .map_or("目标存档", String::as_str);
+                        let mut detail = format!("已导入存档至 {written}。");
+                        if let Some(name) = report
+                            .backup_dir
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                        {
+                            detail.push_str(&format!("\n原存档已备份至 {name}。"));
+                        }
+                        detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
+                        self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+                            title: "导入完成".to_owned(),
+                            detail,
+                            can_restart: true,
+                        }));
+                    }
+                    Err(err) => {
+                        self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                    }
+                }
+                false
+            }
+            (
+                ModalKind::SaveTransferDone {
+                    can_restart: true, ..
+                },
+                ModalDecision::Confirm,
+            ) => {
+                self.reload_after_save_transfer();
+                false
+            }
+            (
+                ModalKind::SaveTransferDone {
+                    can_restart: false, ..
+                },
+                ModalDecision::Confirm,
+            ) => {
+                self.overwrite_guard.release_guard = true;
                 false
             }
             (_, ModalDecision::Cancel) => {
@@ -1137,6 +1466,81 @@ impl ShellSession {
     }
 }
 
+/// Validates a `.zip` archive in memory and counts its valid transferable `.sav` files
+/// prior to opening [`ModalKind::ConfirmSaveImport`].
+fn inspect_zip_for_import(path: &Path) -> Result<usize, String> {
+    let meta = fs::metadata(path).map_err(|err| format!("无法读取文件信息：{err}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效文件".to_owned());
+    }
+    if meta.len() as usize > MAX_IMPORT_ZIP_BYTES {
+        return Err("压缩包体积超过 64 MiB 上限".to_owned());
+    }
+    let zip_bytes = fs::read(path).map_err(|err| format!("读取压缩包失败：{err}"))?;
+    let entries = save_transfer::read_zip_entries(&zip_bytes)?;
+
+    let mut seen = HashSet::new();
+    for (raw_name, payload) in entries {
+        if raw_name.is_empty()
+            || raw_name.starts_with('/')
+            || raw_name.contains('\\')
+            || raw_name.contains('\0')
+            || raw_name.contains("..")
+            || raw_name.contains(':')
+        {
+            return Err(format!("压缩包包含不安全路径：{raw_name:?}"));
+        }
+        if raw_name.eq_ignore_ascii_case("Save/") && payload.is_empty() {
+            continue;
+        }
+        let flat = if raw_name.len() > 5 && raw_name.as_bytes()[..5].eq_ignore_ascii_case(b"Save/")
+        {
+            &raw_name[5..]
+        } else {
+            raw_name.as_str()
+        };
+        if flat.contains('/') {
+            return Err(format!("压缩包包含不支持的子目录：{raw_name:?}"));
+        }
+        if flat.eq_ignore_ascii_case("manifest.txt") {
+            continue;
+        }
+        if !save_transfer::is_transferable_save_name(flat) {
+            return Err(format!("压缩包包含非存档文件：{flat:?}"));
+        }
+        let key = flat.to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Err(format!("压缩包包含重复存档项：{flat}"));
+        }
+        save_transfer::validate_save_bytes(&payload, flat)?;
+    }
+
+    if seen.is_empty() {
+        return Err("压缩包中未找到有效的 .sav 存档文件".to_owned());
+    }
+    Ok(seen.len())
+}
+
+/// Validates a single `.sav` file in memory prior to opening [`ModalKind::SelectSavImportTarget`].
+fn inspect_single_sav_for_import(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|err| format!("无法读取文件信息：{err}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效文件".to_owned());
+    }
+    if meta.len() as usize > save_transfer::MAX_SAV_BYTES {
+        return Err(format!(
+            "单个存档超过 {} 字节上限",
+            save_transfer::MAX_SAV_BYTES
+        ));
+    }
+    let bytes = fs::read(path).map_err(|err| format!("读取存档失败：{err}"))?;
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("save.sav");
+    save_transfer::validate_save_bytes(&bytes, label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1624,26 @@ mod tests {
         assert_eq!(bits2, snap.key_bits);
         assert_eq!(raw2, snap.raw_keys);
         assert_eq!(buttons2, snap.mouse_buttons);
+    }
+
+    #[test]
+    fn inspect_import_helpers_reject_corrupt_files_and_empty_zips() {
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_shell_session_import_inspect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bad_sav = dir.join("corrupt.sav");
+        fs::write(&bad_sav, b"not a valid wolf save").expect("write corrupt sav");
+        assert!(inspect_single_sav_for_import(&bad_sav).is_err());
+
+        let empty_zip = dir.join("empty.zip");
+        let zip_bytes = save_transfer::write_zip_entries(&[]).expect("write empty zip");
+        fs::write(&empty_zip, zip_bytes).expect("write empty zip file");
+        assert!(inspect_zip_for_import(&empty_zip).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

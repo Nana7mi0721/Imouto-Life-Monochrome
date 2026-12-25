@@ -11,13 +11,16 @@
 
 #![deny(unsafe_code)]
 
+pub mod android_staging;
 pub mod app;
 pub mod audio_bridge;
 pub mod cli;
 pub mod config;
 pub mod flight_recorder;
 pub mod font_loader;
+pub mod gamepad;
 pub mod input;
+pub mod platform_dialog;
 pub mod render_bridge;
 pub mod save_transfer;
 pub mod session;

@@ -1,0 +1,1316 @@
+//! Gamepad input routing, virtual right-stick cursor, trigger hysteresis, and
+//! zero-dependency Windows XInput polling for `wolf-shell`.
+//!
+//! Matches `GamepadCursorOverlay.gd` pixel-for-pixel for the 1024x576 virtual
+//! reticle curve, idle hide/fade timing, and real-mouse takeover, while keeping
+//! all routing and trigger-latch logic pure and hardware-independent for tests.
+
+use std::time::{Duration, Instant};
+
+use wolf_game::key;
+
+/// Logical playfield width in pixels (`1024x576`).
+pub const LOGICAL_WIDTH: f32 = 1024.0;
+/// Logical playfield height in pixels (`1024x576`).
+pub const LOGICAL_HEIGHT: f32 = 576.0;
+
+/// Inner radial deadzone for the right stick (`GamepadCursorOverlay.gd`).
+pub const INNER_DEADZONE: f32 = 0.18;
+/// Outer radial saturation threshold for the right stick (`GamepadCursorOverlay.gd`).
+pub const OUTER_DEADZONE: f32 = 0.95;
+/// Minimum virtual cursor speed at the edge of the inner deadzone (logical px/s).
+pub const MIN_SPEED: f32 = 85.0;
+/// Maximum virtual cursor speed at full stick deflection (logical px/s).
+pub const MAX_SPEED: f32 = 620.0;
+/// Seconds of cursor inactivity before auto-hiding.
+pub const IDLE_HIDE_SEC: f32 = 2.5;
+/// Duration of the alpha fade-out window at the end of [`IDLE_HIDE_SEC`].
+pub const FADE_OUT_SEC: f32 = 0.25;
+/// Accumulated physical mouse travel (logical px) required to hide the virtual cursor.
+pub const MOUSE_TAKEOVER_PX: f32 = 6.0;
+/// Minimum virtual cursor sensitivity multiplier.
+pub const SENS_MIN: f32 = 0.5;
+/// Maximum virtual cursor sensitivity multiplier.
+pub const SENS_MAX: f32 = 2.0;
+
+/// Deduplication window for `B` cancel and `LB`/`Back` backlog toggles (100 ms).
+pub const BUTTON_DEDUP_WINDOW: Duration = Duration::from_millis(100);
+
+/// Seconds of gamepad inactivity after which screensaver inhibition releases.
+pub const IDLE_SCREENSAVER_SECS: f32 = 60.0;
+
+/// Computes virtual cursor velocity in logical pixels/sec from normalized stick axes.
+///
+/// Uses the exact radial deadzone and quadratic response curve from
+/// `GamepadCursorOverlay.gd`: `lerp(MIN_SPEED, MAX_SPEED, norm * norm) * sens`.
+#[must_use]
+pub fn compute_velocity(stick: [f32; 2], sensitivity: f32) -> [f32; 2] {
+    let x = if stick[0].is_finite() { stick[0] } else { 0.0 };
+    let y = if stick[1].is_finite() { stick[1] } else { 0.0 };
+    let mag = (x * x + y * y).sqrt();
+    if mag <= INNER_DEADZONE + 1e-6 {
+        return [0.0, 0.0];
+    }
+    let norm = ((mag - INNER_DEADZONE) / (OUTER_DEADZONE - INNER_DEADZONE)).clamp(0.0, 1.0);
+    let sens = if sensitivity.is_finite() {
+        sensitivity.clamp(SENS_MIN, SENS_MAX)
+    } else {
+        1.0
+    };
+    let speed = (MIN_SPEED + (MAX_SPEED - MIN_SPEED) * (norm * norm)) * sens;
+    [(x / mag) * speed, (y / mag) * speed]
+}
+
+/// Pure state of the 1024x576 virtual right-stick reticle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VirtualCursorState {
+    position: [f32; 2],
+    stick: [f32; 2],
+    sensitivity: f32,
+    visible: bool,
+    alpha: f32,
+    pressed: bool,
+    idle_secs: f32,
+    mouse_takeover_accum_px: f32,
+    last_real_mouse_pos: Option<[f32; 2]>,
+}
+
+impl Default for VirtualCursorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualCursorState {
+    /// Inner radial deadzone matching `GamepadCursorOverlay.gd`.
+    pub const INNER_DEADZONE: f32 = INNER_DEADZONE;
+    /// Outer radial saturation threshold matching `GamepadCursorOverlay.gd`.
+    pub const OUTER_DEADZONE: f32 = OUTER_DEADZONE;
+    /// Minimum cursor speed in logical px/s.
+    pub const MIN_SPEED: f32 = MIN_SPEED;
+    /// Maximum cursor speed in logical px/s.
+    pub const MAX_SPEED: f32 = MAX_SPEED;
+    /// Idle hide timeout in seconds.
+    pub const IDLE_HIDE_SEC: f32 = IDLE_HIDE_SEC;
+    /// Fade-out duration in seconds.
+    pub const FADE_OUT_SEC: f32 = FADE_OUT_SEC;
+    /// Real mouse takeover threshold in logical pixels.
+    pub const MOUSE_TAKEOVER_PX: f32 = MOUSE_TAKEOVER_PX;
+    /// Minimum sensitivity multiplier.
+    pub const SENS_MIN: f32 = SENS_MIN;
+    /// Maximum sensitivity multiplier.
+    pub const SENS_MAX: f32 = SENS_MAX;
+
+    /// Creates a hidden virtual cursor centered at `(512.0, 288.0)`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            position: [LOGICAL_WIDTH * 0.5, LOGICAL_HEIGHT * 0.5],
+            stick: [0.0, 0.0],
+            sensitivity: 1.0,
+            visible: false,
+            alpha: 0.0,
+            pressed: false,
+            idle_secs: 0.0,
+            mouse_takeover_accum_px: 0.0,
+            last_real_mouse_pos: None,
+        }
+    }
+
+    /// Computes virtual cursor velocity in logical px/s using the quadratic deadzone curve.
+    #[must_use]
+    pub fn compute_velocity(stick: [f32; 2], sensitivity: f32) -> [f32; 2] {
+        compute_velocity(stick, sensitivity)
+    }
+
+    /// Sets cursor sensitivity, clamped to `[SENS_MIN, SENS_MAX]`.
+    pub fn set_sensitivity(&mut self, sensitivity: f32) {
+        self.sensitivity = if sensitivity.is_finite() {
+            sensitivity.clamp(SENS_MIN, SENS_MAX)
+        } else {
+            1.0
+        };
+    }
+
+    /// Returns the current clamped sensitivity multiplier.
+    #[must_use]
+    pub const fn sensitivity(&self) -> f32 {
+        self.sensitivity
+    }
+
+    /// Updates right-stick axes (`[-1.0..=1.0]`, +Y screen-down) and wakes the cursor
+    /// immediately when deflection exceeds the inner deadzone.
+    pub fn set_stick(&mut self, stick: [f32; 2]) {
+        self.stick = [
+            if stick[0].is_finite() { stick[0] } else { 0.0 },
+            if stick[1].is_finite() { stick[1] } else { 0.0 },
+        ];
+        if compute_velocity(self.stick, self.sensitivity) != [0.0, 0.0] {
+            self.wake_cursor();
+        }
+    }
+
+    /// Sets the pressed visual state (shrinks the reticle and prevents idle fade while held).
+    pub fn set_pressed(&mut self, pressed: bool) {
+        self.pressed = pressed;
+        if self.pressed && self.visible {
+            self.idle_secs = 0.0;
+            self.alpha = 1.0;
+        }
+    }
+
+    /// Moves the cursor to a clamped logical position without changing visibility.
+    pub fn seed_position(&mut self, pos: [f32; 2]) {
+        self.position = clamp_logical(pos);
+    }
+
+    /// Advances cursor motion, idle countdown, and fade-out alpha by `dt_secs`.
+    ///
+    /// Returns whether the virtual cursor remains visible after the tick.
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return self.visible;
+        }
+        let vel = compute_velocity(self.stick, self.sensitivity);
+        if vel != [0.0, 0.0] {
+            self.wake_cursor();
+            self.position = clamp_logical([
+                self.position[0] + vel[0] * dt_secs,
+                self.position[1] + vel[1] * dt_secs,
+            ]);
+            self.idle_secs = 0.0;
+            self.alpha = 1.0;
+            return true;
+        }
+        if !self.visible {
+            return false;
+        }
+        if self.pressed {
+            self.idle_secs = 0.0;
+            self.alpha = 1.0;
+            return true;
+        }
+        self.idle_secs += dt_secs;
+        if self.idle_secs + 1e-6 >= IDLE_HIDE_SEC {
+            self.hide();
+            return false;
+        }
+        let fade_start = (IDLE_HIDE_SEC - FADE_OUT_SEC).max(0.0);
+        if self.idle_secs > fade_start && FADE_OUT_SEC > 0.0 {
+            self.alpha = ((IDLE_HIDE_SEC - self.idle_secs) / FADE_OUT_SEC).clamp(0.0, 1.0);
+        } else {
+            self.alpha = 1.0;
+        }
+        true
+    }
+
+    /// Accumulates real mouse movement and hides the virtual cursor once cumulative
+    /// travel reaches `MOUSE_TAKEOVER_PX`.
+    ///
+    /// When `delta_px < 0.0`, step travel is derived from Euclidean distance relative
+    /// to the previous mouse coordinate (or the cursor position on the first sample).
+    /// Returns `true` when this call caused the virtual cursor to hide.
+    pub fn on_mouse_motion(&mut self, pos: [f32; 2], delta_px: f32) -> bool {
+        let clamped = clamp_logical(pos);
+        if !self.visible {
+            self.last_real_mouse_pos = Some(clamped);
+            self.mouse_takeover_accum_px = 0.0;
+            return false;
+        }
+        let step_dist = if delta_px.is_finite() && delta_px >= 0.0 {
+            delta_px
+        } else {
+            let ref_pos = self.last_real_mouse_pos.unwrap_or(self.position);
+            let dx = clamped[0] - ref_pos[0];
+            let dy = clamped[1] - ref_pos[1];
+            (dx * dx + dy * dy).sqrt()
+        };
+        self.last_real_mouse_pos = Some(clamped);
+        self.mouse_takeover_accum_px += step_dist.max(0.0);
+        if self.mouse_takeover_accum_px >= MOUSE_TAKEOVER_PX {
+            self.hide();
+            return true;
+        }
+        false
+    }
+
+    /// Immediately clears stick state and hides the virtual cursor on touch input.
+    pub fn on_touch_event(&mut self) {
+        self.stick = [0.0, 0.0];
+        self.hide();
+    }
+
+    /// Hides the virtual cursor and resets alpha, press, idle, and takeover counters.
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.alpha = 0.0;
+        self.pressed = false;
+        self.idle_secs = 0.0;
+        self.mouse_takeover_accum_px = 0.0;
+    }
+
+    /// Returns `true` while the virtual reticle should be drawn and receive click routing.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Current opacity in `0.0..=1.0`.
+    #[must_use]
+    pub const fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Current logical cursor coordinates clamped to `[0.0..=1024.0, 0.0..=576.0]`.
+    #[must_use]
+    pub const fn position(&self) -> [f32; 2] {
+        self.position
+    }
+
+    /// Current cursor position rounded into WOLF's `[0..=1023, 0..=575]` integer pixel grid.
+    #[must_use]
+    pub fn logical_pixel_position(&self) -> [i32; 2] {
+        [
+            (self.position[0].round() as i32).clamp(0, LOGICAL_WIDTH as i32 - 1),
+            (self.position[1].round() as i32).clamp(0, LOGICAL_HEIGHT as i32 - 1),
+        ]
+    }
+
+    /// Returns `true` while a virtual cursor click button is held down.
+    #[must_use]
+    pub const fn pressed(&self) -> bool {
+        self.pressed
+    }
+
+    fn wake_cursor(&mut self) {
+        if !self.visible {
+            self.visible = true;
+            self.mouse_takeover_accum_px = 0.0;
+            self.last_real_mouse_pos = None;
+        }
+        self.idle_secs = 0.0;
+        self.alpha = 1.0;
+    }
+}
+
+fn clamp_logical(pos: [f32; 2]) -> [f32; 2] {
+    let x = if pos[0].is_finite() { pos[0] } else { 0.0 };
+    let y = if pos[1].is_finite() { pos[1] } else { 0.0 };
+    [x.clamp(0.0, LOGICAL_WIDTH), y.clamp(0.0, LOGICAL_HEIGHT)]
+}
+
+/// Normalized cross-platform controller snapshot polled once per logic tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GamepadSnapshot {
+    /// Whether an active controller is connected.
+    pub connected: bool,
+    /// D-Pad up.
+    pub dpad_up: bool,
+    /// D-Pad down.
+    pub dpad_down: bool,
+    /// D-Pad left.
+    pub dpad_left: bool,
+    /// D-Pad right.
+    pub dpad_right: bool,
+    /// South face button (Xbox `A` / confirm).
+    pub a: bool,
+    /// East face button (Xbox `B` / cancel).
+    pub b: bool,
+    /// West face button (Xbox `X`).
+    pub x: bool,
+    /// North face button (Xbox `Y` / clean-view toggle).
+    pub y: bool,
+    /// Left bumper (`LB` / backlog toggle).
+    pub lb: bool,
+    /// Right bumper (`RB` / virtual cursor left-click).
+    pub rb: bool,
+    /// View / Back / Select button (backlog toggle).
+    pub back: bool,
+    /// Menu / Start button (quick-settings toggle).
+    pub start: bool,
+    /// Left analog trigger normalized to `0.0..=1.0`.
+    pub lt: f32,
+    /// Right analog trigger normalized to `0.0..=1.0`.
+    pub rt: f32,
+    /// Right analog stick normalized to `-1.0..=1.0` with `+Y` pointing down in screen space.
+    pub right_stick: [f32; 2],
+}
+
+/// Analog trigger hysteresis latch with mid-range stuck-trigger protection.
+///
+/// Engages at `>= 0.55`, releases immediately below `0.45`, and force-releases if a
+/// pressed trigger lingers inside the `0.45..=0.55` deadband for longer than `150 ms`
+/// (preventing stuck triggers on noisy or uncalibrated controllers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriggerLatch {
+    pressed: bool,
+    mid_band_since: Option<Instant>,
+}
+
+impl TriggerLatch {
+    /// Analog value at or above which the trigger latches pressed.
+    pub const PRESS_THRESHOLD: f32 = 0.55;
+    /// Analog value below which a pressed trigger releases immediately.
+    pub const RELEASE_THRESHOLD: f32 = 0.45;
+    /// Maximum dwell time inside `[RELEASE_THRESHOLD, PRESS_THRESHOLD]` before force-release.
+    pub const MID_STUCK_GUARD: Duration = Duration::from_millis(150);
+
+    /// Creates a released trigger latch.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pressed: false,
+            mid_band_since: None,
+        }
+    }
+
+    /// Updates latch state from an analog reading in `0.0..=1.0` and returns whether pressed.
+    pub fn update(&mut self, value: f32, now: Instant) -> bool {
+        let v = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.pressed {
+            self.mid_band_since = None;
+            if v >= Self::PRESS_THRESHOLD {
+                self.pressed = true;
+            }
+        } else if v < Self::RELEASE_THRESHOLD {
+            self.pressed = false;
+            self.mid_band_since = None;
+        } else if v <= Self::PRESS_THRESHOLD {
+            let since = *self.mid_band_since.get_or_insert(now);
+            if now.saturating_duration_since(since) > Self::MID_STUCK_GUARD {
+                self.pressed = false;
+                self.mid_band_since = None;
+            }
+        } else {
+            self.mid_band_since = None;
+        }
+        self.pressed
+    }
+
+    /// Returns whether the trigger is currently latched pressed.
+    #[must_use]
+    pub const fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
+    /// Resets the latch to its released state.
+    pub fn reset(&mut self) {
+        self.pressed = false;
+        self.mid_band_since = None;
+    }
+}
+
+/// Discrete high-level action emitted by a gamepad frame transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadAction {
+    /// Virtual cursor left-button press at logical pixel coordinates.
+    CursorLeftDown([i32; 2]),
+    /// Virtual cursor left-button release.
+    CursorLeftUp,
+    /// Virtual cursor right-button press at logical pixel coordinates.
+    CursorRightDown([i32; 2]),
+    /// Virtual cursor right-button release.
+    CursorRightUp,
+    /// Toggle dialogue backlog (`LB` or `Back`, deduplicated over 100 ms).
+    ToggleBacklog,
+    /// Discrete cancel press (`B`, deduplicated over 100 ms).
+    Cancel,
+    /// Toggle clean-view mode (`Y`).
+    ToggleCleanView,
+    /// Toggle quick-settings overlay (`Start`).
+    ToggleQuickSettings,
+}
+
+/// Per-frame output produced by [`GamepadRouter::update`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadFrameDelta {
+    /// Held WOLF logical key bits (`wolf_game::key::*`): D-Pad, `A` confirm when virtual
+    /// cursor is hidden, and `B` cancel.
+    pub wolf_keys: u32,
+    /// True while `RT` is latched pressed (caller injects `WOLF_KEY_CTRL_SKIP`).
+    pub raw_skip_held: bool,
+    /// Rising edge of virtual cursor left-click (`RB`, or `A` while cursor is visible).
+    pub cursor_left_down: bool,
+    /// Falling edge of virtual cursor left-click.
+    pub cursor_left_up: bool,
+    /// Rising edge of virtual cursor right-click (`LT` while cursor is visible).
+    pub cursor_right_down: bool,
+    /// Falling edge of virtual cursor right-click.
+    pub cursor_right_up: bool,
+    /// Rising edge of `LB` or `Back` after 100 ms deduplication.
+    pub toggle_backlog: bool,
+    /// Rising edge of `B` after 100 ms deduplication.
+    pub cancel_pressed: bool,
+    /// Rising edge of `Y` (clean-view toggle).
+    pub toggle_clean_view: bool,
+    /// Rising edge of `Start` (quick-settings toggle).
+    pub toggle_quick_settings: bool,
+    /// True when any controller input was active during this tick.
+    pub any_activity: bool,
+}
+
+impl GamepadFrameDelta {
+    /// Expands discrete edge flags into an ordered list of [`GamepadAction`] values.
+    #[must_use]
+    pub fn actions(&self, cursor_pos: [i32; 2]) -> Vec<GamepadAction> {
+        let mut out = Vec::new();
+        if self.cursor_left_down {
+            out.push(GamepadAction::CursorLeftDown(cursor_pos));
+        }
+        if self.cursor_left_up {
+            out.push(GamepadAction::CursorLeftUp);
+        }
+        if self.cursor_right_down {
+            out.push(GamepadAction::CursorRightDown(cursor_pos));
+        }
+        if self.cursor_right_up {
+            out.push(GamepadAction::CursorRightUp);
+        }
+        if self.toggle_backlog {
+            out.push(GamepadAction::ToggleBacklog);
+        }
+        if self.cancel_pressed {
+            out.push(GamepadAction::Cancel);
+        }
+        if self.toggle_clean_view {
+            out.push(GamepadAction::ToggleCleanView);
+        }
+        if self.toggle_quick_settings {
+            out.push(GamepadAction::ToggleQuickSettings);
+        }
+        out
+    }
+}
+
+/// Stateful gamepad router combining virtual cursor physics, trigger latches,
+/// button edge deduplication, and screensaver activity tracking.
+#[derive(Clone, Copy, Debug)]
+pub struct GamepadRouter {
+    cursor: VirtualCursorState,
+    lt_latch: TriggerLatch,
+    rt_latch: TriggerLatch,
+    prev_a: bool,
+    prev_b: bool,
+    prev_y: bool,
+    prev_lb: bool,
+    prev_rb: bool,
+    prev_back: bool,
+    prev_start: bool,
+    a_cursor_held: bool,
+    rb_cursor_held: bool,
+    lt_cursor_held: bool,
+    last_b_press: Option<Instant>,
+    last_backlog_press: Option<Instant>,
+    last_activity: Option<Instant>,
+}
+
+impl Default for GamepadRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GamepadRouter {
+    /// Creates an idle gamepad router.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cursor: VirtualCursorState::new(),
+            lt_latch: TriggerLatch::new(),
+            rt_latch: TriggerLatch::new(),
+            prev_a: false,
+            prev_b: false,
+            prev_y: false,
+            prev_lb: false,
+            prev_rb: false,
+            prev_back: false,
+            prev_start: false,
+            a_cursor_held: false,
+            rb_cursor_held: false,
+            lt_cursor_held: false,
+            last_b_press: None,
+            last_backlog_press: None,
+            last_activity: None,
+        }
+    }
+
+    /// Processes one normalized controller snapshot over elapsed `dt_secs` at timestamp `now`.
+    pub fn update(
+        &mut self,
+        snap: &GamepadSnapshot,
+        dt_secs: f32,
+        now: Instant,
+    ) -> GamepadFrameDelta {
+        if !snap.connected {
+            let mut delta = GamepadFrameDelta::default();
+            if self.a_cursor_held || self.rb_cursor_held {
+                delta.cursor_left_up = true;
+            }
+            if self.lt_cursor_held {
+                delta.cursor_right_up = true;
+            }
+            self.a_cursor_held = false;
+            self.rb_cursor_held = false;
+            self.lt_cursor_held = false;
+            self.prev_a = false;
+            self.prev_b = false;
+            self.prev_y = false;
+            self.prev_lb = false;
+            self.prev_rb = false;
+            self.prev_back = false;
+            self.prev_start = false;
+            self.lt_latch.reset();
+            self.rt_latch.reset();
+            self.cursor.set_stick([0.0, 0.0]);
+            self.cursor.set_pressed(false);
+            self.cursor.tick(dt_secs);
+            return delta;
+        }
+
+        // Advance right-stick virtual cursor before evaluating cursor-visible click bindings.
+        self.cursor.set_stick(snap.right_stick);
+        let stick_active =
+            compute_velocity(snap.right_stick, self.cursor.sensitivity()) != [0.0, 0.0];
+        self.cursor.tick(dt_secs);
+
+        let lt_prev = self.lt_latch.is_pressed();
+        let lt_now = self.lt_latch.update(snap.lt, now);
+        let rt_now = self.rt_latch.update(snap.rt, now);
+
+        let a_down = snap.a && !self.prev_a;
+        let a_up = !snap.a && self.prev_a;
+        let b_down = snap.b && !self.prev_b;
+        let y_down = snap.y && !self.prev_y;
+        let lb_down = snap.lb && !self.prev_lb;
+        let rb_down = snap.rb && !self.prev_rb;
+        let rb_up = !snap.rb && self.prev_rb;
+        let back_down = snap.back && !self.prev_back;
+        let start_down = snap.start && !self.prev_start;
+        let lt_down = lt_now && !lt_prev;
+        let lt_up = !lt_now && lt_prev;
+
+        let was_left_held = self.a_cursor_held || self.rb_cursor_held;
+        let cursor_visible = self.cursor.is_visible();
+
+        let mut cursor_left_down = false;
+        let mut cursor_left_up = false;
+        let mut cursor_right_down = false;
+        let mut cursor_right_up = false;
+
+        if cursor_visible {
+            if a_down {
+                self.a_cursor_held = true;
+            }
+            if rb_down {
+                self.rb_cursor_held = true;
+            }
+            if lt_down {
+                self.lt_cursor_held = true;
+                cursor_right_down = true;
+            }
+        }
+
+        if a_up {
+            self.a_cursor_held = false;
+        }
+        if rb_up {
+            self.rb_cursor_held = false;
+        }
+        if lt_up && self.lt_cursor_held {
+            self.lt_cursor_held = false;
+            cursor_right_up = true;
+        }
+
+        let now_left_held = self.a_cursor_held || self.rb_cursor_held;
+        if now_left_held && !was_left_held {
+            cursor_left_down = true;
+        } else if !now_left_held && was_left_held {
+            cursor_left_up = true;
+        }
+
+        self.cursor
+            .set_pressed(now_left_held || self.lt_cursor_held);
+
+        let mut wolf_keys = 0u32;
+        if snap.dpad_up {
+            wolf_keys |= key::UP;
+        }
+        if snap.dpad_down {
+            wolf_keys |= key::DOWN;
+        }
+        if snap.dpad_left {
+            wolf_keys |= key::LEFT;
+        }
+        if snap.dpad_right {
+            wolf_keys |= key::RIGHT;
+        }
+        if snap.a && !self.a_cursor_held && !cursor_visible {
+            wolf_keys |= key::OK;
+        }
+        if snap.b {
+            wolf_keys |= key::CANCEL;
+        }
+
+        let toggle_backlog = if lb_down || back_down {
+            if allow_after_dedup(self.last_backlog_press, now) {
+                self.last_backlog_press = Some(now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let cancel_pressed = if b_down {
+            if allow_after_dedup(self.last_b_press, now) {
+                self.last_b_press = Some(now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let toggle_clean_view = y_down;
+        let toggle_quick_settings = start_down;
+
+        let any_activity = stick_active
+            || lt_now
+            || rt_now
+            || snap.dpad_up
+            || snap.dpad_down
+            || snap.dpad_left
+            || snap.dpad_right
+            || snap.a
+            || snap.b
+            || snap.x
+            || snap.y
+            || snap.lb
+            || snap.rb
+            || snap.back
+            || snap.start
+            || cursor_left_down
+            || cursor_left_up
+            || cursor_right_down
+            || cursor_right_up;
+
+        if any_activity {
+            self.last_activity = Some(now);
+        }
+
+        self.prev_a = snap.a;
+        self.prev_b = snap.b;
+        self.prev_y = snap.y;
+        self.prev_lb = snap.lb;
+        self.prev_rb = snap.rb;
+        self.prev_back = snap.back;
+        self.prev_start = snap.start;
+
+        GamepadFrameDelta {
+            wolf_keys,
+            raw_skip_held: rt_now,
+            cursor_left_down,
+            cursor_left_up,
+            cursor_right_down,
+            cursor_right_up,
+            toggle_backlog,
+            cancel_pressed,
+            toggle_clean_view,
+            toggle_quick_settings,
+            any_activity,
+        }
+    }
+
+    /// Borrows the virtual cursor state for rendering or coordinate queries.
+    #[must_use]
+    pub const fn cursor(&self) -> &VirtualCursorState {
+        &self.cursor
+    }
+
+    /// Mutably borrows the virtual cursor state (for sensitivity updates, mouse takeover, or touch).
+    pub fn cursor_mut(&mut self) -> &mut VirtualCursorState {
+        &mut self.cursor
+    }
+
+    /// Returns `true` when recent gamepad activity (within [`IDLE_SCREENSAVER_SECS`]) or
+    /// an active `RT` skip hold should inhibit the OS screensaver.
+    #[must_use]
+    pub fn keep_screen_awake(&self, now: Instant) -> bool {
+        if self.rt_latch.is_pressed() {
+            return true;
+        }
+        let Some(last) = self.last_activity else {
+            return false;
+        };
+        now.saturating_duration_since(last) < Duration::from_secs_f32(IDLE_SCREENSAVER_SECS)
+    }
+
+    /// Clears all held buttons, latches, virtual cursor press state, and wake inhibition
+    /// on window focus loss or background suspension.
+    pub fn clear_on_focus_loss(&mut self) {
+        self.cursor.on_touch_event();
+        self.lt_latch.reset();
+        self.rt_latch.reset();
+        self.prev_a = false;
+        self.prev_b = false;
+        self.prev_y = false;
+        self.prev_lb = false;
+        self.prev_rb = false;
+        self.prev_back = false;
+        self.prev_start = false;
+        self.a_cursor_held = false;
+        self.rb_cursor_held = false;
+        self.lt_cursor_held = false;
+        self.last_activity = None;
+    }
+}
+
+fn allow_after_dedup(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= BUTTON_DEDUP_WINDOW,
+    }
+}
+
+/// Normalizes signed 16-bit XInput right-stick coordinates into `[-1.0..=1.0]` with `+Y` down.
+#[must_use]
+pub fn normalize_xinput_right_stick(rx: i16, ry: i16) -> [f32; 2] {
+    let x = (f32::from(rx) / 32_767.0).clamp(-1.0, 1.0);
+    // XInput reports +Y as stick up; negate so +Y moves downward in screen coordinates.
+    let y = (-f32::from(ry) / 32_767.0).clamp(-1.0, 1.0);
+    [x, y]
+}
+
+/// Normalizes an unsigned 8-bit XInput trigger reading into `0.0..=1.0`.
+#[must_use]
+pub fn normalize_xinput_trigger(raw: u8) -> f32 {
+    (f32::from(raw) / 255.0).clamp(0.0, 1.0)
+}
+
+#[cfg(target_os = "windows")]
+mod native_xinput {
+    use std::ffi::c_void;
+    use std::mem;
+
+    use super::{normalize_xinput_right_stick, normalize_xinput_trigger, GamepadSnapshot};
+
+    const ERROR_SUCCESS: u32 = 0;
+    const XUSER_MAX_COUNT: u32 = 4;
+
+    const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
+    const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
+    const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004;
+    const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008;
+    const XINPUT_GAMEPAD_START: u16 = 0x0010;
+    const XINPUT_GAMEPAD_BACK: u16 = 0x0020;
+    const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100;
+    const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200;
+    const XINPUT_GAMEPAD_A: u16 = 0x1000;
+    const XINPUT_GAMEPAD_B: u16 = 0x2000;
+    const XINPUT_GAMEPAD_X: u16 = 0x4000;
+    const XINPUT_GAMEPAD_Y: u16 = 0x8000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputGamepad {
+        w_buttons: u16,
+        b_left_trigger: u8,
+        b_right_trigger: u8,
+        s_thumb_lx: i16,
+        s_thumb_ly: i16,
+        s_thumb_rx: i16,
+        s_thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XInputState {
+        dw_packet_number: u32,
+        gamepad: XInputGamepad,
+    }
+
+    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    /// Dynamically loaded Windows XInput poller (`xinput1_4.dll` with `xinput9_1_0.dll` fallback).
+    pub struct NativeGamepadPoller {
+        module: *mut c_void,
+        get_state: Option<XInputGetStateFn>,
+    }
+
+    impl Default for NativeGamepadPoller {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl std::fmt::Debug for NativeGamepadPoller {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NativeGamepadPoller")
+                .field("available", &self.get_state.is_some())
+                .finish()
+        }
+    }
+
+    impl NativeGamepadPoller {
+        /// Attempts to load `xinput1_4.dll`, falling back to `xinput9_1_0.dll`.
+        #[must_use]
+        #[allow(unsafe_code)]
+        pub fn new() -> Self {
+            const CANDIDATES: [&std::ffi::CStr; 2] = [c"xinput1_4.dll", c"xinput9_1_0.dll"];
+            for dll in CANDIDATES {
+                // SAFETY: `dll` is a static NUL-terminated ASCII DLL name.
+                let module = unsafe { LoadLibraryA(dll.as_ptr().cast::<u8>()) };
+                if module.is_null() {
+                    continue;
+                }
+                // SAFETY: `module` is a valid HMODULE returned by `LoadLibraryA` and the
+                // symbol name is a static NUL-terminated ASCII string.
+                let proc =
+                    unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
+                if !proc.is_null() {
+                    // SAFETY: `XInputGetState` has the exact Win32 ABI
+                    // `DWORD WINAPI XInputGetState(DWORD, XINPUT_STATE*)`.
+                    let get_state: XInputGetStateFn = unsafe { mem::transmute(proc) };
+                    return Self {
+                        module,
+                        get_state: Some(get_state),
+                    };
+                }
+                // SAFETY: `module` was returned non-null by `LoadLibraryA` and is not retained.
+                unsafe {
+                    FreeLibrary(module);
+                }
+            }
+            Self {
+                module: std::ptr::null_mut(),
+                get_state: None,
+            }
+        }
+
+        /// Returns `true` if an XInput DLL was loaded and `XInputGetState` was resolved.
+        #[must_use]
+        pub const fn is_available(&self) -> bool {
+            self.get_state.is_some()
+        }
+
+        /// Polls XInput slots `0..4` and returns the first connected controller snapshot.
+        #[must_use]
+        #[allow(unsafe_code)]
+        pub fn poll(&self) -> GamepadSnapshot {
+            let Some(get_state) = self.get_state else {
+                return GamepadSnapshot::default();
+            };
+            for user_index in 0..XUSER_MAX_COUNT {
+                let mut state = XInputState::default();
+                // SAFETY: `state` is a properly aligned, writable `XInputState` matching
+                // the Win32 `XINPUT_STATE` layout, and `self.module` stays loaded for `&self`.
+                let rc = unsafe { get_state(user_index, &mut state) };
+                if rc == ERROR_SUCCESS {
+                    let gp = state.gamepad;
+                    let btns = gp.w_buttons;
+                    return GamepadSnapshot {
+                        connected: true,
+                        dpad_up: (btns & XINPUT_GAMEPAD_DPAD_UP) != 0,
+                        dpad_down: (btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0,
+                        dpad_left: (btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0,
+                        dpad_right: (btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0,
+                        a: (btns & XINPUT_GAMEPAD_A) != 0,
+                        b: (btns & XINPUT_GAMEPAD_B) != 0,
+                        x: (btns & XINPUT_GAMEPAD_X) != 0,
+                        y: (btns & XINPUT_GAMEPAD_Y) != 0,
+                        lb: (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0,
+                        rb: (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0,
+                        back: (btns & XINPUT_GAMEPAD_BACK) != 0,
+                        start: (btns & XINPUT_GAMEPAD_START) != 0,
+                        lt: normalize_xinput_trigger(gp.b_left_trigger),
+                        rt: normalize_xinput_trigger(gp.b_right_trigger),
+                        right_stick: normalize_xinput_right_stick(gp.s_thumb_rx, gp.s_thumb_ry),
+                    };
+                }
+            }
+            GamepadSnapshot::default()
+        }
+    }
+
+    impl Drop for NativeGamepadPoller {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.module.is_null() {
+                // SAFETY: `self.module` was returned non-null by `LoadLibraryA` and is freed
+                // exactly once here while no `XInputGetState` call can observe it afterward.
+                unsafe {
+                    FreeLibrary(self.module);
+                }
+                self.module = std::ptr::null_mut();
+                self.get_state = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        #[test]
+        fn xinput_struct_sizes_match_win32_abi() {
+            assert_eq!(mem::size_of::<XInputGamepad>(), 12);
+            assert_eq!(mem::size_of::<XInputState>(), 16);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod native_xinput {
+    use super::GamepadSnapshot;
+
+    /// No-op native gamepad poller on non-Windows targets.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct NativeGamepadPoller;
+
+    impl NativeGamepadPoller {
+        /// Creates a no-op poller stub.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+
+        /// Always returns `false` on non-Windows targets.
+        #[must_use]
+        pub const fn is_available(&self) -> bool {
+            false
+        }
+
+        /// Always returns a disconnected [`GamepadSnapshot`].
+        #[must_use]
+        pub fn poll(&self) -> GamepadSnapshot {
+            GamepadSnapshot::default()
+        }
+    }
+}
+
+pub use native_xinput::NativeGamepadPoller;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn compute_velocity_respects_deadzone_quadratic_curve_and_sensitivity_clamping() {
+        // Inside and right on the inner deadzone yields zero velocity.
+        assert_eq!(compute_velocity([0.0, 0.0], 1.0), [0.0, 0.0]);
+        assert_eq!(compute_velocity([0.18, 0.0], 1.0), [0.0, 0.0]);
+        assert_eq!(compute_velocity([0.12, 0.12], 1.5), [0.0, 0.0]);
+
+        // Midpoint deflection: norm = 0.5 => norm^2 = 0.25 => speed = 85 + (620 - 85) * 0.25 = 218.75.
+        let mid_mag = INNER_DEADZONE + 0.5 * (OUTER_DEADZONE - INNER_DEADZONE);
+        let mid_vel = compute_velocity([mid_mag, 0.0], 1.0);
+        assert!(approx_eq(mid_vel[0], 218.75, 1e-3), "got {:?}", mid_vel);
+        assert!(approx_eq(mid_vel[1], 0.0, 1e-6));
+
+        // Full deflection (>= OUTER_DEADZONE) saturates at MAX_SPEED * sens.
+        let full_vel = compute_velocity([0.0, 1.0], 1.0);
+        assert!(approx_eq(full_vel[0], 0.0, 1e-6));
+        assert!(approx_eq(full_vel[1], MAX_SPEED, 1e-3));
+
+        // Sensitivity clamps to [SENS_MIN, SENS_MAX].
+        let slow = compute_velocity([1.0, 0.0], 0.1);
+        assert!(approx_eq(slow[0], MAX_SPEED * SENS_MIN, 1e-3));
+        let fast = compute_velocity([1.0, 0.0], 9.0);
+        assert!(approx_eq(fast[0], MAX_SPEED * SENS_MAX, 1e-3));
+
+        // Diagonal preserves unit direction and finite speed.
+        let diag = compute_velocity([0.8, -0.8], 1.0);
+        let diag_speed = (diag[0] * diag[0] + diag[1] * diag[1]).sqrt();
+        assert!(approx_eq(diag_speed, MAX_SPEED, 1e-3));
+        assert!(approx_eq(diag[0], -diag[1], 1e-3));
+
+        // Non-finite values degrade safely to zero / default sensitivity.
+        assert_eq!(compute_velocity([f32::NAN, 0.5], 1.0)[0], 0.0);
+        let nan_sens = compute_velocity([1.0, 0.0], f32::NAN);
+        assert!(approx_eq(nan_sens[0], MAX_SPEED, 1e-3));
+    }
+
+    #[test]
+    fn virtual_cursor_moves_clamps_fades_and_hides_on_idle() {
+        let mut cursor = VirtualCursorState::new();
+        assert!(!cursor.is_visible());
+        assert_eq!(cursor.alpha(), 0.0);
+        assert_eq!(cursor.position(), [512.0, 288.0]);
+
+        // Deflect stick right at full speed; cursor wakes and clamps at right edge.
+        cursor.set_stick([1.0, 0.0]);
+        assert!(cursor.is_visible());
+        assert_eq!(cursor.alpha(), 1.0);
+        cursor.tick(0.5);
+        assert!(approx_eq(cursor.position()[0], 512.0 + 310.0, 1e-2));
+        cursor.tick(2.0);
+        assert_eq!(cursor.position(), [LOGICAL_WIDTH, 288.0]);
+
+        // Release stick; before fade window (2.25 s) alpha remains 1.0.
+        cursor.set_stick([0.0, 0.0]);
+        assert!(cursor.tick(2.0));
+        assert!(cursor.is_visible());
+        assert_eq!(cursor.alpha(), 1.0);
+
+        // Halfway through the 0.25 s fade window (t = 2.375 s), alpha is ~0.5.
+        assert!(cursor.tick(0.375));
+        assert!(cursor.is_visible());
+        assert!(
+            approx_eq(cursor.alpha(), 0.5, 1e-3),
+            "expected ~0.5 alpha, got {}",
+            cursor.alpha()
+        );
+
+        // Holding pressed resets idle timer and restores full opacity.
+        cursor.set_pressed(true);
+        assert!(cursor.tick(5.0));
+        assert!(cursor.is_visible());
+        assert_eq!(cursor.alpha(), 1.0);
+        assert!(cursor.pressed());
+
+        // Releasing pressed lets the 2.5 s idle timer hide the cursor.
+        cursor.set_pressed(false);
+        assert!(!cursor.tick(IDLE_HIDE_SEC));
+        assert!(!cursor.is_visible());
+        assert_eq!(cursor.alpha(), 0.0);
+    }
+
+    #[test]
+    fn virtual_cursor_hides_on_mouse_takeover_and_touch() {
+        let mut cursor = VirtualCursorState::new();
+        cursor.set_stick([0.9, 0.0]);
+        cursor.tick(0.1);
+        assert!(cursor.is_visible());
+
+        // Sub-threshold mouse jitter does not hide the virtual cursor.
+        assert!(!cursor.on_mouse_motion([400.0, 300.0], 2.5));
+        assert!(cursor.is_visible());
+        assert!(!cursor.on_mouse_motion([403.0, 300.0], 3.0));
+        assert!(cursor.is_visible());
+
+        // Crossing cumulative MOUSE_TAKEOVER_PX (6.0 px) hides immediately.
+        assert!(cursor.on_mouse_motion([404.0, 300.0], 0.5));
+        assert!(!cursor.is_visible());
+
+        // Touch hides immediately and zeros the stick.
+        cursor.set_stick([0.9, 0.0]);
+        assert!(cursor.is_visible());
+        cursor.on_touch_event();
+        assert!(!cursor.is_visible());
+        assert!(!cursor.tick(0.1));
+    }
+
+    #[test]
+    fn trigger_latch_applies_hysteresis_and_150ms_mid_band_unstick() {
+        let mut latch = TriggerLatch::new();
+        let t0 = Instant::now();
+
+        // Values below 0.55 do not latch.
+        assert!(!latch.update(0.54, t0));
+        assert!(!latch.is_pressed());
+
+        // Value >= 0.55 latches pressed.
+        assert!(latch.update(0.55, t0 + Duration::from_millis(10)));
+        assert!(latch.is_pressed());
+
+        // Staying inside 0.45..=0.55 remains pressed up to 150 ms.
+        let t_enter_mid = t0 + Duration::from_millis(20);
+        assert!(latch.update(0.50, t_enter_mid));
+        assert!(latch.update(0.45, t_enter_mid + Duration::from_millis(100)));
+        assert!(latch.update(0.55, t_enter_mid + Duration::from_millis(150)));
+
+        // Staying in deadband for > 150 ms force-releases.
+        assert!(!latch.update(0.50, t_enter_mid + Duration::from_millis(151)));
+        assert!(!latch.is_pressed());
+
+        // Re-press, enter mid-band briefly, return above 0.55 to clear timer, then drop below 0.45.
+        let t1 = t_enter_mid + Duration::from_millis(200);
+        assert!(latch.update(0.80, t1));
+        assert!(latch.update(0.50, t1 + Duration::from_millis(10)));
+        assert!(latch.update(0.75, t1 + Duration::from_millis(120)));
+        // Entering mid-band again starts a fresh 150 ms window.
+        assert!(latch.update(0.50, t1 + Duration::from_millis(130)));
+        assert!(latch.update(0.50, t1 + Duration::from_millis(270)));
+        // Dropping below 0.45 releases immediately.
+        assert!(!latch.update(0.44, t1 + Duration::from_millis(275)));
+    }
+
+    #[test]
+    fn router_deduplicates_b_and_backlog_within_100ms() {
+        let mut router = GamepadRouter::new();
+        let t0 = Instant::now();
+
+        let idle = GamepadSnapshot {
+            connected: true,
+            ..GamepadSnapshot::default()
+        };
+        let b_press = GamepadSnapshot {
+            connected: true,
+            b: true,
+            ..GamepadSnapshot::default()
+        };
+
+        // First B press fires cancel_pressed and sets key::CANCEL.
+        let d1 = router.update(&b_press, 1.0 / 60.0, t0);
+        assert!(d1.cancel_pressed);
+        assert_eq!(d1.wolf_keys, key::CANCEL);
+
+        // Release and re-press B 50 ms later: deduplicated (cancel_pressed == false).
+        router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(25));
+        let d2 = router.update(&b_press, 1.0 / 60.0, t0 + Duration::from_millis(50));
+        assert!(!d2.cancel_pressed);
+        assert_eq!(d2.wolf_keys, key::CANCEL);
+
+        // Release and re-press B after >= 100 ms: allowed again.
+        router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(75));
+        let d3 = router.update(&b_press, 1.0 / 60.0, t0 + Duration::from_millis(100));
+        assert!(d3.cancel_pressed);
+
+        // LB followed by Back within 100 ms deduplicates toggle_backlog.
+        let lb_press = GamepadSnapshot {
+            connected: true,
+            lb: true,
+            ..GamepadSnapshot::default()
+        };
+        let back_press = GamepadSnapshot {
+            connected: true,
+            back: true,
+            ..GamepadSnapshot::default()
+        };
+        let b1 = router.update(&lb_press, 1.0 / 60.0, t0 + Duration::from_millis(200));
+        assert!(b1.toggle_backlog);
+        router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(220));
+        let b2 = router.update(&back_press, 1.0 / 60.0, t0 + Duration::from_millis(260));
+        assert!(!b2.toggle_backlog);
+        router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(280));
+        let b3 = router.update(&back_press, 1.0 / 60.0, t0 + Duration::from_millis(310));
+        assert!(b3.toggle_backlog);
+    }
+
+    #[test]
+    fn router_routes_a_rb_lt_for_cursor_visible_vs_hidden_and_tracks_60s_screensaver() {
+        let mut router = GamepadRouter::new();
+        let t0 = Instant::now();
+        assert!(!router.keep_screen_awake(t0));
+
+        // Cursor hidden: A maps to wolf_game::key::OK, RB/LT do not emit cursor clicks.
+        let hidden_press = GamepadSnapshot {
+            connected: true,
+            a: true,
+            rb: true,
+            lt: 0.9,
+            rt: 0.9,
+            dpad_up: true,
+            y: true,
+            ..GamepadSnapshot::default()
+        };
+        let d0 = router.update(&hidden_press, 1.0 / 60.0, t0);
+        assert_eq!(d0.wolf_keys, key::UP | key::OK);
+        assert!(d0.raw_skip_held);
+        assert!(!d0.cursor_left_down);
+        assert!(!d0.cursor_right_down);
+        assert!(d0.toggle_clean_view);
+        assert!(d0.any_activity);
+        assert!(router.keep_screen_awake(t0));
+
+        // Release everything.
+        let idle = GamepadSnapshot {
+            connected: true,
+            ..GamepadSnapshot::default()
+        };
+        router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(20));
+
+        // Wake virtual cursor via right stick.
+        let wake = GamepadSnapshot {
+            connected: true,
+            right_stick: [0.8, 0.0],
+            ..GamepadSnapshot::default()
+        };
+        router.update(&wake, 0.1, t0 + Duration::from_millis(40));
+        assert!(router.cursor().is_visible());
+
+        // With cursor visible: A performs cursor left-click instead of key::OK.
+        let vis_a = GamepadSnapshot {
+            connected: true,
+            a: true,
+            ..GamepadSnapshot::default()
+        };
+        let da = router.update(&vis_a, 1.0 / 60.0, t0 + Duration::from_millis(60));
+        assert_eq!(da.wolf_keys, 0);
+        assert!(da.cursor_left_down);
+        assert!(!da.cursor_left_up);
+        assert!(router.cursor().pressed());
+
+        let da_up = router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(80));
+        assert!(!da_up.cursor_left_down);
+        assert!(da_up.cursor_left_up);
+        assert!(!router.cursor().pressed());
+
+        // With cursor visible: RB performs cursor left-click and LT performs cursor right-click.
+        let vis_rb_lt = GamepadSnapshot {
+            connected: true,
+            rb: true,
+            lt: 0.85,
+            ..GamepadSnapshot::default()
+        };
+        let drb = router.update(&vis_rb_lt, 1.0 / 60.0, t0 + Duration::from_millis(100));
+        assert!(drb.cursor_left_down);
+        assert!(drb.cursor_right_down);
+
+        let drb_up = router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(120));
+        assert!(drb_up.cursor_left_up);
+        assert!(drb_up.cursor_right_up);
+
+        // Screensaver inhibition stays true for < 60 s after last activity, then expires.
+        let last_act = t0 + Duration::from_millis(120);
+        assert!(router.keep_screen_awake(last_act + Duration::from_secs(59)));
+        assert!(!router.keep_screen_awake(last_act + Duration::from_secs(60)));
+
+        // Focus loss clears awake flag and hides cursor.
+        router.update(&wake, 0.1, last_act + Duration::from_secs(61));
+        assert!(router.cursor().is_visible());
+        assert!(router.keep_screen_awake(last_act + Duration::from_secs(61)));
+        router.clear_on_focus_loss();
+        assert!(!router.cursor().is_visible());
+        assert!(!router.keep_screen_awake(last_act + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn xinput_axis_and_trigger_normalization_inverts_y_to_screen_down() {
+        assert_eq!(normalize_xinput_right_stick(0, 0), [0.0, 0.0]);
+        // XInput +Y is stick up -> screen space -1.0; -32768 is stick down -> +1.0.
+        assert_eq!(normalize_xinput_right_stick(32_767, 32_767), [1.0, -1.0]);
+        assert_eq!(normalize_xinput_right_stick(-32_768, -32_768), [-1.0, 1.0]);
+        assert_eq!(normalize_xinput_trigger(0), 0.0);
+        assert_eq!(normalize_xinput_trigger(255), 1.0);
+    }
+
+    #[test]
+    fn native_poller_initializes_polls_and_drops_cleanly() {
+        let poller = NativeGamepadPoller::new();
+        let snap = poller.poll();
+        assert!((0.0..=1.0).contains(&snap.lt));
+        assert!((0.0..=1.0).contains(&snap.rt));
+        assert!((-1.0..=1.0).contains(&snap.right_stick[0]));
+        assert!((-1.0..=1.0).contains(&snap.right_stick[1]));
+        drop(poller);
+    }
+}

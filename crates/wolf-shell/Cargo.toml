@@ -26,3 +26,6 @@ memmap2 = "0.9.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 flate2 = "1.1.10"
 crc32fast = "1.5.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-game-activity"] }

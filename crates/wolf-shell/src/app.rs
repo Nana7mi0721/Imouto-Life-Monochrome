@@ -19,13 +19,17 @@ use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
 use crate::cli::{FpsTier, LaunchOptions};
 use crate::config::WindowRect;
+use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
-    TouchGesture, WheelAction,
+    TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
-use crate::ui_state::{ModalDecision, QuickSettingsClick, RETURN_TITLE_RECT};
+use crate::ui_state::{
+    ModalDecision, ModalKind, QuickSettingsClick, RETURN_TITLE_RECT, SAVE_EXPORT_RECT,
+    SAVE_IMPORT_RECT,
+};
 
 /// Base window title matching the retail game.
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
@@ -88,6 +92,10 @@ struct DesktopApp {
     touch_ripple: Option<TouchRipple>,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
+    gamepad_poller: NativeGamepadPoller,
+    gamepad_router: GamepadRouter,
+    gamepad_wolf_keys_held: u32,
+    gamepad_left_held: bool,
     fps_frames: u32,
     fps_since: Instant,
     current_fps: u32,
@@ -108,6 +116,10 @@ impl DesktopApp {
             touch_ripple: None,
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
+            gamepad_poller: NativeGamepadPoller::new(),
+            gamepad_router: GamepadRouter::new(),
+            gamepad_wolf_keys_held: 0,
+            gamepad_left_held: false,
             fps_frames: 0,
             fps_since: now,
             current_fps: 0,
@@ -126,7 +138,10 @@ impl DesktopApp {
     }
 
     fn any_confirm_or_left_held(&self) -> bool {
-        self.left_mouse_held || !self.held_confirm_keys.is_empty()
+        self.left_mouse_held
+            || self.gamepad_left_held
+            || !self.held_confirm_keys.is_empty()
+            || (self.gamepad_wolf_keys_held & wolf_game::key::OK) != 0
     }
 
     fn render_stride(&self) -> u64 {
@@ -249,7 +264,21 @@ impl DesktopApp {
 
         // Route navigation keys to the active blocking overlay (modal > quick settings > backlog).
         if self.session.overlay.modal.is_some() {
+            let is_target_select = matches!(
+                self.session.overlay.modal.as_ref().map(|m| &m.kind),
+                Some(ModalKind::SelectSavImportTarget { .. })
+            );
             match code {
+                KeyCode::ArrowUp if is_target_select => {
+                    if let Some(modal) = self.session.overlay.modal.as_mut() {
+                        modal.cycle_import_target(-1);
+                    }
+                }
+                KeyCode::ArrowDown if is_target_select => {
+                    if let Some(modal) = self.session.overlay.modal.as_mut() {
+                        modal.cycle_import_target(1);
+                    }
+                }
                 KeyCode::ArrowLeft | KeyCode::ArrowUp => {
                     if let Some(modal) = self.session.overlay.modal.as_mut() {
                         modal.move_selection(-1);
@@ -345,6 +374,159 @@ impl DesktopApp {
             });
         }
         self.session.save_config_best_effort();
+    }
+
+    fn update_pointer_hover(&mut self, lx: f32, ly: f32) -> bool {
+        if let Some(modal) = self.session.overlay.modal.as_mut() {
+            modal.on_mouse_move(lx, ly);
+            let rt_changed = self.session.set_return_title_hovered(false);
+            let st_changed = self.session.set_save_transfer_hover(false, false);
+            return rt_changed || st_changed;
+        }
+        if self.session.overlay.quick_settings.open {
+            self.session.overlay.quick_settings.on_mouse_move(lx, ly);
+            let rt_changed = self.session.set_return_title_hovered(false);
+            let st_changed = self.session.set_save_transfer_hover(false, false);
+            return rt_changed || st_changed;
+        }
+        let rt_changed = self
+            .session
+            .set_return_title_hovered(RETURN_TITLE_RECT.contains(lx, ly));
+        let st_changed = self.session.set_save_transfer_hover(
+            SAVE_EXPORT_RECT.contains(lx, ly),
+            SAVE_IMPORT_RECT.contains(lx, ly),
+        );
+        rt_changed || st_changed
+    }
+
+    fn handle_shell_left_click(&mut self, event_loop: &ActiveEventLoop, logical: [i32; 2]) -> bool {
+        let (lx, ly) = (logical[0] as f32, logical[1] as f32);
+        if self.handle_overlay_left_click(event_loop, lx, ly) {
+            return true;
+        }
+        if self.session.return_title_button_visible() && RETURN_TITLE_RECT.contains(lx, ly) {
+            self.session.open_return_to_title_modal();
+            return true;
+        }
+        if self.session.save_transfer_buttons_visible() {
+            if SAVE_EXPORT_RECT.contains(lx, ly) {
+                self.session.trigger_save_export();
+                return true;
+            }
+            if SAVE_IMPORT_RECT.contains(lx, ly) {
+                self.session.trigger_save_import();
+                return true;
+            }
+        }
+        self.session.try_intercept_save_click(logical)
+    }
+
+    fn poll_gamepad_tick(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+        let snap = self.gamepad_poller.poll();
+        let delta = self.gamepad_router.update(&snap, 1.0 / 60.0, now);
+
+        self.session.set_gamepad_skip_held(delta.raw_skip_held);
+
+        if delta.toggle_quick_settings {
+            self.session.toggle_quick_settings();
+        }
+        if delta.toggle_backlog {
+            self.session.toggle_backlog();
+        }
+        if delta.toggle_clean_view {
+            self.session.toggle_clean_view();
+        }
+        if delta.cancel_pressed {
+            self.session.handle_escape();
+        }
+
+        let cursor_visible = self.gamepad_router.cursor().is_visible();
+        let cursor_pos = self.gamepad_router.cursor().position();
+        let cursor_px = self.gamepad_router.cursor().logical_pixel_position();
+        if cursor_visible {
+            self.session.input.set_mouse_pos(cursor_px);
+            let _ = self.update_pointer_hover(cursor_pos[0], cursor_pos[1]);
+            self.session.set_gamepad_cursor_overlay(Some((
+                cursor_pos,
+                self.gamepad_router.cursor().alpha(),
+                self.gamepad_router.cursor().pressed(),
+            )));
+        } else {
+            self.session.set_gamepad_cursor_overlay(None);
+        }
+
+        if delta.cursor_left_down {
+            self.gamepad_left_held = true;
+            if !self.handle_shell_left_click(event_loop, cursor_px) {
+                self.session.input.latch_mouse_click(MOUSE_LEFT, cursor_px);
+            }
+        }
+        if delta.cursor_left_up {
+            self.gamepad_left_held = false;
+            self.session.input.release_mouse_button(MOUSE_LEFT);
+            self.session
+                .update_release_guard(self.any_confirm_or_left_held());
+        }
+        if delta.cursor_right_down && !self.handle_overlay_right_click(event_loop) {
+            self.session.input.latch_mouse_click(MOUSE_RIGHT, cursor_px);
+        }
+        if delta.cursor_right_up {
+            self.session.input.release_mouse_button(MOUSE_RIGHT);
+        }
+
+        // Edge-sync D-Pad and `A` (when virtual cursor is hidden) into overlays or WOLF input.
+        const KEY_MAP: [(u32, KeyCode); 5] = [
+            (wolf_game::key::UP, KeyCode::ArrowUp),
+            (wolf_game::key::DOWN, KeyCode::ArrowDown),
+            (wolf_game::key::LEFT, KeyCode::ArrowLeft),
+            (wolf_game::key::RIGHT, KeyCode::ArrowRight),
+            (wolf_game::key::OK, KeyCode::Enter),
+        ];
+        let prev_bits = self.gamepad_wolf_keys_held;
+        let curr_bits = delta.wolf_keys;
+        let pressed_bits = curr_bits & !prev_bits;
+        let released_bits = prev_bits & !curr_bits;
+        self.gamepad_wolf_keys_held = curr_bits;
+
+        for &(bit, code) in &KEY_MAP {
+            if (released_bits & bit) != 0 {
+                self.session.input.release_key(code);
+            }
+        }
+        if (released_bits & wolf_game::key::OK) != 0 {
+            self.session
+                .update_release_guard(self.any_confirm_or_left_held());
+        }
+
+        if pressed_bits != 0 {
+            if self.session.overlay.any_blocking_overlay() {
+                for &(bit, code) in &KEY_MAP {
+                    if (pressed_bits & bit) != 0 {
+                        self.handle_key_press(event_loop, code, false);
+                    }
+                }
+            } else {
+                for &(bit, code) in &KEY_MAP {
+                    if (pressed_bits & bit) == 0 {
+                        continue;
+                    }
+                    if bit == wolf_game::key::OK && self.session.try_intercept_save_confirm() {
+                        continue;
+                    }
+                    self.session.input.latch_key_press(code);
+                }
+            }
+        }
+
+        delta.any_activity || cursor_visible
+    }
+
+    fn clear_gamepad_state(&mut self) {
+        self.gamepad_wolf_keys_held = 0;
+        self.gamepad_left_held = false;
+        self.gamepad_router.clear_on_focus_loss();
+        self.session.set_gamepad_cursor_overlay(None);
+        self.session.set_gamepad_skip_held(false);
     }
 
     fn handle_overlay_left_click(&mut self, event_loop: &ActiveEventLoop, x: f32, y: f32) -> bool {
@@ -490,8 +672,10 @@ impl ApplicationHandler for DesktopApp {
         self.record_current_window_rect();
         self.held_confirm_keys.clear();
         self.left_mouse_held = false;
+        self.clear_gamepad_state();
         self.session.update_release_guard(false);
         self.session.set_return_title_hovered(false);
+        self.session.set_save_transfer_hover(false, false);
         self.session.on_focus_lost(true);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.detach_surface();
@@ -518,8 +702,10 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::Focused(false) => {
                 self.held_confirm_keys.clear();
                 self.left_mouse_held = false;
+                self.clear_gamepad_state();
                 self.session.update_release_guard(false);
                 self.session.set_return_title_hovered(false);
+                self.session.set_save_transfer_hover(false, false);
                 self.session.on_focus_lost(false);
             }
             WindowEvent::Focused(true) => {
@@ -550,27 +736,35 @@ impl ApplicationHandler for DesktopApp {
                     return;
                 };
                 let logical = renderer.window_to_game(position.x, position.y);
-                self.last_cursor = logical;
-                self.session.input.set_mouse_pos(logical);
-                let (lx, ly) = (logical[0] as f32, logical[1] as f32);
-                if let Some(modal) = self.session.overlay.modal.as_mut() {
-                    modal.on_mouse_move(lx, ly);
-                    self.session.set_return_title_hovered(false);
-                } else if self.session.overlay.quick_settings.open {
-                    self.session.overlay.quick_settings.on_mouse_move(lx, ly);
-                    self.session.set_return_title_hovered(false);
+                let delta_px = if self.last_cursor[0] >= 0 && self.last_cursor[1] >= 0 {
+                    let dx = (logical[0] - self.last_cursor[0]) as f32;
+                    let dy = (logical[1] - self.last_cursor[1]) as f32;
+                    (dx * dx + dy * dy).sqrt()
                 } else {
-                    let hovered = RETURN_TITLE_RECT.contains(lx, ly);
-                    if self.session.set_return_title_hovered(hovered) {
-                        self.had_input_since_step = true;
-                    }
+                    0.0
+                };
+                self.last_cursor = logical;
+                let (lx, ly) = (logical[0] as f32, logical[1] as f32);
+                if self
+                    .gamepad_router
+                    .cursor_mut()
+                    .on_mouse_motion([lx, ly], delta_px)
+                {
+                    self.session.set_gamepad_cursor_overlay(None);
+                    self.had_input_since_step = true;
+                }
+                self.session.input.set_mouse_pos(logical);
+                if self.update_pointer_hover(lx, ly) {
+                    self.had_input_since_step = true;
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.last_cursor = [-1, -1];
                 self.session.input.set_mouse_pos([-1, -1]);
                 self.session.overlay.quick_settings.clear_hover();
-                if self.session.set_return_title_hovered(false) {
+                let rt_changed = self.session.set_return_title_hovered(false);
+                let st_changed = self.session.set_save_transfer_hover(false, false);
+                if rt_changed || st_changed {
                     self.had_input_since_step = true;
                 }
             }
@@ -588,29 +782,12 @@ impl ApplicationHandler for DesktopApp {
                             return;
                         }
                         if button == MouseButton::Left
-                            && self.handle_overlay_left_click(
-                                event_loop,
-                                self.last_cursor[0] as f32,
-                                self.last_cursor[1] as f32,
-                            )
+                            && self.handle_shell_left_click(event_loop, self.last_cursor)
                         {
                             return;
                         }
                         if button == MouseButton::Right
                             && self.handle_overlay_right_click(event_loop)
-                        {
-                            return;
-                        }
-                        if button == MouseButton::Left
-                            && self.session.return_title_button_visible()
-                            && RETURN_TITLE_RECT
-                                .contains(self.last_cursor[0] as f32, self.last_cursor[1] as f32)
-                        {
-                            self.session.open_return_to_title_modal();
-                            return;
-                        }
-                        if button == MouseButton::Left
-                            && self.session.try_intercept_save_click(self.last_cursor)
                         {
                             return;
                         }
@@ -649,6 +826,8 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::Touch(touch) => {
                 self.had_input_since_step = true;
+                self.gamepad_router.cursor_mut().on_touch_event();
+                self.session.set_gamepad_cursor_overlay(None);
                 let Some(renderer) = self.renderer.as_ref() else {
                     return;
                 };
@@ -690,10 +869,19 @@ impl ApplicationHandler for DesktopApp {
                                     .update_release_guard(self.any_confirm_or_left_held());
                             }
                             TouchGesture::SingleTap(tap) => {
+                                let (tx, ty) = (tap[0] as f32, tap[1] as f32);
                                 if self.session.return_title_button_visible()
-                                    && RETURN_TITLE_RECT.contains(tap[0] as f32, tap[1] as f32)
+                                    && RETURN_TITLE_RECT.contains(tx, ty)
                                 {
                                     self.session.open_return_to_title_modal();
+                                } else if self.session.save_transfer_buttons_visible()
+                                    && SAVE_EXPORT_RECT.contains(tx, ty)
+                                {
+                                    self.session.trigger_save_export();
+                                } else if self.session.save_transfer_buttons_visible()
+                                    && SAVE_IMPORT_RECT.contains(tx, ty)
+                                {
+                                    self.session.trigger_save_import();
                                 } else {
                                     let _ = self.session.try_intercept_save_click(tap);
                                 }
@@ -751,7 +939,8 @@ impl ApplicationHandler for DesktopApp {
 
             let stride = self.render_stride();
             for tick in 0..ticks_to_run {
-                let had_input = self.had_input_since_step && tick == 0;
+                let gp_active = self.poll_gamepad_tick(event_loop, now);
+                let had_input = (self.had_input_since_step && tick == 0) || gp_active;
                 if tick == 0 {
                     self.had_input_since_step = false;
                 }
@@ -762,7 +951,8 @@ impl ApplicationHandler for DesktopApp {
                 let force_render = had_input
                     || self.session.overlay.any_blocking_overlay()
                     || self.session.overlay.toast.is_some()
-                    || ripple.is_some();
+                    || ripple.is_some()
+                    || self.gamepad_router.cursor().is_visible();
                 let should_render = is_last_tick && (cadence_hit || force_render);
 
                 let summary = if should_render {

@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Automated tests for tools/package-shell.sh."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PACKAGE_DIR.parents[1]
+SCRIPT_PATH = REPO_ROOT / "tools" / "package-shell.sh"
+MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
+
+sys.path.insert(0, str(PACKAGE_DIR))
+import release_data  # noqa: E402
+
+
+def _require_bash() -> str:
+    bash = shutil.which("bash")
+    if bash is None:
+        raise unittest.SkipTest("bash is required to test tools/package-shell.sh")
+    return bash
+
+
+class PackageShellTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch_root = REPO_ROOT / "work" / "out"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        self._temporary = tempfile.TemporaryDirectory(
+            prefix="test-package-shell-", dir=scratch_root
+        )
+        self.root = Path(self._temporary.name)
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
+    def _create_mock_media_pak_data(self) -> tuple[Path, Path, Path]:
+        mock_exe = self.root / "mock-wolf-shell.exe"
+        mock_exe.write_bytes(b"MZmock-wolf-shell-binary-payload")
+
+        mock_data = self.root / "mock_data"
+        entries = release_data.read_manifest(MANIFEST_PATH)
+        non_media = release_data.filter_entries(
+            entries, list(release_data.MEDIA_PREFIXES)
+        )
+        for rel in non_media:
+            target = mock_data.joinpath(*Path(rel).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(f"mock:{rel}".encode("utf-8"))
+
+        (mock_data / "media.pak").write_bytes(b"WOLFPAK-mock-media-archive")
+        save_dir = mock_data / "Save"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "System.sav").write_bytes(b"DIRTY-LOCAL-SYSTEM-SAVE")
+        (save_dir / "SaveData01.sav").write_bytes(b"DIRTY-PLAYER-SAVE-SLOT-01")
+
+        clean_sys = self.root / "clean_saves" / "System.sav"
+        clean_sys.parent.mkdir(parents=True, exist_ok=True)
+        clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
+        return mock_exe, mock_data, clean_sys
+
+    def test_help_exits_zero(self) -> None:
+        bash = _require_bash()
+        result = subprocess.run(
+            [bash, str(SCRIPT_PATH), "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        for flag in (
+            "--version",
+            "--data-root",
+            "--out-dir",
+            "--system-save",
+            "--exe",
+            "--nsis",
+            "--skip-build",
+            "--dry-run",
+        ):
+            self.assertIn(flag, result.stdout)
+
+    def test_dry_run_and_nsis_dry_run_succeed(self) -> None:
+        bash = _require_bash()
+        extra_args: list[str] = []
+        if not (REPO_ROOT / "work" / "Data" / "BasicData").is_dir():
+            dry_data = self.root / "dry_data"
+            for rel in release_data.read_manifest(MANIFEST_PATH):
+                target = dry_data.joinpath(*Path(rel).parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+            dry_sys = self.root / "dry_saves" / "System.sav"
+            dry_sys.parent.mkdir(parents=True, exist_ok=True)
+            dry_sys.write_bytes(b"clean-system-save")
+            extra_args = [
+                "--data-root",
+                str(dry_data),
+                "--system-save",
+                str(dry_sys),
+            ]
+
+        portable = subprocess.run(
+            [bash, str(SCRIPT_PATH), "--dry-run", *extra_args],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(portable.returncode, 0, msg=portable.stderr)
+        self.assertIn("[dry-run]", portable.stdout)
+        self.assertIn("-shell-windows-amd64.zip", portable.stdout)
+
+        nsis = subprocess.run(
+            [bash, str(SCRIPT_PATH), "--nsis", "--dry-run", *extra_args],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(nsis.returncode, 0, msg=nsis.stderr)
+        self.assertIn("[dry-run]", nsis.stdout)
+        self.assertIn("-shell-windows-amd64-setup.exe", nsis.stdout)
+        self.assertIn("NSIS", nsis.stdout)
+
+    def test_mock_end_to_end_portable_zip_and_sha256(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        out_dir = self.root / "dist"
+        version = "9.9.9-test"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+
+        result = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+        zip_path = out_dir / f"{package_name}.zip"
+        self.assertTrue(zip_path.is_file(), msg=f"missing zip: {zip_path}")
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            names = set(zf.namelist())
+            exe_entry = f"{package_name}/Imouto Life.exe"
+            sys_entry = f"{package_name}/Data/Save/System.sav"
+            pak_entry = f"{package_name}/Data/media.pak"
+            game_entry = f"{package_name}/Data/BasicData/Game.dat"
+
+            self.assertIn(exe_entry, names)
+            self.assertIn(sys_entry, names)
+            self.assertIn(pak_entry, names)
+            self.assertIn(game_entry, names)
+
+            self.assertEqual(zf.read(exe_entry), mock_exe.read_bytes())
+            self.assertEqual(zf.read(sys_entry), clean_sys.read_bytes())
+            self.assertEqual(zf.read(pak_entry), (mock_data / "media.pak").read_bytes())
+
+            for name in names:
+                lowered = name.lower()
+                self.assertNotIn("savedata01.sav", lowered)
+                self.assertNotIn("wolf-launcher", lowered)
+
+        sums_path = out_dir / "SHA256SUMS.txt"
+        self.assertTrue(sums_path.is_file(), msg="missing SHA256SUMS.txt")
+        raw_sums = sums_path.read_bytes()
+        self.assertNotIn(b"\r", raw_sums, msg="SHA256SUMS.txt must use LF endings")
+        self.assertTrue(raw_sums.endswith(b"\n"))
+
+        expected_hash = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        expected_line = f"{expected_hash}  {zip_path.name}\n"
+        self.assertEqual(raw_sums.decode("utf-8"), expected_line)
+
+    def test_nsis_fails_clearly_when_makensis_missing(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        out_dir = self.root / "dist-missing-nsis"
+        missing_makensis = self.root / "no-such-makensis.exe"
+
+        result = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-test",
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+                "--nsis",
+                "--makensis",
+                str(missing_makensis),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("makensis", result.stderr.lower())
+
+    def test_mock_end_to_end_nsis_installer_and_sha256(self) -> None:
+        bash = _require_bash()
+        bundled = sorted(
+            (REPO_ROOT / "work" / "out" / "tools").glob("nsis-*/nsis-*/makensis.exe")
+        )
+        makensis = (
+            str(bundled[-1])
+            if bundled
+            else (shutil.which("makensis.exe") or shutil.which("makensis"))
+        )
+        if makensis is None:
+            self.skipTest("makensis is not installed on this host")
+
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        out_dir = self.root / "dist-nsis"
+        version = "9.9.9-nsis"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        nsi_artifact = (
+            REPO_ROOT / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    bash,
+                    str(SCRIPT_PATH),
+                    "--version",
+                    version,
+                    "--skip-build",
+                    "--exe",
+                    str(mock_exe),
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--out-dir",
+                    str(out_dir),
+                    "--nsis",
+                    "--makensis",
+                    makensis,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            if nsi_artifact.exists():
+                nsi_artifact.unlink()
+
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        zip_path = out_dir / f"{package_name}.zip"
+        setup_path = out_dir / f"{package_name}-setup.exe"
+        self.assertTrue(zip_path.is_file(), msg=f"missing zip: {zip_path}")
+        self.assertTrue(setup_path.is_file(), msg=f"missing setup: {setup_path}")
+        self.assertGreater(setup_path.stat().st_size, 0)
+        self.assertEqual(setup_path.read_bytes()[:2], b"MZ")
+
+        sums_path = out_dir / "SHA256SUMS.txt"
+        raw_sums = sums_path.read_bytes()
+        self.assertNotIn(b"\r", raw_sums)
+        zip_hash = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        setup_hash = hashlib.sha256(setup_path.read_bytes()).hexdigest()
+        expected = (
+            f"{zip_hash}  {zip_path.name}\n"
+            f"{setup_hash}  {setup_path.name}\n"
+        )
+        self.assertEqual(raw_sums.decode("utf-8"), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
