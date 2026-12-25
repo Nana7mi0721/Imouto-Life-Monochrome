@@ -396,28 +396,28 @@ fn replace_path_prefix(input: &str, prefix: &str, replacement: &str) -> String {
     if prefix.is_empty() {
         return input.to_owned();
     }
-    if prefix.is_ascii() {
-        let nb = prefix.as_bytes();
-        let ib = input.as_bytes();
-        let mut out = String::with_capacity(input.len());
-        let mut i = 0usize;
-        while i < ib.len() {
-            if i + nb.len() <= ib.len() && ib[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-                let end = i + nb.len();
-                let boundary_ok = end == ib.len() || is_segment_stop(ib[end]);
-                if boundary_ok {
-                    out.push_str(replacement);
-                    i = end;
-                    continue;
-                }
+    let nb = prefix.as_bytes();
+    let ib = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < ib.len() {
+        // ASCII bytes (< 0x80) never appear inside UTF-8 multibyte sequences, so comparing
+        // at a char boundary with `eq_ignore_ascii_case` matches ASCII case-insensitively
+        // and non-ASCII scalar values exactly, guaranteeing `end` is a char boundary.
+        if i + nb.len() <= ib.len() && ib[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            let end = i + nb.len();
+            let boundary_ok = end == ib.len() || is_segment_stop(ib[end]);
+            if boundary_ok {
+                out.push_str(replacement);
+                i = end;
+                continue;
             }
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
         }
-        return out;
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    input.replace(prefix, replacement)
+    out
 }
 
 fn serialized_byte_len(entries: &VecDeque<String>) -> usize {
@@ -476,7 +476,7 @@ fn truncate_utf8_to_bytes(text: &mut String, max_bytes: usize) {
 }
 
 /// Redacts Windows drive/UNC/MSYS user directories and Unix user home prefixes
-/// with `<HOME>`.
+/// with `<HOME>` (and non-user UNC `\\<server>\<share>` prefixes with `<UNC>`).
 fn redact_user_paths(input: &str, username: Option<&str>) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -484,6 +484,15 @@ fn redact_user_paths(input: &str, username: Option<&str>) -> String {
     let mut i = 0usize;
 
     while i < len {
+        // Case 0: Windows UNC (`\\<server>\<share>`, `//<server>/<share>`,
+        // `\\?\UNC\<server>\<share>`) and device-prefixed drive user profiles
+        // (`\\?\<drive>:\Users\<user>`, `\\.\<drive>:\Users\<user>`).
+        if let Some((end, token)) = match_unc_or_device_prefix(bytes, i, username) {
+            out.push_str(token);
+            i = end;
+            continue;
+        }
+
         // Case 1: Windows drive-rooted user profile prefix (`<drive>:\Users\<user>`).
         if i + 9 <= len
             && bytes[i].is_ascii_alphabetic()
@@ -665,6 +674,148 @@ fn redact_env_assignments(
 
 fn is_path_sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
+}
+
+fn can_start_unc(bytes: &[u8], i: usize, sep: u8) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    if prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'"' | b'\'' | b'=' | b'(' | b'[' | b'{' | b'<' | b',' | b';'
+        )
+    {
+        return true;
+    }
+    // Allow `label:\\server\share` for backslash UNC while rejecting drive prefixes
+    // (`<drive>:\\...`) and all `scheme://` URL prefixes.
+    if sep == b'\\' && prev == b':' {
+        let is_drive_colon = i >= 2
+            && bytes[i - 2].is_ascii_alphabetic()
+            && (i == 2 || !bytes[i - 3].is_ascii_alphanumeric());
+        return !is_drive_colon;
+    }
+    false
+}
+
+fn is_unc_segment_stop(b: u8) -> bool {
+    is_segment_stop(b) || b.is_ascii_control() || matches!(b, b')' | b']' | b'}' | b'?' | b'*')
+}
+
+fn consume_unc_segment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut end = start;
+    while end < bytes.len() && !is_unc_segment_stop(bytes[end]) {
+        end += 1;
+    }
+    (end > start).then_some(end)
+}
+
+fn match_unc_or_device_prefix(
+    bytes: &[u8],
+    start: usize,
+    username: Option<&str>,
+) -> Option<(usize, &'static str)> {
+    let len = bytes.len();
+    if start + 2 >= len || !is_path_sep(bytes[start]) || bytes[start + 1] != bytes[start] {
+        return None;
+    }
+    let sep = bytes[start];
+    if !can_start_unc(bytes, start, sep) {
+        return None;
+    }
+
+    // Windows extended/device prefixes (`\\?\` and `\\.\`, plus forward-slash variants).
+    if start + 4 <= len
+        && (bytes[start + 2] == b'?' || bytes[start + 2] == b'.')
+        && is_path_sep(bytes[start + 3])
+    {
+        let dev_rest = start + 4;
+        if dev_rest + 4 <= len
+            && starts_with_ignore_ascii_case(&bytes[dev_rest..], b"unc")
+            && is_path_sep(bytes[dev_rest + 3])
+        {
+            return match_unc_server_share(bytes, dev_rest + 4, username);
+        }
+        if dev_rest + 9 <= len
+            && bytes[dev_rest].is_ascii_alphabetic()
+            && bytes[dev_rest + 1] == b':'
+            && is_path_sep(bytes[dev_rest + 2])
+            && starts_with_ignore_ascii_case(&bytes[dev_rest + 3..], b"users")
+            && is_path_sep(bytes[dev_rest + 8])
+        {
+            if let Some(end) =
+                consume_user_segment(bytes, dev_rest + 9, bytes[dev_rest + 8], username)
+            {
+                return Some((end, "<HOME>"));
+            }
+        }
+        return None;
+    }
+
+    match_unc_server_share(bytes, start + 2, username)
+}
+
+fn match_unc_server_share(
+    bytes: &[u8],
+    server_start: usize,
+    username: Option<&str>,
+) -> Option<(usize, &'static str)> {
+    let len = bytes.len();
+    let server_end = consume_unc_segment(bytes, server_start)?;
+    let server = &bytes[server_start..server_end];
+    if server == b"." || server == b".." || server == b"?" {
+        return None;
+    }
+    if server_end >= len || !is_path_sep(bytes[server_end]) {
+        return None;
+    }
+
+    let share_start = server_end + 1;
+    let share_end = consume_unc_segment(bytes, share_start)?;
+    let share = &bytes[share_start..share_end];
+    if share == b"." || share == b".." {
+        return None;
+    }
+
+    // If the share itself is `Users` or `home` followed by `<sep><user>`, merge into `<HOME>`.
+    if (share.eq_ignore_ascii_case(b"users") || share.eq_ignore_ascii_case(b"home"))
+        && share_end < len
+        && is_path_sep(bytes[share_end])
+    {
+        if let Some(user_end) =
+            consume_user_segment(bytes, share_end + 1, bytes[share_end], username)
+        {
+            return Some((user_end, "<HOME>"));
+        }
+    }
+
+    // Merge immediately following `<sep>Users<sep><user>` or `<sep>home<sep><user>` into `<HOME>`.
+    if share_end + 7 <= len
+        && is_path_sep(bytes[share_end])
+        && starts_with_ignore_ascii_case(&bytes[share_end + 1..], b"users")
+        && is_path_sep(bytes[share_end + 6])
+    {
+        if let Some(user_end) =
+            consume_user_segment(bytes, share_end + 7, bytes[share_end + 6], username)
+        {
+            return Some((user_end, "<HOME>"));
+        }
+    }
+    if share_end + 6 <= len
+        && is_path_sep(bytes[share_end])
+        && starts_with_ignore_ascii_case(&bytes[share_end + 1..], b"home")
+        && is_path_sep(bytes[share_end + 5])
+    {
+        if let Some(user_end) =
+            consume_user_segment(bytes, share_end + 6, bytes[share_end + 5], username)
+        {
+            return Some((user_end, "<HOME>"));
+        }
+    }
+
+    Some((share_end, "<UNC>"))
 }
 
 fn is_segment_stop(b: u8) -> bool {
@@ -1043,5 +1194,105 @@ mod tests {
         assert_eq!(scrubbed, r"wrote <APPDATA>\cfg and <TEMP>/a.tmp");
         assert!(!scrubbed.contains("Secret"));
         assert!(!scrubbed.contains("CustomScratch"));
+    }
+
+    #[test]
+    fn sanitize_redacts_windows_unc_and_device_paths_without_mangling_urls() {
+        let unc_user = format!(r"opened \\nas01\share\{}\{}\doc.txt", "Users", "Alice");
+        let cleaned_unc_user = sanitize_line(&unc_user, None);
+        assert_eq!(cleaned_unc_user, r"opened <HOME>\doc.txt");
+        assert!(!cleaned_unc_user.contains("nas01"));
+        assert!(!cleaned_unc_user.contains("share"));
+        assert!(!cleaned_unc_user.contains("Alice"));
+
+        let unc_ip = sanitize_line(r"loaded \\192.168.1.10\backup\SaveData01.sav", None);
+        assert_eq!(unc_ip, r"loaded <UNC>\SaveData01.sav");
+        assert!(!unc_ip.contains("192.168.1.10"));
+        assert!(!unc_ip.contains("backup"));
+
+        let unc_game = sanitize_line(r"\\nas01\games\ImoutoLife\Save\SaveData01.sav", None);
+        assert_eq!(unc_game, r"<UNC>\ImoutoLife\Save\SaveData01.sav");
+
+        let dev_drive = format!(r"\\?\{}:\{}\{}\AppData", 'C', "Users", "Alice");
+        let cleaned_dev_drive = sanitize_line(&dev_drive, None);
+        assert_eq!(cleaned_dev_drive, r"<HOME>\AppData");
+        assert!(!cleaned_dev_drive.contains("Alice"));
+        assert!(!cleaned_dev_drive.contains("Users"));
+
+        let dot_dev_drive = format!(r"\\.\{}:\{}\{}\AppData", 'C', "Users", "Alice");
+        assert_eq!(sanitize_line(&dot_dev_drive, None), r"<HOME>\AppData");
+
+        let dev_unc = sanitize_line(r"\\?\UNC\fileserver\share\Save\System.sav", None);
+        assert_eq!(dev_unc, r"<UNC>\Save\System.sav");
+        assert!(!dev_unc.contains("fileserver"));
+        assert!(!dev_unc.contains("share"));
+
+        let dev_unc_user = format!(
+            r"\\?\unc\fileserver\share\{}\{}\Save\System.sav",
+            "Users", "Alice"
+        );
+        let cleaned_dev_unc_user = sanitize_line(&dev_unc_user, None);
+        assert_eq!(cleaned_dev_unc_user, r"<HOME>\Save\System.sav");
+        assert!(!cleaned_dev_unc_user.contains("fileserver"));
+        assert!(!cleaned_dev_unc_user.contains("Alice"));
+
+        let fwd_unc_user = format!("//nas02/share/{}/{}/file.log", "Users", "Bob");
+        let cleaned_fwd_unc = sanitize_line(&fwd_unc_user, None);
+        assert_eq!(cleaned_fwd_unc, "<HOME>/file.log");
+        assert!(!cleaned_fwd_unc.contains("nas02"));
+        assert!(!cleaned_fwd_unc.contains("share"));
+        assert!(!cleaned_fwd_unc.contains("Bob"));
+
+        let unc_home = format!(r"\\nas01\share\{}\{}\cfg.ini", "home", "charlie");
+        assert_eq!(sanitize_line(&unc_home, None), r"<HOME>\cfg.ini");
+
+        let unc_users_share = format!(r"\\nas01\{}\{}\doc.txt", "Users", "Alice");
+        assert_eq!(sanitize_line(&unc_users_share, None), r"<HOME>\doc.txt");
+
+        // URLs with `://` and non-user device drive paths must not be corrupted.
+        assert_eq!(
+            sanitize_line("fetch https://example.com/path ok", None),
+            "fetch https://example.com/path ok"
+        );
+        let file_url = format!("file:///{}:/{}/{}/doc.txt", 'C', "Users", "Alice");
+        assert_eq!(sanitize_line(&file_url, None), "file:///<HOME>/doc.txt");
+        assert_eq!(
+            sanitize_line(r"\\?\C:\Games\ImoutoLife\Data", None),
+            r"\\?\C:\Games\ImoutoLife\Data"
+        );
+    }
+
+    #[test]
+    fn replace_path_prefix_handles_non_ascii_with_ascii_case_folding_and_segment_boundaries() {
+        let prefix = format!(r"{}:\{}\妹妹", 'C', "Users");
+        let lower_match = format!(r"{}:\{}\妹妹\Save\System.sav", 'c', "users");
+        assert_eq!(
+            replace_path_prefix(&lower_match, &prefix, "<HOME>"),
+            r"<HOME>\Save\System.sav"
+        );
+
+        let false_prefix_ascii = format!(r"{}:\{}\妹妹Backup\file.txt", 'C', "Users");
+        assert_eq!(
+            replace_path_prefix(&false_prefix_ascii, &prefix, "<HOME>"),
+            false_prefix_ascii
+        );
+
+        let false_prefix_cjk = format!(r"{}:\{}\妹妹备份\file.txt", 'C', "Users");
+        assert_eq!(
+            replace_path_prefix(&false_prefix_cjk, &prefix, "<HOME>"),
+            false_prefix_cjk
+        );
+
+        // End-to-end env_paths sanitization preserves segment boundaries and handles `/` variants.
+        let env_paths = vec![(prefix, "<HOME>")];
+        let fwd_lower = format!("{}/{}/妹妹/Save/System.sav", "c:", "users");
+        assert_eq!(
+            sanitize_line_with_env_paths(&fwd_lower, None, &env_paths),
+            "<HOME>/Save/System.sav"
+        );
+        assert_eq!(
+            sanitize_line_with_env_paths(&false_prefix_ascii, None, &env_paths),
+            r"<HOME>\file.txt"
+        );
     }
 }

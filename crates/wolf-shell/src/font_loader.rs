@@ -6,10 +6,15 @@
 //! can hand them straight to `fontdb::Source::Binary` with zero heap duplication.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+
+type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Upper bound for initial `Vec::with_capacity` pre-allocation when heap-reading a font.
+const MAX_HEAP_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Files at or above this threshold (4 MiB) inside read-only system font directories
 /// are loaded via read-only `mmap`. Smaller or user-writable bundled fonts (such as
@@ -135,6 +140,13 @@ pub const fn prefers_mmap(byte_len: u64) -> bool {
 /// or locking files in user-writable `data_root`).
 #[must_use]
 pub fn is_system_readonly_font_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+
     let raw = path.to_string_lossy();
     let normalized = raw.replace('\\', "/");
     if POSIX_READONLY_FONT_PREFIXES
@@ -172,9 +184,17 @@ pub fn prefers_mmap_for_path(path: &Path, byte_len: u64) -> bool {
     prefers_mmap(byte_len) && is_system_readonly_font_path(path)
 }
 
-/// Maps `path` read-only into memory and wraps it as an `Arc<dyn AsRef<[u8]> + Send + Sync>`.
-pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
-    let file = File::open(path)?;
+fn map_opened_font_file(file: &File, path: &Path) -> io::Result<FontBytes> {
+    if !is_system_readonly_font_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to mmap font outside read-only system font directories: {}",
+                path.display()
+            ),
+        ));
+    }
+
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -191,23 +211,47 @@ pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Syn
 
     #[allow(unsafe_code)]
     let mmap = {
-        // SAFETY: `file` is verified to be a non-empty regular file opened strictly
-        // read-only, the mapping is never mutated, and callers only route OS-managed
-        // read-only system font directories through `map_font_file`.
-        unsafe { memmap2::Mmap::map(&file)? }
+        // SAFETY: `path` is validated by `is_system_readonly_font_path` to reside inside
+        // an OS-managed read-only system font directory (preventing concurrent user
+        // modification or truncation), `file` is an already-opened read-only handle
+        // verified via `file.metadata()` to be a non-empty regular file, and the
+        // mapping is never mutated.
+        unsafe { memmap2::Mmap::map(file)? }
     };
 
-    let font: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(MmapFont(mmap));
+    let font: FontBytes = Arc::new(MmapFont(mmap));
     Ok(font)
+}
+
+/// Maps `path` read-only into memory and wraps it as an `Arc<dyn AsRef<[u8]> + Send + Sync>`.
+///
+/// Only paths inside OS-managed read-only system font directories (as verified by
+/// [`is_system_readonly_font_path`]) are accepted; all other paths fail immediately
+/// with [`io::ErrorKind::PermissionDenied`].
+pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+    if !is_system_readonly_font_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to mmap font outside read-only system font directories: {}",
+                path.display()
+            ),
+        ));
+    }
+    let file = File::open(path)?;
+    map_opened_font_file(&file, path)
 }
 
 /// Loads a font file into a shared byte source for `fontdb::Source::Binary`.
 ///
-/// Only large (`>= 4 MiB`) read-only system fonts are memory-mapped; user-writable
-/// bundled fonts (such as `data_root/Lolita.ttf`) are always read into `Arc<Vec<u8>>`
-/// to avoid `SIGBUS` on file replacement and Windows file locking.
+/// Opens `path` once and inspects `file.metadata()` on that handle to avoid
+/// `stat -> open` TOCTOU races. Only large (`>= 4 MiB`) read-only system fonts are
+/// memory-mapped (falling back to reading the same open handle if `mmap` fails);
+/// user-writable bundled fonts (such as `data_root/Lolita.ttf`) are always read
+/// into `Arc<Vec<u8>>` to avoid `SIGBUS` on file replacement and Windows file locking.
 pub fn load_font_source(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
-    let meta = fs::metadata(path)?;
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -215,12 +259,15 @@ pub fn load_font_source(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + 
         ));
     }
     if prefers_mmap_for_path(path, meta.len()) {
-        map_font_file(path)
-    } else {
-        let bytes = fs::read(path)?;
-        let font: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes);
-        Ok(font)
+        if let Ok(mapped) = map_opened_font_file(&file, path) {
+            return Ok(mapped);
+        }
     }
+    let initial_cap = usize::try_from(meta.len().min(MAX_HEAP_PREALLOC_BYTES)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.read_to_end(&mut bytes)?;
+    let font: FontBytes = Arc::new(bytes);
+    Ok(font)
 }
 
 /// Discovers the best desktop CJK font file for `data_root`.
@@ -544,21 +591,24 @@ mod tests {
         assert_eq!((*large_src).as_ref().len(), large_len);
         assert_eq!((*large_src).as_ref(), large_data.as_slice());
 
-        // Direct `map_font_file` still works on regular files and rejects directories.
-        let mapped = map_font_file(&large_path).expect("direct mmap regular file");
-        assert_eq!((*mapped).as_ref(), large_data.as_slice());
+        // Direct `map_font_file` enforces the read-only system font allowlist.
+        let writable_err = match map_font_file(&large_path) {
+            Ok(_) => panic!("writable path must fail mmap"),
+            Err(err) => err,
+        };
+        assert_eq!(writable_err.kind(), io::ErrorKind::PermissionDenied);
         let dir_err = match map_font_file(&dir) {
             Ok(_) => panic!("directory must fail mmap"),
             Err(err) => err,
         };
-        assert!(
-            matches!(
-                dir_err.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
-            ),
-            "unexpected error kind mapping directory: {:?}",
-            dir_err.kind()
-        );
+        assert_eq!(dir_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Internal `map_opened_font_file` maps an already-opened handle when given an
+        // approved read-only system path.
+        let open_large = File::open(&large_path).expect("open large font");
+        let mapped = map_opened_font_file(&open_large, Path::new("/system/fonts/large.ttc"))
+            .expect("mmap opened regular file");
+        assert_eq!((*mapped).as_ref(), large_data.as_slice());
 
         // Read-only system font paths qualify for mmap when >= 4 MiB.
         assert!(is_system_readonly_font_path(Path::new(
@@ -573,9 +623,69 @@ mod tests {
         assert!(!is_system_readonly_font_path(Path::new(
             "work/Data/Lolita.ttf"
         )));
+        assert!(!is_system_readonly_font_path(Path::new(
+            "/system/fonts/../../tmp/evil.ttf"
+        )));
 
         drop(mapped);
+        drop(open_large);
         drop(large_src);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_font_file_rejects_writable_temp_file_with_permission_denied() {
+        let dir = unique_temp_dir("reject_writable");
+        let small = dir.join("bundled.ttf");
+        let large = dir.join("large_writable.ttc");
+        fs::write(&small, b"bundled-font-bytes").unwrap();
+        fs::write(&large, vec![0xCDu8; (MMAP_THRESHOLD_BYTES as usize) + 1024]).unwrap();
+
+        for path in [&small, &large, &dir] {
+            let err = match map_font_file(path) {
+                Ok(_) => panic!("expected PermissionDenied for {}", path.display()),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        let traversal = Path::new("/system/fonts/../../tmp/escaped.ttf");
+        let err = match map_font_file(traversal) {
+            Ok(_) => panic!("expected PermissionDenied for traversal path"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_font_source_uses_heap_path_for_small_and_large_writable_files() {
+        let dir = unique_temp_dir("heap_writable");
+
+        let small_path = dir.join("small_bundled.ttf");
+        let small_data = vec![0x5Au8; 64 * 1024];
+        fs::write(&small_path, &small_data).unwrap();
+
+        let large_path = dir.join("large_writable.ttc");
+        let large_len = (MMAP_THRESHOLD_BYTES as usize) + 8192;
+        let large_data: Vec<u8> = (0..large_len).map(|i| ((i * 31) % 251) as u8).collect();
+        fs::write(&large_path, &large_data).unwrap();
+
+        let small_src = load_font_source(&small_path).expect("load small writable font");
+        let large_src = load_font_source(&large_path).expect("load large writable font");
+        assert_eq!((*small_src).as_ref(), small_data.as_slice());
+        assert_eq!((*large_src).as_ref(), large_data.as_slice());
+
+        // Truncating and deleting the backing files while holding the returned sources
+        // succeeds on Windows (no active mmap lock) and preserves all bytes without SIGBUS.
+        fs::write(&small_path, b"").expect("truncate small writable font");
+        fs::write(&large_path, b"").expect("truncate large writable font");
+        fs::remove_file(&small_path).expect("remove small writable font");
+        fs::remove_file(&large_path).expect("remove large writable font");
+        assert_eq!((*small_src).as_ref(), small_data.as_slice());
+        assert_eq!((*large_src).as_ref(), large_data.as_slice());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -584,11 +694,20 @@ mod tests {
         let dir = unique_temp_dir("empty");
         let empty = dir.join("empty.ttf");
         fs::write(&empty, b"").unwrap();
-        let err = match map_font_file(&empty) {
+
+        let perm_err = match map_font_file(&empty) {
+            Ok(_) => panic!("writable empty file must fail mmap"),
+            Err(err) => err,
+        };
+        assert_eq!(perm_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let file = File::open(&empty).expect("open empty file");
+        let err = match map_opened_font_file(&file, Path::new("/system/fonts/empty.ttf")) {
             Ok(_) => panic!("empty file must fail mmap"),
             Err(err) => err,
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(file);
         let _ = fs::remove_dir_all(&dir);
     }
 

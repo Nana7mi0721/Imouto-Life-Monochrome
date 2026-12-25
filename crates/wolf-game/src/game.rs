@@ -1114,8 +1114,9 @@ pub struct Game {
     /// turn antialiasing off and measure 16 px, so this value is the raster face's size;
     /// Game.dat u8[0] happens to hold 16 as well and is the best available source.
     text_base_font_px: f32,
-    /// Bumped whenever [`Self::set_font_metrics`] installs a font, so the text layout cache
-    /// knows a cached advance table is stale.
+    /// Bumped whenever [`Self::set_font_metrics`], [`Self::set_font_metrics_slice`], or
+    /// [`Self::add_fallback_font_metrics_slice`] updates the advance table, so the text
+    /// layout cache knows a cached layout is stale.
     text_font_gen: u64,
     /// Per-picture text layout cache for [`Self::text_quads`]. Interior mutability keeps
     /// that method `&self`, which every caller and test already relies on.
@@ -2213,6 +2214,35 @@ impl Game {
         let ok = self.set_font_metrics_slice(&bytes);
         drop(bytes);
         ok
+    }
+
+    /// Appends a fallback font face to the glyph advance table from a borrowed byte slice
+    /// (zero-copy for memory-mapped fonts). Glyphs missing from the primary font are
+    /// measured against installed fallback faces in order. When no primary font has been
+    /// installed yet, the fallback face initializes the advance table directly. Returns
+    /// `false` when the blob is not a usable font.
+    pub fn add_fallback_font_metrics_slice(&mut self, bytes: &[u8]) -> bool {
+        let installed = match self.font_metrics.as_mut() {
+            Some(metrics) => metrics.add_fallback_slice(bytes),
+            None => match crate::fontmetrics::FontMetrics::load_slice(bytes) {
+                Some(metrics) => {
+                    self.font_metrics = Some(metrics);
+                    true
+                }
+                None => false,
+            },
+        };
+        if installed {
+            // Any change to the advance table invalidates every cached text layout.
+            self.text_font_gen = self.text_font_gen.wrapping_add(1);
+        }
+        installed
+    }
+
+    /// Monotonic generation counter bumped whenever the active font metrics table changes.
+    #[must_use]
+    pub const fn font_metrics_generation(&self) -> u64 {
+        self.text_font_gen
     }
 
     /// Frames of play time, as a save file stores them.
@@ -11767,6 +11797,95 @@ mod tests {
         game.choices = Some(make_choices(&["menu1", "menu2", "menu3"]));
         assert!(!game.on_title_screen());
         assert!(!game.is_on_root_title_menu());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_fallback_font_metrics_slice_bumps_generation_and_measures_missing_glyphs() {
+        let (root, mut game) = synthetic_game("fallback-font-metrics", Vec::new());
+        let primary = crate::fontmetrics::synthetic_ttf(1000, &[('A', 600)]);
+        let fallback = crate::fontmetrics::synthetic_ttf(1000, &[('A', 900), ('妹', 850)]);
+
+        // Invalid fallback on an empty metrics slot leaves metrics None and generation unchanged.
+        let gen0 = game.font_metrics_generation();
+        assert!(!game.add_fallback_font_metrics_slice(b"invalid"));
+        assert!(game.font_metrics.is_none());
+        assert_eq!(game.font_metrics_generation(), gen0);
+
+        // Installing primary font bumps generation; missing '妹' still uses estimated 20 px width.
+        assert!(game.set_font_metrics_slice(&primary));
+        let gen1 = game.font_metrics_generation();
+        assert_eq!(gen1, gen0.wrapping_add(1));
+        assert_eq!(
+            game.font_metrics
+                .as_ref()
+                .expect("primary")
+                .advance('A', 20.0),
+            12.0
+        );
+        assert_eq!(
+            game.font_metrics
+                .as_ref()
+                .expect("primary")
+                .advance('妹', 20.0),
+            20.0
+        );
+
+        // Invalid fallback after primary leaves metrics and generation untouched.
+        assert!(!game.add_fallback_font_metrics_slice(b"corrupt"));
+        assert_eq!(game.font_metrics_generation(), gen1);
+        assert_eq!(
+            game.font_metrics
+                .as_ref()
+                .expect("primary")
+                .fallback_count(),
+            0
+        );
+
+        // Install a right-anchored text picture containing '妹' to verify text_quads cache invalidation.
+        let mut pic = crate::picture::Picture::new(10);
+        pic.kind = crate::picture::PictureKind::Text;
+        pic.text = "妹".to_owned();
+        pic.x = 200;
+        pic.y = 100;
+        pic.anchor = 3; // top-right anchor shifts left by measured run width
+        game.screen.insert(pic);
+        let quads_before = game.text_quads();
+        assert_eq!(quads_before.len(), 1);
+        let x_before = quads_before[0].rect[0];
+
+        // Valid fallback bumps generation, resolves '妹' to fallback advance (17 px vs 20 px),
+        // keeps primary advance for 'A', and invalidates the cached text layout.
+        assert!(game.add_fallback_font_metrics_slice(&fallback));
+        let gen2 = game.font_metrics_generation();
+        assert_eq!(gen2, gen1.wrapping_add(1));
+        let metrics = game.font_metrics.as_ref().expect("primary + fallback");
+        assert_eq!(metrics.fallback_count(), 1);
+        assert_eq!(metrics.advance('A', 20.0), 12.0);
+        assert_eq!(metrics.advance('妹', 20.0), 17.0);
+
+        let quads_after = game.text_quads();
+        assert_eq!(quads_after.len(), 1);
+        assert!(
+            quads_after[0].rect[0] > x_before,
+            "right-anchored '妹' must shift right when fallback advance shrinks width ({} -> {})",
+            x_before,
+            quads_after[0].rect[0]
+        );
+
+        // Also verify fallback-first path when no primary font was installed yet.
+        game.font_metrics = None;
+        let gen3 = game.font_metrics_generation();
+        assert!(game.add_fallback_font_metrics_slice(&fallback));
+        assert_eq!(game.font_metrics_generation(), gen3.wrapping_add(1));
+        assert_eq!(
+            game.font_metrics
+                .as_ref()
+                .expect("fallback initialized metrics")
+                .advance('妹', 20.0),
+            17.0
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

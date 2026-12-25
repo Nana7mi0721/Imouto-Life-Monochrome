@@ -461,9 +461,7 @@ impl ShellSession {
 
         let font_source = font_loader::discover_primary_font(&data_root, opts.touch_mode)
             .and_then(|path| font_loader::load_font_source(&path).ok());
-        if let Some(src) = font_source.as_ref() {
-            let _ = game.set_font_metrics_slice((**src).as_ref());
-        }
+        apply_session_font_metrics(&mut game, font_source.as_ref(), None);
 
         let audio_enabled = !headless && !opts.no_audio;
         let audio_bridge =
@@ -561,9 +559,10 @@ impl ShellSession {
         renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
     }
 
-    /// Lazily loads a fallback font file (memory-mapped when >= 256 KiB) and registers it
-    /// onto `renderer` and this session. Returns `Ok(true)` when newly installed, or
-    /// `Ok(false)` if a fallback font was already installed.
+    /// Lazily loads a fallback font file (memory-mapped when >= 4 MiB in a read-only
+    /// system font directory) and registers it onto `renderer`, `self.game`, and this
+    /// session. Returns `Ok(true)` when newly installed, or `Ok(false)` if a fallback
+    /// font was already installed.
     pub fn try_install_fallback_font_path(
         &mut self,
         renderer: &mut Renderer,
@@ -572,6 +571,9 @@ impl ShellSession {
         let installed =
             install_fallback_font_path_into(renderer, &mut self.fallback_font_source, path)?;
         if installed {
+            if let Some(src) = self.fallback_font_source.as_ref() {
+                let _ = self.game.add_fallback_font_metrics_slice((**src).as_ref());
+            }
             let label = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -973,9 +975,11 @@ impl ShellSession {
                 fresh_game.set_auto_save_slot(None);
             }
             fresh_game.apply_settings();
-            if let Some(src) = self.font_source.as_ref() {
-                let _ = fresh_game.set_font_metrics_slice((**src).as_ref());
-            }
+            apply_session_font_metrics(
+                &mut fresh_game,
+                self.font_source.as_ref(),
+                self.fallback_font_source.as_ref(),
+            );
 
             // Finish one-shot CE48 initialization before installing TitleMap.mps via
             // `boot()` so immediate save loads cannot be overwritten by CE48, cancelling
@@ -2209,6 +2213,21 @@ fn dispatch_android_back_core(
     outcome
 }
 
+/// Replays the session's primary and optional lazy fallback font bytes onto `game`'s
+/// glyph advance table so text layout stays synchronized with `wolf-render`.
+fn apply_session_font_metrics(
+    game: &mut Game,
+    font_source: Option<&SharedFontBytes>,
+    fallback_font_source: Option<&SharedFontBytes>,
+) {
+    if let Some(src) = font_source {
+        let _ = game.set_font_metrics_slice((**src).as_ref());
+    }
+    if let Some(fb) = fallback_font_source {
+        let _ = game.add_fallback_font_metrics_slice((**fb).as_ref());
+    }
+}
+
 /// Loads `path` via [`font_loader::load_font_source`] and registers it onto `renderer`
 /// and `slot` when `slot` is still empty.
 fn install_fallback_font_path_into(
@@ -2655,5 +2674,381 @@ mod tests {
             install_fallback_font_path_into(&mut renderer, &mut slot, &font_path),
             Ok(false)
         );
+    }
+
+    /// Builds a minimal valid TrueType font (accepted by both `ttf-parser` and `fontdb`)
+    /// mapping each `(char, advance_units)` pair in a BMP `cmap` format-4 table.
+    fn synthetic_ttf_with_name(family: &str, units_per_em: u16, glyphs: &[(char, u16)]) -> Vec<u8> {
+        let mut entries: Vec<(u16, u16, u16)> = glyphs
+            .iter()
+            .enumerate()
+            .map(|(i, &(ch, adv))| {
+                let cp = u16::try_from(u32::from(ch)).expect("BMP char");
+                (cp, u16::try_from(i + 1).expect("gid fits u16"), adv)
+            })
+            .collect();
+        entries.sort_by_key(|&(cp, _, _)| cp);
+
+        let num_glyphs = u16::try_from(entries.len() + 1).expect("num_glyphs fits u16");
+        let max_adv = entries
+            .iter()
+            .map(|&(_, _, adv)| adv)
+            .max()
+            .unwrap_or(units_per_em)
+            .max(units_per_em / 2);
+
+        // `cmap` format 4.
+        let seg_count = entries.len() + 1;
+        let seg_count_x2 = u16::try_from(seg_count * 2).expect("segCountX2");
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2u16 << entry_selector;
+        let range_shift = seg_count_x2.saturating_sub(search_range);
+        let subtable_len = u16::try_from(16 + seg_count * 8).expect("subtable_len");
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&subtable_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &(cp, _, _) in &entries {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &(cp, _, _) in &entries {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &(cp, gid, _) in &entries {
+            cmap.extend_from_slice(&(gid.wrapping_sub(cp) as i16).to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // `head` (54 bytes).
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&units_per_em.to_be_bytes());
+
+        // `hhea` (36 bytes).
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&max_adv.to_be_bytes());
+        hhea[18..20].copy_from_slice(&1i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        // `hmtx`.
+        let mut adv_by_gid = vec![units_per_em / 2; usize::from(num_glyphs)];
+        for &(_, gid, adv) in &entries {
+            adv_by_gid[usize::from(gid)] = adv;
+        }
+        let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+        for adv in adv_by_gid {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        // `maxp` (32 bytes).
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        // `name` (nameID 1 = family, nameID 2 = "Regular", nameID 6 = PostScript name).
+        let fam_utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let sub_utf16: Vec<u8> = "Regular"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        name.extend_from_slice(&3u16.to_be_bytes()); // count = 3
+        name.extend_from_slice(&(6u16 + 3 * 12).to_be_bytes()); // stringOffset
+        for (name_id, offset, bytes) in [
+            (1u16, 0u16, fam_utf16.as_slice()),
+            (2u16, fam_utf16.len() as u16, sub_utf16.as_slice()),
+            (6u16, 0u16, fam_utf16.as_slice()),
+        ] {
+            name.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            name.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+            name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+            name.extend_from_slice(&name_id.to_be_bytes());
+            name.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            name.extend_from_slice(&offset.to_be_bytes());
+        }
+        name.extend_from_slice(&fam_utf16);
+        name.extend_from_slice(&sub_utf16);
+
+        // `OS/2` (78 bytes, version 0, Regular weight 400).
+        let mut os2 = vec![0u8; 78];
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+
+        // `post` (32 bytes, version 3.0).
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        // Tables must be sorted alphabetically by ASCII tag.
+        let tables: [([u8; 4], Vec<u8>); 8] = [
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"maxp", maxp),
+            (*b"name", name),
+            (*b"post", post),
+        ];
+
+        let num_tables = tables.len() as u16;
+        let entry_sel = (tables.len() as u32).ilog2() as u16;
+        let search_rng = 16u16 << entry_sel;
+        let rng_shift = num_tables * 16 - search_rng;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_rng.to_be_bytes());
+        out.extend_from_slice(&entry_sel.to_be_bytes());
+        out.extend_from_slice(&rng_shift.to_be_bytes());
+
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    /// Creates a minimal synthetic WOLF `data_root` with an empty `CommonEvent.dat` and a
+    /// bootable `MapData/TitleMap.mps` containing `BOOT_EVENT` (event ID 2).
+    fn create_synthetic_bootable_data_root(tag: &str) -> PathBuf {
+        use wolf_format::commonevent::CommonEventData;
+        use wolf_format::mps::Map;
+
+        let dir =
+            std::env::temp_dir().join(format!("wolf_shell_session_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("BasicData")).expect("create BasicData");
+        fs::create_dir_all(dir.join("MapData")).expect("create MapData");
+        fs::create_dir_all(dir.join("Save")).expect("create Save");
+
+        let mut empty_ce = Vec::with_capacity(16);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC);
+        empty_ce.push(0x00);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC_TYPE);
+        empty_ce.push(0x8F);
+        empty_ce.extend_from_slice(&0u32.to_le_bytes());
+        empty_ce.push(0x8F);
+        fs::write(dir.join("BasicData").join("CommonEvent.dat"), &empty_ce)
+            .expect("write CommonEvent.dat");
+
+        // Minimal TitleMap.mps containing BOOT_EVENT (id = 2) with one page.
+        let mut mps = Vec::new();
+        mps.extend_from_slice(&Map::MAGIC);
+        mps.push(0x55);
+        mps.extend_from_slice(&Map::MAGIC2);
+        mps.extend_from_slice(&Map::UNKNOWN1.to_le_bytes());
+        mps.push(0x66);
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&16u32.to_le_bytes());
+        mps.extend_from_slice(&16u32.to_le_bytes());
+        mps.extend_from_slice(&1u32.to_le_bytes()); // 1 event
+        mps.extend_from_slice(&Map::EMPTY_TILE.to_le_bytes());
+        mps.push(Map::EVENT_MAGIC);
+        mps.extend_from_slice(&Map::EVENT_MAGIC2.to_le_bytes());
+        mps.extend_from_slice(&2u32.to_le_bytes()); // BOOT_EVENT = 2
+        mps.extend_from_slice(&5u32.to_le_bytes()); // "boot\0"
+        mps.extend_from_slice(b"boot\0");
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&1u32.to_le_bytes());
+        mps.extend_from_slice(&Map::EVENT_SEPARATOR.to_le_bytes());
+        mps.push(Map::PAGE_MAGIC);
+        mps.extend_from_slice(&u32::MAX.to_le_bytes());
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&[2, 1, 255, 0]);
+        mps.push(0); // trigger
+        mps.extend_from_slice(&[0u8; 4]);
+        mps.extend_from_slice(&[0u8; 16]);
+        mps.extend_from_slice(&[0u8; 16]);
+        mps.extend_from_slice(&[0u8; 6]);
+        mps.extend_from_slice(&0u32.to_le_bytes());
+        mps.extend_from_slice(&1u32.to_le_bytes());
+        mps.extend_from_slice(&[0u8, 0, 0]);
+        mps.extend_from_slice(&3u32.to_le_bytes());
+        mps.extend_from_slice(&[0, 0, 0]);
+        mps.push(Map::PAGE_FOOTER);
+        mps.push(Map::EVENT_FOOTER);
+        mps.push(Map::FOOTER);
+        fs::write(dir.join("MapData").join("TitleMap.mps"), &mps).expect("write TitleMap.mps");
+
+        dir
+    }
+
+    #[test]
+    fn reload_after_save_transfer_preserves_fallback_font_metrics() {
+        let root = create_synthetic_bootable_data_root("reload_fallback_metrics");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let primary_bytes = synthetic_ttf_with_name("PrimaryTest", 1000, &[('A', 600)]);
+        let fallback_bytes =
+            synthetic_ttf_with_name("FallbackTest", 1000, &[('A', 900), ('妹', 850)]);
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // Install synthetic primary + fallback font sources and sync game metrics.
+        let primary_arc: SharedFontBytes = Arc::new(primary_bytes);
+        let fallback_arc: SharedFontBytes = Arc::new(fallback_bytes);
+        session.font_source = Some(Arc::clone(&primary_arc));
+        session.fallback_font_source = Some(Arc::clone(&fallback_arc));
+        apply_session_font_metrics(
+            &mut session.game,
+            session.font_source.as_ref(),
+            session.fallback_font_source.as_ref(),
+        );
+
+        let before = session
+            .game
+            .font_metrics
+            .as_ref()
+            .expect("font metrics installed before reload");
+        assert_eq!(before.fallback_count(), 1);
+        assert_eq!(before.advance('A', 20.0), 12.0);
+        assert_eq!(before.advance('妹', 20.0), 17.0);
+
+        // Reload constructs a brand-new `Game` instance and must replay both primary and fallback.
+        session.reload_after_save_transfer();
+        assert!(
+            session.game.on_title_screen(),
+            "reload_after_save_transfer must boot fresh Game onto title screen"
+        );
+        let after = session
+            .game
+            .font_metrics
+            .as_ref()
+            .expect("font metrics preserved after reload");
+        assert_eq!(after.fallback_count(), 1);
+        assert_eq!(after.advance('A', 20.0), 12.0);
+        assert_eq!(after.advance('妹', 20.0), 17.0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_install_fallback_font_path_syncs_game_metrics_and_survives_reload() {
+        let Ok(mut renderer) = Renderer::new_offscreen() else {
+            eprintln!(
+                "skipping try_install_fallback_font_path test: offscreen renderer unavailable"
+            );
+            return;
+        };
+
+        let root = create_synthetic_bootable_data_root("try_install_fallback_sync");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let primary_bytes = synthetic_ttf_with_name("PrimarySync", 1000, &[('A', 600)]);
+        let fallback_bytes =
+            synthetic_ttf_with_name("FallbackSync", 1000, &[('A', 900), ('妹', 850)]);
+        let fallback_path = root.join("fallback_sync.ttf");
+        fs::write(&fallback_path, &fallback_bytes).expect("write fallback font");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // Install synthetic primary font onto both session/game and renderer.
+        let primary_arc: SharedFontBytes = Arc::new(primary_bytes);
+        session.font_source = Some(Arc::clone(&primary_arc));
+        session.fallback_font_source = None;
+        assert!(session.game.set_font_metrics_slice((*primary_arc).as_ref()));
+        session.install_renderer_font(&mut renderer);
+
+        let gen_before = session.game.font_metrics_generation();
+        assert_eq!(
+            session
+                .game
+                .font_metrics
+                .as_ref()
+                .expect("primary metrics")
+                .advance('妹', 20.0),
+            20.0
+        );
+
+        // Installing fallback via try_install_fallback_font_path must sync game metrics immediately.
+        assert_eq!(
+            session.try_install_fallback_font_path(&mut renderer, &fallback_path),
+            Ok(true)
+        );
+        let gen_after = session.game.font_metrics_generation();
+        assert_eq!(gen_after, gen_before.wrapping_add(1));
+        let metrics = session
+            .game
+            .font_metrics
+            .as_ref()
+            .expect("primary + fallback metrics");
+        assert_eq!(metrics.fallback_count(), 1);
+        assert_eq!(metrics.advance('A', 20.0), 12.0);
+        assert_eq!(metrics.advance('妹', 20.0), 17.0);
+
+        // Repeat call is a no-op and does not bump generation again.
+        assert_eq!(
+            session.try_install_fallback_font_path(&mut renderer, &fallback_path),
+            Ok(false)
+        );
+        assert_eq!(session.game.font_metrics_generation(), gen_after);
+
+        // Reloading after save transfer preserves fallback metrics on the fresh Game.
+        session.reload_after_save_transfer();
+        let reloaded = session
+            .game
+            .font_metrics
+            .as_ref()
+            .expect("reloaded metrics");
+        assert_eq!(reloaded.fallback_count(), 1);
+        assert_eq!(reloaded.advance('A', 20.0), 12.0);
+        assert_eq!(reloaded.advance('妹', 20.0), 17.0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
