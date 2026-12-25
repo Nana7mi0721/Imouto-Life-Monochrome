@@ -319,6 +319,53 @@ class BenchShellUnitTests(unittest.TestCase):
         self.assertIn("peak_rss_mib 92.0 > ideal 80.0", md)
         self.assertIn("43.8 MB", md)
 
+    def test_render_selection_parse_and_markdown_block(self) -> None:
+        stdout = (
+            "headless: starting\n"
+            "[wolf-render] selected backend=Gl adapter=AMD Radeon Graphics "
+            "device_type=IntegratedGpu\n"
+            "capture: saved\n"
+        )
+        selection = bench_shell.parse_render_selection(stdout)
+        self.assertEqual(
+            selection,
+            {
+                "render_backend": "Gl",
+                "render_adapter": "AMD Radeon Graphics",
+                "render_device_type": "IntegratedGpu",
+            },
+        )
+        self.assertEqual(bench_shell.parse_render_selection(None), {})
+        self.assertEqual(bench_shell.parse_render_selection("no selection"), {})
+
+        mib = bench_shell.BYTES_PER_MIB
+        summary = {
+            "overall_status": "PASS",
+            "binary": bench_shell.binary_size_info(None),
+            "scenarios": [
+                {
+                    "name": "title_120f",
+                    "status": "PASS",
+                    "reasons": [],
+                    "metrics": {
+                        "frames_run": 120,
+                        "startup_ms": 40.0,
+                        "avg_frame_us": 35,
+                        "p99_frame_us": 300,
+                        "one_percent_low_fps": 60.0,
+                        "perf_spike_count": 0,
+                        "atlas_pages": 2,
+                        "atlas_uploads": 2,
+                        "peak_rss_bytes": 94 * mib,
+                        **selection,
+                    },
+                }
+            ],
+        }
+        md = bench_shell.format_markdown_report(summary)
+        self.assertIn("### Render Backend & Adapter", md)
+        self.assertIn("`title_120f`: `Gl` / `AMD Radeon Graphics` (IntegratedGpu)", md)
+
     def test_resolve_seed_system_sav_prefers_retail_over_data_root(self) -> None:
         data_root = self.root / "Data"
         (data_root / "Save").mkdir(parents=True)

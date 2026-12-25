@@ -355,31 +355,45 @@ impl Renderer {
     /// touching the window should clone the `Arc` first.
     pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window.inner_size();
-        let instance = new_instance();
-        let surface: wgpu::Surface<'static> = instance
-            .create_surface(window)
-            .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
+        let candidates = candidate_backends();
+        let label = format!("{candidates:?}");
+        let mut last_err = None;
+        for backends in candidates {
+            let attempt = (|| -> Result<Self, RenderError> {
+                let instance = new_instance(backends);
+                let surface: wgpu::Surface<'static> = instance
+                    .create_surface(Arc::clone(&window))
+                    .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
 
-        let adapter = request_adapter(&instance, Some(&surface))?;
-        let (device, queue) = request_device(&adapter)?;
-        let (device_lost, validation_errors) = register_device_lost_callback(&device);
+                let adapter = request_adapter(&instance, Some(&surface), backends)?;
+                let (device, queue) = request_device(&adapter)?;
+                let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
-        let adapter_info = adapter.get_info();
-        let config = configure_surface_for_adapter(&surface, &adapter, &device, size)?;
+                let adapter_info = adapter.get_info();
+                let config = configure_surface_for_adapter(&surface, &adapter, &device, size)?;
 
-        let renderer = Self::build(
-            instance,
-            adapter,
-            device,
-            queue,
-            adapter_info,
-            device_lost,
-            validation_errors,
-            Some(surface),
-            Some(config),
-            size,
-        )?;
-        Ok(renderer)
+                Self::build(
+                    instance,
+                    adapter,
+                    device,
+                    queue,
+                    adapter_info,
+                    device_lost,
+                    validation_errors,
+                    Some(surface),
+                    Some(config),
+                    size,
+                )
+            })();
+            match attempt {
+                Ok(renderer) => {
+                    log_selected_backend(&renderer);
+                    return Ok(renderer);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or(RenderError::NoAdapter { backends: label }))
     }
 
     /// Build a renderer with no swapchain.
@@ -389,28 +403,43 @@ impl Renderer {
     /// `--out` mode of `examples/title_blit.rs` work on machines (or CI) with
     /// no window, no compositor and no display.
     pub fn new_offscreen() -> Result<Self, RenderError> {
-        let instance = new_instance();
-        let adapter = request_adapter(&instance, None)?;
-        let (device, queue) = request_device(&adapter)?;
-        let (device_lost, validation_errors) = register_device_lost_callback(&device);
+        let candidates = candidate_backends();
+        let label = format!("{candidates:?}");
+        let mut last_err = None;
+        for backends in candidates {
+            let attempt = (|| -> Result<Self, RenderError> {
+                let instance = new_instance(backends);
+                let adapter = request_adapter(&instance, None, backends)?;
+                let (device, queue) = request_device(&adapter)?;
+                let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
-        let adapter_info = adapter.get_info();
-        // Any non-zero size works: the scaler is only consulted for the blit,
-        // which never runs offscreen. Using the logical size makes the example's
-        // printed scaler read "1x, offset 0,0" instead of a confusing 0x0.
-        let size = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
-        Self::build(
-            instance,
-            adapter,
-            device,
-            queue,
-            adapter_info,
-            device_lost,
-            validation_errors,
-            None,
-            None,
-            size,
-        )
+                let adapter_info = adapter.get_info();
+                // Any non-zero size works: the scaler is only consulted for the blit,
+                // which never runs offscreen. Using the logical size makes the example's
+                // printed scaler read "1x, offset 0,0" instead of a confusing 0x0.
+                let size = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
+                Self::build(
+                    instance,
+                    adapter,
+                    device,
+                    queue,
+                    adapter_info,
+                    device_lost,
+                    validation_errors,
+                    None,
+                    None,
+                    size,
+                )
+            })();
+            match attempt {
+                Ok(renderer) => {
+                    log_selected_backend(&renderer);
+                    return Ok(renderer);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or(RenderError::NoAdapter { backends: label }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2262,31 +2291,82 @@ fn backends_override() -> Option<wgpu::Backends> {
         .and_then(|raw| parse_backends(&raw))
 }
 
-fn new_instance() -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    if let Some(backends) = backends_override() {
-        descriptor.backends = backends;
+/// Default single-backend probe order when `WOLF_RENDER_BACKEND` is unset or unparseable.
+///
+/// Each candidate creates its own `wgpu::Instance` with only that backend enabled so an
+/// unselected driver's DLLs are not loaded into the process. On Windows `GL` is first per
+/// measured RSS (94.2 / 134.3 MiB title/day1 vs 159.5+ on Vulkan/DX12), with `Backends::all()`
+/// kept as the last-resort fallback.
+fn default_backend_order() -> &'static [wgpu::Backends] {
+    #[cfg(target_os = "windows")]
+    const ORDER: &[wgpu::Backends] = &[
+        wgpu::Backends::GL,
+        wgpu::Backends::VULKAN,
+        wgpu::Backends::DX12,
+        wgpu::Backends::all(),
+    ];
+    #[cfg(target_os = "android")]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::METAL];
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
+    ORDER
+}
+
+fn candidate_backends_from(override_backends: Option<wgpu::Backends>) -> Vec<wgpu::Backends> {
+    match override_backends {
+        Some(backends) => vec![backends],
+        None => default_backend_order().to_vec(),
     }
+}
+
+fn candidate_backends() -> Vec<wgpu::Backends> {
+    candidate_backends_from(backends_override())
+}
+
+fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = backends;
     wgpu::Instance::new(descriptor)
+}
+
+/// Log the selected backend/adapter to stdout (never stderr: windowed runs require 0 B stderr).
+fn log_selected_backend(renderer: &Renderer) {
+    let info = renderer.adapter_info();
+    println!(
+        "[wolf-render] selected backend={:?} adapter={} device_type={:?}",
+        info.backend, info.name, info.device_type
+    );
+}
+
+fn parse_adapter_preference(raw: &str) -> (wgpu::PowerPreference, bool) {
+    let mode = raw.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "low" | "lowpower" | "integrated" => (wgpu::PowerPreference::LowPower, false),
+        "high" | "highperformance" | "discrete" => (wgpu::PowerPreference::HighPerformance, false),
+        "none" => (wgpu::PowerPreference::None, false),
+        "fallback" | "software" => (wgpu::PowerPreference::LowPower, true),
+        _ => (wgpu::PowerPreference::LowPower, false),
+    }
 }
 
 /// Adapter preferences, with an escape hatch for a wedged or contended GPU.
 ///
-/// `WOLF_RENDER_ADAPTER` selects `high` (default), `low` (integrated / low-power),
-/// `none` (no preference) or `fallback` (software adapter).
+/// `WOLF_RENDER_ADAPTER` defaults to `low` (`LowPower` / integrated or low-power GPU first;
+/// on single-GPU desktops `LowPower` naturally selects the only discrete GPU). Explicit
+/// `high` (`highperformance` / `discrete`) restores `HighPerformance`; `none` sets no
+/// preference and `fallback` (`software`) forces a software adapter.
 fn adapter_options<'a, 'b>(
     compatible_surface: Option<&'a wgpu::Surface<'b>>,
 ) -> wgpu::RequestAdapterOptions<'a, 'b> {
-    let mode = std::env::var("WOLF_RENDER_ADAPTER")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let (power_preference, force_fallback_adapter) = match mode.as_str() {
-        "low" | "lowpower" | "integrated" => (wgpu::PowerPreference::LowPower, false),
-        "none" => (wgpu::PowerPreference::None, false),
-        "fallback" | "software" => (wgpu::PowerPreference::LowPower, true),
-        _ => (wgpu::PowerPreference::HighPerformance, false),
-    };
+    let raw = std::env::var("WOLF_RENDER_ADAPTER").unwrap_or_default();
+    let (power_preference, force_fallback_adapter) = parse_adapter_preference(&raw);
     wgpu::RequestAdapterOptions {
         power_preference,
         compatible_surface,
@@ -2298,6 +2378,7 @@ fn adapter_options<'a, 'b>(
 fn request_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'static>>,
+    backends: wgpu::Backends,
 ) -> Result<wgpu::Adapter, RenderError> {
     let options = adapter_options(compatible_surface);
     let fallback_allowed = !options.force_fallback_adapter;
@@ -2323,18 +2404,12 @@ fn request_adapter(
             )? {
                 Ok(adapter) => Ok(adapter),
                 Err(_) => Err(RenderError::NoAdapter {
-                    backends: format!(
-                        "{:?}",
-                        backends_override().unwrap_or_else(wgpu::Backends::all)
-                    ),
+                    backends: format!("{backends:?}"),
                 }),
             }
         }
         Err(_) => Err(RenderError::NoAdapter {
-            backends: format!(
-                "{:?}",
-                backends_override().unwrap_or_else(wgpu::Backends::all)
-            ),
+            backends: format!("{backends:?}"),
         }),
     }
 }
@@ -2352,6 +2427,7 @@ fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)
             label: Some("wolf-render device"),
             required_features: wgpu::Features::empty(),
             required_limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }),
         init_timeout(),
@@ -3166,6 +3242,76 @@ mod tests {
         assert_eq!(parse_backends("all"), Some(wgpu::Backends::all()));
         assert_eq!(parse_backends("  "), None);
         assert_eq!(parse_backends("mystery"), None);
+    }
+
+    #[test]
+    fn default_backend_order_uses_single_backends_before_fallback() {
+        let order = default_backend_order();
+        assert!(!order.is_empty());
+        assert!(order.iter().all(|b| !b.is_empty()));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                order,
+                &[
+                    wgpu::Backends::GL,
+                    wgpu::Backends::VULKAN,
+                    wgpu::Backends::DX12,
+                    wgpu::Backends::all(),
+                ]
+            );
+            for single in &order[..order.len() - 1] {
+                assert_eq!(single.bits().count_ones(), 1);
+            }
+        }
+        #[cfg(target_os = "android")]
+        assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+    }
+
+    #[test]
+    fn candidate_backends_respect_explicit_override_strictly() {
+        assert_eq!(
+            candidate_backends_from(None),
+            default_backend_order().to_vec()
+        );
+        for raw in ["all", "vulkan", "dx12", "gl", "vulkan+dx12"] {
+            let parsed = parse_backends(raw).expect("valid override");
+            let candidates = candidate_backends_from(Some(parsed));
+            assert_eq!(candidates, vec![parsed]);
+            if raw != "all" {
+                assert!(candidates[0] != wgpu::Backends::all());
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_preference_defaults_to_low_power_and_maps_explicit_modes() {
+        let low = (wgpu::PowerPreference::LowPower, false);
+        assert_eq!(parse_adapter_preference(""), low);
+        assert_eq!(parse_adapter_preference("   "), low);
+        assert_eq!(parse_adapter_preference("low"), low);
+        assert_eq!(parse_adapter_preference("lowpower"), low);
+        assert_eq!(parse_adapter_preference("integrated"), low);
+        assert_eq!(
+            parse_adapter_preference("HIGH"),
+            (wgpu::PowerPreference::HighPerformance, false)
+        );
+        assert_eq!(
+            parse_adapter_preference("highperformance"),
+            (wgpu::PowerPreference::HighPerformance, false)
+        );
+        assert_eq!(
+            parse_adapter_preference("discrete"),
+            (wgpu::PowerPreference::HighPerformance, false)
+        );
+        assert_eq!(
+            parse_adapter_preference("none"),
+            (wgpu::PowerPreference::None, false)
+        );
+        assert_eq!(
+            parse_adapter_preference("fallback"),
+            (wgpu::PowerPreference::LowPower, true)
+        );
     }
 
     #[test]

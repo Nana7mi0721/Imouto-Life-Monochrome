@@ -14,6 +14,7 @@ import dataclasses
 import datetime
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -269,6 +270,24 @@ def build_command(
     ]
 
 
+RENDER_SELECTION_RE = re.compile(
+    r"\[wolf-render\] selected backend=(\S+)\s+adapter=(.*?)\s+device_type=(\S+)"
+)
+
+
+def parse_render_selection(stdout: Optional[str]) -> dict[str, str]:
+    """Extract the selected backend/adapter/device_type line printed by wolf-render."""
+    matches = RENDER_SELECTION_RE.findall(stdout or "")
+    if not matches:
+        return {}
+    backend, adapter, device_type = matches[-1]
+    return {
+        "render_backend": backend,
+        "render_adapter": adapter.strip(),
+        "render_device_type": device_type,
+    }
+
+
 def bytes_to_mib(value: Optional[int | float]) -> Optional[float]:
     if value is None:
         return None
@@ -447,6 +466,24 @@ def format_markdown_report(summary: Mapping[str, Any]) -> str:
     if notes:
         lines.extend(["", "### Budget & Run Notes", *notes])
 
+    backend_lines: list[str] = []
+    for entry in summary.get("scenarios", []):
+        metrics = entry.get("metrics")
+        if not isinstance(metrics, Mapping):
+            continue
+        backend = metrics.get("render_backend")
+        adapter = metrics.get("render_adapter")
+        if not backend and not adapter:
+            continue
+        device_type = metrics.get("render_device_type")
+        suffix = f" ({device_type})" if device_type else ""
+        backend_lines.append(
+            f"- `{entry.get('name', '')}`: `{backend or 'N/A'}` / "
+            f"`{adapter or 'N/A'}`{suffix}"
+        )
+    if backend_lines:
+        lines.extend(["", "### Render Backend & Adapter", *backend_lines])
+
     binary_info = summary.get("binary") or {}
     size_bytes = binary_info.get("size_bytes")
     baseline_mb = float(binary_info.get("godot_baseline_mb", GODOT_BASELINE_WIN_MB))
@@ -539,6 +576,7 @@ def run_scenario(
     exit_code: Optional[int] = None
     stderr_tail = ""
     metrics: Optional[dict[str, Any]] = None
+    render_selection: dict[str, str] = {}
     status = "FAIL"
     reasons: list[str] = []
 
@@ -553,6 +591,7 @@ def run_scenario(
             check=False,
         )
         exit_code = completed.returncode
+        render_selection = parse_render_selection(completed.stdout)
         stderr_tail = (completed.stderr or "").strip()[-400:]
         if completed.returncode != 0:
             reasons.append(f"process exited with code {completed.returncode}")
@@ -583,6 +622,7 @@ def run_scenario(
     enriched_metrics: Optional[dict[str, Any]] = None
     if metrics is not None:
         enriched_metrics = dict(metrics)
+        enriched_metrics.update(render_selection)
         enriched_metrics["start_rss_mib"] = (
             round(bytes_to_mib(metrics.get("start_rss_bytes")), 3)
             if metrics.get("start_rss_bytes") is not None
