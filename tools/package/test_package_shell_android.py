@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import io
+import json
 import os
 import re
 import shutil
@@ -37,6 +39,27 @@ EXCLUDED_DESKTOP_FONTS = (
     "◆GenJyuuGothicX-P-Bold.ttf",
     "07やさしさゴシックボールド.ttf",
 )
+
+_TINY_PNG_BYTES: bytes | None = None
+_TINY_JPEG_BYTES: bytes | None = None
+
+
+def _tiny_image_bytes(suffix: str) -> bytes | None:
+    global _TINY_PNG_BYTES, _TINY_JPEG_BYTES
+    ext = suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg") or Image is None:
+        return None
+    if ext == ".png":
+        if _TINY_PNG_BYTES is None:
+            buf = io.BytesIO()
+            Image.new("RGBA", (1, 1), (12, 34, 56, 255)).save(buf, format="PNG")
+            _TINY_PNG_BYTES = buf.getvalue()
+        return _TINY_PNG_BYTES
+    if _TINY_JPEG_BYTES is None:
+        buf = io.BytesIO()
+        Image.new("RGB", (1, 1), (12, 34, 56)).save(buf, format="JPEG")
+        _TINY_JPEG_BYTES = buf.getvalue()
+    return _TINY_JPEG_BYTES
 
 sys.path.insert(0, str(PACKAGE_DIR))
 import release_data  # noqa: E402
@@ -79,6 +102,8 @@ class PackageShellAndroidTests(unittest.TestCase):
             "APKSIGNER",
             "GRADLE_BIN",
             "MEDIA_PACK_BIN",
+            "MEDIA_RAW_BIN",
+            "DELTA_MEDIA_TOOL",
             "JAVA21_HOME",
             "JAVA17_HOME",
         ):
@@ -103,7 +128,10 @@ class PackageShellAndroidTests(unittest.TestCase):
         for rel in selected_entries:
             target = mock_data.joinpath(*Path(rel).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(f"synthetic:{rel}\n".encode("utf-8"))
+            img_bytes = _tiny_image_bytes(target.suffix) if include_media else None
+            target.write_bytes(
+                img_bytes if img_bytes is not None else f"synthetic:{rel}\n".encode("utf-8")
+            )
 
         # Ensure both desktop-only fonts exist in source tree so exclusion is exercised.
         for font_name in EXCLUDED_DESKTOP_FONTS:
@@ -157,6 +185,9 @@ class PackageShellAndroidTests(unittest.TestCase):
                 "--out-dir",
                 "--system-save",
                 "--media-pak",
+                "--delta-src",
+                "--media-raw",
+                "--no-delta",
                 "--so",
                 "--skip-build",
                 "--skip-gradle",
@@ -1378,6 +1409,7 @@ exit {exit_code}
                     str(mock_data),
                     "--system-save",
                     str(clean_sys),
+                    "--no-delta",
                     "--skip-gradle",
                     "--stage-out",
                     str(stage_out),
@@ -1481,6 +1513,583 @@ exit {exit_code}
             sorted(p.name for p in (spaced_stage / "Data" / "Save").iterdir()),
             ["System.sav"],
         )
+
+    def _make_stub_media_raw(self, script_path: Path) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(
+            "#!/usr/bin/env bash\nexit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        script_path.chmod(0o755)
+        return script_path
+
+    def _make_recording_media_pack(
+        self, script_path: Path, call_log: Path, payload: bytes
+    ) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        payload_file = script_path.with_suffix(".payload")
+        payload_file.write_bytes(payload)
+        script_path.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+ROOT=""
+MANIFEST=""
+OUT=""
+PREFIXES=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root) ROOT="$2"; shift 2 ;;
+        --manifest) MANIFEST="$2"; shift 2 ;;
+        --output) OUT="$2"; shift 2 ;;
+        --include-prefix) PREFIXES+=("$2"); shift 2 ;;
+        --compression|--zstd-level) shift 2 ;;
+        *) echo "unexpected arg: $1" >&2; exit 2 ;;
+    esac
+done
+[ -n "$OUT" ] || {{ echo "missing --output" >&2; exit 2; }}
+python_bin="${{PYTHON_BIN:-python}}"
+"$python_bin" - {str(call_log)!r} "$ROOT" "$MANIFEST" "$OUT" "${{PREFIXES[@]}}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log_path = Path(sys.argv[1])
+entry = {{
+    "tool": "media_pack",
+    "root": str(Path(sys.argv[2]).resolve()),
+    "manifest": str(Path(sys.argv[3]).resolve()),
+    "output": sys.argv[4],
+    "prefixes": sys.argv[5:],
+}}
+with log_path.open("a", encoding="utf-8", newline="\\n") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+PY
+cp -- "$(dirname "$0")/{payload_file.name}" "$OUT"
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        script_path.chmod(0o755)
+        return script_path
+
+    def _make_mock_delta_media_py(self, script_path: Path, call_log: Path) -> Path:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(
+            f"""#!/usr/bin/env python3
+import argparse
+import json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--root", required=True)
+parser.add_argument("--manifest", required=True)
+parser.add_argument("--dest", required=True)
+parser.add_argument("--report-json")
+parser.add_argument("--raw-decoder")
+parser.add_argument("--include-prefix", action="append", default=[])
+parser.add_argument("--verify-only", action="store_true")
+parser.add_argument("--dry-run", action="store_true")
+args = parser.parse_args()
+
+dest = Path(args.dest).resolve()
+entry = {{
+    "tool": "delta_media",
+    "root": str(Path(args.root).resolve()),
+    "manifest": str(Path(args.manifest).resolve()),
+    "dest": str(dest),
+    "report_json": str(Path(args.report_json).resolve()) if args.report_json else None,
+    "raw_decoder": str(Path(args.raw_decoder).resolve()) if args.raw_decoder else None,
+    "prefixes": list(args.include_prefix),
+    "verify_only": bool(args.verify_only),
+    "dry_run": bool(args.dry_run),
+}}
+log_path = Path({str(call_log)!r})
+with log_path.open("a", encoding="utf-8", newline="\\n") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+
+if args.verify_only:
+    if args.report_json is not None:
+        raise SystemExit("error: --report-json cannot be combined with --verify-only")
+    if not dest.is_dir():
+        raise SystemExit(f"error: delta media staging tree missing: {{dest}}")
+    print(f"mock delta_media verified: {{dest}}")
+elif not args.dry_run:
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "Picture").mkdir(parents=True, exist_ok=True)
+    (dest / "Picture" / "delta_marker.txt").write_text("staged-by-mock-delta\\n", encoding="utf-8")
+    if args.report_json:
+        report_path = Path(args.report_json).resolve()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text('{{"schema":"mock-delta"}}\\n', encoding="utf-8")
+    print(f"mock delta_media staged: {{dest}}")
+else:
+    print(f"mock delta_media dry-run: {{dest}}")
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        return script_path
+
+    def test_delta_dry_run_default_plan_and_no_delta(self) -> None:
+        mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
+        version = "0.2.0-deltadry"
+        expected_delta_dir = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        self.assertFalse(expected_delta_dir.exists())
+
+        res_default = self._run_script(
+            [
+                "--version",
+                version,
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--skip-gradle",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(
+            res_default.returncode,
+            0,
+            msg=f"stdout:\n{res_default.stdout}\nstderr:\n{res_default.stderr}",
+        )
+        self.assertIn(f"work/out/delta/shell-{version}/media-src", res_default.stdout)
+        self.assertIn(f"work/out/delta/shell-{version}/delta-report.json", res_default.stdout)
+        self.assertIn("lossless delta staging:", res_default.stdout)
+        self.assertIn("dry-run: 733 media files (", res_default.stdout)
+        self.assertFalse(expected_delta_dir.exists())
+
+        # --no-delta skips delta_media.py and packs directly from data-root.
+        res_no_delta = self._run_script(
+            [
+                "--version",
+                version,
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--no-delta",
+                "--skip-gradle",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(
+            res_no_delta.returncode,
+            0,
+            msg=f"stdout:\n{res_no_delta.stdout}\nstderr:\n{res_no_delta.stderr}",
+        )
+        self.assertIn("disabled (--no-delta)", res_no_delta.stdout)
+        self.assertNotIn("delta-report.json", res_no_delta.stdout)
+        self.assertIn("would pack raw media prefixes", res_no_delta.stdout)
+
+        # --delta-src in --dry-run plans --verify-only reuse.
+        existing_delta = self.root / "reused_delta" / "media-src"
+        existing_delta.mkdir(parents=True, exist_ok=True)
+        res_reuse = self._run_script(
+            [
+                "--version",
+                version,
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--delta-src",
+                str(existing_delta),
+                "--skip-gradle",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(
+            res_reuse.returncode,
+            0,
+            msg=f"stdout:\n{res_reuse.stdout}\nstderr:\n{res_reuse.stderr}",
+        )
+        self.assertIn("verify-reuse", res_reuse.stdout)
+        self.assertIn("--verify-only", res_reuse.stdout)
+        self.assertNotIn("would write report", res_reuse.stdout)
+
+    def test_delta_src_and_no_delta_conflict_and_validation(self) -> None:
+        mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
+        valid_delta_dir = self.root / "conflict_case" / "media-src"
+        valid_delta_dir.mkdir(parents=True, exist_ok=True)
+
+        # Conflict: --delta-src + --no-delta must fail.
+        res_conflict = self._run_script(
+            [
+                "--version",
+                "0.2.0-conflict",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--delta-src",
+                str(valid_delta_dir),
+                "--no-delta",
+                "--dry-run",
+            ]
+        )
+        self.assertNotEqual(res_conflict.returncode, 0)
+        self.assertIn("--delta-src", res_conflict.stderr)
+        self.assertIn("--no-delta", res_conflict.stderr)
+
+        # Missing --delta-src directory fails.
+        res_missing = self._run_script(
+            [
+                "--version",
+                "0.2.0-conflict",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--delta-src",
+                str(self.root / "missing" / "media-src"),
+                "--dry-run",
+            ]
+        )
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertIn("missing", res_missing.stderr.lower())
+
+        # Wrong basename for --delta-src fails.
+        wrong_name_dir = self.root / "not-media-src"
+        wrong_name_dir.mkdir(parents=True, exist_ok=True)
+        res_bad_name = self._run_script(
+            [
+                "--version",
+                "0.2.0-conflict",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--delta-src",
+                str(wrong_name_dir),
+                "--dry-run",
+            ]
+        )
+        self.assertNotEqual(res_bad_name.returncode, 0)
+        self.assertIn("media-src", res_bad_name.stderr)
+
+    def test_media_raw_cli_and_env_override_and_invalid_error(self) -> None:
+        mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
+        env_raw = self._make_stub_media_raw(
+            self.root / "raw env dir" / "env media-raw.sh"
+        )
+        cli_raw = self._make_stub_media_raw(
+            self.root / "raw cli dir" / "cli media-raw.sh"
+        )
+        bad_raw = self.root / "no-such-media-raw"
+
+        base_dry_args = [
+            "--version",
+            "0.2.0-raw",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--skip-gradle",
+            "--dry-run",
+        ]
+
+        # 1) MEDIA_RAW_BIN env override is detected in --dry-run (spaces supported).
+        env_with_raw = self._clean_env()
+        env_with_raw["MEDIA_RAW_BIN"] = str(env_raw)
+        res_env_dry = self._run_script(base_dry_args, env=env_with_raw)
+        self.assertEqual(
+            res_env_dry.returncode,
+            0,
+            msg=f"stdout:\n{res_env_dry.stdout}\nstderr:\n{res_env_dry.stderr}",
+        )
+        self.assertIn("media-raw available:", res_env_dry.stdout)
+        self.assertIn("env media-raw.sh", res_env_dry.stdout)
+
+        # 2) --media-raw CLI takes precedence over MEDIA_RAW_BIN env var.
+        res_cli_dry = self._run_script(
+            [*base_dry_args, "--media-raw", str(cli_raw)], env=env_with_raw
+        )
+        self.assertEqual(
+            res_cli_dry.returncode,
+            0,
+            msg=f"stdout:\n{res_cli_dry.stdout}\nstderr:\n{res_cli_dry.stderr}",
+        )
+        self.assertIn("media-raw available:", res_cli_dry.stdout)
+        self.assertIn("cli media-raw.sh", res_cli_dry.stdout)
+        self.assertNotIn("env media-raw.sh", res_cli_dry.stdout)
+
+        # 3) Invalid MEDIA_RAW_BIN warns in --dry-run and fails in real run.
+        env_bad = self._clean_env()
+        env_bad["MEDIA_RAW_BIN"] = str(bad_raw)
+        res_env_bad_dry = self._run_script(base_dry_args, env=env_bad)
+        self.assertEqual(res_env_bad_dry.returncode, 0, msg=res_env_bad_dry.stderr)
+        self.assertIn("MEDIA_RAW_BIN", res_env_bad_dry.stderr)
+
+        with self._preserve_default_media_pak():
+            res_env_bad_real = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-raw",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--skip-gradle",
+                ],
+                env=env_bad,
+            )
+            self.assertNotEqual(res_env_bad_real.returncode, 0)
+            self.assertIn("MEDIA_RAW_BIN", res_env_bad_real.stderr)
+
+        # 4) Invalid --media-raw warns in --dry-run and fails in real run (even if MEDIA_RAW_BIN is valid).
+        res_cli_bad_dry = self._run_script(
+            [*base_dry_args, "--media-raw", str(bad_raw)], env=env_with_raw
+        )
+        self.assertEqual(res_cli_bad_dry.returncode, 0, msg=res_cli_bad_dry.stderr)
+        self.assertIn("--media-raw", res_cli_bad_dry.stderr)
+
+        with self._preserve_default_media_pak():
+            res_cli_bad_real = self._run_script(
+                [
+                    "--version",
+                    "0.2.0-raw",
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--media-raw",
+                    str(bad_raw),
+                    "--skip-gradle",
+                ],
+                env=env_with_raw,
+            )
+            self.assertNotEqual(res_cli_bad_real.returncode, 0)
+            self.assertIn("--media-raw", res_cli_bad_real.stderr)
+
+    def test_delta_e2e_default_reuse_verify_only_and_no_delta_paths(self) -> None:
+        mock_data, clean_sys, prebuilt_pak, _ = self._create_synthetic_inputs(
+            include_media=True
+        )
+        game_dat_sentinel = b"ORIGINAL-DATA-ROOT-GAME-DAT-SENTINEL-BYTES"
+        (mock_data / "BasicData" / "Game.dat").write_bytes(game_dat_sentinel)
+
+        call_log = self.root / "e2e_calls.jsonl"
+        mock_delta_py = self._make_mock_delta_media_py(
+            self.root / "mock delta dir" / "mock_delta_media.py", call_log
+        )
+        packed_payload = b"WOLFPAK-mock-delta-packed-payload-v2"
+        mock_pack = self._make_recording_media_pack(
+            self.root / "mock pack dir" / "mock_media_pack.sh",
+            call_log,
+            packed_payload,
+        )
+        mock_raw = self._make_stub_media_raw(
+            self.root / "mock raw dir" / "mock_media_raw.sh"
+        )
+
+        base_env = self._clean_env()
+        base_env["DELTA_MEDIA_TOOL"] = str(mock_delta_py)
+        base_env["MEDIA_PACK_BIN"] = str(mock_pack)
+
+        def read_calls() -> list[dict[str, object]]:
+            if not call_log.is_file():
+                return []
+            return [
+                json.loads(line)
+                for line in call_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+
+        def reset_log() -> None:
+            if call_log.exists():
+                call_log.unlink()
+
+        unique_ver = f"0.2.0-e2e-{os.getpid()}"
+        default_delta_parent = REPO_ROOT / "work" / "out" / "delta" / f"shell-{unique_ver}"
+        default_delta_dest = default_delta_parent / "media-src"
+        default_delta_report = default_delta_parent / "delta-report.json"
+
+        try:
+            with self._preserve_default_media_pak():
+                # A) Default build-pack: runs delta_media.py -> media-pack(--root delta dest) -> Step 3 stage(--root original DATA_ROOT).
+                reset_log()
+                stage_default = self.root / "stage_e2e_default"
+                res_a = self._run_script(
+                    [
+                        "--version",
+                        unique_ver,
+                        "--data-root",
+                        str(mock_data),
+                        "--system-save",
+                        str(clean_sys),
+                        "--media-raw",
+                        str(mock_raw),
+                        "--skip-gradle",
+                        "--stage-out",
+                        str(stage_default),
+                    ],
+                    env=base_env,
+                )
+                self.assertEqual(
+                    res_a.returncode,
+                    0,
+                    msg=f"stdout:\n{res_a.stdout}\nstderr:\n{res_a.stderr}",
+                )
+                calls_a = read_calls()
+                self.assertEqual(
+                    [c["tool"] for c in calls_a], ["delta_media", "media_pack"]
+                )
+                delta_call, pack_call = calls_a
+                self.assertEqual(Path(str(delta_call["root"])), mock_data.resolve())
+                self.assertEqual(Path(str(delta_call["manifest"])), MANIFEST_PATH.resolve())
+                self.assertEqual(Path(str(delta_call["dest"])), default_delta_dest.resolve())
+                self.assertEqual(
+                    Path(str(delta_call["report_json"])), default_delta_report.resolve()
+                )
+                self.assertEqual(
+                    Path(str(delta_call["raw_decoder"])), mock_raw.resolve()
+                )
+                self.assertFalse(delta_call["verify_only"])
+                self.assertEqual(
+                    delta_call["prefixes"],
+                    [
+                        "Picture/",
+                        "cg/",
+                        "BGM/",
+                        "SE/",
+                        "CharaChip/",
+                        "SystemFile/",
+                        "BalloonBase_CafeLatte/",
+                    ],
+                )
+                # media-pack MUST receive the delta staging tree, NOT original DATA_ROOT.
+                self.assertEqual(
+                    Path(str(pack_call["root"])), default_delta_dest.resolve()
+                )
+                # Step 3 staging MUST still read non-media files from original DATA_ROOT.
+                self.assertEqual(
+                    (stage_default / "Data" / "BasicData" / "Game.dat").read_bytes(),
+                    game_dat_sentinel,
+                )
+                self.assertEqual(
+                    (stage_default / "Data" / "media.pak").read_bytes(),
+                    packed_payload,
+                )
+
+                # B) --delta-src reuse: runs delta_media.py --verify-only (no --report-json), then media-pack(--root DELTA_SRC).
+                reset_log()
+                reused_delta = self.root / "prebuilt delta tree" / "media-src"
+                reused_delta.mkdir(parents=True, exist_ok=True)
+                stage_reuse = self.root / "stage_e2e_reuse"
+                env_reuse = dict(base_env)
+                env_reuse["MEDIA_RAW_BIN"] = str(mock_raw)
+                res_b = self._run_script(
+                    [
+                        "--version",
+                        unique_ver,
+                        "--data-root",
+                        str(mock_data),
+                        "--system-save",
+                        str(clean_sys),
+                        "--delta-src",
+                        str(reused_delta),
+                        "--skip-gradle",
+                        "--stage-out",
+                        str(stage_reuse),
+                    ],
+                    env=env_reuse,
+                )
+                self.assertEqual(
+                    res_b.returncode,
+                    0,
+                    msg=f"stdout:\n{res_b.stdout}\nstderr:\n{res_b.stderr}",
+                )
+                calls_b = read_calls()
+                self.assertEqual(
+                    [c["tool"] for c in calls_b], ["delta_media", "media_pack"]
+                )
+                self.assertTrue(calls_b[0]["verify_only"])
+                self.assertIsNone(calls_b[0]["report_json"])
+                self.assertEqual(
+                    Path(str(calls_b[0]["dest"])), reused_delta.resolve()
+                )
+                self.assertEqual(
+                    Path(str(calls_b[0]["raw_decoder"])), mock_raw.resolve()
+                )
+                self.assertEqual(
+                    Path(str(calls_b[1]["root"])), reused_delta.resolve()
+                )
+                self.assertEqual(
+                    (stage_reuse / "Data" / "BasicData" / "Game.dat").read_bytes(),
+                    game_dat_sentinel,
+                )
+
+                # C) --no-delta: skips delta_media.py and media-raw completely; packs directly from original DATA_ROOT.
+                reset_log()
+                stage_nodelta = self.root / "stage_e2e_nodelta"
+                env_nodelta = dict(base_env)
+                env_nodelta["MEDIA_RAW_BIN"] = str(self.root / "missing-raw-ignored")
+                res_c = self._run_script(
+                    [
+                        "--version",
+                        unique_ver,
+                        "--data-root",
+                        str(mock_data),
+                        "--system-save",
+                        str(clean_sys),
+                        "--no-delta",
+                        "--skip-gradle",
+                        "--stage-out",
+                        str(stage_nodelta),
+                    ],
+                    env=env_nodelta,
+                )
+                self.assertEqual(
+                    res_c.returncode,
+                    0,
+                    msg=f"stdout:\n{res_c.stdout}\nstderr:\n{res_c.stderr}",
+                )
+                calls_c = read_calls()
+                self.assertEqual([c["tool"] for c in calls_c], ["media_pack"])
+                self.assertEqual(
+                    Path(str(calls_c[0]["root"])), mock_data.resolve()
+                )
+                self.assertEqual(
+                    (stage_nodelta / "Data" / "BasicData" / "Game.dat").read_bytes(),
+                    game_dat_sentinel,
+                )
+
+                # D) Prebuilt --media-pak: skips delta_media.py, media-raw, and media-pack.
+                reset_log()
+                stage_prebuilt = self.root / "stage_e2e_prebuilt"
+                res_d = self._run_script(
+                    [
+                        "--version",
+                        unique_ver,
+                        "--data-root",
+                        str(mock_data),
+                        "--system-save",
+                        str(clean_sys),
+                        "--media-pak",
+                        str(prebuilt_pak),
+                        "--delta-src",
+                        str(reused_delta),
+                        "--skip-gradle",
+                        "--stage-out",
+                        str(stage_prebuilt),
+                    ],
+                    env=base_env,
+                )
+                self.assertEqual(
+                    res_d.returncode,
+                    0,
+                    msg=f"stdout:\n{res_d.stdout}\nstderr:\n{res_d.stderr}",
+                )
+                self.assertEqual(read_calls(), [])
+                self.assertEqual(
+                    (stage_prebuilt / "Data" / "media.pak").read_bytes(),
+                    prebuilt_pak.read_bytes(),
+                )
+        finally:
+            if default_delta_parent.exists():
+                shutil.rmtree(default_delta_parent, ignore_errors=True)
 
 
 if __name__ == "__main__":

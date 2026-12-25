@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +15,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from PIL import Image
+
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parents[1]
 SCRIPT_PATH = REPO_ROOT / "tools" / "package-shell.sh"
@@ -20,6 +24,18 @@ MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
 
 sys.path.insert(0, str(PACKAGE_DIR))
 import release_data  # noqa: E402
+
+
+def _tiny_image_bytes(fmt: str) -> bytes:
+    buf = io.BytesIO()
+    mode = "RGBA" if fmt == "PNG" else "RGB"
+    color = (12, 34, 56, 255) if fmt == "PNG" else (12, 34, 56)
+    Image.new(mode, (1, 1), color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+TINY_PNG_BYTES = _tiny_image_bytes("PNG")
+TINY_JPEG_BYTES = _tiny_image_bytes("JPEG")
 
 
 def _require_bash() -> str:
@@ -74,7 +90,13 @@ class PackageShellTests(unittest.TestCase):
         for rel in release_data.read_manifest(MANIFEST_PATH):
             target = mock_data.joinpath(*Path(rel).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(f"mock:{rel}".encode("utf-8"))
+            suffix = target.suffix.lower()
+            if suffix == ".png":
+                target.write_bytes(TINY_PNG_BYTES)
+            elif suffix in (".jpg", ".jpeg"):
+                target.write_bytes(TINY_JPEG_BYTES)
+            else:
+                target.write_bytes(f"mock:{rel}".encode("utf-8"))
 
         save_dir = mock_data / "Save"
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -86,27 +108,94 @@ class PackageShellTests(unittest.TestCase):
         clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
         return mock_exe, mock_data, clean_sys
 
-    def _create_stub_media_pack(self) -> Path:
+    def _create_stub_media_pack(self, record_path: Path | None = None) -> Path:
         stub = self.root / "stub-media-pack.sh"
+        record_block = ""
+        if record_path is not None:
+            record_block = (
+                f"printf '%s\\n' \"$ROOT\" > \"{record_path.as_posix()}\"\n"
+            )
         stub.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             "OUT=''\n"
+            "ROOT=''\n"
             "PREFIXES=()\n"
             "while [ \"$#\" -gt 0 ]; do\n"
             "  case \"$1\" in\n"
+            "    --root) ROOT=\"$2\"; shift 2 ;;\n"
             "    --output) OUT=\"$2\"; shift 2 ;;\n"
             "    --include-prefix) PREFIXES+=(\"$2\"); shift 2 ;;\n"
-            "    --root|--manifest|--compression|--zstd-level) shift 2 ;;\n"
+            "    --manifest|--compression|--zstd-level) shift 2 ;;\n"
             "    *) echo \"unexpected arg: $1\" >&2; exit 2 ;;\n"
             "  esac\n"
             "done\n"
             "[ -n \"$OUT\" ] || { echo 'missing --output' >&2; exit 2; }\n"
-            "printf 'WOLFPAK-stub:%s\\n' \"${PREFIXES[*]}\" > \"$OUT\"\n",
+            + record_block
+            + "printf 'WOLFPAK-stub:%s\\n' \"${PREFIXES[*]}\" > \"$OUT\"\n",
             encoding="utf-8",
             newline="\n",
         )
         stub.chmod(0o755)
+        return stub
+
+    def _create_stub_media_raw(self, path: Path | None = None) -> Path:
+        stub = path or (self.root / "stub-media-raw.sh")
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub.chmod(0o755)
+        return stub
+
+    def _create_stub_delta_media(self, record_path: Path) -> Path:
+        stub = self.root / "stub_delta_media.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import argparse\n"
+            "import json\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "\n"
+            "parser = argparse.ArgumentParser()\n"
+            "parser.add_argument('--root', required=True)\n"
+            "parser.add_argument('--manifest', required=True)\n"
+            "parser.add_argument('--dest', required=True)\n"
+            "parser.add_argument('--report-json')\n"
+            "parser.add_argument('--raw-decoder')\n"
+            "parser.add_argument('--include-prefix', action='append', default=[])\n"
+            "parser.add_argument('--verify-only', action='store_true')\n"
+            "parser.add_argument('--dry-run', action='store_true')\n"
+            "args = parser.parse_args()\n"
+            "record = {\n"
+            "    'root': str(Path(args.root).resolve()),\n"
+            "    'manifest': str(Path(args.manifest).resolve()),\n"
+            "    'dest': str(Path(args.dest).resolve()),\n"
+            "    'report_json': str(Path(args.report_json).resolve()) if args.report_json else None,\n"
+            "    'raw_decoder': str(Path(args.raw_decoder).resolve()) if args.raw_decoder else None,\n"
+            "    'include_prefix': args.include_prefix,\n"
+            "    'verify_only': args.verify_only,\n"
+            "    'dry_run': args.dry_run,\n"
+            "}\n"
+            f"Path({str(record_path)!r}).write_text(json.dumps(record), encoding='utf-8')\n"
+            "dest = Path(args.dest)\n"
+            "if args.verify_only:\n"
+            "    if not dest.is_dir():\n"
+            "        raise SystemExit(f'error: missing delta dest: {dest}')\n"
+            "else:\n"
+            "    dest.mkdir(parents=True, exist_ok=True)\n"
+            "    (dest / '.delta_stub_marker').write_text('ok', encoding='utf-8')\n"
+            "    if args.report_json:\n"
+            "        rp = Path(args.report_json)\n"
+            "        rp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        rp.write_text(json.dumps({'schema': 'stub'}), encoding='utf-8')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
         return stub
 
     def test_help_exits_zero(self) -> None:
@@ -126,6 +215,9 @@ class PackageShellTests(unittest.TestCase):
             "--system-save",
             "--exe",
             "--pack-media",
+            "--delta-src",
+            "--media-raw",
+            "--no-delta",
             "--media-pack",
             "--nsis",
             "--skip-build",
@@ -360,13 +452,15 @@ class PackageShellTests(unittest.TestCase):
         bash = _require_bash()
         mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
         out_dir = self.root / "dist-pack-dry"
+        version = "9.9.9-packdry"
+        delta_dir = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
 
         result = subprocess.run(
             [
                 bash,
                 str(SCRIPT_PATH),
                 "--version",
-                "9.9.9-packdry",
+                version,
                 "--dry-run",
                 "--pack-media",
                 "--exe",
@@ -390,22 +484,104 @@ class PackageShellTests(unittest.TestCase):
         )
         self.assertIn("[dry-run]", result.stdout)
         self.assertIn("pack-media", result.stdout)
+        self.assertIn("delta-media : enabled", result.stdout)
+        self.assertIn("delta_media.py", result.stdout)
+        self.assertIn(f"work/out/delta/shell-{version}/media-src", result.stdout)
+        self.assertIn(f"work/out/delta/shell-{version}/delta-report.json", result.stdout)
+        self.assertIn("media-raw", result.stdout)
         self.assertIn("temporary media.pak", result.stdout)
         self.assertFalse(out_dir.exists(), msg="dry-run must not create out_dir")
+        self.assertFalse(delta_dir.exists(), msg="dry-run must not create delta dir")
         self.assertFalse(
             (mock_data / "media.pak").exists(),
             msg="dry-run must not create media.pak in data_root",
         )
+
+        # --no-delta dry-run
+        no_delta_res = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--dry-run",
+                "--pack-media",
+                "--no-delta",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            no_delta_res.returncode,
+            0,
+            msg=f"stdout:\n{no_delta_res.stdout}\nstderr:\n{no_delta_res.stderr}",
+        )
+        self.assertIn("disabled (--no-delta)", no_delta_res.stdout)
+        self.assertNotIn("delta_media.py", no_delta_res.stdout)
+
+        # --delta-src dry-run
+        reuse_dir = self.root / "dry_reuse" / "media-src"
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+        delta_src_res = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            delta_src_res.returncode,
+            0,
+            msg=f"stdout:\n{delta_src_res.stdout}\nstderr:\n{delta_src_res.stderr}",
+        )
+        self.assertIn("verify-only", delta_src_res.stdout)
+        self.assertIn("--verify-only", delta_src_res.stdout)
 
     def test_pack_media_end_to_end_packs_temporary_media_pak_and_excludes_loose_media(
         self,
     ) -> None:
         bash = _require_bash()
         mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
-        stub_media_pack = self._create_stub_media_pack()
+        media_pack_root_log = self.root / "media-pack-root.txt"
+        stub_media_pack = self._create_stub_media_pack(record_path=media_pack_root_log)
         out_dir = self.root / "dist-pack-media"
         version = "9.9.9-pack"
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+
+        failing_delta = self.root / "fail_delta_media.py"
+        failing_delta.write_text(
+            "raise SystemExit('delta_media.py must not run with --no-delta')\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["DELTA_MEDIA_TOOL"] = str(failing_delta)
 
         before_tmp = set((REPO_ROOT / "work" / "out").glob("package-shell-media.*"))
         result = subprocess.run(
@@ -424,10 +600,12 @@ class PackageShellTests(unittest.TestCase):
                 "--out-dir",
                 str(out_dir),
                 "--pack-media",
+                "--no-delta",
                 "--media-pack",
                 str(stub_media_pack),
             ],
             cwd=REPO_ROOT,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -437,6 +615,8 @@ class PackageShellTests(unittest.TestCase):
             0,
             msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
+        recorded_root = Path(media_pack_root_log.read_text(encoding="utf-8").strip()).resolve()
+        self.assertEqual(recorded_root, mock_data.resolve())
 
         # Source data_root must stay untouched and temporary media dir must be cleaned up.
         self.assertFalse((mock_data / "media.pak").exists())
@@ -588,6 +768,7 @@ class PackageShellTests(unittest.TestCase):
                 "--out-dir",
                 str(out_dir),
                 "--pack-media",
+                "--no-delta",
             ],
             cwd=REPO_ROOT,
             env=env_ok,
@@ -624,6 +805,7 @@ class PackageShellTests(unittest.TestCase):
                 "--out-dir",
                 str(self.root / "dist-env-media-pack-bad"),
                 "--pack-media",
+                "--no-delta",
             ],
             cwd=REPO_ROOT,
             env=env_bad,
@@ -696,6 +878,475 @@ class PackageShellTests(unittest.TestCase):
             self.assertEqual(
                 zf.read(f"{package_name}/Data/Save/System.sav"),
                 spaced_sys.read_bytes(),
+            )
+
+    def test_delta_src_and_no_delta_conflict_and_invalid_delta_src_fail(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        reuse_dir = self.root / "conflict" / "media-src"
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+
+        conflict = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-conflict",
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--no-delta",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("--delta-src", conflict.stderr)
+        self.assertIn("--no-delta", conflict.stderr)
+
+        # Missing --delta-src directory fails clearly.
+        missing = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-conflict",
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(self.root / "nope" / "media-src"),
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("missing", missing.stderr.lower())
+
+        # Wrong basename for --delta-src fails clearly.
+        bad_name = self.root / "wrong-name"
+        bad_name.mkdir(parents=True, exist_ok=True)
+        wrong = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-conflict",
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(bad_name),
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("media-src", wrong.stderr)
+
+    def test_media_raw_flag_and_env_override_and_invalid_errors(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        stub_media_pack = self._create_stub_media_pack()
+        delta_log = self.root / "delta-args-raw.json"
+        stub_delta = self._create_stub_delta_media(delta_log)
+        reuse_dir = self.root / "raw_reuse" / "media-src"
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1) MEDIA_RAW_BIN with spaces in path works end-to-end.
+        spaced_raw = self._create_stub_media_raw(
+            self.root / "raw tools space" / "stub media-raw.sh"
+        )
+        env_ok = os.environ.copy()
+        env_ok["MEDIA_RAW_BIN"] = str(spaced_raw)
+        env_ok["DELTA_MEDIA_TOOL"] = str(stub_delta)
+        res_env = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawenv",
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(self.root / "dist-raw-env"),
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            env=env_ok,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_env.returncode,
+            0,
+            msg=f"stdout:\n{res_env.stdout}\nstderr:\n{res_env.stderr}",
+        )
+        recorded = json.loads(delta_log.read_text(encoding="utf-8"))
+        self.assertEqual(Path(recorded["raw_decoder"]).resolve(), spaced_raw.resolve())
+
+        # 2) --media-raw takes precedence over MEDIA_RAW_BIN.
+        flag_raw = self._create_stub_media_raw(self.root / "flag-media-raw.sh")
+        env_override = os.environ.copy()
+        env_override["MEDIA_RAW_BIN"] = str(self.root / "nonexistent-env-raw")
+        env_override["DELTA_MEDIA_TOOL"] = str(stub_delta)
+        res_flag = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawflag",
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(self.root / "dist-raw-flag"),
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-raw",
+                str(flag_raw),
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            env=env_override,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_flag.returncode,
+            0,
+            msg=f"stdout:\n{res_flag.stdout}\nstderr:\n{res_flag.stderr}",
+        )
+        recorded_flag = json.loads(delta_log.read_text(encoding="utf-8"))
+        self.assertEqual(
+            Path(recorded_flag["raw_decoder"]).resolve(), flag_raw.resolve()
+        )
+
+        # 3) Non-executable --media-raw fails fast in real run and warns in dry-run.
+        non_exec = self.root / "not-executable.txt"
+        non_exec.write_bytes(b"plain text without shebang")
+        non_exec.chmod(0o644)
+
+        res_bad_flag = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawbad",
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(self.root / "dist-raw-bad-flag"),
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-raw",
+                str(non_exec),
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            env={"PATH": os.environ["PATH"], "DELTA_MEDIA_TOOL": str(stub_delta)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_flag.returncode, 0)
+        self.assertIn("--media-raw", res_bad_flag.stderr)
+
+        res_bad_flag_dry = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawbad",
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-raw",
+                str(non_exec),
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bad_flag_dry.returncode, 0, msg=res_bad_flag_dry.stderr)
+        self.assertIn("--media-raw", res_bad_flag_dry.stderr)
+
+        # 4) Missing MEDIA_RAW_BIN fails fast in real run and warns in dry-run.
+        env_bad_raw = os.environ.copy()
+        env_bad_raw["MEDIA_RAW_BIN"] = str(self.root / "missing-media-raw")
+        env_bad_raw["DELTA_MEDIA_TOOL"] = str(stub_delta)
+        res_bad_env = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawbadenv",
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(self.root / "dist-raw-bad-env"),
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            env=env_bad_raw,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_env.returncode, 0)
+        self.assertIn("MEDIA_RAW_BIN", res_bad_env.stderr)
+
+        res_bad_env_dry = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                "9.9.9-rawbadenv",
+                "--dry-run",
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+            ],
+            cwd=REPO_ROOT,
+            env=env_bad_raw,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bad_env_dry.returncode, 0, msg=res_bad_env_dry.stderr)
+        self.assertIn("MEDIA_RAW_BIN", res_bad_env_dry.stderr)
+
+    def test_pack_media_default_delta_routes_media_pack_to_delta_dir_and_stage_ios_to_data_root(
+        self,
+    ) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        media_pack_root_log = self.root / "media-pack-delta-root.txt"
+        stub_media_pack = self._create_stub_media_pack(record_path=media_pack_root_log)
+        stub_media_raw = self._create_stub_media_raw()
+        delta_log = self.root / "delta-args-default.json"
+        stub_delta = self._create_stub_delta_media(delta_log)
+        out_dir = self.root / "dist-delta-default"
+        version = "9.9.9-deltae2e"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        expected_delta_parent = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        expected_delta_dest = expected_delta_parent / "media-src"
+        expected_delta_report = expected_delta_parent / "delta-report.json"
+
+        env = os.environ.copy()
+        env["DELTA_MEDIA_TOOL"] = str(stub_delta)
+        try:
+            result = subprocess.run(
+                [
+                    bash,
+                    str(SCRIPT_PATH),
+                    "--version",
+                    version,
+                    "--skip-build",
+                    "--exe",
+                    str(mock_exe),
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--out-dir",
+                    str(out_dir),
+                    "--pack-media",
+                    "--media-raw",
+                    str(stub_media_raw),
+                    "--media-pack",
+                    str(stub_media_pack),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+            recorded = json.loads(delta_log.read_text(encoding="utf-8"))
+            self.assertEqual(Path(recorded["root"]).resolve(), mock_data.resolve())
+            self.assertEqual(Path(recorded["manifest"]).resolve(), MANIFEST_PATH.resolve())
+            self.assertEqual(Path(recorded["dest"]).resolve(), expected_delta_dest.resolve())
+            self.assertEqual(
+                Path(recorded["report_json"]).resolve(),
+                expected_delta_report.resolve(),
+            )
+            self.assertEqual(
+                Path(recorded["raw_decoder"]).resolve(), stub_media_raw.resolve()
+            )
+            self.assertFalse(recorded["verify_only"])
+            self.assertEqual(recorded["include_prefix"], list(release_data.MEDIA_PREFIXES))
+            self.assertTrue(expected_delta_report.is_file())
+
+            # media-pack must read from the delta staging dir, NOT DATA_ROOT.
+            mp_root = Path(media_pack_root_log.read_text(encoding="utf-8").strip()).resolve()
+            self.assertEqual(mp_root, expected_delta_dest.resolve())
+            self.assertNotEqual(mp_root, mock_data.resolve())
+
+            # stage-ios must still read non-media data from original DATA_ROOT.
+            zip_path = out_dir / f"{package_name}.zip"
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn(f"{package_name}/Data/media.pak", names)
+                self.assertIn(f"{package_name}/Data/BasicData/Game.dat", names)
+                self.assertEqual(
+                    zf.read(f"{package_name}/Data/BasicData/Game.dat"),
+                    (mock_data / "BasicData" / "Game.dat").read_bytes(),
+                )
+                self.assertEqual(
+                    zf.read(f"{package_name}/Data/Save/System.sav"),
+                    clean_sys.read_bytes(),
+                )
+        finally:
+            if expected_delta_parent.exists():
+                shutil.rmtree(expected_delta_parent, ignore_errors=True)
+
+    def test_pack_media_delta_src_verify_only_end_to_end(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
+        media_pack_root_log = self.root / "media-pack-verify-root.txt"
+        stub_media_pack = self._create_stub_media_pack(record_path=media_pack_root_log)
+        stub_media_raw = self._create_stub_media_raw()
+        delta_log = self.root / "delta-args-verify.json"
+        stub_delta = self._create_stub_delta_media(delta_log)
+        reuse_dir = self.root / "prebuilt_delta" / "media-src"
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self.root / "dist-delta-verify"
+        version = "9.9.9-deltaverify"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        unused_default_delta = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+
+        env = os.environ.copy()
+        env["DELTA_MEDIA_TOOL"] = str(stub_delta)
+        result = subprocess.run(
+            [
+                bash,
+                str(SCRIPT_PATH),
+                "--version",
+                version,
+                "--skip-build",
+                "--exe",
+                str(mock_exe),
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--out-dir",
+                str(out_dir),
+                "--pack-media",
+                "--delta-src",
+                str(reuse_dir),
+                "--media-raw",
+                str(stub_media_raw),
+                "--media-pack",
+                str(stub_media_pack),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+        recorded = json.loads(delta_log.read_text(encoding="utf-8"))
+        self.assertTrue(recorded["verify_only"])
+        self.assertIsNone(recorded["report_json"])
+        self.assertEqual(Path(recorded["dest"]).resolve(), reuse_dir.resolve())
+        self.assertEqual(Path(recorded["root"]).resolve(), mock_data.resolve())
+        self.assertEqual(
+            Path(recorded["raw_decoder"]).resolve(), stub_media_raw.resolve()
+        )
+        self.assertFalse(unused_default_delta.exists())
+
+        mp_root = Path(media_pack_root_log.read_text(encoding="utf-8").strip()).resolve()
+        self.assertEqual(mp_root, reuse_dir.resolve())
+
+        zip_path = out_dir / f"{package_name}.zip"
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            self.assertEqual(
+                zf.read(f"{package_name}/Data/BasicData/Game.dat"),
+                (mock_data / "BasicData" / "Game.dat").read_bytes(),
             )
 
 

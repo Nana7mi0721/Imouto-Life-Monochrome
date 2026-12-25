@@ -16,6 +16,7 @@
 # Usage:
 #   bash tools/package-shell.sh [--version V] [--data-root DIR] [--out-dir DIR]
 #                               [--system-save FILE] [--exe FILE] [--pack-media]
+#                               [--delta-src DIR] [--no-delta] [--media-raw FILE]
 #                               [--media-pack FILE] [--nsis] [--makensis FILE]
 #                               [--skip-build] [--dry-run] [-h|--help]
 set -euo pipefail
@@ -29,6 +30,11 @@ OUT_DIR=""
 SYSTEM_SAVE_OPT=""
 SHELL_BIN_OPT=""
 PACK_MEDIA=0
+DELTA_SRC_OPT=""
+DELTA_SRC=""
+NO_DELTA=0
+MEDIA_RAW_BIN_OPT=""
+MEDIA_RAW_TOOL=""
 MEDIA_PACK_BIN_OPT=""
 MEDIA_PACK_TOOL=""
 TMP_MEDIA_DIR=""
@@ -38,6 +44,7 @@ MAKENSIS_OPT=""
 MAKENSIS=""
 MANIFEST="$REPO/tools/package/release-data.manifest"
 RELEASE_DATA_TOOL="$REPO/tools/package/release_data.py"
+DELTA_MEDIA_TOOL="${DELTA_MEDIA_TOOL:-$REPO/tools/package/delta_media.py}"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 NSIS_RENDERER="$REPO/tools/package/render_nsis.py"
 SETUP_ICON="$REPO/tools/package/icon_windows.ico"
@@ -72,7 +79,18 @@ Usage: tools/package-shell.sh [options]
   --exe <path>          Executable to package (default: target/release-dist/wolf-shell.exe;
                         implies skipping cargo build)
   --pack-media          Pack media prefixes into a temporary lossless Data/media.pak
-                        (reuses <data-root>/media.pak if it already exists)
+                        using delta_media.py (VP8L + WOLFDLT1 Modes 1-3, strict T=0)
+                        unless --no-delta is passed (reuses <data-root>/media.pak if
+                        it already exists)
+  --delta-src <dir>     Reuse an existing lossless delta staging tree named media-src
+                        (runs delta_media.py --verify-only without re-encoding;
+                        cannot be combined with --no-delta)
+  --media-raw <path>    media-raw binary path for canonical RGBA decoding
+                        (default: MEDIA_RAW_BIN, target/debug/media-raw(.exe),
+                        target/release/media-raw(.exe), target/release-dist/media-raw(.exe),
+                        PATH, or auto-built via cargo -p wolf-game --bin media-raw)
+  --no-delta            Skip lossless delta_media.py staging and pack raw media directly
+                        from --data-root (cannot be combined with --delta-src)
   --media-pack <path>   media-pack binary path (default: MEDIA_PACK_BIN,
                         target/release-dist/media-pack(.exe), target/debug/media-pack(.exe),
                         PATH, or auto-built via cargo -p wolf-format --bin media-pack)
@@ -372,6 +390,41 @@ find_media_pack_bin() {
     return 1
 }
 
+find_media_raw_bin() {
+    local candidate
+    if [ -n "$MEDIA_RAW_BIN_OPT" ]; then
+        candidate="$(abs_path "$MEDIA_RAW_BIN_OPT")"
+        [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if [ -n "${MEDIA_RAW_BIN:-}" ]; then
+        candidate="$(abs_path "$MEDIA_RAW_BIN")"
+        [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in \
+        "$REPO/target/debug/media-raw.exe" \
+        "$REPO/target/debug/media-raw" \
+        "$REPO/target/release/media-raw.exe" \
+        "$REPO/target/release/media-raw" \
+        "$REPO/target/release-dist/media-raw.exe" \
+        "$REPO/target/release-dist/media-raw"
+    do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    candidate="$(command -v media-raw.exe 2>/dev/null || command -v media-raw 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
 find_makensis() {
     local bundled candidate
     if [ -n "$MAKENSIS_OPT" ]; then
@@ -430,6 +483,11 @@ while [ "$#" -gt 0 ]; do
         --exe=*)         SHELL_BIN_OPT="${1#*=}"; [ -n "$SHELL_BIN_OPT" ] || die "--exe requires a value"; shift ;;
         --exe)           need_arg "$@"; SHELL_BIN_OPT="$2"; shift 2 ;;
         --pack-media)    PACK_MEDIA=1; shift ;;
+        --delta-src=*)   DELTA_SRC_OPT="${1#*=}"; [ -n "$DELTA_SRC_OPT" ] || die "--delta-src requires a value"; shift ;;
+        --delta-src)     need_arg "$@"; DELTA_SRC_OPT="$2"; shift 2 ;;
+        --media-raw=*)   MEDIA_RAW_BIN_OPT="${1#*=}"; [ -n "$MEDIA_RAW_BIN_OPT" ] || die "--media-raw requires a value"; shift ;;
+        --media-raw)     need_arg "$@"; MEDIA_RAW_BIN_OPT="$2"; shift 2 ;;
+        --no-delta)      NO_DELTA=1; shift ;;
         --media-pack=*)  MEDIA_PACK_BIN_OPT="${1#*=}"; [ -n "$MEDIA_PACK_BIN_OPT" ] || die "--media-pack requires a value"; shift ;;
         --media-pack)    need_arg "$@"; MEDIA_PACK_BIN_OPT="$2"; shift 2 ;;
         --nsis)          MAKE_NSIS=1; shift ;;
@@ -441,6 +499,10 @@ while [ "$#" -gt 0 ]; do
         *)               echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if [ -n "$DELTA_SRC_OPT" ] && [ "$NO_DELTA" -eq 1 ]; then
+    die "--delta-src and --no-delta cannot be used together"
+fi
 
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' "$REPO/Cargo.toml" \
@@ -458,6 +520,15 @@ DATA_ROOT="$(abs_path "$DATA_ROOT")"
 [ -d "$DATA_ROOT/BasicData" ] || die "data root has no BasicData directory: $DATA_ROOT"
 [ -f "$MANIFEST" ] || die "release manifest not found: $MANIFEST"
 [ -f "$RELEASE_DATA_TOOL" ] || die "release data helper not found: $RELEASE_DATA_TOOL"
+DELTA_MEDIA_TOOL="$(abs_path "$DELTA_MEDIA_TOOL")"
+[ -f "$DELTA_MEDIA_TOOL" ] || die "delta media helper not found: $DELTA_MEDIA_TOOL"
+
+if [ -n "$DELTA_SRC_OPT" ]; then
+    DELTA_SRC="$(abs_path "$DELTA_SRC_OPT")"
+    [ -d "$DELTA_SRC" ] || die "delta media staging tree missing: $DELTA_SRC"
+    [ "$(basename "$DELTA_SRC")" = "media-src" ] || \
+        die "delta media staging tree must be named media-src: $DELTA_SRC"
+fi
 
 if [ -z "$OUT_DIR" ]; then
     OUT_DIR="$REPO/work/out/dist/shell/$VERSION"
@@ -509,6 +580,19 @@ elif [ "$PACK_MEDIA" -eq 1 ]; then
     DATA_MODE="pack-media"
 fi
 
+DELTA_MEDIA_ROOT="$REPO/work/out/delta/shell-$VERSION/media-src"
+DELTA_REPORT="$REPO/work/out/delta/shell-$VERSION/delta-report.json"
+DELTA_MODE="n/a"
+if [ "$DATA_MODE" = "pack-media" ]; then
+    if [ "$NO_DELTA" -eq 1 ]; then
+        DELTA_MODE="disabled (--no-delta)"
+    elif [ -n "$DELTA_SRC" ]; then
+        DELTA_MODE="verify-only ($DELTA_SRC)"
+    else
+        DELTA_MODE="enabled"
+    fi
+fi
+
 DOC_FILES=()
 for doc in PLAYER_GUIDE.md LICENSE README.md; do
     if [ -f "$REPO/$doc" ]; then
@@ -530,6 +614,9 @@ echo "==> wolf-shell portable packager"
 echo "    version     : $VERSION"
 echo "    exe         : $SHELL_BIN"
 echo "    data-root   : $DATA_ROOT ($DATA_MODE)"
+if [ "$DATA_MODE" = "pack-media" ]; then
+    echo "    delta-media : $DELTA_MODE"
+fi
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    out-dir     : $OUT_DIR"
 echo "    stage-dir   : $STAGE_DIR"
@@ -556,6 +643,47 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$DATA_MODE" = "media-pak" ] || [ "$DATA_MODE" = "pack-media" ]; then
         if [ "$DATA_MODE" = "pack-media" ]; then
+            if [ "$NO_DELTA" -eq 1 ]; then
+                echo "    delta mode  : $DELTA_MODE"
+                echo "    would pack raw media directly from: $DATA_ROOT"
+            else
+                echo "    delta mode  : $DELTA_MODE"
+                if [ -n "$DELTA_SRC" ]; then
+                    echo "    would verify lossless delta media via: $DELTA_MEDIA_TOOL (--verify-only)"
+                    echo "    delta dir   : $DELTA_SRC"
+                else
+                    echo "    would stage lossless delta media via: $DELTA_MEDIA_TOOL"
+                    echo "    delta dir   : $DELTA_MEDIA_ROOT"
+                    echo "    delta report: $DELTA_REPORT"
+                fi
+                if MEDIA_RAW_TOOL="$(find_media_raw_bin)"; then
+                    if [ -z "$MEDIA_RAW_BIN_OPT" ] && [ -z "${MEDIA_RAW_BIN:-}" ] && [ "$SKIP_BUILD" -eq 0 ] && [ -z "$SHELL_BIN_OPT" ]; then
+                        echo "    would build: cargo build -q -p wolf-game --bin media-raw"
+                    fi
+                    echo "    media-raw   : $MEDIA_RAW_TOOL"
+                elif [ -n "$MEDIA_RAW_BIN_OPT" ]; then
+                    echo "warning: a real --pack-media run would stop because --media-raw was not found or not executable: $MEDIA_RAW_BIN_OPT" >&2
+                elif [ -n "${MEDIA_RAW_BIN:-}" ]; then
+                    echo "warning: a real --pack-media run would stop because MEDIA_RAW_BIN was not found or not executable: $MEDIA_RAW_BIN" >&2
+                else
+                    echo "    would build: cargo build -q -p wolf-game --bin media-raw"
+                    echo "    media-raw   : $REPO/target/debug/media-raw"
+                fi
+                DELTA_DRY_ARGS=(
+                    "$(py_path "$DELTA_MEDIA_TOOL")"
+                    --root "$(py_path "$DATA_ROOT")"
+                    --manifest "$(py_path "$MANIFEST")"
+                    --dest "$(py_path "${DELTA_SRC:-$DELTA_MEDIA_ROOT}")"
+                    --dry-run
+                )
+                if [ -n "$DELTA_SRC" ]; then
+                    DELTA_DRY_ARGS+=(--verify-only)
+                fi
+                for prefix in "${MEDIA_PREFIXES[@]}"; do
+                    DELTA_DRY_ARGS+=(--include-prefix "$prefix")
+                done
+                "$PYTHON_BIN" "${DELTA_DRY_ARGS[@]}"
+            fi
             if MEDIA_PACK_TOOL="$(find_media_pack_bin)"; then
                 echo "    would pack temporary media.pak via: $MEDIA_PACK_TOOL"
             elif [ -n "$MEDIA_PACK_BIN_OPT" ]; then
@@ -565,6 +693,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
             else
                 echo "    would build: cargo build --profile release-dist -p wolf-format --bin media-pack"
                 echo "    would pack temporary media.pak via: target/release-dist/media-pack"
+            fi
+            if [ "$NO_DELTA" -eq 1 ]; then
+                echo "    would pack media.pak from: $DATA_ROOT"
+            else
+                echo "    would pack media.pak from: ${DELTA_SRC:-$DELTA_MEDIA_ROOT}"
             fi
             echo "    would include prefixes: ${MEDIA_PREFIXES[*]}"
         fi
@@ -682,11 +815,62 @@ elif [ "$DATA_MODE" = "pack-media" ]; then
         MEDIA_PACK_TOOL="$(find_media_pack_bin)" || \
             die "media-pack binary missing after cargo build"
     fi
+
+    PACK_SOURCE_ROOT="$DATA_ROOT"
+    if [ "$NO_DELTA" -eq 0 ]; then
+        if [ -n "$MEDIA_RAW_BIN_OPT" ]; then
+            MEDIA_RAW_TOOL="$(find_media_raw_bin)" || \
+                die "--media-raw binary not found or not executable: $MEDIA_RAW_BIN_OPT"
+        elif [ -n "${MEDIA_RAW_BIN:-}" ]; then
+            MEDIA_RAW_TOOL="$(find_media_raw_bin)" || \
+                die "MEDIA_RAW_BIN binary not found or not executable: $MEDIA_RAW_BIN"
+        elif { [ "$SKIP_BUILD" -eq 0 ] && [ -z "$SHELL_BIN_OPT" ]; } || ! MEDIA_RAW_TOOL="$(find_media_raw_bin)"; then
+            echo "    building media-raw (debug)"
+            if [ -f "$REPO/tools/env.sh" ]; then
+                # shellcheck source=/dev/null
+                source "$REPO/tools/env.sh" >/dev/null
+            fi
+            cargo build -q -p wolf-game --bin media-raw
+            MEDIA_RAW_TOOL="$(find_media_raw_bin)" || \
+                die "media-raw binary missing after cargo build"
+        fi
+
+        DELTA_ARGS=(
+            --root "$(py_path "$DATA_ROOT")"
+            --manifest "$(py_path "$MANIFEST")"
+        )
+        for prefix in "${MEDIA_PREFIXES[@]}"; do
+            DELTA_ARGS+=(--include-prefix "$prefix")
+        done
+        DELTA_ARGS+=(--raw-decoder "$(py_path "$MEDIA_RAW_TOOL")")
+        if [ -n "$DELTA_SRC" ]; then
+            echo "    verifying existing lossless delta media tree: $DELTA_SRC"
+            DELTA_ARGS+=(
+                --dest "$(py_path "$DELTA_SRC")"
+                --verify-only
+            )
+            PACK_SOURCE_ROOT="$DELTA_SRC"
+        else
+            mkdir -p "$(dirname "$DELTA_REPORT")"
+            echo "    staging lossless VP8L + WOLFDLT1 Modes 1-3 media: $DELTA_MEDIA_ROOT"
+            DELTA_ARGS+=(
+                --dest "$(py_path "$DELTA_MEDIA_ROOT")"
+                --report-json "$(py_path "$DELTA_REPORT")"
+            )
+            PACK_SOURCE_ROOT="$DELTA_MEDIA_ROOT"
+        fi
+        "$PYTHON_BIN" "$(py_path "$DELTA_MEDIA_TOOL")" "${DELTA_ARGS[@]}"
+        [ -d "$PACK_SOURCE_ROOT" ] || \
+            die "lossless delta media staging tree missing: $PACK_SOURCE_ROOT"
+    else
+        echo "    lossless delta media skipped (--no-delta); packing raw media from $DATA_ROOT"
+    fi
+
     mkdir -p "$REPO/work/out"
     TMP_MEDIA_DIR="$(mktemp -d "$REPO/work/out/package-shell-media.XXXXXX")"
     TMP_MEDIA_PAK="$TMP_MEDIA_DIR/media.pak"
     PACK_ARGS=(
-        --root "$(py_path "$DATA_ROOT")"
+        --root "$(py_path "$PACK_SOURCE_ROOT")"
         --manifest "$(py_path "$MANIFEST")"
         --output "$(py_path "$TMP_MEDIA_PAK")"
         --compression auto
@@ -695,7 +879,7 @@ elif [ "$DATA_MODE" = "pack-media" ]; then
     for prefix in "${MEDIA_PREFIXES[@]}"; do
         PACK_ARGS+=(--include-prefix "$prefix")
     done
-    echo "    packing media prefixes via $MEDIA_PACK_TOOL -> $TMP_MEDIA_PAK"
+    echo "    packing media prefixes from $PACK_SOURCE_ROOT via $MEDIA_PACK_TOOL -> $TMP_MEDIA_PAK"
     "$MEDIA_PACK_TOOL" "${PACK_ARGS[@]}"
     [ -s "$TMP_MEDIA_PAK" ] || die "media-pack produced an empty archive: $TMP_MEDIA_PAK"
     "$PYTHON_BIN" "$(py_path "$RELEASE_DATA_TOOL")" stage-ios \
