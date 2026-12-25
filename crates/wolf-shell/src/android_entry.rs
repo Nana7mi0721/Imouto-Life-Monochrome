@@ -6,6 +6,7 @@
 //! `GameActivity` / `AAssetManager` / JNI symbols live behind `#[cfg(target_os = "android")]`.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::android_staging::{
@@ -30,6 +31,44 @@ pub const APK_MEDIA_PAK_ALT_ASSET_PATH: &str = "media.pak";
 
 /// Fallback staging stamp when `Data/.staging_stamp` is not bundled in the APK.
 pub const DEFAULT_STAGING_STAMP: &str = env!("CARGO_PKG_VERSION");
+
+/// Maximum permitted byte size for Android SAF save imports and exports (64 MiB).
+pub const MAX_SAF_TRANSFER_BYTES: usize = crate::save_transfer::MAX_SAF_TRANSFER_BYTES;
+
+/// App-private staging filename written by Rust before launching the SAF export picker.
+pub const SAF_EXPORT_STAGING_FILENAME: &str = "saf_export_pending.tmp";
+
+/// App-private staging filename written by Kotlin when streaming a SAF import document.
+pub const SAF_IMPORT_STAGING_FILENAME: &str = "saf_import_staging.tmp";
+
+/// Current and legacy SAF staging temporary filenames swept on startup and shutdown.
+pub const SAF_STAGING_CLEANUP_FILENAMES: &[&str] = &[
+    SAF_IMPORT_STAGING_FILENAME,
+    "saf_import_staging.tmp.part",
+    SAF_EXPORT_STAGING_FILENAME,
+    "saf_export_pending.tmp.tmp",
+    "saf_export_pending.tmp.swap.tmp",
+    "saf_export_pending.zip.tmp",
+    ".saf_export_pending.zip",
+    ".saf_export_pending.zip.tmp",
+    ".saf_import_pending.zip",
+    ".saf_import_pending.sav",
+];
+
+/// Removes residual SAF import/export staging temporary files from `dir`
+/// (typically Android's `Context.getFilesDir()` / `config_dir`).
+///
+/// Returns the number of staging files deleted.
+pub fn sweep_saf_staging_files(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    for name in SAF_STAGING_CLEANUP_FILENAMES {
+        let path = dir.join(name);
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// Core non-media game files probed when `Data/staging_manifest.txt` is absent.
 pub const FALLBACK_CORE_ASSET_PATHS: &[&str] = &[
@@ -64,7 +103,7 @@ pub struct SafeAreaInsets {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafImportResult {
     pub display_name: String,
-    pub payload: Option<Vec<u8>>,
+    pub staged_path: Option<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -368,11 +407,12 @@ pub mod platform {
     use std::ffi::{c_char, c_int, CString};
     use std::fs::File;
     use std::io::Read;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, PoisonError};
 
     use android_activity::AndroidApp;
     use jni::errors::ErrorPolicy;
-    use jni::objects::{JByteArray, JObject, JString};
+    use jni::objects::{JObject, JString};
     use jni::sys::{jboolean, jint, jobject};
     use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 
@@ -622,14 +662,17 @@ pub mod platform {
         .map_err(|err| format!("JNI launchImportSavePicker failed: {err}"))
     }
 
-    /// Invokes `MainActivity.launchExportSavePicker(suggestedName, payload)` via JNI
-    /// so Android's Storage Access Framework writes the exported save archive.
+    /// Invokes `MainActivity.launchExportSavePicker(suggestedName, stagedFilePath)` via JNI
+    /// so Android's Storage Access Framework streams the staged save archive to the picked URI.
     #[allow(unsafe_code)]
     pub fn call_launch_export_save_picker(
         app: &AndroidApp,
         suggested_name: &str,
-        payload: &[u8],
+        staged_file_path: &Path,
     ) -> Result<(), String> {
+        let staged_path_str = staged_file_path
+            .to_str()
+            .ok_or_else(|| "staged SAF export file path is not valid UTF-8".to_owned())?;
         let vm_ptr = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
         let activity_ptr = app.activity_as_ptr() as jobject;
         if vm_ptr.is_null() || activity_ptr.is_null() {
@@ -645,12 +688,12 @@ pub mod platform {
                 // borrows the raw reference without taking ownership or deleting it on drop.
                 let activity = unsafe { env.as_cast_raw::<JObject>(&activity_ptr)? };
                 let j_name = env.new_string(suggested_name)?;
-                let j_payload = env.byte_array_from_slice(payload)?;
+                let j_staged_path = env.new_string(staged_path_str)?;
                 env.call_method(
                     &*activity,
                     jni_str!("launchExportSavePicker"),
-                    jni_sig!("(Ljava/lang/String;[B)V"),
-                    &[JValue::Object(&j_name), JValue::Object(&j_payload)],
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    &[JValue::Object(&j_name), JValue::Object(&j_staged_path)],
                 )?;
                 Ok(())
             })();
@@ -695,6 +738,7 @@ pub mod platform {
         };
 
         let paths = AndroidUserPaths::from_files_dir(files_dir);
+        let _ = super::sweep_saf_staging_files(&paths.files_dir);
         let stamp = resolve_apk_staging_stamp(&app);
         let source = Arc::new(ApkAssetSource::new(app.clone()));
         let plan = StagingPlan::new(paths.clone(), stamp, source);
@@ -803,7 +847,7 @@ pub mod platform {
             .resolve::<ClearExceptionAndLog>()
     }
 
-    /// JNI hook matching `MainActivity.nativeOnSafImportResult(displayName, payload, error)`.
+    /// JNI hook matching `MainActivity.nativeOnSafImportResult(displayName, stagedPath, error)`.
     #[no_mangle]
     #[allow(unsafe_code, non_snake_case)]
     pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeOnSafImportResult<
@@ -812,7 +856,7 @@ pub mod platform {
         mut unowned_env: EnvUnowned<'local>,
         _this: JObject<'local>,
         display_name: JString<'local>,
-        payload: JByteArray<'local>,
+        staged_path: JString<'local>,
         error: JString<'local>,
     ) {
         unowned_env
@@ -831,28 +875,29 @@ pub mod platform {
                                 host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                             bridge.push_saf_import(SafImportResult {
                                 display_name: String::new(),
-                                payload: None,
+                                staged_path: None,
                                 error: Some(format!("jni_conversion_failed: {err}")),
                             });
                             return Ok(());
                         }
                     }
                 };
-                let payload = if payload.is_null() {
+                let staged_path = if staged_path.is_null() {
                     None
                 } else {
-                    match env.convert_byte_array(&payload) {
-                        Ok(bytes) => Some(bytes),
+                    match staged_path.try_to_string(env) {
+                        Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
+                        Ok(_) => None,
                         Err(err) => {
                             clear_pending_java_exception(env);
                             android_log_error(&format!(
-                                "nativeOnSafImportResult payload conversion failed: {err}"
+                                "nativeOnSafImportResult stagedPath conversion failed: {err}"
                             ));
                             let mut bridge =
                                 host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                             bridge.push_saf_import(SafImportResult {
                                 display_name,
-                                payload: None,
+                                staged_path: None,
                                 error: Some(format!("jni_conversion_failed: {err}")),
                             });
                             return Ok(());
@@ -876,7 +921,7 @@ pub mod platform {
                 let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                 bridge.push_saf_import(SafImportResult {
                     display_name,
-                    payload,
+                    staged_path,
                     error,
                 });
                 Ok(())
@@ -978,7 +1023,9 @@ mod tests {
 
         let import_res = SafImportResult {
             display_name: "SaveData01.sav".to_owned(),
-            payload: Some(vec![0x57, 0x4F, 0x4C, 0x46]),
+            staged_path: Some(PathBuf::from(
+                "/data/user/0/com.inusuku.imoutolife/files/saf_import_staging.tmp",
+            )),
             error: None,
         };
         bridge.push_saf_import(import_res.clone());
@@ -1197,5 +1244,43 @@ mod tests {
     fn parse_staging_manifest_empty_or_comments_only_returns_empty() {
         assert!(parse_staging_manifest_text("").is_empty());
         assert!(parse_staging_manifest_text("  \n# only comment\r\n\t\n").is_empty());
+    }
+
+    #[test]
+    fn sweep_saf_staging_files_removes_current_and_legacy_temps_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_shell_android_entry_sweep_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        for name in [
+            SAF_IMPORT_STAGING_FILENAME,
+            "saf_import_staging.tmp.part",
+            SAF_EXPORT_STAGING_FILENAME,
+            "saf_export_pending.zip.tmp",
+            ".saf_export_pending.zip",
+            ".saf_export_pending.zip.tmp",
+            ".saf_import_pending.zip",
+            ".saf_import_pending.sav",
+        ] {
+            std::fs::write(dir.join(name), b"residual").expect("write residual temp");
+        }
+        let keep = dir.join("frontend.cfg");
+        std::fs::write(&keep, b"keep=1").expect("write config");
+
+        let removed = sweep_saf_staging_files(&dir);
+        assert_eq!(removed, 8);
+        assert!(keep.is_file(), "non-staging files must be preserved");
+        for name in SAF_STAGING_CLEANUP_FILENAMES {
+            assert!(
+                !dir.join(name).exists(),
+                "staging temp {name} must be swept"
+            );
+        }
+        assert_eq!(sweep_saf_staging_files(&dir), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

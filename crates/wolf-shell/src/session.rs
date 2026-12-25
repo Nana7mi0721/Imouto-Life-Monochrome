@@ -15,7 +15,10 @@ use wolf_format::media_pack::{MediaPack, PackSource};
 use wolf_game::{key, Game, SaveSlotHit};
 use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 
-use crate::android_entry::{SafExportResult, SafImportResult, SafeAreaInsets};
+use crate::android_entry::{
+    sweep_saf_staging_files, SafExportResult, SafImportResult, SafeAreaInsets,
+    MAX_SAF_TRANSFER_BYTES, SAF_EXPORT_STAGING_FILENAME, SAF_IMPORT_STAGING_FILENAME,
+};
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
 use crate::config::{
@@ -269,12 +272,12 @@ impl OverwriteGuard {
 pub enum PendingSafAction {
     /// Launch `MainActivity.launchImportSavePicker(null)`.
     Import,
-    /// Launch `MainActivity.launchExportSavePicker(suggested_name, payload)`.
+    /// Launch `MainActivity.launchExportSavePicker(suggested_name, staged_path)`.
     Export {
         /// Suggested document filename presented in Android's SAF save sheet.
         suggested_name: String,
-        /// Complete `.zip` archive bytes to write to the picked SAF URI.
-        payload: Vec<u8>,
+        /// App-private staging file path holding the `.zip` archive to stream out.
+        staged_path: PathBuf,
     },
 }
 
@@ -324,6 +327,7 @@ pub struct ShellSession {
     cjk_fallback_attempted: bool,
     safe_area_insets: SafeAreaInsets,
     pending_saf_action: Option<PendingSafAction>,
+    active_saf_import_path: Option<PathBuf>,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
     return_title_hovered: bool,
@@ -381,6 +385,7 @@ impl ShellSession {
                 .unwrap_or_else(|| data_root.join("Save")),
         );
         let config_dir = make_absolute_path(resolve_config_dir(opts, &save_dir));
+        let _ = sweep_saf_staging_files(&config_dir);
 
         let cfg_path = config_dir.join(CONFIG_FILENAME);
         let persisted_config = if cfg_path.is_file() {
@@ -526,6 +531,7 @@ impl ShellSession {
             cjk_fallback_attempted: false,
             safe_area_insets: SafeAreaInsets::default(),
             pending_saf_action: None,
+            active_saf_import_path: None,
             last_auto_saved_banner: false,
             shutdown_done: false,
             return_title_hovered: false,
@@ -746,11 +752,12 @@ impl ShellSession {
         true
     }
 
-    /// Exports all transferable `.sav` files from `self.save_dir` into a `.zip` byte buffer
-    /// (using a short-lived temporary file inside `self.config_dir` that is removed
-    /// immediately), returning `(zip_bytes, file_count)` for Android SAF export.
-    pub fn build_export_save_zip_bytes(&self) -> Result<(Vec<u8>, usize), String> {
-        build_export_save_zip_bytes_in(&self.save_dir, &self.config_dir)
+    /// Exports all transferable `.sav` files from `self.save_dir` directly into an
+    /// app-private staging file (`<config_dir>/saf_export_pending.tmp`) with atomic
+    /// replacement and a 64 MiB upper bound, returning `(staged_path, file_count)`
+    /// for streaming Android SAF export.
+    pub fn stage_export_save_zip(&self) -> Result<(PathBuf, usize), String> {
+        stage_export_save_zip_in(&self.save_dir, &self.config_dir)
     }
 
     /// Opens the native save-file dialog (or queues an Android SAF export picker request)
@@ -763,14 +770,22 @@ impl ShellSession {
         #[cfg(target_os = "android")]
         {
             let _ = owner_hwnd;
-            match self.build_export_save_zip_bytes() {
-                Ok((payload, file_count)) => {
+            match self.stage_export_save_zip() {
+                Ok((staged_path, file_count)) => {
+                    if let Some(PendingSafAction::Export {
+                        staged_path: prev, ..
+                    }) = self.pending_saf_action.take()
+                    {
+                        if prev != staged_path {
+                            let _ = fs::remove_file(&prev);
+                        }
+                    }
                     self.overwrite_guard.release_guard = true;
                     self.flight
                         .record(&format!("save saf_export_queue files={file_count}"));
                     self.pending_saf_action = Some(PendingSafAction::Export {
                         suggested_name: "ImoutoLife-saves.zip".to_owned(),
-                        payload,
+                        staged_path,
                     });
                 }
                 Err(err) => {
@@ -864,26 +879,33 @@ impl ShellSession {
         }
     }
 
-    /// Processes a SAF import callback payload delivered by Android `MainActivity`,
-    /// staging the bytes inside `self.config_dir` and feeding them through
-    /// [`Self::begin_save_import_from_path`] so validation, confirmation, and backup run
-    /// identically to desktop imports.
+    /// Processes a path-based SAF import result delivered by Android `MainActivity`,
+    /// inspecting the staged file directly on disk (without copying into an intermediate
+    /// buffer) and opening the confirmation/target modal identically to desktop imports.
     pub fn handle_saf_import_result(&mut self, result: SafImportResult) {
-        if let Some(staged_path) =
-            stage_saf_import_result(&self.config_dir, &mut self.overlay, result)
-        {
-            self.begin_save_import_from_path(staged_path);
+        if let Some(prev) = self.active_saf_import_path.take() {
+            if result.staged_path.as_ref() != Some(&prev) && prev.is_file() {
+                let _ = fs::remove_file(&prev);
+            }
+        }
+        if let Some((staged_path, is_zip)) = resolve_saf_import_result(&mut self.overlay, result) {
+            self.active_saf_import_path = Some(staged_path.clone());
+            self.begin_save_import_from_path_with_kind(staged_path, is_zip);
             if self.overlay.modal.is_none() {
+                self.cleanup_active_saf_import_file();
                 cleanup_saf_import_staged_files_in(&self.config_dir);
                 self.overwrite_guard.release_guard = false;
             }
         } else {
+            self.cleanup_active_saf_import_file();
+            cleanup_saf_import_staged_files_in(&self.config_dir);
             self.overwrite_guard.release_guard = false;
         }
     }
 
     /// Processes a SAF export callback result delivered by Android `MainActivity`.
     pub fn handle_saf_export_result(&mut self, result: SafExportResult) {
+        cleanup_saf_export_staged_files_in(&self.config_dir);
         if apply_saf_export_result(&mut self.overlay, result) {
             self.overwrite_guard.release_guard = true;
             self.flight.record("save saf_export_done");
@@ -895,14 +917,17 @@ impl ShellSession {
     /// Validates an already-chosen `.zip` or `.sav` path and opens the corresponding
     /// confirmation or target-selection modal (or shows an error toast on failure).
     pub fn begin_save_import_from_path(&mut self, path: PathBuf) {
-        self.save_export_hovered = false;
-        self.save_import_hovered = false;
-        self.input.clear_on_focus_loss();
-
         let is_zip = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        self.begin_save_import_from_path_with_kind(path, is_zip);
+    }
+
+    fn begin_save_import_from_path_with_kind(&mut self, path: PathBuf, is_zip: bool) {
+        self.save_export_hovered = false;
+        self.save_import_hovered = false;
+        self.input.clear_on_focus_loss();
 
         if is_zip {
             match inspect_zip_for_import(&path) {
@@ -935,6 +960,14 @@ impl ShellSession {
         }
     }
 
+    fn cleanup_active_saf_import_file(&mut self) {
+        if let Some(path) = self.active_saf_import_path.take() {
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Reloads save metadata and runtime title state after an external save import.
     ///
     /// Reconstructs `Game` reusing the existing zero-copy `MediaPack`, primes the engine
@@ -942,6 +975,7 @@ impl ShellSession {
     /// and setting `boot_map_active`), immediately halts prior audio tracks, and schedules
     /// GPU atlas page reclamation via [`RenderBridge::on_renderer_rebuilt`].
     pub fn reload_after_save_transfer(&mut self) {
+        self.cleanup_active_saf_import_file();
         cleanup_saf_import_staged_files_in(&self.config_dir);
         self.delete_bg_resume_snapshot();
         self.save_export_hovered = false;
@@ -1619,6 +1653,7 @@ impl ShellSession {
                 self.overwrite_guard.release_guard = true;
                 self.input.clear_on_focus_loss();
                 let res = save_transfer::import_save_zip(&self.save_dir, &source_path);
+                self.cleanup_active_saf_import_file();
                 cleanup_saf_import_staged_files_in(&self.config_dir);
                 match res {
                     Ok(report) => {
@@ -1673,6 +1708,7 @@ impl ShellSession {
                     _ => SaveTarget::Slot(1),
                 };
                 let res = save_transfer::import_single_sav(&self.save_dir, target, &source_path);
+                self.cleanup_active_saf_import_file();
                 cleanup_saf_import_staged_files_in(&self.config_dir);
                 match res {
                     Ok(report) => {
@@ -1710,6 +1746,7 @@ impl ShellSession {
                 ModalKind::ConfirmSaveImport { .. } | ModalKind::SelectSavImportTarget { .. },
                 ModalDecision::Cancel,
             ) => {
+                self.cleanup_active_saf_import_file();
                 cleanup_saf_import_staged_files_in(&self.config_dir);
                 self.overwrite_guard.cancel();
                 false
@@ -1872,7 +1909,13 @@ impl ShellSession {
         self.shutdown_done = true;
 
         self.delete_bg_resume_snapshot();
-        cleanup_saf_import_staged_files_in(&self.config_dir);
+        self.cleanup_active_saf_import_file();
+        if let Some(PendingSafAction::Export { staged_path, .. }) = self.pending_saf_action.take() {
+            if staged_path.is_file() {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
+        let _ = sweep_saf_staging_files(&self.config_dir);
         self.persist_dirty_settings();
         self.flight.mark_clean_exit();
     }
@@ -2009,63 +2052,142 @@ impl ShellSession {
     }
 }
 
-/// Removes any temporary `.saf_import_pending.*` file left inside `config_dir`.
+/// Removes any temporary SAF import staging files left inside `config_dir`.
 fn cleanup_saf_import_staged_files_in(config_dir: &Path) {
-    for ext in ["zip", "sav"] {
-        let staged = config_dir.join(format!(".saf_import_pending.{ext}"));
+    for name in [
+        SAF_IMPORT_STAGING_FILENAME,
+        "saf_import_staging.tmp.part",
+        ".saf_import_pending.zip",
+        ".saf_import_pending.sav",
+    ] {
+        let staged = config_dir.join(name);
         if staged.is_file() {
             let _ = fs::remove_file(&staged);
         }
     }
 }
 
-/// Exports transferable saves from `save_dir` into a temporary ZIP inside `config_dir`,
-/// reads its bytes, and deletes the temporary file immediately.
-fn build_export_save_zip_bytes_in(
-    save_dir: &Path,
-    config_dir: &Path,
-) -> Result<(Vec<u8>, usize), String> {
-    fs::create_dir_all(config_dir).map_err(|err| format!("无法创建临时导出目录：{err}"))?;
-    let tmp_path = config_dir.join(format!(".saf_export_tmp_{}.zip", std::process::id()));
-    let report = save_transfer::export_save_zip(save_dir, &tmp_path)?;
-    let read_res = fs::read(&tmp_path).map_err(|err| format!("读取导出压缩包失败：{err}"));
-    let _ = fs::remove_file(&tmp_path);
-    let bytes = read_res?;
-    Ok((bytes, report.written_files.len()))
+/// Removes any temporary SAF export staging files left inside `config_dir`.
+fn cleanup_saf_export_staged_files_in(config_dir: &Path) {
+    for name in [
+        SAF_EXPORT_STAGING_FILENAME,
+        "saf_export_pending.tmp.tmp",
+        "saf_export_pending.tmp.swap.tmp",
+        "saf_export_pending.zip.tmp",
+        ".saf_export_pending.zip",
+        ".saf_export_pending.zip.tmp",
+    ] {
+        let staged = config_dir.join(name);
+        if staged.is_file() {
+            let _ = fs::remove_file(&staged);
+        }
+    }
 }
 
-/// Stages an Android SAF import payload into `config_dir/.saf_import_pending.{zip|sav}`,
-/// showing an error toast on failure or returning `None` silently on user cancellation.
-fn stage_saf_import_result(
+/// Exports transferable saves from `save_dir` atomically into `<config_dir>/saf_export_pending.tmp`,
+/// enforcing the 64 MiB [`MAX_SAF_TRANSFER_BYTES`] bound.
+fn stage_export_save_zip_in(
+    save_dir: &Path,
     config_dir: &Path,
+) -> Result<(PathBuf, usize), String> {
+    stage_export_save_zip_in_with_limit(save_dir, config_dir, MAX_SAF_TRANSFER_BYTES)
+}
+
+/// Exports transferable saves from `save_dir` atomically into `<config_dir>/saf_export_pending.tmp`,
+/// rejecting archives larger than `max_bytes` and ensuring no stale/partial file remains on error.
+fn stage_export_save_zip_in_with_limit(
+    save_dir: &Path,
+    config_dir: &Path,
+    max_bytes: usize,
+) -> Result<(PathBuf, usize), String> {
+    fs::create_dir_all(config_dir).map_err(|err| format!("无法创建临时导出目录：{err}"))?;
+    let staged_path = config_dir.join(SAF_EXPORT_STAGING_FILENAME);
+    match save_transfer::export_save_zip_bounded(save_dir, &staged_path, max_bytes) {
+        Ok(report) => Ok((staged_path, report.written_files.len())),
+        Err(err) => {
+            if staged_path.is_file() {
+                let _ = fs::remove_file(&staged_path);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Validates an Android SAF import callback result pointing at a staged file on disk,
+/// sniffing only the first 4 bytes for ZIP magic so the full archive is never copied
+/// into an extra intermediate buffer.
+///
+/// Returns `Some((staged_path, is_zip))` on success, or `None` after showing an error
+/// toast (or silently on user cancellation) and cleaning up any invalid staged file.
+fn resolve_saf_import_result(
     overlay: &mut OverlayState,
     result: SafImportResult,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, bool)> {
     if result.error.as_deref() == Some("cancelled") {
+        if let Some(path) = result.staged_path {
+            let _ = fs::remove_file(&path);
+        }
         return None;
     }
     if let Some(err) = result.error {
-        overlay.show_toast(format!("导入失败：{err}"), 3.5);
+        if let Some(path) = result.staged_path {
+            let _ = fs::remove_file(&path);
+        }
+        let msg = if err == "file_too_large" {
+            "导入失败：文件超过 64 MiB 大小限制 (file_too_large)".to_owned()
+        } else {
+            format!("导入失败：{err}")
+        };
+        overlay.show_toast(msg, 3.5);
         return None;
     }
-    let Some(bytes) = result.payload else {
-        overlay.show_toast("导入失败：未收到文件内容", 3.5);
+    let Some(staged_path) = result.staged_path else {
+        overlay.show_toast("导入失败：未收到暂存文件路径", 3.5);
         return None;
     };
+    let mut file = match fs::File::open(&staged_path) {
+        Ok(f) => f,
+        Err(err) => {
+            overlay.show_toast(format!("导入失败：无法读取暂存文件：{err}"), 3.5);
+            return None;
+        }
+    };
+    match file.metadata() {
+        Ok(meta) if meta.len() > MAX_SAF_TRANSFER_BYTES as u64 => {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            overlay.show_toast("导入失败：文件超过 64 MiB 大小限制 (file_too_large)", 3.5);
+            return None;
+        }
+        Ok(meta) if meta.len() == 0 => {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            overlay.show_toast("导入失败：暂存文件为空", 3.5);
+            return None;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            overlay.show_toast(format!("导入失败：无法读取暂存文件信息：{err}"), 3.5);
+            return None;
+        }
+    }
+    let mut magic = [0u8; 4];
+    let n = match file.read(&mut magic) {
+        Ok(n) => n,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            overlay.show_toast(format!("导入失败：无法读取暂存文件：{err}"), 3.5);
+            return None;
+        }
+    };
+    let head = &magic[..n];
     let is_zip = result.display_name.to_ascii_lowercase().ends_with(".zip")
-        || bytes.starts_with(b"PK\x03\x04");
-    let ext = if is_zip { "zip" } else { "sav" };
-    if let Err(err) = fs::create_dir_all(config_dir) {
-        overlay.show_toast(format!("导入失败：无法创建临时目录：{err}"), 3.5);
-        return None;
-    }
-    cleanup_saf_import_staged_files_in(config_dir);
-    let staged_path = config_dir.join(format!(".saf_import_pending.{ext}"));
-    if let Err(err) = fs::write(&staged_path, &bytes) {
-        overlay.show_toast(format!("导入失败：无法写入暂存文件：{err}"), 3.5);
-        return None;
-    }
-    Some(staged_path)
+        || head == b"PK\x03\x04"
+        || head == b"PK\x05\x06";
+    Some((staged_path, is_zip))
 }
 
 /// Applies an Android SAF export callback result to `overlay`, returning `true` on success.
@@ -2412,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn saf_import_result_handles_valid_zip_valid_sav_cancelled_and_corrupt() {
+    fn saf_import_result_handles_valid_zip_valid_sav_cancelled_oversized_missing_and_corrupt() {
         let dir =
             std::env::temp_dir().join(format!("wolf_shell_saf_import_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2426,28 +2548,48 @@ mod tests {
         ])
         .expect("write zip");
 
-        // 1. Cancelled import is silent and writes nothing.
+        // 1. Cancelled import is silent and cleans up any unexpected staged file.
         let mut overlay = OverlayState::new();
-        let res = stage_saf_import_result(
-            &dir,
+        let leftover = dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&leftover, b"stale").expect("write stale");
+        let res = resolve_saf_import_result(
             &mut overlay,
             SafImportResult {
                 display_name: String::new(),
-                payload: None,
+                staged_path: Some(leftover.clone()),
                 error: Some("cancelled".to_owned()),
             },
         );
         assert_eq!(res, None);
         assert!(overlay.toast.is_none());
         assert!(overlay.modal.is_none());
+        assert!(
+            !leftover.exists(),
+            "cancelled import must clean staged file"
+        );
 
-        // 2. Explicit SAF error shows error toast.
-        let res = stage_saf_import_result(
-            &dir,
+        // 2. Oversized error reported from Kotlin (`staged_path: None, error: Some("file_too_large")`).
+        let res = resolve_saf_import_result(
+            &mut overlay,
+            SafImportResult {
+                display_name: "huge.zip".to_owned(),
+                staged_path: None,
+                error: Some("file_too_large".to_owned()),
+            },
+        );
+        assert_eq!(res, None);
+        assert!(overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("file_too_large")));
+
+        // 3. Generic SAF read error shows error toast.
+        overlay.toast = None;
+        let res = resolve_saf_import_result(
             &mut overlay,
             SafImportResult {
                 display_name: "broken.zip".to_owned(),
-                payload: None,
+                staged_path: None,
                 error: Some("read_failed".to_owned()),
             },
         );
@@ -2457,56 +2599,197 @@ mod tests {
             .as_ref()
             .is_some_and(|t| t.message.contains("read_failed")));
 
-        // 3. Valid ZIP (detected by PK magic even without .zip filename) stages and validates.
+        // 4. Missing staged file on disk shows error toast cleanly.
         overlay.toast = None;
-        let staged_zip = stage_saf_import_result(
-            &dir,
+        let missing = dir.join("does_not_exist_staging.tmp");
+        let res = resolve_saf_import_result(
+            &mut overlay,
+            SafImportResult {
+                display_name: "missing.zip".to_owned(),
+                staged_path: Some(missing),
+                error: None,
+            },
+        );
+        assert_eq!(res, None);
+        assert!(overlay.toast.is_some());
+
+        // 5. Oversized staged file (> 64 MiB) is rejected and deleted immediately.
+        overlay.toast = None;
+        let oversized = dir.join(SAF_IMPORT_STAGING_FILENAME);
+        let f = fs::File::create(&oversized).expect("create oversized sparse file");
+        f.set_len((MAX_SAF_TRANSFER_BYTES as u64) + 1)
+            .expect("set oversized length");
+        drop(f);
+        let res = resolve_saf_import_result(
+            &mut overlay,
+            SafImportResult {
+                display_name: "too_big.zip".to_owned(),
+                staged_path: Some(oversized.clone()),
+                error: None,
+            },
+        );
+        assert_eq!(res, None);
+        assert!(!oversized.exists(), "oversized staged file must be deleted");
+        assert!(overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("file_too_large")));
+
+        // 6. Valid ZIP staged at `.tmp` (detected by PK magic even without `.zip` display name).
+        overlay.toast = None;
+        let staged_zip_path = dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_zip_path, &zip_bytes).expect("write staged zip");
+        let (resolved_zip, is_zip) = resolve_saf_import_result(
             &mut overlay,
             SafImportResult {
                 display_name: "picked_document".to_owned(),
-                payload: Some(zip_bytes),
+                staged_path: Some(staged_zip_path.clone()),
                 error: None,
             },
         )
-        .expect("zip must stage");
-        assert!(staged_zip.ends_with(".saf_import_pending.zip"));
-        assert_eq!(inspect_zip_for_import(&staged_zip), Ok(2));
+        .expect("zip must resolve");
+        assert!(is_zip);
+        assert_eq!(resolved_zip, staged_zip_path);
+        assert_eq!(inspect_zip_for_import(&resolved_zip), Ok(2));
 
-        // 4. Valid single .sav replaces staged file and validates.
-        let staged_sav = stage_saf_import_result(
-            &dir,
+        // 7. Valid single `.sav` staged at `.tmp` resolves as non-zip and validates directly by path.
+        let staged_sav_path = dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_sav_path, &slot1_sav).expect("write staged sav");
+        let (resolved_sav, is_zip) = resolve_saf_import_result(
             &mut overlay,
             SafImportResult {
                 display_name: "SaveData01.sav".to_owned(),
-                payload: Some(slot1_sav),
+                staged_path: Some(staged_sav_path.clone()),
                 error: None,
             },
         )
-        .expect("sav must stage");
-        assert!(staged_sav.ends_with(".saf_import_pending.sav"));
-        assert!(!staged_zip.exists(), "previous staged zip must be cleaned");
-        assert_eq!(inspect_single_sav_for_import(&staged_sav), Ok(()));
+        .expect("sav must resolve");
+        assert!(!is_zip);
+        assert_eq!(resolved_sav, staged_sav_path);
+        assert_eq!(inspect_single_sav_for_import(&resolved_sav), Ok(()));
 
-        // 5. Corrupt payload fails validation and cleanup deletes the pending file.
-        let corrupt = stage_saf_import_result(
-            &dir,
+        // 8. Corrupt staged file fails validation and cleanup removes it.
+        fs::write(&staged_sav_path, b"not a valid wolf save").expect("write corrupt sav");
+        let (corrupt_path, is_zip) = resolve_saf_import_result(
             &mut overlay,
             SafImportResult {
                 display_name: "corrupt.sav".to_owned(),
-                payload: Some(b"not a valid wolf save".to_vec()),
+                staged_path: Some(staged_sav_path.clone()),
                 error: None,
             },
         )
-        .expect("corrupt bytes stage before validation");
-        assert!(inspect_single_sav_for_import(&corrupt).is_err());
+        .expect("corrupt bytes resolve before save validation");
+        assert!(!is_zip);
+        assert!(inspect_single_sav_for_import(&corrupt_path).is_err());
         cleanup_saf_import_staged_files_in(&dir);
-        assert!(!corrupt.exists());
+        assert!(!corrupt_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn saf_export_result_and_zip_builder_handle_all_outcomes() {
+    fn saf_import_session_flow_sweeps_on_startup_and_cleans_staged_file_on_all_paths() {
+        let root = create_synthetic_bootable_data_root("saf_session_flow");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        // Plant residual SAF temp files before session startup.
+        let stale_import = cfg_dir.join(SAF_IMPORT_STAGING_FILENAME);
+        let stale_export = cfg_dir.join(SAF_EXPORT_STAGING_FILENAME);
+        let stale_legacy = cfg_dir.join("saf_export_pending.zip.tmp");
+        fs::write(&stale_import, b"stale import").expect("write stale import");
+        fs::write(&stale_export, b"stale export").expect("write stale export");
+        fs::write(&stale_legacy, b"stale legacy").expect("write stale legacy");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // Startup sweep must have removed all residual SAF temp files.
+        assert!(
+            !stale_import.exists(),
+            "startup must sweep saf_import_staging.tmp"
+        );
+        assert!(
+            !stale_export.exists(),
+            "startup must sweep saf_export_pending.tmp"
+        );
+        assert!(
+            !stale_legacy.exists(),
+            "startup must sweep saf_export_pending.zip.tmp"
+        );
+
+        let sys_sav = synthetic_valid_save("sys");
+        let slot1_sav = synthetic_valid_save("slot1");
+        let zip_bytes = save_transfer::write_zip_entries(&[
+            ("System.sav".to_owned(), sys_sav),
+            ("SaveData01.sav".to_owned(), slot1_sav.clone()),
+        ])
+        .expect("write zip");
+
+        // 1. Valid ZIP staged file -> opens ConfirmSaveImport -> Confirm imports and deletes temp.
+        let staged_zip = cfg_dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_zip, &zip_bytes).expect("write staged zip");
+        session.handle_saf_import_result(SafImportResult {
+            display_name: "backup.zip".to_owned(),
+            staged_path: Some(staged_zip.clone()),
+            error: None,
+        });
+        assert!(matches!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::ConfirmSaveImport { file_count: 2, .. })
+        ));
+        assert!(
+            staged_zip.exists(),
+            "staged file kept while awaiting confirmation"
+        );
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(
+            !staged_zip.exists(),
+            "staged zip must be deleted after import"
+        );
+        assert!(root.join("Save").join("System.sav").is_file());
+        assert!(root.join("Save").join("SaveData01.sav").is_file());
+        session.overlay.modal = None;
+
+        // 2. Valid single `.sav` staged file -> opens SelectSavImportTarget -> Cancel deletes temp.
+        let staged_sav = cfg_dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_sav, &slot1_sav).expect("write staged sav");
+        session.handle_saf_import_result(SafImportResult {
+            display_name: "SaveData01.sav".to_owned(),
+            staged_path: Some(staged_sav.clone()),
+            error: None,
+        });
+        assert!(matches!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::SelectSavImportTarget { .. })
+        ));
+        assert!(!session.handle_modal_decision(ModalDecision::Cancel));
+        assert!(!staged_sav.exists(), "staged sav must be deleted on cancel");
+
+        // 3. Corrupt staged file -> rejected immediately and deleted.
+        let staged_bad = cfg_dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_bad, b"corrupt bytes").expect("write corrupt staged");
+        session.handle_saf_import_result(SafImportResult {
+            display_name: "corrupt.sav".to_owned(),
+            staged_path: Some(staged_bad.clone()),
+            error: None,
+        });
+        assert!(session.overlay.modal.is_none());
+        assert!(!session.release_guard_active());
+        assert!(!staged_bad.exists(), "corrupt staged file must be deleted");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_export_result_and_staging_helper_handle_atomic_write_and_size_bounds() {
         let dir =
             std::env::temp_dir().join(format!("wolf_shell_saf_export_test_{}", std::process::id()));
         let save_dir = dir.join("Save");
@@ -2515,6 +2798,8 @@ mod tests {
         fs::create_dir_all(&save_dir).expect("create save dir");
         fs::create_dir_all(&cfg_dir).expect("create cfg dir");
 
+        assert_eq!(MAX_SAF_TRANSFER_BYTES, 64 * 1024 * 1024);
+
         fs::write(save_dir.join("System.sav"), synthetic_valid_save("sys")).expect("write sys");
         fs::write(
             save_dir.join("SaveData01.sav"),
@@ -2522,17 +2807,28 @@ mod tests {
         )
         .expect("write slot1");
 
-        let (zip_bytes, count) =
-            build_export_save_zip_bytes_in(&save_dir, &cfg_dir).expect("build export zip");
+        // Atomic bounded staging writes `<cfg_dir>/saf_export_pending.tmp` cleanly.
+        let (staged_path, count) =
+            stage_export_save_zip_in(&save_dir, &cfg_dir).expect("stage export zip");
         assert_eq!(count, 2);
-        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
-        let entries = save_transfer::read_zip_entries(&zip_bytes).expect("parse exported zip");
-        assert_eq!(entries.len(), 2);
-        // Temporary zip file inside config_dir must be removed immediately.
-        assert!(fs::read_dir(&cfg_dir)
+        assert_eq!(staged_path, cfg_dir.join(SAF_EXPORT_STAGING_FILENAME));
+        assert!(staged_path.is_file());
+        assert_eq!(save_transfer::inspect_save_zip(&staged_path), Ok(2));
+        // Only the final atomic staging file should exist in cfg_dir (no leftover .tmp.tmp).
+        let cfg_entries: Vec<PathBuf> = fs::read_dir(&cfg_dir)
             .expect("read cfg dir")
-            .next()
-            .is_none());
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        assert_eq!(cfg_entries, vec![staged_path.clone()]);
+
+        // Oversized export (> limit) is rejected and removes any previous staged file.
+        let err = stage_export_save_zip_in_with_limit(&save_dir, &cfg_dir, 64)
+            .expect_err("archive exceeding max_bytes must be rejected");
+        assert!(err.contains("exceeds maximum allowed size"));
+        assert!(
+            !staged_path.exists(),
+            "failed oversized export must not leave stale staged file behind"
+        );
 
         // Success opens SaveTransferDone modal.
         let mut overlay = OverlayState::new();

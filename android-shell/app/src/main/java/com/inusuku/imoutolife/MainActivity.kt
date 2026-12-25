@@ -20,8 +20,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.androidgamesdk.GameActivity
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,15 +43,31 @@ class MainActivity : GameActivity() {
 
     companion object {
         private const val TAG = "ImoutoLifeShell"
-        // Hard cap on imported SAF save payloads (64 MiB) to bound memory use.
-        private const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
-        private const val PENDING_EXPORT_BACKUP_NAME = ".saf_export_pending.zip"
-        private const val PENDING_EXPORT_BACKUP_TMP_NAME = ".saf_export_pending.zip.tmp"
+        // Hard cap on streamed SAF save transfers (64 MiB) to bound disk and I/O work.
+        private const val MAX_SAF_TRANSFER_BYTES = 64L * 1024L * 1024L
+        private const val SAF_IO_BUFFER_BYTES = 16 * 1024
+        private const val SAF_IMPORT_STAGING_NAME = "saf_import_staging.tmp"
+        private const val SAF_IMPORT_STAGING_PART_NAME = "saf_import_staging.tmp.part"
+        private const val SAF_EXPORT_STAGING_NAME = "saf_export_pending.tmp"
+        private val STALE_SAF_STAGING_NAMES = arrayOf(
+            SAF_IMPORT_STAGING_NAME,
+            SAF_IMPORT_STAGING_PART_NAME,
+            SAF_EXPORT_STAGING_NAME,
+            "saf_export_pending.tmp.tmp",
+            "saf_export_pending.tmp.swap.tmp",
+            "saf_export_pending.zip.tmp",
+            ".saf_export_pending.zip",
+            ".saf_export_pending.zip.tmp",
+            ".saf_import_pending.zip",
+            ".saf_import_pending.sav"
+        )
 
         init {
             System.loadLibrary("wolf_shell")
         }
     }
+
+    private class SafFileTooLargeException : Exception("file_too_large")
 
     @Volatile
     private var safeInsetsPx: IntArray = intArrayOf(0, 0, 0, 0)
@@ -59,15 +76,15 @@ class MainActivity : GameActivity() {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var noisyReceiverRegistered: Boolean = false
 
-    // Single-threaded background executor keeps ContentResolver SAF I/O (up to 64 MiB)
-    // off the UI thread and serializes export backup writes before reads/deletes.
+    // Single-threaded background executor keeps streaming ContentResolver SAF I/O
+    // off the UI thread and serializes staged file reads/writes/deletes.
     private val safIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "ImoutoSafIo").apply { isDaemon = true }
     }
     private val importInFlight = AtomicBoolean(false)
     private val exportLock = Any()
     private var exportInFlight: Boolean = false
-    private var pendingExportBytes: ByteArray? = null
+    private var pendingExportFilePath: String? = null
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -104,6 +121,8 @@ class MainActivity : GameActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Sweep any residual SAF staging temps before GameActivity starts android_main.
+        sweepStaleSafStagingFiles()
         configureEdgeToEdge()
         super.onCreate(savedInstanceState)
 
@@ -129,6 +148,23 @@ class MainActivity : GameActivity() {
     }
 
     override fun onDestroy() {
+        val pendingExportPath = synchronized(exportLock) {
+            val path = pendingExportFilePath
+            pendingExportFilePath = null
+            exportInFlight = false
+            path
+        }
+        try {
+            safIoExecutor.execute {
+                pendingExportPath?.let { deleteFileQuietly(File(it)) }
+                deleteFileQuietly(File(filesDir, SAF_EXPORT_STAGING_NAME))
+                deleteFileQuietly(File(filesDir, SAF_IMPORT_STAGING_PART_NAME))
+            }
+        } catch (_: Exception) {
+            pendingExportPath?.let { deleteFileQuietly(File(it)) }
+            deleteFileQuietly(File(filesDir, SAF_EXPORT_STAGING_NAME))
+            deleteFileQuietly(File(filesDir, SAF_IMPORT_STAGING_PART_NAME))
+        }
         safIoExecutor.shutdown()
         super.onDestroy()
     }
@@ -177,40 +213,45 @@ class MainActivity : GameActivity() {
         }
     }
 
-    /** Launches the SAF document creator for exporting a `.zip` or `.sav` payload. */
-    fun launchExportSavePicker(suggestedName: String, payload: ByteArray) {
-        val payloadCopy = payload.copyOf()
+    /**
+     * Launches the SAF document creator for exporting a staged `.zip` or `.sav` file.
+     *
+     * JNI signature: `(Ljava/lang/String;Ljava/lang/String;)V`.
+     */
+    fun launchExportSavePicker(suggestedName: String, stagedFilePath: String) {
         val name = suggestedName.ifBlank { "ImoutoLife-saves.zip" }
+        if (stagedFilePath.isBlank()) {
+            notifySafExportResult(false, "missing_export_file")
+            return
+        }
+        var supersededPath: String? = null
         synchronized(exportLock) {
             if (exportInFlight) {
                 Log.w(TAG, "SAF export already in progress; ignoring duplicate request")
+                if (pendingExportFilePath != stagedFilePath) {
+                    deleteFileAsync(stagedFilePath)
+                }
                 return
             }
-            exportInFlight = true
-            pendingExportBytes = payloadCopy
-        }
-        try {
-            safIoExecutor.execute {
-                persistPendingExportBackup(payloadCopy)
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) {
-                        releasePendingExportAsync()
-                        notifySafExportResult(false, "activity_destroyed")
-                        return@runOnUiThread
-                    }
-                    try {
-                        createSaveDocumentLauncher.launch(name)
-                    } catch (e: Exception) {
-                        releasePendingExportAsync()
-                        Log.w(TAG, "Failed to launch SAF export picker", e)
-                        notifySafExportResult(false, "picker_launch_failed: ${e.message}")
-                    }
-                }
+            if (pendingExportFilePath != null && pendingExportFilePath != stagedFilePath) {
+                supersededPath = pendingExportFilePath
             }
-        } catch (e: Exception) {
-            releasePendingExport(deleteBackup = true)
-            Log.w(TAG, "Failed to schedule SAF export picker", e)
-            notifySafExportResult(false, "picker_launch_failed: ${e.message}")
+            exportInFlight = true
+            pendingExportFilePath = stagedFilePath
+        }
+        supersededPath?.let { deleteFileAsync(it) }
+
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                finishPendingExportWithError("activity_destroyed")
+                return@runOnUiThread
+            }
+            try {
+                createSaveDocumentLauncher.launch(name)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to launch SAF export picker", e)
+                finishPendingExportWithError("picker_launch_failed: ${e.message}")
+            }
         }
     }
 
@@ -326,10 +367,12 @@ class MainActivity : GameActivity() {
                 var displayName = "imported.sav"
                 try {
                     displayName = queryDisplayName(uri) ?: "imported.sav"
-                    val bytes = readUriBounded(uri, MAX_IMPORT_BYTES)
-                    notifySafImportResult(displayName, bytes, null)
+                    val stagedFile = streamUriToStagingFile(uri)
+                    notifySafImportResult(displayName, stagedFile.absolutePath, null)
+                } catch (_: SafFileTooLargeException) {
+                    notifySafImportResult(displayName, null, "file_too_large")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to read imported SAF document", e)
+                    Log.w(TAG, "Failed to stream imported SAF document", e)
                     notifySafImportResult(displayName, null, e.message ?: "read_failed")
                 } finally {
                     importInFlight.set(false)
@@ -337,102 +380,126 @@ class MainActivity : GameActivity() {
             }
         } catch (e: Exception) {
             importInFlight.set(false)
-            Log.w(TAG, "Failed to schedule SAF import read", e)
+            Log.w(TAG, "Failed to schedule SAF import stream", e)
             notifySafImportResult("", null, e.message ?: "read_failed")
         }
     }
 
     private fun handleExportDocumentResult(uri: Uri?) {
         if (uri == null) {
-            releasePendingExportAsync()
-            notifySafExportResult(false, "cancelled")
+            finishPendingExportWithError("cancelled")
             return
         }
         try {
             safIoExecutor.execute {
-                val payload = synchronized(exportLock) { pendingExportBytes }
-                    ?: loadPendingExportBackup()
-                if (payload == null) {
-                    releasePendingExport(deleteBackup = true)
-                    notifySafExportResult(false, "missing_export_payload")
-                    return@execute
-                }
+                val stagedPath = synchronized(exportLock) { pendingExportFilePath }
+                val stagedFile = stagedPath?.let { File(it) }
                 try {
-                    val stream = contentResolver.openOutputStream(uri, "wt")
-                        ?: throw IllegalStateException("content resolver returned null output stream")
-                    stream.use { out ->
-                        out.write(payload)
-                        out.flush()
+                    if (stagedFile == null || !stagedFile.isFile) {
+                        notifySafExportResult(false, "missing_export_file")
+                        return@execute
                     }
-                    releasePendingExport(deleteBackup = true)
+                    if (stagedFile.length() > MAX_SAF_TRANSFER_BYTES) {
+                        notifySafExportResult(false, "file_too_large")
+                        return@execute
+                    }
+                    val outStream = contentResolver.openOutputStream(uri, "wt")
+                        ?: throw IllegalStateException("content resolver returned null output stream")
+                    FileInputStream(stagedFile).use { input ->
+                        outStream.use { out ->
+                            val buf = ByteArray(SAF_IO_BUFFER_BYTES)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                if (n == 0) continue
+                                if (n.toLong() > MAX_SAF_TRANSFER_BYTES - total) {
+                                    throw SafFileTooLargeException()
+                                }
+                                out.write(buf, 0, n)
+                                total += n.toLong()
+                            }
+                            out.flush()
+                        }
+                    }
                     notifySafExportResult(true, null)
+                } catch (_: SafFileTooLargeException) {
+                    notifySafExportResult(false, "file_too_large")
                 } catch (e: Exception) {
-                    releasePendingExport(deleteBackup = true)
-                    Log.w(TAG, "Failed to write exported SAF document", e)
+                    Log.w(TAG, "Failed to stream exported SAF document", e)
                     notifySafExportResult(false, e.message ?: "write_failed")
+                } finally {
+                    deleteFileQuietly(stagedFile)
+                    synchronized(exportLock) {
+                        if (pendingExportFilePath == stagedPath) {
+                            pendingExportFilePath = null
+                        }
+                        exportInFlight = false
+                    }
                 }
             }
         } catch (e: Exception) {
-            releasePendingExport(deleteBackup = true)
-            Log.w(TAG, "Failed to schedule SAF export write", e)
+            val stagedPath = synchronized(exportLock) {
+                val path = pendingExportFilePath
+                pendingExportFilePath = null
+                exportInFlight = false
+                path
+            }
+            stagedPath?.let { deleteFileQuietly(File(it)) }
+            Log.w(TAG, "Failed to schedule SAF export stream", e)
             notifySafExportResult(false, e.message ?: "write_failed")
         }
     }
 
-    private fun pendingExportBackupFile(): File = File(filesDir, PENDING_EXPORT_BACKUP_NAME)
-
-    private fun persistPendingExportBackup(payload: ByteArray) {
-        try {
-            val tmp = File(filesDir, PENDING_EXPORT_BACKUP_TMP_NAME)
-            val dst = pendingExportBackupFile()
-            tmp.writeBytes(payload)
-            if (!tmp.renameTo(dst)) {
-                dst.writeBytes(payload)
-                tmp.delete()
+    private fun finishPendingExportWithError(error: String) {
+        val cleanupAndNotify = Runnable {
+            val stagedPath = synchronized(exportLock) { pendingExportFilePath }
+            try {
+                stagedPath?.let { deleteFileQuietly(File(it)) }
+            } finally {
+                synchronized(exportLock) {
+                    if (pendingExportFilePath == stagedPath) {
+                        pendingExportFilePath = null
+                    }
+                    exportInFlight = false
+                }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to persist SAF export backup payload", e)
+            notifySafExportResult(false, error)
         }
-    }
-
-    private fun loadPendingExportBackup(): ByteArray? {
-        return try {
-            val file = pendingExportBackupFile()
-            if (file.isFile) file.readBytes() else null
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to read SAF export backup payload", e)
-            null
-        }
-    }
-
-    private fun deletePendingExportBackup() {
         try {
-            pendingExportBackupFile().delete()
-            File(filesDir, PENDING_EXPORT_BACKUP_TMP_NAME).delete()
+            safIoExecutor.execute(cleanupAndNotify)
+        } catch (_: Exception) {
+            cleanupAndNotify.run()
+        }
+    }
+
+    private fun deleteFileAsync(path: String) {
+        try {
+            safIoExecutor.execute { deleteFileQuietly(File(path)) }
+        } catch (_: Exception) {
+            deleteFileQuietly(File(path))
+        }
+    }
+
+    private fun deleteFileQuietly(file: File?) {
+        if (file == null) return
+        try {
+            if (file.isFile) {
+                file.delete()
+            }
         } catch (_: Exception) {
             // Best-effort cleanup only.
         }
     }
 
-    private fun releasePendingExport(deleteBackup: Boolean) {
-        synchronized(exportLock) {
-            pendingExportBytes = null
-            exportInFlight = false
-        }
-        if (deleteBackup) {
-            deletePendingExportBackup()
-        }
-    }
-
-    private fun releasePendingExportAsync() {
-        synchronized(exportLock) {
-            pendingExportBytes = null
-            exportInFlight = false
-        }
+    private fun sweepStaleSafStagingFiles() {
         try {
-            safIoExecutor.execute { deletePendingExportBackup() }
+            val dir = filesDir ?: return
+            for (name in STALE_SAF_STAGING_NAMES) {
+                deleteFileQuietly(File(dir, name))
+            }
         } catch (_: Exception) {
-            deletePendingExportBackup()
+            // Best-effort startup sweep only.
         }
     }
 
@@ -452,24 +519,43 @@ class MainActivity : GameActivity() {
         }
     }
 
-    private fun readUriBounded(uri: Uri, maxBytes: Int): ByteArray {
-        val stream = contentResolver.openInputStream(uri)
+    private fun streamUriToStagingFile(uri: Uri): File {
+        val partFile = File(filesDir, SAF_IMPORT_STAGING_PART_NAME)
+        val dstFile = File(filesDir, SAF_IMPORT_STAGING_NAME)
+        deleteFileQuietly(partFile)
+        deleteFileQuietly(dstFile)
+
+        val inStream = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("content resolver returned null input stream")
-        return stream.use { input ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            var total = 0
-            while (true) {
-                val n = input.read(buf)
-                if (n == -1) break
-                if (n == 0) continue
-                if (n > maxBytes - total) {
-                    throw IllegalStateException("imported file exceeds $maxBytes byte limit")
+        try {
+            inStream.use { input ->
+                FileOutputStream(partFile).use { out ->
+                    val buf = ByteArray(SAF_IO_BUFFER_BYTES)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        if (n == 0) continue
+                        if (n.toLong() > MAX_SAF_TRANSFER_BYTES - total) {
+                            throw SafFileTooLargeException()
+                        }
+                        out.write(buf, 0, n)
+                        total += n.toLong()
+                    }
+                    out.flush()
                 }
-                total += n
-                out.write(buf, 0, n)
             }
-            out.toByteArray()
+            if (dstFile.exists() && !dstFile.delete()) {
+                throw IllegalStateException("failed to replace existing SAF import staging file")
+            }
+            if (!partFile.renameTo(dstFile)) {
+                throw IllegalStateException("failed to finalize SAF import staging file")
+            }
+            return dstFile
+        } catch (e: Exception) {
+            deleteFileQuietly(partFile)
+            deleteFileQuietly(dstFile)
+            throw e
         }
     }
 
@@ -509,9 +595,9 @@ class MainActivity : GameActivity() {
         }
     }
 
-    private fun notifySafImportResult(displayName: String, payload: ByteArray?, error: String?) {
+    private fun notifySafImportResult(displayName: String, stagedPath: String?, error: String?) {
         try {
-            nativeOnSafImportResult(displayName, payload, error)
+            nativeOnSafImportResult(displayName, stagedPath, error)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
         }
@@ -531,7 +617,7 @@ class MainActivity : GameActivity() {
     private external fun nativeOnAudioBecomingNoisy()
     private external fun nativeOnSafImportResult(
         displayName: String,
-        payload: ByteArray?,
+        stagedPath: String?,
         error: String?
     )
     private external fun nativeOnSafExportResult(success: Boolean, error: String?)

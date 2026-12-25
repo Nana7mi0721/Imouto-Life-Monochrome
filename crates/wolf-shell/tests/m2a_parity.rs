@@ -917,11 +917,17 @@ fn parity_blocking_overlay_pauses_game_and_input_routing_and_cli_override_isolat
         !session.release_guard_active(),
         "failed import validation must clear release_guard"
     );
+    let bad_saf_staged = env.config_dir.join("saf_import_staging.tmp");
+    fs::write(&bad_saf_staged, b"bad bytes").expect("write broken saf staged file");
     session.handle_saf_import_result(SafImportResult {
         display_name: "corrupt.sav".to_owned(),
-        payload: Some(b"bad bytes".to_vec()),
+        staged_path: Some(bad_saf_staged.clone()),
         error: None,
     });
+    assert!(
+        !bad_saf_staged.exists(),
+        "failed SAF import must clean up staged file"
+    );
     assert!(
         !session.release_guard_active(),
         "failed SAF import must clear release_guard"

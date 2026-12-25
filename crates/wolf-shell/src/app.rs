@@ -1639,7 +1639,7 @@ impl ApplicationHandler for DesktopApp {
         let android_activity_paused = {
             if let Some(action) = self.session.take_pending_saf_action() {
                 if let Some(android_app) = self.android_app.as_ref() {
-                    let res = match action {
+                    let res = match &action {
                         crate::session::PendingSafAction::Import => {
                             crate::android_entry::platform::call_launch_import_save_picker(
                                 android_app,
@@ -1647,14 +1647,19 @@ impl ApplicationHandler for DesktopApp {
                         }
                         crate::session::PendingSafAction::Export {
                             suggested_name,
-                            payload,
+                            staged_path,
                         } => crate::android_entry::platform::call_launch_export_save_picker(
                             android_app,
-                            &suggested_name,
-                            &payload,
+                            suggested_name,
+                            staged_path,
                         ),
                     };
                     if let Err(err) = res {
+                        if let crate::session::PendingSafAction::Export { staged_path, .. } =
+                            &action
+                        {
+                            let _ = std::fs::remove_file(staged_path);
+                        }
                         self.session
                             .update_release_guard(self.any_confirm_or_left_held());
                         self.session
@@ -1662,6 +1667,9 @@ impl ApplicationHandler for DesktopApp {
                             .show_toast(format!("无法打开系统文件管理器：{err}"), 3.5);
                     }
                 } else {
+                    if let crate::session::PendingSafAction::Export { staged_path, .. } = &action {
+                        let _ = std::fs::remove_file(staged_path);
+                    }
                     self.session
                         .update_release_guard(self.any_confirm_or_left_held());
                     self.session

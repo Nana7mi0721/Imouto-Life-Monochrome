@@ -26,7 +26,10 @@ pub const MAX_SAV_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ZIP_ENTRIES: usize = 128;
 
 /// Maximum permitted on-disk size and total uncompressed size for a ZIP archive (64 MiB).
-const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum permitted byte size for Android SAF save imports and exports (64 MiB).
+pub const MAX_SAF_TRANSFER_BYTES: usize = MAX_ARCHIVE_BYTES;
 
 /// Canonical system save filename.
 const SYSTEM_SAVE_FILENAME: &str = "System.sav";
@@ -602,8 +605,20 @@ pub fn create_save_backup(save_dir: &Path) -> Result<Option<PathBuf>, String> {
 /// `save_dir` into a standard ZIP archive written atomically to `dest_zip`.
 ///
 /// Ignores `_bg_resume.sav`, `.prev`, `.tmp`, symlinks, and unrelated files. Fails
-/// gracefully if `save_dir` contains no transferable `.sav` files.
+/// gracefully if `save_dir` contains no transferable `.sav` files or if the archive
+/// exceeds [`MAX_ARCHIVE_BYTES`].
 pub fn export_save_zip(save_dir: &Path, dest_zip: &Path) -> Result<TransferReport, String> {
+    export_save_zip_bounded(save_dir, dest_zip, MAX_ARCHIVE_BYTES)
+}
+
+/// Exports all transferable `.sav` files (`System.sav` and `SaveDataNN.sav`) from
+/// `save_dir` into a standard ZIP archive written atomically to `dest_zip`, rejecting
+/// archives larger than `max_bytes` before touching `dest_zip`.
+pub fn export_save_zip_bounded(
+    save_dir: &Path,
+    dest_zip: &Path,
+    max_bytes: usize,
+) -> Result<TransferReport, String> {
     if !save_dir.is_dir() {
         return Err(format!(
             "save directory does not exist: {}",
@@ -628,6 +643,12 @@ pub fn export_save_zip(save_dir: &Path, dest_zip: &Path) -> Result<TransferRepor
     }
 
     let zip_bytes = write_zip_entries(&entries)?;
+    if zip_bytes.len() > max_bytes {
+        return Err(format!(
+            "exported zip archive exceeds maximum allowed size of {max_bytes} bytes ({} bytes)",
+            zip_bytes.len()
+        ));
+    }
     write_bytes_atomic(dest_zip, &zip_bytes)?;
 
     Ok(TransferReport {
