@@ -356,17 +356,18 @@ impl Renderer {
     pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window.inner_size();
         let candidates = candidate_backends();
-        let label = format!("{candidates:?}");
-        let mut last_err = None;
-        for backends in candidates {
-            let attempt = (|| -> Result<Self, RenderError> {
+        let renderer = probe_backends_with_deadline(
+            &candidates,
+            init_timeout(),
+            |backends, deadline, total_budget| {
                 let instance = new_instance(backends);
                 let surface: wgpu::Surface<'static> = instance
                     .create_surface(Arc::clone(&window))
                     .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
 
-                let adapter = request_adapter(&instance, Some(&surface), backends)?;
-                let (device, queue) = request_device(&adapter)?;
+                let adapter =
+                    request_adapter(&instance, Some(&surface), backends, deadline, total_budget)?;
+                let (device, queue) = request_device(&adapter, deadline, total_budget)?;
                 let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
                 let adapter_info = adapter.get_info();
@@ -384,16 +385,10 @@ impl Renderer {
                     Some(config),
                     size,
                 )
-            })();
-            match attempt {
-                Ok(renderer) => {
-                    log_selected_backend(&renderer);
-                    return Ok(renderer);
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or(RenderError::NoAdapter { backends: label }))
+            },
+        )?;
+        log_selected_backend(&renderer);
+        Ok(renderer)
     }
 
     /// Build a renderer with no swapchain.
@@ -404,13 +399,13 @@ impl Renderer {
     /// no window, no compositor and no display.
     pub fn new_offscreen() -> Result<Self, RenderError> {
         let candidates = candidate_backends();
-        let label = format!("{candidates:?}");
-        let mut last_err = None;
-        for backends in candidates {
-            let attempt = (|| -> Result<Self, RenderError> {
+        let renderer = probe_backends_with_deadline(
+            &candidates,
+            init_timeout(),
+            |backends, deadline, total_budget| {
                 let instance = new_instance(backends);
-                let adapter = request_adapter(&instance, None, backends)?;
-                let (device, queue) = request_device(&adapter)?;
+                let adapter = request_adapter(&instance, None, backends, deadline, total_budget)?;
+                let (device, queue) = request_device(&adapter, deadline, total_budget)?;
                 let (device_lost, validation_errors) = register_device_lost_callback(&device);
 
                 let adapter_info = adapter.get_info();
@@ -430,16 +425,10 @@ impl Renderer {
                     None,
                     size,
                 )
-            })();
-            match attempt {
-                Ok(renderer) => {
-                    log_selected_backend(&renderer);
-                    return Ok(renderer);
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or(RenderError::NoAdapter { backends: label }))
+            },
+        )?;
+        log_selected_backend(&renderer);
+        Ok(renderer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2210,6 +2199,15 @@ impl Renderer {
     }
 }
 
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
+    (!remaining.is_zero()).then_some(remaining)
+}
+
 /// Drives `future` to completion with a deadline, instead of `pollster::block_on`.
 ///
 /// wgpu's adapter/device bring-up is a driver call. On a wedged or memory-starved
@@ -2229,16 +2227,86 @@ fn block_on_bounded<F: Future>(
         if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return Ok(value);
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(RenderError::InitTimeout {
                 stage,
-                millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                millis: duration_millis(timeout),
             });
         }
         // Two milliseconds keeps the wait cheap. Polling the future (rather than
         // relying on wgpu's callback) is what actually advances the handshake.
-        std::thread::sleep(Duration::from_millis(2));
+        let sleep_for = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(2));
+        std::thread::sleep(sleep_for);
     }
+}
+
+/// Drives an async initialization step against a shared startup `deadline`.
+///
+/// If the shared budget has already expired, `make_future` is not called so a
+/// wedged driver cannot block further before returning [`RenderError::InitTimeout`].
+fn block_on_with_deadline<F, Fut>(
+    deadline: Instant,
+    total_budget: Duration,
+    stage: &'static str,
+    make_future: F,
+) -> Result<Fut::Output, RenderError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
+    if remaining_budget(deadline, Instant::now()).is_none() {
+        return Err(RenderError::InitTimeout {
+            stage,
+            millis: duration_millis(total_budget),
+        });
+    }
+    let future = make_future();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    block_on_bounded(future, remaining, stage).map_err(|err| match err {
+        RenderError::InitTimeout { stage, .. } => RenderError::InitTimeout {
+            stage,
+            millis: duration_millis(total_budget),
+        },
+        other => other,
+    })
+}
+
+/// Probe candidate backends under a single shared startup deadline.
+///
+/// Every backend round and each `request_adapter` / `request_device` call draws from the
+/// same `Instant::now() + total_budget` deadline so a wedged driver cannot multiply the
+/// timeout across candidates or bring-up stages.
+fn probe_backends_with_deadline<T, F>(
+    candidates: &[wgpu::Backends],
+    total_budget: Duration,
+    mut attempt: F,
+) -> Result<T, RenderError>
+where
+    F: FnMut(wgpu::Backends, Instant, Duration) -> Result<T, RenderError>,
+{
+    let label = format!("{candidates:?}");
+    let deadline = Instant::now() + total_budget;
+    let mut last_err = None;
+    for &backends in candidates {
+        if remaining_budget(deadline, Instant::now()).is_none() {
+            return Err(match last_err {
+                Some(err @ RenderError::InitTimeout { .. }) => err,
+                _ => RenderError::InitTimeout {
+                    stage: "init",
+                    millis: duration_millis(total_budget),
+                },
+            });
+        }
+        match attempt(backends, deadline, total_budget) {
+            Ok(value) => return Ok(value),
+            Err(err @ RenderError::InitTimeout { .. }) => return Err(err),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or(RenderError::NoAdapter { backends: label }))
 }
 
 /// Reads a millisecond setting from the environment, clamped to a sane range.
@@ -2294,23 +2362,21 @@ fn backends_override() -> Option<wgpu::Backends> {
 /// Default single-backend probe order when `WOLF_RENDER_BACKEND` is unset or unparseable.
 ///
 /// Each candidate creates its own `wgpu::Instance` with only that backend enabled so an
-/// unselected driver's DLLs are not loaded into the process. On Windows `GL` is first per
-/// measured RSS (94.2 / 134.3 MiB title/day1 vs 159.5+ on Vulkan/DX12), with `Backends::all()`
-/// kept as the last-resort fallback.
+/// unselected driver's DLLs are not loaded into the process. Compiled backends are narrowed
+/// per target in `Cargo.toml` (Windows x86_64: GL only; Windows aarch64: DX12 only;
+/// macOS/iOS: Metal only; Android/other Unix: Vulkan then GL).
 fn default_backend_order() -> &'static [wgpu::Backends] {
-    #[cfg(target_os = "windows")]
-    const ORDER: &[wgpu::Backends] = &[
-        wgpu::Backends::GL,
-        wgpu::Backends::VULKAN,
-        wgpu::Backends::DX12,
-        wgpu::Backends::all(),
-    ];
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::GL];
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::DX12];
     #[cfg(target_os = "android")]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::METAL];
     #[cfg(not(any(
-        target_os = "windows",
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
         target_os = "android",
         target_os = "macos",
         target_os = "ios"
@@ -2379,14 +2445,14 @@ fn request_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'static>>,
     backends: wgpu::Backends,
+    deadline: Instant,
+    total_budget: Duration,
 ) -> Result<wgpu::Adapter, RenderError> {
     let options = adapter_options(compatible_surface);
     let fallback_allowed = !options.force_fallback_adapter;
-    match block_on_bounded(
-        instance.request_adapter(&options),
-        init_timeout(),
-        "adapter",
-    )? {
+    match block_on_with_deadline(deadline, total_budget, "adapter", || {
+        instance.request_adapter(&options)
+    })? {
         Ok(adapter) => Ok(adapter),
         Err(_) if fallback_allowed => {
             // Some headless drivers expose no hardware adapter but do expose the
@@ -2397,11 +2463,9 @@ fn request_adapter(
                 force_fallback_adapter: true,
                 apply_limit_buckets: false,
             };
-            match block_on_bounded(
-                instance.request_adapter(&fallback),
-                init_timeout(),
-                "adapter (fallback)",
-            )? {
+            match block_on_with_deadline(deadline, total_budget, "adapter (fallback)", || {
+                instance.request_adapter(&fallback)
+            })? {
                 Ok(adapter) => Ok(adapter),
                 Err(_) => Err(RenderError::NoAdapter {
                     backends: format!("{backends:?}"),
@@ -2420,19 +2484,21 @@ fn required_device_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits)
 }
 
-fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+fn request_device(
+    adapter: &wgpu::Adapter,
+    deadline: Instant,
+    total_budget: Duration,
+) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
     let required_limits = required_device_limits(adapter.limits());
-    block_on_bounded(
+    block_on_with_deadline(deadline, total_budget, "device", || {
         adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wolf-render device"),
             required_features: wgpu::Features::empty(),
             required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
-        }),
-        init_timeout(),
-        "device",
-    )?
+        })
+    })?
     .map_err(|e: wgpu::RequestDeviceError| RenderError::DeviceRequest(e.to_string()))
 }
 
@@ -3245,27 +3311,145 @@ mod tests {
     }
 
     #[test]
-    fn default_backend_order_uses_single_backends_before_fallback() {
+    fn default_backend_order_matches_target_compiled_backends() {
         let order = default_backend_order();
         assert!(!order.is_empty());
-        assert!(order.iter().all(|b| !b.is_empty()));
-        #[cfg(target_os = "windows")]
-        {
-            assert_eq!(
-                order,
-                &[
-                    wgpu::Backends::GL,
-                    wgpu::Backends::VULKAN,
-                    wgpu::Backends::DX12,
-                    wgpu::Backends::all(),
-                ]
-            );
-            for single in &order[..order.len() - 1] {
-                assert_eq!(single.bits().count_ones(), 1);
-            }
-        }
+        assert!(order.iter().all(|b| b.bits().count_ones() == 1));
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(order, &[wgpu::Backends::GL]);
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        assert_eq!(order, &[wgpu::Backends::DX12]);
         #[cfg(target_os = "android")]
         assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert_eq!(order, &[wgpu::Backends::METAL]);
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64"),
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+    }
+
+    #[test]
+    fn remaining_budget_shrinks_and_expires_at_deadline() {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(100);
+        assert_eq!(
+            remaining_budget(deadline, base),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            remaining_budget(deadline, base + Duration::from_millis(40)),
+            Some(Duration::from_millis(60))
+        );
+        assert_eq!(remaining_budget(deadline, deadline), None);
+        assert_eq!(
+            remaining_budget(deadline, deadline + Duration::from_millis(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn block_on_with_deadline_skips_future_when_budget_expired() {
+        let now = Instant::now();
+        let mut called = false;
+        let outcome: Result<(), RenderError> =
+            block_on_with_deadline(now, Duration::from_millis(100), "device", || {
+                called = true;
+                async {}
+            });
+        assert!(!called, "expired deadline must not invoke make_future");
+        assert!(matches!(
+            outcome,
+            Err(RenderError::InitTimeout {
+                stage: "device",
+                millis: 100
+            })
+        ));
+    }
+
+    #[test]
+    fn probe_backends_with_deadline_stops_after_timeout_without_trying_later_candidates() {
+        let candidates = [
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::GL,
+            wgpu::Backends::DX12,
+        ];
+        let mut tried = Vec::new();
+        let started = Instant::now();
+        let outcome: Result<(), RenderError> =
+            probe_backends_with_deadline(&candidates, Duration::from_millis(40), |b, dl, total| {
+                tried.push(b);
+                block_on_with_deadline(dl, total, "adapter", std::future::pending::<()>)
+            });
+        let elapsed = started.elapsed();
+        assert_eq!(tried, vec![wgpu::Backends::VULKAN]);
+        assert!(matches!(
+            outcome,
+            Err(RenderError::InitTimeout {
+                stage: "adapter",
+                millis: 40
+            })
+        ));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must not multiply across candidates: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn probe_backends_with_deadline_aborts_before_next_candidate_when_budget_spent() {
+        let candidates = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
+        let mut tried = Vec::new();
+        let outcome: Result<(), RenderError> =
+            probe_backends_with_deadline(&candidates, Duration::from_millis(30), |b, _, _| {
+                tried.push(b);
+                std::thread::sleep(Duration::from_millis(45));
+                Err(RenderError::NoAdapter {
+                    backends: format!("{b:?}"),
+                })
+            });
+        assert_eq!(
+            tried,
+            vec![wgpu::Backends::VULKAN],
+            "second candidate must not be attempted once total budget is exhausted"
+        );
+        assert!(matches!(
+            outcome,
+            Err(RenderError::InitTimeout {
+                stage: "init",
+                millis: 30
+            })
+        ));
+    }
+
+    #[test]
+    fn probe_backends_with_deadline_falls_back_within_shared_budget() {
+        let candidates = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
+        let mut tried = Vec::new();
+        let outcome = probe_backends_with_deadline(
+            &candidates,
+            Duration::from_secs(1),
+            |backends, deadline, total| {
+                tried.push(backends);
+                if backends == wgpu::Backends::VULKAN {
+                    return Err(RenderError::NoAdapter {
+                        backends: format!("{backends:?}"),
+                    });
+                }
+                let adapter_step =
+                    block_on_with_deadline(deadline, total, "adapter", || async { 1_u32 })?;
+                let device_step =
+                    block_on_with_deadline(deadline, total, "device", || async { 2_u32 })?;
+                Ok((backends, adapter_step + device_step))
+            },
+        )
+        .expect("second candidate should succeed within remaining budget");
+        assert_eq!(tried, vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+        assert_eq!(outcome, (wgpu::Backends::GL, 3));
     }
 
     #[test]

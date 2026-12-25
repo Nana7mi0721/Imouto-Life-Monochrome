@@ -315,8 +315,11 @@ pub struct ShellSession {
     pub quick_dock: QuickDockState,
     /// Zero-copy primary font bytes shared with `wolf-render`.
     pub font_source: Option<SharedFontBytes>,
-    /// Optional lazily memory-mapped CJK fallback font source shared with `wolf-render`.
-    pub fallback_font_source: Option<SharedFontBytes>,
+    /// Ordered lazily loaded fallback font sources (e.g., system CJK then symbol) shared
+    /// with `wolf-render` and replayed on renderer rebuild / save-transfer reload.
+    pub fallback_font_sources: Vec<SharedFontBytes>,
+    /// File paths already loaded as primary or fallback fonts, preventing duplicate installs.
+    installed_font_paths: Vec<PathBuf>,
     /// Total 60 Hz logic frames completed so far.
     pub frame_index: u64,
     /// Consecutive static frames eligible for idle throttling.
@@ -325,6 +328,7 @@ pub struct ShellSession {
     pub auto_new_game_done: bool,
     headless: bool,
     cjk_fallback_attempted: bool,
+    symbol_fallback_attempted: bool,
     safe_area_insets: SafeAreaInsets,
     pending_saf_action: Option<PendingSafAction>,
     active_saf_import_path: Option<PathBuf>,
@@ -464,9 +468,19 @@ impl ShellSession {
             game.auto_choice_delay = 0;
         }
 
-        let font_source = font_loader::discover_primary_font(&data_root, opts.touch_mode)
-            .and_then(|path| font_loader::load_font_source(&path).ok());
-        apply_session_font_metrics(&mut game, font_source.as_ref(), None);
+        let (primary_font_path, font_source) =
+            match font_loader::discover_primary_font(&data_root, opts.touch_mode) {
+                Some(path) => match font_loader::load_font_source(&path) {
+                    Ok(src) => (Some(path), Some(src)),
+                    Err(_) => (None, None),
+                },
+                None => (None, None),
+            };
+        let mut installed_font_paths = Vec::new();
+        if let Some(path) = primary_font_path {
+            installed_font_paths.push(path);
+        }
+        apply_session_font_metrics(&mut game, font_source.as_ref(), &[]);
 
         let audio_enabled = !headless && !opts.no_audio;
         let audio_bridge =
@@ -523,12 +537,14 @@ impl ShellSession {
             overlay,
             quick_dock,
             font_source,
-            fallback_font_source: None,
+            fallback_font_sources: Vec::new(),
+            installed_font_paths,
             frame_index: 0,
             idle_frames: 0,
             auto_new_game_done: false,
             headless,
             cjk_fallback_attempted: false,
+            symbol_fallback_attempted: false,
             safe_area_insets: SafeAreaInsets::default(),
             pending_saf_action: None,
             active_saf_import_path: None,
@@ -548,15 +564,15 @@ impl ShellSession {
         })
     }
 
-    /// Installs the zero-copy primary font source, optional lazy fallback font source,
-    /// scaling mode, and eye-care filter onto `renderer`.
+    /// Installs the zero-copy primary font source, any lazily loaded fallback font
+    /// sources, scaling mode, and eye-care filter onto `renderer`.
     pub fn install_renderer_font(&self, renderer: &mut Renderer) {
         if let Some(src) = self.font_source.as_ref() {
             if let Err(err) = renderer.set_font_source(Arc::clone(src)) {
                 eprintln!("[wolf-shell] renderer rejected font source: {err}");
             }
         }
-        if let Some(fb) = self.fallback_font_source.as_ref() {
+        for fb in &self.fallback_font_sources {
             if let Err(err) = renderer.add_fallback_font_source(Arc::clone(fb)) {
                 eprintln!("[wolf-shell] renderer rejected fallback font source: {err}");
             }
@@ -567,17 +583,21 @@ impl ShellSession {
 
     /// Lazily loads a fallback font file (memory-mapped when >= 4 MiB in a read-only
     /// system font directory) and registers it onto `renderer`, `self.game`, and this
-    /// session. Returns `Ok(true)` when newly installed, or `Ok(false)` if a fallback
-    /// font was already installed.
+    /// session. Returns `Ok(true)` when newly installed, or `Ok(false)` if `path` is
+    /// already installed as the primary font or an earlier fallback.
     pub fn try_install_fallback_font_path(
         &mut self,
         renderer: &mut Renderer,
         path: &Path,
     ) -> Result<bool, String> {
-        let installed =
-            install_fallback_font_path_into(renderer, &mut self.fallback_font_source, path)?;
+        let installed = install_fallback_font_path_into(
+            renderer,
+            &mut self.fallback_font_sources,
+            &mut self.installed_font_paths,
+            path,
+        )?;
         if installed {
-            if let Some(src) = self.fallback_font_source.as_ref() {
+            if let Some(src) = self.fallback_font_sources.last() {
                 let _ = self.game.add_fallback_font_metrics_slice((**src).as_ref());
             }
             let label = path
@@ -1012,7 +1032,7 @@ impl ShellSession {
             apply_session_font_metrics(
                 &mut fresh_game,
                 self.font_source.as_ref(),
-                self.fallback_font_source.as_ref(),
+                &self.fallback_font_sources,
             );
 
             // Finish one-shot CE48 initialization before installing TitleMap.mps via
@@ -1223,37 +1243,16 @@ impl ShellSession {
         renderer.present();
         let mut present_us = present_started.elapsed().as_micros() as u64;
 
-        if !self.cjk_fallback_attempted && self.render_bridge.has_missing_glyphs(renderer) {
-            self.cjk_fallback_attempted = true;
-            let fallback_path = if self.opts.touch_mode || cfg!(target_os = "android") {
-                font_loader::discover_android_cjk_fallback()
-                    .or_else(font_loader::discover_windows_symbol_fallback)
-            } else {
-                font_loader::discover_windows_symbol_fallback()
-            };
-            if let Some(path) = fallback_path {
-                match self.try_install_fallback_font_path(renderer, &path) {
-                    Ok(true) => {
-                        eprintln!("[wolf-shell] lazy fallback font loaded: {}", path.display());
-                        // Re-submit logical scene + Pass 4 UI and re-present immediately so
-                        // cleared text buffers redraw with the new fallback font on this frame.
-                        let _ = self.render_bridge.prepare_frame(
-                            &mut self.game,
-                            renderer,
-                            self.overlay.clean_view,
-                        );
-                        ui.submit_to_renderer(renderer);
-                        let retry_started = Instant::now();
-                        renderer.present();
-                        present_us =
-                            present_us.saturating_add(retry_started.elapsed().as_micros() as u64);
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!("[wolf-shell] lazy fallback font failed: {err}");
-                    }
-                }
-            }
+        if (!self.cjk_fallback_attempted || !self.symbol_fallback_attempted)
+            && self.render_bridge.has_missing_glyphs(renderer)
+        {
+            let touch_mode = self.opts.touch_mode;
+            present_us = present_us.saturating_add(self.try_lazy_missing_glyph_fallbacks(
+                renderer,
+                &ui,
+                || discover_lazy_cjk_fallback(touch_mode),
+                font_loader::discover_windows_symbol_fallback,
+            ));
         }
 
         let idle_throttled = self.update_idle_tracking(
@@ -1299,6 +1298,63 @@ impl ShellSession {
             quit_requested: self.game.quit_requested,
             idle_throttled,
             device_lost: renderer.is_device_lost(),
+        }
+    }
+
+    fn try_lazy_missing_glyph_fallbacks(
+        &mut self,
+        renderer: &mut Renderer,
+        ui: &ui_render::UiOverlayFrame,
+        discover_cjk: impl FnOnce() -> Option<PathBuf>,
+        discover_symbol: impl FnOnce() -> Option<PathBuf>,
+    ) -> u64 {
+        let mut extra_present_us = 0u64;
+
+        if !self.cjk_fallback_attempted && self.render_bridge.has_missing_glyphs(renderer) {
+            self.cjk_fallback_attempted = true;
+            if let Some(path) = discover_cjk() {
+                extra_present_us = extra_present_us
+                    .saturating_add(self.install_and_retry_fallback_font(renderer, ui, &path));
+            }
+        }
+
+        if !self.symbol_fallback_attempted && self.render_bridge.has_missing_glyphs(renderer) {
+            self.symbol_fallback_attempted = true;
+            if let Some(path) = discover_symbol() {
+                extra_present_us = extra_present_us
+                    .saturating_add(self.install_and_retry_fallback_font(renderer, ui, &path));
+            }
+        }
+
+        extra_present_us
+    }
+
+    fn install_and_retry_fallback_font(
+        &mut self,
+        renderer: &mut Renderer,
+        ui: &ui_render::UiOverlayFrame,
+        path: &Path,
+    ) -> u64 {
+        match self.try_install_fallback_font_path(renderer, path) {
+            Ok(true) => {
+                eprintln!("[wolf-shell] lazy fallback font loaded: {}", path.display());
+                // Re-submit logical scene + Pass 4 UI and re-present immediately so
+                // cleared text buffers redraw with the new fallback font on this frame.
+                let _ = self.render_bridge.prepare_frame(
+                    &mut self.game,
+                    renderer,
+                    self.overlay.clean_view,
+                );
+                ui.submit_to_renderer(renderer);
+                let retry_started = Instant::now();
+                renderer.present();
+                retry_started.elapsed().as_micros() as u64
+            }
+            Ok(false) => 0,
+            Err(err) => {
+                eprintln!("[wolf-shell] lazy fallback font failed: {err}");
+                0
+            }
         }
     }
 
@@ -2335,29 +2391,74 @@ fn dispatch_android_back_core(
     outcome
 }
 
-/// Replays the session's primary and optional lazy fallback font bytes onto `game`'s
+/// Resolves the platform-appropriate lazy system CJK fallback font path.
+///
+/// Android checks `/system/fonts` via [`font_loader::discover_android_cjk_fallback`];
+/// desktop checks Windows `%WINDIR%\Fonts` (`msyhbd.ttc`, `msyh.ttc`, ...) and then
+/// macOS / Linux POSIX CJK font paths.
+fn discover_lazy_cjk_fallback(touch_mode: bool) -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        font_loader::discover_android_cjk_fallback()
+    } else {
+        let android = if touch_mode {
+            font_loader::discover_android_cjk_fallback()
+        } else {
+            None
+        };
+        android.or_else(|| {
+            let dirs = font_loader::windows_system_font_dirs();
+            font_loader::discover_windows_font_in(&dirs)
+                .or_else(font_loader::discover_posix_cjk_font)
+        })
+    }
+}
+
+/// Returns true when `a` and `b` refer to the same font file path.
+fn same_font_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let na = a.to_string_lossy().replace('\\', "/");
+        let nb = b.to_string_lossy().replace('\\', "/");
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        false
+    }
+}
+
+/// Replays the session's primary and any lazily loaded fallback font bytes onto `game`'s
 /// glyph advance table so text layout stays synchronized with `wolf-render`.
 fn apply_session_font_metrics(
     game: &mut Game,
     font_source: Option<&SharedFontBytes>,
-    fallback_font_source: Option<&SharedFontBytes>,
+    fallback_font_sources: &[SharedFontBytes],
 ) {
     if let Some(src) = font_source {
         let _ = game.set_font_metrics_slice((**src).as_ref());
     }
-    if let Some(fb) = fallback_font_source {
+    for fb in fallback_font_sources {
         let _ = game.add_fallback_font_metrics_slice((**fb).as_ref());
     }
 }
 
-/// Loads `path` via [`font_loader::load_font_source`] and registers it onto `renderer`
-/// and `slot` when `slot` is still empty.
+/// Loads `path` via [`font_loader::load_font_source`] and appends it onto `renderer`,
+/// `fallbacks`, and `installed_paths` unless `path` is already installed.
 fn install_fallback_font_path_into(
     renderer: &mut Renderer,
-    slot: &mut Option<SharedFontBytes>,
+    fallbacks: &mut Vec<SharedFontBytes>,
+    installed_paths: &mut Vec<PathBuf>,
     path: &Path,
 ) -> Result<bool, String> {
-    if slot.is_some() {
+    if installed_paths
+        .iter()
+        .any(|existing| same_font_path(existing, path))
+    {
         return Ok(false);
     }
     let src = font_loader::load_font_source(path)
@@ -2365,7 +2466,8 @@ fn install_fallback_font_path_into(
     renderer
         .add_fallback_font_source(Arc::clone(&src))
         .map_err(|err| format!("renderer rejected fallback font {}: {err}", path.display()))?;
-    *slot = Some(src);
+    fallbacks.push(src);
+    installed_paths.push(path.to_path_buf());
     Ok(true)
 }
 
@@ -2954,22 +3056,42 @@ mod tests {
             .set_font_source(primary)
             .expect("install primary font");
 
-        let mut slot: Option<SharedFontBytes> = None;
+        let mut fallbacks: Vec<SharedFontBytes> = Vec::new();
+        let mut installed_paths: Vec<PathBuf> = Vec::new();
         let missing = Path::new("definitely_missing_fallback_font_file.ttf");
-        assert!(install_fallback_font_path_into(&mut renderer, &mut slot, missing).is_err());
-        assert!(slot.is_none());
+        assert!(install_fallback_font_path_into(
+            &mut renderer,
+            &mut fallbacks,
+            &mut installed_paths,
+            missing,
+        )
+        .is_err());
+        assert!(fallbacks.is_empty());
+        assert!(installed_paths.is_empty());
 
         assert_eq!(
-            install_fallback_font_path_into(&mut renderer, &mut slot, &font_path),
+            install_fallback_font_path_into(
+                &mut renderer,
+                &mut fallbacks,
+                &mut installed_paths,
+                &font_path,
+            ),
             Ok(true)
         );
-        assert!(slot.is_some());
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(installed_paths.len(), 1);
 
-        // Second call is a no-op once fallback is already installed.
+        // Second call with the same path is a no-op once installed.
         assert_eq!(
-            install_fallback_font_path_into(&mut renderer, &mut slot, &font_path),
+            install_fallback_font_path_into(
+                &mut renderer,
+                &mut fallbacks,
+                &mut installed_paths,
+                &font_path,
+            ),
             Ok(false)
         );
+        assert_eq!(fallbacks.len(), 1);
     }
 
     /// Builds a minimal valid TrueType font (accepted by both `ttf-parser` and `fontdb`)
@@ -3226,15 +3348,17 @@ mod tests {
         };
         let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
 
-        // Install synthetic primary + fallback font sources and sync game metrics.
+        // Install synthetic primary + CJK + symbol fallback font sources and sync game metrics.
+        let symbol_bytes = synthetic_ttf_with_name("SymbolTest", 1000, &[('▶', 700)]);
         let primary_arc: SharedFontBytes = Arc::new(primary_bytes);
         let fallback_arc: SharedFontBytes = Arc::new(fallback_bytes);
+        let symbol_arc: SharedFontBytes = Arc::new(symbol_bytes);
         session.font_source = Some(Arc::clone(&primary_arc));
-        session.fallback_font_source = Some(Arc::clone(&fallback_arc));
+        session.fallback_font_sources = vec![Arc::clone(&fallback_arc), Arc::clone(&symbol_arc)];
         apply_session_font_metrics(
             &mut session.game,
             session.font_source.as_ref(),
-            session.fallback_font_source.as_ref(),
+            &session.fallback_font_sources,
         );
 
         let before = session
@@ -3242,11 +3366,12 @@ mod tests {
             .font_metrics
             .as_ref()
             .expect("font metrics installed before reload");
-        assert_eq!(before.fallback_count(), 1);
+        assert_eq!(before.fallback_count(), 2);
         assert_eq!(before.advance('A', 20.0), 12.0);
         assert_eq!(before.advance('妹', 20.0), 17.0);
+        assert_eq!(before.advance('▶', 20.0), 14.0);
 
-        // Reload constructs a brand-new `Game` instance and must replay both primary and fallback.
+        // Reload constructs a brand-new `Game` instance and must replay primary and all fallbacks.
         session.reload_after_save_transfer();
         assert!(
             session.game.on_title_screen(),
@@ -3257,9 +3382,10 @@ mod tests {
             .font_metrics
             .as_ref()
             .expect("font metrics preserved after reload");
-        assert_eq!(after.fallback_count(), 1);
+        assert_eq!(after.fallback_count(), 2);
         assert_eq!(after.advance('A', 20.0), 12.0);
         assert_eq!(after.advance('妹', 20.0), 17.0);
+        assert_eq!(after.advance('▶', 20.0), 14.0);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3294,9 +3420,12 @@ mod tests {
         let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
 
         // Install synthetic primary font onto both session/game and renderer.
+        let primary_path = root.join("primary_sync.ttf");
+        fs::write(&primary_path, &primary_bytes).expect("write primary font");
         let primary_arc: SharedFontBytes = Arc::new(primary_bytes);
         session.font_source = Some(Arc::clone(&primary_arc));
-        session.fallback_font_source = None;
+        session.fallback_font_sources.clear();
+        session.installed_font_paths = vec![primary_path.clone()];
         assert!(session.game.set_font_metrics_slice((*primary_arc).as_ref()));
         session.install_renderer_font(&mut renderer);
 
@@ -3310,6 +3439,14 @@ mod tests {
                 .advance('妹', 20.0),
             20.0
         );
+
+        // Attempting to install the already-loaded primary font path as fallback is a no-op.
+        assert_eq!(
+            session.try_install_fallback_font_path(&mut renderer, &primary_path),
+            Ok(false)
+        );
+        assert_eq!(session.game.font_metrics_generation(), gen_before);
+        assert!(session.fallback_font_sources.is_empty());
 
         // Installing fallback via try_install_fallback_font_path must sync game metrics immediately.
         assert_eq!(
@@ -3344,6 +3481,168 @@ mod tests {
         assert_eq!(reloaded.fallback_count(), 1);
         assert_eq!(reloaded.advance('A', 20.0), 12.0);
         assert_eq!(reloaded.advance('妹', 20.0), 17.0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_fallback_loads_cjk_before_symbol_and_skips_duplicate_primary_path() {
+        let Ok(mut renderer) = Renderer::new_offscreen() else {
+            eprintln!("skipping lazy fallback cascade test: offscreen renderer unavailable");
+            return;
+        };
+
+        let root = create_synthetic_bootable_data_root("lazy_fallback_cascade");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let primary_bytes = synthetic_ttf_with_name("PrimarySubset", 1000, &[('A', 600)]);
+        let cjk_bytes = synthetic_ttf_with_name("SystemCjk", 1000, &[('A', 900), ('妹', 850)]);
+        let symbol_bytes = synthetic_ttf_with_name("SystemSym", 1000, &[('▶', 700)]);
+
+        let primary_path = root.join("Lolita.ttf");
+        let cjk_path = root.join("msyhbd.ttc");
+        let symbol_path = root.join("seguisym.ttf");
+        fs::write(&primary_path, &primary_bytes).expect("write primary");
+        fs::write(&cjk_path, &cjk_bytes).expect("write cjk");
+        fs::write(&symbol_path, &symbol_bytes).expect("write symbol");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+        assert_eq!(session.installed_font_paths, vec![primary_path.clone()]);
+        session.install_renderer_font(&mut renderer);
+
+        // Stage 1: missing CJK glyph `'妹'` in a Pass 1 message triggers CJK fallback first
+        // and does NOT eagerly load the symbol fallback once CJK resolves the missing glyph.
+        let empty_ui = ui_render::UiOverlayFrame::default();
+        session.game.messages = vec![wolf_game::Message {
+            text: "A妹".to_owned(),
+            face: None,
+            frames: 0,
+        }];
+        let _ = session
+            .render_bridge
+            .prepare_frame(&mut session.game, &mut renderer, false);
+        renderer.present();
+        assert!(
+            session.render_bridge.has_missing_glyphs(&renderer),
+            "primary subset font must report missing CJK glyph before fallback"
+        );
+
+        let mut symbol_probed = false;
+        let _ = session.try_lazy_missing_glyph_fallbacks(
+            &mut renderer,
+            &empty_ui,
+            || Some(cjk_path.clone()),
+            || {
+                symbol_probed = true;
+                Some(symbol_path.clone())
+            },
+        );
+        assert!(session.cjk_fallback_attempted);
+        assert!(!session.symbol_fallback_attempted);
+        assert!(
+            !symbol_probed,
+            "symbol fallback must stay lazy when CJK resolved all missing glyphs"
+        );
+        assert!(!session.render_bridge.has_missing_glyphs(&renderer));
+        assert_eq!(session.fallback_font_sources.len(), 1);
+        assert_eq!(
+            session.installed_font_paths,
+            vec![primary_path.clone(), cjk_path.clone()]
+        );
+
+        // Stage 2: a subsequent frame with missing symbol `'▶'` triggers symbol fallback
+        // without re-running CJK discovery.
+        session.game.messages = vec![wolf_game::Message {
+            text: "A妹▶".to_owned(),
+            face: None,
+            frames: 0,
+        }];
+        let _ = session
+            .render_bridge
+            .prepare_frame(&mut session.game, &mut renderer, false);
+        renderer.present();
+        assert!(
+            session.render_bridge.has_missing_glyphs(&renderer),
+            "symbol glyph must be missing after CJK-only fallback"
+        );
+
+        let mut cjk_probed_again = false;
+        let _ = session.try_lazy_missing_glyph_fallbacks(
+            &mut renderer,
+            &empty_ui,
+            || {
+                cjk_probed_again = true;
+                Some(cjk_path.clone())
+            },
+            || Some(symbol_path.clone()),
+        );
+        assert!(!cjk_probed_again);
+        assert!(session.symbol_fallback_attempted);
+        assert!(!session.render_bridge.has_missing_glyphs(&renderer));
+        assert_eq!(session.fallback_font_sources.len(), 2);
+        assert_eq!(
+            session.installed_font_paths,
+            vec![primary_path, cjk_path.clone(), symbol_path.clone()]
+        );
+
+        // Reloading preserves both CJK and symbol fallback metrics in order.
+        session.reload_after_save_transfer();
+        let reloaded = session
+            .game
+            .font_metrics
+            .as_ref()
+            .expect("reloaded font metrics");
+        assert_eq!(reloaded.fallback_count(), 2);
+        assert_eq!(reloaded.advance('A', 20.0), 12.0);
+        assert_eq!(reloaded.advance('妹', 20.0), 17.0);
+        assert_eq!(reloaded.advance('▶', 20.0), 14.0);
+
+        // Stage 3: when bundled font is missing and the system CJK font is already the primary
+        // font, Stage 1 must skip reinstalling the primary path and fall straight through to
+        // Stage 2 (symbol fallback) in the same frame.
+        let mut session2 = ShellSession::open(&opts, true).expect("open second synthetic session");
+        let cjk_arc: SharedFontBytes = Arc::new(cjk_bytes);
+        session2.font_source = Some(Arc::clone(&cjk_arc));
+        session2.fallback_font_sources.clear();
+        session2.installed_font_paths = vec![cjk_path.clone()];
+        assert!(session2.game.set_font_metrics_slice((*cjk_arc).as_ref()));
+        session2.install_renderer_font(&mut renderer);
+
+        session2.game.messages = vec![wolf_game::Message {
+            text: "A妹▶".to_owned(),
+            face: None,
+            frames: 0,
+        }];
+        let _ = session2
+            .render_bridge
+            .prepare_frame(&mut session2.game, &mut renderer, false);
+        renderer.present();
+        assert!(session2.render_bridge.has_missing_glyphs(&renderer));
+
+        let _ = session2.try_lazy_missing_glyph_fallbacks(
+            &mut renderer,
+            &empty_ui,
+            || Some(cjk_path.clone()),
+            || Some(symbol_path.clone()),
+        );
+        assert!(session2.cjk_fallback_attempted);
+        assert!(session2.symbol_fallback_attempted);
+        assert!(!session2.render_bridge.has_missing_glyphs(&renderer));
+        assert_eq!(
+            session2.fallback_font_sources.len(),
+            1,
+            "duplicate primary CJK path must not be installed as a fallback"
+        );
+        assert_eq!(session2.installed_font_paths, vec![cjk_path, symbol_path]);
 
         let _ = fs::remove_dir_all(&root);
     }

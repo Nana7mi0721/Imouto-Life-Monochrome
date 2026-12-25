@@ -282,38 +282,32 @@ pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
     discover_font_in(data_root, &system_dirs).or_else(discover_posix_cjk_font)
 }
 
-/// Discovers the primary font file for `data_root`, taking mobile/touch startup latency
-/// into account.
+/// Discovers the primary font file for `data_root`.
 ///
-/// * When `touch_mode || cfg!(target_os = "android")`, checks bundled fonts under
-///   `data_root`, `data_root/Font`, and `data_root/Fonts` FIRST (so mobile devices boot
-///   immediately with the lightweight bundled subset font instead of eagerly parsing an
-///   18–35 MB system `.ttc`), falling back to system CJK fonts only if no bundled font
-///   is present.
-/// * On desktop (`!touch_mode && !cfg!(target_os = "android")`), preserves the exact
-///   [`discover_desktop_font`] precedence (`system > bundled > POSIX CJK`).
+/// All platforms (desktop and mobile/touch) prefer bundled subset fonts under
+/// `data_root`, `data_root/Font`, and `data_root/Fonts` (`Lolita.ttf`, etc.) first so
+/// startup avoids eagerly parsing 18–35 MB system `.ttc` collections and typography stays
+/// unified across desktop and mobile. Only when no bundled font is present does discovery
+/// fall back to system CJK fonts (Android `/system/fonts`, Windows `%WINDIR%\Fonts`, or
+/// macOS / Linux POSIX CJK paths).
 #[must_use]
 pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathBuf> {
-    if touch_mode || cfg!(target_os = "android") {
-        let system_dirs = windows_system_font_dirs();
-        discover_bundled_font(data_root)
-            .or_else(|| {
-                if cfg!(target_os = "android") {
-                    discover_android_cjk_fallback()
-                } else {
-                    None
-                }
-            })
-            .or_else(|| discover_windows_font_in(&system_dirs))
-            .or_else(discover_posix_cjk_font)
-    } else {
-        discover_desktop_font(data_root)
-    }
+    let _ = touch_mode;
+    let system_dirs = windows_system_font_dirs();
+    discover_bundled_font(data_root)
+        .or_else(|| {
+            if cfg!(target_os = "android") {
+                discover_android_cjk_fallback()
+            } else {
+                None
+            }
+        })
+        .or_else(|| discover_windows_font_in(&system_dirs))
+        .or_else(discover_posix_cjk_font)
 }
 
 /// Deterministic primary font discovery over explicit system font directories and
-/// `data_root`, switching precedence between mobile (`bundled > system`) and desktop
-/// (`system > bundled`).
+/// `data_root`, preferring bundled fonts before system CJK fonts on all platforms.
 ///
 /// Exposed for unit testing without depending on host OS fonts.
 #[must_use]
@@ -322,11 +316,8 @@ pub fn discover_primary_font_in(
     windows_font_dirs: &[PathBuf],
     touch_mode: bool,
 ) -> Option<PathBuf> {
-    if touch_mode || cfg!(target_os = "android") {
-        discover_bundled_font(data_root).or_else(|| discover_windows_font_in(windows_font_dirs))
-    } else {
-        discover_font_in(data_root, windows_font_dirs)
-    }
+    let _ = touch_mode;
+    discover_bundled_font(data_root).or_else(|| discover_windows_font_in(windows_font_dirs))
 }
 
 /// Returns the first candidate path that exists as a regular file, for lazy on-demand
@@ -457,7 +448,9 @@ pub fn discover_font_in(data_root: &Path, windows_font_dirs: &[PathBuf]) -> Opti
     discover_windows_font_in(windows_font_dirs).or_else(|| discover_bundled_font(data_root))
 }
 
-fn discover_windows_font_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf> {
+/// Discovers the highest-priority Windows CJK system font inside `windows_font_dirs`.
+#[must_use]
+pub fn discover_windows_font_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in windows_font_dirs {
         for name in WINDOWS_FONT_CANDIDATES {
             let path = dir.join(name);
@@ -504,7 +497,9 @@ fn discover_bundled_font(data_root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn discover_posix_cjk_font() -> Option<PathBuf> {
+/// Discovers the first available macOS / Linux system CJK font for lazy `mmap` fallback.
+#[must_use]
+pub fn discover_posix_cjk_font() -> Option<PathBuf> {
     for candidate in MACOS_CJK_CANDIDATES
         .iter()
         .chain(LINUX_CJK_CANDIDATES.iter())
@@ -517,7 +512,11 @@ fn discover_posix_cjk_font() -> Option<PathBuf> {
     None
 }
 
-fn windows_system_font_dirs() -> Vec<PathBuf> {
+/// Returns candidate Windows font directories (`%WINDIR%\Fonts` first, followed by
+/// per-user `%LOCALAPPDATA%\Microsoft\Windows\Fonts` if present). Returns empty on
+/// non-Windows targets.
+#[must_use]
+pub fn windows_system_font_dirs() -> Vec<PathBuf> {
     if !cfg!(target_os = "windows") {
         return Vec::new();
     }
@@ -759,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_primary_font_in_prefers_bundled_on_mobile_and_system_on_desktop() {
+    fn discover_primary_font_in_prefers_bundled_over_system_on_all_platforms() {
         let dir = unique_temp_dir("primary_precedence");
         let sys_dir = dir.join("sysfonts");
         let data_root = dir.join("Data");
@@ -767,38 +766,53 @@ mod tests {
         fs::create_dir_all(&sys_dir).unwrap();
         fs::create_dir_all(&font_sub).unwrap();
 
-        let msyhbd = sys_dir.join("msyhbd.ttc");
-        fs::write(&msyhbd, b"system-ttc").unwrap();
+        let msyh = sys_dir.join("msyh.ttc");
+        fs::write(&msyh, b"system-msyh").unwrap();
 
-        // With no bundled font present, mobile touch mode falls back to system font.
+        // When no bundled font exists, both desktop and mobile fall back to system CJK fonts.
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
+            Some(msyh.clone())
+        );
         assert_eq!(
             discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
-            Some(msyhbd.clone())
+            Some(msyh)
         );
 
-        // Once a bundled font exists in data_root/Font, touch mode prefers it over system fonts.
+        let msyhbd = sys_dir.join("msyhbd.ttc");
+        fs::write(&msyhbd, b"system-ttc").unwrap();
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
+            Some(msyhbd.clone())
+        );
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(msyhbd)
+        );
+
+        // Once a bundled font exists in data_root/Font, both desktop and touch prefer it over system fonts.
         let custom = font_sub.join("CustomSubset.ttf");
         fs::write(&custom, b"bundled-custom").unwrap();
         assert_eq!(
-            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
             Some(custom.clone())
         );
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(custom)
+        );
 
-        // Named bundled Lolita.ttf wins over arbitrary Font/*.ttf in touch mode.
+        // Named bundled Lolita.ttf wins over arbitrary Font/*.ttf and system fonts on all platforms.
         let lolita = data_root.join("Lolita.ttf");
         fs::write(&lolita, b"bundled-lolita").unwrap();
         assert_eq!(
-            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
             Some(lolita.clone())
         );
-
-        // Desktop mode (when not compiled for Android) keeps system-first precedence.
-        if !cfg!(target_os = "android") {
-            assert_eq!(
-                discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
-                Some(msyhbd)
-            );
-        }
+        assert_eq!(
+            discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), true),
+            Some(lolita)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
