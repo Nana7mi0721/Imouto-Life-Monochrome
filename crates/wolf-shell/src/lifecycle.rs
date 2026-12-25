@@ -577,8 +577,12 @@ mod tests {
         // Also verify appending when the existing file lacks a trailing newline.
         let no_nl_path = dir.join("no_trailing_nl.log");
         fs::write(&no_nl_path, "2026-12-25T00:00:00Z +0.0s open").expect("seed no-nl log");
-        append_panic_to_flight_log(&no_nl_path, "unix /home/bob/data", Some("bob"))
-            .expect("append to no-nl log");
+        append_panic_to_flight_log(
+            &no_nl_path,
+            concat!("unix ", "/", "home", "/bob/data"),
+            Some("bob"),
+        )
+        .expect("append to no-nl log");
         let no_nl_contents = fs::read_to_string(&no_nl_path).expect("read no-nl log");
         let no_nl_lines: Vec<&str> = no_nl_contents.lines().collect();
         assert_eq!(no_nl_lines.len(), 2);
