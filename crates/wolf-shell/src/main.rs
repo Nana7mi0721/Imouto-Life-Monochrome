@@ -25,8 +25,11 @@ use wolf_shell::session::ShellSession;
     feature = "windows-subsystem"
 ))]
 #[allow(unsafe_code)]
-fn attach_parent_console_if_cli() {
-    if std::env::args_os().len() <= 1 {
+fn attach_parent_console_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    if ATTEMPTED.swap(true, Ordering::Relaxed) {
         return;
     }
 
@@ -46,6 +49,26 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+#[cfg(all(
+    not(debug_assertions),
+    target_os = "windows",
+    feature = "windows-subsystem"
+))]
+fn attach_parent_console_if_cli() {
+    if std::env::args_os().len() > 1 {
+        attach_parent_console_once();
+    }
+}
+
+#[cfg(all(
+    not(debug_assertions),
+    target_os = "windows",
+    feature = "windows-subsystem"
+))]
+fn ensure_parent_console_for_error() {
+    attach_parent_console_once();
+}
+
 #[cfg(not(all(
     not(debug_assertions),
     target_os = "windows",
@@ -53,12 +76,20 @@ fn attach_parent_console_if_cli() {
 )))]
 fn attach_parent_console_if_cli() {}
 
+#[cfg(not(all(
+    not(debug_assertions),
+    target_os = "windows",
+    feature = "windows-subsystem"
+)))]
+fn ensure_parent_console_for_error() {}
+
 fn main() -> ExitCode {
     attach_parent_console_if_cli();
 
-    let opts = match cli::parse_args(std::env::args().skip(1)) {
+    let opts = match cli::parse_args_os(std::env::args_os().skip(1)) {
         Ok(opts) => opts,
         Err(err) => {
+            ensure_parent_console_for_error();
             eprintln!("wolf-shell: {err}\n\n{}", cli::usage());
             return ExitCode::FAILURE;
         }
@@ -101,6 +132,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
+                ensure_parent_console_for_error();
                 eprintln!("wolf-shell: {err}");
                 ExitCode::FAILURE
             }
@@ -109,6 +141,7 @@ fn main() -> ExitCode {
         match app::run_windowed(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
+                ensure_parent_console_for_error();
                 eprintln!("wolf-shell: {err}");
                 ExitCode::FAILURE
             }

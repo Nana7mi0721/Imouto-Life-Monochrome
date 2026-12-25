@@ -11,22 +11,59 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Files at or above this threshold (256 KiB) are loaded via read-only `mmap`.
-/// Smaller bundled subset fonts are read into a heap `Vec<u8>` to avoid Windows file
-/// locking on tiny local assets.
-pub const MMAP_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Files at or above this threshold (4 MiB) inside read-only system font directories
+/// are loaded via read-only `mmap`. Smaller or user-writable bundled fonts (such as
+/// `data_root/Lolita.ttf` at ~772 KiB) are always read into a heap `Vec<u8>` to avoid
+/// POSIX `SIGBUS` UB and Windows file locking on writable directories.
+pub const MMAP_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Preferred Windows CJK system font filenames in descending priority.
 pub const WINDOWS_FONT_CANDIDATES: &[&str] =
     &["msyhbd.ttc", "msyh.ttc", "YuGothB.ttc", "msgothic.ttc"];
 
-/// Standard Android system CJK font paths in descending priority for lazy fallback.
+/// Preferred Windows symbol fallback font filenames (covers geometric UI glyphs like `▶`).
+pub const WINDOWS_SYMBOL_FALLBACK_CANDIDATES: &[&str] = &["seguisym.ttf", "seguiemj.ttf"];
+
+/// Standard and OEM Android system CJK font paths in descending priority for lazy fallback.
 pub const ANDROID_CJK_CANDIDATES: &[&str] = &[
-    "/system/fonts/NotoSansCJK-Regular.ttc",
-    "/system/fonts/NotoSansCJK-Bold.ttc",
     "/system/fonts/NotoSansSC-Regular.otf",
+    "/system/fonts/NotoSansSC-Regular.ttf",
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/MiSansVF.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+    "/system/fonts/OPPOSans-Regular.ttf",
+    "/system/fonts/SysFont-Regular.ttf",
     "/system/fonts/NotoSansJP-Regular.otf",
     "/system/fonts/DroidSansFallback.ttf",
+];
+
+/// Read-only system font directory prefixes eligible for `mmap` on POSIX / Android / macOS.
+const POSIX_READONLY_FONT_PREFIXES: &[&str] = &[
+    "/system/fonts/",
+    "/system/product/fonts/",
+    "/vendor/fonts/",
+    "/usr/share/fonts/",
+    "/System/Library/Fonts/",
+    "/Library/Fonts/",
+];
+
+/// Filename substrings hinting at CJK / OEM fallback faces when scanning `/system/fonts`.
+const CJK_FALLBACK_NAME_HINTS: &[&str] = &[
+    "cjk",
+    "notosanssc",
+    "notosansjp",
+    "hans",
+    "misans",
+    "harmony",
+    "opposans",
+    "sysfont",
+    "fallback",
+    "sourcehan",
+    "pingfang",
+    "wqy",
+    "heiti",
+    "songti",
 ];
 
 /// Known bundled font filenames checked under `data_root` and `data_root/Font(s)`.
@@ -87,17 +124,65 @@ impl Deref for MmapFont {
     }
 }
 
-/// Returns true when a font file of `byte_len` bytes should be memory-mapped instead
-/// of copied into heap memory.
+/// Returns true when a font file of `byte_len` bytes meets the `mmap` size threshold.
 #[must_use]
 pub const fn prefers_mmap(byte_len: u64) -> bool {
     byte_len >= MMAP_THRESHOLD_BYTES
 }
 
+/// Returns true when `path` resides inside an OS-managed read-only system font
+/// directory (safe for read-only `mmap` without risk of external truncation/`SIGBUS`
+/// or locking files in user-writable `data_root`).
+#[must_use]
+pub fn is_system_readonly_font_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    if POSIX_READONLY_FONT_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return true;
+    }
+
+    // Windows system fonts (`%WINDIR%\Fonts\...`, excluding user-writable `%LOCALAPPDATA%`).
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("c:/windows/fonts/") {
+        return true;
+    }
+    if let Some(windir) = std::env::var_os("WINDIR").filter(|v| !v.is_empty()) {
+        let mut sys_fonts = PathBuf::from(windir)
+            .join("Fonts")
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !sys_fonts.ends_with('/') {
+            sys_fonts.push('/');
+        }
+        if lower.starts_with(&sys_fonts) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when `path` should be loaded via read-only `mmap`: both at or above
+/// [`MMAP_THRESHOLD_BYTES`] (4 MiB) and located in a read-only system font directory.
+#[must_use]
+pub fn prefers_mmap_for_path(path: &Path, byte_len: u64) -> bool {
+    prefers_mmap(byte_len) && is_system_readonly_font_path(path)
+}
+
 /// Maps `path` read-only into memory and wraps it as an `Arc<dyn AsRef<[u8]> + Send + Sync>`.
 pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
     let file = File::open(path)?;
-    if file.metadata()?.len() == 0 {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot map a non-regular font path",
+        ));
+    }
+    if meta.len() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "cannot map an empty font file",
@@ -106,9 +191,9 @@ pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Syn
 
     #[allow(unsafe_code)]
     let mmap = {
-        // SAFETY: `file` is opened strictly read-only, the mapping is never mutated,
-        // and desktop/Android system or bundled font files are immutable for the
-        // lifetime of the process.
+        // SAFETY: `file` is verified to be a non-empty regular file opened strictly
+        // read-only, the mapping is never mutated, and callers only route OS-managed
+        // read-only system font directories through `map_font_file`.
         unsafe { memmap2::Mmap::map(&file)? }
     };
 
@@ -118,11 +203,18 @@ pub fn map_font_file(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Syn
 
 /// Loads a font file into a shared byte source for `fontdb::Source::Binary`.
 ///
-/// Files at or above [`MMAP_THRESHOLD_BYTES`] (256 KiB) are zero-copy memory-mapped;
-/// smaller bundled fonts are read into `Arc<Vec<u8>>` to avoid Windows file locking.
+/// Only large (`>= 4 MiB`) read-only system fonts are memory-mapped; user-writable
+/// bundled fonts (such as `data_root/Lolita.ttf`) are always read into `Arc<Vec<u8>>`
+/// to avoid `SIGBUS` on file replacement and Windows file locking.
 pub fn load_font_source(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
     let meta = fs::metadata(path)?;
-    if prefers_mmap(meta.len()) {
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "font path is not a regular file",
+        ));
+    }
+    if prefers_mmap_for_path(path, meta.len()) {
         map_font_file(path)
     } else {
         let bytes = fs::read(path)?;
@@ -197,12 +289,117 @@ pub fn discover_cjk_fallback_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|path| path.is_file()).cloned()
 }
 
-/// Discovers the first available Android system CJK font from [`ANDROID_CJK_CANDIDATES`]
-/// for lazy on-demand `mmap` fallback loading.
+/// Discovers the first available Android system CJK font from [`ANDROID_CJK_CANDIDATES`],
+/// falling back to scanning `/system/fonts` for OEM CJK faces.
 #[must_use]
 pub fn discover_android_cjk_fallback() -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = ANDROID_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
     discover_cjk_fallback_in(&candidates)
+        .or_else(|| discover_cjk_fallback_in_dir(Path::new("/system/fonts")))
+}
+
+/// Scans `dir` for a CJK/OEM fallback font: checks known Android/OEM filenames first,
+/// then filename keyword hints, and finally probes remaining font files for CJK glyph
+/// coverage (`汉` / `妹`) so non-Latin OEM faces are still discovered.
+#[must_use]
+pub fn discover_cjk_fallback_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+
+    // 1. Known Android / OEM filenames in priority order.
+    for full in ANDROID_CJK_CANDIDATES {
+        if let Some(name) = Path::new(full).file_name() {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut fonts: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_font_extension(p))
+        .collect();
+    fonts.sort();
+
+    // 2. Filename hint pass (fast, avoids parsing Latin-only fonts).
+    for path in &fonts {
+        let lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if CJK_FALLBACK_NAME_HINTS
+            .iter()
+            .any(|hint| lower.contains(hint))
+        {
+            return Some(path.clone());
+        }
+    }
+
+    // 3. Fallback glyph-coverage probe for arbitrary OEM font names.
+    for path in fonts {
+        let Ok(src) = load_font_source(&path) else {
+            continue;
+        };
+        let bytes = (*src).as_ref();
+        if font_covers_cjk_sample(bytes) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Fast SFNT/TTC header validation + CJK glyph coverage probe (`汉`/`妹`).
+///
+/// Guards against `wolf_render::missing_glyphs` returning an empty vec on unparseable
+/// blobs by verifying the SFNT/TTC magic header and probing an unmapped sentinel code
+/// point (`U+10FFFD`) to confirm the font actually parsed.
+fn font_covers_cjk_sample(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let magic = &bytes[0..4];
+    let valid_magic = magic == [0, 1, 0, 0]
+        || magic == b"OTTO"
+        || magic == b"true"
+        || magic == b"typ1"
+        || magic == b"ttcf";
+    if !valid_magic {
+        return false;
+    }
+    // `missing_glyphs` returns empty on parse error; a real parsed font reports the sentinel as missing.
+    if wolf_render::missing_glyphs(bytes, "\u{10FFFD}", 16.0).is_empty() {
+        return false;
+    }
+    wolf_render::missing_glyphs(bytes, "汉妹", 16.0).is_empty()
+}
+
+/// Discovers a lightweight Windows symbol fallback font (such as `seguisym.ttf`) to
+/// cover geometric UI glyphs (`▶`/`◀`) omitted by `msyhbd.ttc`.
+#[must_use]
+pub fn discover_windows_symbol_fallback() -> Option<PathBuf> {
+    let dirs = windows_system_font_dirs();
+    discover_windows_symbol_fallback_in(&dirs)
+}
+
+/// Deterministic symbol fallback discovery over explicit Windows font directories.
+#[must_use]
+pub fn discover_windows_symbol_fallback_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in windows_font_dirs {
+        for name in WINDOWS_SYMBOL_FALLBACK_CANDIDATES {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Deterministic font discovery over explicit system font directories and `data_root`.
@@ -323,26 +520,61 @@ mod tests {
     }
 
     #[test]
-    fn load_font_source_reads_small_files_and_mmaps_large_files() {
+    fn load_font_source_reads_writable_fonts_and_restricts_mmap_to_system_paths() {
         let dir = unique_temp_dir("threshold");
 
-        let small_path = dir.join("small.ttf");
-        let small_data = b"small-subset-font-bytes".to_vec();
+        // Bundled ~772 KiB Lolita.ttf is below 4 MiB and in a user-writable dir -> heap read.
+        let small_path = dir.join("Lolita.ttf");
+        let small_data = vec![0xABu8; 772 * 1024];
         fs::write(&small_path, &small_data).unwrap();
         assert!(!prefers_mmap(small_data.len() as u64));
-        let small_src = load_font_source(&small_path).expect("load small font");
+        assert!(!prefers_mmap_for_path(&small_path, small_data.len() as u64));
+        let small_src = load_font_source(&small_path).expect("load bundled font");
         assert_eq!((*small_src).as_ref(), small_data.as_slice());
 
-        let large_path = dir.join("large.ttc");
+        // Even a >= 4 MiB file in a user-writable temp dir must NOT be mmap'd.
+        let large_path = dir.join("large_writable.ttc");
         let large_len = (MMAP_THRESHOLD_BYTES as usize) + 4096;
         let large_data: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
         fs::write(&large_path, &large_data).unwrap();
         assert!(prefers_mmap(large_data.len() as u64));
-        let large_src = load_font_source(&large_path).expect("mmap large font");
+        assert!(!is_system_readonly_font_path(&large_path));
+        assert!(!prefers_mmap_for_path(&large_path, large_data.len() as u64));
+        let large_src = load_font_source(&large_path).expect("heap-read writable large font");
         assert_eq!((*large_src).as_ref().len(), large_len);
         assert_eq!((*large_src).as_ref(), large_data.as_slice());
 
-        // Drop the mmap handle before removing the directory on Windows.
+        // Direct `map_font_file` still works on regular files and rejects directories.
+        let mapped = map_font_file(&large_path).expect("direct mmap regular file");
+        assert_eq!((*mapped).as_ref(), large_data.as_slice());
+        let dir_err = match map_font_file(&dir) {
+            Ok(_) => panic!("directory must fail mmap"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                dir_err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+            ),
+            "unexpected error kind mapping directory: {:?}",
+            dir_err.kind()
+        );
+
+        // Read-only system font paths qualify for mmap when >= 4 MiB.
+        assert!(is_system_readonly_font_path(Path::new(
+            "/system/fonts/NotoSansCJK-Regular.ttc"
+        )));
+        assert!(is_system_readonly_font_path(Path::new(
+            r"C:\Windows\Fonts\msyhbd.ttc"
+        )));
+        assert!(is_system_readonly_font_path(Path::new(
+            "/System/Library/Fonts/PingFang.ttc"
+        )));
+        assert!(!is_system_readonly_font_path(Path::new(
+            "work/Data/Lolita.ttf"
+        )));
+
+        drop(mapped);
         drop(large_src);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -485,13 +717,46 @@ mod tests {
         let mapped = load_font_source(&fallback_path).expect("mmap lazy CJK fallback");
         assert_eq!((*mapped).as_ref(), payload.as_slice());
 
-        // Verify Android candidate table stays non-empty and rooted under `/system/fonts/`.
-        assert!(ANDROID_CJK_CANDIDATES.len() >= 5);
+        // Verify Android candidate table covers AOSP + OEM paths under `/system/fonts/`.
+        assert!(ANDROID_CJK_CANDIDATES.len() >= 10);
         assert!(ANDROID_CJK_CANDIDATES
             .iter()
             .all(|p| p.starts_with("/system/fonts/")));
+        assert!(ANDROID_CJK_CANDIDATES.contains(&"/system/fonts/MiSansVF.ttf"));
+        assert!(ANDROID_CJK_CANDIDATES.contains(&"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
+        assert!(ANDROID_CJK_CANDIDATES.contains(&"/system/fonts/OPPOSans-Regular.ttf"));
+        assert!(ANDROID_CJK_CANDIDATES.contains(&"/system/fonts/SysFont-Regular.ttf"));
 
         drop(mapped);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_cjk_fallback_in_dir_finds_oem_and_hinted_fonts() {
+        let dir = unique_temp_dir("oem_scan");
+
+        // Empty dir returns None.
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), None);
+
+        // Non-CJK Latin font is not matched by hint pass.
+        fs::write(dir.join("Roboto-Regular.ttf"), b"not-a-real-ttf").unwrap();
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), None);
+
+        // OEM font matched via filename hint.
+        let custom_oem = dir.join("VendorHansFallback.ttf");
+        fs::write(&custom_oem, b"oem-hinted").unwrap();
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(custom_oem.clone()));
+
+        // Known OEM candidate (`MiSansVF.ttf`) takes priority over generic hint.
+        let misans = dir.join("MiSansVF.ttf");
+        fs::write(&misans, b"misans").unwrap();
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(misans));
+
+        // Higher-priority candidate (`NotoSansSC-Regular.ttf`) wins over `MiSansVF.ttf`.
+        let noto_sc = dir.join("NotoSansSC-Regular.ttf");
+        fs::write(&noto_sc, b"noto-sc").unwrap();
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(noto_sc));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

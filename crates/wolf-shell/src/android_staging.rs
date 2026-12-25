@@ -529,6 +529,10 @@ fn execute_staging(
         )
     })?;
 
+    // Reclaim any `*.tmp` files left behind in `data/` by an earlier interrupted
+    // or ENOSPC staging run before writing new payloads. Never touches `Save/`.
+    cleanup_stale_tmp_files(&plan.paths.data_dir);
+
     let mut done_files = 0usize;
     let mut done_bytes = 0u64;
 
@@ -572,18 +576,64 @@ fn execute_staging(
     Ok(())
 }
 
+/// Recursively removes leftover `*.tmp` files under `dir` (best-effort, skipping symlinks).
+///
+/// Only ever invoked on `<files_dir>/data` so player files under `<files_dir>/Save` are
+/// never touched.
+fn cleanup_stale_tmp_files(dir: &Path) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            cleanup_stale_tmp_files(&path);
+        } else if file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".tmp"))
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `target` via a unique sibling temporary file.
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with_atomic_tmp(target, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+/// Writes to a unique sibling `.tmp` file via `write_fn` and atomically renames it onto `target`.
+///
+/// Always closes and unlinks the `.tmp` file if `write_fn` (e.g. `write_all` / `sync_all` on
+/// ENOSPC) or rename fails so interrupted writes do not leak storage garbage.
+fn write_with_atomic_tmp<F>(target: &Path, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
 
     let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = sibling_with_suffix(target, &format!(".{}.{nonce}.tmp", std::process::id()));
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let mut file = File::create(&tmp_path)?;
+    let write_res = write_fn(&mut file);
+    // Drop the handle before unlinking so Windows does not reject `remove_file`.
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     match fs::rename(&tmp_path, target) {
@@ -621,12 +671,111 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Zero-copy, offset-bounded [`PackSource`] over any `Read + Seek` handle.
+/// Positioned random-access reader backing [`OffsetReadPackSource`].
+///
+/// [`File`] uses stateless positioned I/O (`std::os::unix::fs::FileExt::read_exact_at` /
+/// `pread64` on Unix, `std::os::windows::fs::FileExt::seek_read` on Windows) and
+/// `File::metadata().len()`, so concurrent readers sharing a `dup()`-ed descriptor
+/// (such as Android APK `AAsset_openFileDescriptor64` handles) never race on the shared
+/// kernel file offset.
+pub trait OffsetReader {
+    /// Returns the total byte length of the underlying stream without mutating file offsets.
+    fn stream_len(&mut self) -> io::Result<u64>;
+
+    /// Reads exactly `buf.len()` bytes starting at absolute byte offset `abs_offset`.
+    fn read_exact_at_abs(&mut self, abs_offset: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+impl OffsetReader for File {
+    fn stream_len(&mut self) -> io::Result<u64> {
+        self.metadata().map(|meta| meta.len())
+    }
+
+    fn read_exact_at_abs(&mut self, abs_offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            FileExt::read_exact_at(self, buf, abs_offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut pos = abs_offset;
+            let mut remaining = buf;
+            while !remaining.is_empty() {
+                match FileExt::seek_read(self, remaining, pos) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "failed to fill whole buffer",
+                        ));
+                    }
+                    Ok(n) => {
+                        pos = pos.checked_add(n as u64).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "file read offset overflow")
+                        })?;
+                        remaining = &mut remaining[n..];
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            self.seek(SeekFrom::Start(abs_offset))?;
+            self.read_exact(buf)
+        }
+    }
+}
+
+impl<T: AsRef<[u8]>> OffsetReader for io::Cursor<T> {
+    fn stream_len(&mut self) -> io::Result<u64> {
+        Ok(self.get_ref().as_ref().len() as u64)
+    }
+
+    fn read_exact_at_abs(&mut self, abs_offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let slice = self.get_ref().as_ref();
+        let start = usize::try_from(abs_offset).map_err(|_| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "cursor read offset overflow")
+        })?;
+        let end = start.checked_add(buf.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "cursor read range overflow")
+        })?;
+        let Some(src) = slice.get(start..end) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "cursor read exceeds buffer length",
+            ));
+        };
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// Adapter allowing any generic `Read + Seek` handle to be used with [`OffsetReadPackSource`].
+#[derive(Debug)]
+pub struct SeekReadAdapter<R>(pub R);
+
+impl<R: Read + Seek> OffsetReader for SeekReadAdapter<R> {
+    fn stream_len(&mut self) -> io::Result<u64> {
+        self.0.seek(SeekFrom::End(0))
+    }
+
+    fn read_exact_at_abs(&mut self, abs_offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.seek(SeekFrom::Start(abs_offset))?;
+        self.0.read_exact(buf)
+    }
+}
+
+/// Zero-copy, offset-bounded [`PackSource`] over any [`OffsetReader`] handle.
 ///
 /// Maps pack-relative offset `0..length` directly onto `base_offset..(base_offset + length)`
 /// of the underlying handle without copying the pack to writable storage. On Android,
 /// wrapping the `File` obtained from `AAssetManager::open_asset_fd` (`fd, start_offset, length`)
-/// allows `MediaPack::open_source` to stream uncompressed `media.pak` directly out of the APK.
+/// uses stateless `pread64` (`FileExt::read_exact_at`) so visual and audio threads can read
+/// concurrently even across `dup()`-ed APK descriptors.
 #[derive(Debug)]
 pub struct OffsetReadPackSource<R> {
     reader: R,
@@ -665,7 +814,15 @@ impl<R> OffsetReadPackSource<R> {
     }
 }
 
-impl<R: Seek> OffsetReadPackSource<R> {
+impl OffsetReadPackSource<File> {
+    /// Creates a bounds-checked offset pack source over `file` backed by stateless
+    /// positioned reads (`pread64` on Unix, `seek_read` on Windows).
+    pub fn from_file(file: File, base_offset: u64, length: u64) -> io::Result<Self> {
+        Self::checked(file, base_offset, length)
+    }
+}
+
+impl<R: OffsetReader> OffsetReadPackSource<R> {
     /// Creates an offset-bounded pack source after verifying that
     /// `base_offset + length` fits within the underlying stream length.
     pub fn checked(mut reader: R, base_offset: u64, length: u64) -> io::Result<Self> {
@@ -675,7 +832,7 @@ impl<R: Seek> OffsetReadPackSource<R> {
                 "pack slice offset + length overflows u64",
             )
         })?;
-        let total_len = reader.seek(SeekFrom::End(0))?;
+        let total_len = reader.stream_len()?;
         if end > total_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -690,7 +847,7 @@ impl<R: Seek> OffsetReadPackSource<R> {
     }
 }
 
-impl<R: Read + Seek> PackSource for OffsetReadPackSource<R> {
+impl<R: OffsetReader> PackSource for OffsetReadPackSource<R> {
     fn len(&mut self) -> io::Result<u64> {
         Ok(self.length)
     }
@@ -723,8 +880,7 @@ impl<R: Read + Seek> PackSource for OffsetReadPackSource<R> {
                 "pack absolute read offset overflow",
             )
         })?;
-        self.reader.seek(SeekFrom::Start(abs_offset))?;
-        self.reader.read_exact(buf)
+        self.reader.read_exact_at_abs(abs_offset, buf)
     }
 }
 
@@ -1114,6 +1270,226 @@ mod tests {
             .read_exact_at(pack_len.saturating_sub(4), &mut scratch)
             .expect_err("read past slice end must fail");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_dup_file_offset_reads_never_corrupt_data() {
+        let dir = unique_temp_dir("concurrent_dup");
+        let src_dir = dir.join("media_src");
+        let raw_pack = dir.join("media.pak");
+        let mock_apk = dir.join("mock.apk");
+
+        // Build several distinct deterministic payloads with varied sizes.
+        let mut expected_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..8usize {
+            let len = 1024 + i * 733;
+            let payload: Vec<u8> = (0..len)
+                .map(|b| ((b.wrapping_mul(31) ^ i.wrapping_mul(97)) & 0xFF) as u8)
+                .collect();
+            let rel = format!("Picture/asset_{i:02}.bin");
+            write_fixture(&src_dir, &rel, &payload);
+            expected_entries.push((rel, payload));
+        }
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        for (rel, _) in &expected_entries {
+            writer.add_file(rel, src_dir.join(rel)).unwrap();
+        }
+        writer.write(&raw_pack).unwrap();
+        let pack_bytes = fs::read(&raw_pack).unwrap();
+        let pack_len = pack_bytes.len() as u64;
+        let base_offset = 4096u64 + 73;
+
+        {
+            let mut apk = File::create(&mock_apk).unwrap();
+            apk.write_all(&vec![0xAAu8; base_offset as usize]).unwrap();
+            apk.write_all(&pack_bytes).unwrap();
+            apk.write_all(&[0x55u8; 512]).unwrap();
+            apk.sync_all().unwrap();
+        }
+
+        // Open ONE File and duplicate its OS descriptor via `try_clone()` (equivalent to
+        // Android's `AAsset_openFileDescriptor64` `dup()`), giving visual and audio readers
+        // two independent `OffsetReadPackSource<File>` handles sharing the kernel open file.
+        let file_a = File::open(&mock_apk).unwrap();
+        let file_b = file_a.try_clone().expect("try_clone apk file");
+        let src_a = OffsetReadPackSource::from_file(file_a, base_offset, pack_len).unwrap();
+        let src_b = OffsetReadPackSource::from_file(file_b, base_offset, pack_len).unwrap();
+
+        let expected = Arc::new(expected_entries);
+        let expected_a = Arc::clone(&expected);
+        let expected_b = Arc::clone(&expected);
+        let raw_bytes_a = Arc::new(pack_bytes);
+        let raw_bytes_b = Arc::clone(&raw_bytes_a);
+
+        // Concurrent raw positioned reads across shared `try_clone()` handles.
+        let raw_file_a = File::open(&mock_apk).unwrap();
+        let raw_file_b = raw_file_a.try_clone().expect("try_clone raw");
+        let mut raw_src_a =
+            OffsetReadPackSource::from_file(raw_file_a, base_offset, pack_len).unwrap();
+        let mut raw_src_b =
+            OffsetReadPackSource::from_file(raw_file_b, base_offset, pack_len).unwrap();
+
+        let t1 = thread::spawn(move || {
+            let mut state = 0x1234_5678_9ABC_DEF0u64;
+            let mut buf = vec![0u8; 257];
+            for _ in 0..400 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let max_off = (raw_bytes_a.len() - buf.len()) as u64;
+                let off = state % max_off;
+                raw_src_a.read_exact_at(off, &mut buf).expect("read a");
+                assert_eq!(
+                    &buf[..],
+                    &raw_bytes_a[off as usize..off as usize + buf.len()]
+                );
+            }
+        });
+        let t2 = thread::spawn(move || {
+            let mut state = 0xFEDC_BA98_7654_3211u64;
+            let mut buf = vec![0u8; 311];
+            for _ in 0..400 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let max_off = (raw_bytes_b.len() - buf.len()) as u64;
+                let off = state % max_off;
+                raw_src_b.read_exact_at(off, &mut buf).expect("read b");
+                assert_eq!(
+                    &buf[..],
+                    &raw_bytes_b[off as usize..off as usize + buf.len()]
+                );
+            }
+        });
+        t1.join().expect("raw thread 1");
+        t2.join().expect("raw thread 2");
+
+        // Concurrent MediaPack reads (full XOR + CRC verification) on separate threads.
+        let m1 = thread::spawn(move || {
+            let pack = MediaPack::open_source("apk://visual", Box::new(src_a)).unwrap();
+            for iter in 0..120 {
+                let (name, want) = &expected_a[(iter * 3) % expected_a.len()];
+                let got = pack.read(name).expect("visual read").expect("entry");
+                assert_eq!(&got, want);
+            }
+        });
+        let m2 = thread::spawn(move || {
+            let pack = MediaPack::open_source("apk://audio", Box::new(src_b)).unwrap();
+            for iter in 0..120 {
+                let (name, want) = &expected_b[(iter * 5 + 1) % expected_b.len()];
+                let got = pack.read(name).expect("audio read").expect("entry");
+                assert_eq!(&got, want);
+            }
+        });
+        m1.join().expect("visual pack thread");
+        m2.join().expect("audio pack thread");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offset_read_pack_source_supports_cursor_and_seek_adapter() {
+        let payload = b"PREFIX0123456789SUFFIX".to_vec();
+        let mut cursor_src = OffsetReadPackSource::checked(io::Cursor::new(payload.clone()), 6, 10)
+            .expect("checked cursor");
+        let mut buf = [0u8; 4];
+        cursor_src.read_exact_at(2, &mut buf).unwrap();
+        assert_eq!(&buf, b"2345");
+
+        let mut adapter_src =
+            OffsetReadPackSource::checked(SeekReadAdapter(io::Cursor::new(payload)), 6, 10)
+                .expect("checked adapter");
+        adapter_src.read_exact_at(6, &mut buf).unwrap();
+        assert_eq!(&buf, b"6789");
+    }
+
+    #[test]
+    fn write_with_atomic_tmp_removes_temp_file_on_write_failure() {
+        let dir = unique_temp_dir("atomic_tmp_cleanup");
+        let target = dir.join("BasicData").join("Game.dat");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"ORIGINAL_GOOD_CONTENT").unwrap();
+
+        let err = write_with_atomic_tmp(&target, |file| {
+            file.write_all(b"PARTIAL_GARBAGE")?;
+            Err(io::Error::other("simulated ENOSPC"))
+        })
+        .expect_err("simulated failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        // Original target must remain intact and zero `.tmp` files may remain.
+        assert_eq!(fs::read(&target).unwrap(), b"ORIGINAL_GOOD_CONTENT");
+        let remaining_tmps: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            remaining_tmps.is_empty(),
+            "failed atomic write leaked tmp files: {remaining_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_staging_cleans_stale_tmp_files_in_data_dir_without_touching_save_dir() {
+        let dir = unique_temp_dir("stale_tmp_cleanup");
+        let assets = dir.join("apk_assets");
+        let files_dir = dir.join("files");
+        let paths = AndroidUserPaths::from_files_dir(&files_dir);
+
+        write_fixture(&assets, "BasicData/Game.dat", b"FRESH_GAME_DAT");
+        write_fixture(&assets, "Save/System.sav", b"RETAIL_SYSTEM_SAV");
+
+        // Plant stale `.tmp` and `.swap.tmp` leftovers from crashed/ENOSPC runs inside `data/`.
+        write_fixture(&paths.data_dir, ".staging_stamp.42.0.tmp", b"stale");
+        write_fixture(&paths.data_dir, "BasicData/Game.dat.42.1.tmp", b"stale");
+        write_fixture(
+            &paths.data_dir,
+            "BasicData/Game.dat.42.1.swap.tmp",
+            b"stale",
+        );
+        // Plant player saves (and even a `.tmp` marker) under `Save/` that must never be touched.
+        write_fixture(&paths.save_dir, "System.sav", b"PLAYER_SYSTEM_SAV");
+        write_fixture(&paths.save_dir, "SaveData01.sav", b"PLAYER_SLOT_1");
+        write_fixture(&paths.save_dir, "keep_me.tmp", b"SAVE_DIR_UNTOUCHED");
+
+        let result = StagingPlan::new(
+            paths.clone(),
+            "0.2.0-clean",
+            Arc::new(DirAssetSource::new(&assets)),
+        )
+        .start()
+        .wait();
+        assert!(result.is_ok(), "unexpected error: {:?}", result.error);
+
+        assert!(!paths.data_dir.join(".staging_stamp.42.0.tmp").exists());
+        assert!(!paths
+            .data_dir
+            .join("BasicData")
+            .join("Game.dat.42.1.tmp")
+            .exists());
+        assert!(!paths
+            .data_dir
+            .join("BasicData")
+            .join("Game.dat.42.1.swap.tmp")
+            .exists());
+        assert_eq!(fs::read(paths.game_dat_path()).unwrap(), b"FRESH_GAME_DAT");
+
+        // Everything inside `Save/` is completely preserved.
+        assert_eq!(
+            fs::read(paths.save_dir.join("System.sav")).unwrap(),
+            b"PLAYER_SYSTEM_SAV"
+        );
+        assert_eq!(
+            fs::read(paths.save_dir.join("SaveData01.sav")).unwrap(),
+            b"PLAYER_SLOT_1"
+        );
+        assert_eq!(
+            fs::read(paths.save_dir.join("keep_me.tmp")).unwrap(),
+            b"SAVE_DIR_UNTOUCHED"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

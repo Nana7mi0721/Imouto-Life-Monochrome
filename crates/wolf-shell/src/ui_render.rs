@@ -232,20 +232,167 @@ impl ViewportTransform {
     }
 }
 
-/// Complete Pass 4 native-DPI shell overlay submission for one frame.
+/// One Z-ordered Pass 4 overlay layer whose SDF batches render behind its own text items.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct UiOverlayFrame {
+pub struct UiOverlayLayer {
     /// SDF vector batches (unclipped and scissor-clipped) in draw order.
     pub sdf_batches: Vec<SdfBatch>,
-    /// Native physical-pixel text items drawn above `sdf_batches`.
+    /// Native physical-pixel text items drawn directly above `sdf_batches`.
     pub text_items: Vec<TextItem>,
 }
 
-impl UiOverlayFrame {
-    /// Returns `true` when neither SDF batches nor text items were emitted.
+impl UiOverlayLayer {
+    /// Returns `true` when neither SDF batches nor text items were emitted in this layer.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sdf_batches.is_empty() && self.text_items.is_empty()
+    }
+}
+
+/// Complete Pass 4 native-DPI shell overlay submission for one frame.
+///
+/// Separates Pass 4 into three ordered layers so higher layers never suffer
+/// text-over-SDF Z-inversion against lower layers:
+/// 0. `base_layer`: non-blocking chrome, save-grid banner, and blocking panels.
+/// 1. `floating_layer`: transient floating chrome (Toast, QuickDock).
+/// 2. `top_layer`: topmost pointer feedback (touch ripple, gamepad virtual reticle).
+///
+/// The flat `sdf_batches` / `text_items` fields stay populated for callers and tests
+/// that inspect or append to them directly (e.g. `quick_dock::append_quick_dock_sdf`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiOverlayFrame {
+    /// Flattened SDF batches (compatibility view).
+    pub sdf_batches: Vec<SdfBatch>,
+    /// Flattened text items (compatibility view).
+    pub text_items: Vec<TextItem>,
+    /// Layer 0: regular chrome, bottom save-grid strip, and blocking panels.
+    pub base_layer: UiOverlayLayer,
+    /// Layer 1: floating Toast and QuickDock overlay elements.
+    pub floating_layer: UiOverlayLayer,
+    /// Layer 2: topmost touch ripple and gamepad virtual reticle.
+    pub top_layer: UiOverlayLayer,
+    tracked_sdf_count: usize,
+    tracked_text_count: usize,
+}
+
+impl UiOverlayFrame {
+    /// Returns `true` when neither SDF batches nor text items were emitted in any layer.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sdf_batches.is_empty()
+            && self.text_items.is_empty()
+            && self.base_layer.is_empty()
+            && self.floating_layer.is_empty()
+            && self.top_layer.is_empty()
+    }
+
+    /// Absorbs any items pushed directly to `sdf_batches`/`text_items` by external
+    /// builders (such as `quick_dock::append_quick_dock_sdf`) into `floating_layer`.
+    pub fn absorb_untracked_into_floating(&mut self) {
+        if self.sdf_batches.len() > self.tracked_sdf_count {
+            self.floating_layer
+                .sdf_batches
+                .extend_from_slice(&self.sdf_batches[self.tracked_sdf_count..]);
+            self.tracked_sdf_count = self.sdf_batches.len();
+        }
+        if self.text_items.len() > self.tracked_text_count {
+            self.floating_layer
+                .text_items
+                .extend_from_slice(&self.text_items[self.tracked_text_count..]);
+            self.tracked_text_count = self.text_items.len();
+        }
+    }
+
+    /// Appends an SDF batch to Layer 0 (base chrome / blocking panel).
+    pub fn push_base_sdf(&mut self, batch: SdfBatch) {
+        self.absorb_untracked_into_floating();
+        self.base_layer.sdf_batches.push(batch.clone());
+        self.sdf_batches.push(batch);
+        self.tracked_sdf_count = self.sdf_batches.len();
+    }
+
+    /// Appends a text item to Layer 0 (base chrome / blocking panel).
+    pub fn push_base_text(&mut self, item: TextItem) {
+        self.absorb_untracked_into_floating();
+        self.base_layer.text_items.push(item.clone());
+        self.text_items.push(item);
+        self.tracked_text_count = self.text_items.len();
+    }
+
+    /// Appends an SDF batch to Layer 1 (floating Toast / QuickDock).
+    pub fn push_floating_sdf(&mut self, batch: SdfBatch) {
+        self.absorb_untracked_into_floating();
+        self.floating_layer.sdf_batches.push(batch.clone());
+        self.sdf_batches.push(batch);
+        self.tracked_sdf_count = self.sdf_batches.len();
+    }
+
+    /// Appends a text item to Layer 1 (floating Toast / QuickDock).
+    pub fn push_floating_text(&mut self, item: TextItem) {
+        self.absorb_untracked_into_floating();
+        self.floating_layer.text_items.push(item.clone());
+        self.text_items.push(item);
+        self.tracked_text_count = self.text_items.len();
+    }
+
+    /// Appends an SDF batch to Layer 2 (topmost touch ripple / gamepad reticle).
+    pub fn push_top_sdf(&mut self, batch: SdfBatch) {
+        self.absorb_untracked_into_floating();
+        self.top_layer.sdf_batches.push(batch.clone());
+        self.sdf_batches.push(batch);
+        self.tracked_sdf_count = self.sdf_batches.len();
+    }
+
+    /// Appends a text item to Layer 2 (topmost overlay).
+    pub fn push_top_text(&mut self, item: TextItem) {
+        self.absorb_untracked_into_floating();
+        self.top_layer.text_items.push(item.clone());
+        self.text_items.push(item);
+        self.tracked_text_count = self.text_items.len();
+    }
+
+    /// Returns the ordered non-empty Pass 4 layers (`base -> floating -> top`),
+    /// folding any directly appended flat items into `floating`.
+    #[must_use]
+    pub fn ordered_layers(&self) -> Vec<UiOverlayLayer> {
+        let mut floating = self.floating_layer.clone();
+        if self.sdf_batches.len() > self.tracked_sdf_count {
+            floating
+                .sdf_batches
+                .extend_from_slice(&self.sdf_batches[self.tracked_sdf_count..]);
+        }
+        if self.text_items.len() > self.tracked_text_count {
+            floating
+                .text_items
+                .extend_from_slice(&self.text_items[self.tracked_text_count..]);
+        }
+
+        let mut layers = Vec::with_capacity(3);
+        if !self.base_layer.is_empty() {
+            layers.push(self.base_layer.clone());
+        }
+        if !floating.is_empty() {
+            layers.push(floating);
+        }
+        if !self.top_layer.is_empty() {
+            layers.push(self.top_layer.clone());
+        }
+        layers
+    }
+
+    /// Submits this frame's ordered Pass 4 layers to `renderer` using
+    /// [`wolf_render::Renderer::set_ui_overlay_layers`] (or clears Pass 4 if empty).
+    pub fn submit_to_renderer(&self, renderer: &mut wolf_render::Renderer) {
+        let layers = self.ordered_layers();
+        if layers.is_empty() {
+            renderer.clear_ui_overlay();
+            return;
+        }
+        let slices: Vec<(&[SdfBatch], &[TextItem])> = layers
+            .iter()
+            .map(|layer| (layer.sdf_batches.as_slice(), layer.text_items.as_slice()))
+            .collect();
+        renderer.set_ui_overlay_layers(&slices);
     }
 }
 
@@ -457,8 +604,9 @@ fn build_quick_settings(
     ));
 
     // Header title and close button.
+    let mut texts = Vec::with_capacity(20);
     let title_rect = Rect::new(panel.x + 24.0, panel.y + 12.0, 360.0, 34.0);
-    frame.text_items.push(centered_text(
+    texts.push(centered_text(
         "快捷设置",
         title_rect,
         21.0,
@@ -486,7 +634,7 @@ fn build_quick_settings(
         viewport.stroke_px(1.0),
         close_border,
     ));
-    frame.text_items.push(centered_text(
+    texts.push(centered_text(
         "关闭",
         close,
         15.0,
@@ -548,7 +696,7 @@ fn build_quick_settings(
             (ctrl_rect.x - row_rect.x - 18.0).max(40.0),
             row_rect.h,
         );
-        frame.text_items.push(centered_text(
+        texts.push(centered_text(
             quick_settings_row_label(row_kind),
             label_rect,
             17.0,
@@ -568,7 +716,7 @@ fn build_quick_settings(
                     is_selected,
                     viewport,
                     &mut prims,
-                    &mut frame.text_items,
+                    &mut texts,
                 );
             }
             QuickSettingsRow::EyeCare => {
@@ -579,7 +727,7 @@ fn build_quick_settings(
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
                     &mut prims,
-                    &mut frame.text_items,
+                    &mut texts,
                 );
             }
             QuickSettingsRow::ScaleMode => {
@@ -590,7 +738,7 @@ fn build_quick_settings(
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
                     &mut prims,
-                    &mut frame.text_items,
+                    &mut texts,
                 );
             }
             QuickSettingsRow::RememberWindow => {
@@ -601,7 +749,7 @@ fn build_quick_settings(
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
                     &mut prims,
-                    &mut frame.text_items,
+                    &mut texts,
                 );
             }
             QuickSettingsRow::IdleThrottle => {
@@ -612,7 +760,7 @@ fn build_quick_settings(
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
                     &mut prims,
-                    &mut frame.text_items,
+                    &mut texts,
                 );
             }
         }
@@ -637,7 +785,7 @@ fn build_quick_settings(
         panel.w - 32.0,
         26.0,
     );
-    frame.text_items.push(centered_text(
+    texts.push(centered_text(
         "↑↓ 选择  ←→/Enter 切换  Esc 关闭",
         hint_rect,
         14.0,
@@ -648,7 +796,10 @@ fn build_quick_settings(
         viewport,
     ));
 
-    frame.sdf_batches.push(SdfBatch::new(prims));
+    frame.push_base_sdf(SdfBatch::new(prims));
+    for item in texts {
+        frame.push_base_text(item);
+    }
 }
 
 fn quick_settings_row_label(row: QuickSettingsRow) -> &'static str {
@@ -938,10 +1089,10 @@ fn build_backlog(
             [0.0; 4],
         ));
     }
-    frame.sdf_batches.push(SdfBatch::new(chrome));
+    frame.push_base_sdf(SdfBatch::new(chrome));
 
     // Header title, visible range readout, close button label, footer hint.
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         "消息回顾",
         Rect::new(panel.x + 24.0, panel.y + 8.0, 240.0, 34.0),
         21.0,
@@ -956,7 +1107,7 @@ fn build_backlog(
     } else {
         format!("{}..{} / {}", start + 1, end, total)
     };
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         range_text,
         Rect::new(580.0, panel.y + 12.0, 260.0, 26.0),
         14.0,
@@ -966,7 +1117,7 @@ fn build_backlog(
         1.0,
         viewport,
     ));
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         "关闭",
         close,
         15.0,
@@ -976,7 +1127,7 @@ fn build_backlog(
         1.0,
         viewport,
     ));
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         "滚轮 / ↑↓ 翻页  PgUp/PgDn 整页  Esc 关闭",
         Rect::new(panel.x + 18.0, 504.0, panel.w - 36.0, 24.0),
         14.0,
@@ -1003,7 +1154,7 @@ fn build_backlog(
             0.0,
             [0.0; 4],
         ));
-        frame.text_items.push(centered_text(
+        frame.push_base_text(centered_text(
             "暂无消息记录",
             content,
             17.0,
@@ -1052,7 +1203,7 @@ fn build_backlog(
                 (content.w - 24.0).max(20.0),
                 (row_stride - 4.0).max(16.0),
             );
-            frame.text_items.push(centered_text(
+            frame.push_base_text(centered_text(
                 compact,
                 text_rect,
                 16.0,
@@ -1064,9 +1215,7 @@ fn build_backlog(
             ));
         }
     }
-    frame
-        .sdf_batches
-        .push(SdfBatch::clipped(clip, clipped_prims));
+    frame.push_base_sdf(SdfBatch::clipped(clip, clipped_prims));
 }
 
 fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
@@ -1101,7 +1250,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
     ));
 
     // Title and explanatory body text.
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         modal.title(),
         Rect::new(card.x + 24.0, card.y + 18.0, card.w - 48.0, 36.0),
         21.0,
@@ -1113,7 +1262,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
     ));
 
     if let ModalKind::SelectSavImportTarget { target_index, .. } = &modal.kind {
-        frame.text_items.push(
+        frame.push_base_text(
             TextItem::new(
                 modal.body(),
                 viewport.map_rect(Rect::new(card.x + 32.0, card.y + 72.0, card.w - 64.0, 50.0)),
@@ -1132,7 +1281,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
             viewport.stroke_px(1.5),
             INK_BORDER_FOCUS,
         ));
-        frame.text_items.push(centered_text(
+        frame.push_base_text(centered_text(
             format!("◀ {} ▶", save_import_target_label(*target_index)),
             badge,
             16.0,
@@ -1143,7 +1292,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
             viewport,
         ));
     } else {
-        frame.text_items.push(
+        frame.push_base_text(
             TextItem::new(
                 modal.body(),
                 viewport.map_rect(Rect::new(card.x + 32.0, card.y + 84.0, card.w - 64.0, 86.0)),
@@ -1192,7 +1341,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
             border_w,
             border_col,
         ));
-        frame.text_items.push(centered_text(
+        frame.push_base_text(centered_text(
             labels[idx],
             buttons[idx],
             16.0,
@@ -1204,7 +1353,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
         ));
     }
 
-    frame.sdf_batches.push(SdfBatch::new(prims));
+    frame.push_base_sdf(SdfBatch::new(prims));
 }
 
 fn build_return_title_pill(hovered: bool, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
@@ -1213,16 +1362,14 @@ fn build_return_title_pill(hovered: bool, viewport: ViewportTransform, frame: &m
     } else {
         (INK_CHROME_PILL_BG, INK_CHROME_PILL_BORDER, 0.85)
     };
-    frame
-        .sdf_batches
-        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
-            viewport.map_rect(RETURN_TITLE_RECT),
-            viewport.map_len(6.0),
-            fill,
-            viewport.stroke_px(1.0),
-            border,
-        )]));
-    frame.text_items.push(centered_text(
+    frame.push_base_sdf(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+        viewport.map_rect(RETURN_TITLE_RECT),
+        viewport.map_len(6.0),
+        fill,
+        viewport.stroke_px(1.0),
+        border,
+    )]));
+    frame.push_base_text(centered_text(
         "返回标题",
         RETURN_TITLE_RECT,
         13.5,
@@ -1255,7 +1402,7 @@ fn build_save_grid_chrome(
         viewport.stroke_px(1.0),
         INK_SAVE_BANNER_BORDER,
     ));
-    frame.text_items.push(centered_text(
+    frame.push_base_text(centered_text(
         label,
         SAVE_GRID_BANNER_RECT,
         13.0,
@@ -1283,7 +1430,7 @@ fn build_save_grid_chrome(
                 viewport.stroke_px(border_w),
                 border,
             ));
-            frame.text_items.push(centered_text(
+            frame.push_base_text(centered_text(
                 text,
                 rect,
                 14.5,
@@ -1296,7 +1443,7 @@ fn build_save_grid_chrome(
         }
     }
 
-    frame.sdf_batches.push(SdfBatch::new(prims));
+    frame.push_base_sdf(SdfBatch::new(prims));
 }
 
 /// Appends the double-ring virtual right-stick gamepad reticle matching
@@ -1341,7 +1488,7 @@ pub fn append_gamepad_cursor(
     let outer_dot = SdfPrimitive::circle(center, viewport.map_len(2.8).max(1.0), outer_color);
     let inner_dot = SdfPrimitive::circle(center, viewport.map_len(1.5).max(0.75), inner_color);
 
-    frame.sdf_batches.push(SdfBatch::new(vec![
+    frame.push_top_sdf(SdfBatch::new(vec![
         outer_ring, inner_ring, outer_dot, inner_dot,
     ]));
 }
@@ -1370,17 +1517,15 @@ fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOv
         0.55 * alpha,
     ];
 
-    frame
-        .sdf_batches
-        .push(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
-            viewport.map_rect(pill_rect),
-            viewport.map_len(pill_h * 0.5),
-            fill,
-            viewport.stroke_px(1.0),
-            border,
-        )]));
+    frame.push_floating_sdf(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+        viewport.map_rect(pill_rect),
+        viewport.map_len(pill_h * 0.5),
+        fill,
+        viewport.stroke_px(1.0),
+        border,
+    )]));
 
-    frame.text_items.push(centered_text(
+    frame.push_floating_text(centered_text(
         toast.message.clone(),
         pill_rect,
         15.0,
@@ -1408,14 +1553,12 @@ fn build_touch_ripple(
     let alpha = INK_RIPPLE[3] * (1.0 - t);
     let center = viewport.map_pt(logical_pos[0], logical_pos[1]);
 
-    frame
-        .sdf_batches
-        .push(SdfBatch::new(vec![SdfPrimitive::ring(
-            center,
-            radius,
-            stroke,
-            [INK_RIPPLE[0], INK_RIPPLE[1], INK_RIPPLE[2], alpha],
-        )]));
+    frame.push_top_sdf(SdfBatch::new(vec![SdfPrimitive::ring(
+        center,
+        radius,
+        stroke,
+        [INK_RIPPLE[0], INK_RIPPLE[1], INK_RIPPLE[2], alpha],
+    )]));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2148,5 +2291,52 @@ mod tests {
         assert!((pressed_prims[1].border_color[3] - 0.98 * 0.5).abs() < 1e-4);
         assert!((pressed_prims[2].fill_color[3] - 0.86 * 0.5).abs() < 1e-4);
         assert!((pressed_prims[3].fill_color[3] - 0.98 * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ordered_layers_separate_base_panel_floating_toast_and_top_reticle() {
+        let mut overlay = OverlayState::new();
+        overlay.show_toast("保存成功", 2.0);
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::identity();
+
+        // Save-grid banner (Layer 0) + Toast (Layer 1) + touch ripple (Layer 2).
+        let mut frame = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            Some(([400.0, 300.0], 0.25)),
+            ChromeContext {
+                save_grid_open: true,
+                save_grid_loading: false,
+                ..ChromeContext::default()
+            },
+        );
+        // Simulate external QuickDock append into flat fields (routed into Layer 1).
+        frame
+            .sdf_batches
+            .push(SdfBatch::new(vec![SdfPrimitive::circle(
+                [960.0, 120.0],
+                12.0,
+                INK_PANEL_BG,
+            )]));
+        frame
+            .text_items
+            .push(TextItem::new("工具", [940.0, 110.0, 48.0, 24.0], 15.0));
+        // Gamepad virtual reticle must land in Layer 2 above both base and floating text.
+        append_gamepad_cursor(&mut frame, [512.0, 288.0], 1.0, false, viewport);
+
+        let layers = frame.ordered_layers();
+        assert_eq!(layers.len(), 3, "expected base + floating + top layers");
+        assert!(layers[0]
+            .text_items
+            .iter()
+            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
+        assert!(layers[1].text_items.iter().any(|t| t.text == "保存成功"));
+        assert!(layers[1].text_items.iter().any(|t| t.text == "工具"));
+        assert!(layers[2].text_items.is_empty());
+        assert_eq!(layers[2].sdf_batches.len(), 2); // touch ripple + gamepad cursor
     }
 }

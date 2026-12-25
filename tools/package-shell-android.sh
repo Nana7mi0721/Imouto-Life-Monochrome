@@ -97,11 +97,12 @@ Usage: tools/package-shell-android.sh [options]
                         (useful with --skip-gradle for CI and offline verification)
   --debug               Assemble debug APK via :app:assembleDebug (default)
   --release             Assemble release APK via :app:assembleRelease
-                        (requires --keystore or IMOUTO_KEYSTORE_FILE)
+                        (requires --keystore/IMOUTO_KEYSTORE_FILE,
+                        IMOUTO_KEY_ALIAS, and IMOUTO_KEYSTORE_PASSWORD)
   --keystore <file>     Signing keystore path (mapped to IMOUTO_KEYSTORE_FILE)
   --ks-user <alias>     Keystore key alias (mapped to IMOUTO_KEY_ALIAS)
-  --ks-pass <pass>      Keystore & key password (mapped to IMOUTO_KEYSTORE_PASSWORD
-                        and IMOUTO_KEY_PASSWORD)
+  --ks-pass <pass>      Deprecated: keystore & key password on CLI (prefer
+                        IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars)
   --gradle <path>       Gradle or gradlew executable (auto-detects android-shell/gradlew,
                         GRADLE_BIN, or gradle on PATH)
   --dry-run             Validate inputs/paths and print planned steps without writing files
@@ -333,6 +334,180 @@ find_gradle() {
     return 1
 }
 
+java_bin_in_home() {
+    local home="$1"
+    [ -n "$home" ] || return 1
+    if [ -f "$home/bin/java.exe" ]; then
+        printf '%s\n' "$home/bin/java.exe"
+        return 0
+    fi
+    if [ -f "$home/bin/java" ]; then
+        printf '%s\n' "$home/bin/java"
+        return 0
+    fi
+    return 1
+}
+
+java_major_version() {
+    local java_bin="$1"
+    local ver_line ver_str major
+    [ -f "$java_bin" ] || return 1
+    ver_line="$("$java_bin" -version 2>&1 | head -n 1 || true)"
+    ver_str="$(printf '%s\n' "$ver_line" | sed -n 's/.*"\([^"]*\)".*/\1/p')"
+    [ -n "$ver_str" ] || return 1
+    case "$ver_str" in
+        1.*) major="$(printf '%s' "$ver_str" | cut -d. -f2)" ;;
+        *)   major="$(printf '%s' "$ver_str" | cut -d. -f1 | sed 's/[^0-9].*$//')" ;;
+    esac
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$((10#$major))"
+}
+
+is_compatible_jdk_major() {
+    local major="$1"
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$major" -ge 17 ] && [ "$major" -le 24 ]
+}
+
+RESOLVED_JAVA_HOME=""
+RESOLVED_JAVA_MAJOR=""
+RESOLVED_JAVA_SOURCE=""
+CURRENT_JAVA_MAJOR=""
+
+resolve_compatible_jdk() {
+    RESOLVED_JAVA_HOME=""
+    RESOLVED_JAVA_MAJOR=""
+    RESOLVED_JAVA_SOURCE=""
+    CURRENT_JAVA_MAJOR=""
+
+    local cur_home cur_bin cur_major candidate cand_bin cand_major
+    if [ -n "${JAVA_HOME:-}" ]; then
+        cur_home="$(to_posix_path "$JAVA_HOME")"
+        if cur_bin="$(java_bin_in_home "$cur_home")"; then
+            if cur_major="$(java_major_version "$cur_bin")"; then
+                CURRENT_JAVA_MAJOR="$cur_major"
+                if is_compatible_jdk_major "$cur_major"; then
+                    RESOLVED_JAVA_HOME="$cur_home"
+                    RESOLVED_JAVA_MAJOR="$cur_major"
+                    RESOLVED_JAVA_SOURCE="JAVA_HOME"
+                    return 0
+                fi
+            fi
+        fi
+    else
+        cur_bin="$(command -v java 2>/dev/null || true)"
+        if [ -n "$cur_bin" ]; then
+            if cur_major="$(java_major_version "$cur_bin")"; then
+                CURRENT_JAVA_MAJOR="$cur_major"
+                if is_compatible_jdk_major "$cur_major"; then
+                    RESOLVED_JAVA_MAJOR="$cur_major"
+                    RESOLVED_JAVA_SOURCE="PATH ($cur_bin)"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    # Gradle 8.11.1 + AGP 8.7 require JDK 17-24 (JDK 25+ is incompatible); probe JDK 21 then 17.
+    local candidates=()
+    local raw d
+    for raw in "${JAVA21_HOME:-}" "${JAVA17_HOME:-}"; do
+        [ -n "$raw" ] || continue
+        candidates+=("$(to_posix_path "$raw")")
+    done
+
+    candidates+=(
+        "/c/Program Files/Java/latest/jdk-21"
+        "/c/Program Files/Java/latest/jdk-17"
+    )
+
+    shopt -s nullglob
+    local glob_matches=()
+    for pattern in \
+        "/c/Program Files/Java/jdk-21*" \
+        "/d/Program Files/Java/jdk-21*" \
+        "/d/Program/Java/jdk-21*" \
+        "/c/Program Files/Eclipse Adoptium/jdk-21*" \
+        "/c/Program Files/Microsoft/jdk-21*" \
+        "/usr/lib/jvm/java-21-"* \
+        "/Library/Java/JavaVirtualMachines/jdk-21"*"/Contents/Home" \
+        "/c/Program Files/Java/jdk-17*" \
+        "/d/Program Files/Java/jdk-17*" \
+        "/d/Program/Java/jdk-17*" \
+        "/c/Program Files/Eclipse Adoptium/jdk-17*" \
+        "/c/Program Files/Microsoft/jdk-17*" \
+        "/usr/lib/jvm/java-17-"* \
+        "/Library/Java/JavaVirtualMachines/jdk-17"*"/Contents/Home"
+    do
+        glob_matches=()
+        # shellcheck disable=SC2206
+        glob_matches=($pattern)
+        if [ "${#glob_matches[@]}" -gt 0 ]; then
+            while IFS= read -r d; do
+                [ -n "$d" ] && candidates+=("$d")
+            done < <(printf '%s\n' "${glob_matches[@]}" | sort -Vr)
+        fi
+    done
+    shopt -u nullglob
+
+    for candidate in "${candidates[@]}"; do
+        [ -d "$candidate" ] || continue
+        if cand_bin="$(java_bin_in_home "$candidate")"; then
+            if cand_major="$(java_major_version "$cand_bin")"; then
+                if is_compatible_jdk_major "$cand_major"; then
+                    RESOLVED_JAVA_HOME="$candidate"
+                    RESOLVED_JAVA_MAJOR="$cand_major"
+                    if [ -n "$CURRENT_JAVA_MAJOR" ]; then
+                        RESOLVED_JAVA_SOURCE="auto-selected JDK $cand_major (overriding incompatible JDK $CURRENT_JAVA_MAJOR)"
+                    else
+                        RESOLVED_JAVA_SOURCE="auto-selected JDK $cand_major"
+                    fi
+                    return 0
+                fi
+            fi
+        fi
+    done
+
+    return 1
+}
+
+COMPILE_SDK=""
+COMPILE_SDK_SOURCE=""
+resolve_compile_sdk() {
+    if [ -n "${IMOUTO_COMPILE_SDK:-}" ]; then
+        case "$IMOUTO_COMPILE_SDK" in
+            ''|*[!0-9]*)
+                die "invalid IMOUTO_COMPILE_SDK: $IMOUTO_COMPILE_SDK (expected integer >= 35)" ;;
+        esac
+        if [ "$((10#$IMOUTO_COMPILE_SDK))" -lt 35 ]; then
+            die "invalid IMOUTO_COMPILE_SDK: $IMOUTO_COMPILE_SDK (must be >= 35)"
+        fi
+        COMPILE_SDK="$((10#$IMOUTO_COMPILE_SDK))"
+        COMPILE_SDK_SOURCE="IMOUTO_COMPILE_SDK env"
+        return 0
+    fi
+
+    if [ -n "$SDK_DIR" ]; then
+        if [ -d "$SDK_DIR/platforms/android-35" ]; then
+            COMPILE_SDK="35"
+            COMPILE_SDK_SOURCE="auto (android-35 present)"
+        elif [ -d "$SDK_DIR/platforms/android-36" ]; then
+            COMPILE_SDK="36"
+            COMPILE_SDK_SOURCE="auto (android-35 absent, android-36 present; targetSdk=35)"
+        else
+            COMPILE_SDK="35"
+            COMPILE_SDK_SOURCE="default (platforms/android-35 not found)"
+        fi
+    else
+        COMPILE_SDK="35"
+        COMPILE_SDK_SOURCE="default"
+    fi
+}
+
 find_media_pack_bin() {
     local candidate
     for candidate in \
@@ -408,7 +583,7 @@ PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
 [ -f "$RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png" ] || \
     die "Android adaptive launcher foreground PNG missing: $RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png"
 
-# 2. Validate signing options early so --release without keystore fails fast.
+# 2. Validate signing options early so --release without credentials fails fast.
 KEYSTORE_PATH=""
 if [ -n "$KEYSTORE_OPT" ]; then
     KEYSTORE_PATH="$(abs_path "$KEYSTORE_OPT")"
@@ -418,8 +593,24 @@ elif [ -n "${IMOUTO_KEYSTORE_FILE:-}" ]; then
     [ -f "$KEYSTORE_PATH" ] || die "IMOUTO_KEYSTORE_FILE does not exist: $KEYSTORE_PATH"
 fi
 
-if [ "$BUILD_MODE" = "release" ] && [ -z "$KEYSTORE_PATH" ]; then
-    die "--release requires --keystore <file> (or IMOUTO_KEYSTORE_FILE); for unsigned/local builds use --debug"
+KEY_ALIAS="${KS_USER_OPT:-${IMOUTO_KEY_ALIAS:-}}"
+KEYSTORE_PASS="${KS_PASS_OPT:-${IMOUTO_KEYSTORE_PASSWORD:-}}"
+KEY_PASS="${KS_PASS_OPT:-${IMOUTO_KEY_PASSWORD:-$KEYSTORE_PASS}}"
+
+if [ -n "$KS_PASS_OPT" ]; then
+    echo "warning: --ks-pass passes secrets via command-line arguments; prefer IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars" >&2
+fi
+
+if [ "$BUILD_MODE" = "release" ]; then
+    if [ -z "$KEYSTORE_PATH" ]; then
+        die "--release requires --keystore <file> (or IMOUTO_KEYSTORE_FILE); for unsigned/local builds use --debug"
+    fi
+    if [ -z "$KEY_ALIAS" ]; then
+        die "--release requires IMOUTO_KEY_ALIAS (or --ks-user <alias>)"
+    fi
+    if [ -z "$KEYSTORE_PASS" ]; then
+        die "--release requires IMOUTO_KEYSTORE_PASSWORD (env var recommended; or --ks-pass)"
+    fi
 fi
 
 if [ "$BUILD_MODE" = "release" ]; then
@@ -446,6 +637,67 @@ if [ -n "$STAGE_OUT_OPT" ]; then
         ""|"/"|"$REPO"|"$REPO/"|"$ASSETS_DIR"|"$STAGE_DATA_DIR")
             die "refusing unsafe --stage-out path: $STAGE_OUT_DIR" ;;
     esac
+    "$PYTHON_BIN" - \
+        "$(to_native_path "$STAGE_OUT_DIR")" \
+        "$(to_native_path "$DATA_ROOT")" \
+        "$(to_native_path "$REPO")" \
+        "$(to_native_path "$ASSETS_DIR")" \
+        "$(to_native_path "$STAGE_DATA_DIR")" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+stage_out_raw = Path(sys.argv[1])
+data_root_raw = Path(sys.argv[2])
+repo_raw = Path(sys.argv[3])
+assets_raw = Path(sys.argv[4])
+stage_data_raw = Path(sys.argv[5])
+
+stage_out_data_raw = stage_out_raw / "Data"
+
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def norm(path: Path) -> Path:
+    return Path(os.path.normcase(os.path.abspath(os.path.realpath(path))))
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+if stage_out_raw.is_symlink() or stage_out_data_raw.is_symlink():
+    fail(f"refusing symlink --stage-out path: {stage_out_raw}")
+
+stage_out = norm(stage_out_raw)
+stage_out_data = norm(stage_out_data_raw)
+data_root = norm(data_root_raw)
+repo = norm(repo_raw)
+repo_work_data = norm(repo_raw / "work" / "Data")
+assets_dir = norm(assets_raw)
+stage_data_dir = norm(stage_data_raw)
+
+if stage_out == stage_out.parent or stage_out == repo:
+    fail(f"refusing unsafe --stage-out path: {stage_out_raw}")
+
+if overlaps(stage_out, data_root) or overlaps(stage_out_data, data_root):
+    fail(
+        f"refusing --stage-out path overlapping --data-root ({data_root_raw}): "
+        f"{stage_out_raw} (would copy/remove {stage_out_data_raw})"
+    )
+
+if overlaps(stage_out_data, repo_work_data) or stage_out == repo_work_data or repo_work_data in stage_out.parents:
+    fail(
+        f"refusing --stage-out path overlapping repository work/Data ({repo_work_data}): "
+        f"{stage_out_raw}"
+    )
+
+if overlaps(stage_out, assets_dir) or overlaps(stage_out_data, stage_data_dir):
+    fail(f"refusing --stage-out path overlapping android-shell assets: {stage_out_raw}")
+PY
 fi
 
 SYSTEM_SAVE=""
@@ -626,7 +878,18 @@ PY
         else
             echo "    android-sdk   : not detected (real run needs ANDROID_HOME / ANDROID_SDK_ROOT)"
         fi
-        echo "    would run     : (cd $ANDROID_SHELL_DIR && IMOUTO_VERSION_NAME=$VERSION IMOUTO_VERSION_CODE=$VERSION_CODE <gradle> $GRADLE_TASK --no-daemon)"
+        resolve_compile_sdk
+        echo "    compile-sdk   : $COMPILE_SDK ($COMPILE_SDK_SOURCE)"
+        if resolve_compatible_jdk; then
+            if [ -n "$RESOLVED_JAVA_HOME" ]; then
+                echo "    java          : JDK $RESOLVED_JAVA_MAJOR at $RESOLVED_JAVA_HOME ($RESOLVED_JAVA_SOURCE)"
+            else
+                echo "    java          : JDK $RESOLVED_JAVA_MAJOR via $RESOLVED_JAVA_SOURCE"
+            fi
+        else
+            echo "    java          : incompatible or missing JDK (found=${CURRENT_JAVA_MAJOR:-none}; real run requires JDK 17-24)"
+        fi
+        echo "    would run     : (cd $ANDROID_SHELL_DIR && IMOUTO_COMPILE_SDK=$COMPILE_SDK IMOUTO_VERSION_NAME=$VERSION IMOUTO_VERSION_CODE=$VERSION_CODE <gradle> $GRADLE_TASK --no-daemon)"
     fi
 
     echo "==> [dry-run] Step 5/5: APK verification, SHA256SUMS.txt, and audit"
@@ -885,7 +1148,11 @@ import sys
 from pathlib import Path
 
 src = Path(sys.argv[1]).resolve()
-dst = Path(sys.argv[2]).resolve()
+dst_raw = Path(sys.argv[2])
+if dst_raw.is_symlink():
+    print(f"error: refusing to remove symlink destination: {dst_raw}", file=sys.stderr)
+    raise SystemExit(1)
+dst = dst_raw.resolve()
 dst.parent.mkdir(parents=True, exist_ok=True)
 if dst.exists():
     shutil.rmtree(dst)
@@ -914,18 +1181,38 @@ else
     echo "warning: Android SDK not auto-detected; relying on existing environment or local.properties" >&2
 fi
 
+resolve_compile_sdk
+export IMOUTO_COMPILE_SDK="$COMPILE_SDK"
+echo "    compileSdk  : $COMPILE_SDK ($COMPILE_SDK_SOURCE)"
+if [ -n "$SDK_DIR" ] && [ ! -d "$SDK_DIR/platforms/android-$COMPILE_SDK" ]; then
+    die "Android SDK platform android-$COMPILE_SDK not found under $SDK_DIR/platforms (install android-$COMPILE_SDK or set IMOUTO_COMPILE_SDK)"
+fi
+
+if ! resolve_compatible_jdk; then
+    die "no compatible JDK (17-24) found for Gradle 8.11.1 (detected JDK=${CURRENT_JAVA_MAJOR:-none}); install JDK 21/17 or set JAVA21_HOME / JAVA_HOME"
+fi
+if [ -n "$RESOLVED_JAVA_HOME" ]; then
+    export JAVA_HOME="$(to_native_path "$RESOLVED_JAVA_HOME")"
+    export PATH="$RESOLVED_JAVA_HOME/bin:$PATH"
+    echo "    Java        : JDK $RESOLVED_JAVA_MAJOR at $RESOLVED_JAVA_HOME ($RESOLVED_JAVA_SOURCE)"
+else
+    echo "    Java        : JDK $RESOLVED_JAVA_MAJOR via $RESOLVED_JAVA_SOURCE"
+fi
+
 export IMOUTO_VERSION_NAME="$VERSION"
 export IMOUTO_VERSION_CODE="$VERSION_CODE"
 
 if [ -n "$KEYSTORE_PATH" ]; then
     export IMOUTO_KEYSTORE_FILE="$(to_native_path "$KEYSTORE_PATH")"
 fi
-if [ -n "$KS_USER_OPT" ]; then
-    export IMOUTO_KEY_ALIAS="$KS_USER_OPT"
+if [ -n "$KEY_ALIAS" ]; then
+    export IMOUTO_KEY_ALIAS="$KEY_ALIAS"
 fi
-if [ -n "$KS_PASS_OPT" ]; then
-    export IMOUTO_KEYSTORE_PASSWORD="$KS_PASS_OPT"
-    export IMOUTO_KEY_PASSWORD="$KS_PASS_OPT"
+if [ -n "$KEYSTORE_PASS" ]; then
+    export IMOUTO_KEYSTORE_PASSWORD="$KEYSTORE_PASS"
+fi
+if [ -n "$KEY_PASS" ]; then
+    export IMOUTO_KEY_PASSWORD="$KEY_PASS"
 fi
 
 echo "    Gradle      : $GRADLE_CMD $GRADLE_TASK --no-daemon"

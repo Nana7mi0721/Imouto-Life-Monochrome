@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -39,6 +40,20 @@ enum Backend {
 
 /// Maximum distinct missing-audio warnings tracked per engine instance.
 const MAX_WARNED_PATHS: usize = 512;
+
+/// Maximum consecutive stream recovery attempts before degrading to silent null output
+/// until the next lifecycle [`Engine::resume`].
+const RECOVERY_MAX_ATTEMPTS: u32 = 8;
+
+/// Initial backoff after a failed (or immediately flapping) stream recovery attempt.
+const RECOVERY_BASE_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Upper bound on exponential recovery backoff (`500 ms -> 1 s -> 2 s -> 4 s`).
+const RECOVERY_MAX_BACKOFF: Duration = Duration::from_millis(4_000);
+
+/// Minimum healthy playback duration after a successful rebuild before resetting the
+/// consecutive recovery attempt budget.
+const RECOVERY_STABLE_WINDOW: Duration = Duration::from_secs(2);
 
 enum ResolvedSource {
     File(PathBuf),
@@ -164,6 +179,11 @@ pub struct Engine {
     next_generation: u64,
     paused: bool,
     stream_error: Arc<AtomicBool>,
+    has_retired: Arc<AtomicBool>,
+    recovery_attempts: u32,
+    next_recovery_at: Option<Instant>,
+    last_recovery_ok: Option<Instant>,
+    recovery_exhausted: bool,
 }
 
 impl Engine {
@@ -248,9 +268,14 @@ impl Engine {
         overlays: Vec<PathBuf>,
         loader: Option<AudioLoader>,
     ) -> Self {
+        let has_retired = Arc::new(AtomicBool::new(false));
         Engine {
             stream: None,
-            mixer: Arc::new(Mutex::new(Mixer::new(sample_rate, channels))),
+            mixer: Arc::new(Mutex::new(Mixer::new_with_retired_flag(
+                sample_rate,
+                channels,
+                Arc::clone(&has_retired),
+            ))),
             sample_rate,
             channels,
             backend: Backend::Null,
@@ -265,6 +290,11 @@ impl Engine {
             next_generation: 0,
             paused: false,
             stream_error: Arc::new(AtomicBool::new(false)),
+            has_retired,
+            recovery_attempts: 0,
+            next_recovery_at: None,
+            last_recovery_ok: None,
+            recovery_exhausted: false,
         }
     }
 
@@ -274,7 +304,12 @@ impl Engine {
         loader: Option<AudioLoader>,
     ) -> Result<Self, String> {
         let stream_error = Arc::new(AtomicBool::new(false));
-        let mixer = Arc::new(Mutex::new(Mixer::new(48_000, 2)));
+        let has_retired = Arc::new(AtomicBool::new(false));
+        let mixer = Arc::new(Mutex::new(Mixer::new_with_retired_flag(
+            48_000,
+            2,
+            Arc::clone(&has_retired),
+        )));
         let (stream, sample_rate, channels) =
             open_cpal_stream(&mixer, Arc::clone(&stream_error), false)?;
 
@@ -295,6 +330,11 @@ impl Engine {
             next_generation: 0,
             paused: false,
             stream_error,
+            has_retired,
+            recovery_attempts: 0,
+            next_recovery_at: None,
+            last_recovery_ok: None,
+            recovery_exhausted: false,
         })
     }
 
@@ -347,7 +387,8 @@ impl Engine {
     /// Pause audio output and freeze all mixer cursors/envelopes.
     pub fn pause(&mut self) {
         self.paused = true;
-        self.lock().set_paused(true);
+        let retired = self.lock().set_paused_detached(true);
+        drop(retired);
         if matches!(self.backend, Backend::Cpal) {
             if let Some(stream) = &self.stream {
                 if let Err(err) = stream.pause() {
@@ -359,9 +400,23 @@ impl Engine {
     }
 
     /// Resume audio output and unfreeze mixer playback from the exact paused position.
+    ///
+    /// If previous stream recovery attempts were exhausted, resuming resets the retry budget
+    /// and re-arms recovery so newly reconnected devices can be picked up on the next poll.
     pub fn resume(&mut self) {
         self.paused = false;
-        self.lock().set_paused(false);
+        let retired = self.lock().set_paused_detached(false);
+        drop(retired);
+        if self.recovery_exhausted {
+            self.recovery_exhausted = false;
+            self.recovery_attempts = 0;
+            self.next_recovery_at = None;
+            self.last_recovery_ok = None;
+            self.stream_error.store(true, Ordering::Release);
+        } else if self.stream_error.load(Ordering::Acquire) {
+            self.recovery_attempts = 0;
+            self.next_recovery_at = None;
+        }
         if matches!(self.backend, Backend::Cpal) {
             if let Some(stream) = &self.stream {
                 if let Err(err) = stream.play() {
@@ -380,7 +435,8 @@ impl Engine {
     /// Enable or disable master audio focus ducking (smoothly attenuates output toward
     /// [`crate::mixer::DUCK_GAIN`]). Works on both live cpal and silent null engines.
     pub fn set_ducked(&self, ducked: bool) {
-        self.lock().set_ducked(ducked);
+        let retired = self.lock().set_ducked_detached(ducked);
+        drop(retired);
     }
 
     /// True when master audio focus ducking is currently active.
@@ -388,35 +444,109 @@ impl Engine {
         self.lock().is_ducked()
     }
 
-    /// True when the underlying cpal stream reported an error and needs recovery.
+    /// Drop any voices retired by the real-time audio callback thread outside `Mutex<Mixer>`.
+    ///
+    /// Uses a single atomic load fast path so idle frames never contend on the mixer lock.
+    pub fn drain_retired_voices(&self) {
+        if !self.has_retired.load(Ordering::Acquire) {
+            return;
+        }
+        let retired = self.lock().take_retired();
+        drop(retired);
+    }
+
+    /// True when the underlying cpal stream reported an error and recovery is pending.
     pub fn needs_recovery(&self) -> bool {
         self.stream_error.load(Ordering::Acquire)
     }
 
-    /// Attempt to rebuild the cpal output stream after a stream error.
+    /// Attempt to rebuild the cpal output stream after a stream error, using exponential
+    /// backoff (`500 ms -> 1 s -> 2 s -> 4 s`, up to 8 attempts) so transient device switches
+    /// (e.g. plugging/unplugging headphones) recover automatically without permanently muting
+    /// or spinning at 60 Hz.
     ///
-    /// Returns `true` if a live cpal output stream was successfully rebuilt, or `false` if no
-    /// recovery was needed or no output device was available (in which case the engine falls
-    /// back to the silent null backend and clears the error flag).
+    /// Returns `true` if a live cpal output stream was successfully rebuilt on this call.
     pub fn poll_recovery(&mut self) -> bool {
-        if !self.stream_error.swap(false, Ordering::AcqRel) {
+        self.poll_recovery_with(Instant::now(), |mixer, err_flag, paused| {
+            open_cpal_stream(mixer, err_flag, paused)
+                .map(|(stream, rate, ch)| (Some(stream), rate, ch))
+        })
+    }
+
+    fn poll_recovery_with<F>(&mut self, now: Instant, open_fn: F) -> bool
+    where
+        F: FnOnce(
+            &Arc<Mutex<Mixer>>,
+            Arc<AtomicBool>,
+            bool,
+        ) -> Result<(Option<Stream>, u32, u16), String>,
+    {
+        if !self.stream_error.load(Ordering::Acquire) {
             return false;
         }
+        // If a previously recovered stream ran cleanly beyond the stability window,
+        // treat this error as a fresh incident with a full retry budget.
+        if let Some(last_ok) = self.last_recovery_ok {
+            if now.saturating_duration_since(last_ok) >= RECOVERY_STABLE_WINDOW {
+                self.recovery_attempts = 0;
+                self.next_recovery_at = None;
+                self.last_recovery_ok = None;
+            }
+        }
+        if let Some(deadline) = self.next_recovery_at {
+            if now < deadline {
+                return false;
+            }
+        }
+        if self.recovery_attempts >= RECOVERY_MAX_ATTEMPTS {
+            self.stream_error.store(false, Ordering::Release);
+            self.recovery_exhausted = true;
+            self.next_recovery_at = None;
+            self.backend = Backend::Null;
+            self.stream = None;
+            return false;
+        }
+
+        self.recovery_attempts += 1;
         // Release the broken stream before opening the replacement device stream.
         self.stream = None;
-        match open_cpal_stream(&self.mixer, Arc::clone(&self.stream_error), self.paused) {
+        self.stream_error.store(false, Ordering::Release);
+
+        match open_fn(&self.mixer, Arc::clone(&self.stream_error), self.paused) {
             Ok((stream, sample_rate, channels)) => {
-                self.stream = Some(stream);
+                self.stream = stream;
                 self.sample_rate = sample_rate;
                 self.channels = channels;
                 self.backend = Backend::Cpal;
+                self.recovery_exhausted = false;
+                self.last_recovery_ok = Some(now);
+                // Keep a short backoff scheduled in case a flapping device errors again
+                // immediately; cleared automatically once healthy for RECOVERY_STABLE_WINDOW.
+                self.next_recovery_at = Some(now + recovery_backoff(self.recovery_attempts));
                 true
             }
             Err(err) => {
-                eprintln!(
-                    "[wolf-audio] stream recovery unavailable ({err}); falling back to silent null backend"
-                );
                 self.backend = Backend::Null;
+                if self.recovery_attempts >= RECOVERY_MAX_ATTEMPTS {
+                    eprintln!(
+                        "[wolf-audio] stream recovery exhausted after {} attempts ({err}); falling back to silent null backend until resume",
+                        self.recovery_attempts
+                    );
+                    self.recovery_exhausted = true;
+                    self.next_recovery_at = None;
+                    self.stream_error.store(false, Ordering::Release);
+                } else {
+                    let backoff = recovery_backoff(self.recovery_attempts);
+                    eprintln!(
+                        "[wolf-audio] stream recovery attempt {}/{} failed ({err}); retrying in {} ms",
+                        self.recovery_attempts,
+                        RECOVERY_MAX_ATTEMPTS,
+                        backoff.as_millis()
+                    );
+                    self.next_recovery_at = Some(now + backoff);
+                    // Retain `stream_error = true` so subsequent frames continue polling.
+                    self.stream_error.store(true, Ordering::Release);
+                }
                 false
             }
         }
@@ -440,7 +570,10 @@ impl Engine {
 
     /// Play an already-decoded BGM buffer.
     pub fn play_bgm_audio(&mut self, audio: DecodedAudio, looping: bool, volume: f32) {
-        self.lock().play_bgm(audio, looping, volume);
+        let retired = self
+            .lock()
+            .replace_bgm_with_options(audio, looping, volume, 0, 1.0);
+        drop(retired);
         // A decoded buffer has no path to compare against; force the next path play.
         self.bgm_file = None;
     }
@@ -481,8 +614,10 @@ impl Engine {
             }
         }
         let stream = self.open_stream(file, looping)?;
-        self.lock()
-            .play_bgm_stream(stream, volume, fade_frames, pitch);
+        let retired = self
+            .lock()
+            .replace_bgm_stream(stream, volume, fade_frames, pitch);
+        drop(retired);
         self.bgm_file = Some(key);
         Ok(())
     }
@@ -495,20 +630,24 @@ impl Engine {
         volume: f32,
         fade_frames: u32,
     ) {
-        self.lock()
-            .play_bgm_with_fade(audio, looping, volume, fade_frames);
+        let retired =
+            self.lock()
+                .replace_bgm_with_options(audio, looping, volume, fade_frames, 1.0);
+        drop(retired);
         self.bgm_file = None;
     }
 
     /// Stop the BGM. `fade_frames` is in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgm(&mut self, fade_frames: u32) {
         self.next_generation = self.next_generation.wrapping_add(1);
-        self.lock().stop_bgm(fade_frames);
+        let retired = self.lock().stop_bgm_detached(fade_frames);
+        drop(retired);
         self.bgm_file = None;
     }
 
     pub fn set_bgm_volume(&mut self, volume: f32) {
-        self.lock().set_bgm_volume(volume);
+        let retired = self.lock().set_bgm_volume_detached(volume);
+        drop(retired);
     }
 
     // --- BGS ----------------------------------------------------------------
@@ -545,8 +684,10 @@ impl Engine {
             }
         }
         let stream = self.open_stream(file, looping)?;
-        self.lock()
-            .play_bgs_stream(stream, volume, fade_frames, pitch);
+        let retired = self
+            .lock()
+            .replace_bgs_stream(stream, volume, fade_frames, pitch);
+        drop(retired);
         self.bgs_file = Some(key);
         Ok(())
     }
@@ -554,7 +695,8 @@ impl Engine {
     /// Stop the BGS. `fade_frames` is in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgs(&mut self, fade_frames: u32) {
         self.next_generation = self.next_generation.wrapping_add(1);
-        self.lock().stop_bgs(fade_frames);
+        let retired = self.lock().stop_bgs_detached(fade_frames);
+        drop(retired);
         self.bgs_file = None;
     }
 
@@ -571,7 +713,8 @@ impl Engine {
 
     /// Play an already-decoded SE buffer.
     pub fn play_se_audio(&mut self, audio: DecodedAudio, volume: f32) {
-        self.lock().play_se(audio, volume);
+        let retired = self.lock().push_se_shared(Arc::new(audio), volume, 0, 1.0);
+        drop(retired);
     }
 
     /// Start a one-shot SE from a path after a `delay_frames` game-frame start delay
@@ -598,8 +741,10 @@ impl Engine {
         pitch: f32,
     ) -> Result<(), AudioError> {
         let audio = self.load_se_cached(file)?;
-        self.lock()
-            .play_se_shared(audio, volume, delay_frames, pitch);
+        let retired = self
+            .lock()
+            .push_se_shared(audio, volume, delay_frames, pitch);
+        drop(retired);
         Ok(())
     }
 
@@ -610,7 +755,10 @@ impl Engine {
         volume: f32,
         delay_frames: u32,
     ) {
-        self.lock().play_se_delayed(audio, volume, delay_frames);
+        let retired = self
+            .lock()
+            .push_se_shared(Arc::new(audio), volume, delay_frames, 1.0);
+        drop(retired);
     }
 
     /// Decode and insert high-frequency SE files into the bounded LRU cache ahead of playback.
@@ -632,11 +780,13 @@ impl Engine {
     }
 
     pub fn stop_all_se(&mut self) {
-        self.lock().stop_all_se();
+        let retired = self.lock().stop_all_se_detached();
+        drop(retired);
     }
 
     pub fn set_se_volume(&mut self, volume: f32) {
-        self.lock().set_se_volume(volume);
+        let retired = self.lock().set_se_volume_detached(volume);
+        drop(retired);
     }
 
     // --- introspection / offline rendering ---------------------------------
@@ -694,7 +844,13 @@ impl Engine {
         let pitch = wolf_pitch_to_ratio(cmd.pitch);
         match (cmd.channel, cmd.action) {
             (SoundChannel::Bgm, SoundAction::Play) => {
-                if let Err(err) = self.play_bgm_with_options(&cmd.file, true, volume, frames, pitch)
+                // Retail saves represent "no BGM" with the 6.64 MiB silent placeholder
+                // `BGM/none.mp3` at volume 0. Treat it as a BGM stop so we never load
+                // or decode the silent placeholder track.
+                if is_silent_placeholder_bgm(&cmd.file, cmd.volume) {
+                    self.stop_bgm(frames);
+                } else if let Err(err) =
+                    self.play_bgm_with_options(&cmd.file, true, volume, frames, pitch)
                 {
                     self.warn_once(&cmd.file, &err);
                 }
@@ -873,6 +1029,27 @@ impl Default for Engine {
     }
 }
 
+fn recovery_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let ms = RECOVERY_BASE_BACKOFF
+        .as_millis()
+        .saturating_mul(1u128 << shift)
+        .min(RECOVERY_MAX_BACKOFF.as_millis());
+    Duration::from_millis(ms as u64)
+}
+
+/// Returns true for the retail silent-BGM placeholder (`BGM/none.mp3`) played at volume 0.
+fn is_silent_placeholder_bgm(file: &str, volume: i32) -> bool {
+    if volume > 0 {
+        return false;
+    }
+    let normalized = file.trim().replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+    stripped.eq_ignore_ascii_case("BGM/none.mp3")
+        || stripped.eq_ignore_ascii_case("Data/BGM/none.mp3")
+        || stripped.eq_ignore_ascii_case("none.mp3")
+}
+
 fn normalize_key(file: &str) -> String {
     file.replace('\\', "/")
 }
@@ -985,7 +1162,8 @@ where
     let channels = config.channels as usize;
     // Owned by the callback closure and reused, so steady-state callbacks do not
     // allocate while converting the mixer's f32 output to the device format.
-    let mut scratch: Vec<f32> = Vec::with_capacity(4096);
+    let initial_cap = channels.saturating_mul(4096).max(16_384);
+    let mut scratch: Vec<f32> = Vec::with_capacity(initial_cap);
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
@@ -1132,15 +1310,206 @@ mod tests {
     }
 
     #[test]
-    fn recovery_flag_is_cleared_by_poll_recovery() {
+    fn recovery_backoff_retries_transient_failure_and_recovers() {
         let mut engine = Engine::null();
+        let t0 = Instant::now();
         assert!(!engine.needs_recovery());
-        assert!(!engine.poll_recovery());
+        assert!(!engine.poll_recovery_with(t0, |_, _, _| Ok((None, 48_000, 2))));
 
         engine.stream_error.store(true, Ordering::Release);
         assert!(engine.needs_recovery());
-        let _ = engine.poll_recovery();
+
+        let mut calls = 0u32;
+        // Attempt 1 fails -> backoff 500 ms, stream_error remains true.
+        assert!(!engine.poll_recovery_with(t0, |_, _, _| {
+            calls += 1;
+            Err("device switching".into())
+        }));
+        assert_eq!(calls, 1);
+        assert!(engine.needs_recovery());
+
+        // Inside 500 ms backoff window -> skipped without calling open_fn.
+        assert!(
+            !engine.poll_recovery_with(t0 + Duration::from_millis(499), |_, _, _| {
+                calls += 1;
+                Ok((None, 48_000, 2))
+            })
+        );
+        assert_eq!(calls, 1);
+        assert!(engine.needs_recovery());
+
+        // At 500 ms -> Attempt 2 fails -> backoff 1000 ms.
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(!engine.poll_recovery_with(t1, |_, _, _| {
+            calls += 1;
+            Err("still switching".into())
+        }));
+        assert_eq!(calls, 2);
+        assert!(engine.needs_recovery());
+
+        // Inside 1000 ms backoff -> skipped.
+        assert!(
+            !engine.poll_recovery_with(t1 + Duration::from_millis(999), |_, _, _| {
+                calls += 1;
+                Ok((None, 48_000, 2))
+            })
+        );
+        assert_eq!(calls, 2);
+
+        // At +1000 ms -> Attempt 3 succeeds -> Cpal restored, needs_recovery cleared.
+        let t2 = t1 + Duration::from_millis(1000);
+        assert!(engine.poll_recovery_with(t2, |_, _, _| {
+            calls += 1;
+            Ok((None, 44_100, 2))
+        }));
+        assert_eq!(calls, 3);
         assert!(!engine.needs_recovery());
+        assert!(!engine.is_silent());
+        assert_eq!(engine.sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn recovery_exhausts_after_max_attempts_and_resets_on_resume() {
+        let mut engine = Engine::null();
+        engine.stream_error.store(true, Ordering::Release);
+
+        let mut now = Instant::now();
+        let expected_backoffs_ms = [500u64, 1_000, 2_000, 4_000, 4_000, 4_000, 4_000];
+        let mut calls = 0u32;
+
+        for attempt in 1..=RECOVERY_MAX_ATTEMPTS {
+            let ok = engine.poll_recovery_with(now, |_, _, _| {
+                calls += 1;
+                Err("no device".into())
+            });
+            assert!(!ok);
+            assert_eq!(calls, attempt);
+            if attempt < RECOVERY_MAX_ATTEMPTS {
+                assert!(engine.needs_recovery());
+                let wait = Duration::from_millis(expected_backoffs_ms[(attempt - 1) as usize]);
+                // One millisecond early must not retry.
+                assert!(!engine.poll_recovery_with(
+                    now + wait - Duration::from_millis(1),
+                    |_, _, _| {
+                        calls += 1;
+                        Err("should not run".into())
+                    }
+                ));
+                assert_eq!(calls, attempt);
+                now += wait;
+            }
+        }
+
+        // Exhausted: silently degraded to null, no longer polling.
+        assert!(!engine.needs_recovery());
+        assert!(engine.is_silent());
+        assert!(engine.recovery_exhausted);
+
+        // Lifecycle resume resets retry count and re-arms recovery.
+        engine.resume();
+        assert!(!engine.recovery_exhausted);
+        assert!(engine.needs_recovery());
+        assert!(
+            engine.poll_recovery_with(now + Duration::from_millis(10), |_, _, _| {
+                calls += 1;
+                Ok((None, 48_000, 2))
+            })
+        );
+        assert_eq!(calls, RECOVERY_MAX_ATTEMPTS + 1);
+        assert!(!engine.is_silent());
+        assert!(!engine.needs_recovery());
+    }
+
+    #[test]
+    fn flapping_recovery_is_throttled_by_backoff_and_stable_run_resets_budget() {
+        let mut engine = Engine::null();
+        let mut now = Instant::now();
+        engine.stream_error.store(true, Ordering::Release);
+
+        // First recovery succeeds, then errors again 16 ms later (simulating 60 Hz flap).
+        assert!(engine.poll_recovery_with(now, |_, _, _| Ok((None, 48_000, 2))));
+        engine.stream_error.store(true, Ordering::Release);
+
+        let mut flap_calls = 0u32;
+        assert!(
+            !engine.poll_recovery_with(now + Duration::from_millis(16), |_, _, _| {
+                flap_calls += 1;
+                Ok((None, 48_000, 2))
+            })
+        );
+        assert_eq!(
+            flap_calls, 0,
+            "immediate post-rebuild error must wait for backoff instead of rebuilding at 60 Hz"
+        );
+
+        // Once healthy for >= RECOVERY_STABLE_WINDOW, the next error recovers immediately.
+        now += RECOVERY_STABLE_WINDOW + Duration::from_millis(10);
+        assert!(engine.poll_recovery_with(now, |_, _, _| {
+            flap_calls += 1;
+            Ok((None, 48_000, 2))
+        }));
+        assert_eq!(flap_calls, 1);
+        assert_eq!(engine.recovery_attempts, 1);
+    }
+
+    #[test]
+    fn silent_placeholder_bgm_stops_current_track_without_calling_loader() {
+        use std::sync::atomic::AtomicUsize;
+
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&loader_calls);
+        let loader: AudioLoader = Arc::new(move |key: &str| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Err(AudioError::Io(format!("unexpected load of {key}")))
+        });
+
+        let mut engine = Engine::null_with_loader(48_000, 2, loader);
+        engine.play_bgm_audio(constant(0.6, 128, 48_000, 1), true, 1.0);
+        assert!(engine.bgm_playing());
+
+        engine.apply_sound_cmd(&SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/none.mp3".to_owned(),
+            volume: 0,
+            frames: 0,
+            pitch: 100,
+        });
+        assert!(
+            !engine.bgm_playing(),
+            "BGM/none.mp3 at volume 0 must stop old BGM"
+        );
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            0,
+            "BGM/none.mp3 at volume 0 must never invoke the loader"
+        );
+
+        // Non-zero volume still goes through normal resolution.
+        engine.apply_sound_cmd(&SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/none.mp3".to_owned(),
+            volume: 70,
+            frames: 0,
+            pitch: 100,
+        });
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drain_retired_voices_releases_finished_voices_and_clears_flag() {
+        let mut engine = Engine::null_with(48_000, 1);
+        let se = constant(0.5, 4, 48_000, 1);
+        engine.play_se_audio(se, 1.0);
+
+        let _ = engine.render_offline(8);
+        assert_eq!(engine.se_count(), 0);
+        assert!(engine.has_retired.load(Ordering::Acquire));
+
+        engine.drain_retired_voices();
+        assert!(!engine.has_retired.load(Ordering::Acquire));
+        assert_eq!(engine.lock().retired_voice_count(), 0);
     }
 
     #[test]

@@ -4157,3 +4157,13 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     - `S4`（输入/触控/手柄/UI/传档安全）：0 P0 / 5 P1 / 6 P2（快进键码 `117=KeyW` 且 `wolf-game` 不读 `raw_keys`、标题 `in_submenu()` 恒真致返回退出/`Esc` 失效、Win32 对话框 `hwnd_owner=0`/CWD 漂移、ZIP 导入无回滚、左缘滑出未加安全区偏移）；
     - `S5`（Android JNI/Staging/打包）：2 P0 / 6 P1 / 4 P2（交叉印证双 FD `f_pos` 竞态与 AudioFocus/Staging 后台外放、SAF 阻塞 UI 线程、JNI 异常清理、Staging `.tmp` 清理、`--stage-out` 护栏、`compileSdk 35` vs 本机 `android-36`、NSIS 模板残留）。
     - 去重合计 **7 P0 / 30 P1 / 23 P2**，已按 3 个修复波次归档于 `docs/reviews/shell-audit-SUMMARY.md`，待用户确认后并行推进修复。
+
+
+* **2026-12-25 纯 Rust 引擎壳 5 路分片审查集中修复波次（全部 7 项 P0 + 核心 P1/P2 清零，零新增外部依赖）**：
+  - **执行方式**：Stage 1（5 路写作用域互不重叠子代理并行修复渲染/音频/输入/Android JNI/基础组件）+ Stage 2（主控集成 `localclock.rs`/`lib.rs`/`session.rs`/`app.rs` 与集成回归测试）。
+  - **核心闭环**：
+    - 渲染/字体/GPU（`S2-01..10,12,13` + `Lolita.ttf` 粗体方案 A）：`on_uncaptured_error` + `app.rs` `DeviceLost` 真重建、`downlevel_webgl2_defaults` 兼容 GLES 3.0、Pass 4 按 `frame.texture` 实尺寸防 scissor 越界 + `0×0` 早退、`ColorMode::Web` 消除非 sRGB 变暗、GPU 图集页槽释放 + `trim_text_atlas`、`text.rs` 无真粗体面时轻量叠印合成粗体、Android OEM 字体探测与 Pass 4 缺字联动、取消可写目录 `mmap`、Pass 1/Pass 4 层级穿透修复。
+    - 音频/零拷贝/Staging（`S3-01..06,10` + `S5-01,05`）：Unix `FileExt::read_exact_at`（`pread64`）彻底根除 APK 双 FD `f_pos` 竞态、`Engine::poll_recovery` 退避重连、实时回调零 `drop(Voice)` + 脏检查免锁、`BGM/none.mp3` 占位过滤、`AudioBridge::stop_all()` + 显式停机 join、Staging `.tmp` 失败与残余清理。
+    - 会话/输入/传档/安全（`S1-01..15` + `S4-01..09,11`）：`reload_after_save_transfer` 完整 `prime_engine` + `boot` + `stop_all`、触屏 `release_guard` 失败释放、`localclock.rs` 注册本地时钟、`_bg_resume.sav` 预校验与回前台/退游清理、`take_load_failure` 轮询、阻塞浮层暂停 `Game::frame()`、静止降帧与显示降帧解耦、真快进（`evaluate_fast_forward` + 临时 `auto_advance`，不污染 `raw_keys`）、`is_on_root_title_menu()` 修复标题 `Esc`/Android Back、`EdgeSwipeTracker` 左安全区偏移、Win32 父句柄 + CWD 守护、ZIP 导入失败自动回滚、XInput `LOAD_LIBRARY_SEARCH_SYSTEM32`、黑匣子保护 `[clean_exit]` 帧头与带空格路径脱敏、`PerfCollector` 交互有界采样、`CliConfigOverrides` 隔离持久配置。
+    - Android JNI/打包（`S5-02..08`）：统一 AudioFocus/窗口/Staging 后台/拔耳机状态机、SAF 后台单线程 I/O 防 ANR 与 `read==0` 截断、JNI 异常清理与 `jni 0.22` `as_cast_raw`、`build.gradle.kts` 补 `androidx.appcompat` 并支持 `IMOUTO_COMPILE_SDK`、`package-shell-android.sh` 自动切 JDK 21/17 与 `--stage-out` 护栏、`package-shell.sh --nsis` 独立无 Godot 元数据模板。
+  - **全仓门禁**：`cargo fmt --check`、桌面/`windows-subsystem`/`aarch64-linux-android` 三路 `clippy -D warnings`、隔离离线 `cargo test --workspace`（`wolf-shell` 201 项、`wolf-render` 83 项、`wolf-game` 483 项、`wolf-audio`/`wolf-format` 全绿）、实数据 `wolf-shell` 9/9、`wolf-cli verify`（64 PASS / 1 SKIP）、`smoke-godot.sh`（27 套）、`tools` 与 `tools/package`（93/93）、`release_audit --repo-scan`（`leaks=0`）、`:app:compileDebugKotlin` 全绿；`work/Data/Save/` 保持仅零售 `System.sav`（`aaf62fc5…`）。

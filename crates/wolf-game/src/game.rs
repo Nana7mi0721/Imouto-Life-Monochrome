@@ -2159,12 +2159,11 @@ impl Game {
         self.repeat_bits = out;
     }
 
-    /// True when the live volumes differ from the last persisted template.
+    /// True when the live volumes or keyboard bindings (`Sys100`/`Sys102`/`Sys52..54`)
+    /// differ from the last persisted `System.sav` template.
     #[must_use]
     pub fn settings_dirty(&self) -> bool {
-        let persisted = self.settings();
-        persisted.bgm_volume != volume_word(self.sys(100))
-            || persisted.se_volume != volume_word(self.sys(102))
+        self.live_settings() != self.settings()
     }
 
     /// Persists the live settings to `Save/System.sav` atomically (`.prev` backup,
@@ -2711,6 +2710,41 @@ impl Game {
     #[must_use]
     pub fn on_title_screen(&self) -> bool {
         self.boot_map_active || self.current_map.is_none()
+    }
+
+    /// True while parked directly on the root title image-button menu (`menu1`/`menu2`,
+    /// optionally with `menu3`) and not inside any secondary screen (save/load grid
+    /// CE131, settings CE132, gallery/album CE301/303, message, or map action event).
+    ///
+    /// Unlike [`Self::in_submenu`] — which returns `true` on the root title menu because
+    /// the title buttons are an opcode `102` choice prompt — this distinguishes the root
+    /// title menu from title-launched submenus.
+    #[must_use]
+    pub fn is_on_root_title_menu(&self) -> bool {
+        if !self.on_title_screen() {
+            return false;
+        }
+        let has_title_menu_choices = self
+            .choices
+            .as_ref()
+            .is_some_and(|choices| crate::choice::is_title_image_menu(&choices.options));
+        if !has_title_menu_choices {
+            return false;
+        }
+        if !self.messages.is_empty() || self.save_grid_active() {
+            return false;
+        }
+        if self
+            .vm
+            .instances()
+            .iter()
+            .any(|instance| matches!(instance.event, 14 | 95 | 131 | 132 | 301 | 303))
+        {
+            return false;
+        }
+        !self.runtime.slots().iter().any(|slot| {
+            slot.trigger == crate::map_runtime::Trigger::ActionKey && slot.instance().is_some()
+        })
     }
 
     /// CE131's own grid state, or `None` when the grid is not up.
@@ -11625,6 +11659,114 @@ mod tests {
         assert_eq!(game.current_map_path.as_deref(), Some("MapData/next.mps"));
         assert!(game.vm.instance(instance_before).is_none());
         assert_eq!(game.runtime.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_dirty_tracks_keyboard_bindings_and_clears_after_save() {
+        let (root, mut game) = synthetic_game("settings-dirty-keys", Vec::new());
+        game.system_save = Some(crate::savegame::synthetic_save_for_tests());
+        game.seed_live_settings();
+        assert!(
+            !game.settings_dirty(),
+            "freshly seeded settings must start clean"
+        );
+
+        // Editing Sys52, Sys53, or Sys54 (CE132 keyboard bindings) marks settings dirty
+        // even when BGM/SE volumes remain untouched.
+        for (sys_var, new_code) in [(52, 130), (53, 131), (54, 132)] {
+            game.vm.vars.set_sys(sys_var, new_code);
+            assert!(
+                game.settings_dirty(),
+                "changing Sys{sys_var} must mark settings_dirty()"
+            );
+            game.save_system_settings()
+                .expect("persist updated key binding to System.sav");
+            assert!(
+                !game.settings_dirty(),
+                "saving System.sav must clear settings_dirty() for Sys{sys_var}"
+            );
+        }
+
+        let persisted = game.settings();
+        assert_eq!(persisted.key_config[0], 130);
+        assert_eq!(persisted.key_config[2], 131);
+        assert_eq!(persisted.key_config[4], 132);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_on_root_title_menu_distinguishes_root_title_from_submenus_and_gameplay() {
+        let grid_event = common_event(131, "save_grid", vec![cmd(180, &[1000], &[])]);
+        let settings_event = common_event(132, "settings", vec![cmd(180, &[1000], &[])]);
+        let gallery_event = common_event(301, "gallery", vec![cmd(180, &[1000], &[])]);
+        let (root, mut game) = synthetic_game(
+            "root-title-menu",
+            vec![grid_event, settings_event, gallery_event],
+        );
+
+        // Booting on title screen before choices appear: not yet on root title menu.
+        assert!(game.on_title_screen());
+        assert!(!game.is_on_root_title_menu());
+
+        let make_choices = |opts: &[&str]| Choices {
+            options: opts.iter().map(|s| (*s).to_owned()).collect(),
+            sources: (0..opts.len()).collect(),
+            frames: 0,
+        };
+
+        // Parked on 3-button root title menu (desktop).
+        game.choices = Some(make_choices(&["menu1", "menu2", "menu3"]));
+        assert!(game.in_submenu(), "in_submenu contract stays unchanged");
+        assert!(game.is_on_root_title_menu());
+
+        // Parked on 2-button root title menu (mobile/touch with quit hidden).
+        game.choices = Some(make_choices(&["menu1", "menu2"]));
+        assert!(game.is_on_root_title_menu());
+
+        // Non-title choice prompt on title screen is NOT the root title menu.
+        game.choices = Some(make_choices(&["はい", "いいえ"]));
+        assert!(!game.is_on_root_title_menu());
+
+        // Restore root title choices, then verify each secondary screen suppresses it.
+        game.choices = Some(make_choices(&["menu1", "menu2", "menu3"]));
+        assert!(game.is_on_root_title_menu());
+
+        // Active message overlay suppresses root title menu.
+        game.messages.push(Message {
+            text: "notice".to_owned(),
+            face: None,
+            frames: 0,
+        });
+        assert!(!game.is_on_root_title_menu());
+        game.messages.clear();
+        assert!(game.is_on_root_title_menu());
+
+        // Running CE131 (save grid), CE132 (settings), or CE301 (gallery) suppresses it.
+        for ce_id in [131u32, 132, 301] {
+            let inst = game.vm.start_event(ce_id).expect("start submenu CE");
+            assert!(
+                !game.is_on_root_title_menu(),
+                "CE{ce_id} active must suppress is_on_root_title_menu()"
+            );
+            game.vm.stop_instance(inst);
+            assert!(game.is_on_root_title_menu());
+        }
+
+        // Switching into a playable map (boot_map_active = false, current_map = Some) is not title.
+        std::fs::create_dir_all(root.join("MapData")).expect("MapData dir");
+        std::fs::write(
+            root.join("MapData").join("play.mps"),
+            synthetic_mps(32, 32, &[]),
+        )
+        .expect("write play map");
+        game.switch_map("MapData/play.mps")
+            .expect("switch to play map");
+        game.choices = Some(make_choices(&["menu1", "menu2", "menu3"]));
+        assert!(!game.on_title_screen());
+        assert!(!game.is_on_root_title_menu());
 
         let _ = std::fs::remove_dir_all(&root);
     }

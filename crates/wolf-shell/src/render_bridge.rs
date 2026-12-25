@@ -15,9 +15,11 @@ use wolf_game::message::{self, Run as MessageRun};
 use wolf_game::overlay::{OverlayLayer, ScreenOverlay as GameScreenOverlay};
 use wolf_game::{Game, PagedAtlas};
 use wolf_render::{
-    BlendMode, LayeredText, PagedSprite, Renderer, ScreenOverlay, SdfBatch, SdfPrimitive,
+    BlendMode, LayeredText, PagedSprite, RenderError, Renderer, ScreenOverlay, SdfBatch,
     SpriteInstance, TextAlign, TextItem,
 };
+
+use crate::ui_render::build_logical_hud;
 
 /// Shared lazy atlas page budget matching `v0.1.5` so dense multi-layer transitions
 /// do not exhaust non-pinned pages.
@@ -164,36 +166,15 @@ pub fn layered_text_from_message_run(run: &MessageRun) -> LayeredText {
 }
 
 /// Builds the logical-pass SDF batch for the top-bar action-point gauge.
+///
+/// Delegates to [`crate::ui_render::build_logical_hud`] so there is a single
+/// canonical AP gauge implementation across the shell.
 #[must_use]
 pub fn ap_gauge_batch(current: i32, maximum: i32) -> SdfBatch {
-    let max_val = maximum.max(1);
-    let cur_val = current.clamp(0, max_val);
-    let box_rect = Game::hud_action_bar_rect();
-    let grey = 100.0 / 255.0;
-    let white = [1.0, 1.0, 1.0, 1.0];
-
-    let mut primitives = Vec::with_capacity(2);
-    // 1 px white frame enclosing the #646464 depleted track.
-    primitives.push(
-        SdfPrimitive::rounded_rect(box_rect, 0.0, [grey, grey, grey, 1.0], 1.0, white)
-            .with_feather(0.0),
-    );
-    let ratio = cur_val as f32 / max_val as f32;
-    let inner_w = (box_rect[2] - 2.0).max(0.0) * ratio;
-    let inner_h = (box_rect[3] - 2.0).max(0.0);
-    if inner_w > 0.0 && inner_h > 0.0 {
-        primitives.push(
-            SdfPrimitive::rounded_rect(
-                [box_rect[0] + 1.0, box_rect[1] + 1.0, inner_w, inner_h],
-                0.0,
-                white,
-                0.0,
-                [0.0; 4],
-            )
-            .with_feather(0.0),
-        );
-    }
-    SdfBatch::new(primitives)
+    build_logical_hud(Some((current, maximum.max(1))), false)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| SdfBatch::new(Vec::new()))
 }
 
 /// Drains atlas pack warnings into `diagnostics` and logs rate-limited notices.
@@ -232,6 +213,9 @@ pub struct FramePerfSample {
     pub sprite_count: usize,
     /// Total `LayeredText` items submitted to the renderer.
     pub text_count: usize,
+    /// True when `renderer.is_device_lost()` was set and GPU submission was skipped
+    /// so the outer app loop can rebuild [`Renderer`] and call [`RenderBridge::on_renderer_rebuilt`].
+    pub device_lost: bool,
 }
 
 /// Persistent per-session bridge owning the multi-page CPU atlas and frame scratch buffers.
@@ -239,6 +223,8 @@ pub struct RenderBridge {
     atlas: PagedAtlas,
     last_scene_epoch: u64,
     last_atlas_revision: u64,
+    pending_gpu_clear: bool,
+    needs_renderer_rebuild: bool,
     uploaded_revisions: Vec<u64>,
     uploaded_sizes: Vec<[u32; 2]>,
     scratch_pixels: Vec<u8>,
@@ -266,6 +252,8 @@ impl RenderBridge {
             atlas,
             last_scene_epoch: 0,
             last_atlas_revision: 0,
+            pending_gpu_clear: true,
+            needs_renderer_rebuild: false,
             uploaded_revisions: Vec::new(),
             uploaded_sizes: Vec::new(),
             scratch_pixels: Vec::new(),
@@ -300,37 +288,77 @@ impl RenderBridge {
         &self.warning_counts
     }
 
-    /// Recovers from a GPU `DeviceLost` event by dropping all CPU and GPU atlas
-    /// pages while advancing revisions so the next frame repacks and re-uploads cleanly.
-    pub fn on_device_lost(&mut self, renderer: &mut Renderer) {
+    /// Returns `true` when the last [`Self::prepare_frame`] observed a lost GPU
+    /// device and skipped submission until the caller rebuilds [`Renderer`].
+    #[must_use]
+    pub const fn needs_renderer_rebuild(&self) -> bool {
+        self.needs_renderer_rebuild
+    }
+
+    /// Resets CPU atlas state and GPU upload tracking after the caller rebuilds
+    /// [`Renderer`] following a `DeviceLost` event.
+    pub fn on_renderer_rebuilt(&mut self) {
         self.atlas.clear_preserving_revision();
         self.uploaded_revisions.clear();
         self.uploaded_sizes.clear();
         self.last_atlas_revision = 0;
+        self.pending_gpu_clear = true;
+        self.needs_renderer_rebuild = false;
+    }
+
+    /// Recovers from a GPU `DeviceLost` event by dropping all CPU and GPU atlas
+    /// pages while advancing revisions so the next frame repacks and re-uploads cleanly.
+    pub fn on_device_lost(&mut self, renderer: &mut Renderer) {
+        self.on_renderer_rebuilt();
         renderer.clear_atlas_pages();
+        self.pending_gpu_clear = false;
+    }
+
+    /// Returns `true` when either Pass 1 logical text or Pass 4 shell UI text
+    /// reported missing glyphs on the last presented frame.
+    #[must_use]
+    pub fn has_missing_glyphs(&self, renderer: &Renderer) -> bool {
+        renderer.has_missing_glyphs()
+    }
+
+    /// Returns the deduplicated union of missing characters across Pass 1 logical
+    /// text and Pass 4 shell UI text from the last presented frame.
+    #[must_use]
+    pub fn combined_missing_glyphs(&self, renderer: &Renderer) -> Vec<char> {
+        renderer.combined_missing_glyphs()
     }
 
     /// Builds and submits one logical `1024x576` frame to `renderer`.
     ///
     /// When `clean_view` is `true`, hides text quads, choice overlays, native/balloon
     /// message frames, pause cursor, and the AP gauge while keeping scene artwork visible.
+    ///
+    /// If `renderer.is_device_lost()` is set, skips GPU submission without clearing the
+    /// flag so the outer app loop can recreate `Renderer` and call [`Self::on_renderer_rebuilt`].
     pub fn prepare_frame(
         &mut self,
         game: &mut Game,
         renderer: &mut Renderer,
         clean_view: bool,
     ) -> FramePerfSample {
-        // 1. Device-lost recovery before any atlas or freeze GPU work.
-        if renderer.take_device_lost() {
-            self.on_device_lost(renderer);
+        // 1. Refuse to submit commands to a dead wgpu::Device; leave the device-lost
+        //    flag intact for the app loop to detect and rebuild `Renderer`.
+        if renderer.is_device_lost() {
+            self.needs_renderer_rebuild = true;
+            return FramePerfSample {
+                device_lost: true,
+                ..FramePerfSample::default()
+            };
         }
+        self.needs_renderer_rebuild = false;
 
-        // 2. Atlas frame clock + scene-change non-pinned page reclamation.
+        // 2. Atlas frame clock + scene-change non-pinned page reclamation and text atlas trim.
         self.atlas.begin_frame();
         let scene_epoch = game.scene_epoch();
         if scene_epoch != self.last_scene_epoch {
             self.last_scene_epoch = scene_epoch;
             self.atlas.reclaim_non_pinned_pages();
+            renderer.trim_text_atlas();
         }
 
         // 3. Snapshot the previously presented logical frame before overwriting it.
@@ -473,14 +501,15 @@ impl RenderBridge {
         }
         renderer.set_overlays(&self.scratch_overlays);
 
-        if !clean_view && !game.save_grid_open() && !game.in_submenu() {
-            if let Some((current, maximum)) = game.hud_action_points() {
-                renderer.set_logical_sdf(&[ap_gauge_batch(current, maximum)]);
-            } else {
-                renderer.clear_logical_sdf();
-            }
+        let hud_batches = if !game.save_grid_open() && !game.in_submenu() {
+            build_logical_hud(game.hud_action_points(), clean_view)
         } else {
+            Vec::new()
+        };
+        if hud_batches.is_empty() {
             renderer.clear_logical_sdf();
+        } else {
+            renderer.set_logical_sdf(&hud_batches);
         }
 
         FramePerfSample {
@@ -489,10 +518,18 @@ impl RenderBridge {
             page_rebuilds,
             sprite_count: self.scratch_sprites.len(),
             text_count: self.scratch_texts.len(),
+            device_lost: false,
         }
     }
 
     fn sync_atlas_pages(&mut self, renderer: &mut Renderer) -> (u32, u32) {
+        if self.pending_gpu_clear {
+            renderer.clear_atlas_pages();
+            self.uploaded_revisions.clear();
+            self.uploaded_sizes.clear();
+            self.pending_gpu_clear = false;
+        }
+
         let total_rev = self.atlas.total_revision();
         if total_rev == self.last_atlas_revision {
             return (0, 0);
@@ -500,16 +537,23 @@ impl RenderBridge {
 
         let page_count = self.atlas.page_count();
         if page_count == 0 {
-            if !self.uploaded_revisions.is_empty() {
+            if !self.uploaded_revisions.is_empty() || renderer.atlas_page_count() > 0 {
                 renderer.clear_atlas_pages();
                 self.uploaded_revisions.clear();
                 self.uploaded_sizes.clear();
+                renderer.trim_text_atlas();
             }
             self.last_atlas_revision = total_rev;
             return (0, 0);
         }
 
-        if self.uploaded_revisions.len() != page_count {
+        if self.uploaded_revisions.len() > page_count {
+            // 24-page overflow reset shrunk active page count; release trailing GPU slots.
+            renderer.truncate_atlas_pages(page_count);
+            self.uploaded_revisions.truncate(page_count);
+            self.uploaded_sizes.truncate(page_count);
+            renderer.trim_text_atlas();
+        } else if self.uploaded_revisions.len() < page_count {
             self.uploaded_revisions.resize(page_count, 0);
             self.uploaded_sizes.resize(page_count, [0, 0]);
         }
@@ -520,12 +564,16 @@ impl RenderBridge {
 
         for page in 0..page_count {
             let rev = self.atlas.page_revision(page);
-            if rev == 0 || rev == self.uploaded_revisions[page] {
-                continue;
-            }
             let content_size = self.atlas.page_content_size(page);
             if content_size[0] == 0 || content_size[1] == 0 {
+                if self.uploaded_sizes[page] != [0, 0] || renderer.atlas_page_size(page).is_some() {
+                    renderer.release_atlas_page(page);
+                }
                 self.uploaded_revisions[page] = rev;
+                self.uploaded_sizes[page] = [0, 0];
+                continue;
+            }
+            if rev == 0 || rev == self.uploaded_revisions[page] {
                 continue;
             }
             if !self.atlas.page_has_pixels(page) {
@@ -537,7 +585,9 @@ impl RenderBridge {
                 .checked_mul(target[1] as usize)
                 .and_then(|px| px.checked_mul(4))
             else {
-                had_error = true;
+                renderer.release_atlas_page(page);
+                self.uploaded_revisions[page] = rev;
+                self.uploaded_sizes[page] = [0, 0];
                 continue;
             };
             if self.scratch_pixels.len() < bytes {
@@ -563,8 +613,28 @@ impl RenderBridge {
                     let _ = self.atlas.ack_page_uploaded(page, rev);
                 }
                 Err(err) => {
-                    eprintln!("[wolf-shell] atlas page {page} upload failed: {err}");
-                    had_error = true;
+                    let key = format!("atlas page {page} upload failed: {err}");
+                    let count = self.warning_counts.entry(key.clone()).or_insert(0);
+                    *count += 1;
+                    let seen = *count;
+                    if seen == 1 || seen.is_multiple_of(60) {
+                        eprintln!("[wolf-shell] {key} (x{seen})");
+                    }
+                    let non_retryable = matches!(
+                        err,
+                        RenderError::AtlasTooLarge { .. }
+                            | RenderError::AtlasSizeOverflow { .. }
+                            | RenderError::AtlasPageOutOfRange { .. }
+                            | RenderError::AtlasSizeMismatch { .. }
+                            | RenderError::ZeroSizedSurface
+                    );
+                    if non_retryable {
+                        renderer.release_atlas_page(page);
+                        self.uploaded_revisions[page] = rev;
+                        self.uploaded_sizes[page] = [0, 0];
+                    } else {
+                        had_error = true;
+                    }
                 }
             }
         }
@@ -758,5 +828,58 @@ mod tests {
         let half = ap_gauge_batch(30, 60);
         assert_eq!(half.primitives.len(), 2);
         assert!(half.primitives[1].rect[2] > 80.0 && half.primitives[1].rect[2] < 83.0);
+    }
+
+    #[test]
+    fn on_renderer_rebuilt_clears_atlas_and_tracking_preserving_revision() {
+        let mut bridge = super::RenderBridge::new();
+        let img = ImageData {
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+        };
+        assert!(bridge.atlas_mut().add("k1", &img).is_some());
+        let rev_before = bridge.atlas().total_revision();
+        bridge.uploaded_revisions.push(1);
+        bridge.uploaded_sizes.push([1024, 512]);
+        bridge.needs_renderer_rebuild = true;
+
+        bridge.on_renderer_rebuilt();
+
+        assert!(!bridge.needs_renderer_rebuild());
+        assert!(bridge.atlas().is_empty());
+        assert!(bridge.atlas().total_revision() > rev_before);
+        assert!(bridge.uploaded_revisions.is_empty());
+        assert!(bridge.uploaded_sizes.is_empty());
+        assert!(bridge.pending_gpu_clear);
+    }
+
+    #[test]
+    fn sync_atlas_pages_releases_reclaimed_and_truncated_gpu_slots() {
+        let Ok(mut renderer) = wolf_render::Renderer::new_offscreen() else {
+            return;
+        };
+        let mut bridge = super::RenderBridge::new();
+        let cg = ImageData {
+            width: 1024,
+            height: 576,
+            rgba: vec![128u8; 1024 * 576 * 4],
+        };
+        // Dedicated 1024x576 pages are non-pinned so reclaim_non_pinned_pages clears them.
+        assert!(bridge.atlas_mut().add("cg_a", &cg).is_some());
+        assert!(bridge.atlas_mut().add("cg_b", &cg).is_some());
+        let (uploaded, _) = bridge.sync_atlas_pages(&mut renderer);
+        assert_eq!(uploaded, 2);
+        assert_eq!(renderer.atlas_page_count(), 2);
+
+        // Reclaiming non-pinned pages zeroes their content_size; next sync must drop GPU slots.
+        bridge.atlas_mut().reclaim_non_pinned_pages();
+        let _ = bridge.sync_atlas_pages(&mut renderer);
+        assert_eq!(
+            renderer.atlas_page_count(),
+            0,
+            "reclaimed pages must release their GPU atlas slots"
+        );
+        assert!(bridge.uploaded_sizes.iter().all(|&sz| sz == [0, 0]));
     }
 }

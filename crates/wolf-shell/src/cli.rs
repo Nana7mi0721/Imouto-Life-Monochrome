@@ -3,6 +3,7 @@
 //! Aligns with the `v0.1.5` / `ImoutoBench` argument surface and supports both
 //! `--flag value` and `--flag=value` syntax.
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use wolf_render::ScaleMode;
@@ -334,16 +335,34 @@ pub fn parse_args<I>(args: I) -> Result<LaunchOptions, String>
 where
     I: IntoIterator<Item = String>,
 {
+    parse_args_os(args.into_iter().map(OsString::from))
+}
+
+/// Parses OS-native command-line arguments (excluding `argv[0]`) without panicking on
+/// non-UTF-8 path values.
+///
+/// Path options (`--data-root`, `--save-dir`, `--config-dir`, `--capture`,
+/// `--bench-json`) preserve arbitrary OS paths losslessly in both `--flag <path>` and
+/// `--flag=<path>` forms.
+pub fn parse_args_os<I>(args: I) -> Result<LaunchOptions, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut opts = LaunchOptions::default();
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
-        let (flag, inline_val) = match arg.split_once('=') {
-            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
-            _ => (arg.as_str(), None),
+        let (flag, inline_val) = match split_long_flag_os(&arg) {
+            Some((k, v)) => (k, Some(v)),
+            None => {
+                let Some(flag_str) = arg.to_str() else {
+                    return Err(format!("unknown argument '{}'", arg.to_string_lossy()));
+                };
+                (flag_str.to_owned(), None)
+            }
         };
 
-        let mut take_value = |name: &str| -> Result<String, String> {
+        let mut take_os_value = |name: &str| -> Result<OsString, String> {
             if let Some(v) = inline_val.clone() {
                 if v.is_empty() {
                     return Err(format!("option {name} requires a non-empty value"));
@@ -356,6 +375,13 @@ where
             }
         };
 
+        let mut take_str_value = |name: &str| -> Result<String, String> {
+            let os_val = take_os_value(name)?;
+            os_val
+                .into_string()
+                .map_err(|raw| format!("invalid {name} value '{}'", raw.to_string_lossy()))
+        };
+
         let reject_inline = |name: &str| -> Result<(), String> {
             if inline_val.is_some() {
                 Err(format!("flag {name} does not take a value"))
@@ -364,22 +390,22 @@ where
             }
         };
 
-        match flag {
+        match flag.as_str() {
             "-h" | "--help" => {
-                reject_inline(flag)?;
+                reject_inline(flag.as_str())?;
                 opts.help = true;
             }
             "--data-root" => {
-                opts.data_root = Some(PathBuf::from(take_value("--data-root")?));
+                opts.data_root = Some(PathBuf::from(take_os_value("--data-root")?));
             }
             "--save-dir" => {
-                opts.save_dir = Some(PathBuf::from(take_value("--save-dir")?));
+                opts.save_dir = Some(PathBuf::from(take_os_value("--save-dir")?));
             }
             "--config-dir" => {
-                opts.config_dir = Some(PathBuf::from(take_value("--config-dir")?));
+                opts.config_dir = Some(PathBuf::from(take_os_value("--config-dir")?));
             }
             "--entry" => {
-                let raw = take_value("--entry")?;
+                let raw = take_str_value("--entry")?;
                 opts.entry = EntryMode::parse(&raw).ok_or_else(|| {
                     format!("invalid --entry value '{raw}' (expected boot, menu, or menu-primed)")
                 })?;
@@ -389,24 +415,24 @@ where
                 opts.auto_new_game = true;
             }
             "--frames" => {
-                let raw = take_value("--frames")?;
+                let raw = take_str_value("--frames")?;
                 let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --frames value '{raw}'"))?;
                 opts.frames = Some(parsed);
             }
             "--capture" => {
-                opts.capture = Some(PathBuf::from(take_value("--capture")?));
+                opts.capture = Some(PathBuf::from(take_os_value("--capture")?));
             }
             "--bench-json" => {
-                opts.bench_json = Some(PathBuf::from(take_value("--bench-json")?));
+                opts.bench_json = Some(PathBuf::from(take_os_value("--bench-json")?));
             }
             "--log-perf" => {
                 reject_inline("--log-perf")?;
                 opts.log_perf = true;
             }
             "--asset-cache-mb" => {
-                let raw = take_value("--asset-cache-mb")?;
+                let raw = take_str_value("--asset-cache-mb")?;
                 let parsed = raw
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --asset-cache-mb value '{raw}'"))?;
@@ -420,7 +446,7 @@ where
                 opts.touch_mode = true;
             }
             "--scale" => {
-                let raw = take_value("--scale")?;
+                let raw = take_str_value("--scale")?;
                 opts.scale = Some(ScalePreset::parse(&raw).ok_or_else(|| {
                     format!(
                         "invalid --scale value '{raw}' (expected integer, fit-nearest, or fit-linear)"
@@ -444,13 +470,13 @@ where
                 opts.no_audio = true;
             }
             "--fps-tier" => {
-                let raw = take_value("--fps-tier")?;
+                let raw = take_str_value("--fps-tier")?;
                 opts.fps_tier = Some(FpsTier::parse(&raw).ok_or_else(|| {
                     format!("invalid --fps-tier value '{raw}' (expected high, med, or low)")
                 })?);
             }
             "--eye-care" => {
-                let raw = take_value("--eye-care")?;
+                let raw = take_str_value("--eye-care")?;
                 opts.eye_care = Some(EyeCarePreset::parse(&raw).ok_or_else(|| {
                     format!("invalid --eye-care value '{raw}' (expected off, warm, or night)")
                 })?);
@@ -461,7 +487,53 @@ where
         }
     }
 
+    if opts.capture.is_some() && opts.frames == Some(0) {
+        return Err("--frames must be at least 1 when --capture is set".to_owned());
+    }
+
     Ok(opts)
+}
+
+/// Splits `--flag=<os_value>` without requiring `<os_value>` to be valid UTF-8.
+fn split_long_flag_os(arg: &OsStr) -> Option<(String, OsString)> {
+    if let Some(utf8) = arg.to_str() {
+        let (k, v) = utf8.split_once('=')?;
+        if k.starts_with("--") {
+            return Some((k.to_owned(), OsString::from(v)));
+        }
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = arg.as_bytes();
+        let eq = bytes.iter().position(|&b| b == b'=')?;
+        let key = std::str::from_utf8(&bytes[..eq]).ok()?;
+        if !key.starts_with("--") {
+            return None;
+        }
+        let val = OsStr::from_bytes(&bytes[eq + 1..]).to_os_string();
+        Some((key.to_owned(), val))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let eq = wide.iter().position(|&u| u == u16::from(b'='))?;
+        let key = String::from_utf16(&wide[..eq]).ok()?;
+        if !key.starts_with("--") {
+            return None;
+        }
+        let val = OsString::from_wide(&wide[eq + 1..]);
+        Some((key, val))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
 }
 
 /// Resolves whether idle throttling is enabled using `v0.1.5` precedence:
@@ -674,5 +746,41 @@ mod tests {
         assert_eq!(EyeCarePreset::Off.tint_rgb(), [1.0, 1.0, 1.0]);
         assert_eq!(EyeCarePreset::WarmPaper.tint_rgb(), [0.96, 0.92, 0.84]);
         assert_eq!(EyeCarePreset::Night.tint_rgb(), [0.78, 0.76, 0.72]);
+    }
+
+    #[test]
+    fn rejects_zero_frames_with_capture() {
+        let err = parse_args(s(&["--frames", "0", "--capture", "shot.png"]))
+            .expect_err("zero frames with capture must fail");
+        assert!(err.contains("--frames"));
+    }
+
+    #[test]
+    fn parse_args_os_preserves_non_utf8_paths_without_panicking() {
+        #[cfg(windows)]
+        let raw_path = {
+            use std::os::windows::ffi::OsStringExt;
+            // Unpaired UTF-16 surrogate (invalid UTF-8, valid Windows WTF-16 path).
+            OsString::from_wide(&[b'D' as u16, b':' as u16, b'\\' as u16, 0xD800, b'x' as u16])
+        };
+        #[cfg(unix)]
+        let raw_path = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(b"/tmp/data_\xff_dir").to_os_string()
+        };
+        #[cfg(not(any(windows, unix)))]
+        let raw_path = OsString::from("fallback_path");
+
+        let opts = parse_args_os([OsString::from("--data-root"), raw_path.clone()])
+            .expect("separate non-UTF-8 path should parse");
+        assert_eq!(opts.data_root, Some(PathBuf::from(&raw_path)));
+
+        let mut inline = OsString::from("--capture=");
+        inline.push(&raw_path);
+        let opts_inline = parse_args_os([inline]).expect("inline non-UTF-8 path should parse");
+        assert_eq!(opts_inline.capture, Some(PathBuf::from(&raw_path)));
+
+        // Non-UTF-8 unknown flag returns an Err rather than panicking.
+        assert!(parse_args_os([raw_path]).is_err());
     }
 }

@@ -18,7 +18,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../tools/package/icon_windows.ico");
     println!("cargo:rerun-if-env-changed=RC_EXE");
+    println!("cargo:rerun-if-env-changed=WOLF_REQUIRE_WIN32_RES");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -33,6 +35,10 @@ fn main() {
         None => return,
     };
 
+    let require_res = env::var("WOLF_REQUIRE_WIN32_RES")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+
     let icon_rel = Path::new("..")
         .join("..")
         .join("tools")
@@ -40,25 +46,29 @@ fn main() {
         .join("icon_windows.ico");
     let icon_path = normalize_path(&manifest_dir.join(&icon_rel));
     let has_icon = icon_path.is_file();
-    if has_icon {
-        println!("cargo:rerun-if-changed=../../tools/package/icon_windows.ico");
-    }
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_owned());
     let Some(rc_tool) = discover_rc_tool(&target_arch) else {
-        println!(
-            "cargo:warning=wolf-shell: rc.exe not found; skipping Windows icon/version/manifest resource embedding"
-        );
+        let msg = "wolf-shell: rc.exe not found; skipping Windows icon/version/manifest resource embedding";
+        if require_res {
+            panic!("{msg} (WOLF_REQUIRE_WIN32_RES=1)");
+        }
+        println!("cargo:warning={msg}");
         return;
     };
 
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let manifest_xml = render_windows_manifest(&pkg_version);
     let manifest_path = out_dir.join("wolf_shell.manifest");
-    if let Err(err) = fs::write(&manifest_path, WINDOWS_MANIFEST_XML.as_bytes()) {
-        println!("cargo:warning=wolf-shell: failed to write Windows manifest: {err}");
+    if let Err(err) = fs::write(&manifest_path, manifest_xml.as_bytes()) {
+        let msg = format!("wolf-shell: failed to write Windows manifest: {err}");
+        if require_res {
+            panic!("{msg}");
+        }
+        println!("cargo:warning={msg}");
         return;
     }
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let rc_content = render_rc_script(
         has_icon.then_some(icon_path.as_path()),
         &manifest_path,
@@ -66,7 +76,11 @@ fn main() {
     );
     let rc_path = out_dir.join("wolf_shell.rc");
     if let Err(err) = write_utf8_with_bom(&rc_path, &rc_content) {
-        println!("cargo:warning=wolf-shell: failed to write Windows .rc script: {err}");
+        let msg = format!("wolf-shell: failed to write Windows .rc script: {err}");
+        if require_res {
+            panic!("{msg}");
+        }
+        println!("cargo:warning={msg}");
         return;
     }
 
@@ -88,19 +102,27 @@ fn main() {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            println!(
-                "cargo:warning=wolf-shell: {} failed (status {}): {} {}",
+            let msg = format!(
+                "wolf-shell: {} failed (status {}): {} {}",
                 rc_tool.path.display(),
                 output.status,
                 stdout.trim(),
                 stderr.trim()
             );
+            if require_res {
+                panic!("{msg}");
+            }
+            println!("cargo:warning={msg}");
         }
         Err(err) => {
-            println!(
-                "cargo:warning=wolf-shell: failed to invoke {}: {err}",
+            let msg = format!(
+                "wolf-shell: failed to invoke {}: {err}",
                 rc_tool.path.display()
             );
+            if require_res {
+                panic!("{msg}");
+            }
+            println!("cargo:warning={msg}");
         }
     }
 }
@@ -301,9 +323,12 @@ fn write_utf8_with_bom(path: &Path, content: &str) -> std::io::Result<()> {
     fs::write(path, bytes)
 }
 
-const WINDOWS_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn render_windows_manifest(pkg_version: &str) -> String {
+    let (v_maj, v_min, v_pat, v_bld) = parse_semver_quad(pkg_version);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Inusuku.ImoutoLifeMonochrome" version="1.0.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Inusuku.ImoutoLifeMonochrome" version="{v_maj}.{v_min}.{v_pat}.{v_bld}" processorArchitecture="*"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -314,13 +339,13 @@ const WINDOWS_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" stand
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 and Windows 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
       <!-- Windows 8.1 -->
-      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
       <!-- Windows 8 -->
-      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+      <supportedOS Id="{{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}}"/>
       <!-- Windows 7 -->
-      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+      <supportedOS Id="{{35138b9a-5d96-4fbd-8e2d-a2440225f93a}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -331,4 +356,6 @@ const WINDOWS_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" stand
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    )
+}

@@ -30,9 +30,56 @@ pub const PREWARM_UI_SE_FILES: &[&str] = &[
     "SE/decision6.mp3",
 ];
 
-struct PackReadRequest {
-    key: String,
-    reply: mpsc::SyncSender<Result<Vec<u8>, AudioError>>,
+enum PackCommand {
+    Read {
+        key: String,
+        reply: mpsc::SyncSender<Result<Vec<u8>, AudioError>>,
+    },
+    Shutdown,
+}
+
+struct PackWorkerHandle {
+    sender: Arc<Mutex<Option<mpsc::Sender<PackCommand>>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PackWorkerHandle {
+    /// Signals `"wolf-audio-pack"` to exit, drops the channel sender, and joins the thread.
+    ///
+    /// Explicit shutdown prevents deadlock even if an external `AudioLoader` clone outlives
+    /// the bridge.
+    fn shutdown_and_join(&mut self) {
+        if let Some(tx) = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = tx.send(PackCommand::Shutdown);
+            drop(tx);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn join(mut self) -> thread::Result<()> {
+        if let Some(tx) = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = tx.send(PackCommand::Shutdown);
+            drop(tx);
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.join()
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Spawns a single `"wolf-audio-pack"` worker thread owning an opened [`MediaPack`]
@@ -43,12 +90,12 @@ struct PackReadRequest {
 fn spawn_media_pack_loader<F>(
     display_label: String,
     open_pack: F,
-) -> Option<(AudioLoader, JoinHandle<()>)>
+) -> Option<(AudioLoader, PackWorkerHandle)>
 where
     F: FnOnce() -> Result<MediaPack, MediaPackError> + Send + 'static,
 {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let (req_tx, req_rx) = mpsc::channel::<PackReadRequest>();
+    let (req_tx, req_rx) = mpsc::channel::<PackCommand>();
 
     let handle = thread::Builder::new()
         .name("wolf-audio-pack".to_owned())
@@ -64,37 +111,44 @@ where
                 }
             };
 
-            while let Ok(req) = req_rx.recv() {
-                let normalized = req.key.trim_start_matches("./");
-                let result = match pack.read(normalized) {
-                    Ok(Some(bytes)) => Ok(bytes),
-                    Ok(None) => Err(AudioError::Io(format!(
-                        "audio entry not found in media.pak: {}",
-                        req.key
-                    ))),
-                    Err(err) => Err(AudioError::Io(format!(
-                        "media.pak read failed for {}: {err}",
-                        req.key
-                    ))),
-                };
-                let _ = req.reply.send(result);
+            while let Ok(cmd) = req_rx.recv() {
+                match cmd {
+                    PackCommand::Read { key, reply } => {
+                        let normalized = key.trim_start_matches("./");
+                        let result = match pack.read(normalized) {
+                            Ok(Some(bytes)) => Ok(bytes),
+                            Ok(None) => Err(AudioError::Io(format!(
+                                "audio entry not found in media.pak: {key}"
+                            ))),
+                            Err(err) => Err(AudioError::Io(format!(
+                                "media.pak read failed for {key}: {err}"
+                            ))),
+                        };
+                        let _ = reply.send(result);
+                    }
+                    PackCommand::Shutdown => break,
+                }
             }
         })
         .ok()?;
 
     match init_rx.recv() {
         Ok(Ok(())) => {
-            let sender = Mutex::new(req_tx);
+            let sender = Arc::new(Mutex::new(Some(req_tx)));
+            let loader_sender = Arc::clone(&sender);
             let loader: AudioLoader = Arc::new(move |key: &str| {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let send_ok = sender
+                let send_ok = loader_sender
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .send(PackReadRequest {
-                        key: key.to_owned(),
-                        reply: reply_tx,
-                    })
-                    .is_ok();
+                    .as_ref()
+                    .is_some_and(|tx| {
+                        tx.send(PackCommand::Read {
+                            key: key.to_owned(),
+                            reply: reply_tx,
+                        })
+                        .is_ok()
+                    });
                 if !send_ok {
                     return Err(AudioError::Io(
                         "media.pak audio reader thread is stopped".to_owned(),
@@ -104,7 +158,13 @@ where
                     AudioError::Io("media.pak audio reader thread disconnected".to_owned())
                 })?
             });
-            Some((loader, handle))
+            Some((
+                loader,
+                PackWorkerHandle {
+                    sender,
+                    handle: Some(handle),
+                },
+            ))
         }
         Ok(Err(err)) => {
             eprintln!("[wolf-shell] cannot open audio media pack {display_label}: {err}");
@@ -122,7 +182,7 @@ where
 /// a thread-safe [`AudioLoader`] paired with its worker handle.
 ///
 /// Returns `None` if `pak_path` does not exist or fails to open.
-fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<()>)> {
+fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, PackWorkerHandle)> {
     if !pak_path.is_file() {
         return None;
     }
@@ -135,7 +195,7 @@ fn open_media_pak_loader(pak_path: PathBuf) -> Option<(AudioLoader, JoinHandle<(
 fn open_pack_source_loader(
     name: String,
     source: Box<dyn PackSource + Send>,
-) -> Option<(AudioLoader, JoinHandle<()>)> {
+) -> Option<(AudioLoader, PackWorkerHandle)> {
     let label = name.clone();
     spawn_media_pack_loader(label, move || {
         let source: Box<dyn PackSource> = source;
@@ -146,20 +206,22 @@ fn open_pack_source_loader(
 /// Host audio bridge owning the live or null [`Engine`] and volume sync state.
 pub struct AudioBridge {
     engine: Option<Engine>,
-    pack_worker: Option<JoinHandle<()>>,
+    pack_worker: Option<PackWorkerHandle>,
     last_bgm_vol: i32,
     last_se_vol: i32,
     prewarmed: bool,
-    ducked: bool,
+    last_ducked: bool,
+    last_paused: bool,
 }
 
 impl Drop for AudioBridge {
     fn drop(&mut self) {
-        // Release the engine (and its AudioLoader channel sender) before joining
-        // the pack reader thread so its recv loop exits promptly and closes the file.
+        // Explicitly stop all playing tracks and cancel streaming decoders before
+        // tearing down the engine and shutting down the pack reader thread.
+        self.stop_all();
         self.engine = None;
-        if let Some(handle) = self.pack_worker.take() {
-            let _ = handle.join();
+        if let Some(mut worker) = self.pack_worker.take() {
+            worker.shutdown_and_join();
         }
     }
 }
@@ -172,14 +234,15 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
-            ducked: false,
+            last_ducked: false,
+            last_paused: false,
         }
     }
 
     fn from_loader_opt(
         data_root: &Path,
         overlays: &[PathBuf],
-        loader_opt: Option<(AudioLoader, JoinHandle<()>)>,
+        loader_opt: Option<(AudioLoader, PackWorkerHandle)>,
     ) -> Self {
         let (engine, pack_worker) = match loader_opt {
             Some((loader, handle)) => (
@@ -195,7 +258,8 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
-            ducked: false,
+            last_ducked: false,
+            last_paused: false,
         }
     }
 
@@ -272,7 +336,8 @@ impl AudioBridge {
             last_bgm_vol: -1,
             last_se_vol: -1,
             prewarmed: false,
-            ducked: false,
+            last_ducked: false,
+            last_paused: false,
         }
     }
 
@@ -322,7 +387,8 @@ impl AudioBridge {
         self.drain_sound_commands(&mut game.sounds);
     }
 
-    /// Drains queued [`SoundCmd`] entries into the audio engine and polls device recovery.
+    /// Drains queued [`SoundCmd`] entries into the audio engine, drops retired voices off
+    /// the real-time thread, and polls device recovery.
     pub fn drain_sound_commands(&mut self, sounds: &mut Vec<SoundCmd>) {
         let Some(engine) = self.engine.as_mut() else {
             sounds.clear();
@@ -331,8 +397,21 @@ impl AudioBridge {
         for cmd in sounds.drain(..) {
             engine.apply_sound_cmd(&cmd);
         }
+        engine.drain_retired_voices();
         if engine.needs_recovery() {
             let _ = engine.poll_recovery();
+        }
+    }
+
+    /// Immediately stops BGM, BGS, and all SE voices and advances streaming cancellation
+    /// generations. Used by hot-reload paths (e.g. save transfer) without depending on
+    /// queued `Game` sound commands.
+    pub fn stop_all(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.stop_bgm(0);
+            engine.stop_bgs(0);
+            engine.stop_all_se();
+            engine.drain_retired_voices();
         }
     }
 
@@ -348,14 +427,26 @@ impl AudioBridge {
     }
 
     /// Pauses audio playback and freezes mixer cursors/envelopes.
+    ///
+    /// Returns immediately without locking the mixer when already paused.
     pub fn pause(&mut self) {
+        if self.last_paused {
+            return;
+        }
+        self.last_paused = true;
         if let Some(engine) = self.engine.as_mut() {
             engine.pause();
         }
     }
 
     /// Resumes audio playback from the exact paused position.
+    ///
+    /// Returns immediately without locking the mixer when already running.
     pub fn resume(&mut self) {
+        if !self.last_paused {
+            return;
+        }
+        self.last_paused = false;
         if let Some(engine) = self.engine.as_mut() {
             engine.resume();
         }
@@ -369,10 +460,14 @@ impl AudioBridge {
 
     /// Enables or disables master audio focus ducking.
     ///
-    /// Tracks the ducking state even when audio is disabled (`engine: None`) and
-    /// forwards changes to [`Engine::set_ducked`] whenever an engine is present.
+    /// Returns immediately without locking the mixer when `ducked` matches the cached state.
+    /// Tracks the ducking state even when audio is disabled (`engine: None`) and forwards
+    /// changes to [`Engine::set_ducked`] whenever an engine is present.
     pub fn set_ducked(&mut self, ducked: bool) {
-        self.ducked = ducked;
+        if self.last_ducked == ducked {
+            return;
+        }
+        self.last_ducked = ducked;
         if let Some(engine) = self.engine.as_ref() {
             engine.set_ducked(ducked);
         }
@@ -381,7 +476,7 @@ impl AudioBridge {
     /// Returns `true` when master audio focus ducking is currently active.
     #[must_use]
     pub const fn is_ducked(&self) -> bool {
-        self.ducked
+        self.last_ducked
     }
 
     /// Current `(entries, bytes)` occupancy of the SE LRU cache, or `(0, 0)` when disabled.
@@ -866,5 +961,170 @@ mod tests {
             (restored_amp - full_amp).abs() < 1e-3,
             "expected ~{full_amp}, got {restored_amp}"
         );
+    }
+
+    #[test]
+    fn stop_all_stops_bgm_bgs_and_se_and_advances_generation() {
+        let wav = constant_pcm_wav(16_384, 512);
+        let mut bridge = AudioBridge::null_with_loader(memory_wav_loader(wav));
+        let mut cmds = vec![
+            SoundCmd {
+                channel: SoundChannel::Bgm,
+                action: SoundAction::Play,
+                file: "BGM/theme.wav".to_owned(),
+                volume: 100,
+                frames: 0,
+                pitch: 100,
+            },
+            SoundCmd {
+                channel: SoundChannel::Bgs,
+                action: SoundAction::Play,
+                file: "BGS/rain.wav".to_owned(),
+                volume: 100,
+                frames: 0,
+                pitch: 100,
+            },
+            SoundCmd {
+                channel: SoundChannel::Se,
+                action: SoundAction::Play,
+                file: "SE/click.wav".to_owned(),
+                volume: 100,
+                frames: 0,
+                pitch: 100,
+            },
+        ];
+        bridge.drain_sound_commands(&mut cmds);
+        let gen_before = bridge
+            .engine()
+            .expect("engine")
+            .bgm_stream_generation()
+            .expect("bgm generation");
+        assert!(bridge.engine().expect("engine").bgm_playing());
+        assert!(bridge.engine().expect("engine").bgs_playing());
+        assert_eq!(bridge.engine().expect("engine").se_count(), 1);
+
+        bridge.stop_all();
+        assert!(!bridge.engine().expect("engine").bgm_playing());
+        assert!(!bridge.engine().expect("engine").bgs_playing());
+        assert_eq!(bridge.engine().expect("engine").se_count(), 0);
+        let silent = bridge.engine().expect("engine").render_offline(16);
+        assert!(silent.iter().all(|&s| s == 0.0));
+
+        // Replaying the same BGM after stop_all starts a new stream with a higher generation.
+        let mut replay = vec![SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/theme.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        }];
+        bridge.drain_sound_commands(&mut replay);
+        let gen_after = bridge
+            .engine()
+            .expect("engine")
+            .bgm_stream_generation()
+            .expect("replayed bgm generation");
+        assert!(gen_after > gen_before);
+    }
+
+    #[test]
+    fn redundant_pause_resume_and_set_ducked_calls_short_circuit_cleanly() {
+        let wav = constant_pcm_wav(16_384, 512);
+        let mut bridge = AudioBridge::null_with_loader(memory_wav_loader(wav));
+
+        // Initial redundant resume/unduck are no-ops.
+        bridge.resume();
+        bridge.set_ducked(false);
+        assert!(!bridge.is_paused());
+        assert!(!bridge.is_ducked());
+
+        // Repeated pause / duck keep state consistent.
+        bridge.pause();
+        bridge.pause();
+        assert!(bridge.is_paused());
+        bridge.set_ducked(true);
+        bridge.set_ducked(true);
+        assert!(bridge.is_ducked());
+        assert!(bridge.engine().expect("engine").is_ducked());
+
+        // Transitioning back clears both states.
+        bridge.resume();
+        bridge.resume();
+        assert!(!bridge.is_paused());
+        bridge.set_ducked(false);
+        bridge.set_ducked(false);
+        assert!(!bridge.is_ducked());
+        assert!(!bridge.engine().expect("engine").is_ducked());
+    }
+
+    #[test]
+    fn drain_sound_commands_treats_silent_none_mp3_as_bgm_stop_without_loading() {
+        let wav = constant_pcm_wav(16_384, 512);
+        let load_calls = Arc::new(AtomicU64::new(0));
+        let calls_clone = Arc::clone(&load_calls);
+        let loader: AudioLoader = Arc::new(move |key: &str| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            if key.ends_with(".wav") {
+                Ok(wav.clone())
+            } else {
+                Err(AudioError::Io(format!("unexpected load: {key}")))
+            }
+        });
+
+        let mut bridge = AudioBridge::null_with_loader(loader);
+        let mut play = vec![SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/theme.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        }];
+        bridge.drain_sound_commands(&mut play);
+        assert!(bridge.engine().expect("engine").bgm_playing());
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+
+        let mut placeholder = vec![SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/none.mp3".to_owned(),
+            volume: 0,
+            frames: 0,
+            pitch: 100,
+        }];
+        bridge.drain_sound_commands(&mut placeholder);
+        assert!(!bridge.engine().expect("engine").bgm_playing());
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "BGM/none.mp3 at volume 0 must not invoke the pack loader"
+        );
+    }
+
+    #[test]
+    fn pack_worker_shutdown_joins_even_while_loader_clone_is_alive() {
+        let dir = unique_temp_dir("explicit_shutdown");
+        let wav = constant_pcm_wav(8_192, 64);
+        let src_wav = dir.join("packed.wav");
+        fs::write(&src_wav, &wav).expect("write wav");
+        let pak_path = dir.join("media.pak");
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        writer.add_file("SE/packed.wav", &src_wav).expect("add wav");
+        writer.write(&pak_path).expect("write pak");
+
+        let (loader, mut worker) = open_media_pak_loader(pak_path).expect("open loader");
+        assert_eq!(loader("SE/packed.wav").expect("read before shutdown"), wav);
+
+        // Shut down and join BEFORE dropping `loader` — must not deadlock.
+        worker.shutdown_and_join();
+        assert!(
+            loader("SE/packed.wav").is_err(),
+            "stale loader must fail cleanly after worker shutdown"
+        );
+        drop(loader);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

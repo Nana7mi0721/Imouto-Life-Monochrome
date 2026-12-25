@@ -339,7 +339,7 @@ pub struct GamepadSnapshot {
 /// Analog trigger hysteresis latch with mid-range stuck-trigger protection.
 ///
 /// Engages at `>= 0.55`, releases immediately below `0.45`, and force-releases if a
-/// pressed trigger lingers inside the `0.45..=0.55` deadband for longer than `150 ms`
+/// pressed trigger lingers inside the `[0.45, 0.55)` deadband for longer than `150 ms`
 /// (preventing stuck triggers on noisy or uncalibrated controllers).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TriggerLatch {
@@ -352,7 +352,7 @@ impl TriggerLatch {
     pub const PRESS_THRESHOLD: f32 = 0.55;
     /// Analog value below which a pressed trigger releases immediately.
     pub const RELEASE_THRESHOLD: f32 = 0.45;
-    /// Maximum dwell time inside `[RELEASE_THRESHOLD, PRESS_THRESHOLD]` before force-release.
+    /// Maximum dwell time inside `[RELEASE_THRESHOLD, PRESS_THRESHOLD)` before force-release.
     pub const MID_STUCK_GUARD: Duration = Duration::from_millis(150);
 
     /// Creates a released trigger latch.
@@ -379,7 +379,7 @@ impl TriggerLatch {
         } else if v < Self::RELEASE_THRESHOLD {
             self.pressed = false;
             self.mid_band_since = None;
-        } else if v <= Self::PRESS_THRESHOLD {
+        } else if v < Self::PRESS_THRESHOLD {
             let since = *self.mid_band_since.get_or_insert(now);
             if now.saturating_duration_since(since) > Self::MID_STUCK_GUARD {
                 self.pressed = false;
@@ -431,7 +431,8 @@ pub struct GamepadFrameDelta {
     /// Held WOLF logical key bits (`wolf_game::key::*`): D-Pad, `A` confirm when virtual
     /// cursor is hidden, and `B` cancel.
     pub wolf_keys: u32,
-    /// True while `RT` is latched pressed (caller injects `WOLF_KEY_CTRL_SKIP`).
+    /// True while `RT` is latched pressed (caller routes this through
+    /// `input::evaluate_fast_forward`, never into `Game::raw_keys`).
     pub raw_skip_held: bool,
     /// Rising edge of virtual cursor left-click (`RB`, or `A` while cursor is visible).
     pub cursor_left_down: bool,
@@ -454,6 +455,12 @@ pub struct GamepadFrameDelta {
 }
 
 impl GamepadFrameDelta {
+    /// Returns `true` while `RT` requests dialogue fast-forward skip.
+    #[must_use]
+    pub const fn fast_forward_held(&self) -> bool {
+        self.raw_skip_held
+    }
+
     /// Expands discrete edge flags into an ordered list of [`GamepadAction`] values.
     #[must_use]
     pub fn actions(&self, cursor_pos: [i32; 2]) -> Vec<GamepadAction> {
@@ -738,6 +745,12 @@ impl GamepadRouter {
         &mut self.cursor
     }
 
+    /// Returns `true` while `RT` is currently latched pressed for dialogue fast-forward.
+    #[must_use]
+    pub const fn is_fast_forward_held(&self) -> bool {
+        self.rt_latch.is_pressed()
+    }
+
     /// Returns `true` when recent gamepad activity (within [`IDLE_SCREENSAVER_SECS`]) or
     /// an active `RT` skip hold should inhibit the OS screensaver.
     #[must_use]
@@ -837,10 +850,18 @@ mod native_xinput {
 
     type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
+    /// Confines DLL lookup strictly to `%SystemRoot%\System32` so an untrusted DLL
+    /// planted in the application directory or CWD cannot hijack XInput loading.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const u8,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
@@ -866,31 +887,41 @@ mod native_xinput {
     }
 
     impl NativeGamepadPoller {
-        /// Attempts to load `xinput1_4.dll`, falling back to `xinput9_1_0.dll`.
+        /// Attempts to load `xinput1_4.dll`, falling back to `xinput9_1_0.dll`, strictly
+        /// from `%SystemRoot%\System32`.
         #[must_use]
         #[allow(unsafe_code)]
         pub fn new() -> Self {
             const CANDIDATES: [&std::ffi::CStr; 2] = [c"xinput1_4.dll", c"xinput9_1_0.dll"];
             for dll in CANDIDATES {
-                // SAFETY: `dll` is a static NUL-terminated ASCII DLL name.
-                let module = unsafe { LoadLibraryA(dll.as_ptr().cast::<u8>()) };
+                // SAFETY: `dll` is a static NUL-terminated ASCII DLL name, `h_file` is
+                // reserved and must be null, and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
+                // lookup to `%SystemRoot%\System32` to block DLL search-order hijacking.
+                let module = unsafe {
+                    LoadLibraryExA(
+                        dll.as_ptr().cast::<u8>(),
+                        std::ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
                 if module.is_null() {
                     continue;
                 }
-                // SAFETY: `module` is a valid HMODULE returned by `LoadLibraryA` and the
+                // SAFETY: `module` is a valid HMODULE returned by `LoadLibraryExA` and the
                 // symbol name is a static NUL-terminated ASCII string.
                 let proc =
                     unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
                 if !proc.is_null() {
                     // SAFETY: `XInputGetState` has the exact Win32 ABI
                     // `DWORD WINAPI XInputGetState(DWORD, XINPUT_STATE*)`.
-                    let get_state: XInputGetStateFn = unsafe { mem::transmute(proc) };
+                    let get_state: XInputGetStateFn =
+                        unsafe { mem::transmute::<*const c_void, XInputGetStateFn>(proc) };
                     return Self {
                         module,
                         get_state: Some(get_state),
                     };
                 }
-                // SAFETY: `module` was returned non-null by `LoadLibraryA` and is not retained.
+                // SAFETY: `module` was returned non-null by `LoadLibraryExA` and is not retained.
                 unsafe {
                     FreeLibrary(module);
                 }
@@ -950,7 +981,7 @@ mod native_xinput {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
             if !self.module.is_null() {
-                // SAFETY: `self.module` was returned non-null by `LoadLibraryA` and is freed
+                // SAFETY: `self.module` was returned non-null by `LoadLibraryExA` and is freed
                 // exactly once here while no `XInputGetState` call can observe it afterward.
                 unsafe {
                     FreeLibrary(self.module);
@@ -1131,18 +1162,36 @@ mod tests {
         assert!(latch.update(0.55, t0 + Duration::from_millis(10)));
         assert!(latch.is_pressed());
 
-        // Staying inside 0.45..=0.55 remains pressed up to 150 ms.
+        // Staying inside [0.45, 0.55) remains pressed up to 150 ms.
         let t_enter_mid = t0 + Duration::from_millis(20);
         assert!(latch.update(0.50, t_enter_mid));
         assert!(latch.update(0.45, t_enter_mid + Duration::from_millis(100)));
-        assert!(latch.update(0.55, t_enter_mid + Duration::from_millis(150)));
+        assert!(latch.update(0.54, t_enter_mid + Duration::from_millis(150)));
 
         // Staying in deadband for > 150 ms force-releases.
         assert!(!latch.update(0.50, t_enter_mid + Duration::from_millis(151)));
         assert!(!latch.is_pressed());
 
+        // Holding an exact PRESS_THRESHOLD (0.55) must stay stably pressed without
+        // triggering the 150 ms mid-band unstick oscillator.
+        let t_exact = t_enter_mid + Duration::from_millis(180);
+        assert!(latch.update(TriggerLatch::PRESS_THRESHOLD, t_exact));
+        assert!(latch.update(
+            TriggerLatch::PRESS_THRESHOLD,
+            t_exact + Duration::from_millis(100)
+        ));
+        assert!(latch.update(
+            TriggerLatch::PRESS_THRESHOLD,
+            t_exact + Duration::from_millis(200)
+        ));
+        assert!(latch.update(
+            TriggerLatch::PRESS_THRESHOLD,
+            t_exact + Duration::from_millis(500)
+        ));
+        assert!(latch.is_pressed());
+
         // Re-press, enter mid-band briefly, return above 0.55 to clear timer, then drop below 0.45.
-        let t1 = t_enter_mid + Duration::from_millis(200);
+        let t1 = t_exact + Duration::from_millis(550);
         assert!(latch.update(0.80, t1));
         assert!(latch.update(0.50, t1 + Duration::from_millis(10)));
         assert!(latch.update(0.75, t1 + Duration::from_millis(120)));
@@ -1225,6 +1274,8 @@ mod tests {
         let d0 = router.update(&hidden_press, 1.0 / 60.0, t0);
         assert_eq!(d0.wolf_keys, key::UP | key::OK);
         assert!(d0.raw_skip_held);
+        assert!(d0.fast_forward_held());
+        assert!(router.is_fast_forward_held());
         assert!(!d0.cursor_left_down);
         assert!(!d0.cursor_right_down);
         assert!(d0.toggle_clean_view);

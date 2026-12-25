@@ -5,7 +5,9 @@ plugins {
 
 android {
     namespace = "com.inusuku.imoutolife"
-    compileSdk = 35
+    val parsedCompileSdk = System.getenv("IMOUTO_COMPILE_SDK")?.toIntOrNull() ?: 35
+    require(parsedCompileSdk >= 35) { "IMOUTO_COMPILE_SDK must be >= 35, got $parsedCompileSdk" }
+    compileSdk = parsedCompileSdk
 
     defaultConfig {
         applicationId = "com.inusuku.imoutolife"
@@ -32,11 +34,26 @@ android {
     signingConfigs {
         val keystorePath = System.getenv("IMOUTO_KEYSTORE_FILE")
         if (!keystorePath.isNullOrBlank()) {
+            val ksFile = file(keystorePath)
+            val ksAlias = System.getenv("IMOUTO_KEY_ALIAS").orEmpty()
+            val ksPassword = System.getenv("IMOUTO_KEYSTORE_PASSWORD").orEmpty()
+            val ksKeyPassword = System.getenv("IMOUTO_KEY_PASSWORD")
+                ?.takeIf { it.isNotBlank() }
+                ?: ksPassword
+            require(ksFile.isFile) {
+                "IMOUTO_KEYSTORE_FILE does not exist or is not a file: ${ksFile.path}"
+            }
+            require(ksAlias.isNotBlank()) {
+                "IMOUTO_KEY_ALIAS must be set when IMOUTO_KEYSTORE_FILE is provided"
+            }
+            require(ksPassword.isNotBlank()) {
+                "IMOUTO_KEYSTORE_PASSWORD must be set when IMOUTO_KEYSTORE_FILE is provided"
+            }
             create("release") {
-                storeFile = file(keystorePath)
-                storePassword = System.getenv("IMOUTO_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("IMOUTO_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("IMOUTO_KEY_PASSWORD") ?: ""
+                storeFile = ksFile
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
             }
         }
     }
@@ -70,6 +87,7 @@ android {
 
 dependencies {
     implementation("androidx.games:games-activity:3.0.5")
+    implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
 }

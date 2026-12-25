@@ -366,6 +366,23 @@ impl QuickDockState {
         self.auto_active || self.skip_active || self.clean_view_active
     }
 
+    /// Returns `true` when the QuickDock "快进" fast-forward skip toggle is engaged.
+    #[must_use]
+    pub const fn is_skip_requested(&self) -> bool {
+        self.skip_active
+    }
+
+    /// Sets the QuickDock "快进" fast-forward skip toggle state.
+    pub fn set_skip_active(&mut self, active: bool) {
+        self.skip_active = active;
+    }
+
+    /// Clears the QuickDock "快进" skip toggle when suppressed (e.g., choices, title,
+    /// save grid, or CE132 key-rebind screen).
+    pub fn suppress_skip(&mut self) {
+        self.skip_active = false;
+    }
+
     /// Returns `true` if `id` is the touch contact currently owned by the dock.
     #[must_use]
     pub fn owns_touch(&self, id: u64) -> bool {
@@ -485,10 +502,12 @@ struct ActiveEdgeSwipe {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EdgeSwipeTracker {
     active: Option<ActiveEdgeSwipe>,
+    /// Left-edge safe-area cutout shift in `1024x576` logical pixels (`0.0..=160.0`).
+    pub left_inset_logical: f32,
 }
 
 impl EdgeSwipeTracker {
-    /// Left-edge start zone width (`x <= 32.0`).
+    /// Left-edge start zone width (`x <= left_inset_logical + 32.0`).
     pub const EDGE_ZONE_WIDTH: f32 = EDGE_ZONE_WIDTH;
     /// Minimum horizontal drag distance (`>= 48.0`).
     pub const SWIPE_MIN_DX: f32 = SWIPE_MIN_DX;
@@ -497,10 +516,40 @@ impl EdgeSwipeTracker {
     /// Timeout after which an abandoned swipe gesture is pruned (15 s).
     pub const SWIPE_ORPHAN_TIMEOUT: Duration = SWIPE_ORPHAN_TIMEOUT;
 
-    /// Creates an idle edge-swipe tracker.
+    /// Creates an idle edge-swipe tracker with default `0.0` left safe-area inset.
     #[must_use]
     pub const fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            left_inset_logical: 0.0,
+        }
+    }
+
+    /// Updates the left-edge safe-area inset in logical pixels (`0.0..=160.0`), shifting
+    /// the left-edge trigger zone rightward past any display cutout (`x <= left_inset + EDGE_ZONE_WIDTH`).
+    pub fn set_left_inset_logical(&mut self, inset: f32) {
+        self.left_inset_logical = if inset.is_finite() {
+            inset.clamp(0.0, MAX_SAFE_INSET_X_LOGICAL)
+        } else {
+            0.0
+        };
+    }
+
+    /// Alias for [`Self::set_left_inset_logical`].
+    pub fn set_left_inset(&mut self, inset: f32) {
+        self.set_left_inset_logical(inset);
+    }
+
+    /// Returns the active left-edge logical safe-area shift.
+    #[must_use]
+    pub const fn left_inset_logical(&self) -> f32 {
+        self.left_inset_logical
+    }
+
+    /// Returns the rightmost logical X coordinate considered inside the left-edge start zone.
+    #[must_use]
+    pub fn edge_zone_end_x(&self) -> f32 {
+        self.left_inset_logical + Self::EDGE_ZONE_WIDTH
     }
 
     /// Returns `true` when a touch contact is currently being tracked.
@@ -509,7 +558,8 @@ impl EdgeSwipeTracker {
         self.active.is_some()
     }
 
-    /// Clears any in-flight swipe gesture (e.g. on focus loss or suspend).
+    /// Clears any in-flight swipe gesture (e.g. on focus loss or suspend) while keeping
+    /// the configured display cutout inset intact.
     pub fn reset(&mut self) {
         self.active = None;
     }
@@ -528,13 +578,14 @@ impl EdgeSwipeTracker {
     }
 
     /// Begins tracking a candidate gesture if the touch starts inside the left edge zone
-    /// (`x <= 32.0`) or while a sidebar is open (to allow swiping left to close it).
+    /// (`x <= left_inset_logical + EDGE_ZONE_WIDTH`) or while a sidebar is open (to allow
+    /// swiping left to close it).
     pub fn on_touch_down(&mut self, id: u64, x: f32, y: f32, sidebar_open: bool, now: Instant) {
         self.prune_orphan(now);
         if self.active.is_some() {
             return;
         }
-        let started_at_edge = x <= Self::EDGE_ZONE_WIDTH;
+        let started_at_edge = x <= self.left_inset_logical + Self::EDGE_ZONE_WIDTH;
         if started_at_edge || sidebar_open {
             self.active = Some(ActiveEdgeSwipe {
                 id,
@@ -671,6 +722,60 @@ pub const fn route_android_back(ctx: AndroidBackContext) -> AndroidBackAction {
         AndroidBackAction::ExitCleanView
     } else {
         AndroidBackAction::ForwardCancelOrConfirmExit
+    }
+}
+
+/// Fully resolved action returned by [`route_android_back_with_title`], distinguishing
+/// root-title quit confirmation from cancelling a real submenu or in-game screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AndroidBackOutcome {
+    /// Dismiss the active modal dialog.
+    CloseModal,
+    /// Close the quick-settings overlay.
+    CloseQuickSettings,
+    /// Close the dialogue backlog overlay.
+    CloseBacklog,
+    /// Leave clean-view mode and restore hidden UI layers.
+    ExitCleanView,
+    /// Show `ModalKind::ConfirmQuit` on the root title menu.
+    ConfirmQuit,
+    /// Forward a cancel input to the WOLF runtime (load grid, submenus, or in-game).
+    ForwardCancelToGame,
+}
+
+/// Determines whether the runtime is parked on the root title menu rather than a
+/// cancellable submenu (such as the 12xxx load-game grid or settings/album).
+///
+/// Matches `GameView.gd:3324`: on the title screen `Game::in_submenu()` is always
+/// `true` because the 3-row title menu is an opcode-102 choice, so callers must pass
+/// only non-choice submenu state (`in_non_choice_submenu`) rather than `in_submenu()`.
+#[must_use]
+pub const fn is_root_title_menu(
+    at_title: bool,
+    save_ui_active: bool,
+    in_non_choice_submenu: bool,
+) -> bool {
+    at_title && !save_ui_active && !in_non_choice_submenu
+}
+
+/// Routes an Android Back press with explicit root-title vs submenu distinction.
+#[must_use]
+pub const fn route_android_back_with_title(
+    ctx: AndroidBackContext,
+    on_root_title: bool,
+) -> AndroidBackOutcome {
+    match route_android_back(ctx) {
+        AndroidBackAction::CloseModal => AndroidBackOutcome::CloseModal,
+        AndroidBackAction::CloseQuickSettings => AndroidBackOutcome::CloseQuickSettings,
+        AndroidBackAction::CloseBacklog => AndroidBackOutcome::CloseBacklog,
+        AndroidBackAction::ExitCleanView => AndroidBackOutcome::ExitCleanView,
+        AndroidBackAction::ForwardCancelOrConfirmExit => {
+            if on_root_title {
+                AndroidBackOutcome::ConfirmQuit
+            } else {
+                AndroidBackOutcome::ForwardCancelToGame
+            }
+        }
     }
 }
 
@@ -1376,6 +1481,117 @@ mod tests {
             route_android_back(AndroidBackContext::default()),
             AndroidBackAction::ForwardCancelOrConfirmExit
         );
+    }
+
+    #[test]
+    fn android_back_with_title_distinguishes_root_title_from_submenus() {
+        // Root title menu (at_title=true, no load grid, no non-choice submenu) -> ConfirmQuit.
+        assert!(is_root_title_menu(true, false, false));
+        assert_eq!(
+            route_android_back_with_title(
+                AndroidBackContext::default(),
+                is_root_title_menu(true, false, false),
+            ),
+            AndroidBackOutcome::ConfirmQuit
+        );
+
+        // Title load-game grid (CE131) -> ForwardCancelToGame.
+        assert!(!is_root_title_menu(true, true, false));
+        assert_eq!(
+            route_android_back_with_title(
+                AndroidBackContext::default(),
+                is_root_title_menu(true, true, false),
+            ),
+            AndroidBackOutcome::ForwardCancelToGame
+        );
+
+        // Title non-choice submenu (e.g. settings/album) -> ForwardCancelToGame.
+        assert!(!is_root_title_menu(true, false, true));
+        assert_eq!(
+            route_android_back_with_title(
+                AndroidBackContext::default(),
+                is_root_title_menu(true, false, true),
+            ),
+            AndroidBackOutcome::ForwardCancelToGame
+        );
+
+        // In-game -> ForwardCancelToGame.
+        assert!(!is_root_title_menu(false, false, false));
+        assert_eq!(
+            route_android_back_with_title(
+                AndroidBackContext::default(),
+                is_root_title_menu(false, false, false),
+            ),
+            AndroidBackOutcome::ForwardCancelToGame
+        );
+
+        // Blocking overlays still take priority even on the root title menu.
+        assert_eq!(
+            route_android_back_with_title(
+                AndroidBackContext {
+                    quick_settings_open: true,
+                    ..AndroidBackContext::default()
+                },
+                true,
+            ),
+            AndroidBackOutcome::CloseQuickSettings
+        );
+    }
+
+    #[test]
+    fn edge_swipe_respects_left_safe_area_inset_and_preserves_it_on_reset() {
+        let mut tracker = EdgeSwipeTracker::new();
+        let t0 = Instant::now();
+        assert_eq!(tracker.left_inset_logical(), 0.0);
+        assert_eq!(tracker.edge_zone_end_x(), EDGE_ZONE_WIDTH);
+
+        // Shift left trigger zone past a 48 px landscape notch cutout (`x <= 80.0`).
+        tracker.set_left_inset(48.0);
+        assert_eq!(tracker.left_inset_logical(), 48.0);
+        assert_eq!(tracker.edge_zone_end_x(), 48.0 + EDGE_ZONE_WIDTH);
+
+        // Touch starting just right of the notch (x = 76.0 <= 80.0) opens status sidebar.
+        tracker.on_touch_down(1, 76.0, 150.0, false, t0);
+        assert!(tracker.is_tracking());
+        assert_eq!(
+            tracker.on_touch_move(1, 130.0, 152.0, false, t0 + Duration::from_millis(25)),
+            EdgeSwipeAction::OpenStatusSidebar
+        );
+        assert_eq!(
+            tracker.on_touch_up(1, 140.0, 152.0, false, t0 + Duration::from_millis(45)),
+            EdgeSwipeAction::None
+        );
+
+        // Touch outside `left_inset + EDGE_ZONE_WIDTH` (x = 81.0) is ignored.
+        tracker.on_touch_down(2, 81.0, 150.0, false, t0 + Duration::from_millis(80));
+        assert!(!tracker.is_tracking());
+
+        // Reset clears in-flight gesture without forgetting display cutout inset.
+        tracker.on_touch_down(3, 60.0, 300.0, false, t0 + Duration::from_millis(120));
+        assert!(tracker.is_tracking());
+        tracker.reset();
+        assert!(!tracker.is_tracking());
+        assert_eq!(tracker.left_inset_logical(), 48.0);
+
+        // Invalid/oversized insets clamp safely to [0.0, MAX_SAFE_INSET_X_LOGICAL].
+        tracker.set_left_inset_logical(-12.0);
+        assert_eq!(tracker.left_inset_logical(), 0.0);
+        tracker.set_left_inset_logical(f32::NAN);
+        assert_eq!(tracker.left_inset_logical(), 0.0);
+        tracker.set_left_inset_logical(999.0);
+        assert_eq!(tracker.left_inset_logical(), MAX_SAFE_INSET_X_LOGICAL);
+    }
+
+    #[test]
+    fn quick_dock_skip_request_and_suppress_api() {
+        let mut dock = QuickDockState::new();
+        assert!(!dock.is_skip_requested());
+        dock.set_skip_active(true);
+        assert!(dock.is_skip_requested());
+        assert!(dock.is_button_active(QuickDockButton::Skip));
+        dock.suppress_skip();
+        assert!(!dock.is_skip_requested());
+        assert!(!dock.is_button_active(QuickDockButton::Skip));
     }
 
     #[test]

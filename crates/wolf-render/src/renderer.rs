@@ -297,6 +297,8 @@ pub struct Renderer {
     ui_sdf_buffer: wgpu::Buffer,
     ui_sdf_capacity: u32,
     ui_sdf_ranges: Vec<SdfDrawRange>,
+    /// Per-layer slices into `ui_sdf_ranges` for layered Pass 4 compositing.
+    ui_layer_sdf_ranges: Vec<std::ops::Range<usize>>,
 
     instance_buffer: wgpu::Buffer,
     /// Capacity of `instance_buffer` in instances (not bytes).
@@ -339,8 +341,10 @@ pub struct Renderer {
     text_error: Option<String>,
     /// Native-DPI shell overlay glyph renderer (`swapchain_format`, physical size).
     ui_text: Option<TextRenderer>,
-    /// Shell UI text items queued for Pass 4.
-    ui_text_items: Vec<TextItem>,
+    /// Per-layer shell UI text items queued for Pass 4.
+    ui_text_layers: Vec<Vec<TextItem>>,
+    /// Statistics of the last Pass 4 shell UI text `prepare_layers`.
+    ui_text_stats: TextStats,
 }
 
 impl Renderer {
@@ -859,6 +863,7 @@ impl Renderer {
             ui_sdf_buffer,
             ui_sdf_capacity: sdf_capacity,
             ui_sdf_ranges: Vec::new(),
+            ui_layer_sdf_ranges: Vec::new(),
             instance_buffer,
             instance_capacity,
             instance_count: 0,
@@ -878,7 +883,8 @@ impl Renderer {
             text_stats: TextStats::default(),
             text_error: None,
             ui_text: None,
-            ui_text_items: Vec::new(),
+            ui_text_layers: Vec::new(),
+            ui_text_stats: TextStats::default(),
         })
     }
 
@@ -973,6 +979,26 @@ impl Renderer {
     /// Drop every uploaded atlas page from the GPU pool.
     pub fn clear_atlas_pages(&mut self) {
         self.atlas_pages.clear();
+    }
+
+    /// Release GPU resources (texture and bind group) for atlas slot `page`.
+    pub fn release_atlas_page(&mut self, page: usize) {
+        if let Some(slot) = self.atlas_pages.get_mut(page) {
+            *slot = None;
+        }
+    }
+
+    /// Release any GPU atlas slots at or beyond `len`.
+    pub fn truncate_atlas_pages(&mut self, len: usize) {
+        if self.atlas_pages.len() > len {
+            self.atlas_pages.truncate(len);
+        }
+    }
+
+    /// Maximum 2D texture dimension supported by the active GPU device.
+    #[must_use]
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
     }
 
     /// Number of instances queued by the last `draw` or `draw_paged_scene`.
@@ -1107,6 +1133,31 @@ impl Renderer {
     #[must_use]
     pub fn text_stats(&self) -> &TextStats {
         &self.text_stats
+    }
+
+    /// Statistics of the last Pass 4 shell UI text pass.
+    #[must_use]
+    pub fn ui_text_stats(&self) -> &TextStats {
+        &self.ui_text_stats
+    }
+
+    /// Returns `true` when either Pass 1 logical text or Pass 4 shell UI text
+    /// reported uncovered characters on the last presented frame.
+    #[must_use]
+    pub fn has_missing_glyphs(&self) -> bool {
+        !self.text_stats.missing.is_empty() || !self.ui_text_stats.missing.is_empty()
+    }
+
+    /// Deduplicated missing characters across Pass 1 logical text and Pass 4 shell UI text.
+    #[must_use]
+    pub fn combined_missing_glyphs(&self) -> Vec<char> {
+        let mut out = self.text_stats.missing.clone();
+        for &ch in &self.ui_text_stats.missing {
+            if !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+        out
     }
 
     /// Last text-pass error, if shaping or drawing text failed.
@@ -1440,11 +1491,11 @@ impl Renderer {
         self.draw_paged_scene(&[], &[]);
     }
 
-    /// Queue 2D SDF vector batches to render at the top of the `1024x576` logical pass.
+    /// Queue 2D SDF vector batches to render in the `1024x576` logical pass.
     ///
-    /// Rendered after sprites, texts and whole-screen overlays inside Pass 1, so both
-    /// in-game vector widgets (e.g. AP gauge) and offscreen tests can inspect them via
-    /// `capture_rgba`.
+    /// Rendered after sprites and texts and *before* whole-screen `overlays` inside
+    /// Pass 1, so in-game vector widgets (e.g. AP gauge) never pierce blackout,
+    /// flash, or frozen-frame transitions while remaining inspectable via `capture_rgba`.
     pub fn set_logical_sdf(&mut self, batches: &[SdfBatch]) {
         upload_sdf_batches(
             &self.device,
@@ -1462,32 +1513,90 @@ impl Renderer {
         self.logical_sdf_ranges.clear();
     }
 
-    /// Queue native-DPI shell UI overlay SDF batches and texts for Pass 4.
+    /// Queue single-layer native-DPI shell UI overlay SDF batches and texts for Pass 4.
     ///
-    /// Drawn on the swapchain at native physical window resolution `self.size`
-    /// after the blit and optional eye-care multiply filter.
+    /// Drawn on the swapchain at native physical window resolution after the blit
+    /// and optional eye-care multiply filter.
     pub fn set_ui_overlay(&mut self, sdf_batches: &[SdfBatch], ui_texts: &[TextItem]) {
+        if sdf_batches.is_empty() && ui_texts.is_empty() {
+            self.clear_ui_overlay();
+        } else {
+            self.set_ui_overlay_layers(&[(sdf_batches, ui_texts)]);
+        }
+    }
+
+    /// Queue ordered native-DPI shell UI overlay layers for Pass 4.
+    ///
+    /// Each `(sdf_batches, ui_texts)` entry renders its SDF batches followed by its
+    /// text items before the next layer starts, reusing the single `ui_text` glyph
+    /// atlas so floating Toasts, QuickDock, touch ripples, and gamepad reticles never
+    /// suffer Z-inversion against underlying panel text.
+    pub fn set_ui_overlay_layers(&mut self, layers: &[(&[SdfBatch], &[TextItem])]) {
+        self.ui_sdf_ranges.clear();
+        self.ui_layer_sdf_ranges.clear();
+        self.ui_text_layers.clear();
+
+        if layers.is_empty() {
+            if let Some(ui_text) = self.ui_text.as_mut() {
+                ui_text.clear();
+            }
+            self.ui_text_stats = TextStats::default();
+            return;
+        }
+
+        let mut flat_batches: Vec<SdfBatch> = Vec::new();
+        let mut layer_batch_counts: Vec<usize> = Vec::with_capacity(layers.len());
+        let mut any_text = false;
+        for &(sdf_batches, ui_texts) in layers {
+            let mut count = 0usize;
+            for batch in sdf_batches {
+                if !batch.primitives.is_empty() {
+                    flat_batches.push(batch.clone());
+                    count += 1;
+                }
+            }
+            layer_batch_counts.push(count);
+            if !ui_texts.is_empty() {
+                any_text = true;
+            }
+            self.ui_text_layers.push(ui_texts.to_vec());
+        }
+
         upload_sdf_batches(
             &self.device,
             &self.queue,
-            sdf_batches,
+            &flat_batches,
             &mut self.ui_sdf_buffer,
             &mut self.ui_sdf_capacity,
             &mut self.ui_sdf_ranges,
             "wolf-render ui sdf instances",
         );
-        self.ui_text_items.clear();
-        self.ui_text_items.extend_from_slice(ui_texts);
-        if ui_texts.is_empty() {
+
+        let mut cursor = 0usize;
+        for count in layer_batch_counts {
+            let end = (cursor + count).min(self.ui_sdf_ranges.len());
+            self.ui_layer_sdf_ranges.push(cursor..end);
+            cursor = end;
+        }
+
+        if !any_text {
             if let Some(ui_text) = self.ui_text.as_mut() {
                 ui_text.clear();
             }
+            self.ui_text_stats = TextStats::default();
         }
     }
 
-    /// Clear any HiDPI shell UI overlay queued via [`Renderer::set_ui_overlay`].
+    /// Clear any HiDPI shell UI overlay queued via [`Renderer::set_ui_overlay`]
+    /// or [`Renderer::set_ui_overlay_layers`].
     pub fn clear_ui_overlay(&mut self) {
-        self.set_ui_overlay(&[], &[]);
+        self.ui_sdf_ranges.clear();
+        self.ui_layer_sdf_ranges.clear();
+        self.ui_text_layers.clear();
+        self.ui_text_stats = TextStats::default();
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            ui_text.clear();
+        }
     }
 
     /// Snapshot the current logical frame for [`OverlayKind::Frozen`].
@@ -1506,6 +1615,9 @@ impl Renderer {
     /// `present`: `present` clears the logical frame before drawing, so a
     /// deferred copy would snapshot the *new* frame instead of the old one.
     pub fn freeze(&mut self) {
+        if self.is_device_lost() {
+            return;
+        }
         if self.frozen.is_none() {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("wolf-render frozen frame"),
@@ -1643,18 +1755,31 @@ impl Renderer {
     /// `Timeout`/`Occluded` beyond skipping the frame. A hard failure surfaces
     /// on the next acquire anyway, where the caller's loop will see it.
     pub fn present(&mut self) {
+        if self.is_device_lost() {
+            return;
+        }
+        if self.surface.is_some() && (self.size.width == 0 || self.size.height == 0) {
+            return;
+        }
+
         let frame = self.acquire_frame();
         if self.surface.is_some() && frame.is_none() {
             // Out of date (reconfigured, retry next frame) or occluded.
             return;
         }
 
-        if let Some(frame) = frame.as_ref() {
+        // Use the acquired swapchain texture's actual dimensions for Pass 2 & Pass 4
+        // so `Suboptimal` or mid-resize frames never emit an out-of-bounds scissor.
+        let ui_target = if let Some(frame) = frame.as_ref() {
+            let surf_w = frame.texture.width();
+            let surf_h = frame.texture.height();
+            if surf_w == 0 || surf_h == 0 {
+                return;
+            }
             let (centre, half) = if self.scale_mode.is_fit() {
-                self.fit_scaler()
-                    .ndc_quad(self.size.width, self.size.height)
+                fit_scale(surf_w, surf_h).ndc_quad(surf_w, surf_h)
             } else {
-                self.scaler.ndc_quad(self.size.width, self.size.height)
+                Scaler::new(surf_w, surf_h).ndc_quad(surf_w, surf_h)
             };
             self.queue.write_buffer(
                 &self.blit_quad_buffer,
@@ -1664,10 +1789,10 @@ impl Renderer {
                     half: half.to_array(),
                 }),
             );
-            // Touch the acquired texture so the view below is built from the
-            // same image we just wrote the uniform for.
-            let _ = &frame.texture;
-        }
+            [surf_w, surf_h]
+        } else {
+            [self.size.width.max(1), self.size.height.max(1)]
+        };
 
         // Text is shaped and uploaded *before* the pass opens: prepare() only
         // writes to the queue and to the glyph atlas, and the pass then just
@@ -1708,8 +1833,9 @@ impl Renderer {
         }
 
         // Prepare swapchain-side uniforms and HiDPI shell UI text before opening the encoder.
-        let ui_target = [self.size.width.max(1), self.size.height.max(1)];
         let active_tint = self.eyecare_mode.tint();
+        self.ui_text_stats = TextStats::default();
+        let has_ui_text = self.ui_text_layers.iter().any(|layer| !layer.is_empty());
         if frame.is_some() {
             if let Some(rgb) = active_tint {
                 self.queue.write_buffer(
@@ -1735,7 +1861,7 @@ impl Renderer {
                     }),
                 );
             }
-            if self.ui_text_items.is_empty() {
+            if !has_ui_text {
                 if let Some(ui_text) = self.ui_text.as_mut() {
                     ui_text.clear();
                 }
@@ -1752,11 +1878,15 @@ impl Renderer {
                 }
                 if let Some(ui_text) = self.ui_text.as_mut() {
                     ui_text.set_screen_size(&self.queue, ui_target);
-                    if ui_text
-                        .prepare(&self.device, &self.queue, &self.ui_text_items)
-                        .is_err()
-                    {
-                        ui_text.clear();
+                    let layer_slices: Vec<&[TextItem]> =
+                        self.ui_text_layers.iter().map(Vec::as_slice).collect();
+                    match ui_text.prepare_layers(&self.device, &self.queue, &layer_slices) {
+                        Ok(stats) => {
+                            self.ui_text_stats = stats;
+                        }
+                        Err(_) => {
+                            ui_text.clear();
+                        }
                     }
                 }
             }
@@ -1825,6 +1955,18 @@ impl Renderer {
                 }
             }
 
+            // Logical-canvas SDF vector primitives (e.g. AP gauge) render before
+            // whole-screen overlays so blackouts, flashes, and frozen transitions
+            // cleanly cover HUD widgets instead of being pierced.
+            encode_sdf_pass(
+                &mut pass,
+                &self.sdf_logical_pipeline,
+                &self.sprite_screen_bind,
+                &self.logical_sdf_buffer,
+                &self.logical_sdf_ranges,
+                [LOGICAL_W, LOGICAL_H],
+            );
+
             // Whole-screen overlays always use Normal blending so a flash or
             // frozen transition never inherits a preceding Add/Sub/Mul batch.
             for (index, overlay) in self.overlays.iter().enumerate() {
@@ -1841,16 +1983,6 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
                 pass.draw(0..4, index as u32..index as u32 + 1);
             }
-
-            // Optional logical-canvas SDF vector primitives (e.g. AP gauge / offscreen tests).
-            encode_sdf_pass(
-                &mut pass,
-                &self.sdf_logical_pipeline,
-                &self.sprite_screen_bind,
-                &self.logical_sdf_buffer,
-                &self.logical_sdf_ranges,
-                [LOGICAL_W, LOGICAL_H],
-            );
         }
 
         // Passes 2-4 on the swapchain: Blit -> optional EyeCare Multiply -> HiDPI Shell UI.
@@ -1890,17 +2022,20 @@ impl Renderer {
                     pass.draw(0..4, 0..1);
                 }
 
-                // Pass 4: Native physical-resolution HiDPI shell UI overlay (SDF + text).
-                encode_sdf_pass(
-                    &mut pass,
-                    &self.sdf_ui_pipeline,
-                    &self.ui_screen_bind,
-                    &self.ui_sdf_buffer,
-                    &self.ui_sdf_ranges,
-                    ui_target,
-                );
-                if let Some(ui_text) = self.ui_text.as_ref() {
-                    let _ = ui_text.render(&mut pass);
+                // Pass 4: Native physical-resolution HiDPI shell UI overlay, layered so
+                // each layer's SDF draws behind its own text and above prior layers.
+                for (layer_idx, sdf_range) in self.ui_layer_sdf_ranges.iter().enumerate() {
+                    encode_sdf_pass(
+                        &mut pass,
+                        &self.sdf_ui_pipeline,
+                        &self.ui_screen_bind,
+                        &self.ui_sdf_buffer,
+                        &self.ui_sdf_ranges[sdf_range.clone()],
+                        ui_target,
+                    );
+                    if let Some(ui_text) = self.ui_text.as_ref() {
+                        let _ = ui_text.render_layer(layer_idx, &mut pass);
+                    }
                 }
             }
             self.queue.submit(Some(encoder.finish()));
@@ -2193,9 +2328,21 @@ fn request_adapter(
     }
 }
 
+/// Derive device limits compatible with OpenGL / Android GLES 3.0 downlevel
+/// adapters while preserving whatever higher texture resolutions the adapter offers.
+fn required_device_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits)
+}
+
 fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+    let required_limits = required_device_limits(adapter.limits());
     block_on_bounded(
-        adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("wolf-render device"),
+            required_features: wgpu::Features::empty(),
+            required_limits,
+            ..Default::default()
+        }),
         init_timeout(),
         "device",
     )?
@@ -2247,6 +2394,11 @@ fn register_device_lost_callback(device: &wgpu::Device) -> Arc<AtomicBool> {
             lost.store(true, Ordering::Release);
         }
     });
+    let uncaptured = Arc::clone(&flag);
+    device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+        eprintln!("[wolf-render] uncaptured GPU error (marking device lost): {err}");
+        uncaptured.store(true, Ordering::Release);
+    }));
     flag
 }
 
@@ -3061,5 +3213,63 @@ mod tests {
         assert_eq!(layers[0][1].text, "mid-b");
         assert_eq!(layers[1].len(), 1);
         assert_eq!(layers[1][0].text, "same-z-as-sprite");
+    }
+
+    #[test]
+    fn required_device_limits_accepts_gles3_downlevel_adapter() {
+        let gles3 = wgpu::Limits::downlevel_webgl2_defaults();
+        let limits = required_device_limits(gles3.clone());
+        assert_eq!(limits.max_storage_buffers_per_shader_stage, 0);
+        assert_eq!(limits.max_compute_workgroups_per_dimension, 0);
+        assert!(limits.max_texture_dimension_2d >= 2048);
+        assert_eq!(
+            limits.max_texture_dimension_2d,
+            gles3.max_texture_dimension_2d
+        );
+    }
+
+    #[test]
+    fn release_and_truncate_atlas_pages_drop_gpu_slots() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        let px = vec![255u8; 16 * 16 * 4];
+        renderer.set_atlas_page(0, &px, 16, 16).unwrap();
+        renderer.set_atlas_page(1, &px, 16, 16).unwrap();
+        renderer.set_atlas_page(2, &px, 16, 16).unwrap();
+        assert_eq!(renderer.atlas_page_count(), 3);
+
+        renderer.release_atlas_page(1);
+        assert_eq!(renderer.atlas_page_count(), 2);
+        assert_eq!(renderer.atlas_page_size(1), None);
+        assert_eq!(renderer.atlas_page_size(2), Some([16, 16]));
+
+        renderer.truncate_atlas_pages(1);
+        assert_eq!(renderer.atlas_page_count(), 1);
+        assert_eq!(renderer.atlas_page_size(0), Some([16, 16]));
+        assert_eq!(renderer.atlas_page_size(2), None);
+    }
+
+    #[test]
+    fn logical_sdf_renders_behind_screen_overlays() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.draw(&[]);
+        renderer.set_logical_sdf(&[SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            [100.0, 100.0, 80.0, 40.0],
+            0.0,
+            [1.0, 1.0, 1.0, 1.0],
+            0.0,
+            [0.0; 4],
+        )])]);
+        renderer.set_overlays(&[ScreenOverlay::colour([0, 0, 0], 1.0)]);
+        renderer.present();
+        let pixels = renderer.capture_rgba().expect("readback");
+        assert_eq!(
+            frame_pixel(&pixels, 140, 120),
+            [0, 0, 0, 255],
+            "opaque blackout overlay must cover logical SDF HUD widgets"
+        );
     }
 }

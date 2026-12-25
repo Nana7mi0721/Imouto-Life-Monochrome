@@ -423,7 +423,11 @@ impl DecoderState {
 
             let decoded = match self.decoder.decode(&packet) {
                 Ok(buf) => buf,
-                Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::ResetRequired) => {
+                Err(SymphoniaError::DecodeError(_)) => {
+                    continue;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
                     continue;
                 }
                 Err(e) => return Err(AudioError::Unsupported(format!("decode: {e}"))),
@@ -459,7 +463,9 @@ impl DecoderState {
 
             // Discard frames skipped after a seek or source reopen.
             if self.skip_frames > 0 {
-                let to_skip = (self.skip_frames as usize).min(remaining_frames);
+                let to_skip = usize::try_from(self.skip_frames)
+                    .unwrap_or(usize::MAX)
+                    .min(remaining_frames);
                 offset_frames += to_skip;
                 remaining_frames -= to_skip;
                 self.skip_frames -= to_skip as u64;
@@ -903,6 +909,11 @@ impl StreamVoiceSource {
 
     pub fn generation(&self) -> u64 {
         self.stream.generation()
+    }
+
+    /// Non-blocking signal to stop the underlying background decoder thread early.
+    pub(crate) fn cancel(&self) {
+        self.stream.cancel();
     }
 
     /// Ensure `curr` and `next` are populated before sampling when recovering from underrun.

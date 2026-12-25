@@ -101,21 +101,45 @@ pub fn load_embedded_taskbar_icon() -> Option<Icon> {
     decode_embedded_png_icon(taskbar_icon_png_bytes())
 }
 
-/// Loads an embedded window icon suited for `WindowAttributes::with_window_icon`.
-///
-/// Uses at least the 32×32 asset at `1.0x`–`1.5x` scales so both titlebar and
-/// Alt-Tab/taskbar surfaces stay sharp when a single icon handle is supplied,
-/// stepping up to 40×40 and 48×48 at higher DPI scales.
+/// Returns the embedded PNG bytes suited for single-icon window platforms
+/// (`32×32` at `1.0x`–`1.5x`, `40×40` at `2.25x`, `48×48` at `2.75x+`).
 #[must_use]
-pub fn load_embedded_window_icon(scale_factor: f64) -> Option<Icon> {
-    let bytes = if scale_factor >= 2.75 {
+pub fn window_icon_png_bytes(scale_factor: f64) -> &'static [u8] {
+    if scale_factor >= 2.75 {
         ICON_TITLEBAR_48_PNG
     } else if scale_factor >= 2.25 {
         ICON_TITLEBAR_40_PNG
     } else {
         ICON_TITLEBAR_32_PNG
-    };
-    decode_embedded_png_icon(bytes)
+    }
+}
+
+/// Loads an embedded window icon suited for `WindowAttributes::with_window_icon`.
+///
+/// Uses at least the 32×32 asset at `1.0x`–`1.5x` scales so both titlebar and
+/// Alt-Tab/taskbar surfaces stay sharp when a single icon handle is supplied
+/// (Linux/X11/macOS), stepping up to 40×40 and 48×48 at higher DPI scales.
+#[must_use]
+pub fn load_embedded_window_icon(scale_factor: f64) -> Option<Icon> {
+    decode_embedded_png_icon(window_icon_png_bytes(scale_factor))
+}
+
+/// Loads the appropriate primary window icon for the current target platform.
+///
+/// On Windows, pairs with [`load_embedded_taskbar_icon`] (`with_taskbar_icon`) and
+/// returns the DPI-matched titlebar icon (`16..=48` px). On non-Windows single-icon
+/// platforms, returns [`load_embedded_window_icon`] (`>= 32` px) so 100% DPI never
+/// degrades Alt-Tab or dock icons to `16×16`.
+#[must_use]
+pub fn load_embedded_platform_window_icon(scale_factor: f64) -> Option<Icon> {
+    #[cfg(target_os = "windows")]
+    {
+        load_embedded_titlebar_icon(scale_factor)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        load_embedded_window_icon(scale_factor)
+    }
 }
 
 /// Clamps a persisted [`WindowRect`] against currently connected [`MonitorBounds`].
@@ -267,10 +291,28 @@ mod tests {
     fn embedded_window_and_taskbar_icons_decode_cleanly() {
         assert_eq!(decode_dimensions(taskbar_icon_png_bytes()), (48, 48));
         assert!(load_embedded_taskbar_icon().is_some());
-        for scale in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+        for (scale, expected_px) in [
+            (1.0, 32),
+            (1.25, 32),
+            (1.5, 32),
+            (2.0, 32),
+            (2.25, 40),
+            (2.5, 40),
+            (2.75, 48),
+            (3.0, 48),
+        ] {
+            assert_eq!(
+                decode_dimensions(window_icon_png_bytes(scale)),
+                (expected_px, expected_px),
+                "window icon must stay >= 32px for scale {scale}"
+            );
             assert!(
                 load_embedded_window_icon(scale).is_some(),
                 "load_embedded_window_icon failed for scale {scale}"
+            );
+            assert!(
+                load_embedded_platform_window_icon(scale).is_some(),
+                "load_embedded_platform_window_icon failed for scale {scale}"
             );
         }
     }

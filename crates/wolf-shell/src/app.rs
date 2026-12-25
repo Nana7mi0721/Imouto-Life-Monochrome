@@ -23,7 +23,7 @@ use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
     TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
-use crate::quick_dock::{DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
+use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
@@ -31,7 +31,7 @@ use crate::ui_state::{
     SAVE_IMPORT_RECT,
 };
 use crate::window_polish::{
-    clamp_window_rect_to_monitors, load_embedded_titlebar_icon, MonitorBounds,
+    clamp_window_rect_to_monitors, load_embedded_platform_window_icon, MonitorBounds,
 };
 
 /// Base window title matching the retail game.
@@ -48,6 +48,12 @@ const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(280);
 
 /// Maximum logic ticks processed in a single wake after an OS hiccup.
 const MAX_CATCHUP_TICKS: u32 = 4;
+
+/// Maximum consecutive `Renderer::new` rebuild failures after `DeviceLost` before exiting cleanly.
+const MAX_DEVICE_LOST_REBUILD_FAILURES: u32 = 5;
+
+/// Backoff delay between `DeviceLost` renderer rebuild attempts.
+const DEVICE_LOST_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Computes the largest integer multiple of `1024x576` fitting within 94% width and
 /// 90% height of the primary monitor (leaving room for title bar and taskbar).
@@ -148,6 +154,8 @@ pub fn run_android_with_staging(
         next_poll: Instant::now(),
         staging_font_loaded: false,
         startup_error: None,
+        window_focused: false,
+        surface_attached: false,
     }));
     event_loop
         .run_app(&mut host)
@@ -168,6 +176,8 @@ struct AndroidStagingState {
     next_poll: Instant,
     staging_font_loaded: bool,
     startup_error: Option<String>,
+    window_focused: bool,
+    surface_attached: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -192,13 +202,13 @@ impl ApplicationHandler for AndroidHost {
                     }
                 };
                 if let Some(r) = state.renderer.as_mut() {
-                    if let Err(err) = r.attach_surface(Arc::clone(&win)) {
-                        eprintln!("[wolf-shell] staging surface reattach failed: {err}");
-                        event_loop.exit();
-                        return;
+                    if r.is_device_lost() || r.attach_surface(Arc::clone(&win)).is_err() {
+                        state.renderer = None;
+                    } else {
+                        r.resize(win.inner_size());
                     }
-                    r.resize(win.inner_size());
-                } else {
+                }
+                if state.renderer.is_none() {
                     let mut r = match Renderer::new(Arc::clone(&win)) {
                         Ok(r) => r,
                         Err(err) => {
@@ -207,17 +217,21 @@ impl ApplicationHandler for AndroidHost {
                             return;
                         }
                     };
-                    if !state.staging_font_loaded {
-                        if let Some(src) = crate::font_loader::discover_android_cjk_fallback()
-                            .and_then(|path| crate::font_loader::load_font_source(&path).ok())
-                        {
-                            let _ = r.set_font_source(src);
-                        }
-                        state.staging_font_loaded = true;
+                    if let Some(src) = crate::font_loader::discover_android_cjk_fallback()
+                        .and_then(|path| crate::font_loader::load_font_source(&path).ok())
+                    {
+                        let _ = r.set_font_source(src);
                     }
+                    state.staging_font_loaded = true;
                     state.renderer = Some(r);
                 }
+                let activity_paused = crate::android_entry::host_bridge()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_activity_paused();
                 state.window = Some(win);
+                state.surface_attached = true;
+                state.window_focused = !activity_paused;
                 state.next_poll = Instant::now();
             }
         }
@@ -231,6 +245,8 @@ impl ApplicationHandler for AndroidHost {
                     r.detach_surface();
                 }
                 state.window = None;
+                state.surface_attached = false;
+                state.window_focused = false;
             }
         }
     }
@@ -240,14 +256,19 @@ impl ApplicationHandler for AndroidHost {
             Self::Running(app) => app.window_event(event_loop, id, event),
             Self::Staging(state) => match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::Focused(focused) => {
+                    state.window_focused = focused;
+                }
                 WindowEvent::Resized(size) => {
                     if let Some(r) = state.renderer.as_mut() {
                         r.resize(size);
                     }
                 }
-                WindowEvent::RedrawRequested => {
+                WindowEvent::RedrawRequested if state.surface_attached => {
                     if let Some(r) = state.renderer.as_mut() {
-                        r.present();
+                        if !r.is_device_lost() {
+                            r.present();
+                        }
                     }
                 }
                 _ => {}
@@ -278,23 +299,43 @@ impl ApplicationHandler for AndroidHost {
                         audio_pack_source,
                     ) {
                         Ok(mut session) => {
+                            let activity_paused = crate::android_entry::host_bridge()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_activity_paused();
+                            let in_foreground =
+                                state.surface_attached && state.window_focused && !activity_paused;
+
                             let existing_window = state.window.take();
                             let mut existing_renderer = state.renderer.take();
                             if let Some(r) = existing_renderer.as_mut() {
                                 session.install_renderer_font(r);
-                                let viewport = DesktopApp::viewport_for_renderer(r);
-                                let _ = session.step_and_render(r, false, viewport, None);
+                                if in_foreground && !r.is_device_lost() {
+                                    let viewport = DesktopApp::viewport_for_renderer(r);
+                                    let _ = session.step_and_render(r, false, viewport, None);
+                                }
                             }
-                            let app = DesktopApp::new_with_android_surface(
+                            if !in_foreground {
+                                session.audio_bridge.pause();
+                            }
+                            let mut app = DesktopApp::new_with_android_surface(
                                 session,
                                 state.android_app.clone(),
                                 existing_window,
                                 existing_renderer,
+                                state.surface_attached,
+                                state.window_focused && !activity_paused,
                             );
+                            app.sync_safe_area_to_touch_controllers();
+                            app.sync_audio_lifecycle();
                             *self = Self::Running(Box::new(app));
-                            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                                Instant::now() + LOGIC_FRAME_TIME,
-                            ));
+                            if in_foreground {
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                    Instant::now() + LOGIC_FRAME_TIME,
+                                ));
+                            } else {
+                                event_loop.set_control_flow(ControlFlow::Wait);
+                            }
                             return;
                         }
                         Err(err) => {
@@ -308,11 +349,17 @@ impl ApplicationHandler for AndroidHost {
                 }
 
                 if now >= state.next_poll {
-                    if let Some(r) = state.renderer.as_mut() {
-                        let viewport = DesktopApp::viewport_for_renderer(r);
-                        let ui = crate::quick_dock::build_staging_overlay_sdf(&progress, viewport);
-                        r.set_ui_overlay(&ui.sdf_batches, &ui.text_items);
-                        r.present();
+                    if state.surface_attached {
+                        if let Some(r) = state.renderer.as_mut() {
+                            if !r.is_device_lost() {
+                                let viewport = DesktopApp::viewport_for_renderer(r);
+                                let ui = crate::quick_dock::build_staging_overlay_sdf(
+                                    &progress, viewport,
+                                );
+                                ui.submit_to_renderer(r);
+                                r.present();
+                            }
+                        }
                     }
                     state.next_poll = now + IDLE_THROTTLE_WAIT;
                 }
@@ -334,6 +381,12 @@ struct DesktopApp {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     next_frame: Instant,
+    next_wake: Instant,
+    frames_since_render: u64,
+    window_focused: bool,
+    surface_attached: bool,
+    device_lost_rebuild_failures: u32,
+    device_lost_next_retry: Option<Instant>,
     last_cursor: [i32; 2],
     had_input_since_step: bool,
     last_idle_throttled: bool,
@@ -361,6 +414,12 @@ impl DesktopApp {
             window: None,
             renderer: None,
             next_frame: now,
+            next_wake: now,
+            frames_since_render: 0,
+            window_focused: false,
+            surface_attached: false,
+            device_lost_rebuild_failures: 0,
+            device_lost_next_retry: None,
             last_cursor: [-1, -1],
             had_input_since_step: false,
             last_idle_throttled: false,
@@ -391,12 +450,151 @@ impl DesktopApp {
         android_app: android_activity::AndroidApp,
         window: Option<Arc<Window>>,
         renderer: Option<Renderer>,
+        surface_attached: bool,
+        window_focused: bool,
     ) -> Self {
         let mut app = Self::new(session).with_android_app(android_app);
         app.window = window;
         app.renderer = renderer;
+        app.surface_attached = surface_attached;
+        app.window_focused = window_focused;
         app.next_frame = Instant::now() + LOGIC_FRAME_TIME;
+        app.next_wake = app.next_frame;
         app
+    }
+
+    fn owner_hwnd(&self) -> Option<isize> {
+        #[cfg(target_os = "windows")]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let window = self.window.as_ref()?;
+            let handle = window.window_handle().ok()?;
+            match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Unified audio lifecycle state machine combining window focus, surface attachment,
+    /// and (on Android) Activity lifecycle, audio focus, and becoming-noisy state.
+    fn sync_audio_lifecycle(&mut self) {
+        #[cfg(target_os = "android")]
+        let (host_pause, host_ducked) = {
+            let bridge = crate::android_entry::host_bridge()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (bridge.should_pause_audio(), bridge.is_audio_focus_ducked())
+        };
+        #[cfg(not(target_os = "android"))]
+        let (host_pause, host_ducked) = (false, false);
+
+        let should_pause = !self.window_focused || !self.surface_attached || host_pause;
+        if should_pause {
+            self.session.audio_bridge.pause();
+        } else {
+            self.session.audio_bridge.resume();
+        }
+        self.session
+            .audio_bridge
+            .set_ducked(!should_pause && host_ducked);
+    }
+
+    /// On Android, clears a becoming-noisy pause when the user taps or interacts in the
+    /// foreground, then re-evaluates unified audio lifecycle to resume if focus permits.
+    fn maybe_resume_audio_after_noisy_input(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if !self.window_focused || !self.surface_attached {
+                return;
+            }
+            let resumed = {
+                let mut bridge = crate::android_entry::host_bridge()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                bridge.is_audio_noisy_paused() && bridge.request_resume_after_noisy()
+            };
+            if resumed {
+                self.sync_audio_lifecycle();
+            }
+        }
+    }
+
+    /// Synchronizes display-cutout safe-area insets to both left-edge swipe recognition
+    /// and the right-edge quick dock using the current renderer viewport transform.
+    fn sync_safe_area_to_touch_controllers(&mut self) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let viewport = Self::viewport_for_renderer(renderer);
+        let logical_insets =
+            quick_dock::safe_area_insets_logical(self.session.safe_area_insets(), viewport);
+        self.edge_swipe.set_left_inset_logical(logical_insets[0]);
+        self.session
+            .quick_dock
+            .set_right_inset_logical(logical_insets[2]);
+    }
+
+    /// Rebuilds [`Renderer`] in place after a GPU `DeviceLost` event, with bounded retry
+    /// protection to avoid spinning forever if the adapter stays unavailable.
+    ///
+    /// Returns `true` when `self.renderer` is healthy and ready to render.
+    fn try_recover_device_lost(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+        let lost = self.renderer.as_ref().is_some_and(Renderer::is_device_lost)
+            || self.session.render_bridge.needs_renderer_rebuild()
+            || (self.renderer.is_none() && self.surface_attached);
+        if !lost {
+            self.device_lost_rebuild_failures = 0;
+            self.device_lost_next_retry = None;
+            return self.renderer.is_some();
+        }
+        if self.device_lost_next_retry.is_some_and(|retry| now < retry) {
+            return false;
+        }
+        let Some(window) = self.window.as_ref().map(Arc::clone) else {
+            return false;
+        };
+
+        // Drop the dead swapchain/device before creating a new surface on the same window.
+        self.renderer = None;
+        match Renderer::new(window) {
+            Ok(mut new_renderer) => {
+                self.session.install_renderer_font(&mut new_renderer);
+                self.session.render_bridge.on_renderer_rebuilt();
+                self.renderer = Some(new_renderer);
+                self.sync_safe_area_to_touch_controllers();
+                self.device_lost_rebuild_failures = 0;
+                self.device_lost_next_retry = None;
+                self.session.flight.record("renderer device_lost_rebuilt");
+                eprintln!("[wolf-shell] renderer rebuilt after DeviceLost");
+                true
+            }
+            Err(err) => {
+                self.device_lost_rebuild_failures =
+                    self.device_lost_rebuild_failures.saturating_add(1);
+                self.session.flight.record(&format!(
+                    "renderer device_lost_rebuild_failed attempt={}",
+                    self.device_lost_rebuild_failures
+                ));
+                eprintln!(
+                    "[wolf-shell] renderer rebuild after DeviceLost failed (attempt {}): {err}",
+                    self.device_lost_rebuild_failures
+                );
+                if self.device_lost_rebuild_failures >= MAX_DEVICE_LOST_REBUILD_FAILURES {
+                    self.record_current_window_rect();
+                    let _ = self.session.write_bench_json_if_requested();
+                    self.session.shutdown_clean();
+                    event_loop.exit();
+                } else {
+                    self.device_lost_next_retry = Some(now + DEVICE_LOST_RETRY_BACKOFF);
+                }
+                false
+            }
+        }
     }
 
     fn is_confirm_key(&self, code: KeyCode) -> bool {
@@ -646,15 +844,14 @@ impl DesktopApp {
         if !self.session.config.fullscreen {
             self.record_current_window_rect();
         }
-        self.session.config.fullscreen = !self.session.config.fullscreen;
+        let next_fullscreen = self.session.toggle_fullscreen_config();
         if let Some(window) = self.window.as_ref() {
-            window.set_fullscreen(if self.session.config.fullscreen {
+            window.set_fullscreen(if next_fullscreen {
                 Some(Fullscreen::Borderless(None))
             } else {
                 None
             });
         }
-        self.session.save_config_best_effort();
     }
 
     fn update_pointer_hover(&mut self, lx: f32, ly: f32) -> bool {
@@ -691,11 +888,13 @@ impl DesktopApp {
         }
         if self.session.save_transfer_buttons_visible() {
             if SAVE_EXPORT_RECT.contains(lx, ly) {
-                self.session.trigger_save_export();
+                let hwnd = self.owner_hwnd();
+                self.session.trigger_save_export(hwnd);
                 return true;
             }
             if SAVE_IMPORT_RECT.contains(lx, ly) {
-                self.session.trigger_save_import();
+                let hwnd = self.owner_hwnd();
+                self.session.trigger_save_import(hwnd);
                 return true;
             }
         }
@@ -909,7 +1108,7 @@ impl ApplicationHandler for DesktopApp {
         let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
 
         let mut attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
-        if let Some(icon) = load_embedded_titlebar_icon(scale_factor) {
+        if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
             attributes = attributes.with_window_icon(Some(icon));
         }
         #[cfg(target_os = "windows")]
@@ -966,15 +1165,29 @@ impl ApplicationHandler for DesktopApp {
             }
         };
 
-        if let Some(renderer) = self.renderer.as_mut() {
-            if let Err(err) = renderer.attach_surface(Arc::clone(&window)) {
-                eprintln!("[wolf-shell] renderer surface reattach failed: {err}");
-                event_loop.exit();
-                return;
+        let reattached = if let Some(renderer) = self.renderer.as_mut() {
+            if renderer.is_device_lost() {
+                self.renderer = None;
+                false
+            } else if let Err(err) = renderer.attach_surface(Arc::clone(&window)) {
+                eprintln!("[wolf-shell] renderer surface reattach failed, rebuilding: {err}");
+                self.renderer = None;
+                false
+            } else {
+                renderer.resize(window.inner_size());
+                true
             }
-            renderer.resize(window.inner_size());
-            self.session.on_focus_gained();
         } else {
+            false
+        };
+
+        self.window = Some(Arc::clone(&window));
+        self.surface_attached = true;
+        self.window_focused = true;
+        self.session.on_focus_gained_deferred_audio();
+        self.sync_audio_lifecycle();
+
+        if !reattached {
             let mut renderer = match Renderer::new(Arc::clone(&window)) {
                 Ok(r) => r,
                 Err(err) => {
@@ -984,19 +1197,54 @@ impl ApplicationHandler for DesktopApp {
                 }
             };
             self.session.install_renderer_font(&mut renderer);
+            self.session.render_bridge.on_renderer_rebuilt();
+            if self.session.opts.frames == Some(0) {
+                self.renderer = Some(renderer);
+                self.record_current_window_rect();
+                let _ = self.session.write_bench_json_if_requested();
+                self.session.shutdown_clean();
+                event_loop.exit();
+                return;
+            }
             let viewport = Self::viewport_for_renderer(&renderer);
-            let _ = self
+            let summary = self
                 .session
                 .step_and_render(&mut renderer, false, viewport, None);
+            self.frames_since_render = 0;
             self.renderer = Some(renderer);
+            if summary.quit_requested
+                || self
+                    .session
+                    .opts
+                    .frames
+                    .is_some_and(|limit| self.session.frame_index >= limit)
+            {
+                self.record_current_window_rect();
+                let _ = self.session.write_bench_json_if_requested();
+                self.session.shutdown_clean();
+                event_loop.exit();
+                return;
+            }
         }
 
-        self.window = Some(window);
+        self.sync_safe_area_to_touch_controllers();
         self.refresh_window_title();
-        self.next_frame = Instant::now() + LOGIC_FRAME_TIME;
+        let next = Instant::now() + LOGIC_FRAME_TIME;
+        self.next_frame = next;
+        self.next_wake = next;
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.session.is_shutdown() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.detach_surface();
+            }
+            self.window = None;
+            self.surface_attached = false;
+            self.window_focused = false;
+            self.sync_audio_lifecycle();
+            return;
+        }
         self.record_current_window_rect();
         self.held_confirm_keys.clear();
         self.left_mouse_held = false;
@@ -1007,10 +1255,16 @@ impl ApplicationHandler for DesktopApp {
         self.session.set_return_title_hovered(false);
         self.session.set_save_transfer_hover(false, false);
         self.session.on_focus_lost(true);
+        self.session.persist_dirty_settings();
+        self.session.game.trim_memory_caches();
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.trim_text_atlas();
             renderer.detach_surface();
         }
         self.window = None;
+        self.surface_attached = false;
+        self.window_focused = false;
+        self.sync_audio_lifecycle();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1023,7 +1277,7 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(window) = self.window.as_ref() {
-                    if let Some(icon) = load_embedded_titlebar_icon(scale_factor) {
+                    if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
                         window.set_window_icon(Some(icon));
                     }
                 }
@@ -1032,12 +1286,14 @@ impl ApplicationHandler for DesktopApp {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size);
                 }
+                self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
             }
             WindowEvent::Moved(_) => {
                 self.record_current_window_rect();
             }
             WindowEvent::Focused(false) => {
+                self.window_focused = false;
                 self.held_confirm_keys.clear();
                 self.left_mouse_held = false;
                 self.clear_gamepad_state();
@@ -1047,12 +1303,21 @@ impl ApplicationHandler for DesktopApp {
                 self.session.set_return_title_hovered(false);
                 self.session.set_save_transfer_hover(false, false);
                 self.session.on_focus_lost(false);
+                self.sync_audio_lifecycle();
             }
             WindowEvent::Focused(true) => {
-                self.session.on_focus_gained();
+                self.window_focused = true;
+                self.session.on_focus_gained_deferred_audio();
+                self.sync_audio_lifecycle();
+                let now = Instant::now();
+                self.next_frame = now;
+                self.next_wake = now;
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.had_input_since_step = true;
+                if event.state == ElementState::Pressed {
+                    self.maybe_resume_audio_after_noisy_input();
+                }
                 if matches!(event.logical_key, Key::Named(NamedKey::GoBack)) {
                     if event.state == ElementState::Pressed && !event.repeat {
                         let _ = self.session.handle_android_back();
@@ -1082,6 +1347,11 @@ impl ApplicationHandler for DesktopApp {
                     return;
                 };
                 let logical = renderer.window_to_game(position.x, position.y);
+                let in_game_area = logical[0] >= 0
+                    && logical[0] < LOGICAL_W as i32
+                    && logical[1] >= 0
+                    && logical[1] < LOGICAL_H as i32;
+                let moved = logical != self.last_cursor;
                 let delta_px = if self.last_cursor[0] >= 0 && self.last_cursor[1] >= 0 {
                     let dx = (logical[0] - self.last_cursor[0]) as f32;
                     let dy = (logical[1] - self.last_cursor[1]) as f32;
@@ -1091,6 +1361,9 @@ impl ApplicationHandler for DesktopApp {
                 };
                 self.last_cursor = logical;
                 let (lx, ly) = (logical[0] as f32, logical[1] as f32);
+                if moved && in_game_area {
+                    self.had_input_since_step = true;
+                }
                 if self
                     .gamepad_router
                     .cursor_mut()
@@ -1118,6 +1391,7 @@ impl ApplicationHandler for DesktopApp {
                 self.had_input_since_step = true;
                 match state {
                     ElementState::Pressed => {
+                        self.maybe_resume_audio_after_noisy_input();
                         if button == MouseButton::Left {
                             self.left_mouse_held = true;
                         }
@@ -1185,6 +1459,7 @@ impl ApplicationHandler for DesktopApp {
                 let sidebar_open = allow_edge_swipe && self.session.game.any_side_panel_open();
                 match touch.phase {
                     TouchPhase::Started => {
+                        self.maybe_resume_audio_after_noisy_input();
                         let dock_outcome = self
                             .session
                             .quick_dock
@@ -1193,6 +1468,7 @@ impl ApplicationHandler for DesktopApp {
                             self.session.handle_quick_dock_button(btn);
                         }
                         if dock_outcome.is_consumed() {
+                            self.session.input.stop_hold_skip();
                             return;
                         }
                         if allow_edge_swipe {
@@ -1215,6 +1491,7 @@ impl ApplicationHandler for DesktopApp {
                     TouchPhase::Moved => {
                         self.session.quick_dock.on_touch_move(touch.id, now);
                         if self.session.quick_dock.owns_touch(touch.id) {
+                            self.session.input.stop_hold_skip();
                             return;
                         }
                         if allow_edge_swipe {
@@ -1240,6 +1517,13 @@ impl ApplicationHandler for DesktopApp {
                             .quick_dock
                             .on_touch_up(touch.id, pos[0], pos[1], now);
                         if dock_outcome.is_consumed() {
+                            self.session.input.stop_hold_skip();
+                            if !self.session.overlay.any_blocking_overlay()
+                                && !self.session.has_pending_saf_action()
+                            {
+                                self.session
+                                    .update_release_guard(self.any_confirm_or_left_held());
+                            }
                             return;
                         }
                         if allow_edge_swipe {
@@ -1252,6 +1536,12 @@ impl ApplicationHandler for DesktopApp {
                             );
                             if swipe != EdgeSwipeAction::None {
                                 self.handle_edge_swipe(touch.id, swipe);
+                                if !self.session.overlay.any_blocking_overlay()
+                                    && !self.session.has_pending_saf_action()
+                                {
+                                    self.session
+                                        .update_release_guard(self.any_confirm_or_left_held());
+                                }
                                 return;
                             }
                         } else {
@@ -1268,16 +1558,12 @@ impl ApplicationHandler for DesktopApp {
                                     tap[0] as f32,
                                     tap[1] as f32,
                                 );
-                                self.session
-                                    .update_release_guard(self.any_confirm_or_left_held());
                             }
                             TouchGesture::TwoFingerCancel
                                 if self.session.overlay.any_blocking_overlay() =>
                             {
                                 self.session.input.clear_on_focus_loss();
                                 let _ = self.handle_overlay_right_click(event_loop);
-                                self.session
-                                    .update_release_guard(self.any_confirm_or_left_held());
                             }
                             TouchGesture::SingleTap(tap) => {
                                 let (tx, ty) = (tap[0] as f32, tap[1] as f32);
@@ -1288,16 +1574,24 @@ impl ApplicationHandler for DesktopApp {
                                 } else if self.session.save_transfer_buttons_visible()
                                     && SAVE_EXPORT_RECT.contains(tx, ty)
                                 {
-                                    self.session.trigger_save_export();
+                                    let hwnd = self.owner_hwnd();
+                                    self.session.trigger_save_export(hwnd);
                                 } else if self.session.save_transfer_buttons_visible()
                                     && SAVE_IMPORT_RECT.contains(tx, ty)
                                 {
-                                    self.session.trigger_save_import();
+                                    let hwnd = self.owner_hwnd();
+                                    self.session.trigger_save_import(hwnd);
                                 } else {
                                     let _ = self.session.try_intercept_save_click(tap);
                                 }
                             }
                             _ => {}
+                        }
+                        if !self.session.overlay.any_blocking_overlay()
+                            && !self.session.has_pending_saf_action()
+                        {
+                            self.session
+                                .update_release_guard(self.any_confirm_or_left_held());
                         }
                     }
                     TouchPhase::Cancelled => {
@@ -1307,12 +1601,20 @@ impl ApplicationHandler for DesktopApp {
                             .on_touch_up(touch.id, pos[0], pos[1], now);
                         self.edge_swipe.reset();
                         self.session.input.on_touch_cancel(touch.id);
+                        if !self.session.overlay.any_blocking_overlay()
+                            && !self.session.has_pending_saf_action()
+                        {
+                            self.session
+                                .update_release_guard(self.any_confirm_or_left_held());
+                        }
                     }
                 }
             }
-            WindowEvent::RedrawRequested => {
+            WindowEvent::RedrawRequested if self.surface_attached => {
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.present();
+                    if !renderer.is_device_lost() {
+                        renderer.present();
+                    }
                 }
             }
             _ => {}
@@ -1324,20 +1626,17 @@ impl ApplicationHandler for DesktopApp {
         self.session.input.prune_orphan_touches(now);
         self.session.quick_dock.prune_orphan_touch(now);
         self.edge_swipe.prune_orphan(now);
+        let touch_overlay_open =
+            self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
         self.session.input.update_touch_hold(
             now,
             self.session.game.choices_active(),
             self.session.game.message_active(),
-            self.session.overlay.any_blocking_overlay(),
+            touch_overlay_open,
         );
 
-        // Wake immediately from idle throttling if any fresh input arrived.
-        if self.last_idle_throttled && self.had_input_since_step && now < self.next_frame {
-            self.next_frame = now;
-        }
-
         #[cfg(target_os = "android")]
-        {
+        let android_activity_paused = {
             if let Some(action) = self.session.take_pending_saf_action() {
                 if let Some(android_app) = self.android_app.as_ref() {
                     let res = match action {
@@ -1357,39 +1656,44 @@ impl ApplicationHandler for DesktopApp {
                     };
                     if let Err(err) = res {
                         self.session
+                            .update_release_guard(self.any_confirm_or_left_held());
+                        self.session
                             .overlay
                             .show_toast(format!("无法打开系统文件管理器：{err}"), 3.5);
                     }
                 } else {
+                    self.session
+                        .update_release_guard(self.any_confirm_or_left_held());
                     self.session
                         .overlay
                         .show_toast("无法打开系统文件管理器：Android 上下文不可用", 3.5);
                 }
             }
 
-            let (audio_paused, audio_ducked, safe_insets, saf_import, saf_export) = {
+            let (activity_paused, noisy_notice, safe_insets, saf_import, saf_export) = {
                 let mut bridge = crate::android_entry::host_bridge()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
-                    bridge.is_audio_focus_paused(),
-                    bridge.is_audio_focus_ducked(),
+                    bridge.is_activity_paused(),
+                    bridge.take_noisy_pause_notice(),
                     bridge.safe_area_insets(),
                     bridge.take_saf_import(),
                     bridge.take_saf_export(),
                 )
             };
 
-            if audio_paused {
-                if !self.session.audio_bridge.is_paused() {
-                    self.session.audio_bridge.pause();
-                }
-            } else if self.session.audio_bridge.is_paused() && self.window.is_some() {
-                self.session.audio_bridge.resume();
-            }
-            self.session.audio_bridge.set_ducked(audio_ducked);
+            self.sync_audio_lifecycle();
 
             self.session.set_safe_area_insets(safe_insets);
+            self.sync_safe_area_to_touch_controllers();
+
+            if noisy_notice {
+                self.session
+                    .overlay
+                    .show_toast("音频输出已断开，已暂停声音；点击屏幕恢复播放", 4.0);
+                self.had_input_since_step = true;
+            }
             if let Some(import_res) = saf_import {
                 self.session.handle_saf_import_result(import_res);
                 self.had_input_since_step = true;
@@ -1398,39 +1702,63 @@ impl ApplicationHandler for DesktopApp {
                 self.session.handle_saf_export_result(export_res);
                 self.had_input_since_step = true;
             }
+            activity_paused
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let android_activity_paused = false;
+
+        if !self.surface_attached || self.window.is_none() || android_activity_paused {
+            self.sync_audio_lifecycle();
+            if android_activity_paused {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_THROTTLE_WAIT));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            return;
         }
 
-        if now >= self.next_frame {
-            let idle_wake = self.last_idle_throttled && !self.had_input_since_step;
-            let ticks_to_run = if idle_wake {
-                self.next_frame = now;
-                1
-            } else {
-                let behind = now.saturating_duration_since(self.next_frame);
-                if behind > LOGIC_FRAME_TIME * MAX_CATCHUP_TICKS {
-                    self.next_frame = now;
-                    1
+        // Wake immediately from idle throttling if any fresh input arrived.
+        if self.last_idle_throttled && self.had_input_since_step && now < self.next_wake {
+            self.next_wake = now;
+        }
+
+        if now >= self.next_wake {
+            // Advance 60 Hz logic ticks matching real elapsed time (capped at
+            // MAX_CATCHUP_TICKS) even when waking from a 33 ms idle-throttle sleep so
+            // animations and timers never run at half speed.
+            let behind = now.saturating_duration_since(self.next_frame);
+            let ticks_to_run = if behind > LOGIC_FRAME_TIME * MAX_CATCHUP_TICKS {
+                self.next_frame = now + LOGIC_FRAME_TIME;
+                if self.last_idle_throttled && !self.had_input_since_step {
+                    MAX_CATCHUP_TICKS
                 } else {
-                    let mut count = 0u32;
-                    while now >= self.next_frame && count < MAX_CATCHUP_TICKS {
-                        self.next_frame += LOGIC_FRAME_TIME;
-                        count += 1;
-                    }
-                    count.max(1)
+                    1
                 }
+            } else {
+                let mut count = 0u32;
+                while now >= self.next_frame && count < MAX_CATCHUP_TICKS {
+                    self.next_frame += LOGIC_FRAME_TIME;
+                    count += 1;
+                }
+                count.max(1)
             };
 
             let stride = self.render_stride();
             for tick in 0..ticks_to_run {
                 let gp_active = self.poll_gamepad_tick(event_loop, now);
+                if event_loop.exiting() || self.session.is_shutdown() {
+                    return;
+                }
                 let had_input = (self.had_input_since_step && tick == 0) || gp_active;
                 if tick == 0 {
                     self.had_input_since_step = false;
                 }
 
+                self.frames_since_render = self.frames_since_render.saturating_add(1);
                 let ripple = self.current_ripple(now);
                 let is_last_tick = tick + 1 == ticks_to_run;
-                let cadence_hit = self.session.frame_index.is_multiple_of(stride);
+                let cadence_hit = self.frames_since_render >= stride;
                 let force_render = had_input
                     || self.session.overlay.any_blocking_overlay()
                     || self.session.overlay.toast.is_some()
@@ -1439,17 +1767,29 @@ impl ApplicationHandler for DesktopApp {
                 let should_render = is_last_tick && (cadence_hit || force_render);
 
                 let summary = if should_render {
-                    if let Some(mut renderer) = self.renderer.take() {
-                        let viewport = Self::viewport_for_renderer(&renderer);
-                        let summary = self.session.step_and_render(
-                            &mut renderer,
-                            had_input,
-                            viewport,
-                            ripple,
-                        );
-                        self.renderer = Some(renderer);
-                        self.fps_frames += 1;
-                        summary
+                    let renderer_ready = self.try_recover_device_lost(event_loop, now);
+                    if event_loop.exiting() || self.session.is_shutdown() {
+                        return;
+                    }
+                    if renderer_ready {
+                        if let Some(mut renderer) = self.renderer.take() {
+                            let viewport = Self::viewport_for_renderer(&renderer);
+                            let summary = self.session.step_and_render(
+                                &mut renderer,
+                                had_input,
+                                viewport,
+                                ripple,
+                            );
+                            let device_lost = summary.device_lost || renderer.is_device_lost();
+                            self.renderer = Some(renderer);
+                            if !device_lost {
+                                self.frames_since_render = 0;
+                                self.fps_frames += 1;
+                            }
+                            summary
+                        } else {
+                            self.session.step_logic_only(had_input)
+                        }
                     } else {
                         self.session.step_logic_only(had_input)
                     }
@@ -1475,9 +1815,12 @@ impl ApplicationHandler for DesktopApp {
             }
 
             if self.last_idle_throttled {
-                self.next_frame = now + IDLE_THROTTLE_WAIT;
-            } else if self.next_frame <= now {
-                self.next_frame = now + LOGIC_FRAME_TIME;
+                self.next_wake = now + IDLE_THROTTLE_WAIT;
+            } else {
+                if self.next_frame <= now {
+                    self.next_frame = now + LOGIC_FRAME_TIME;
+                }
+                self.next_wake = self.next_frame;
             }
 
             let fps_elapsed = now.saturating_duration_since(self.fps_since);
@@ -1492,6 +1835,6 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_wake));
     }
 }

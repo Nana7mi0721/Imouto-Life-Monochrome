@@ -472,6 +472,90 @@ class PackageShellTests(unittest.TestCase):
                     msg=f"loose media files under {prefix}/ must be excluded when --pack-media is used",
                 )
 
+    def test_nsis_script_has_shell_metadata_and_uninstalls_packaged_docs(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        out_dir = self.root / "dist-nsis-stub"
+        version = "9.9.9-nsistest"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        nsi_artifact = (
+            REPO_ROOT / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
+        )
+        captured_nsi = self.root / "captured.nsi"
+        setup_path = out_dir / f"{package_name}-setup.exe"
+
+        stub_makensis = self.root / "stub-makensis.sh"
+        stub_makensis.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "if [ \"${1:-}\" = \"-VERSION\" ]; then\n"
+            "  echo 'v3.10-stub'\n"
+            "  exit 0\n"
+            "fi\n"
+            "NSI_ARG=\"${@: -1}\"\n"
+            "if command -v cygpath >/dev/null 2>&1; then\n"
+            "  NSI_POSIX=\"$(cygpath -u \"$NSI_ARG\")\"\n"
+            "else\n"
+            "  NSI_POSIX=\"$NSI_ARG\"\n"
+            "fi\n"
+            f"cp -- \"$NSI_POSIX\" \"{captured_nsi.as_posix()}\"\n"
+            f"mkdir -p \"{out_dir.as_posix()}\"\n"
+            f"printf 'MZstub-nsis-setup-exe' > \"{setup_path.as_posix()}\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub_makensis.chmod(0o755)
+
+        try:
+            result = subprocess.run(
+                [
+                    bash,
+                    str(SCRIPT_PATH),
+                    "--version",
+                    version,
+                    "--skip-build",
+                    "--exe",
+                    str(mock_exe),
+                    "--data-root",
+                    str(mock_data),
+                    "--system-save",
+                    str(clean_sys),
+                    "--out-dir",
+                    str(out_dir),
+                    "--nsis",
+                    "--makensis",
+                    str(stub_makensis),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            if nsi_artifact.exists():
+                nsi_artifact.unlink()
+
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertTrue(captured_nsi.is_file(), msg="stub makensis did not capture rendered .nsi")
+        nsi_text = captured_nsi.read_text(encoding="utf-8-sig")
+
+        # Must not retain legacy Godot/GDExtension branding in registry keys or descriptions.
+        self.assertNotIn("godot", nsi_text.lower())
+        self.assertNotIn("gdextension", nsi_text.lower())
+        self.assertIn(r'Software\Imouto Life\Shell', nsi_text)
+        self.assertIn(r'Uninstall\Imouto Life', nsi_text)
+
+        # Uninstaller must remove top-level docs packaged by package-shell.sh while preserving Save/.
+        self.assertIn(r'Delete "$INSTDIR\Imouto Life.exe"', nsi_text)
+        self.assertIn(r'Delete "$INSTDIR\PLAYER_GUIDE.md"', nsi_text)
+        self.assertIn(r'Delete "$INSTDIR\README.md"', nsi_text)
+        self.assertIn(r'Delete "$INSTDIR\LICENSE"', nsi_text)
+        self.assertIn(r'Rename "$INSTDIR\Data\Save" "$INSTDIR\.save-keep"', nsi_text)
+
 
 if __name__ == "__main__":
     unittest.main()

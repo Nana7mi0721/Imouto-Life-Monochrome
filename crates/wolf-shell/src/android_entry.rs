@@ -75,13 +75,34 @@ pub struct SafExportResult {
     pub error: Option<String>,
 }
 
+/// Effective audio playback policy derived from Android host lifecycle, audio focus,
+/// and `ACTION_AUDIO_BECOMING_NOISY` signals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidAudioState {
+    /// Foreground, focus held, output route stable: playback allowed at full gain.
+    #[default]
+    Active,
+    /// Transient duck requested (`AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`).
+    Ducked,
+    /// Paused because audio focus was lost, delayed, or denied (`AUDIOFOCUS_REQUEST_FAILED`).
+    PausedByFocus,
+    /// Paused because audio output became noisy (headphone unplug / Bluetooth disconnect);
+    /// recoverable in foreground via user interaction or next `onResume`.
+    PausedByNoisy,
+    /// Paused because `MainActivity.onPause()` ran (background, dialog, or SAF picker).
+    PausedByLifecycle,
+}
+
 /// Synchronized state bridged between Android Kotlin `MainActivity` JNI callbacks
 /// and the Rust `wolf-shell` event loop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AndroidHostBridge {
     safe_area_insets: SafeAreaInsets,
+    activity_paused: bool,
     audio_focus_paused: bool,
     audio_focus_ducked: bool,
+    audio_noisy_paused: bool,
+    pending_noisy_notice: bool,
     pending_import_uri: Option<String>,
     pending_export_uri: Option<String>,
     pending_saf_import: Option<SafImportResult>,
@@ -100,7 +121,28 @@ impl AndroidHostBridge {
         self.safe_area_insets
     }
 
-    /// Updates whether Android audio focus or `ACTION_AUDIO_BECOMING_NOISY` paused playback.
+    /// Records `MainActivity.onPause()` (`paused = true`) or `onResume()` (`paused = false`).
+    ///
+    /// Returning to foreground (`true -> false`) clears a stale noisy-output pause so
+    /// `onResume()` audio-focus negotiation can restore playback when focus is granted.
+    pub fn set_activity_paused(&mut self, paused: bool) {
+        if self.activity_paused && !paused {
+            self.audio_noisy_paused = false;
+            self.pending_noisy_notice = false;
+        }
+        self.activity_paused = paused;
+        if paused {
+            self.audio_focus_ducked = false;
+        }
+    }
+
+    /// Returns `true` while `MainActivity` is paused (`onPause()` until next `onResume()`).
+    #[must_use]
+    pub const fn is_activity_paused(&self) -> bool {
+        self.activity_paused
+    }
+
+    /// Updates whether Android audio focus currently requires playback to pause.
     pub fn set_audio_focus_paused(&mut self, paused: bool) {
         self.audio_focus_paused = paused;
         if paused {
@@ -108,22 +150,100 @@ impl AndroidHostBridge {
         }
     }
 
-    /// Returns `true` when Android audio focus currently requires playback to pause.
+    /// Returns `true` when Android audio focus specifically requires playback to pause.
     #[must_use]
     pub const fn is_audio_focus_paused(&self) -> bool {
         self.audio_focus_paused
     }
 
     /// Updates both pause and transient-duck flags from `MainActivity.nativeOnAudioFocusChanged`.
+    ///
+    /// Does not clear `audio_noisy_paused` so transient notification duck/gain cycles
+    /// cannot unexpectedly resume speaker output after a headphone unplug.
     pub fn set_audio_focus(&mut self, paused: bool, ducked: bool) {
         self.audio_focus_paused = paused;
-        self.audio_focus_ducked = ducked;
+        self.audio_focus_ducked = !paused && ducked;
     }
 
-    /// Returns `true` when Android audio focus requests transient volume ducking.
+    /// Records `AudioManager.ACTION_AUDIO_BECOMING_NOISY` (headphone unplug / BT disconnect).
+    pub fn on_audio_becoming_noisy(&mut self) {
+        self.audio_noisy_paused = true;
+        self.audio_focus_ducked = false;
+        self.pending_noisy_notice = true;
+    }
+
+    /// Explicitly sets or clears the noisy-output pause flag.
+    pub fn set_audio_noisy_paused(&mut self, paused: bool) {
+        if paused {
+            self.on_audio_becoming_noisy();
+        } else {
+            self.audio_noisy_paused = false;
+            self.pending_noisy_notice = false;
+        }
+    }
+
+    /// Returns `true` while playback is paused due to `ACTION_AUDIO_BECOMING_NOISY`.
+    #[must_use]
+    pub const fn is_audio_noisy_paused(&self) -> bool {
+        self.audio_noisy_paused
+    }
+
+    /// Clears a pending noisy-output pause and returns `true` if one was active.
+    pub fn clear_noisy_pause(&mut self) -> bool {
+        let was_noisy = self.audio_noisy_paused;
+        self.audio_noisy_paused = false;
+        self.pending_noisy_notice = false;
+        was_noisy
+    }
+
+    /// Attempts to resume audio after `ACTION_AUDIO_BECOMING_NOISY` upon foreground user input.
+    ///
+    /// Clears `audio_noisy_paused` when active and returns `true` iff a noisy pause was cleared
+    /// and no other host pause reason (activity lifecycle or audio focus) remains active.
+    pub fn request_resume_after_noisy(&mut self) -> bool {
+        if !self.audio_noisy_paused {
+            return false;
+        }
+        self.audio_noisy_paused = false;
+        self.pending_noisy_notice = false;
+        !self.should_pause_audio()
+    }
+
+    /// Consumes the one-shot notification flag raised by `on_audio_becoming_noisy()`.
+    #[must_use]
+    pub fn take_noisy_pause_notice(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_noisy_notice, false)
+    }
+
+    /// Returns `true` when any Android host reason (lifecycle pause, audio focus loss/denial,
+    /// or becoming-noisy) requires audio playback to remain paused.
+    #[must_use]
+    pub const fn should_pause_audio(&self) -> bool {
+        self.activity_paused || self.audio_focus_paused || self.audio_noisy_paused
+    }
+
+    /// Returns `true` when Android audio focus requests transient volume ducking and
+    /// playback is not paused by any host reason.
     #[must_use]
     pub const fn is_audio_focus_ducked(&self) -> bool {
-        self.audio_focus_ducked
+        self.audio_focus_ducked && !self.should_pause_audio()
+    }
+
+    /// Returns the unified Android audio state with deterministic priority:
+    /// `PausedByLifecycle > PausedByFocus > PausedByNoisy > Ducked > Active`.
+    #[must_use]
+    pub const fn audio_state(&self) -> AndroidAudioState {
+        if self.activity_paused {
+            AndroidAudioState::PausedByLifecycle
+        } else if self.audio_focus_paused {
+            AndroidAudioState::PausedByFocus
+        } else if self.audio_noisy_paused {
+            AndroidAudioState::PausedByNoisy
+        } else if self.audio_focus_ducked {
+            AndroidAudioState::Ducked
+        } else {
+            AndroidAudioState::Active
+        }
     }
 
     /// Queues a picked SAF import URI (replacing any unconsumed previous URI).
@@ -245,17 +365,16 @@ pub fn parse_staging_manifest_text(text: &str) -> Vec<StagingEntry> {
 /// zero-copy `media.pak` loader, and `MainActivity` JNI exports.
 #[cfg(target_os = "android")]
 pub mod platform {
-    use std::ffi::CString;
+    use std::ffi::{c_char, c_int, CString};
     use std::fs::File;
     use std::io::Read;
     use std::sync::{Arc, PoisonError};
 
     use android_activity::AndroidApp;
-    use jni::errors::LogErrorAndDefault;
+    use jni::errors::ErrorPolicy;
     use jni::objects::{JByteArray, JObject, JString};
-    use jni::refs::Reference;
     use jni::sys::{jboolean, jint, jobject};
-    use jni::{jni_sig, jni_str, EnvUnowned, JValue, JavaVM};
+    use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 
     use crate::android_staging::{
         is_save_rel_path, validate_staging_rel_path, AndroidUserPaths, OffsetReadPackSource,
@@ -268,6 +387,73 @@ pub mod platform {
         APK_MEDIA_PAK_ASSET_PATH, DEFAULT_STAGING_STAMP, FALLBACK_CORE_ASSET_PATHS,
         STAGING_MANIFEST_ASSET_PATH, STAGING_STAMP_ASSET_PATH,
     };
+
+    const ANDROID_LOG_ERROR: c_int = 6;
+    const ANDROID_LOG_TAG: &[u8] = b"ImoutoLifeShell\0";
+
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    #[allow(unsafe_code)]
+    fn android_log_error(msg: &str) {
+        let sanitized = msg.replace('\0', " ");
+        if let Ok(c_msg) = CString::new(sanitized) {
+            // SAFETY: Both `ANDROID_LOG_TAG` and `c_msg` are valid NUL-terminated C strings.
+            unsafe {
+                __android_log_write(
+                    ANDROID_LOG_ERROR,
+                    ANDROID_LOG_TAG.as_ptr().cast::<c_char>(),
+                    c_msg.as_ptr(),
+                );
+            }
+        } else {
+            eprintln!("[wolf-shell] {msg}");
+        }
+    }
+
+    fn clear_pending_java_exception(env: &Env<'_>) {
+        if env.exception_check() {
+            env.exception_clear();
+        }
+    }
+
+    /// JNI callback error policy that clears any pending Java exception before returning
+    /// to Kotlin and emits diagnostics to Android logcat instead of letting uncaught
+    /// exceptions crash the host activity.
+    struct ClearExceptionAndLog;
+
+    impl<T: Default, E: std::error::Error> ErrorPolicy<T, E> for ClearExceptionAndLog {
+        type Captures<'unowned_env_local: 'native_method, 'native_method> = ();
+
+        fn on_error<'unowned_env_local: 'native_method, 'native_method>(
+            env: &mut Env<'unowned_env_local>,
+            _cap: &mut Self::Captures<'unowned_env_local, 'native_method>,
+            err: E,
+        ) -> jni::errors::Result<T> {
+            clear_pending_java_exception(env);
+            android_log_error(&format!("JNI callback error: {err}"));
+            Ok(T::default())
+        }
+
+        fn on_panic<'unowned_env_local: 'native_method, 'native_method>(
+            env: &mut Env<'unowned_env_local>,
+            _cap: &mut Self::Captures<'unowned_env_local, 'native_method>,
+            payload: Box<dyn std::any::Any + Send + 'static>,
+        ) -> jni::errors::Result<T> {
+            clear_pending_java_exception(env);
+            let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_owned()
+            };
+            android_log_error(&format!("JNI callback panic: {msg}"));
+            Ok(T::default())
+        }
+    }
 
     /// [`StagingAssetSource`] backed by Android's `AAssetManager` via [`AndroidApp`].
     #[derive(Clone, Debug)]
@@ -412,17 +598,25 @@ pub mod platform {
         // owned by Android's `GameActivity` for the lifetime of the native process.
         let vm = unsafe { JavaVM::from_raw(vm_ptr) };
         vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-            // SAFETY: `AndroidApp::activity_as_ptr()` is a valid global `jobject`
-            // reference to `MainActivity` owned by `GameActivity`; `JObject` is a
-            // transparent non-owning wrapper with no `Drop` side effects.
-            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
-            let null_mimes = JObject::null();
-            env.call_method(
-                &activity,
-                jni_str!("launchImportSavePicker"),
-                jni_sig!("([Ljava/lang/String;)V"),
-                &[JValue::Object(&null_mimes)],
-            )?;
+            let outcome = (|| -> jni::errors::Result<()> {
+                // SAFETY: `AndroidApp::activity_as_ptr()` is a valid JNI global reference
+                // owned by `GameActivity` for the lifetime of `app`. `Env::as_cast_raw`
+                // borrows the raw reference without taking ownership or deleting it on drop.
+                let activity = unsafe { env.as_cast_raw::<JObject>(&activity_ptr)? };
+                let null_mimes = JObject::null();
+                env.call_method(
+                    &*activity,
+                    jni_str!("launchImportSavePicker"),
+                    jni_sig!("([Ljava/lang/String;)V"),
+                    &[JValue::Object(&null_mimes)],
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = outcome {
+                clear_pending_java_exception(env);
+                android_log_error(&format!("JNI launchImportSavePicker failed: {err}"));
+                return Err(err);
+            }
             Ok(())
         })
         .map_err(|err| format!("JNI launchImportSavePicker failed: {err}"))
@@ -445,18 +639,26 @@ pub mod platform {
         // owned by Android's `GameActivity` for the lifetime of the native process.
         let vm = unsafe { JavaVM::from_raw(vm_ptr) };
         vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-            // SAFETY: `AndroidApp::activity_as_ptr()` is a valid global `jobject`
-            // reference to `MainActivity` owned by `GameActivity`; `JObject` is a
-            // transparent non-owning wrapper with no `Drop` side effects.
-            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
-            let j_name = env.new_string(suggested_name)?;
-            let j_payload = env.byte_array_from_slice(payload)?;
-            env.call_method(
-                &activity,
-                jni_str!("launchExportSavePicker"),
-                jni_sig!("(Ljava/lang/String;[B)V"),
-                &[JValue::Object(&j_name), JValue::Object(&j_payload)],
-            )?;
+            let outcome = (|| -> jni::errors::Result<()> {
+                // SAFETY: `AndroidApp::activity_as_ptr()` is a valid JNI global reference
+                // owned by `GameActivity` for the lifetime of `app`. `Env::as_cast_raw`
+                // borrows the raw reference without taking ownership or deleting it on drop.
+                let activity = unsafe { env.as_cast_raw::<JObject>(&activity_ptr)? };
+                let j_name = env.new_string(suggested_name)?;
+                let j_payload = env.byte_array_from_slice(payload)?;
+                env.call_method(
+                    &*activity,
+                    jni_str!("launchExportSavePicker"),
+                    jni_sig!("(Ljava/lang/String;[B)V"),
+                    &[JValue::Object(&j_name), JValue::Object(&j_payload)],
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = outcome {
+                clear_pending_java_exception(env);
+                android_log_error(&format!("JNI launchExportSavePicker failed: {err}"));
+                return Err(err);
+            }
             Ok(())
         })
         .map_err(|err| format!("JNI launchExportSavePicker failed: {err}"))
@@ -541,7 +743,7 @@ pub mod platform {
                 });
                 Ok(())
             })
-            .resolve::<LogErrorAndDefault>()
+            .resolve::<ClearExceptionAndLog>()
     }
 
     /// JNI hook matching `MainActivity.nativeOnAudioFocusChanged(paused, ducked)`.
@@ -561,7 +763,44 @@ pub mod platform {
                 bridge.set_audio_focus(paused, ducked);
                 Ok(())
             })
-            .resolve::<LogErrorAndDefault>()
+            .resolve::<ClearExceptionAndLog>()
+    }
+
+    /// JNI hook matching `MainActivity.nativeOnActivityLifecycleChanged(paused)`.
+    #[no_mangle]
+    #[allow(unsafe_code, non_snake_case)]
+    pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeOnActivityLifecycleChanged<
+        'local,
+    >(
+        mut unowned_env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        paused: jboolean,
+    ) {
+        unowned_env
+            .with_env(|_env| -> jni::errors::Result<()> {
+                let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                bridge.set_activity_paused(paused);
+                Ok(())
+            })
+            .resolve::<ClearExceptionAndLog>()
+    }
+
+    /// JNI hook matching `MainActivity.nativeOnAudioBecomingNoisy()`.
+    #[no_mangle]
+    #[allow(unsafe_code, non_snake_case)]
+    pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeOnAudioBecomingNoisy<
+        'local,
+    >(
+        mut unowned_env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+    ) {
+        unowned_env
+            .with_env(|_env| -> jni::errors::Result<()> {
+                let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                bridge.on_audio_becoming_noisy();
+                Ok(())
+            })
+            .resolve::<ClearExceptionAndLog>()
     }
 
     /// JNI hook matching `MainActivity.nativeOnSafImportResult(displayName, payload, error)`.
@@ -581,17 +820,58 @@ pub mod platform {
                 let display_name = if display_name.is_null() {
                     String::new()
                 } else {
-                    display_name.try_to_string(env)?
+                    match display_name.try_to_string(env) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            clear_pending_java_exception(env);
+                            android_log_error(&format!(
+                                "nativeOnSafImportResult displayName conversion failed: {err}"
+                            ));
+                            let mut bridge =
+                                host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                            bridge.push_saf_import(SafImportResult {
+                                display_name: String::new(),
+                                payload: None,
+                                error: Some(format!("jni_conversion_failed: {err}")),
+                            });
+                            return Ok(());
+                        }
+                    }
                 };
                 let payload = if payload.is_null() {
                     None
                 } else {
-                    Some(env.convert_byte_array(&payload)?)
+                    match env.convert_byte_array(&payload) {
+                        Ok(bytes) => Some(bytes),
+                        Err(err) => {
+                            clear_pending_java_exception(env);
+                            android_log_error(&format!(
+                                "nativeOnSafImportResult payload conversion failed: {err}"
+                            ));
+                            let mut bridge =
+                                host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                            bridge.push_saf_import(SafImportResult {
+                                display_name,
+                                payload: None,
+                                error: Some(format!("jni_conversion_failed: {err}")),
+                            });
+                            return Ok(());
+                        }
+                    }
                 };
                 let error = if error.is_null() {
                     None
                 } else {
-                    Some(error.try_to_string(env)?)
+                    match error.try_to_string(env) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            clear_pending_java_exception(env);
+                            android_log_error(&format!(
+                                "nativeOnSafImportResult error string conversion failed: {err}"
+                            ));
+                            Some(format!("jni_conversion_failed: {err}"))
+                        }
+                    }
                 };
                 let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                 bridge.push_saf_import(SafImportResult {
@@ -601,7 +881,7 @@ pub mod platform {
                 });
                 Ok(())
             })
-            .resolve::<LogErrorAndDefault>()
+            .resolve::<ClearExceptionAndLog>()
     }
 
     /// JNI hook matching `MainActivity.nativeOnSafExportResult(success, error)`.
@@ -617,16 +897,25 @@ pub mod platform {
     ) {
         unowned_env
             .with_env(|env| -> jni::errors::Result<()> {
-                let error = if error.is_null() {
-                    None
+                let (success, error) = if error.is_null() {
+                    (success, None)
                 } else {
-                    Some(error.try_to_string(env)?)
+                    match error.try_to_string(env) {
+                        Ok(s) => (success, Some(s)),
+                        Err(err) => {
+                            clear_pending_java_exception(env);
+                            android_log_error(&format!(
+                                "nativeOnSafExportResult error string conversion failed: {err}"
+                            ));
+                            (false, Some(format!("jni_conversion_failed: {err}")))
+                        }
+                    }
                 };
                 let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                 bridge.push_saf_export(SafExportResult { success, error });
                 Ok(())
             })
-            .resolve::<LogErrorAndDefault>()
+            .resolve::<ClearExceptionAndLog>()
     }
 }
 
@@ -826,6 +1115,82 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn host_bridge_audio_lifecycle_focus_and_noisy_state_machine() {
+        let mut bridge = AndroidHostBridge::default();
+        assert_eq!(bridge.audio_state(), AndroidAudioState::Active);
+        assert!(!bridge.should_pause_audio());
+        assert!(!bridge.is_activity_paused());
+        assert!(!bridge.is_audio_noisy_paused());
+        assert!(!bridge.take_noisy_pause_notice());
+
+        // 1. Headphone unplug (ACTION_AUDIO_BECOMING_NOISY) pauses without clobbering focus flag
+        //    and emits a one-shot notice for the UI layer.
+        bridge.on_audio_becoming_noisy();
+        assert!(bridge.is_audio_noisy_paused());
+        assert!(!bridge.is_audio_focus_paused());
+        assert!(bridge.should_pause_audio());
+        assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByNoisy);
+        assert!(bridge.take_noisy_pause_notice());
+        assert!(!bridge.take_noisy_pause_notice());
+
+        // Transient notification duck/gain must not unexpectedly resume speakers after unplug.
+        bridge.set_audio_focus(false, true);
+        assert!(bridge.should_pause_audio());
+        assert!(!bridge.is_audio_focus_ducked());
+        bridge.set_audio_focus(false, false);
+        assert!(bridge.is_audio_noisy_paused());
+        assert!(bridge.should_pause_audio());
+
+        // Foreground user interaction clears noisy pause and allows immediate resume.
+        assert!(bridge.request_resume_after_noisy());
+        assert!(!bridge.is_audio_noisy_paused());
+        assert!(!bridge.should_pause_audio());
+        assert_eq!(bridge.audio_state(), AndroidAudioState::Active);
+        // Repeated call when not noisy-paused returns false.
+        assert!(!bridge.request_resume_after_noisy());
+
+        // 2. If audio focus is also lost (e.g., phone call / AUDIOFOCUS_REQUEST_FAILED),
+        //    clearing noisy pause must NOT unblock audio.
+        bridge.on_audio_becoming_noisy();
+        bridge.set_audio_focus(true, false);
+        assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByFocus);
+        assert!(!bridge.request_resume_after_noisy());
+        assert!(!bridge.is_audio_noisy_paused());
+        assert!(bridge.is_audio_focus_paused());
+        assert!(bridge.should_pause_audio());
+
+        // Focus regained restores playback.
+        bridge.set_audio_focus(false, false);
+        assert!(!bridge.should_pause_audio());
+        assert_eq!(bridge.audio_state(), AndroidAudioState::Active);
+
+        // 3. Activity onPause() marks lifecycle paused and suppresses ducking.
+        bridge.set_audio_focus(false, true);
+        assert_eq!(bridge.audio_state(), AndroidAudioState::Ducked);
+        bridge.set_activity_paused(true);
+        assert!(bridge.is_activity_paused());
+        assert!(bridge.should_pause_audio());
+        assert!(!bridge.is_audio_focus_ducked());
+        assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByLifecycle);
+
+        // Activity onResume() with AUDIOFOCUS_REQUEST_FAILED keeps audio paused by focus.
+        bridge.on_audio_becoming_noisy();
+        bridge.set_audio_focus(true, false);
+        bridge.set_activity_paused(false);
+        assert!(!bridge.is_activity_paused());
+        assert!(!bridge.is_audio_noisy_paused());
+        assert!(bridge.is_audio_focus_paused());
+        assert!(bridge.should_pause_audio());
+        assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByFocus);
+
+        // clear_noisy_pause reports previous state accurately.
+        assert!(!bridge.clear_noisy_pause());
+        bridge.set_audio_noisy_paused(true);
+        assert!(bridge.clear_noisy_pause());
+        assert!(!bridge.is_audio_noisy_paused());
     }
 
     #[test]

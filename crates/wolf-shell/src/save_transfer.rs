@@ -568,10 +568,11 @@ pub fn create_save_backup(save_dir: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
 
-    let parent = save_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(save_dir);
+    let parent = match save_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => save_dir,
+    };
     fs::create_dir_all(parent).map_err(|err| {
         format!(
             "failed to prepare backup parent directory {}: {err}",
@@ -636,14 +637,21 @@ pub fn export_save_zip(save_dir: &Path, dest_zip: &Path) -> Result<TransferRepor
     })
 }
 
-/// Imports a save ZIP archive into `save_dir`.
-///
-/// Performs full path validation and `SaveFile::parse` checks on every entry in memory
-/// before creating a sibling `Save-backup-*` directory or modifying `save_dir`.
-/// Atomically writes every imported `.sav`, removes existing `SaveData*.sav` slots
-/// absent from the archive (never deleting `System.sav`), and deletes any stale
-/// `_bg_resume.sav`.
-pub fn import_save_zip(save_dir: &Path, src_zip: &Path) -> Result<TransferReport, String> {
+/// Inspects a save ZIP archive in memory without modifying disk, returning the count
+/// of validated transferable `.sav` files inside.
+pub fn inspect_save_zip(src_zip: &Path) -> Result<usize, String> {
+    let entries = load_and_validate_zip_entries(src_zip)?;
+    Ok(entries.len())
+}
+
+/// Inspects a single `.sav` file in memory without modifying disk.
+pub fn inspect_single_sav(src_path: &Path) -> Result<(), String> {
+    let src_label = src_path.display().to_string();
+    let bytes = read_file_bounded(src_path, MAX_SAV_BYTES, &src_label)?;
+    validate_save_bytes(&bytes, &src_label)
+}
+
+fn load_and_validate_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let src_label = src_zip.display().to_string();
     let zip_bytes = read_file_bounded(src_zip, MAX_ARCHIVE_BYTES, &src_label)?;
     let raw_entries = read_zip_entries(&zip_bytes)?;
@@ -669,45 +677,170 @@ pub fn import_save_zip(save_dir: &Path, src_zip: &Path) -> Result<TransferReport
     }
 
     validated_entries.sort_by(|a, b| compare_save_names(&a.0, &b.0));
+    Ok(validated_entries)
+}
+
+/// Imports a save ZIP archive into `save_dir`.
+///
+/// Performs full path validation and `SaveFile::parse` checks on every entry in memory
+/// before creating a sibling `Save-backup-*` directory or modifying `save_dir`.
+/// Atomically writes every imported `.sav`, removes existing `SaveData*.sav` slots
+/// absent from the archive (never deleting `System.sav`), and deletes any stale
+/// `_bg_resume.sav`.
+///
+/// If any I/O error occurs after creating `Save-backup-*`, attempts to roll back
+/// `save_dir` from `backup_dir` and always reports the backup directory path in the
+/// returned error message.
+pub fn import_save_zip(save_dir: &Path, src_zip: &Path) -> Result<TransferReport, String> {
+    import_save_zip_with_ops(save_dir, src_zip, write_bytes_atomic, remove_file_io)
+}
+
+fn remove_file_io(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|err| {
+        format!(
+            "failed to remove obsolete save slot {}: {err}",
+            path.display()
+        )
+    })
+}
+
+fn import_save_zip_with_ops<W, R>(
+    save_dir: &Path,
+    src_zip: &Path,
+    mut write_fn: W,
+    mut remove_fn: R,
+) -> Result<TransferReport, String>
+where
+    W: FnMut(&Path, &[u8]) -> Result<(), String>,
+    R: FnMut(&Path) -> Result<(), String>,
+{
+    let validated_entries = load_and_validate_zip_entries(src_zip)?;
+    let seen_names: HashSet<String> = validated_entries
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
 
     let backup_dir = create_save_backup(save_dir)?;
-    fs::create_dir_all(save_dir).map_err(|err| {
-        format!(
-            "failed to create save directory {}: {err}",
-            save_dir.display()
-        )
-    })?;
-
     let mut written_files = Vec::with_capacity(validated_entries.len());
-    for (canonical_name, payload) in &validated_entries {
-        let target_path = save_dir.join(canonical_name);
-        write_bytes_atomic(&target_path, payload)?;
-        written_files.push(canonical_name.clone());
-    }
 
-    // Remove numbered SaveData*.sav slots not present in the imported ZIP; never delete System.sav.
-    let mut removed_files = Vec::new();
-    for (existing_canonical, existing_path) in collect_transferable_saves(save_dir)? {
-        if existing_canonical == SYSTEM_SAVE_FILENAME || seen_names.contains(&existing_canonical) {
-            continue;
-        }
-        fs::remove_file(&existing_path).map_err(|err| {
+    let apply_result: Result<Vec<String>, String> = (|| {
+        fs::create_dir_all(save_dir).map_err(|err| {
             format!(
-                "failed to remove obsolete save slot {}: {err}",
-                existing_path.display()
+                "failed to create save directory {}: {err}",
+                save_dir.display()
             )
         })?;
-        removed_files.push(existing_canonical);
+
+        for (canonical_name, payload) in &validated_entries {
+            let target_path = save_dir.join(canonical_name);
+            write_fn(&target_path, payload)?;
+            written_files.push(canonical_name.clone());
+        }
+
+        // Remove numbered SaveData*.sav slots not present in the imported ZIP (and any
+        // non-canonical-case duplicates on case-sensitive filesystems); never delete System.sav.
+        let mut removed_files = Vec::new();
+        for (existing_canonical, existing_path) in collect_all_transferable_entries(save_dir)? {
+            let actual_name = existing_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let is_non_canonical_dup =
+                seen_names.contains(&existing_canonical) && actual_name != existing_canonical;
+            let is_obsolete_slot = existing_canonical != SYSTEM_SAVE_FILENAME
+                && !seen_names.contains(&existing_canonical);
+            if !is_obsolete_slot && !is_non_canonical_dup {
+                continue;
+            }
+            remove_fn(&existing_path)?;
+            if is_obsolete_slot {
+                removed_files.push(existing_canonical);
+            }
+        }
+        removed_files.sort_by(|a, b| compare_save_names(a, b));
+
+        remove_bg_resume_if_present(save_dir)?;
+        Ok(removed_files)
+    })();
+
+    match apply_result {
+        Ok(removed_files) => Ok(TransferReport {
+            written_files,
+            removed_files,
+            backup_dir,
+        }),
+        Err(err) => Err(rollback_and_format_error(
+            save_dir,
+            backup_dir.as_deref(),
+            &written_files,
+            err,
+        )),
     }
-    removed_files.sort_by(|a, b| compare_save_names(a, b));
+}
 
-    remove_bg_resume_if_present(save_dir)?;
+/// Attempts to restore `save_dir` to its pre-import state using `backup_dir` (and
+/// removes any newly introduced files that did not exist in `backup_dir`), returning a
+/// diagnostic error that always names `backup_dir` when present.
+fn rollback_and_format_error(
+    save_dir: &Path,
+    backup_dir: Option<&Path>,
+    written_files: &[String],
+    original_err: String,
+) -> String {
+    let mut rollback_errors: Vec<String> = Vec::new();
+    let mut backed_up_names: HashSet<String> = HashSet::new();
 
-    Ok(TransferReport {
-        written_files,
-        removed_files,
-        backup_dir,
-    })
+    if let Some(bk) = backup_dir {
+        match collect_transferable_saves(bk) {
+            Ok(backed_up) => {
+                for (canonical_name, src_path) in backed_up {
+                    backed_up_names.insert(canonical_name.clone());
+                    let dst_path = save_dir.join(&canonical_name);
+                    match read_file_bounded(&src_path, MAX_SAV_BYTES, &canonical_name) {
+                        Ok(bytes) => {
+                            if let Err(write_err) = write_bytes_atomic(&dst_path, &bytes) {
+                                rollback_errors.push(write_err);
+                            }
+                        }
+                        Err(read_err) => rollback_errors.push(read_err),
+                    }
+                }
+            }
+            Err(enum_err) => rollback_errors.push(enum_err),
+        }
+    }
+
+    for written_name in written_files {
+        if backed_up_names.contains(written_name) {
+            continue;
+        }
+        let target_path = save_dir.join(written_name);
+        match fs::remove_file(&target_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => rollback_errors.push(format!(
+                "failed to remove partial file {}: {err}",
+                target_path.display()
+            )),
+        }
+    }
+
+    match (backup_dir, rollback_errors.is_empty()) {
+        (Some(bk), true) => format!(
+            "{original_err} (rolled back save directory from backup {})",
+            bk.display()
+        ),
+        (Some(bk), false) => format!(
+            "{original_err} (backup directory: {}; rollback encountered errors: {})",
+            bk.display(),
+            rollback_errors.join("; ")
+        ),
+        (None, true) => format!("{original_err} (cleaned up partial files)"),
+        (None, false) => format!(
+            "{original_err} (partial cleanup errors: {})",
+            rollback_errors.join("; ")
+        ),
+    }
 }
 
 /// Exports a single `.sav` file (`System.sav` or `SaveData01.sav..=SaveData04.sav`)
@@ -737,7 +870,7 @@ pub fn export_single_sav(
 ///
 /// Validates the input bytes in memory before creating an automatic backup or writing
 /// to `save_dir`, replaces the target slot atomically, and removes any stale
-/// `_bg_resume.sav`.
+/// `_bg_resume.sav`. Rolls back from `backup_dir` if writing fails after backup creation.
 pub fn import_single_sav(
     save_dir: &Path,
     target: SaveTarget,
@@ -749,22 +882,35 @@ pub fn import_single_sav(
     validate_save_bytes(&bytes, &src_label)?;
 
     let backup_dir = create_save_backup(save_dir)?;
-    fs::create_dir_all(save_dir).map_err(|err| {
-        format!(
-            "failed to create save directory {}: {err}",
-            save_dir.display()
-        )
-    })?;
+    let mut written_files = Vec::new();
+    let apply_result: Result<(), String> = (|| {
+        fs::create_dir_all(save_dir).map_err(|err| {
+            format!(
+                "failed to create save directory {}: {err}",
+                save_dir.display()
+            )
+        })?;
 
-    let target_path = save_dir.join(&filename);
-    write_bytes_atomic(&target_path, &bytes)?;
-    remove_bg_resume_if_present(save_dir)?;
+        let target_path = save_dir.join(&filename);
+        write_bytes_atomic(&target_path, &bytes)?;
+        written_files.push(filename.clone());
+        remove_bg_resume_if_present(save_dir)?;
+        Ok(())
+    })();
 
-    Ok(TransferReport {
-        written_files: vec![filename],
-        removed_files: Vec::new(),
-        backup_dir,
-    })
+    match apply_result {
+        Ok(()) => Ok(TransferReport {
+            written_files,
+            removed_files: Vec::new(),
+            backup_dir,
+        }),
+        Err(err) => Err(rollback_and_format_error(
+            save_dir,
+            backup_dir.as_deref(),
+            &written_files,
+            err,
+        )),
+    }
 }
 
 /// Validates a raw ZIP entry path for `import_save_zip`.
@@ -848,6 +994,43 @@ fn collect_transferable_saves(save_dir: &Path) -> Result<Vec<(String, PathBuf)>,
     Ok(out)
 }
 
+/// Collects all regular (non-symlink) transferable `.sav` files in `save_dir` without
+/// deduplicating case variants, so case-sensitive filesystems can clean up non-canonical
+/// duplicates left alongside newly imported canonical filenames.
+fn collect_all_transferable_entries(save_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let dir = fs::read_dir(save_dir).map_err(|err| {
+        format!(
+            "failed to read save directory {}: {err}",
+            save_dir.display()
+        )
+    })?;
+
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for entry in dir {
+        let entry = entry
+            .map_err(|err| format!("failed to enumerate entry in {}: {err}", save_dir.display()))?;
+        let file_type = entry.file_type().map_err(|err| {
+            format!(
+                "failed to inspect file type for {}: {err}",
+                entry.path().display()
+            )
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(canonical) = canonical_transferable_save_name(&file_name) else {
+            continue;
+        };
+        out.push((canonical, entry.path()));
+    }
+
+    out.sort_by(|a, b| compare_save_names(&a.0, &b.0));
+    Ok(out)
+}
+
 fn compare_save_names(a: &str, b: &str) -> std::cmp::Ordering {
     match (a == SYSTEM_SAVE_FILENAME, b == SYSTEM_SAVE_FILENAME) {
         (true, false) => std::cmp::Ordering::Less,
@@ -857,15 +1040,20 @@ fn compare_save_names(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn remove_bg_resume_if_present(save_dir: &Path) -> Result<(), String> {
-    let bg_path = save_dir.join(BG_RESUME_FILENAME);
-    match fs::remove_file(&bg_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!(
-            "failed to remove stale {}: {err}",
-            bg_path.display()
-        )),
+    for name in [BG_RESUME_FILENAME, &format!("{BG_RESUME_FILENAME}.tmp")] {
+        let bg_path = save_dir.join(name);
+        match fs::remove_file(&bg_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to remove stale {}: {err}",
+                    bg_path.display()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
@@ -903,6 +1091,13 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         })?;
     }
 
+    if target.is_dir() {
+        return Err(format!(
+            "destination path {} is a directory, cannot overwrite with file",
+            target.display()
+        ));
+    }
+
     let tmp_path = sibling_with_suffix(target, ".tmp");
     {
         let mut file = fs::File::create(&tmp_path).map_err(|err| {
@@ -911,7 +1106,11 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
                 tmp_path.display()
             )
         })?;
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        if let Err(err) = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+        {
             drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
@@ -923,7 +1122,7 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 
     match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
-        Err(_) if target.exists() => {
+        Err(_) if target.is_file() => {
             let swap_path = sibling_with_suffix(target, ".swap.tmp");
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
@@ -1550,6 +1749,170 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("Save-backup-"))
             .collect();
         assert!(backup_dirs.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_zip_rolls_back_on_mid_write_failure_and_reports_backup_dir() {
+        let root = unique_temp_dir("rollback_write");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let orig_sys = synthetic_valid_save("orig_sys");
+        let orig_slot1 = synthetic_valid_save("orig_slot1");
+        let orig_slot2 = synthetic_valid_save("orig_slot2");
+        fs::write(save_dir.join("System.sav"), &orig_sys).unwrap();
+        fs::write(save_dir.join("SaveData01.sav"), &orig_slot1).unwrap();
+        fs::write(save_dir.join("SaveData02.sav"), &orig_slot2).unwrap();
+
+        let new_sys = synthetic_valid_save("new_sys");
+        let new_slot1 = synthetic_valid_save("new_slot1");
+        let new_slot3 = synthetic_valid_save("new_slot3");
+        let zip_bytes = write_zip_entries(&[
+            ("System.sav".to_owned(), new_sys),
+            ("SaveData01.sav".to_owned(), new_slot1),
+            ("SaveData03.sav".to_owned(), new_slot3),
+        ])
+        .unwrap();
+        let zip_path = root.join("incoming.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        assert_eq!(inspect_save_zip(&zip_path).unwrap(), 3);
+
+        // Fail on the 3rd write (SaveData03.sav) after System.sav and SaveData01.sav were overwritten.
+        let mut writes = 0usize;
+        let err = import_save_zip_with_ops(
+            &save_dir,
+            &zip_path,
+            |target, bytes| {
+                writes += 1;
+                if writes == 3 {
+                    return Err(format!("simulated ENOSPC writing {}", target.display()));
+                }
+                write_bytes_atomic(target, bytes)
+            },
+            remove_file_io,
+        )
+        .expect_err("mid-write failure must return Err");
+
+        // Error message must expose the Save-backup-* directory path.
+        assert!(
+            err.contains("Save-backup-"),
+            "error should include backup dir path, got: {err}"
+        );
+
+        // All pre-import saves must be restored and SaveData03.sav must not exist.
+        assert_eq!(fs::read(save_dir.join("System.sav")).unwrap(), orig_sys);
+        assert_eq!(
+            fs::read(save_dir.join("SaveData01.sav")).unwrap(),
+            orig_slot1
+        );
+        assert_eq!(
+            fs::read(save_dir.join("SaveData02.sav")).unwrap(),
+            orig_slot2
+        );
+        assert!(!save_dir.join("SaveData03.sav").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_zip_rolls_back_on_obsolete_slot_delete_failure_and_removes_new_slots() {
+        let root = unique_temp_dir("rollback_delete");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let orig_sys = synthetic_valid_save("orig_sys");
+        let orig_slot2 = synthetic_valid_save("orig_slot2");
+        fs::write(save_dir.join("System.sav"), &orig_sys).unwrap();
+        fs::write(save_dir.join("SaveData02.sav"), &orig_slot2).unwrap();
+
+        let new_sys = synthetic_valid_save("new_sys");
+        let new_slot3 = synthetic_valid_save("new_slot3");
+        let zip_bytes = write_zip_entries(&[
+            ("System.sav".to_owned(), new_sys),
+            ("SaveData03.sav".to_owned(), new_slot3),
+        ])
+        .unwrap();
+        let zip_path = root.join("incoming.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        // All writes succeed (System.sav overwritten, SaveData03.sav added), then deleting SaveData02.sav fails.
+        let err = import_save_zip_with_ops(&save_dir, &zip_path, write_bytes_atomic, |path| {
+            Err(format!(
+                "simulated permission denied removing {}",
+                path.display()
+            ))
+        })
+        .expect_err("delete failure must return Err");
+
+        assert!(
+            err.contains("Save-backup-"),
+            "error should include backup dir path, got: {err}"
+        );
+
+        // System.sav must be restored to original, SaveData02 preserved, and newly added SaveData03 removed.
+        assert_eq!(fs::read(save_dir.join("System.sav")).unwrap(), orig_sys);
+        assert_eq!(
+            fs::read(save_dir.join("SaveData02.sav")).unwrap(),
+            orig_slot2
+        );
+        assert!(!save_dir.join("SaveData03.sav").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_zip_real_fs_failure_rolls_back_cleanly() {
+        let root = unique_temp_dir("rollback_real_fs");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let orig_slot1 = synthetic_valid_save("orig_slot1");
+        fs::write(save_dir.join("SaveData01.sav"), &orig_slot1).unwrap();
+        // Place a non-empty directory at SaveData02.sav so real `write_bytes_atomic`
+        // fails after overwriting SaveData01.sav.
+        let blocker_dir = save_dir.join("SaveData02.sav");
+        fs::create_dir_all(&blocker_dir).unwrap();
+        fs::write(blocker_dir.join("lock.txt"), b"x").unwrap();
+
+        let new_slot1 = synthetic_valid_save("new_slot1");
+        let new_slot2 = synthetic_valid_save("new_slot2");
+        let zip_bytes = write_zip_entries(&[
+            ("SaveData01.sav".to_owned(), new_slot1),
+            ("SaveData02.sav".to_owned(), new_slot2),
+        ])
+        .unwrap();
+        let zip_path = root.join("blocked.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let err = import_save_zip(&save_dir, &zip_path)
+            .expect_err("directory blocking SaveData02.sav must fail");
+        assert!(
+            err.contains("Save-backup-"),
+            "error should include backup dir path, got: {err}"
+        );
+        // SaveData01.sav must have been rolled back to its original pre-import contents.
+        assert_eq!(
+            fs::read(save_dir.join("SaveData01.sav")).unwrap(),
+            orig_slot1
+        );
+        // Temporary file must not linger.
+        assert!(!save_dir.join("SaveData02.sav.tmp").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_single_sav_validates_without_touching_save_dir() {
+        let root = unique_temp_dir("inspect_single");
+        let good_path = root.join("good.sav");
+        let bad_path = root.join("bad.sav");
+        fs::write(&good_path, synthetic_valid_save("ok")).unwrap();
+        fs::write(&bad_path, b"corrupt").unwrap();
+
+        assert!(inspect_single_sav(&good_path).is_ok());
+        assert!(inspect_single_sav(&bad_path).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

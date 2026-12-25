@@ -4,8 +4,8 @@
 //! Owns the WOLF `Game`, `RenderBridge`, `AudioBridge`, `InputRouter`, `OverlayState`,
 //! `FrontendConfig`, `CrashFlightRecorder`, and zero-copy primary font source.
 
-use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,18 +18,21 @@ use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 use crate::android_entry::{SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
-use crate::config::{discover_legacy_godot_config, FrontendConfig, CONFIG_FILENAME};
+use crate::config::{
+    discover_legacy_godot_config, CliConfigOverrides, FrontendConfig, CONFIG_FILENAME,
+};
 use crate::flight_recorder::CrashFlightRecorder;
 use crate::font_loader;
 use crate::input::{
-    keycode_to_raw_wolf_code, route_escape, EscapeAction, FrameInputSnapshot, InputRouter,
-    WheelContext, MOUSE_LEFT, WOLF_ENTER, WOLF_KEY_CTRL_SKIP,
+    effective_auto_advance, evaluate_fast_forward, keycode_to_raw_wolf_code,
+    route_escape_with_root_title, EscapeAction, FastForwardContext, FrameInputSnapshot,
+    InputRouter, WheelContext, MOUSE_LEFT, WOLF_ENTER,
 };
 use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
 #[cfg(not(target_os = "android"))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{
-    self, AndroidBackAction, AndroidBackContext, QuickDockButton, QuickDockState,
+    self, AndroidBackContext, AndroidBackOutcome, QuickDockButton, QuickDockState,
 };
 use crate::render_bridge::{FramePerfSample, RenderBridge};
 use crate::save_transfer::{self, SaveTarget};
@@ -41,9 +44,6 @@ use crate::ui_state::{
 
 /// Consecutive idle frames required before static-scene idle throttling engages (3 s at 60 Hz).
 pub const IDLE_THROTTLE_AFTER_FRAMES: u64 = 180;
-
-/// Maximum on-disk byte size accepted when pre-scanning a save transfer `.zip` archive (64 MiB).
-const MAX_IMPORT_ZIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-frame timing, upload, and control summary returned by [`ShellSession::step_and_render`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +68,8 @@ pub struct StepSummary {
     pub quit_requested: bool,
     /// True when static-scene idle throttling is currently engaged.
     pub idle_throttled: bool,
+    /// True when the renderer reported `DeviceLost` and GPU submission was skipped.
+    pub device_lost: bool,
 }
 
 /// Summary produced by [`ShellSession::run_headless`].
@@ -286,8 +288,12 @@ pub struct ShellSession {
     pub save_dir: PathBuf,
     /// Resolved frontend config and flight-recorder directory.
     pub config_dir: PathBuf,
-    /// Loaded and CLI-overridden frontend preferences.
+    /// Loaded and CLI-overridden frontend preferences active for this session.
     pub config: FrontendConfig,
+    /// Baseline preferences loaded from disk (without transient CLI overrides).
+    persisted_config: FrontendConfig,
+    /// One-shot CLI display overrides kept separate from persisted preferences.
+    cli_overrides: CliConfigOverrides,
     /// Effective idle-throttle setting after CLI / env / config / platform resolution.
     pub idle_throttle_effective: bool,
     /// Ring-buffered sanitized crash flight recorder.
@@ -359,7 +365,9 @@ impl ShellSession {
         audio_pack_source: Option<(String, Box<dyn PackSource + Send>)>,
     ) -> Result<Self, String> {
         let open_started = Instant::now();
-        let data_root = resolve_data_root(opts);
+        let _ = wolf_game::install_local_clock(crate::localclock::now_local);
+
+        let data_root = make_absolute_path(resolve_data_root(opts));
         if !data_root.is_dir() {
             return Err(format!(
                 "game data root does not exist or is not a directory: {}",
@@ -367,14 +375,15 @@ impl ShellSession {
             ));
         }
 
-        let save_dir = opts
-            .save_dir
-            .clone()
-            .unwrap_or_else(|| data_root.join("Save"));
-        let config_dir = resolve_config_dir(opts, &save_dir);
+        let save_dir = make_absolute_path(
+            opts.save_dir
+                .clone()
+                .unwrap_or_else(|| data_root.join("Save")),
+        );
+        let config_dir = make_absolute_path(resolve_config_dir(opts, &save_dir));
 
         let cfg_path = config_dir.join(CONFIG_FILENAME);
-        let mut config = if cfg_path.is_file() {
+        let persisted_config = if cfg_path.is_file() {
             FrontendConfig::load_or_default(&cfg_path)
         } else if opts.config_dir.is_none() {
             match discover_legacy_godot_config()
@@ -393,18 +402,8 @@ impl ShellSession {
             FrontendConfig::default()
         };
 
-        if let Some(scale) = opts.scale {
-            config.scale_mode = scale;
-        }
-        if let Some(eye_care) = opts.eye_care {
-            config.eye_care = eye_care;
-        }
-        if let Some(fps_tier) = opts.fps_tier {
-            config.fps_tier = fps_tier;
-        }
-        if opts.fullscreen {
-            config.fullscreen = true;
-        }
+        let cli_overrides = CliConfigOverrides::from_launch_options(opts);
+        let config = cli_overrides.apply(&persisted_config);
 
         let env_throttle = std::env::var("WOLF_IDLE_THROTTLE").ok();
         let idle_throttle_effective = cli::resolve_idle_throttle(
@@ -488,9 +487,7 @@ impl ShellSession {
 
         let mut overlay = OverlayState::from_config(&config, idle_throttle_effective);
         if interactive_play && opts.frames.is_none() && game.on_title_screen() {
-            if let Some(path) = overlay.bg_resume.check_once(&save_dir) {
-                overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume { path }));
-            }
+            probe_bg_resume_with_validation(&mut overlay, &mut flight, &save_dir);
         }
 
         let mut input = InputRouter::new();
@@ -503,7 +500,8 @@ impl ShellSession {
 
         let startup_us = open_started.elapsed().as_micros() as u64;
         let expected_frames = opts.frames.unwrap_or(256).min(1_000_000) as usize;
-        let perf_collector = PerfCollector::with_capacity(startup_us, expected_frames);
+        let bench_mode = headless || opts.bench_json.is_some();
+        let perf_collector = PerfCollector::with_mode(startup_us, expected_frames, bench_mode);
 
         Ok(Self {
             opts: opts.clone(),
@@ -511,6 +509,8 @@ impl ShellSession {
             save_dir,
             config_dir,
             config,
+            persisted_config,
+            cli_overrides,
             idle_throttle_effective,
             flight,
             game,
@@ -596,6 +596,27 @@ impl ShellSession {
     #[must_use]
     pub fn take_pending_saf_action(&mut self) -> Option<PendingSafAction> {
         self.pending_saf_action.take()
+    }
+
+    /// Returns `true` while an Android SAF picker launch request is queued.
+    #[must_use]
+    pub const fn has_pending_saf_action(&self) -> bool {
+        self.pending_saf_action.is_some()
+    }
+
+    /// Returns `true` after [`Self::shutdown_clean`] has completed.
+    #[must_use]
+    pub const fn is_shutdown(&self) -> bool {
+        self.shutdown_done
+    }
+
+    /// Toggles fullscreen preference interactively, clearing any one-shot `--fullscreen`
+    /// CLI override and persisting the updated config. Returns the new fullscreen state.
+    pub fn toggle_fullscreen_config(&mut self) -> bool {
+        self.config.fullscreen = !self.config.fullscreen;
+        self.cli_overrides.clear_fullscreen();
+        self.save_config_best_effort();
+        self.config.fullscreen
     }
 
     /// Builds a [`WheelContext`] from the current overlay and WOLF runtime state.
@@ -732,16 +753,17 @@ impl ShellSession {
 
     /// Opens the native save-file dialog (or queues an Android SAF export picker request)
     /// to export all transferable saves into a `.zip` archive.
-    pub fn trigger_save_export(&mut self) {
+    pub fn trigger_save_export(&mut self, owner_hwnd: Option<isize>) {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
-        self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
         #[cfg(target_os = "android")]
         {
+            let _ = owner_hwnd;
             match self.build_export_save_zip_bytes() {
                 Ok((payload, file_count)) => {
+                    self.overwrite_guard.release_guard = true;
                     self.flight
                         .record(&format!("save saf_export_queue files={file_count}"));
                     self.pending_saf_action = Some(PendingSafAction::Export {
@@ -750,6 +772,7 @@ impl ShellSession {
                     });
                 }
                 Err(err) => {
+                    self.overwrite_guard.release_guard = false;
                     self.overlay.show_toast(format!("导出失败：{err}"), 3.5);
                 }
             }
@@ -760,10 +783,13 @@ impl ShellSession {
             let dialog = FileDialogKind::SaveZip {
                 default_name: "ImoutoLife-saves.zip".to_owned(),
             };
-            match platform_dialog::pick_file(dialog, Some(&self.save_dir)) {
+            match platform_dialog::pick_file_with_owner(dialog, Some(&self.save_dir), owner_hwnd) {
                 Ok(Some(dest)) => self.export_saves_to_zip_path(&dest),
-                Ok(None) => {}
+                Ok(None) => {
+                    self.overwrite_guard.release_guard = false;
+                }
                 Err(err) => {
+                    self.overwrite_guard.release_guard = false;
                     self.overlay
                         .show_toast(format!("无法打开保存对话框：{err}"), 3.5);
                 }
@@ -776,6 +802,7 @@ impl ShellSession {
     pub fn export_saves_to_zip_path(&mut self, dest: &Path) {
         match save_transfer::export_save_zip(&self.save_dir, dest) {
             Ok(report) => {
+                self.overwrite_guard.release_guard = true;
                 self.flight.record(&format!(
                     "save export_zip files={}",
                     report.written_files.len()
@@ -794,6 +821,7 @@ impl ShellSession {
                 }));
             }
             Err(err) => {
+                self.overwrite_guard.release_guard = false;
                 self.overlay.show_toast(format!("导出失败：{err}"), 3.5);
             }
         }
@@ -801,24 +829,32 @@ impl ShellSession {
 
     /// Opens the native file picker (or queues an Android SAF import picker request)
     /// for importing a `.zip` save archive or single `.sav` file.
-    pub fn trigger_save_import(&mut self) {
+    pub fn trigger_save_import(&mut self, owner_hwnd: Option<isize>) {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
-        self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
         #[cfg(target_os = "android")]
         {
+            let _ = owner_hwnd;
+            self.overwrite_guard.release_guard = true;
             self.flight.record("save saf_import_queue");
             self.pending_saf_action = Some(PendingSafAction::Import);
         }
 
         #[cfg(not(target_os = "android"))]
         {
-            match platform_dialog::pick_file(FileDialogKind::OpenSaveOrZip, Some(&self.save_dir)) {
+            match platform_dialog::pick_file_with_owner(
+                FileDialogKind::OpenSaveOrZip,
+                Some(&self.save_dir),
+                owner_hwnd,
+            ) {
                 Ok(Some(path)) => self.begin_save_import_from_path(path),
-                Ok(None) => {}
+                Ok(None) => {
+                    self.overwrite_guard.release_guard = false;
+                }
                 Err(err) => {
+                    self.overwrite_guard.release_guard = false;
                     self.overlay
                         .show_toast(format!("无法打开文件对话框：{err}"), 3.5);
                 }
@@ -837,14 +873,20 @@ impl ShellSession {
             self.begin_save_import_from_path(staged_path);
             if self.overlay.modal.is_none() {
                 cleanup_saf_import_staged_files_in(&self.config_dir);
+                self.overwrite_guard.release_guard = false;
             }
+        } else {
+            self.overwrite_guard.release_guard = false;
         }
     }
 
     /// Processes a SAF export callback result delivered by Android `MainActivity`.
     pub fn handle_saf_export_result(&mut self, result: SafExportResult) {
         if apply_saf_export_result(&mut self.overlay, result) {
+            self.overwrite_guard.release_guard = true;
             self.flight.record("save saf_export_done");
+        } else {
+            self.overwrite_guard.release_guard = false;
         }
     }
 
@@ -853,7 +895,6 @@ impl ShellSession {
     pub fn begin_save_import_from_path(&mut self, path: PathBuf) {
         self.save_export_hovered = false;
         self.save_import_hovered = false;
-        self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
 
         let is_zip = path
@@ -864,24 +905,28 @@ impl ShellSession {
         if is_zip {
             match inspect_zip_for_import(&path) {
                 Ok(file_count) => {
+                    self.overwrite_guard.release_guard = true;
                     self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmSaveImport {
                         source_path: path,
                         file_count,
                     }));
                 }
                 Err(err) => {
+                    self.overwrite_guard.release_guard = false;
                     self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                 }
             }
         } else {
             match inspect_single_sav_for_import(&path) {
                 Ok(()) => {
+                    self.overwrite_guard.release_guard = true;
                     self.overlay.modal = Some(ModalState::new(ModalKind::SelectSavImportTarget {
                         source_path: path,
                         target_index: 1,
                     }));
                 }
                 Err(err) => {
+                    self.overwrite_guard.release_guard = false;
                     self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                 }
             }
@@ -889,6 +934,11 @@ impl ShellSession {
     }
 
     /// Reloads save metadata and runtime title state after an external save import.
+    ///
+    /// Reconstructs `Game` reusing the existing zero-copy `MediaPack`, primes the engine
+    /// init chain (`CE48/261/269/270/271/63`) and executes `boot()` (loading `TitleMap.mps`
+    /// and setting `boot_map_active`), immediately halts prior audio tracks, and schedules
+    /// GPU atlas page reclamation via [`RenderBridge::on_renderer_rebuilt`].
     pub fn reload_after_save_transfer(&mut self) {
         cleanup_saf_import_staged_files_in(&self.config_dir);
         self.delete_bg_resume_snapshot();
@@ -897,6 +947,7 @@ impl ShellSession {
         self.return_title_hovered = false;
         self.touch_skip_active = false;
         self.quick_dock.collapse();
+        self.quick_dock.suppress_skip();
         self.quick_dock.reset_input();
         self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
@@ -925,13 +976,21 @@ impl ShellSession {
             if let Some(src) = self.font_source.as_ref() {
                 let _ = fresh_game.set_font_metrics_slice((**src).as_ref());
             }
-            if fresh_game.start_title().is_ok() {
-                // Stop any previously playing tracks before switching to the fresh Game.
-                self.game.reset_to_title();
-                self.audio_bridge.pump_game_sounds(&mut self.game);
+
+            // Finish one-shot CE48 initialization before installing TitleMap.mps via
+            // `boot()` so immediate save loads cannot be overwritten by CE48, cancelling
+            // CE131 re-enters CE42 cleanly (`boot_map_active = true`), and engine services
+            // (`CE261/269/270/271/63`) stay active for new games.
+            fresh_game.prime_engine();
+            fresh_game.sounds.clear();
+            if fresh_game.boot().is_ok() {
+                // Immediately halt any previously playing BGM/BGS/SE without depending on
+                // queued sound commands on the old Game instance.
+                self.audio_bridge.stop_all();
 
                 self.game = fresh_game;
                 self.render_bridge = RenderBridge::new();
+                self.render_bridge.on_renderer_rebuilt();
                 self.input
                     .set_key_config(self.game.live_settings().key_config);
                 self.audio_bridge.pump_game_sounds(&mut self.game);
@@ -944,12 +1003,19 @@ impl ShellSession {
             }
         }
 
-        // Fallback when reconstructing Game fails: refresh summaries and reset to title in-place.
+        // Fallback when reconstructing Game fails: stop prior audio, refresh summaries,
+        // reset to title (`boot()` + `prime_engine()`), and reclaim GPU atlas pages.
+        self.audio_bridge.stop_all();
         self.game.invalidate_save_summaries();
         self.game.reset_to_title();
+        self.game.prime_engine();
+        self.render_bridge.on_renderer_rebuilt();
         self.input
             .set_key_config(self.game.live_settings().key_config);
+        self.audio_bridge.pump_game_sounds(&mut self.game);
         self.idle_frames = 0;
+        self.last_auto_saved_banner = false;
+        self.overlay.bg_resume.checked = true;
         self.flight.record("save reload_after_transfer_fallback");
         self.overlay.show_toast("已重新加载存档", 2.2);
     }
@@ -1052,6 +1118,7 @@ impl ShellSession {
             text_count: 0,
             quit_requested: self.game.quit_requested,
             idle_throttled,
+            device_lost: false,
         }
     }
 
@@ -1073,6 +1140,26 @@ impl ShellSession {
             self.render_bridge
                 .prepare_frame(&mut self.game, renderer, self.overlay.clean_view);
 
+        if perf.device_lost {
+            let idle_throttled = self.update_idle_tracking(
+                active_input,
+                touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
+            );
+            return StepSummary {
+                frame_index: self.frame_index,
+                frame_us,
+                atlas_sync_us: 0,
+                present_us: 0,
+                uploaded_pages: 0,
+                page_rebuilds: 0,
+                sprite_count: 0,
+                text_count: 0,
+                quit_requested: self.game.quit_requested,
+                idle_throttled,
+                device_lost: true,
+            };
+        }
+
         let chrome = self.chrome_context();
         let mut ui = ui_render::build_ui_overlay_with_chrome(
             &self.overlay,
@@ -1092,32 +1179,40 @@ impl ShellSession {
         if let Some((pos, alpha, pressed)) = self.gamepad_cursor_overlay {
             ui_render::append_gamepad_cursor(&mut ui, pos, alpha, pressed, viewport);
         }
-        if ui.is_empty() {
-            renderer.clear_ui_overlay();
-        } else {
-            renderer.set_ui_overlay(&ui.sdf_batches, &ui.text_items);
-        }
+        ui.submit_to_renderer(renderer);
 
         let present_started = Instant::now();
         renderer.present();
-        let present_us = present_started.elapsed().as_micros() as u64;
+        let mut present_us = present_started.elapsed().as_micros() as u64;
 
-        if !self.cjk_fallback_attempted
-            && !renderer.text_stats().missing.is_empty()
-            && (self.opts.touch_mode || cfg!(target_os = "android"))
-        {
+        if !self.cjk_fallback_attempted && self.render_bridge.has_missing_glyphs(renderer) {
             self.cjk_fallback_attempted = true;
-            if let Some(path) = font_loader::discover_android_cjk_fallback() {
+            let fallback_path = if self.opts.touch_mode || cfg!(target_os = "android") {
+                font_loader::discover_android_cjk_fallback()
+                    .or_else(font_loader::discover_windows_symbol_fallback)
+            } else {
+                font_loader::discover_windows_symbol_fallback()
+            };
+            if let Some(path) = fallback_path {
                 match self.try_install_fallback_font_path(renderer, &path) {
                     Ok(true) => {
-                        eprintln!(
-                            "[wolf-shell] android CJK fallback loaded: {}",
-                            path.display()
+                        eprintln!("[wolf-shell] lazy fallback font loaded: {}", path.display());
+                        // Re-submit logical scene + Pass 4 UI and re-present immediately so
+                        // cleared text buffers redraw with the new fallback font on this frame.
+                        let _ = self.render_bridge.prepare_frame(
+                            &mut self.game,
+                            renderer,
+                            self.overlay.clean_view,
                         );
+                        ui.submit_to_renderer(renderer);
+                        let retry_started = Instant::now();
+                        renderer.present();
+                        present_us =
+                            present_us.saturating_add(retry_started.elapsed().as_micros() as u64);
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        eprintln!("[wolf-shell] android CJK fallback failed: {err}");
+                        eprintln!("[wolf-shell] lazy fallback font failed: {err}");
                     }
                 }
             }
@@ -1165,6 +1260,7 @@ impl ShellSession {
             text_count: perf.text_count,
             quit_requested: self.game.quit_requested,
             idle_throttled,
+            device_lost: renderer.is_device_lost(),
         }
     }
 
@@ -1182,53 +1278,105 @@ impl ShellSession {
             self.auto_new_game_done = true;
         }
 
+        let blocking_overlay = self.overlay.any_blocking_overlay();
         let mut replayed_overwrite = false;
-        if self.overlay.any_blocking_overlay() {
+        let mut ff_any_source_active = false;
+        let frame_us = if blocking_overlay {
+            // Pause `Game::frame()` while a blocking shell overlay (modal, quick settings,
+            // backlog) is open so timed events, `auto_advance`, and playtime stay frozen.
             self.game.key_bits = 0;
             self.game.raw_keys.clear();
             self.game.mouse = [-1, -1];
             self.game.mouse_buttons = 0;
             self.game.wheel = 0;
-        } else if let Some(center) = self.overwrite_guard.take_confirmed_click() {
-            // Replay a 1-frame synthetic left click at the confirmed save slot's center
-            // so CE131 executes its native save flow and updates System.sav metadata.
-            replayed_overwrite = true;
-            self.game.key_bits = 0;
-            self.game.raw_keys.clear();
-            self.game.mouse = center;
-            self.game.mouse_buttons = MOUSE_LEFT;
-            self.game.wheel = 0;
-        } else if self.overwrite_guard.release_guard {
-            let key_config = self.game.live_settings().key_config;
-            let (key_bits, raw_keys, mouse_buttons) =
-                self.overwrite_guard.mask_guarded_input(&snap, &key_config);
-            self.game.key_bits = key_bits;
-            self.game.raw_keys.clear();
-            self.game.raw_keys.extend_from_slice(&raw_keys);
-            self.game.mouse = snap.mouse_pos;
-            self.game.mouse_buttons = mouse_buttons;
-            self.game.wheel = snap.wheel_delta;
+            0
         } else {
-            self.game.key_bits = snap.key_bits;
-            self.game.raw_keys.clear();
-            self.game.raw_keys.extend_from_slice(&snap.raw_keys);
-            if (self.gamepad_skip_held || self.touch_skip_active)
-                && !self.game.raw_keys.contains(&WOLF_KEY_CTRL_SKIP)
-            {
-                self.game.raw_keys.push(WOLF_KEY_CTRL_SKIP);
+            if let Some(center) = self.overwrite_guard.take_confirmed_click() {
+                // Replay a 1-frame synthetic left click at the confirmed save slot's center
+                // so CE131 executes its native save flow and updates System.sav metadata.
+                replayed_overwrite = true;
+                self.game.key_bits = 0;
+                self.game.raw_keys.clear();
+                self.game.mouse = center;
+                self.game.mouse_buttons = MOUSE_LEFT;
+                self.game.wheel = 0;
+            } else if self.overwrite_guard.release_guard {
+                let key_config = self.game.live_settings().key_config;
+                let (key_bits, raw_keys, mouse_buttons) =
+                    self.overwrite_guard.mask_guarded_input(&snap, &key_config);
+                self.game.key_bits = key_bits;
+                self.game.raw_keys.clear();
+                self.game.raw_keys.extend_from_slice(&raw_keys);
+                self.game.mouse = snap.mouse_pos;
+                self.game.mouse_buttons = mouse_buttons;
+                self.game.wheel = snap.wheel_delta;
+            } else {
+                self.game.key_bits = snap.key_bits;
+                self.game.raw_keys.clear();
+                self.game.raw_keys.extend_from_slice(&snap.raw_keys);
+                self.game.mouse = snap.mouse_pos;
+                self.game.mouse_buttons = snap.mouse_buttons;
+                self.game.wheel = snap.wheel_delta;
             }
-            self.game.mouse = snap.mouse_pos;
-            self.game.mouse_buttons = snap.mouse_buttons;
-            self.game.wheel = snap.wheel_delta;
-        }
 
-        let frame_started = Instant::now();
-        let _outcome = self.game.frame();
-        let frame_us = frame_started.elapsed().as_micros() as u64;
+            let rebind_or_settings_active = self
+                .game
+                .vm
+                .instances()
+                .iter()
+                .any(|instance| matches!(instance.event, 132 | 301 | 303));
+            let ff = evaluate_fast_forward(FastForwardContext {
+                hold_skip_active: snap.hold_skip_active,
+                quick_dock_skip_active: self.touch_skip_active
+                    || self.quick_dock.is_skip_requested(),
+                gamepad_skip_held: self.gamepad_skip_held,
+                message_active: self.game.message_active(),
+                choices_active: self.game.choices_active(),
+                overlay_open: false,
+                save_ui_active: self.game.save_grid_open(),
+                at_title: self.game.on_title_screen(),
+                rebind_or_settings_active,
+            });
+            if ff.clear_latched_skip_toggle {
+                self.touch_skip_active = false;
+                self.quick_dock.suppress_skip();
+            }
+            ff_any_source_active = ff.any_source_active;
+
+            let user_auto = self.game.auto_advance;
+            self.game.auto_advance = effective_auto_advance(user_auto, ff);
+            let frame_started = Instant::now();
+            let _outcome = self.game.frame();
+            let elapsed = frame_started.elapsed().as_micros() as u64;
+            self.game.auto_advance = user_auto;
+            elapsed
+        };
 
         self.frame_index = self.frame_index.saturating_add(1);
 
-        if self.overlay.bg_resume.pending_delete {
+        if let Some(failed_path) = self.game.take_load_failure() {
+            let file_name = failed_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("存档");
+            let is_bg_resume = file_name.eq_ignore_ascii_case(BG_RESUME_FILENAME);
+            self.flight.record(&format!("load failed file={file_name}"));
+            eprintln!("[wolf-shell] load failed: {}", failed_path.display());
+            if is_bg_resume {
+                self.overlay
+                    .show_toast("恢复上次进度失败：存档可能已损坏", 3.5);
+            } else if wolf_game::savegame::has_valid_previous_save(&failed_path) {
+                self.overlay.show_toast(
+                    format!("读取 {file_name} 失败：存档已损坏（存在 .prev 备份）"),
+                    4.0,
+                );
+            } else {
+                self.overlay
+                    .show_toast(format!("读取 {file_name} 失败：存档可能已损坏"), 3.5);
+            }
+        }
+
+        if !blocking_overlay && self.overlay.bg_resume.pending_delete {
             self.overlay.bg_resume.pending_delete = false;
             self.delete_bg_resume_snapshot();
         }
@@ -1238,17 +1386,19 @@ impl ShellSession {
             self.audio_bridge.prewarm_common_se();
         }
 
-        let auto_banner = self.game.auto_saved_banner();
-        if self.game.manual_saved() || auto_banner {
-            self.delete_bg_resume_snapshot();
-        }
-        if auto_banner && !self.last_auto_saved_banner {
-            if let Some(slot) = self.config.auto_save_slot {
-                self.overlay
-                    .show_toast(format!("已自动保存到存档槽 {slot}"), 2.5);
+        if !blocking_overlay {
+            let auto_banner = self.game.auto_saved_banner();
+            if self.game.manual_saved() || auto_banner {
+                self.delete_bg_resume_snapshot();
             }
+            if auto_banner && !self.last_auto_saved_banner {
+                if let Some(slot) = self.config.auto_save_slot {
+                    self.overlay
+                        .show_toast(format!("已自动保存到存档槽 {slot}"), 2.5);
+                }
+            }
+            self.last_auto_saved_banner = auto_banner;
         }
-        self.last_auto_saved_banner = auto_banner;
 
         // Deferred one-time `_bg_resume.sav` check for `EntryMode::Boot` once splashes finish.
         if !self.headless
@@ -1259,9 +1409,7 @@ impl ShellSession {
             && self.game.on_title_screen()
             && self.overlay.modal.is_none()
         {
-            if let Some(path) = self.overlay.bg_resume.check_once(&self.save_dir) {
-                self.overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume { path }));
-            }
+            probe_bg_resume_with_validation(&mut self.overlay, &mut self.flight, &self.save_dir);
         }
 
         if let Some(toast) = self.overlay.toast.as_mut() {
@@ -1272,8 +1420,7 @@ impl ShellSession {
 
         let active_input = had_input
             || replayed_overwrite
-            || self.gamepad_skip_held
-            || self.touch_skip_active
+            || ff_any_source_active
             || snap.key_bits != 0
             || snap.mouse_buttons != 0
             || snap.wheel_delta != 0
@@ -1296,30 +1443,32 @@ impl ShellSession {
         self.idle_throttle_effective && self.idle_frames >= IDLE_THROTTLE_AFTER_FRAMES
     }
 
-    /// Executes the 5-branch Android Back router and applies the resulting shell or game action.
-    pub fn handle_android_back(&mut self) -> AndroidBackAction {
-        let on_root_title =
-            self.game.on_title_screen() && !self.game.in_submenu() && !self.game.save_grid_open();
-        let action = dispatch_android_back_core(
+    /// Executes the Android Back router with root-title distinction and applies the
+    /// resulting shell or game action.
+    pub fn handle_android_back(&mut self) -> AndroidBackOutcome {
+        let on_root_title = self.game.is_on_root_title_menu();
+        let outcome = dispatch_android_back_core(
             &mut self.overlay,
             &mut self.input,
             &mut self.overwrite_guard,
             on_root_title,
         );
-        if action == AndroidBackAction::CloseModal {
+        if outcome == AndroidBackOutcome::CloseModal {
             let _ = self.handle_modal_decision(ModalDecision::Cancel);
         }
-        action
+        outcome
     }
 
-    /// Executes the 6-branch Escape key router and applies the resulting shell or game action.
+    /// Executes the 6-branch Escape key router with root-title distinction and applies
+    /// the resulting shell or game action.
     pub fn handle_escape(&mut self) -> EscapeAction {
+        let on_root_title = self.game.is_on_root_title_menu();
         let ctx = self.overlay.escape_context(
             self.game.in_submenu(),
             self.game.save_grid_open(),
             self.game.on_title_screen(),
         );
-        let action = route_escape(ctx);
+        let action = route_escape_with_root_title(ctx, on_root_title);
         match action {
             EscapeAction::CloseModal => {
                 let _ = self.handle_modal_decision(ModalDecision::Cancel);
@@ -1356,6 +1505,7 @@ impl ShellSession {
         match change {
             QuickSettingsChange::EyeCare(preset) => {
                 self.config.eye_care = preset;
+                self.cli_overrides.clear_eye_care();
                 self.overlay.quick_settings.eye_care = preset;
                 if let Some(r) = renderer {
                     r.set_eye_care(eye_care_mode_for(preset));
@@ -1363,6 +1513,7 @@ impl ShellSession {
             }
             QuickSettingsChange::ScaleMode(preset) => {
                 self.config.scale_mode = preset;
+                self.cli_overrides.clear_scale();
                 self.overlay.quick_settings.scale_mode = preset;
                 if let Some(r) = renderer {
                     r.set_scale_mode(preset.to_render_mode());
@@ -1398,6 +1549,14 @@ impl ShellSession {
         };
         match (modal.kind, decision) {
             (ModalKind::RecoverBgResume { path }, ModalDecision::Confirm) => {
+                if let Err(err) = validate_bg_resume_file(&path) {
+                    self.overlay.bg_resume.pending_delete = false;
+                    self.delete_bg_resume_snapshot();
+                    self.flight.record("load bg_resume_corrupt");
+                    eprintln!("[wolf-shell] corrupt _bg_resume.sav rejected: {err}");
+                    self.overlay.show_toast("恢复上次进度失败：存档已损坏", 3.5);
+                    return false;
+                }
                 // Keep `_bg_resume.sav` on disk until the queued `request_load` executes in `Game::frame()`.
                 self.overlay.bg_resume.pending_delete = true;
                 self.flight.record("load bg_resume");
@@ -1489,6 +1648,7 @@ impl ShellSession {
                         }));
                     }
                     Err(err) => {
+                        self.overwrite_guard.release_guard = false;
                         self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                     }
                 }
@@ -1536,6 +1696,7 @@ impl ShellSession {
                         }));
                     }
                     Err(err) => {
+                        self.overwrite_guard.release_guard = false;
                         self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                     }
                 }
@@ -1637,6 +1798,7 @@ impl ShellSession {
     /// Cycles the presentation FPS tier (`High -> Med -> Low -> High`) and shows a toast.
     pub fn cycle_fps_tier(&mut self) -> FpsTier {
         self.config.fps_tier = self.config.fps_tier.next();
+        self.cli_overrides.clear_fps_tier();
         self.save_config_best_effort();
         self.overlay.show_toast(
             format!("帧率上限：{} FPS", self.config.fps_tier.target_fps()),
@@ -1669,39 +1831,62 @@ impl ShellSession {
         }
     }
 
-    /// Handles window focus gain or OS resume: resumes audio playback.
+    /// Cleans up any stale `_bg_resume.sav` upon returning to foreground without modifying
+    /// audio pause state (used by the event loop before calling its unified audio sync).
+    pub fn on_focus_gained_deferred_audio(&mut self) {
+        let recovering_bg = self.overlay.bg_resume.pending_delete
+            || matches!(
+                self.overlay.modal.as_ref().map(|m| &m.kind),
+                Some(ModalKind::RecoverBgResume { .. })
+            );
+        if !recovering_bg {
+            self.delete_bg_resume_snapshot();
+        }
+    }
+
+    /// Handles window focus gain or OS resume: cleans stale `_bg_resume.sav` and resumes audio.
     pub fn on_focus_gained(&mut self) {
+        self.on_focus_gained_deferred_audio();
         self.audio_bridge.resume();
     }
 
-    /// Persists settings and records a clean shutdown marker in `flight_recorder.log`.
-    /// Idempotent across multiple calls.
+    /// Persists dirty `System.sav` settings (volume and key bindings) and `frontend.cfg`
+    /// without marking clean exit (called during OS suspension as well as shutdown).
+    pub fn persist_dirty_settings(&mut self) {
+        if !self.headless && self.opts.capture.is_none() && self.game.settings_dirty() {
+            let _ = self.game.save_system_settings();
+        }
+        self.save_config_best_effort();
+    }
+
+    /// Persists settings, cleans temporary/background-resume files, and records a clean
+    /// shutdown marker in `flight_recorder.log`. Idempotent across multiple calls.
     pub fn shutdown_clean(&mut self) {
         if self.shutdown_done {
             return;
         }
         self.shutdown_done = true;
 
-        if !self.headless && self.opts.capture.is_none() && self.game.settings_dirty() {
-            let _ = self.game.save_system_settings();
-        }
+        self.delete_bg_resume_snapshot();
         cleanup_saf_import_staged_files_in(&self.config_dir);
-        self.save_config_best_effort();
+        self.persist_dirty_settings();
         self.flight.mark_clean_exit();
     }
 
     /// Saves `frontend.cfg` atomically when running interactively or when `--config-dir`
-    /// was explicitly supplied.
+    /// was explicitly supplied, preserving persisted values for untouched CLI overrides.
     pub fn save_config_best_effort(&self) {
         if !self.headless || self.opts.config_dir.is_some() {
-            let _ = self
-                .config
-                .save_atomic(&self.config_dir.join(CONFIG_FILENAME));
+            let merged = self
+                .cli_overrides
+                .merge_for_save(&self.persisted_config, &self.config);
+            let _ = merged.save_atomic(&self.config_dir.join(CONFIG_FILENAME));
         }
     }
 
     fn save_bg_resume_snapshot(&mut self) {
-        if self.headless
+        if self.shutdown_done
+            || self.headless
             || self.overlay.modal.is_some()
             || self.game.on_title_screen()
             || self.game.save_grid_open()
@@ -1718,14 +1903,7 @@ impl ShellSession {
     }
 
     fn delete_bg_resume_snapshot(&self) {
-        let path = self.save_dir.join(BG_RESUME_FILENAME);
-        if path.is_file() {
-            let _ = fs::remove_file(&path);
-        }
-        let tmp = self.save_dir.join(format!("{BG_RESUME_FILENAME}.tmp"));
-        if tmp.is_file() {
-            let _ = fs::remove_file(&tmp);
-        }
+        delete_bg_resume_files_in(&self.save_dir);
     }
 
     /// Builds a finalized [`BenchReport`] from the session's accumulated timing,
@@ -1904,46 +2082,131 @@ fn apply_saf_export_result(overlay: &mut OverlayState, result: SafExportResult) 
     }
 }
 
-/// Pure 5-branch Android Back dispatch over `overlay`, `input`, and `overwrite_guard`.
+/// Converts a relative path to an absolute path anchored to the current working directory.
+fn make_absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
+    }
+}
+
+/// Removes `_bg_resume.sav`, `_bg_resume.sav.tmp`, and `_bg_resume.sav.prev` if present.
+fn delete_bg_resume_files_in(save_dir: &Path) {
+    for name in [
+        BG_RESUME_FILENAME.to_owned(),
+        format!("{BG_RESUME_FILENAME}.tmp"),
+        format!("{BG_RESUME_FILENAME}.prev"),
+    ] {
+        let path = save_dir.join(name);
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Validates `_bg_resume.sav` in memory via `wolf_save::SaveFile::parse` within
+/// [`save_transfer::MAX_SAV_BYTES`].
+fn validate_bg_resume_file(path: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|err| format!("cannot open bg_resume: {err}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() == 0 {
+            return Err("bg_resume file is empty".to_owned());
+        }
+        if meta.len() as usize > save_transfer::MAX_SAV_BYTES {
+            return Err("bg_resume file exceeds size limit".to_owned());
+        }
+    }
+    let mut limited = file.take((save_transfer::MAX_SAV_BYTES as u64) + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read bg_resume: {err}"))?;
+    if bytes.is_empty() || bytes.len() > save_transfer::MAX_SAV_BYTES {
+        return Err("bg_resume payload size invalid".to_owned());
+    }
+    wolf_save::SaveFile::parse(&bytes)
+        .map(|_| ())
+        .map_err(|err| format!("invalid bg_resume save: {err}"))
+}
+
+/// Probes `save_dir` once for `_bg_resume.sav`, pre-validating via `SaveFile::parse`.
 ///
-/// For `AndroidBackAction::CloseModal`, the caller finishes dismissal via
+/// Opens [`ModalKind::RecoverBgResume`] when valid and newer than formal saves; cleans
+/// stale or corrupt snapshots automatically and displays a toast when a corrupt snapshot
+/// was discarded.
+fn probe_bg_resume_with_validation(
+    overlay: &mut OverlayState,
+    flight: &mut CrashFlightRecorder,
+    save_dir: &Path,
+) {
+    if overlay.bg_resume.checked {
+        return;
+    }
+    let bg_path = save_dir.join(BG_RESUME_FILENAME);
+    match overlay.bg_resume.check_once(save_dir) {
+        Some(path) => match validate_bg_resume_file(&path) {
+            Ok(()) => {
+                overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume { path }));
+            }
+            Err(err) => {
+                delete_bg_resume_files_in(save_dir);
+                flight.record("bg_resume corrupt_discarded");
+                eprintln!("[wolf-shell] discarded corrupt _bg_resume.sav: {err}");
+                overlay.show_toast("上次中断进度已损坏，已自动清理", 3.5);
+            }
+        },
+        None => {
+            // Silently remove stale/empty `_bg_resume.sav` superseded by a newer formal save.
+            if bg_path.is_file() {
+                delete_bg_resume_files_in(save_dir);
+            }
+        }
+    }
+}
+
+/// Pure Android Back dispatch over `overlay`, `input`, and `overwrite_guard` with
+/// root-title vs submenu distinction.
+///
+/// For `AndroidBackOutcome::CloseModal`, the caller finishes dismissal via
 /// `ShellSession::handle_modal_decision(ModalDecision::Cancel)`.
 fn dispatch_android_back_core(
     overlay: &mut OverlayState,
     input: &mut InputRouter,
     overwrite_guard: &mut OverwriteGuard,
     on_root_title: bool,
-) -> AndroidBackAction {
+) -> AndroidBackOutcome {
     let ctx = AndroidBackContext {
         modal_open: overlay.modal.is_some(),
         quick_settings_open: overlay.quick_settings.open,
         backlog_open: overlay.backlog.open,
         clean_view: overlay.clean_view,
     };
-    let action = quick_dock::route_android_back(ctx);
-    match action {
-        AndroidBackAction::CloseModal => {}
-        AndroidBackAction::CloseQuickSettings => {
+    let outcome = quick_dock::route_android_back_with_title(ctx, on_root_title);
+    match outcome {
+        AndroidBackOutcome::CloseModal => {}
+        AndroidBackOutcome::CloseQuickSettings => {
             overlay.quick_settings.close();
         }
-        AndroidBackAction::CloseBacklog => {
+        AndroidBackOutcome::CloseBacklog => {
             overlay.backlog.close();
         }
-        AndroidBackAction::ExitCleanView => {
+        AndroidBackOutcome::ExitCleanView => {
             overlay.clean_view = false;
         }
-        AndroidBackAction::ForwardCancelOrConfirmExit => {
-            if on_root_title {
-                overwrite_guard.release_guard = true;
-                input.clear_on_focus_loss();
-                overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
-            } else {
-                input.latch_key_press(KeyCode::Escape);
-                input.release_key(KeyCode::Escape);
-            }
+        AndroidBackOutcome::ConfirmQuit => {
+            overwrite_guard.release_guard = true;
+            input.clear_on_focus_loss();
+            overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
+        }
+        AndroidBackOutcome::ForwardCancelToGame => {
+            input.latch_key_press(KeyCode::Escape);
+            input.release_key(KeyCode::Escape);
         }
     }
-    action
+    outcome
 }
 
 /// Loads `path` via [`font_loader::load_font_source`] and registers it onto `renderer`
@@ -1968,76 +2231,12 @@ fn install_fallback_font_path_into(
 /// Validates a `.zip` archive in memory and counts its valid transferable `.sav` files
 /// prior to opening [`ModalKind::ConfirmSaveImport`].
 fn inspect_zip_for_import(path: &Path) -> Result<usize, String> {
-    let meta = fs::metadata(path).map_err(|err| format!("无法读取文件信息：{err}"))?;
-    if !meta.is_file() {
-        return Err("所选路径不是有效文件".to_owned());
-    }
-    if meta.len() as usize > MAX_IMPORT_ZIP_BYTES {
-        return Err("压缩包体积超过 64 MiB 上限".to_owned());
-    }
-    let zip_bytes = fs::read(path).map_err(|err| format!("读取压缩包失败：{err}"))?;
-    let entries = save_transfer::read_zip_entries(&zip_bytes)?;
-
-    let mut seen = HashSet::new();
-    for (raw_name, payload) in entries {
-        if raw_name.is_empty()
-            || raw_name.starts_with('/')
-            || raw_name.contains('\\')
-            || raw_name.contains('\0')
-            || raw_name.contains("..")
-            || raw_name.contains(':')
-        {
-            return Err(format!("压缩包包含不安全路径：{raw_name:?}"));
-        }
-        if raw_name.eq_ignore_ascii_case("Save/") && payload.is_empty() {
-            continue;
-        }
-        let flat = if raw_name.len() > 5 && raw_name.as_bytes()[..5].eq_ignore_ascii_case(b"Save/")
-        {
-            &raw_name[5..]
-        } else {
-            raw_name.as_str()
-        };
-        if flat.contains('/') {
-            return Err(format!("压缩包包含不支持的子目录：{raw_name:?}"));
-        }
-        if flat.eq_ignore_ascii_case("manifest.txt") {
-            continue;
-        }
-        if !save_transfer::is_transferable_save_name(flat) {
-            return Err(format!("压缩包包含非存档文件：{flat:?}"));
-        }
-        let key = flat.to_ascii_lowercase();
-        if !seen.insert(key) {
-            return Err(format!("压缩包包含重复存档项：{flat}"));
-        }
-        save_transfer::validate_save_bytes(&payload, flat)?;
-    }
-
-    if seen.is_empty() {
-        return Err("压缩包中未找到有效的 .sav 存档文件".to_owned());
-    }
-    Ok(seen.len())
+    save_transfer::inspect_save_zip(path)
 }
 
 /// Validates a single `.sav` file in memory prior to opening [`ModalKind::SelectSavImportTarget`].
 fn inspect_single_sav_for_import(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|err| format!("无法读取文件信息：{err}"))?;
-    if !meta.is_file() {
-        return Err("所选路径不是有效文件".to_owned());
-    }
-    if meta.len() as usize > save_transfer::MAX_SAV_BYTES {
-        return Err(format!(
-            "单个存档超过 {} 字节上限",
-            save_transfer::MAX_SAV_BYTES
-        ));
-    }
-    let bytes = fs::read(path).map_err(|err| format!("读取存档失败：{err}"))?;
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("save.sav");
-    save_transfer::validate_save_bytes(&bytes, label)
+    save_transfer::inspect_single_sav(path)
 }
 
 #[cfg(test)]
@@ -2376,35 +2575,35 @@ mod tests {
         overlay.clean_view = true;
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
-            AndroidBackAction::CloseModal
+            AndroidBackOutcome::CloseModal
         );
 
         // Branch 2: quick settings next.
         overlay.modal = None;
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
-            AndroidBackAction::CloseQuickSettings
+            AndroidBackOutcome::CloseQuickSettings
         );
         assert!(!overlay.quick_settings.open);
 
         // Branch 3: backlog next.
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
-            AndroidBackAction::CloseBacklog
+            AndroidBackOutcome::CloseBacklog
         );
         assert!(!overlay.backlog.open);
 
         // Branch 4: clean-view next.
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
-            AndroidBackAction::ExitCleanView
+            AndroidBackOutcome::ExitCleanView
         );
         assert!(!overlay.clean_view);
 
         // Branch 5a: root title opens ConfirmQuit modal and arms release_guard.
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
-            AndroidBackAction::ForwardCancelOrConfirmExit
+            AndroidBackOutcome::ConfirmQuit
         );
         assert!(matches!(
             overlay.modal.as_ref().map(|m| &m.kind),
@@ -2417,7 +2616,7 @@ mod tests {
         guard.release_guard = false;
         assert_eq!(
             dispatch_android_back_core(&mut overlay, &mut input, &mut guard, false),
-            AndroidBackAction::ForwardCancelOrConfirmExit
+            AndroidBackOutcome::ForwardCancelToGame
         );
         assert!(overlay.modal.is_none());
         let snap = input.consume_logic_frame_input();

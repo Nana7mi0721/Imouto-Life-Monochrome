@@ -421,18 +421,125 @@ fn build_font_system_with(
         .filter(|bytes| !bytes.is_empty())
         .map(|bytes| Arc::new(bytes.to_vec()) as SharedFontBytes)
         .collect();
-    build_font_system_sources(&primary, &fallback_sources)
+    let (system, id, family, fallback_ids, _) =
+        build_font_system_sources(&primary, &fallback_sources)?;
+    Ok((system, id, family, fallback_ids))
+}
+
+/// Compute the horizontal double-stamp offset for synthetic bold when the loaded
+/// font family has no true bold face (static weight >= 600 or variable `wght` axis).
+#[must_use]
+fn synthetic_bold_offset(size_px: f32) -> f32 {
+    (size_px * 0.03).clamp(0.5, 1.0)
+}
+
+/// Adjust per-stamp opacity for two-pass synthetic bold so overlapping strokes
+/// composite to `alpha` (`1 - (1 - a')^2 == a`) instead of over-darkening.
+#[must_use]
+fn synthetic_bold_stamp_alpha(alpha: u8) -> u8 {
+    match alpha {
+        0 => 0,
+        255 => 255,
+        a => {
+            let norm = f32::from(a) / 255.0;
+            let per_stamp = 1.0 - (1.0 - norm).sqrt();
+            (per_stamp * 255.0).round().clamp(1.0, 255.0) as u8
+        }
+    }
+}
+
+/// Inspects a single SFNT table directory at `offset` for an OpenType `fvar`
+/// `wght` axis capable of reaching bold (`>= 600.0`).
+fn sfnt_has_variable_bold(bytes: &[u8], offset: usize) -> bool {
+    let Some(header) = bytes.get(offset..offset.saturating_add(12)) else {
+        return false;
+    };
+    let sfnt_ver = &header[0..4];
+    if sfnt_ver != [0, 1, 0, 0] && sfnt_ver != b"OTTO" && sfnt_ver != b"true" && sfnt_ver != b"typ1"
+    {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let records_start = offset.saturating_add(12);
+    for i in 0..num_tables {
+        let rec_off = records_start.saturating_add(i.saturating_mul(16));
+        let Some(rec) = bytes.get(rec_off..rec_off.saturating_add(16)) else {
+            break;
+        };
+        if &rec[0..4] != b"fvar" {
+            continue;
+        }
+        let fvar_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let fvar_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        let Some(fvar) = bytes.get(fvar_off..fvar_off.saturating_add(fvar_len)) else {
+            return false;
+        };
+        if fvar.len() < 16 {
+            return false;
+        }
+        let axes_offset = u16::from_be_bytes([fvar[4], fvar[5]]) as usize;
+        let axis_count = u16::from_be_bytes([fvar[8], fvar[9]]) as usize;
+        let axis_size = u16::from_be_bytes([fvar[10], fvar[11]]) as usize;
+        if axis_size < 20 {
+            return false;
+        }
+        for a in 0..axis_count {
+            let a_off = axes_offset.saturating_add(a.saturating_mul(axis_size));
+            let Some(axis) = fvar.get(a_off..a_off.saturating_add(20)) else {
+                break;
+            };
+            if &axis[0..4] == b"wght" {
+                let max_fixed = i32::from_be_bytes([axis[12], axis[13], axis[14], axis[15]]);
+                let max_weight = max_fixed as f32 / 65536.0;
+                if max_weight >= 600.0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `bytes` (TTF/OTF or TTC collection) exposes a variable
+/// `wght` axis whose maximum weight is at least `600`.
+fn font_bytes_has_variable_bold(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        for i in 0..num_fonts.min(128) {
+            let off_pos = 12usize.saturating_add(i.saturating_mul(4));
+            let Some(off_bytes) = bytes.get(off_pos..off_pos.saturating_add(4)) else {
+                break;
+            };
+            let font_off =
+                u32::from_be_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]])
+                    as usize;
+            if sfnt_has_variable_bold(bytes, font_off) {
+                return true;
+            }
+        }
+        return false;
+    }
+    sfnt_has_variable_bold(bytes, 0)
+}
+
+/// Returns `true` if `face` belongs to `family`.
+fn face_matches_family(face: &fontdb::FaceInfo, family: &str) -> bool {
+    face.families.iter().any(|(name, _)| name == family)
 }
 
 /// Zero-copy counterpart of [`build_font_system_with`] using `fontdb::Source::Binary`.
 fn build_font_system_sources(
     primary: &SharedFontBytes,
     fallbacks: &[SharedFontBytes],
-) -> Result<(FontSystem, fontdb::ID, String, Vec<fontdb::ID>), TextError> {
+) -> Result<(FontSystem, fontdb::ID, String, Vec<fontdb::ID>, bool), TextError> {
     if primary.as_ref().as_ref().is_empty() {
         return Err(TextError::EmptyFont);
     }
     let mut db = fontdb::Database::new();
+    let primary_var_bold = font_bytes_has_variable_bold(primary.as_ref().as_ref());
     let primary_ids = db.load_font_source(fontdb::Source::Binary(Arc::clone(primary)));
     let (id, family) = {
         let face = db.faces().next().ok_or(TextError::FontRejected)?;
@@ -443,8 +550,14 @@ fn build_font_system_sources(
             .ok_or(TextError::FontRejected)?;
         (face.id, family)
     };
+    let mut primary_has_real_bold = primary_var_bold;
     let mut fallback_ids: Vec<fontdb::ID> = Vec::new();
     for fid in primary_ids {
+        if let Some(face) = db.face(fid) {
+            if face.weight.0 >= 600 && face_matches_family(face, &family) {
+                primary_has_real_bold = true;
+            }
+        }
         if fid != id && !fallback_ids.contains(&fid) {
             fallback_ids.push(fid);
         }
@@ -453,15 +566,21 @@ fn build_font_system_sources(
         if source.as_ref().as_ref().is_empty() {
             continue;
         }
+        let source_var_bold = font_bytes_has_variable_bold(source.as_ref().as_ref());
         let added = db.load_font_source(fontdb::Source::Binary(Arc::clone(source)));
         for fid in added {
+            if let Some(face) = db.face(fid) {
+                if face_matches_family(face, &family) && (face.weight.0 >= 600 || source_var_bold) {
+                    primary_has_real_bold = true;
+                }
+            }
             if fid != id && !fallback_ids.contains(&fid) {
                 fallback_ids.push(fid);
             }
         }
     }
     let system = FontSystem::new_with_locale_and_db(LOCALE.to_string(), db);
-    Ok((system, id, family, fallback_ids))
+    Ok((system, id, family, fallback_ids, primary_has_real_bold))
 }
 
 /// Characters in `buffer` that neither the primary face nor a named fallback can draw.
@@ -579,6 +698,8 @@ pub struct TextRenderer {
     fallback_ids: Vec<fontdb::ID>,
     /// Family name to ask cosmic-text for; empty until `set_font` / `set_font_source`.
     font_family: String,
+    /// True when the primary family has a native bold face (`weight >= 600` or variable `wght`).
+    primary_has_real_bold: bool,
     /// Logical canvas size the pass renders into.
     screen: [u32; 2],
     /// Everything `prepare` produced for the current single-layer frame.
@@ -592,7 +713,8 @@ impl TextRenderer {
     ///
     /// `target_format` must match the texture the render pass targets
     /// (`crate::FRAME_FORMAT` for the game canvas), because glyphon bakes it into
-    /// its pipeline.
+    /// its pipeline. Uses `ColorMode::Accurate` for sRGB targets and `ColorMode::Web`
+    /// for UNORM targets so gamma-encoded glyph colours are not darkened twice.
     #[must_use]
     pub fn new(
         device: &Device,
@@ -601,7 +723,13 @@ impl TextRenderer {
         screen_size: [u32; 2],
     ) -> Self {
         let cache = Cache::new(device);
-        let mut atlas = TextAtlas::new(device, queue, &cache, target_format);
+        let color_mode = if target_format.is_srgb() {
+            glyphon::ColorMode::Accurate
+        } else {
+            glyphon::ColorMode::Web
+        };
+        let mut atlas =
+            TextAtlas::with_color_mode(device, queue, &cache, target_format, color_mode);
         let glyphs =
             GlyphonTextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
         let mut viewport = Viewport::new(device, &cache);
@@ -628,6 +756,7 @@ impl TextRenderer {
             font_id: None,
             fallback_ids: Vec::new(),
             font_family: String::new(),
+            primary_has_real_bold: false,
             screen,
             frame: PreparedFrame::default(),
             layer_frames: Vec::new(),
@@ -683,11 +812,13 @@ impl TextRenderer {
         let Some(primary) = sources.first() else {
             return Err(TextError::EmptyFont);
         };
-        let (system, id, family, fallback_ids) = build_font_system_sources(primary, &sources[1..])?;
+        let (system, id, family, fallback_ids, primary_has_real_bold) =
+            build_font_system_sources(primary, &sources[1..])?;
         self.font_system = system;
         self.font_id = Some(id);
         self.fallback_ids = fallback_ids;
         self.font_family = family;
+        self.primary_has_real_bold = primary_has_real_bold;
         self.clear();
         Ok(())
     }
@@ -700,11 +831,19 @@ impl TextRenderer {
         let Some(primary) = self.font_id else {
             return Err(TextError::NoFont);
         };
+        let source_var_bold = font_bytes_has_variable_bold(source.as_ref().as_ref());
         let added = self
             .font_system
             .db_mut()
             .load_font_source(fontdb::Source::Binary(source));
         for id in added {
+            if let Some(face) = self.font_system.db().face(id) {
+                if face_matches_family(face, &self.font_family)
+                    && (face.weight.0 >= 600 || source_var_bold)
+                {
+                    self.primary_has_real_bold = true;
+                }
+            }
             if id != primary && !self.fallback_ids.contains(&id) {
                 self.fallback_ids.push(id);
             }
@@ -735,6 +874,12 @@ impl TextRenderer {
     #[must_use]
     pub fn font_family(&self) -> Option<&str> {
         self.font_id.map(|_| self.font_family.as_str())
+    }
+
+    /// Whether synthetic bold double-stamping is active for `weight >= 600` items.
+    #[must_use]
+    pub const fn uses_synthetic_bold(&self) -> bool {
+        self.font_id.is_some() && !self.primary_has_real_bold
     }
 
     /// Change the logical canvas the pass lays text out on.
@@ -770,6 +915,7 @@ impl TextRenderer {
             font_id,
             &self.fallback_ids,
             &self.font_family,
+            self.primary_has_real_bold,
             self.screen,
             items,
             &mut self.frame,
@@ -780,7 +926,8 @@ impl TextRenderer {
         }
 
         let areas = build_text_areas(&self.frame);
-        self.glyphs
+        if self
+            .glyphs
             .prepare(
                 device,
                 queue,
@@ -790,7 +937,23 @@ impl TextRenderer {
                 areas,
                 &mut self.swash,
             )
-            .map_err(|err| TextError::Prepare(format!("{err}")))?;
+            .is_err()
+        {
+            // AtlasFull or transient cache pressure: evict unused glyphs and retry once.
+            self.atlas.trim();
+            let retry_areas = build_text_areas(&self.frame);
+            self.glyphs
+                .prepare(
+                    device,
+                    queue,
+                    &mut self.font_system,
+                    &mut self.atlas,
+                    &self.viewport,
+                    retry_areas,
+                    &mut self.swash,
+                )
+                .map_err(|err| TextError::Prepare(format!("{err}")))?;
+        }
 
         Ok(self.frame.stats.clone())
     }
@@ -829,6 +992,7 @@ impl TextRenderer {
                 font_id,
                 &self.fallback_ids,
                 &self.font_family,
+                self.primary_has_real_bold,
                 self.screen,
                 items,
                 layer_frame,
@@ -844,13 +1008,15 @@ impl TextRenderer {
                     total.missing.push(ch);
                 }
             }
+        }
 
-            if layer_frame.placed.is_empty() {
-                continue;
-            }
-            let areas = build_text_areas(layer_frame);
-            self.layer_glyphs[idx]
-                .prepare(
+        let mut trimmed = false;
+        let mut idx = 0;
+        while idx < layers.len() {
+            let layer_frame = &self.layer_frames[idx];
+            if !layer_frame.placed.is_empty() {
+                let areas = build_text_areas(layer_frame);
+                if let Err(err) = self.layer_glyphs[idx].prepare(
                     device,
                     queue,
                     &mut self.font_system,
@@ -858,8 +1024,17 @@ impl TextRenderer {
                     &self.viewport,
                     areas,
                     &mut self.swash,
-                )
-                .map_err(|err| TextError::Prepare(format!("{err}")))?;
+                ) {
+                    if !trimmed {
+                        trimmed = true;
+                        self.atlas.trim();
+                        idx = 0;
+                        continue;
+                    }
+                    return Err(TextError::Prepare(format!("{err}")));
+                }
+            }
+            idx += 1;
         }
 
         self.frame.stats = total.clone();
@@ -944,11 +1119,13 @@ fn shape_buffer_into(
 }
 
 /// Shape every item into `frame` (buffers, placements and statistics).
+#[allow(clippy::too_many_arguments)]
 fn shape_items_into(
     font_system: &mut FontSystem,
     font_id: fontdb::ID,
     fallback_ids: &[fontdb::ID],
     family: &str,
+    primary_has_real_bold: bool,
     screen: [u32; 2],
     items: &[TextItem],
     frame: &mut PreparedFrame,
@@ -972,6 +1149,13 @@ fn shape_items_into(
             continue;
         }
 
+        let use_synthetic_bold = !primary_has_real_bold && item.weight >= 600;
+        let body_alpha = if use_synthetic_bold {
+            synthetic_bold_stamp_alpha(alpha)
+        } else {
+            alpha
+        };
+
         let mut buffer = Buffer::new(font_system, Metrics::new(size, size * LINE_HEIGHT_FACTOR));
         buffer.set_size(Some(bx.width), Some(bx.height));
         // CJK has no spaces, so WordOrGlyph breaks inside a word when needed.
@@ -986,7 +1170,7 @@ fn shape_items_into(
                 item.colour[0],
                 item.colour[1],
                 item.colour[2],
-                alpha,
+                body_alpha,
             ));
         buffer.set_text(
             &item.text,
@@ -1053,8 +1237,24 @@ fn shape_items_into(
             left: bx.left,
             top: bx.top,
             clip: bx.clip,
-            alpha,
+            alpha: body_alpha,
         });
+        if use_synthetic_bold {
+            let dx = synthetic_bold_offset(size);
+            let shifted_clip = [
+                bx.clip[0],
+                bx.clip[1],
+                (bx.clip[2] + dx.ceil() as i32).min(screen[0] as i32),
+                bx.clip[3],
+            ];
+            frame.placed.push(Placed {
+                buffer: body,
+                left: bx.left + dx,
+                top: bx.top,
+                clip: shifted_clip,
+                alpha: body_alpha,
+            });
+        }
     }
 }
 
@@ -1244,7 +1444,7 @@ mod tests {
         };
 
         let primary: SharedFontBytes = Arc::new(ttc_bytes);
-        let (mut system, primary_id, _family, fallback_ids) =
+        let (mut system, primary_id, _family, fallback_ids, _) =
             build_font_system_sources(&primary, &[]).expect("parse multi-face .ttc");
 
         let all_faces: Vec<(fontdb::ID, String, u16)> = system
@@ -1686,6 +1886,94 @@ mod tests {
         assert!(
             count_pixels(&frame, |p| p[0] > 0 && p[1] == 0 && p[2] == 0) > 10,
             "red outline missing from the alpha path"
+        );
+    }
+
+    #[test]
+    fn synthetic_bold_offset_and_alpha_helpers_behave_conservatively() {
+        assert_eq!(synthetic_bold_offset(10.0), 0.5);
+        assert!((synthetic_bold_offset(20.0) - 0.6).abs() < 1e-5);
+        assert_eq!(synthetic_bold_offset(64.0), 1.0);
+
+        assert_eq!(synthetic_bold_stamp_alpha(0), 0);
+        assert_eq!(synthetic_bold_stamp_alpha(255), 255);
+        // Two stamps of `stamp` composite to 1 - (1 - s)^2 ≈ 0.50 -> 128.
+        let half_stamp = synthetic_bold_stamp_alpha(128);
+        let s = f32::from(half_stamp) / 255.0;
+        let combined = ((1.0 - (1.0 - s) * (1.0 - s)) * 255.0).round() as i32;
+        assert!(
+            (combined - 128).abs() <= 2,
+            "double-stamp alpha mismatch: stamp={half_stamp}, combined={combined}"
+        );
+
+        // Minimal synthetic SFNT with an `fvar` `wght` axis reaching 700.
+        let mut fake_vf = vec![0u8; 64];
+        fake_vf[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        fake_vf[4..6].copy_from_slice(&1u16.to_be_bytes());
+        fake_vf[12..16].copy_from_slice(b"fvar");
+        fake_vf[20..24].copy_from_slice(&28u32.to_be_bytes()); // offset
+        fake_vf[24..28].copy_from_slice(&36u32.to_be_bytes()); // length
+        fake_vf[28 + 4..28 + 6].copy_from_slice(&16u16.to_be_bytes()); // axesArrayOffset
+        fake_vf[28 + 8..28 + 10].copy_from_slice(&1u16.to_be_bytes()); // axisCount
+        fake_vf[28 + 10..28 + 12].copy_from_slice(&20u16.to_be_bytes()); // axisSize
+        fake_vf[44..48].copy_from_slice(b"wght");
+        fake_vf[56..60].copy_from_slice(&(700i32 << 16).to_be_bytes());
+        assert!(font_bytes_has_variable_bold(&fake_vf));
+
+        // Lowering max weight to 500 must not report variable bold.
+        fake_vf[56..60].copy_from_slice(&(500i32 << 16).to_be_bytes());
+        assert!(!font_bytes_has_variable_bold(&fake_vf));
+        assert!(!font_bytes_has_variable_bold(&[]));
+    }
+
+    /// Non-sRGB UNORM framebuffers must use `ColorMode::Web` so mid-tone RGB values
+    /// land directly in the framebuffer without an unwanted `srgb_to_linear` pass.
+    #[test]
+    fn mid_tone_colours_are_not_darkened_on_unorm_target() {
+        let Some(mut renderer) = offscreen() else {
+            return;
+        };
+        let want = [200u8, 128, 64];
+        renderer.draw_text(&[TextItem::new("M", BODY_RECT, 96.0).with_colour(want)]);
+        renderer.present();
+        let frame = renderer.capture_rgba().expect("offscreen capture");
+
+        let mut peaks = [0u8; 3];
+        for px in frame.chunks_exact(4) {
+            for c in 0..3 {
+                peaks[c] = peaks[c].max(px[c]);
+            }
+        }
+        for c in 0..3 {
+            let delta = (i32::from(peaks[c]) - i32::from(want[c])).abs();
+            assert!(
+                delta <= 2,
+                "channel {c} darkened or shifted on Rgba8Unorm: got {peaks:?}, expected {want:?}"
+            );
+        }
+    }
+
+    /// When a static 400-weight font (such as `Lolita.ttf`) is asked to render
+    /// `weight = 700`, synthetic bold must visibly widen glyph coverage relative
+    /// to `weight = 400`.
+    #[test]
+    fn synthetic_bold_widens_static_regular_font_coverage() {
+        let Some(mut renderer) = offscreen() else {
+            return;
+        };
+        renderer.draw_text(&[TextItem::new("M", BODY_RECT, 96.0).with_weight(400)]);
+        renderer.present();
+        let regular = renderer.capture_rgba().expect("regular capture");
+
+        renderer.draw_text(&[TextItem::new("M", BODY_RECT, 96.0).with_weight(700)]);
+        renderer.present();
+        let bold = renderer.capture_rgba().expect("bold capture");
+
+        assert!(
+            lit(&bold) > lit(&regular),
+            "expected synthetic bold (weight 700) to light more pixels than regular (400): {} vs {}",
+            lit(&bold),
+            lit(&regular)
         );
     }
 }

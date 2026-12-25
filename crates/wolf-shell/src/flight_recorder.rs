@@ -34,20 +34,22 @@ pub struct CrashFlightRecorder {
     entries: VecDeque<String>,
     started_at: Instant,
     username: Option<String>,
+    env_paths: Vec<(String, &'static str)>,
     had_unclean_exit: bool,
     last_crash_log: Option<String>,
     clean_exit_recorded: bool,
 }
 
 impl CrashFlightRecorder {
-    /// Starts a new flight-recorder session in `dir`, detecting OS username from the
-    /// environment for log sanitization.
+    /// Starts a new flight-recorder session in `dir`, detecting OS username and common
+    /// profile/temp directory environment paths for log sanitization.
     ///
     /// If `dir/flight_recorder.log` already exists without a trailing clean-shutdown
     /// marker, its sanitized contents are preserved to `dir/last_crash_flight.log`.
     pub fn begin_session(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let username = detect_os_username();
-        Self::begin_session_with_username(dir, username)
+        let env_paths = detect_sensitive_env_paths();
+        Self::begin_session_with_username_and_env(dir, username, env_paths)
     }
 
     /// Starts a new session with an explicit username override (useful for tests).
@@ -55,6 +57,18 @@ impl CrashFlightRecorder {
         dir: impl Into<PathBuf>,
         username: Option<String>,
     ) -> io::Result<Self> {
+        Self::begin_session_with_username_and_env(dir, username, Vec::new())
+    }
+
+    /// Starts a new session with explicit username and environment-path overrides.
+    pub fn begin_session_with_username_and_env(
+        dir: impl Into<PathBuf>,
+        username: Option<String>,
+        mut env_paths: Vec<(String, &'static str)>,
+    ) -> io::Result<Self> {
+        env_paths.retain(|(path, _)| is_meaningful_env_path(path));
+        env_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
 
@@ -70,7 +84,8 @@ impl CrashFlightRecorder {
                 if let Some(line) = last_line {
                     if !has_clean_exit_marker(line) {
                         had_unclean_exit = true;
-                        let sanitized = sanitize_multiline(&prev_raw, username.as_deref());
+                        let sanitized =
+                            sanitize_multiline_with_env(&prev_raw, username.as_deref(), &env_paths);
                         if !sanitized.is_empty() {
                             write_text_atomic(&crash_path, &sanitized)?;
                             last_crash_log = Some(sanitized);
@@ -82,7 +97,8 @@ impl CrashFlightRecorder {
 
         if last_crash_log.is_none() && crash_path.is_file() {
             if let Ok(saved_raw) = fs::read_to_string(&crash_path) {
-                let sanitized = sanitize_multiline(&saved_raw, username.as_deref());
+                let sanitized =
+                    sanitize_multiline_with_env(&saved_raw, username.as_deref(), &env_paths);
                 if !sanitized.is_empty() {
                     last_crash_log = Some(sanitized);
                 }
@@ -94,6 +110,7 @@ impl CrashFlightRecorder {
             entries: VecDeque::with_capacity(MAX_ENTRIES),
             started_at: Instant::now(),
             username,
+            env_paths,
             had_unclean_exit,
             last_crash_log,
             clean_exit_recorded: false,
@@ -103,13 +120,22 @@ impl CrashFlightRecorder {
     }
 
     /// Appends a timestamped, sanitized event and flushes the active log to disk.
+    ///
+    /// Once [`Self::mark_clean_exit`] has completed, further events are ignored so a
+    /// late lifecycle callback cannot append after `[clean_exit]`.
     pub fn record(&mut self, event: &str) {
+        if self.clean_exit_recorded {
+            return;
+        }
         self.record_buffered(event);
         let _ = self.flush();
     }
 
     /// Appends a timestamped, sanitized event to the in-memory ring without flushing.
     pub fn record_buffered(&mut self, event: &str) {
+        if self.clean_exit_recorded {
+            return;
+        }
         let line = self.format_entry(event);
         if has_clean_exit_marker(&line) {
             self.clean_exit_recorded = true;
@@ -123,7 +149,11 @@ impl CrashFlightRecorder {
             return;
         }
         self.clean_exit_recorded = true;
-        let line = self.format_entry(&format!("{CLEAN_EXIT_MARKER} graceful"));
+        let uptime = self.started_at.elapsed().as_secs_f64();
+        let utc = format_utc_now();
+        // Protocol frame header and static marker carry no user data and must never be
+        // passed through username substitution.
+        let line = format!("{utc} +{uptime:.1}s {CLEAN_EXIT_MARKER} graceful");
         self.push_capped(line);
         let _ = self.flush();
     }
@@ -175,11 +205,20 @@ impl CrashFlightRecorder {
     }
 
     fn format_entry(&self, event: &str) -> String {
-        let clean = sanitize_line(event, self.username.as_deref());
         let uptime = self.started_at.elapsed().as_secs_f64();
         let utc = format_utc_now();
-        let combined = format!("{utc} +{uptime:.1}s {clean}");
-        sanitize_line(&combined, self.username.as_deref())
+        let trimmed = event.trim_start();
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, CLEAN_EXIT_MARKER) {
+            let clean_rest =
+                sanitize_line_with_env_paths(rest, self.username.as_deref(), &self.env_paths);
+            if clean_rest.is_empty() {
+                return format!("{utc} +{uptime:.1}s {CLEAN_EXIT_MARKER}");
+            }
+            return format!("{utc} +{uptime:.1}s {CLEAN_EXIT_MARKER} {clean_rest}");
+        }
+        // Only sanitize the event detail; never run substitution over the timestamp header.
+        let clean = sanitize_line_with_env_paths(event, self.username.as_deref(), &self.env_paths);
+        format!("{utc} +{uptime:.1}s {clean}")
     }
 
     fn push_capped(&mut self, line: String) {
@@ -203,12 +242,27 @@ impl CrashFlightRecorder {
 /// and environment variable leaks from a single log line.
 #[must_use]
 pub fn sanitize_line(raw: &str, username: Option<&str>) -> String {
+    sanitize_line_with_env_paths(raw, username, &[])
+}
+
+/// Redacts explicit environment directory prefixes in addition to the rules applied by
+/// [`sanitize_line`].
+#[must_use]
+pub fn sanitize_line_with_env_paths(
+    raw: &str,
+    username: Option<&str>,
+    env_paths: &[(String, &'static str)],
+) -> String {
     let single_line = raw.replace(['\r', '\n'], " ");
-    let mut out = redact_user_paths(single_line.trim());
+    let mut out = single_line.trim().to_owned();
+    let trimmed_user = username.map(str::trim).filter(|u| !u.is_empty());
+
+    out = redact_env_assignments(&out, trimmed_user, env_paths);
+    out = redact_explicit_env_paths(&out, env_paths);
+    out = redact_user_paths(&out, trimmed_user);
     out = redact_sandbox_paths(&out);
-    out = redact_env_assignments(&out);
-    if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
-        out = replace_case_insensitive(&out, user, "<USER>");
+    if let Some(user) = trimmed_user {
+        out = replace_username_bounded(&out, user, "<USER>");
     }
     out
 }
@@ -216,9 +270,42 @@ pub fn sanitize_line(raw: &str, username: Option<&str>) -> String {
 fn detect_os_username() -> Option<String> {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
+        .or_else(|_| std::env::var("LOGNAME"))
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn detect_sensitive_env_paths() -> Vec<(String, &'static str)> {
+    const VARS: [(&str, &str); 6] = [
+        ("APPDATA", "<APPDATA>"),
+        ("LOCALAPPDATA", "<APPDATA>"),
+        ("TEMP", "<TEMP>"),
+        ("TMP", "<TEMP>"),
+        ("USERPROFILE", "<HOME>"),
+        ("HOME", "<HOME>"),
+    ];
+    let mut paths = Vec::new();
+    for (var, token) in VARS {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().trim_end_matches(['/', '\\']);
+            if is_meaningful_env_path(trimmed) {
+                paths.push((trimmed.to_owned(), token));
+            }
+        }
+    }
+    paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    paths
+}
+
+fn is_meaningful_env_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.len() < 4 {
+        return false;
+    }
+    // Reject bare roots like `C:` or `/tmp`? Keep `/tmp` excluded only if len < 4, and
+    // require at least one path separator so plain words cannot be misclassified.
+    trimmed.contains('/') || trimmed.contains('\\')
 }
 
 fn has_clean_exit_marker(line: &str) -> bool {
@@ -229,10 +316,27 @@ fn last_non_empty_line(raw: &str) -> Option<&str> {
     raw.lines().rev().map(str::trim).find(|l| !l.is_empty())
 }
 
-fn sanitize_multiline(raw: &str, username: Option<&str>) -> String {
+fn sanitize_multiline_with_env(
+    raw: &str,
+    username: Option<&str>,
+    env_paths: &[(String, &'static str)],
+) -> String {
     let mut lines: VecDeque<String> = VecDeque::new();
     for line in raw.lines() {
-        let clean = sanitize_line(line, username);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = if let Some((header, detail)) = split_timestamp_header(trimmed) {
+            let sanitized_detail = sanitize_line_with_env_paths(detail, username, env_paths);
+            if sanitized_detail.is_empty() {
+                header.to_owned()
+            } else {
+                format!("{header} {sanitized_detail}")
+            }
+        } else {
+            sanitize_line_with_env_paths(trimmed, username, env_paths)
+        };
         if !clean.is_empty() {
             lines.push_back(clean);
             while lines.len() > MAX_ENTRIES {
@@ -241,6 +345,79 @@ fn sanitize_multiline(raw: &str, username: Option<&str>) -> String {
         }
     }
     cap_lines_to_bytes(lines.iter().map(String::as_str), MAX_BYTES)
+}
+
+/// Splits a canonical `YYYY-MM-DDTHH:MM:SSZ +N.Ns <detail>` prefix so re-sanitizing an
+/// existing log file never corrupts its timestamp header.
+fn split_timestamp_header(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 24
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[19] != b'Z'
+        || bytes[20] != b' '
+        || bytes[21] != b'+'
+    {
+        return None;
+    }
+    let after_plus = &line[22..];
+    let s_pos = after_plus.find("s ")?;
+    let uptime_part = &after_plus[..s_pos];
+    if uptime_part.is_empty() || !uptime_part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let header_end = 22 + s_pos + 1;
+    let detail_start = header_end + 1;
+    Some((&line[..header_end], &line[detail_start..]))
+}
+
+fn redact_explicit_env_paths(input: &str, env_paths: &[(String, &'static str)]) -> String {
+    if env_paths.is_empty() {
+        return input.to_owned();
+    }
+    let mut out = input.to_owned();
+    for (raw_path, token) in env_paths {
+        let normalized = raw_path.trim().trim_end_matches(['/', '\\']);
+        if !is_meaningful_env_path(normalized) {
+            continue;
+        }
+        out = replace_path_prefix(&out, normalized, token);
+        // Also match forward-slash representation of Windows env paths.
+        if normalized.contains('\\') {
+            let slash_variant = normalized.replace('\\', "/");
+            out = replace_path_prefix(&out, &slash_variant, token);
+        }
+    }
+    out
+}
+
+fn replace_path_prefix(input: &str, prefix: &str, replacement: &str) -> String {
+    if prefix.is_empty() {
+        return input.to_owned();
+    }
+    if prefix.is_ascii() {
+        let nb = prefix.as_bytes();
+        let ib = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < ib.len() {
+            if i + nb.len() <= ib.len() && ib[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                let end = i + nb.len();
+                let boundary_ok = end == ib.len() || is_segment_stop(ib[end]);
+                if boundary_ok {
+                    out.push_str(replacement);
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return out;
+    }
+    input.replace(prefix, replacement)
 }
 
 fn serialized_byte_len(entries: &VecDeque<String>) -> usize {
@@ -300,67 +477,63 @@ fn truncate_utf8_to_bytes(text: &mut String, max_bytes: usize) {
 
 /// Redacts Windows drive/UNC/MSYS user directories and Unix user home prefixes
 /// with `<HOME>`.
-fn redact_user_paths(input: &str) -> String {
+fn redact_user_paths(input: &str, username: Option<&str>) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
 
     while i < len {
-        // Case 1: Windows drive-rooted user profile prefix (e.g. drive + Users + segment)
-        if i + 8 <= len
+        // Case 1: Windows drive-rooted user profile prefix (`<drive>:\Users\<user>`).
+        if i + 9 <= len
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && is_path_sep(bytes[i + 2])
             && starts_with_ignore_ascii_case(&bytes[i + 3..], b"users")
-            && i + 8 < len
             && is_path_sep(bytes[i + 8])
         {
-            if let Some(end) = consume_segment_after_sep(bytes, i + 9) {
+            if let Some(end) = consume_user_segment(bytes, i + 9, bytes[i + 8], username) {
                 out.push_str("<HOME>");
                 i = end;
                 continue;
             }
         }
 
-        // Case 2: MSYS / Git-Bash `/c/Users/<user>`
+        // Case 2: MSYS / Git-Bash `/c/Users/<user>`.
         if i + 9 <= len
             && bytes[i] == b'/'
             && bytes[i + 1].is_ascii_alphabetic()
             && bytes[i + 2] == b'/'
             && starts_with_ignore_ascii_case(&bytes[i + 3..], b"users")
-            && i + 8 < len
             && is_path_sep(bytes[i + 8])
         {
-            if let Some(end) = consume_segment_after_sep(bytes, i + 9) {
+            if let Some(end) = consume_user_segment(bytes, i + 9, bytes[i + 8], username) {
                 out.push_str("<HOME>");
                 i = end;
                 continue;
             }
         }
 
-        // Case 3: Unix `/Users/<user>`
+        // Case 3: Rooted `/Users/<user>` or `\Users\<user>` (case-insensitive `Users`).
         if i + 7 <= len
-            && bytes[i] == b'/'
+            && is_path_sep(bytes[i])
             && starts_with_ignore_ascii_case(&bytes[i + 1..], b"users")
-            && i + 6 < len
             && is_path_sep(bytes[i + 6])
         {
-            if let Some(end) = consume_segment_after_sep(bytes, i + 7) {
+            if let Some(end) = consume_user_segment(bytes, i + 7, bytes[i + 6], username) {
                 out.push_str("<HOME>");
                 i = end;
                 continue;
             }
         }
 
-        // Case 4: Linux `/home/<user>`
+        // Case 4: Linux `/home/<user>`.
         if i + 6 <= len
             && bytes[i] == b'/'
             && starts_with_ignore_ascii_case(&bytes[i + 1..], b"home")
-            && i + 5 < len
             && is_path_sep(bytes[i + 5])
         {
-            if let Some(end) = consume_segment_after_sep(bytes, i + 6) {
+            if let Some(end) = consume_user_segment(bytes, i + 6, bytes[i + 5], username) {
                 out.push_str("<HOME>");
                 i = end;
                 continue;
@@ -417,18 +590,41 @@ fn redact_sandbox_paths(input: &str) -> String {
     out
 }
 
-/// Redacts `USERNAME=...`, `USERPROFILE=...`, and `HOME=...` assignments.
-fn redact_env_assignments(input: &str) -> String {
-    let bytes = input.as_bytes();
+/// Redacts `USERNAME=...`, `USER=...`, `LOGNAME=...`, `USERPROFILE=...`, `HOME=...`,
+/// `HOMEPATH=...`, `APPDATA=...`, `LOCALAPPDATA=...`, `TEMP=...`, and `TMP=...`
+/// assignments.
+fn redact_env_assignments(
+    input: &str,
+    username: Option<&str>,
+    env_paths: &[(String, &'static str)],
+) -> String {
+    // Normalize known paths inside the value first so unquoted values with spaces (e.g.
+    // `USERPROFILE=<drive>:\Users\<name>` or `APPDATA=<drive>:\Users\<name>\AppData\Roaming`)
+    // collapse into single whitespace-free tokens before assignment scanning.
+    let pre = redact_user_paths(&redact_explicit_env_paths(input, env_paths), username);
+    let bytes = pre.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
+
+    const PREFIXES: [&[u8]; 10] = [
+        b"LOCALAPPDATA=",
+        b"USERPROFILE=",
+        b"USERNAME=",
+        b"HOMEPATH=",
+        b"APPDATA=",
+        b"LOGNAME=",
+        b"HOME=",
+        b"TEMP=",
+        b"USER=",
+        b"TMP=",
+    ];
 
     while i < len {
         let at_word_start =
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if at_word_start {
-            let matched = [b"USERNAME=".as_slice(), b"USERPROFILE=", b"HOME="]
+            let matched = PREFIXES
                 .into_iter()
                 .find(|prefix| starts_with_ignore_ascii_case(&bytes[i..], prefix));
             if let Some(prefix) = matched {
@@ -442,6 +638,14 @@ fn redact_env_assignments(input: &str) -> String {
                     if end < len {
                         end += 1;
                     }
+                } else if let Some(user) = username {
+                    if let Some(after_user) = match_username_at(bytes, end, user) {
+                        end = after_user;
+                    } else {
+                        while end < len && !bytes[end].is_ascii_whitespace() {
+                            end += 1;
+                        }
+                    }
                 } else {
                     while end < len && !bytes[end].is_ascii_whitespace() {
                         end += 1;
@@ -452,7 +656,7 @@ fn redact_env_assignments(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap_or('\0');
+        let ch = pre[i..].chars().next().unwrap_or('\0');
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -478,16 +682,86 @@ fn consume_segment_after_sep(bytes: &[u8], start: usize) -> Option<usize> {
     (end > start).then_some(end)
 }
 
+/// Consumes the `<user>` path segment after `/Users/`, `\Users\`, or `/home/`.
+///
+/// Matches the known OS username first (including multi-word names like `"John Doe"`),
+/// and falls back to scanning space-containing segments that terminate at the matching
+/// path separator (e.g. `<drive>:\Users\Jane Smith\AppData`).
+fn consume_user_segment(
+    bytes: &[u8],
+    start: usize,
+    leading_sep: u8,
+    username: Option<&str>,
+) -> Option<usize> {
+    if let Some(user) = username {
+        if let Some(end) = match_username_at(bytes, start, user) {
+            return Some(end);
+        }
+    }
+
+    let first_end = consume_segment_after_sep(bytes, start)?;
+    if first_end < bytes.len() && bytes[first_end] == b' ' {
+        // Look ahead across up to 2 space-separated words if they close directly at the
+        // same path separator (e.g. `John Doe\AppData` or `John A Doe\AppData`), without
+        // crossing quotes, colons, or unrelated prose.
+        let mut cursor = first_end;
+        let mut extra_words = 0usize;
+        while cursor < bytes.len() && bytes[cursor] == b' ' && extra_words < 2 {
+            let word_start = cursor + 1;
+            let Some(word_end) = consume_segment_after_sep(bytes, word_start) else {
+                break;
+            };
+            extra_words += 1;
+            if word_end < bytes.len() && bytes[word_end] == leading_sep {
+                return Some(word_end);
+            }
+            cursor = word_end;
+        }
+    }
+    Some(first_end)
+}
+
+fn match_username_at(bytes: &[u8], start: usize, user: &str) -> Option<usize> {
+    let ub = user.as_bytes();
+    if ub.is_empty() || start + ub.len() > bytes.len() {
+        return None;
+    }
+    let matched = if user.is_ascii() {
+        bytes[start..start + ub.len()].eq_ignore_ascii_case(ub)
+    } else {
+        &bytes[start..start + ub.len()] == ub
+    };
+    if !matched {
+        return None;
+    }
+    let end = start + ub.len();
+    if end == bytes.len() || is_segment_stop(bytes[end]) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if starts_with_ignore_ascii_case(input.as_bytes(), prefix.as_bytes()) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Replaces occurrences of `needle` with `replacement`. For ASCII usernames, requires
+/// non-alphanumeric boundaries on both sides so short usernames (`"an"`, `"le"`, `"it"`,
+/// `"ex"`) cannot corrupt unrelated English words or log keywords.
+fn replace_username_bounded(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return input.to_owned();
     }
 
-    // Fast path for ASCII needles (the common case for OS usernames).
     if needle.is_ascii() {
         let nb = needle.as_bytes();
         let ib = input.as_bytes();
@@ -495,13 +769,18 @@ fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> Str
         let mut i = 0usize;
         while i < ib.len() {
             if i + nb.len() <= ib.len() && ib[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-                out.push_str(replacement);
-                i += nb.len();
-            } else {
-                let ch = input[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
+                let end = i + nb.len();
+                let left_ok = i == 0 || !ib[i - 1].is_ascii_alphanumeric();
+                let right_ok = end == ib.len() || !ib[end].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    out.push_str(replacement);
+                    i = end;
+                    continue;
+                }
             }
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
         }
         return out;
     }
@@ -669,5 +948,100 @@ mod tests {
         assert!(!second.last_crash_path().exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_clean_exit_substring_usernames_do_not_corrupt_clean_exit_or_timestamp() {
+        for user in ["an", "le", "it", "ex", "clean", "exit", "t", "z"] {
+            let dir = unique_temp_dir(&format!("short_user_{user}"));
+            {
+                let mut first =
+                    CrashFlightRecorder::begin_session_with_username(&dir, Some(user.to_owned()))
+                        .unwrap();
+                first.record(&format!("user {user} opened scene=title"));
+                first.mark_clean_exit();
+
+                // Verify the trailing clean_exit line keeps its intact UTC timestamp and marker.
+                let last_line = first.entries().back().expect("clean exit line").clone();
+                assert!(
+                    last_line.contains(CLEAN_EXIT_MARKER),
+                    "username '{user}' corrupted clean_exit marker in: {last_line}"
+                );
+                assert!(
+                    split_timestamp_header(&last_line).is_some(),
+                    "username '{user}' corrupted timestamp header in: {last_line}"
+                );
+
+                // Subsequent late records after mark_clean_exit must not overwrite the marker.
+                first.record("late suspend event");
+                assert_eq!(
+                    first.entries().back().map(String::as_str),
+                    Some(last_line.as_str())
+                );
+            }
+
+            let second =
+                CrashFlightRecorder::begin_session_with_username(&dir, Some(user.to_owned()))
+                    .unwrap();
+            assert!(
+                !second.had_unclean_exit(),
+                "username '{user}' caused false unclean-exit detection"
+            );
+            assert!(!second.last_crash_path().exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn sanitize_redacts_spaced_usernames_backslash_users_and_extra_env_vars() {
+        let spaced_win = format!(
+            "save failed at {}:\\{}\\{}\\AppData\\Roaming\\Save\\SaveData01.sav",
+            'C', "Users", "John Doe"
+        );
+        let cleaned = sanitize_line(&spaced_win, Some("John Doe"));
+        assert_eq!(
+            cleaned,
+            r"save failed at <HOME>\AppData\Roaming\Save\SaveData01.sav"
+        );
+        assert!(!cleaned.contains("John"));
+        assert!(!cleaned.contains("Doe"));
+
+        // Unknown spaced username in a Windows path still redacts both words before `\`.
+        let unknown_spaced = format!(
+            "file={}:\x5c{}\x5c{}\x5cAppData\x5cLocal\x5cTemp\x5cx.tmp",
+            'C', "USERS", "Jane Smith"
+        );
+        let cleaned_unknown = sanitize_line(&unknown_spaced, None);
+        assert_eq!(cleaned_unknown, r"file=<HOME>\AppData\Local\Temp\x.tmp");
+        assert!(!cleaned_unknown.contains("Jane"));
+        assert!(!cleaned_unknown.contains("Smith"));
+
+        // Bare `\Users\` (case-insensitive) such as Windows HOMEPATH values.
+        let backslash_users = sanitize_line(r"path \uSeRs\Alice\Documents\file.txt", None);
+        assert_eq!(backslash_users, r"path <HOME>\Documents\file.txt");
+
+        // Extended environment assignments (`APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, etc.).
+        let env_line = format!(
+            "APPDATA={}:\\Users\\John Doe\\AppData\\Roaming LOCALAPPDATA=D:\\Cache\\Local TEMP=E:\\TmpDir TMP=F:\\Tmp HOMEPATH=\\Users\\John Doe USERNAME=John Doe ok",
+            'C'
+        );
+        let cleaned_env = sanitize_line(&env_line, Some("John Doe"));
+        assert_eq!(cleaned_env, "<ENV> <ENV> <ENV> <ENV> <ENV> <ENV> ok");
+
+        // Raw env directory values outside the default Users root are scrubbed when passed via env_paths.
+        let env_paths = vec![
+            (
+                r"D:\Profiles\Secret\AppData\Roaming".to_owned(),
+                "<APPDATA>",
+            ),
+            (r"E:\CustomScratch\Temp".to_owned(), "<TEMP>"),
+            (r"D:\Profiles\Secret".to_owned(), "<HOME>"),
+        ];
+        let raw_path_line =
+            r"wrote D:\Profiles\Secret\AppData\Roaming\cfg and E:/CustomScratch/Temp/a.tmp";
+        let scrubbed = sanitize_line_with_env_paths(raw_path_line, None, &env_paths);
+        assert_eq!(scrubbed, r"wrote <APPDATA>\cfg and <TEMP>/a.tmp");
+        assert!(!scrubbed.contains("Secret"));
+        assert!(!scrubbed.contains("CustomScratch"));
     }
 }

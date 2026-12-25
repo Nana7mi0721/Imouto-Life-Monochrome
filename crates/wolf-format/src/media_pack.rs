@@ -15,7 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(any(not(unix), test))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -406,8 +408,18 @@ impl PackSource for File {
     }
 
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        self.seek(SeekFrom::Start(offset))?;
-        self.read_exact(buf)
+        #[cfg(unix)]
+        {
+            // pread64 does not read or mutate the shared kernel file offset (`f_pos`),
+            // preventing races if another handle was created via `dup()`.
+            use std::os::unix::fs::FileExt;
+            FileExt::read_exact_at(self, buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            self.seek(SeekFrom::Start(offset))?;
+            self.read_exact(buf)
+        }
     }
 }
 

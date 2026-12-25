@@ -20,6 +20,7 @@
 //! * while paused, rendering emits silence without advancing voice cursors or envelopes;
 //! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::decode::DecodedAudio;
@@ -35,6 +36,10 @@ pub const GAME_FPS: f32 = 60.0;
 /// one: a script that fires dozens of one-frame UI sounds must not grow the mix
 /// without bound, and dropping a tail is less audible than rejecting a new cue.
 pub const MAX_SE_VOICES: usize = 32;
+
+/// Pre-allocated capacity for voices retired on the real-time audio callback thread and
+/// deferred for drop on a non-real-time control thread.
+const MAX_RETIRED_VOICES: usize = MAX_SE_VOICES + 8;
 
 /// Minimum allowed playback pitch ratio (25% speed).
 pub const MIN_PITCH: f32 = 0.25;
@@ -202,9 +207,15 @@ impl VoiceSource {
             VoiceSource::Streaming(stream) => Some(stream.generation()),
         }
     }
+
+    fn cancel_stream(&self) {
+        if let VoiceSource::Streaming(stream) = self {
+            stream.cancel();
+        }
+    }
 }
 
-struct Voice {
+pub(crate) struct Voice {
     source: VoiceSource,
     looping: bool,
     volume: f32,
@@ -307,6 +318,12 @@ pub struct Mixer {
     /// Background ambience (`140` BGS): a second looping bus under the BGM.
     bgs: Option<Voice>,
     ses: Vec<Voice>,
+    /// Bounded queue of voices finished during real-time `render_into` callbacks,
+    /// deferred here so `drop(Voice)` never runs on the OS audio callback thread.
+    retired_voices: Vec<Voice>,
+    /// Shared flag set whenever `retired_voices` becomes non-empty, allowing `Engine`
+    /// to skip locking `Mixer` on idle frames.
+    has_retired: Arc<AtomicBool>,
     bgm_volume: f32,
     se_volume: f32,
     paused: bool,
@@ -317,18 +334,65 @@ pub struct Mixer {
 impl Mixer {
     /// Create a mixer targeting `out_rate` Hz and `out_channels` channels.
     pub fn new(out_rate: u32, out_channels: u16) -> Self {
+        Self::new_with_retired_flag(out_rate, out_channels, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn new_with_retired_flag(
+        out_rate: u32,
+        out_channels: u16,
+        has_retired: Arc<AtomicBool>,
+    ) -> Self {
         Mixer {
             out_rate,
             out_channels: out_channels.max(1),
             bgm: None,
             bgs: None,
-            ses: Vec::new(),
+            ses: Vec::with_capacity(MAX_SE_VOICES),
+            retired_voices: Vec::with_capacity(MAX_RETIRED_VOICES),
+            has_retired,
             bgm_volume: 1.0,
             se_volume: 1.0,
             paused: false,
             ducked: false,
             duck_gain: 1.0,
         }
+    }
+
+    /// Move a finished voice into `retired_voices` without reallocating or dropping on
+    /// the real-time callback thread. Streaming voices are cancelled immediately (non-blocking)
+    /// so their background decoder threads wake promptly.
+    fn retire_voice(&mut self, voice: Voice) {
+        voice.source.cancel_stream();
+        if self.retired_voices.len() < self.retired_voices.capacity() {
+            self.retired_voices.push(voice);
+            self.has_retired.store(true, Ordering::Release);
+        }
+    }
+
+    /// Number of finished voices currently awaiting control-thread drop.
+    pub fn retired_voice_count(&self) -> usize {
+        self.retired_voices.len()
+    }
+
+    /// Drop all retired voices on the caller's (non-real-time) thread, returning how many
+    /// were released. Preserves `retired_voices`'s pre-allocated capacity.
+    pub fn drain_retired(&mut self) -> usize {
+        let count = self.retired_voices.len();
+        self.retired_voices.clear();
+        self.has_retired.store(false, Ordering::Release);
+        count
+    }
+
+    /// Extract retired voices for dropping *outside* the `Mutex<Mixer>` critical section,
+    /// while preserving `retired_voices`'s pre-allocated capacity inside `Mixer`.
+    pub(crate) fn take_retired(&mut self) -> Vec<Voice> {
+        self.has_retired.store(false, Ordering::Release);
+        if self.retired_voices.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.retired_voices.len());
+        out.append(&mut self.retired_voices);
+        out
     }
 
     pub fn out_rate(&self) -> u32 {
@@ -348,7 +412,13 @@ impl Mixer {
     /// Pause or resume mixing. While paused, `render` / `render_into` emit silence without
     /// advancing any voice cursors, fades, or start delays.
     pub fn set_paused(&mut self, paused: bool) {
+        self.drain_retired();
         self.paused = paused;
+    }
+
+    pub(crate) fn set_paused_detached(&mut self, paused: bool) -> Vec<Voice> {
+        self.paused = paused;
+        self.take_retired()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -360,7 +430,13 @@ impl Mixer {
     /// When ducked, the master output smoothly ramps linearly over [`DUCK_RAMP_MS`] toward
     /// [`DUCK_GAIN`]; when unducked, it ramps back toward `1.0`.
     pub fn set_ducked(&mut self, ducked: bool) {
+        self.drain_retired();
         self.ducked = ducked;
+    }
+
+    pub(crate) fn set_ducked_detached(&mut self, ducked: bool) -> Vec<Voice> {
+        self.ducked = ducked;
+        self.take_retired()
     }
 
     /// True when master audio focus ducking is currently requested.
@@ -402,9 +478,28 @@ impl Mixer {
         fade_frames: u32,
         pitch: f32,
     ) {
+        self.drain_retired();
         let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
             .with_fade_in(fade_frames, self.out_rate);
         self.bgm = Some(voice);
+    }
+
+    pub(crate) fn replace_bgm_with_options(
+        &mut self,
+        audio: DecodedAudio,
+        looping: bool,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
+            .with_fade_in(fade_frames, self.out_rate);
+        if let Some(old) = self.bgm.replace(voice) {
+            old.source.cancel_stream();
+            out.push(old);
+        }
+        out
     }
 
     /// Start (or replace) the single BGM voice from a bounded-memory [`StreamingAudio`] source.
@@ -415,9 +510,27 @@ impl Mixer {
         fade_frames: u32,
         pitch: f32,
     ) {
+        self.drain_retired();
         let voice =
             Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         self.bgm = Some(voice);
+    }
+
+    pub(crate) fn replace_bgm_stream(
+        &mut self,
+        stream: StreamingAudio,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        let voice =
+            Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
+        if let Some(old) = self.bgm.replace(voice) {
+            old.source.cancel_stream();
+            out.push(old);
+        }
+        out
     }
 
     /// Start a new SE voice; multiple SE voices play concurrently.
@@ -443,6 +556,7 @@ impl Mixer {
         delay_frames: u32,
         pitch: f32,
     ) {
+        self.drain_retired();
         let mut voice = Voice::from_shared_audio(audio, false, volume, pitch);
         if delay_frames > 0 {
             voice.delay_left = game_frames_to_output(delay_frames, self.out_rate);
@@ -453,8 +567,28 @@ impl Mixer {
         self.ses.push(voice);
     }
 
+    pub(crate) fn push_se_shared(
+        &mut self,
+        audio: Arc<DecodedAudio>,
+        volume: f32,
+        delay_frames: u32,
+        pitch: f32,
+    ) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        let mut voice = Voice::from_shared_audio(audio, false, volume, pitch);
+        if delay_frames > 0 {
+            voice.delay_left = game_frames_to_output(delay_frames, self.out_rate);
+        }
+        if self.ses.len() >= MAX_SE_VOICES {
+            out.push(self.ses.remove(0));
+        }
+        self.ses.push(voice);
+        out
+    }
+
     /// Stop the BGM. `fade_frames` is a length in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgm(&mut self, fade_frames: u32) {
+        self.drain_retired();
         if fade_frames == 0 {
             self.bgm = None;
             return;
@@ -467,6 +601,26 @@ impl Mixer {
                 frames_total: total.max(1),
             });
         }
+    }
+
+    pub(crate) fn stop_bgm_detached(&mut self, fade_frames: u32) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        if fade_frames == 0 {
+            if let Some(old) = self.bgm.take() {
+                old.source.cancel_stream();
+                out.push(old);
+            }
+            return out;
+        }
+        if let Some(voice) = self.bgm.as_mut() {
+            let total =
+                ((fade_frames as f64 * self.out_rate as f64) / GAME_FPS as f64).round() as u32;
+            voice.fade = Some(FadeOut {
+                frames_left: total.max(1),
+                frames_total: total.max(1),
+            });
+        }
+        out
     }
 
     /// Start (or replace) the single BGS voice with an optional linear fade-in.
@@ -493,6 +647,7 @@ impl Mixer {
         fade_frames: u32,
         pitch: f32,
     ) {
+        self.drain_retired();
         let voice = Voice::from_shared_audio(Arc::new(audio), looping, volume, pitch)
             .with_fade_in(fade_frames, self.out_rate);
         self.bgs = Some(voice);
@@ -506,13 +661,32 @@ impl Mixer {
         fade_frames: u32,
         pitch: f32,
     ) {
+        self.drain_retired();
         let voice =
             Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
         self.bgs = Some(voice);
     }
 
+    pub(crate) fn replace_bgs_stream(
+        &mut self,
+        stream: StreamingAudio,
+        volume: f32,
+        fade_frames: u32,
+        pitch: f32,
+    ) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        let voice =
+            Voice::from_stream(stream, volume, pitch).with_fade_in(fade_frames, self.out_rate);
+        if let Some(old) = self.bgs.replace(voice) {
+            old.source.cancel_stream();
+            out.push(old);
+        }
+        out
+    }
+
     /// Stop the BGS. `fade_frames` is a length in game frames (60 fps); 0 stops immediately.
     pub fn stop_bgs(&mut self, fade_frames: u32) {
+        self.drain_retired();
         if fade_frames == 0 {
             self.bgs = None;
             return;
@@ -527,16 +701,49 @@ impl Mixer {
         }
     }
 
+    pub(crate) fn stop_bgs_detached(&mut self, fade_frames: u32) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        if fade_frames == 0 {
+            if let Some(old) = self.bgs.take() {
+                old.source.cancel_stream();
+                out.push(old);
+            }
+            return out;
+        }
+        if let Some(voice) = self.bgs.as_mut() {
+            let total =
+                ((fade_frames as f64 * self.out_rate as f64) / GAME_FPS as f64).round() as u32;
+            voice.fade = Some(FadeOut {
+                frames_left: total.max(1),
+                frames_total: total.max(1),
+            });
+        }
+        out
+    }
+
     /// Immediately stop every SE voice.
     ///
     /// Retail opcode 140 SE stops decode to `State::FreeAll` with no file name or voice
     /// id, so they clear the whole SE bus; there is no per-file stop in the data to model.
     pub fn stop_all_se(&mut self) {
+        self.drain_retired();
         self.ses.clear();
     }
 
+    pub(crate) fn stop_all_se_detached(&mut self) -> Vec<Voice> {
+        let mut out = self.take_retired();
+        out.append(&mut self.ses);
+        out
+    }
+
     pub fn set_bgm_volume(&mut self, volume: f32) {
+        self.drain_retired();
         self.bgm_volume = volume.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn set_bgm_volume_detached(&mut self, volume: f32) -> Vec<Voice> {
+        self.bgm_volume = volume.clamp(0.0, 1.0);
+        self.take_retired()
     }
 
     /// Update the gain of the currently playing BGM voice without restarting it.
@@ -573,7 +780,13 @@ impl Mixer {
     }
 
     pub fn set_se_volume(&mut self, volume: f32) {
+        self.drain_retired();
         self.se_volume = volume.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn set_se_volume_detached(&mut self, volume: f32) -> Vec<Voice> {
+        self.se_volume = volume.clamp(0.0, 1.0);
+        self.take_retired()
     }
 
     pub fn bgm_volume(&self) -> f32 {
@@ -694,12 +907,24 @@ impl Mixer {
         }
 
         if self.bgm.as_ref().is_some_and(|voice| voice.done) {
-            self.bgm = None;
+            if let Some(voice) = self.bgm.take() {
+                self.retire_voice(voice);
+            }
         }
         if self.bgs.as_ref().is_some_and(|voice| voice.done) {
-            self.bgs = None;
+            if let Some(voice) = self.bgs.take() {
+                self.retire_voice(voice);
+            }
         }
-        self.ses.retain(|voice| !voice.done);
+        let mut idx = 0;
+        while idx < self.ses.len() {
+            if self.ses[idx].done {
+                let voice = self.ses.remove(idx);
+                self.retire_voice(voice);
+            } else {
+                idx += 1;
+            }
+        }
     }
 }
 
@@ -848,5 +1073,67 @@ mod tests {
         let rendered = mixer.render(2000);
         let expected = 0.8 * DUCK_GAIN;
         assert!((rendered[rendered.len() - 1] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn render_into_defers_voice_drop_to_control_plane_without_reallocating() {
+        let mut mixer = Mixer::new(48_000, 1);
+        let initial_cap = mixer.retired_voices.capacity();
+        assert!(initial_cap >= MAX_RETIRED_VOICES);
+
+        let se_audio = Arc::new(constant_audio(0.5, 4, 48_000));
+        let bgm_audio = constant_audio(0.3, 4, 48_000);
+        let bgs_audio = constant_audio(0.2, 4, 48_000);
+
+        mixer.play_se_shared(Arc::clone(&se_audio), 1.0, 0, 1.0);
+        mixer.play_bgm(bgm_audio, false, 1.0);
+        mixer.play_bgs_with_fade(bgs_audio, false, 1.0, 0);
+        assert_eq!(Arc::strong_count(&se_audio), 2);
+
+        // Real-time render finishes all three voices without dropping them.
+        let mut buf = [0.0f32; 8];
+        mixer.render_into(&mut buf);
+        assert!(!mixer.bgm_playing());
+        assert!(!mixer.bgs_playing());
+        assert_eq!(mixer.se_count(), 0);
+        assert_eq!(mixer.retired_voice_count(), 3);
+        assert_eq!(
+            Arc::strong_count(&se_audio),
+            2,
+            "finished SE Arc must still be held in retired_voices during render_into"
+        );
+        assert_eq!(mixer.retired_voices.capacity(), initial_cap);
+
+        // Control-plane call drains retired_voices and releases the Arc.
+        mixer.set_ducked(false);
+        assert_eq!(mixer.retired_voice_count(), 0);
+        assert_eq!(Arc::strong_count(&se_audio), 1);
+        assert_eq!(mixer.retired_voices.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn retired_voices_stay_bounded_and_take_retired_preserves_capacity() {
+        let mut mixer = Mixer::new(48_000, 1);
+        let cap = mixer.retired_voices.capacity();
+
+        // Finish more voices than capacity without draining in between.
+        let mut buf = [0.0f32; 4];
+        for _ in 0..(MAX_RETIRED_VOICES + 10) {
+            mixer.ses.push(Voice::from_shared_audio(
+                Arc::new(constant_audio(0.1, 2, 48_000)),
+                false,
+                1.0,
+                1.0,
+            ));
+            mixer.render_into(&mut buf);
+        }
+        assert_eq!(mixer.retired_voice_count(), cap);
+        assert_eq!(mixer.retired_voices.capacity(), cap);
+
+        let taken = mixer.take_retired();
+        assert_eq!(taken.len(), cap);
+        assert_eq!(mixer.retired_voice_count(), 0);
+        assert_eq!(mixer.retired_voices.capacity(), cap);
+        drop(taken);
     }
 }

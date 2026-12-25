@@ -5,9 +5,14 @@
 //! UI state & SDF geometry builders, render/audio bridges, shared `ShellSession`
 //! runtime core, and the desktop `winit` application handler.
 //!
-//! The crate enforces `#![deny(unsafe_code)]` at the root; the sole localized
-//! `#[allow(unsafe_code)]` block lives in [`font_loader`] around read-only
-//! `memmap2::Mmap::map`.
+//! The crate enforces `#![deny(unsafe_code)]` at the root; localized
+//! `#[allow(unsafe_code)]` FFI/OS blocks live strictly in:
+//! - [`android_entry`] (Android-only `GameActivity` / JNI / `__android_log_write` bridge),
+//! - [`font_loader`] (read-only `memmap2::Mmap::map` for large system font files),
+//! - [`gamepad`] (Windows-only `LoadLibraryW` / `GetProcAddress` / `XInputGetState`),
+//! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
+//! - [`perf_stats`] (Windows-only `K32GetProcessMemoryInfo` working-set query),
+//! - [`platform_dialog`] (Windows-only `comdlg32` `GetOpenFileNameW` / `GetSaveFileNameW`).
 
 #![deny(unsafe_code)]
 
@@ -21,6 +26,7 @@ pub mod flight_recorder;
 pub mod font_loader;
 pub mod gamepad;
 pub mod input;
+pub mod localclock;
 pub mod perf_stats;
 pub mod platform_dialog;
 pub mod quick_dock;

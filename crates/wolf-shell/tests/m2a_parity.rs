@@ -18,17 +18,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use wolf_audio::{AudioError, AudioLoader};
 use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 use wolf_save::SaveFile;
-use wolf_shell::cli::{EntryMode, EyeCarePreset, LaunchOptions};
+use wolf_shell::android_entry::{SafExportResult, SafImportResult};
+use wolf_shell::audio_bridge::AudioBridge;
+use wolf_shell::cli::{EntryMode, EyeCarePreset, FpsTier, LaunchOptions};
+use wolf_shell::config::{FrontendConfig, CONFIG_FILENAME};
 use wolf_shell::flight_recorder::{CLEAN_EXIT_MARKER, FLIGHT_LOG_FILENAME};
+use wolf_shell::input::{EscapeAction, WOLF_KEY_CTRL_SKIP};
+use wolf_shell::quick_dock::{AndroidBackOutcome, QuickDockButton};
 use wolf_shell::session::{ShellSession, IDLE_THROTTLE_AFTER_FRAMES};
 use wolf_shell::ui_render::{build_logical_hud, build_ui_overlay, ViewportTransform};
 use wolf_shell::ui_state::{
     should_prompt_bg_resume, ModalDecision, ModalKind, ModalState, QuickSettingsChange,
     BG_RESUME_FILENAME,
 };
+use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
 
 /// Upper frame bound when auto-advancing from `EntryMode::MenuPrimed` into Day 1 room.
 const MAX_DAY1_ADVANCE_FRAMES: u64 = 3200;
@@ -282,13 +290,9 @@ fn parity_bg_resume_lifecycle_with_real_data() {
     let bg_parsed = SaveFile::parse(&bg_bytes).expect("_bg_resume.sav must be a valid WOLF save");
     assert!(bg_parsed.checksum_ok(), "_bg_resume.sav checksum must pass");
 
-    session.shutdown_clean();
-    let flight_log =
-        fs::read_to_string(env.config_dir.join(FLIGHT_LOG_FILENAME)).expect("read flight log");
-    assert!(
-        flight_log.contains(CLEAN_EXIT_MARKER),
-        "shutdown_clean must record {CLEAN_EXIT_MARKER}"
-    );
+    // Simulate OS kill while backgrounded (without calling `shutdown_clean`): `_bg_resume.sav`
+    // remains on disk for recovery on next launch.
+    drop(session);
 
     // Detection: `_bg_resume.sav` must be detected while only `System.sav` exists alongside it.
     assert_eq!(
@@ -300,7 +304,7 @@ fn parity_bg_resume_lifecycle_with_real_data() {
     // Reopen on title screen (`frames = None`, `capture = None`, `no_audio = true`) and verify
     // the recovery modal is automatically queued, then confirm it to restore Day 1 room.
     let title_opts = LaunchOptions {
-        data_root: Some(data_root),
+        data_root: Some(data_root.clone()),
         save_dir: Some(env.save_dir.clone()),
         config_dir: Some(env.config_dir.clone()),
         entry: EntryMode::MenuPrimed,
@@ -351,6 +355,17 @@ fn parity_bg_resume_lifecycle_with_real_data() {
         "_bg_resume.sav must be cleaned up after recovery load executes"
     );
 
+    // Returning to foreground (`on_focus_gained`) cleans up `_bg_resume.sav` and `.prev`.
+    recovered.on_focus_lost(true);
+    let bg_prev_path = env.save_dir.join(format!("{BG_RESUME_FILENAME}.prev"));
+    fs::write(&bg_prev_path, b"stale prev").expect("write stale .prev");
+    assert!(bg_resume_path.is_file());
+    recovered.on_focus_gained();
+    assert!(
+        !bg_resume_path.exists() && !bg_prev_path.exists(),
+        "on_focus_gained must clean both _bg_resume.sav and _bg_resume.sav.prev"
+    );
+
     // Write a new `_bg_resume.sav`, then write a formal `SaveData01.sav` via the shell save
     // modal path and step to verify `_bg_resume.sav` is removed and no longer prompted.
     recovered.on_focus_lost(true);
@@ -379,7 +394,55 @@ fn parity_bg_resume_lifecycle_with_real_data() {
         "should_prompt_bg_resume must return None once _bg_resume.sav is cleaned up"
     );
 
+    // Clean shutdown (`shutdown_clean`) must also delete `_bg_resume.sav` and record marker.
+    recovered.on_focus_lost(true);
+    assert!(bg_resume_path.is_file());
     recovered.shutdown_clean();
+    assert!(
+        !bg_resume_path.exists(),
+        "shutdown_clean must remove _bg_resume.sav on clean exit"
+    );
+    let flight_log =
+        fs::read_to_string(env.config_dir.join(FLIGHT_LOG_FILENAME)).expect("read flight log");
+    assert!(
+        flight_log.contains(CLEAN_EXIT_MARKER),
+        "shutdown_clean must record {CLEAN_EXIT_MARKER}"
+    );
+
+    // Corrupt `_bg_resume.sav` must be discarded with a toast rather than opening a modal.
+    let corrupt_env = IsolatedEnv::new("bg_resume_corrupt", &data_root);
+    let corrupt_bg = corrupt_env.save_dir.join(BG_RESUME_FILENAME);
+    fs::write(&corrupt_bg, b"corrupt wolf save payload").expect("write corrupt bg resume");
+    let corrupt_opts = LaunchOptions {
+        data_root: Some(data_root),
+        save_dir: Some(corrupt_env.save_dir.clone()),
+        config_dir: Some(corrupt_env.config_dir.clone()),
+        entry: EntryMode::MenuPrimed,
+        auto_new_game: false,
+        frames: None,
+        capture: None,
+        no_audio: true,
+        ..LaunchOptions::default()
+    };
+    let mut corrupt_session =
+        ShellSession::open(&corrupt_opts, false).expect("open corrupt bg resume session");
+    assert!(
+        corrupt_session.overlay.modal.is_none(),
+        "corrupt _bg_resume.sav must not open RecoverBgResume modal"
+    );
+    assert!(
+        !corrupt_bg.exists(),
+        "corrupt _bg_resume.sav must be cleaned automatically"
+    );
+    assert!(
+        corrupt_session
+            .overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("损坏")),
+        "corrupt _bg_resume.sav must notify player via toast"
+    );
+    corrupt_session.shutdown_clean();
     eprintln!("parity_bg_resume_lifecycle_with_real_data: arrived_frame={arrived_at} PASS");
 }
 
@@ -641,4 +704,318 @@ fn parity_idle_throttle_reaches_180_frame_threshold() {
         "parity_idle_throttle_reaches_180_frame_threshold: ready_at={ready_at} \
          threshold={IDLE_THROTTLE_AFTER_FRAMES} PASS"
     );
+}
+
+fn synthetic_pcm_wav_bytes(sample_i16: i16, frames: u32) -> Vec<u8> {
+    let data_bytes = frames * 2;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&48_000u32.to_le_bytes());
+    out.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for _ in 0..frames {
+        out.extend_from_slice(&sample_i16.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn parity_reload_after_save_transfer_primes_boot_and_stops_audio() {
+    let Some(data_root) = data_root_or_skip() else {
+        return;
+    };
+    let env = IsolatedEnv::new("reload_transfer", &data_root);
+    let viewport = ViewportTransform::identity();
+
+    let opts = LaunchOptions {
+        data_root: Some(data_root),
+        save_dir: Some(env.save_dir.clone()),
+        config_dir: Some(env.config_dir.clone()),
+        entry: EntryMode::MenuPrimed,
+        auto_new_game: true,
+        no_audio: true,
+        ..LaunchOptions::default()
+    };
+
+    let mut session = ShellSession::open(&opts, true).expect("open Day 1 session");
+    let mut renderer = Renderer::new_offscreen().expect("create offscreen renderer");
+    session.install_renderer_font(&mut renderer);
+    let _ = advance_to_day1_room(&mut session, MAX_DAY1_ADVANCE_FRAMES);
+    session.step_and_render(&mut renderer, false, viewport, None);
+
+    let slot1 = env.save_dir.join("SaveData01.sav");
+    session
+        .game
+        .save_to(&slot1)
+        .expect("save Day 1 to SaveData01.sav");
+
+    // Attach a deterministic null audio bridge with an active BGM track to verify S1-06.
+    let wav = Arc::new(synthetic_pcm_wav_bytes(12_000, 48_000));
+    let wav_clone = Arc::clone(&wav);
+    let loader: AudioLoader = Arc::new(move |key: &str| {
+        if key == "BGM/test.wav" {
+            Ok((*wav_clone).clone())
+        } else {
+            Err(AudioError::Io("not found".to_owned()))
+        }
+    });
+    session.audio_bridge = AudioBridge::null_with_loader(loader);
+    session.audio_bridge.sync_volumes(100, 100);
+    session
+        .audio_bridge
+        .drain_sound_commands(&mut vec![SoundCmd {
+            channel: SoundChannel::Bgm,
+            action: SoundAction::Play,
+            file: "BGM/test.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        }]);
+    let before_reload = session
+        .audio_bridge
+        .engine()
+        .expect("null engine")
+        .render_offline(64);
+    assert!(
+        session
+            .audio_bridge
+            .engine()
+            .expect("null engine")
+            .bgm_playing()
+            && before_reload.iter().any(|&s| s.abs() > 0.05),
+        "synthetic BGM must be playing prior to hot reload"
+    );
+
+    // Hot-reload after save transfer: must prime CE48, boot TitleMap.mps (`on_title_screen`),
+    // stop prior audio immediately, and schedule GPU atlas clear.
+    session.reload_after_save_transfer();
+    assert!(
+        session.game.on_title_screen(),
+        "reloaded game must be on title screen"
+    );
+    let after_reload = session
+        .audio_bridge
+        .engine()
+        .expect("null engine")
+        .render_offline(64);
+    assert!(
+        !session
+            .audio_bridge
+            .engine()
+            .expect("null engine")
+            .bgm_playing()
+            && after_reload.iter().all(|&s| s.abs() < 1e-4),
+        "reload_after_save_transfer must stop prior BGM immediately"
+    );
+
+    // Immediately load the saved Day 1 slot and step 160 frames (> CE48's 138-frame init):
+    // Day 1 HUD AP and map must survive intact because CE48 was already primed during reload.
+    session
+        .game
+        .load_save(&slot1)
+        .expect("load saved Day 1 slot after reload");
+    let _ = session
+        .game
+        .resume_loaded_map()
+        .expect("resume Day 1 map after reload");
+    for _ in 0..160 {
+        session.step_logic_only(false);
+    }
+    let rendered = session.step_and_render(&mut renderer, false, viewport, None);
+    assert!(!session.game.on_title_screen());
+    assert!(session.game.hud_action_points().is_some());
+    assert!(rendered.sprite_count > 0);
+    session.shutdown_clean();
+}
+
+#[test]
+fn parity_blocking_overlay_pauses_game_and_input_routing_and_cli_override_isolation() {
+    let Some(data_root) = data_root_or_skip() else {
+        return;
+    };
+    let env = IsolatedEnv::new("stage2_contracts", &data_root);
+    let viewport = ViewportTransform::identity();
+
+    // Persist a baseline `frontend.cfg` with High FPS and Off eye-care.
+    let baseline_cfg = FrontendConfig {
+        fps_tier: FpsTier::High,
+        eye_care: EyeCarePreset::Off,
+        ..FrontendConfig::default()
+    };
+    let cfg_path = env.config_dir.join(CONFIG_FILENAME);
+    baseline_cfg
+        .save_atomic(&cfg_path)
+        .expect("write baseline frontend.cfg");
+
+    // Launch with one-shot CLI overrides `--fps-tier low --eye-care night` (S1-13).
+    let opts = LaunchOptions {
+        data_root: Some(data_root.clone()),
+        save_dir: Some(env.save_dir.clone()),
+        config_dir: Some(env.config_dir.clone()),
+        entry: EntryMode::MenuPrimed,
+        fps_tier: Some(FpsTier::Low),
+        eye_care: Some(EyeCarePreset::Night),
+        auto_new_game: false,
+        no_audio: true,
+        ..LaunchOptions::default()
+    };
+    let mut session = ShellSession::open(&opts, true).expect("open CLI-override session");
+    let mut renderer = Renderer::new_offscreen().expect("create offscreen renderer");
+    session.install_renderer_font(&mut renderer);
+    assert_eq!(session.config.fps_tier, FpsTier::Low);
+    assert_eq!(session.config.eye_care, EyeCarePreset::Night);
+
+    // Step until parked directly on the root title menu (`is_on_root_title_menu()`).
+    for _ in 0..180 {
+        session.step_logic_only(false);
+        if session.game.is_on_root_title_menu() {
+            break;
+        }
+    }
+    assert!(
+        session.game.is_on_root_title_menu(),
+        "MenuPrimed title must reach root title menu"
+    );
+
+    // S4-02: Android Back on root title menu opens ConfirmQuit modal; dismissing closes it;
+    // Desktop Escape on root title menu opens QuickSettings directly.
+    assert_eq!(
+        session.handle_android_back(),
+        AndroidBackOutcome::ConfirmQuit
+    );
+    assert!(matches!(
+        session.overlay.modal.as_ref().map(|m| &m.kind),
+        Some(ModalKind::ConfirmQuit)
+    ));
+    assert_eq!(
+        session.handle_android_back(),
+        AndroidBackOutcome::CloseModal
+    );
+    assert!(session.overlay.modal.is_none());
+
+    assert_eq!(session.handle_escape(), EscapeAction::OpenQuickSettings);
+    assert!(session.overlay.quick_settings.open);
+    assert_eq!(session.handle_escape(), EscapeAction::CloseQuickSettings);
+    assert!(!session.overlay.quick_settings.open);
+
+    // S1-02: Failed SAF import/export or invalid path must clear `release_guard`.
+    let bad_sav = env.root.join("broken.sav");
+    fs::write(&bad_sav, b"not a valid wolf save").expect("write broken sav");
+    session.begin_save_import_from_path(bad_sav);
+    assert!(session.overlay.modal.is_none());
+    assert!(
+        !session.release_guard_active(),
+        "failed import validation must clear release_guard"
+    );
+    session.handle_saf_import_result(SafImportResult {
+        display_name: "corrupt.sav".to_owned(),
+        payload: Some(b"bad bytes".to_vec()),
+        error: None,
+    });
+    assert!(
+        !session.release_guard_active(),
+        "failed SAF import must clear release_guard"
+    );
+    session.handle_saf_export_result(SafExportResult {
+        success: false,
+        error: Some("write_failed".to_owned()),
+    });
+    assert!(
+        !session.release_guard_active(),
+        "failed SAF export must clear release_guard"
+    );
+
+    // S1-05: Polling `take_load_failure()` shows a toast when a corrupt save is requested.
+    let corrupt_slot = env.save_dir.join("SaveData02.sav");
+    fs::write(&corrupt_slot, b"corrupt save slot payload").expect("write corrupt slot");
+    session.overlay.toast = None;
+    session
+        .game
+        .request_load(&corrupt_slot)
+        .expect("queue load of corrupt slot");
+    session.step_logic_only(false);
+    assert!(
+        session
+            .overlay
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("SaveData02.sav")),
+        "corrupt slot load failure must notify player via toast"
+    );
+
+    // S1-13: Shutting down without interactive edits must NOT persist CLI overrides.
+    session.shutdown_clean();
+    let saved_cfg = FrontendConfig::load(&cfg_path).expect("reload frontend.cfg");
+    assert_eq!(
+        saved_cfg.fps_tier,
+        FpsTier::High,
+        "one-shot --fps-tier CLI override must not overwrite persisted frontend.cfg"
+    );
+    assert_eq!(
+        saved_cfg.eye_care,
+        EyeCarePreset::Off,
+        "one-shot --eye-care CLI override must not overwrite persisted frontend.cfg"
+    );
+
+    // S1-08 & S4-01: Blocking overlay pauses `Game::frame()` (freezing playtime & auto_advance),
+    // and fast-forward skip never injects `WOLF_KEY_CTRL_SKIP` into `game.raw_keys`.
+    let play_opts = LaunchOptions {
+        data_root: Some(data_root),
+        save_dir: Some(env.save_dir.clone()),
+        config_dir: Some(env.config_dir.clone()),
+        entry: EntryMode::MenuPrimed,
+        auto_new_game: true,
+        touch_mode: true,
+        no_audio: true,
+        ..LaunchOptions::default()
+    };
+    let mut play = ShellSession::open(&play_opts, true).expect("open Day 1 pause test");
+    let _ = advance_to_day1_room(&mut play, MAX_DAY1_ADVANCE_FRAMES);
+
+    let playtime_before = play.game.playtime_frames();
+    play.game.auto_advance = true;
+    assert!(play.toggle_quick_settings());
+    for _ in 0..30 {
+        play.step_and_render(&mut renderer, false, viewport, None);
+    }
+    assert_eq!(
+        play.game.playtime_frames(),
+        playtime_before,
+        "blocking QuickSettings overlay must pause Game::frame() and freeze playtime_frames"
+    );
+    assert!(!play.toggle_quick_settings());
+
+    // After closing overlay, Game::frame() resumes advancing playtime_frames.
+    for _ in 0..5 {
+        play.step_logic_only(false);
+    }
+    assert!(
+        play.game.playtime_frames() > playtime_before,
+        "closing blocking overlay must resume Game::frame()"
+    );
+
+    // S4-01: Engaging touch/gamepad fast-forward skip never injects WOLF_KEY_CTRL_SKIP.
+    play.game.auto_advance = false;
+    play.handle_quick_dock_button(QuickDockButton::Skip);
+    play.set_gamepad_skip_held(true);
+    play.step_logic_only(false);
+    assert!(
+        !play.game.raw_keys.contains(&WOLF_KEY_CTRL_SKIP),
+        "fast-forward skip must never inject synthetic WOLF_KEY_CTRL_SKIP into raw_keys"
+    );
+    assert!(
+        !play.game.auto_advance,
+        "transient fast-forward must restore user's auto_advance flag after Game::frame()"
+    );
+    play.shutdown_clean();
 }

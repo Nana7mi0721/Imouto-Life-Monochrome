@@ -17,7 +17,7 @@ use wolf_audio::{AudioError, AudioLoader};
 use wolf_format::media_pack::{CompressionPolicy, MediaPack, MediaPackWriter};
 use wolf_game::{key, Game, ImageData, Message};
 use wolf_render::{rgba_at, EyeCareMode, Renderer, SdfBatch, SdfPrimitive, LOGICAL_H, LOGICAL_W};
-use wolf_shell::android_entry::SafeAreaInsets;
+use wolf_shell::android_entry::{AndroidAudioState, AndroidHostBridge, SafeAreaInsets};
 use wolf_shell::android_staging::StagingProgress;
 use wolf_shell::audio_bridge::AudioBridge;
 use wolf_shell::cli::{EyeCarePreset, ScalePreset};
@@ -28,9 +28,10 @@ use wolf_shell::input::{
     route_escape, EscapeAction, EscapeContext, InputRouter, LONG_PRESS_THRESHOLD, MOUSE_LEFT,
     MOUSE_RIGHT, ORPHAN_TOUCH_TIMEOUT, WOLF_KEY_CTRL_SKIP,
 };
+use wolf_shell::localclock;
 use wolf_shell::quick_dock::{
-    self, AndroidBackAction, AndroidBackContext, DockTouchOutcome, QuickDockButton, QuickDockState,
-    STAGING_BAR_RECT, STAGING_CARD_RECT,
+    self, AndroidBackAction, AndroidBackContext, DockTouchOutcome, EdgeSwipeAction,
+    EdgeSwipeTracker, QuickDockButton, QuickDockState, STAGING_BAR_RECT, STAGING_CARD_RECT,
 };
 use wolf_shell::render_bridge::RenderBridge;
 use wolf_shell::ui_render::{self, ViewportTransform, BACKLOG_CONTENT_RECT, BACKLOG_PANEL_RECT};
@@ -953,5 +954,72 @@ fn offline_safe_area_shifted_quick_dock_and_staging_overlay_gpu_contract() {
             .add_fallback_font_source(fallback)
             .expect("add lazy fallback font");
         assert!(renderer.has_font());
+    }
+}
+
+#[test]
+fn offline_stage2_localclock_edge_inset_layered_ui_and_audio_lifecycle() {
+    // 1. Local wall-clock reader returns plausible date/time and installs idempotently.
+    let dt = localclock::now_local();
+    assert!((2020..=2100).contains(&dt.year()));
+    assert!((1..=12).contains(&dt.month()));
+    assert!((1..=31).contains(&dt.day()));
+    localclock::install();
+
+    // 2. Left safe-area cutout inset shifts EdgeSwipeTracker start zone past the cutout.
+    let mut swipe = EdgeSwipeTracker::new();
+    swipe.set_left_inset_logical(40.0);
+    let t0 = Instant::now();
+    swipe.on_touch_down(1, 60.0, 120.0, false, t0);
+    assert_eq!(
+        swipe.on_touch_move(1, 130.0, 120.0, false, t0 + Duration::from_millis(50)),
+        EdgeSwipeAction::OpenStatusSidebar
+    );
+
+    // 3. AndroidHostBridge unified audio focus + noisy-output notice/resume state machine.
+    let mut bridge = AndroidHostBridge::default();
+    assert!(!bridge.should_pause_audio());
+    assert_eq!(bridge.audio_state(), AndroidAudioState::Active);
+
+    bridge.set_audio_focus(false, true);
+    assert!(bridge.is_audio_focus_ducked());
+    assert_eq!(bridge.audio_state(), AndroidAudioState::Ducked);
+
+    bridge.on_audio_becoming_noisy();
+    assert!(bridge.should_pause_audio());
+    assert!(!bridge.is_audio_focus_ducked());
+    assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByNoisy);
+    assert!(bridge.take_noisy_pause_notice());
+    assert!(!bridge.take_noisy_pause_notice());
+
+    // Foreground user tap resumes audio from noisy pause when focus permits.
+    assert!(bridge.request_resume_after_noisy());
+    assert!(!bridge.should_pause_audio());
+    assert!(!bridge.is_audio_focus_ducked());
+    assert_eq!(bridge.audio_state(), AndroidAudioState::Active);
+
+    // Activity pause overrides audio focus and ducking.
+    bridge.set_activity_paused(true);
+    assert!(bridge.should_pause_audio());
+    assert!(!bridge.is_audio_focus_ducked());
+    assert_eq!(bridge.audio_state(), AndroidAudioState::PausedByLifecycle);
+
+    // 4. Layered Pass 4 submission via `UiOverlayFrame::submit_to_renderer`.
+    if let Some(mut renderer) = offscreen_or_skip() {
+        let mut overlay = OverlayState::new();
+        overlay.quick_settings.open();
+        overlay.show_toast("分层浮层测试", 2.0);
+        let cfg = FrontendConfig::default();
+        let ui = ui_render::build_ui_overlay(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            ViewportTransform::identity(),
+            Some(([512.0, 288.0], 0.3)),
+        );
+        assert!(ui.ordered_layers().len() >= 2);
+        ui.submit_to_renderer(&mut renderer);
+        renderer.present();
     }
 }

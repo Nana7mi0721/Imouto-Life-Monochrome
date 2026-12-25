@@ -6,8 +6,9 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::cli::{EyeCarePreset, FpsTier, ScalePreset};
+use crate::cli::{EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
 
 /// Canonical filename for frontend preferences.
 pub const CONFIG_FILENAME: &str = "frontend.cfg";
@@ -17,6 +18,17 @@ pub const AUTO_SAVE_SLOT_MIN: u32 = 1;
 
 /// Maximum valid daily auto-save slot number.
 pub const AUTO_SAVE_SLOT_MAX: u32 = 4;
+
+/// Default desktop window width in pixels (native logical width), used when migrating
+/// legacy Godot `window_position="x,y"` entries that only stored position.
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1024;
+
+/// Default desktop window height in pixels (native logical height), used when migrating
+/// legacy Godot `window_position="x,y"` entries that only stored position.
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 576;
+
+/// Process-local monotonic counter for collision-free atomic temp files.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Saved desktop window outer geometry in physical pixels.
 ///
@@ -59,6 +71,33 @@ impl WindowRect {
             height,
         };
         rect.is_valid().then_some(rect)
+    }
+
+    /// Parses legacy Godot position formats (`"x,y"` or `Vector2i(x, y)`) and fills in the
+    /// native `1024x576` default window dimensions.
+    #[must_use]
+    pub fn parse_legacy_position(raw: &str) -> Option<Self> {
+        let stripped = unquote(raw.trim()).trim();
+        let coords = if stripped.len() >= 10
+            && stripped[..9].eq_ignore_ascii_case("vector2i(")
+            && stripped.ends_with(')')
+        {
+            &stripped[9..stripped.len() - 1]
+        } else {
+            stripped
+        };
+        let mut parts = coords.split(',').map(str::trim);
+        let x = parts.next()?.parse::<i32>().ok()?;
+        let y = parts.next()?.parse::<i32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+        })
     }
 
     /// Formats as `"x,y,width,height"`.
@@ -196,7 +235,9 @@ impl FrontendConfig {
                 "window_rect" | "window_position" => {
                     if val.is_empty() || val.eq_ignore_ascii_case("none") {
                         cfg.window_rect = None;
-                    } else if let Some(rect) = WindowRect::parse(val) {
+                    } else if let Some(rect) =
+                        WindowRect::parse(val).or_else(|| WindowRect::parse_legacy_position(val))
+                    {
                         cfg.window_rect = Some(rect);
                     }
                 }
@@ -285,6 +326,101 @@ impl FrontendConfig {
     }
 }
 
+/// Tracks one-shot CLI configuration overrides so transient command-line flags affect the
+/// running session without silently overwriting the user's persisted `frontend.cfg`.
+///
+/// When the user interactively edits a field during the session (e.g. via hotkeys or the
+/// quick-settings panel), call the corresponding `clear_*` method so the interactive
+/// change is persisted on exit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CliConfigOverrides {
+    /// One-shot `--scale` override.
+    pub scale_mode: Option<ScalePreset>,
+    /// One-shot `--eye-care` override.
+    pub eye_care: Option<EyeCarePreset>,
+    /// One-shot `--fps-tier` override.
+    pub fps_tier: Option<FpsTier>,
+    /// One-shot `--fullscreen` override.
+    pub fullscreen: bool,
+}
+
+impl CliConfigOverrides {
+    /// Captures display-related CLI overrides from parsed [`LaunchOptions`].
+    #[must_use]
+    pub const fn from_launch_options(opts: &LaunchOptions) -> Self {
+        Self {
+            scale_mode: opts.scale,
+            eye_care: opts.eye_care,
+            fps_tier: opts.fps_tier,
+            fullscreen: opts.fullscreen,
+        }
+    }
+
+    /// Returns a runtime copy of `persisted` with any active CLI overrides applied.
+    #[must_use]
+    pub fn apply(&self, persisted: &FrontendConfig) -> FrontendConfig {
+        let mut effective = persisted.clone();
+        if let Some(scale) = self.scale_mode {
+            effective.scale_mode = scale;
+        }
+        if let Some(eye_care) = self.eye_care {
+            effective.eye_care = eye_care;
+        }
+        if let Some(fps_tier) = self.fps_tier {
+            effective.fps_tier = fps_tier;
+        }
+        if self.fullscreen {
+            effective.fullscreen = true;
+        }
+        effective
+    }
+
+    /// Produces the [`FrontendConfig`] to persist to disk by taking `runtime` and
+    /// restoring any fields that are still actively overridden by CLI flags from
+    /// `persisted`.
+    #[must_use]
+    pub fn merge_for_save(
+        &self,
+        persisted: &FrontendConfig,
+        runtime: &FrontendConfig,
+    ) -> FrontendConfig {
+        let mut out = runtime.clone();
+        if self.scale_mode.is_some() {
+            out.scale_mode = persisted.scale_mode;
+        }
+        if self.eye_care.is_some() {
+            out.eye_care = persisted.eye_care;
+        }
+        if self.fps_tier.is_some() {
+            out.fps_tier = persisted.fps_tier;
+        }
+        if self.fullscreen {
+            out.fullscreen = persisted.fullscreen;
+        }
+        out
+    }
+
+    /// Marks `scale_mode` as interactively modified so future saves persist it.
+    pub fn clear_scale(&mut self) {
+        self.scale_mode = None;
+    }
+
+    /// Marks `eye_care` as interactively modified so future saves persist it.
+    pub fn clear_eye_care(&mut self) {
+        self.eye_care = None;
+    }
+
+    /// Marks `fps_tier` as interactively modified so future saves persist it.
+    pub fn clear_fps_tier(&mut self) {
+        self.fps_tier = None;
+    }
+
+    /// Marks `fullscreen` as interactively modified so future saves persist it.
+    pub fn clear_fullscreen(&mut self) {
+        self.fullscreen = false;
+    }
+}
+
 /// Builds the expected legacy Godot `frontend.cfg` path inside a Windows `APPDATA` root.
 #[must_use]
 pub fn legacy_godot_config_in_appdata(appdata: &Path) -> PathBuf {
@@ -295,39 +431,72 @@ pub fn legacy_godot_config_in_appdata(appdata: &Path) -> PathBuf {
         .join(CONFIG_FILENAME)
 }
 
-/// Probes for a legacy Windows Godot `frontend.cfg` under
-/// `%APPDATA%\Godot\app_userdata\妹！生活 ～单色～\frontend.cfg`.
+/// Probes for a legacy Godot `frontend.cfg` in the platform's Godot `app_userdata`
+/// directory (Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux
+/// `$XDG_DATA_HOME` / `~/.local/share`).
 #[must_use]
 pub fn discover_legacy_godot_config() -> Option<PathBuf> {
-    if !cfg!(target_os = "windows") {
-        return None;
+    if cfg!(target_os = "windows") {
+        let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+        let candidate = legacy_godot_config_in_appdata(Path::new(&appdata));
+        return candidate.is_file().then_some(candidate);
     }
-    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
-    let candidate = legacy_godot_config_in_appdata(Path::new(&appdata));
-    candidate.is_file().then_some(candidate)
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        let candidate = legacy_godot_config_in_appdata(
+            &Path::new(&home).join("Library").join("Application Support"),
+        );
+        return candidate.is_file().then_some(candidate);
+    }
+    if cfg!(target_os = "linux") {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| Path::new(&h).join(".local").join("share"))
+            })?;
+        let candidate = base
+            .join("godot")
+            .join("app_userdata")
+            .join("妹！生活 ～单色～")
+            .join(CONFIG_FILENAME);
+        return candidate.is_file().then_some(candidate);
+    }
+    None
 }
 
-/// Writes UTF-8 text atomically using a sibling `.tmp` file followed by rename.
+/// Writes UTF-8 text atomically using a unique PID/sequence sibling `.tmp` file followed
+/// by rename, cleaning up the temporary file on any write or rename failure.
 ///
 /// Shared by `config` and `flight_recorder` to guarantee crash-safe persistence on
-/// Windows and POSIX filesystems alike.
+/// Windows and POSIX filesystems alike without concurrent `.tmp` collisions.
 pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = sibling_with_suffix(target, ".tmp");
-    {
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> io::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
         Err(_) if target.exists() => {
             // Fallback swap when the target cannot be overwritten directly by rename.
-            let swap_path = sibling_with_suffix(target, ".swap.tmp");
+            let swap_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
                 let _ = fs::remove_file(&tmp_path);
@@ -549,9 +718,125 @@ window_position=\"100,200,1024,576\"
         };
         second.save_atomic(&path).expect("overwrite atomic save");
         assert_eq!(FrontendConfig::load(&path).expect("load second"), second);
-        assert!(!sibling_with_suffix(&path, ".tmp").exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_legacy_godot_two_tuple_and_vector2i_window_positions() {
+        let two_tuple = "\
+[frontend]
+window_position=\"120,240\"
+";
+        assert_eq!(
+            FrontendConfig::parse(two_tuple).window_rect,
+            Some(WindowRect {
+                x: 120,
+                y: 240,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+            })
+        );
+
+        let negative_two_tuple = "\
+[frontend]
+window_position=\"-1200, 80\"
+";
+        assert_eq!(
+            FrontendConfig::parse(negative_two_tuple).window_rect,
+            Some(WindowRect {
+                x: -1200,
+                y: 80,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+            })
+        );
+
+        let vector2i_unquoted = "\
+[frontend]
+window_position=Vector2i(320, 180)
+";
+        assert_eq!(
+            FrontendConfig::parse(vector2i_unquoted).window_rect,
+            Some(WindowRect {
+                x: 320,
+                y: 180,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+            })
+        );
+
+        let vector2i_quoted = "\
+[frontend]
+window_position=\"vector2i(-50, 40)\"
+";
+        assert_eq!(
+            FrontendConfig::parse(vector2i_quoted).window_rect,
+            Some(WindowRect {
+                x: -50,
+                y: 40,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+            })
+        );
+
+        assert_eq!(WindowRect::parse_legacy_position("120"), None);
+        assert_eq!(WindowRect::parse_legacy_position("120,240,1024"), None);
+        assert_eq!(WindowRect::parse_legacy_position("Vector2i(a, b)"), None);
+    }
+
+    #[test]
+    fn cli_config_overrides_do_not_pollute_persisted_config_unless_cleared() {
+        let persisted = FrontendConfig {
+            eye_care: EyeCarePreset::Off,
+            scale_mode: ScalePreset::Integer,
+            fps_tier: FpsTier::High,
+            fullscreen: false,
+            ..FrontendConfig::default()
+        };
+        let opts = LaunchOptions {
+            scale: Some(ScalePreset::FitLinear),
+            eye_care: Some(EyeCarePreset::Night),
+            fps_tier: Some(FpsTier::Low),
+            fullscreen: true,
+            ..LaunchOptions::default()
+        };
+
+        let mut overrides = CliConfigOverrides::from_launch_options(&opts);
+        let mut runtime = overrides.apply(&persisted);
+        assert_eq!(runtime.scale_mode, ScalePreset::FitLinear);
+        assert_eq!(runtime.eye_care, EyeCarePreset::Night);
+        assert_eq!(runtime.fps_tier, FpsTier::Low);
+        assert!(runtime.fullscreen);
+
+        // User moves window without touching CLI-overridden fields.
+        let moved = WindowRect {
+            x: 200,
+            y: 150,
+            width: 1280,
+            height: 720,
+        };
+        runtime.window_rect = Some(moved);
+        let to_save = overrides.merge_for_save(&persisted, &runtime);
+        assert_eq!(to_save.scale_mode, ScalePreset::Integer);
+        assert_eq!(to_save.eye_care, EyeCarePreset::Off);
+        assert_eq!(to_save.fps_tier, FpsTier::High);
+        assert!(!to_save.fullscreen);
+        assert_eq!(to_save.window_rect, Some(moved));
+
+        // User interactively changes fps_tier -> clearing override allows it to persist.
+        runtime.fps_tier = FpsTier::Med;
+        overrides.clear_fps_tier();
+        let to_save_after_edit = overrides.merge_for_save(&persisted, &runtime);
+        assert_eq!(to_save_after_edit.fps_tier, FpsTier::Med);
+        assert_eq!(to_save_after_edit.eye_care, EyeCarePreset::Off);
+        assert!(!to_save_after_edit.fullscreen);
     }
 
     #[test]

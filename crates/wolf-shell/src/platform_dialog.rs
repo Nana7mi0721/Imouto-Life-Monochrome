@@ -111,6 +111,10 @@ pub fn sanitize_default_filename(raw: &str, fallback: &str) -> String {
 
 /// Opens a native OS file picker for `kind`, optionally starting inside `initial_dir`.
 ///
+/// Defaults to no explicit owner window handle (`owner_hwnd = None`). Callers with an
+/// active host window should prefer [`pick_file_with_owner`] on Windows so the common
+/// dialog is truly modal to the main window.
+///
 /// Returns:
 /// - `Ok(Some(path))` when the user confirmed a file path.
 /// - `Ok(None)` when the user dismissed or cancelled the dialog.
@@ -119,7 +123,55 @@ pub fn pick_file(
     kind: FileDialogKind,
     initial_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
-    platform_impl::pick_file(kind, initial_dir)
+    pick_file_with_owner(kind, initial_dir, None)
+}
+
+/// Opens a native OS file picker for `kind`, optionally starting inside `initial_dir`
+/// and parented to `owner_hwnd` (a Win32 `HWND` cast to `isize`).
+///
+/// On Windows, passing `Some(hwnd)` populates `OPENFILENAMEW.hwndOwner` so the modal
+/// dialog stays above fullscreen windows and prevents main-window re-entrancy while the
+/// dialog pumps Win32 messages. The process working directory is always captured before
+/// invoking the dialog and restored unconditionally on return because `OFN_NOCHANGEDIR`
+/// has no effect on `GetOpenFileNameW`.
+pub fn pick_file_with_owner(
+    kind: FileDialogKind,
+    initial_dir: Option<&Path>,
+    owner_hwnd: Option<isize>,
+) -> Result<Option<PathBuf>, String> {
+    platform_impl::pick_file(kind, initial_dir, owner_hwnd)
+}
+
+/// RAII drop guard running a cleanup closure unconditionally on return or unwind.
+struct RestoreGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> RestoreGuard<F> {
+    fn new(on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for RestoreGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+/// Captures `std::env::current_dir()` and restores it unconditionally when dropped.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn capture_cwd_guard() -> RestoreGuard<impl FnOnce()> {
+    let saved = std::env::current_dir().ok();
+    RestoreGuard::new(move || {
+        if let Some(dir) = saved {
+            let _ = std::env::set_current_dir(dir);
+        }
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -194,11 +246,53 @@ mod platform_impl {
             .collect()
     }
 
+    fn build_open_file_name_w(
+        owner_hwnd: Option<isize>,
+        filter_w: &[u16],
+        title_w: &[u16],
+        def_ext_w: Option<&[u16]>,
+        initial_dir_w: Option<&[u16]>,
+        file_buf: &mut [u16],
+        flags: u32,
+    ) -> OpenFileNameW {
+        OpenFileNameW {
+            l_struct_size: mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.unwrap_or(0),
+            h_instance: 0,
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: initial_dir_w.map_or(ptr::null(), |v| v.as_ptr()),
+            lpstr_title: title_w.as_ptr(),
+            flags,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_w.map_or(ptr::null(), |v| v.as_ptr()),
+            l_cust_data: 0,
+            lpfn_hook: ptr::null(),
+            lp_template_name: ptr::null(),
+            pv_reserved: ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        }
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn pick_file(
         kind: FileDialogKind,
         initial_dir: Option<&Path>,
+        owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
+        // Save CWD before entering `GetOpenFileNameW` / `GetSaveFileNameW` and restore
+        // it unconditionally on exit: Microsoft docs note `OFN_NOCHANGEDIR` has no
+        // effect for `GetOpenFileNameW`, which would otherwise drift relative save paths.
+        let _cwd_guard = super::capture_cwd_guard();
+
         let filter_w = encode_win32_filter(filter_pairs_for(&kind));
         let title_w = encode_wide_nul(dialog_title_for(&kind));
         let def_ext_w = default_extension_for(&kind).map(encode_wide_nul);
@@ -223,31 +317,15 @@ mod platform_impl {
             OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT
         };
 
-        let mut ofn = OpenFileNameW {
-            l_struct_size: mem::size_of::<OpenFileNameW>() as u32,
-            hwnd_owner: 0,
-            h_instance: 0,
-            lpstr_filter: filter_w.as_ptr(),
-            lpstr_custom_filter: ptr::null_mut(),
-            n_max_cust_filter: 0,
-            n_filter_index: 1,
-            lpstr_file: file_buf.as_mut_ptr(),
-            n_max_file: file_buf.len() as u32,
-            lpstr_file_title: ptr::null_mut(),
-            n_max_file_title: 0,
-            lpstr_initial_dir: initial_dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
-            lpstr_title: title_w.as_ptr(),
+        let mut ofn = build_open_file_name_w(
+            owner_hwnd,
+            &filter_w,
+            &title_w,
+            def_ext_w.as_deref(),
+            initial_dir_w.as_deref(),
+            &mut file_buf,
             flags,
-            n_file_offset: 0,
-            n_file_extension: 0,
-            lpstr_def_ext: def_ext_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
-            l_cust_data: 0,
-            lpfn_hook: ptr::null(),
-            lp_template_name: ptr::null(),
-            pv_reserved: ptr::null_mut(),
-            dw_reserved: 0,
-            flags_ex: 0,
-        };
+        );
 
         // SAFETY: `ofn` matches the exact Win32 `OPENFILENAMEW` layout; all referenced
         // UTF-16 buffers (`filter_w`, `title_w`, `def_ext_w`, `initial_dir_w`, `file_buf`)
@@ -300,6 +378,35 @@ mod platform_impl {
             #[cfg(target_pointer_width = "32")]
             assert_eq!(mem::size_of::<OpenFileNameW>(), 88);
         }
+
+        #[test]
+        fn open_file_name_w_populates_owner_hwnd() {
+            let filter_w = encode_win32_filter(&[("ZIP", "*.zip")]);
+            let title_w = encode_wide_nul("title");
+            let mut file_buf = vec![0u16; 64];
+
+            let unowned = build_open_file_name_w(
+                None,
+                &filter_w,
+                &title_w,
+                None,
+                None,
+                &mut file_buf,
+                OFN_EXPLORER,
+            );
+            assert_eq!(unowned.hwnd_owner, 0);
+
+            let owned = build_open_file_name_w(
+                Some(0x0012_3456),
+                &filter_w,
+                &title_w,
+                None,
+                None,
+                &mut file_buf,
+                OFN_EXPLORER,
+            );
+            assert_eq!(owned.hwnd_owner, 0x0012_3456);
+        }
     }
 }
 
@@ -312,6 +419,7 @@ mod platform_impl {
     pub(super) fn pick_file(
         _kind: FileDialogKind,
         _initial_dir: Option<&Path>,
+        _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
         Err("当前平台暂未接入系统文件选择器".to_owned())
     }
@@ -400,5 +508,30 @@ mod tests {
             assert!(encoded.len() >= 4);
             assert_eq!(&encoded[encoded.len() - 2..], &[0, 0]);
         }
+    }
+
+    #[test]
+    fn restore_guard_runs_on_normal_return_error_and_panic() {
+        use std::cell::Cell;
+
+        let restored = Cell::new(0u32);
+        {
+            let _guard = RestoreGuard::new(|| restored.set(restored.get() + 1));
+        }
+        assert_eq!(restored.get(), 1);
+
+        let err_res: Result<(), &str> = {
+            let _guard = RestoreGuard::new(|| restored.set(restored.get() + 1));
+            Err("dialog cancelled or failed")
+        };
+        assert!(err_res.is_err());
+        assert_eq!(restored.get(), 2);
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RestoreGuard::new(|| restored.set(restored.get() + 1));
+            panic!("simulated unwind");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(restored.get(), 3);
     }
 }

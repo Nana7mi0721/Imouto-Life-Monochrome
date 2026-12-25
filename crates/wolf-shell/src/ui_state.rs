@@ -966,6 +966,17 @@ impl OverlayState {
         }
     }
 
+    /// Builds an [`crate::quick_dock::AndroidBackContext`] from current overlay flags.
+    #[must_use]
+    pub fn android_back_context(&self) -> crate::quick_dock::AndroidBackContext {
+        crate::quick_dock::AndroidBackContext {
+            modal_open: self.modal.is_some(),
+            quick_settings_open: self.quick_settings.open,
+            backlog_open: self.backlog.open,
+            clean_view: self.clean_view,
+        }
+    }
+
     /// Builds a [`WheelContext`] from current overlay flags and runtime flags.
     #[must_use]
     pub fn wheel_context(
@@ -1349,5 +1360,41 @@ mod tests {
             can_restart: false,
         });
         assert_eq!(done_export.button_labels(), ["确定", "关闭"]);
+    }
+
+    #[test]
+    fn overlay_context_helpers_route_root_title_vs_load_grid() {
+        use crate::input::{route_escape, EscapeAction};
+        use crate::quick_dock::{
+            is_root_title_menu, route_android_back_with_title, AndroidBackOutcome,
+        };
+
+        let overlay = OverlayState::new();
+        // Root title menu: `Game::in_submenu()` is true due to the 3-row title choices,
+        // so desktop Escape opens QuickSettings and Android Back opens ConfirmQuit.
+        assert_eq!(
+            route_escape(overlay.escape_context(true, false, true)),
+            EscapeAction::OpenQuickSettings
+        );
+        assert_eq!(
+            route_android_back_with_title(
+                overlay.android_back_context(),
+                is_root_title_menu(true, false, false),
+            ),
+            AndroidBackOutcome::ConfirmQuit
+        );
+
+        // Title load-game grid (CE131): both desktop Escape and Android Back forward Cancel.
+        assert_eq!(
+            route_escape(overlay.escape_context(true, true, true)),
+            EscapeAction::ForwardCancelToGame
+        );
+        assert_eq!(
+            route_android_back_with_title(
+                overlay.android_back_context(),
+                is_root_title_menu(true, true, false),
+            ),
+            AndroidBackOutcome::ForwardCancelToGame
+        );
     }
 }

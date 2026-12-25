@@ -12,15 +12,28 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Frame/step duration threshold (16 ms) above which a frame counts as a perf spike.
 pub const PERF_SPIKE_THRESHOLD_US: u64 = 16_000;
 
-/// Periodic RSS sampling cadence in frames inside [`PerfCollector::record_frame`].
+/// Periodic RSS sampling cadence in frames inside [`PerfCollector::record_frame`] when
+/// running in benchmark mode (~0.5 s at 60 Hz).
 pub const RSS_SAMPLE_INTERVAL_FRAMES: u64 = 30;
+
+/// Periodic RSS sampling cadence in frames inside [`PerfCollector::record_frame`] when
+/// running in interactive (non-benchmark) mode (~10 s at 60 Hz).
+pub const INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES: u64 = 600;
+
+/// Maximum per-frame timing samples retained in interactive (non-benchmark) mode
+/// (60 seconds at 60 Hz ≈ 57 KiB total), preventing unbounded memory growth during long
+/// sessions.
+pub const INTERACTIVE_MAX_SAMPLES: usize = 3_600;
 
 /// 60 Hz logic frame floor in microseconds used when clamping 1% low FPS.
 pub const LOGIC_FRAME_FLOOR_US: f64 = 16_667.0;
+
+static BENCH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "windows")]
 mod win32_rss {
@@ -137,12 +150,28 @@ pub fn current_process_rss_bytes() -> Option<u64> {
 }
 
 /// Accumulates startup latency, per-frame timings, atlas upload counts, and periodic
-/// process RSS samples during a benchmark or headless run.
+/// process RSS samples during a benchmark, headless, or interactive run.
+///
+/// In benchmark mode (`bench_mode = true`), all frame samples are retained for exact
+/// full-session percentiles and RSS is sampled every [`RSS_SAMPLE_INTERVAL_FRAMES`]
+/// frames. In interactive mode (`bench_mode = false`), per-frame samples are stored in a
+/// fixed-capacity circular window ([`INTERACTIVE_MAX_SAMPLES`]) and RSS polling slows to
+/// [`INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES`] (~10 s at 60 Hz) so multi-hour sessions
+/// never grow memory unboundedly.
 #[derive(Clone, Debug)]
 pub struct PerfCollector {
+    bench_mode: bool,
+    max_samples: usize,
+    rss_sample_interval_frames: u64,
     startup_us: u64,
     start_rss_bytes: Option<u64>,
     peak_rss_bytes: Option<u64>,
+    frames_run: u64,
+    sum_frame_us: u128,
+    max_frame_us: u64,
+    sum_step_us: u128,
+    max_step_us: u64,
+    ring_cursor: usize,
     frame_samples_us: Vec<u64>,
     step_samples_us: Vec<u64>,
     perf_spike_count: u64,
@@ -151,37 +180,101 @@ pub struct PerfCollector {
 }
 
 impl PerfCollector {
-    /// Creates a new collector recording `startup_us` and sampling the initial process RSS.
+    /// Creates a new benchmark-mode collector recording `startup_us` and sampling the
+    /// initial process RSS.
     #[must_use]
     pub fn new(startup_us: u64) -> Self {
         Self::with_capacity(startup_us, 0)
     }
 
-    /// Creates a new collector with preallocated frame-sample buffers and an initial
-    /// process RSS sample.
+    /// Creates a new interactive-mode collector with bounded sliding-window storage
+    /// ([`INTERACTIVE_MAX_SAMPLES`]) and low-frequency RSS polling
+    /// ([`INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES`]).
+    #[must_use]
+    pub fn new_interactive(startup_us: u64) -> Self {
+        Self::with_mode(startup_us, 0, false)
+    }
+
+    /// Creates a new benchmark-mode collector with preallocated frame-sample buffers and
+    /// an initial process RSS sample.
     #[must_use]
     pub fn with_capacity(startup_us: u64, expected_frames: usize) -> Self {
+        Self::with_mode(startup_us, expected_frames, true)
+    }
+
+    /// Creates a new collector configured explicitly for benchmark (`bench_mode = true`)
+    /// or bounded interactive (`bench_mode = false`) telemetry.
+    #[must_use]
+    pub fn with_mode(startup_us: u64, expected_frames: usize, bench_mode: bool) -> Self {
         let start_rss = current_process_rss_bytes();
+        let max_samples = if bench_mode {
+            usize::MAX
+        } else {
+            INTERACTIVE_MAX_SAMPLES
+        };
+        let capacity = expected_frames.min(max_samples);
         Self {
+            bench_mode,
+            max_samples,
+            rss_sample_interval_frames: if bench_mode {
+                RSS_SAMPLE_INTERVAL_FRAMES
+            } else {
+                INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES
+            },
             startup_us,
             start_rss_bytes: start_rss,
             peak_rss_bytes: start_rss,
-            frame_samples_us: Vec::with_capacity(expected_frames),
-            step_samples_us: Vec::with_capacity(expected_frames),
+            frames_run: 0,
+            sum_frame_us: 0,
+            max_frame_us: 0,
+            sum_step_us: 0,
+            max_step_us: 0,
+            ring_cursor: 0,
+            frame_samples_us: Vec::with_capacity(capacity),
+            step_samples_us: Vec::with_capacity(capacity),
             perf_spike_count: 0,
             atlas_uploads: 0,
             atlas_rebuilds: 0,
         }
     }
 
-    /// Creates a deterministic collector with an explicit initial RSS sample (does not
-    /// query the OS).
+    /// Creates a deterministic benchmark-mode collector with an explicit initial RSS
+    /// sample (does not query the OS).
     #[must_use]
     pub fn with_initial_rss(startup_us: u64, start_rss_bytes: Option<u64>) -> Self {
+        Self::with_initial_rss_and_mode(startup_us, start_rss_bytes, true)
+    }
+
+    /// Creates a deterministic collector with an explicit initial RSS sample and
+    /// benchmark/interactive mode selection (does not query the OS).
+    #[must_use]
+    pub fn with_initial_rss_and_mode(
+        startup_us: u64,
+        start_rss_bytes: Option<u64>,
+        bench_mode: bool,
+    ) -> Self {
+        let max_samples = if bench_mode {
+            usize::MAX
+        } else {
+            INTERACTIVE_MAX_SAMPLES
+        };
         Self {
+            bench_mode,
+            max_samples,
+            rss_sample_interval_frames: if bench_mode {
+                RSS_SAMPLE_INTERVAL_FRAMES
+            } else {
+                INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES
+            },
             startup_us,
             start_rss_bytes,
             peak_rss_bytes: start_rss_bytes,
+            frames_run: 0,
+            sum_frame_us: 0,
+            max_frame_us: 0,
+            sum_step_us: 0,
+            max_step_us: 0,
+            ring_cursor: 0,
             frame_samples_us: Vec::new(),
             step_samples_us: Vec::new(),
             perf_spike_count: 0,
@@ -190,11 +283,29 @@ impl PerfCollector {
         }
     }
 
+    /// Whether this collector is in unbounded exact benchmark mode.
+    #[must_use]
+    pub const fn is_bench_mode(&self) -> bool {
+        self.bench_mode
+    }
+
+    /// Number of per-frame timing samples currently stored in memory.
+    #[must_use]
+    pub fn retained_sample_count(&self) -> usize {
+        self.frame_samples_us.len()
+    }
+
+    /// Periodic RSS sampling cadence in frames for this collector's mode.
+    #[must_use]
+    pub const fn rss_sample_interval_frames(&self) -> u64 {
+        self.rss_sample_interval_frames
+    }
+
     /// Records one completed frame's logic time (`frame_us`), total step time
     /// (`step_us` = logic + atlas sync + present), and atlas upload/rebuild counts.
     ///
-    /// Samples process RSS once every [`RSS_SAMPLE_INTERVAL_FRAMES`] frames so tracking
-    /// `peak_rss_bytes` adds negligible overhead.
+    /// Samples process RSS once every [`Self::rss_sample_interval_frames`] frames so
+    /// tracking `peak_rss_bytes` adds negligible overhead.
     pub fn record_frame(
         &mut self,
         frame_us: u64,
@@ -203,7 +314,11 @@ impl PerfCollector {
         atlas_rebuilds: u64,
     ) {
         self.push_frame_metrics(frame_us, step_us, atlas_uploads, atlas_rebuilds);
-        if (self.frame_samples_us.len() as u64).is_multiple_of(RSS_SAMPLE_INTERVAL_FRAMES) {
+        if self.rss_sample_interval_frames > 0
+            && self
+                .frames_run
+                .is_multiple_of(self.rss_sample_interval_frames)
+        {
             self.sample_rss();
         }
     }
@@ -229,8 +344,22 @@ impl PerfCollector {
         atlas_uploads: u64,
         atlas_rebuilds: u64,
     ) {
-        self.frame_samples_us.push(frame_us);
-        self.step_samples_us.push(step_us);
+        self.frames_run = self.frames_run.saturating_add(1);
+        self.sum_frame_us = self.sum_frame_us.saturating_add(u128::from(frame_us));
+        self.max_frame_us = self.max_frame_us.max(frame_us);
+        self.sum_step_us = self.sum_step_us.saturating_add(u128::from(step_us));
+        self.max_step_us = self.max_step_us.max(step_us);
+
+        if self.bench_mode || self.frame_samples_us.len() < self.max_samples {
+            self.frame_samples_us.push(frame_us);
+            self.step_samples_us.push(step_us);
+        } else if self.max_samples > 0 {
+            let idx = self.ring_cursor;
+            self.frame_samples_us[idx] = frame_us;
+            self.step_samples_us[idx] = step_us;
+            self.ring_cursor = (idx + 1) % self.max_samples;
+        }
+
         if step_us > PERF_SPIKE_THRESHOLD_US || frame_us > PERF_SPIKE_THRESHOLD_US {
             self.perf_spike_count = self.perf_spike_count.saturating_add(1);
         }
@@ -252,8 +381,8 @@ impl PerfCollector {
 
     /// Number of recorded frames so far.
     #[must_use]
-    pub fn frames_run(&self) -> u64 {
-        self.frame_samples_us.len() as u64
+    pub const fn frames_run(&self) -> u64 {
+        self.frames_run
     }
 
     /// Recorded startup duration in microseconds.
@@ -326,22 +455,30 @@ impl PerfCollector {
     ) -> BenchReport {
         self.observe_rss(end_rss_bytes);
 
-        let frames_run = self.frame_samples_us.len() as u64;
+        let frames_run = self.frames_run;
 
         let mut sorted_frames = self.frame_samples_us.clone();
         sorted_frames.sort_unstable();
-        let avg_frame_us = mean_u64(&sorted_frames);
+        let avg_frame_us = if frames_run == 0 {
+            0
+        } else {
+            (self.sum_frame_us / u128::from(frames_run)) as u64
+        };
         let p50_frame_us = percentile_sorted(&sorted_frames, 50);
         let p95_frame_us = percentile_sorted(&sorted_frames, 95);
         let p99_frame_us = percentile_sorted(&sorted_frames, 99);
-        let max_frame_us = sorted_frames.last().copied().unwrap_or(0);
+        let max_frame_us = self.max_frame_us;
 
         let mut sorted_steps = self.step_samples_us.clone();
         sorted_steps.sort_unstable();
-        let avg_step_us = mean_u64(&sorted_steps);
+        let avg_step_us = if frames_run == 0 {
+            0
+        } else {
+            (self.sum_step_us / u128::from(frames_run)) as u64
+        };
         let p95_step_us = percentile_sorted(&sorted_steps, 95);
         let p99_step_us = percentile_sorted(&sorted_steps, 99);
-        let max_step_us = sorted_steps.last().copied().unwrap_or(0);
+        let max_step_us = self.max_step_us;
 
         let mut effective_times: Vec<u64> = self
             .frame_samples_us
@@ -495,8 +632,9 @@ impl BenchReport {
             }
         }
 
+        let seq = BENCH_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp_path = PathBuf::from(tmp_os);
 
         let payload = self.to_json();
@@ -526,14 +664,6 @@ impl BenchReport {
 
         Ok(())
     }
-}
-
-fn mean_u64(samples: &[u64]) -> u64 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
-    (sum / samples.len() as u128) as u64
 }
 
 fn percentile_sorted(sorted: &[u64], percentile: u32) -> u64 {
@@ -787,5 +917,55 @@ RssAnon:\t   32000 kB
         assert!(!dir.join("nested").join("bench.json.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_mode_bounds_sample_storage_and_slows_rss_cadence() {
+        let mut collector =
+            PerfCollector::with_initial_rss_and_mode(1_000, Some(30_000_000), false);
+        assert!(!collector.is_bench_mode());
+        assert_eq!(
+            collector.rss_sample_interval_frames(),
+            super::INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES
+        );
+
+        let total_frames = (super::INTERACTIVE_MAX_SAMPLES as u64) * 4 + 123;
+        // Inject an early outlier spike before the sliding window wraps around.
+        collector.record_frame_with_rss(25_000, 30_000, 2, 1, Some(35_000_000));
+        for _ in 1..total_frames {
+            collector.record_frame_with_rss(500, 1_000, 0, 0, None);
+        }
+
+        assert_eq!(collector.frames_run(), total_frames);
+        assert_eq!(
+            collector.retained_sample_count(),
+            super::INTERACTIVE_MAX_SAMPLES,
+            "interactive mode must cap retained samples at INTERACTIVE_MAX_SAMPLES"
+        );
+        assert_eq!(collector.perf_spike_count(), 1);
+
+        let report = collector.finish_with_end_rss("boot", 1, 10, 2, 4096, Some(32_000_000));
+        assert_eq!(report.frames_run, total_frames);
+        assert_eq!(report.max_frame_us, 25_000);
+        assert_eq!(report.max_step_us, 30_000);
+        assert_eq!(report.p99_frame_us, 500);
+        assert_eq!(report.p99_step_us, 1_000);
+        assert_eq!(report.peak_rss_bytes, Some(35_000_000));
+    }
+
+    #[test]
+    fn bench_mode_retains_all_samples_and_uses_fast_rss_cadence() {
+        let mut collector = PerfCollector::with_initial_rss_and_mode(1_000, None, true);
+        assert!(collector.is_bench_mode());
+        assert_eq!(
+            collector.rss_sample_interval_frames(),
+            super::RSS_SAMPLE_INTERVAL_FRAMES
+        );
+        let n = (super::INTERACTIVE_MAX_SAMPLES as u64) + 50;
+        for i in 0..n {
+            collector.record_frame_with_rss(i, i + 10, 0, 0, None);
+        }
+        assert_eq!(collector.frames_run(), n);
+        assert_eq!(collector.retained_sample_count(), n as usize);
     }
 }

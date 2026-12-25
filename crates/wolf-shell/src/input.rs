@@ -34,11 +34,19 @@ pub const WOLF_LEFT: u32 = 175;
 pub const WOLF_RIGHT: u32 = 177;
 /// WOLF raw key code for Down Arrow (`0x50 + 100`).
 pub const WOLF_DOWN: u32 = 180;
-/// WOLF fast-forward control key code injected during touch hold-to-skip.
-pub const WOLF_KEY_CTRL_SKIP: i32 = 117;
+/// WOLF raw key code for Left/Right Ctrl (`0x1D + 100`).
+///
+/// Reserved for physical Ctrl key reporting only; fast-forward skip is routed via
+/// [`evaluate_fast_forward`] instead of injecting synthetic codes into `raw_keys`
+/// (which would pollute CE132 `0x101` key-rebind capture).
+pub const WOLF_KEY_CTRL_SKIP: i32 = 129;
 
 /// Single-finger hold duration required to engage fast-forward skip (0.38 s).
 pub const LONG_PRESS_THRESHOLD: Duration = Duration::from_millis(380);
+
+/// Grace period before an active hold-to-skip disengages once no dialogue message
+/// is displayed (750 ms = 45 logic frames at 60 Hz, matching `GameView.gd`).
+pub const HOLD_SKIP_NO_MSG_GRACE: Duration = Duration::from_millis(750);
 
 /// Timeout after which stale touch contacts without move/end events are pruned (15 s).
 pub const ORPHAN_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,6 +94,11 @@ pub enum EscapeAction {
 }
 
 /// Routes an `Escape` press across the 6 frontend/runtime precedence branches.
+///
+/// On the title screen (`at_title == true`), the 3-row title menu is an
+/// un-cancellable opcode-102 choice that makes `Game::in_submenu()` return `true`.
+/// Only an active 12xxx load-game grid (`save_ui_active`) forwards Cancel; the
+/// root title menu opens QuickSettings directly (matching `GameView.gd`).
 #[must_use]
 pub const fn route_escape(ctx: EscapeContext) -> EscapeAction {
     if ctx.modal_open {
@@ -96,11 +109,120 @@ pub const fn route_escape(ctx: EscapeContext) -> EscapeAction {
         EscapeAction::CloseBacklog
     } else if ctx.clean_view {
         EscapeAction::ExitCleanView
-    } else if ctx.in_submenu || ctx.save_ui_active {
+    } else if ctx.save_ui_active {
+        EscapeAction::ForwardCancelToGame
+    } else if ctx.at_title {
+        EscapeAction::OpenQuickSettings
+    } else if ctx.in_submenu {
         EscapeAction::ForwardCancelToGame
     } else {
         EscapeAction::OpenQuickSettings
     }
+}
+
+/// Routes an `Escape` press when the caller has explicitly resolved whether the
+/// runtime is on the root title menu (`on_root_title == true`) versus a real
+/// cancellable submenu (such as the load-game grid or settings/album).
+#[must_use]
+pub const fn route_escape_with_root_title(ctx: EscapeContext, on_root_title: bool) -> EscapeAction {
+    if ctx.modal_open {
+        EscapeAction::CloseModal
+    } else if ctx.quick_settings_open {
+        EscapeAction::CloseQuickSettings
+    } else if ctx.backlog_open {
+        EscapeAction::CloseBacklog
+    } else if ctx.clean_view {
+        EscapeAction::ExitCleanView
+    } else if ctx.save_ui_active {
+        EscapeAction::ForwardCancelToGame
+    } else if on_root_title {
+        EscapeAction::OpenQuickSettings
+    } else if ctx.in_submenu {
+        EscapeAction::ForwardCancelToGame
+    } else {
+        EscapeAction::OpenQuickSettings
+    }
+}
+
+/// Inputs evaluated each logic tick to decide whether fast-forward skip should
+/// advance dialogue without injecting synthetic codes into `Game::raw_keys`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FastForwardContext {
+    /// Touch single-finger long-press hold-to-skip (`FrameInputSnapshot::hold_skip_active`).
+    pub hold_skip_active: bool,
+    /// QuickDock "快进" latched toggle (`QuickDockState::is_skip_requested()`).
+    pub quick_dock_skip_active: bool,
+    /// Gamepad `RT` trigger fast-forward hold (`GamepadFrameDelta::fast_forward_held()`).
+    pub gamepad_skip_held: bool,
+    /// A WOLF dialogue message box is currently displayed (`Game::message_active()`).
+    pub message_active: bool,
+    /// A WOLF choice panel is currently displayed (always suppresses fast-forward).
+    pub choices_active: bool,
+    /// Any blocking frontend overlay (modal, quick settings, backlog) is open.
+    pub overlay_open: bool,
+    /// The 12xxx save/load grid is currently open.
+    pub save_ui_active: bool,
+    /// Runtime is on the title screen.
+    pub at_title: bool,
+    /// CE132 key-rebind or settings/album submenu is active (always suppresses fast-forward).
+    pub rebind_or_settings_active: bool,
+}
+
+/// Result of [`evaluate_fast_forward`] for a single 60 Hz logic frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FastForwardDecision {
+    /// True when fast-forward should dismiss the active dialogue message this frame
+    /// via `Game::auto_advance` scoped to `Game::frame()` (never via `raw_keys`).
+    pub advance_message_this_frame: bool,
+    /// True when a latched skip toggle (e.g. QuickDock "快进") should auto-clear
+    /// because choices, title, save UI, or CE132 rebind/settings became active.
+    pub clear_latched_skip_toggle: bool,
+    /// True when any fast-forward source is currently active and not suppressed.
+    pub any_source_active: bool,
+}
+
+/// Evaluates whether fast-forward skip should advance dialogue this logic frame.
+///
+/// Fast-forward is automatically suppressed on choice prompts, blocking overlays,
+/// the title screen, the 12xxx save grid, and CE132 key-rebind/settings screens.
+#[must_use]
+pub const fn evaluate_fast_forward(ctx: FastForwardContext) -> FastForwardDecision {
+    let suppressed_state =
+        ctx.choices_active || ctx.save_ui_active || ctx.at_title || ctx.rebind_or_settings_active;
+    let raw_requested = ctx.hold_skip_active || ctx.quick_dock_skip_active || ctx.gamepad_skip_held;
+
+    if suppressed_state {
+        return FastForwardDecision {
+            advance_message_this_frame: false,
+            clear_latched_skip_toggle: ctx.quick_dock_skip_active,
+            any_source_active: false,
+        };
+    }
+
+    if ctx.overlay_open || !raw_requested {
+        return FastForwardDecision {
+            advance_message_this_frame: false,
+            clear_latched_skip_toggle: false,
+            any_source_active: false,
+        };
+    }
+
+    FastForwardDecision {
+        advance_message_this_frame: ctx.message_active,
+        clear_latched_skip_toggle: false,
+        any_source_active: true,
+    }
+}
+
+/// Computes the effective `Game::auto_advance` flag for one `Game::frame()` step
+/// while keeping the player's persistent Auto toggle separate from transient
+/// fast-forward holds.
+#[must_use]
+pub const fn effective_auto_advance(
+    user_auto_advance: bool,
+    decision: FastForwardDecision,
+) -> bool {
+    user_auto_advance || decision.advance_message_this_frame
 }
 
 /// Context evaluated by the scroll-wheel router.
@@ -369,6 +491,15 @@ pub struct FrameInputSnapshot {
     pub hold_skip_active: bool,
 }
 
+impl FrameInputSnapshot {
+    /// Returns `true` when this frame requests dialogue fast-forward skip via
+    /// touch long-press (without polluting `raw_keys`).
+    #[must_use]
+    pub const fn fast_forward_requested(&self) -> bool {
+        self.hold_skip_active
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TouchContact {
     id: u64,
@@ -393,6 +524,7 @@ pub struct InputRouter {
     touch_max_move: f32,
     hold_skip_active: bool,
     hold_skip_fired: bool,
+    hold_skip_no_msg_since: Option<Instant>,
 }
 
 impl Default for InputRouter {
@@ -419,6 +551,7 @@ impl InputRouter {
             touch_max_move: 0.0,
             hold_skip_active: false,
             hold_skip_fired: false,
+            hold_skip_no_msg_since: None,
         }
     }
 
@@ -472,8 +605,11 @@ impl InputRouter {
 
     /// Consumes the combined held + latched state for one 60 Hz logic frame and clears
     /// one-shot latches and wheel deltas.
+    ///
+    /// `raw_keys` carries strictly physical keyboard scancodes (`scancode + 100`) and
+    /// never injects synthetic fast-forward codes so CE132 `0x101` key capture remains clean.
     pub fn consume_logic_frame_input(&mut self) -> FrameInputSnapshot {
-        let mut raw_keys = Vec::with_capacity(self.held_keys.len() + self.latched_keys.len() + 1);
+        let mut raw_keys = Vec::with_capacity(self.held_keys.len() + self.latched_keys.len());
         let mut key_bits = 0u32;
 
         for &code in self.held_keys.iter().chain(self.latched_keys.iter()) {
@@ -483,10 +619,6 @@ impl InputRouter {
                     raw_keys.push(raw);
                 }
             }
-        }
-
-        if self.hold_skip_active && !raw_keys.contains(&WOLF_KEY_CTRL_SKIP) {
-            raw_keys.push(WOLF_KEY_CTRL_SKIP);
         }
 
         let mouse_buttons = self.mouse_held | self.mouse_latched;
@@ -537,7 +669,7 @@ impl InputRouter {
         }
         self.touch_max_fingers = self.touch_max_fingers.max(self.touches.len());
         if self.touch_max_fingers >= 2 {
-            self.hold_skip_active = false;
+            self.stop_hold_skip();
         }
     }
 
@@ -550,7 +682,7 @@ impl InputRouter {
                 self.touch_max_move = dist;
             }
             if self.touch_max_move >= TOUCH_TAP_MAX_MOVE && self.hold_skip_active {
-                self.hold_skip_active = false;
+                self.stop_hold_skip();
             }
         }
     }
@@ -624,8 +756,10 @@ impl InputRouter {
     /// Advances touch long-press fast-forward detection and orphan pruning.
     ///
     /// Engages hold-to-skip after [`LONG_PRESS_THRESHOLD`] (380 ms) of a stationary
-    /// single finger while dialogue is active, and suppresses/stops it whenever
-    /// `choices_active` or `overlay_open` is true.
+    /// single finger while dialogue is active, refreshes `last_seen` on active ticks so
+    /// stationary holds longer than 15 s are not misclassified as orphan contacts, and
+    /// stops hold-to-skip when `choices_active` or `overlay_open` is true or after
+    /// [`HOLD_SKIP_NO_MSG_GRACE`] without an active dialogue message.
     pub fn update_touch_hold(
         &mut self,
         now: Instant,
@@ -633,19 +767,35 @@ impl InputRouter {
         message_active: bool,
         overlay_open: bool,
     ) -> bool {
-        self.prune_orphan_touches(now);
-
         if choices_active || overlay_open {
-            self.hold_skip_active = false;
+            self.stop_hold_skip();
+            self.prune_orphan_touches(now);
             return false;
         }
 
         if self.hold_skip_active {
-            if self.touches.len() != 1 {
-                self.hold_skip_active = false;
+            if self.touches.len() != 1 || self.touch_max_move >= TOUCH_TAP_MAX_MOVE {
+                self.stop_hold_skip();
+                self.prune_orphan_touches(now);
+                return false;
             }
-            return self.hold_skip_active;
+            if message_active {
+                self.hold_skip_no_msg_since = None;
+            } else {
+                let since = *self.hold_skip_no_msg_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HOLD_SKIP_NO_MSG_GRACE {
+                    self.stop_hold_skip();
+                    self.prune_orphan_touches(now);
+                    return false;
+                }
+            }
+            // Refresh `last_seen` before pruning so a stationary finger holding skip
+            // for > 15 s across long dialogue is never pruned as an orphan contact.
+            self.touches[0].last_seen = now;
+            return true;
         }
+
+        self.prune_orphan_touches(now);
 
         if self.touches.len() == 1
             && self.touch_max_fingers == 1
@@ -657,9 +807,16 @@ impl InputRouter {
             if now.saturating_duration_since(contact.started_at) >= LONG_PRESS_THRESHOLD {
                 self.hold_skip_active = true;
                 self.hold_skip_fired = true;
+                self.hold_skip_no_msg_since = None;
             }
         }
         self.hold_skip_active
+    }
+
+    /// Stops touch long-press fast-forward without discarding active touch tracking.
+    pub fn stop_hold_skip(&mut self) {
+        self.hold_skip_active = false;
+        self.hold_skip_no_msg_since = None;
     }
 
     /// Number of currently tracked touch contacts.
@@ -680,6 +837,7 @@ impl InputRouter {
         self.touch_max_move = 0.0;
         self.hold_skip_active = false;
         self.hold_skip_fired = false;
+        self.hold_skip_no_msg_since = None;
     }
 }
 
@@ -941,7 +1099,10 @@ mod tests {
         assert!(router.update_touch_hold(t0 + Duration::from_millis(450), false, true, false));
         let snap = router.consume_logic_frame_input();
         assert!(snap.hold_skip_active);
-        assert!(snap.raw_keys.contains(&WOLF_KEY_CTRL_SKIP));
+        assert!(snap.fast_forward_requested());
+        // Fast-forward must never pollute `raw_keys` (which CE132 0x101 reads for key rebinding).
+        assert!(!snap.raw_keys.contains(&WOLF_KEY_CTRL_SKIP));
+        assert!(snap.raw_keys.is_empty());
 
         // Appearing choices immediately stops active hold-skip.
         assert!(!router.update_touch_hold(t0 + Duration::from_millis(500), true, true, false));
@@ -949,6 +1110,176 @@ mod tests {
         // Lifting after hold-skip was fired must not emit a spurious tap.
         let gesture = router.on_touch_end(1, [400.0, 300.0], t0 + Duration::from_millis(520));
         assert_eq!(gesture, TouchGesture::None);
+    }
+
+    #[test]
+    fn ctrl_skip_code_matches_directinput_left_ctrl_and_fast_forward_signal_is_clean() {
+        assert_eq!(WOLF_KEY_CTRL_SKIP, 129);
+        assert_eq!(
+            keycode_to_raw_wolf_code(KeyCode::ControlLeft),
+            Some(WOLF_KEY_CTRL_SKIP)
+        );
+        assert_eq!(
+            keycode_to_raw_wolf_code(KeyCode::ControlRight),
+            Some(WOLF_KEY_CTRL_SKIP)
+        );
+        // KeyW is 117 (`0x11 + 100`), never the Ctrl fast-forward code.
+        assert_eq!(keycode_to_raw_wolf_code(KeyCode::KeyW), Some(117));
+        assert_ne!(
+            keycode_to_raw_wolf_code(KeyCode::KeyW),
+            Some(WOLF_KEY_CTRL_SKIP)
+        );
+
+        // Active dialogue + any of the 3 fast-forward sources advances message via auto_advance.
+        for (hold, dock, pad) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let dec = evaluate_fast_forward(FastForwardContext {
+                hold_skip_active: hold,
+                quick_dock_skip_active: dock,
+                gamepad_skip_held: pad,
+                message_active: true,
+                ..FastForwardContext::default()
+            });
+            assert!(dec.advance_message_this_frame);
+            assert!(dec.any_source_active);
+            assert!(!dec.clear_latched_skip_toggle);
+            assert!(effective_auto_advance(false, dec));
+            assert!(effective_auto_advance(true, dec));
+        }
+
+        // Choices or CE132 key-rebind/settings immediately suppress fast-forward and clear latched dock toggle.
+        for suppressed in [
+            FastForwardContext {
+                quick_dock_skip_active: true,
+                gamepad_skip_held: true,
+                message_active: true,
+                choices_active: true,
+                ..FastForwardContext::default()
+            },
+            FastForwardContext {
+                quick_dock_skip_active: true,
+                message_active: true,
+                rebind_or_settings_active: true,
+                ..FastForwardContext::default()
+            },
+            FastForwardContext {
+                quick_dock_skip_active: true,
+                message_active: true,
+                save_ui_active: true,
+                ..FastForwardContext::default()
+            },
+            FastForwardContext {
+                quick_dock_skip_active: true,
+                message_active: true,
+                at_title: true,
+                ..FastForwardContext::default()
+            },
+        ] {
+            let dec = evaluate_fast_forward(suppressed);
+            assert!(!dec.advance_message_this_frame);
+            assert!(!dec.any_source_active);
+            assert!(dec.clear_latched_skip_toggle);
+            assert!(!effective_auto_advance(false, dec));
+            // User's persistent Auto toggle stays untouched.
+            assert!(effective_auto_advance(true, dec));
+        }
+
+        // Blocking overlay pauses fast-forward without clearing the user's dock toggle.
+        let overlay_dec = evaluate_fast_forward(FastForwardContext {
+            quick_dock_skip_active: true,
+            message_active: true,
+            overlay_open: true,
+            ..FastForwardContext::default()
+        });
+        assert!(!overlay_dec.advance_message_this_frame);
+        assert!(!overlay_dec.clear_latched_skip_toggle);
+    }
+
+    #[test]
+    fn escape_router_distinguishes_root_title_menu_from_title_load_grid_and_submenus() {
+        // Root title menu: Game::in_submenu() is true because the 3-row title menu is
+        // an opcode-102 choice, yet Escape must open QuickSettings.
+        assert_eq!(
+            route_escape(EscapeContext {
+                at_title: true,
+                in_submenu: true,
+                save_ui_active: false,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::OpenQuickSettings
+        );
+
+        // Title load-game grid (CE131): Escape must forward Cancel to close the grid.
+        assert_eq!(
+            route_escape(EscapeContext {
+                at_title: true,
+                in_submenu: true,
+                save_ui_active: true,
+                ..EscapeContext::default()
+            }),
+            EscapeAction::ForwardCancelToGame
+        );
+
+        // Explicit root-title helper distinguishes root title from a non-choice title submenu.
+        assert_eq!(
+            route_escape_with_root_title(
+                EscapeContext {
+                    at_title: true,
+                    in_submenu: true,
+                    save_ui_active: false,
+                    ..EscapeContext::default()
+                },
+                true,
+            ),
+            EscapeAction::OpenQuickSettings
+        );
+        assert_eq!(
+            route_escape_with_root_title(
+                EscapeContext {
+                    at_title: true,
+                    in_submenu: true,
+                    save_ui_active: false,
+                    ..EscapeContext::default()
+                },
+                false,
+            ),
+            EscapeAction::ForwardCancelToGame
+        );
+    }
+
+    #[test]
+    fn stationary_hold_skip_survives_past_15_seconds_and_stops_after_dialogue_ends() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+        router.on_touch_start(1, [400.0, 300.0], t0);
+        assert!(router.update_touch_hold(t0 + LONG_PRESS_THRESHOLD, false, true, false));
+
+        // Simulate 25 seconds of continuous stationary hold-skip without any OS Move events.
+        for secs in 1u64..=25 {
+            let now = t0 + Duration::from_secs(secs);
+            assert_eq!(router.prune_orphan_touches(now), 0);
+            assert!(
+                router.update_touch_hold(now, false, true, false),
+                "hold-skip must stay active at {secs}s"
+            );
+            assert_eq!(router.active_touch_count(), 1);
+        }
+
+        // Dialogue ends: stays active during the 750 ms grace window, then disengages.
+        let t_end = t0 + Duration::from_secs(26);
+        assert!(router.update_touch_hold(t_end, false, false, false));
+        assert!(router.update_touch_hold(t_end + Duration::from_millis(500), false, false, false));
+        assert!(!router.update_touch_hold(t_end + HOLD_SKIP_NO_MSG_GRACE, false, false, false));
+        assert!(!router.is_hold_skip_active());
+
+        // If the OS also dropped the touch-up after hold-skip stopped, orphan cleanup still heals it.
+        let t_abandoned =
+            t_end + HOLD_SKIP_NO_MSG_GRACE + ORPHAN_TOUCH_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(router.prune_orphan_touches(t_abandoned), 1);
+        assert_eq!(router.active_touch_count(), 0);
     }
 
     #[test]

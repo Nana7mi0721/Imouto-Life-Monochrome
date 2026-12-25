@@ -72,7 +72,10 @@ class PackageShellAndroidTests(unittest.TestCase):
             "IMOUTO_KEY_PASSWORD",
             "IMOUTO_VERSION_NAME",
             "IMOUTO_VERSION_CODE",
+            "IMOUTO_COMPILE_SDK",
             "GRADLE_BIN",
+            "JAVA21_HOME",
+            "JAVA17_HOME",
         ):
             env.pop(key, None)
         return env
@@ -547,7 +550,186 @@ class PackageShellAndroidTests(unittest.TestCase):
         gradle_text = ANDROID_BUILD_GRADLE_PATH.read_text(encoding="utf-8")
         self.assertIn("IMOUTO_VERSION_NAME", gradle_text)
         self.assertIn("IMOUTO_VERSION_CODE", gradle_text)
+        self.assertIn("IMOUTO_COMPILE_SDK", gradle_text)
+        self.assertIn("targetSdk = 35", gradle_text)
         self.assertRegex(gradle_text, r"require\s*\(\s*parsedVersionCode\s*>=\s*106\s*\)")
+        self.assertRegex(gradle_text, r"require\s*\(\s*parsedCompileSdk\s*>=\s*35\s*\)")
+        self.assertIn("IMOUTO_KEY_ALIAS must be set", gradle_text)
+        self.assertIn("IMOUTO_KEYSTORE_PASSWORD must be set", gradle_text)
+
+    def test_stage_out_rejects_paths_overlapping_data_root_or_repo_work_data(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        # Rename mock_data into <holder>/Data to directly mirror the `work` -> `work/Data` hazard.
+        holder_dir = self.root / "holder"
+        holder_data = holder_dir / "Data"
+        holder_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(mock_data), str(holder_data))
+        sentinel = holder_data / "BasicData" / "Game.dat"
+        sentinel_bytes = sentinel.read_bytes()
+
+        base_args = [
+            "--version",
+            "0.2.0-guard",
+            "--data-root",
+            str(holder_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--skip-build",
+            "--skip-gradle",
+        ]
+
+        dangerous_targets = [
+            holder_dir,               # parent of --data-root (holder/Data == data_root!)
+            holder_data,              # equal to --data-root
+            holder_data / "sub",      # child of --data-root
+            REPO_ROOT / "work",       # would target repo work/Data!
+            REPO_ROOT / "work" / "Data",
+        ]
+        for bad_stage_out in dangerous_targets:
+            res = self._run_script([*base_args, "--stage-out", str(bad_stage_out)])
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                msg=f"unsafe --stage-out {bad_stage_out} MUST be rejected",
+            )
+            self.assertIn("refusing", res.stderr.lower())
+            self.assertEqual(
+                sentinel.read_bytes(),
+                sentinel_bytes,
+                msg=f"data-root was modified when testing unsafe --stage-out {bad_stage_out}",
+            )
+
+    def test_release_validates_alias_and_password_and_accepts_env_vars(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        ks_file = self.root / "release.jks"
+        ks_file.write_bytes(b"fake-keystore-bytes")
+        base_args = [
+            "--version",
+            "0.2.0-rel",
+            "--release",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--skip-build",
+            "--dry-run",
+        ]
+
+        # Keystore present, missing alias -> fail fast.
+        env_no_alias = self._clean_env()
+        env_no_alias["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env_no_alias["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
+        res_no_alias = self._run_script(base_args, env=env_no_alias)
+        self.assertNotEqual(res_no_alias.returncode, 0)
+        self.assertIn("imouto_key_alias", res_no_alias.stderr.lower())
+
+        # Keystore + alias present, missing password -> fail fast.
+        env_no_pass = self._clean_env()
+        env_no_pass["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env_no_pass["IMOUTO_KEY_ALIAS"] = "release-key"
+        res_no_pass = self._run_script(base_args, env=env_no_pass)
+        self.assertNotEqual(res_no_pass.returncode, 0)
+        self.assertIn("imouto_keystore_password", res_no_pass.stderr.lower())
+
+        # All release credentials provided purely via env vars (no plaintext --ks-pass) -> succeeds.
+        env_ok = self._clean_env()
+        env_ok["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env_ok["IMOUTO_KEY_ALIAS"] = "release-key"
+        env_ok["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
+        res_ok = self._run_script(base_args, env=env_ok)
+        self.assertEqual(
+            res_ok.returncode,
+            0,
+            msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
+        )
+        self.assertNotIn("secret-pass", res_ok.stdout)
+        self.assertNotIn("secret-pass", res_ok.stderr)
+
+    def test_auto_selects_compile_sdk_36_when_only_36_installed_and_jdk_21_over_27(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+
+        # Synthetic Android SDK with only android-36 (no android-35).
+        sdk36 = self.root / "sdk-36-only"
+        (sdk36 / "platform-tools").mkdir(parents=True)
+        (sdk36 / "build-tools").mkdir(parents=True)
+        (sdk36 / "platforms" / "android-36").mkdir(parents=True)
+
+        # Synthetic JDK 27 (incompatible) and JDK 21 (compatible).
+        jdk27 = self.root / "fake-jdk-27"
+        jdk21 = self.root / "fake-jdk-21"
+        for jdk_dir, ver in ((jdk27, "27.0.1.1"), (jdk21, "21.0.5")):
+            java_bin = jdk_dir / "bin" / "java"
+            java_bin.parent.mkdir(parents=True, exist_ok=True)
+            java_bin.write_text(
+                f"#!/usr/bin/env bash\necho 'openjdk version \"{ver}\"' >&2\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            java_bin.chmod(0o755)
+
+        env = self._clean_env()
+        env["ANDROID_HOME"] = str(sdk36)
+        env["ANDROID_SDK_ROOT"] = str(sdk36)
+        env["JAVA_HOME"] = str(jdk27)
+        env["JAVA21_HOME"] = str(jdk21)
+
+        res36 = self._run_script(
+            [
+                "--version",
+                "0.2.0-sdk",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--media-pak",
+                str(media_pak),
+                "--so",
+                str(dummy_so),
+                "--skip-build",
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertEqual(
+            res36.returncode,
+            0,
+            msg=f"stdout:\n{res36.stdout}\nstderr:\n{res36.stderr}",
+        )
+        self.assertIn("compile-sdk   : 36", res36.stdout)
+        self.assertIn("IMOUTO_COMPILE_SDK=36", res36.stdout)
+        self.assertIn("JDK 21", res36.stdout)
+        self.assertIn("overriding incompatible JDK 27", res36.stdout)
+
+        # When android-35 IS present, prefer compileSdk=35.
+        (sdk36 / "platforms" / "android-35").mkdir(parents=True)
+        res35 = self._run_script(
+            [
+                "--version",
+                "0.2.0-sdk",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--media-pak",
+                str(media_pak),
+                "--so",
+                str(dummy_so),
+                "--skip-build",
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertEqual(res35.returncode, 0, msg=res35.stderr)
+        self.assertIn("compile-sdk   : 35", res35.stdout)
+        self.assertIn("IMOUTO_COMPILE_SDK=35", res35.stdout)
 
 
 if __name__ == "__main__":
