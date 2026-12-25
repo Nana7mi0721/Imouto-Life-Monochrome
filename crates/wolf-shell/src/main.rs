@@ -13,11 +13,40 @@
 )]
 #![deny(unsafe_code)]
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use wolf_shell::app;
 use wolf_shell::cli;
 use wolf_shell::session::ShellSession;
+
+const STARTUP_ERROR_DIALOG_TITLE: &str = "妹！生活 ～単色～ - 启动失败";
+
+fn is_non_gui_cli_arg(arg: &OsString) -> bool {
+    let raw = arg.to_string_lossy();
+    let flag = raw.split_once('=').map_or(raw.as_ref(), |(k, _)| k);
+    matches!(
+        flag,
+        "--headless"
+            | "--bench"
+            | "--bench-json"
+            | "--capture"
+            | "--capture-out"
+            | "--frames"
+            | "--auto-new-game"
+            | "--help"
+            | "-h"
+            | "--version"
+            | "-V"
+    )
+}
+
+fn should_show_startup_error_dialog(attached_to_parent_console: bool, args: &[OsString]) -> bool {
+    if attached_to_parent_console {
+        return false;
+    }
+    !args.iter().any(is_non_gui_cli_arg)
+}
 
 #[cfg(all(
     not(debug_assertions),
@@ -25,28 +54,24 @@ use wolf_shell::session::ShellSession;
     feature = "windows-subsystem"
 ))]
 #[allow(unsafe_code)]
-fn attach_parent_console_once() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn attach_parent_console_once() -> bool {
+    use std::sync::OnceLock;
 
-    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
-    if ATTEMPTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
+    static ATTACHED: OnceLock<bool> = OnceLock::new();
+    *ATTACHED.get_or_init(|| {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
 
-    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
-    }
-
-    // SAFETY: `AttachConsole` is a Win32 kernel32 FFI call that takes a process ID
-    // scalar (`ATTACH_PARENT_PROCESS` = `u32::MAX`) and accesses no Rust memory.
-    // Failure (return value 0, e.g. launched via shortcut without a parent console)
-    // is intentionally ignored.
-    unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+        // SAFETY: `AttachConsole` is a Win32 kernel32 FFI call that takes a process ID
+        // scalar (`ATTACH_PARENT_PROCESS` = `u32::MAX`) and accesses no Rust memory.
+        // A zero return value means no parent console was attached (e.g. launched via
+        // Explorer or a desktop shortcut).
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+    })
 }
 
 #[cfg(all(
@@ -56,7 +81,7 @@ fn attach_parent_console_once() {
 ))]
 fn attach_parent_console_if_cli() {
     if std::env::args_os().len() > 1 {
-        attach_parent_console_once();
+        let _ = attach_parent_console_once();
     }
 }
 
@@ -65,8 +90,51 @@ fn attach_parent_console_if_cli() {
     target_os = "windows",
     feature = "windows-subsystem"
 ))]
-fn ensure_parent_console_for_error() {
-    attach_parent_console_once();
+fn ensure_parent_console_for_error() -> bool {
+    attach_parent_console_once()
+}
+
+#[cfg(all(
+    not(debug_assertions),
+    target_os = "windows",
+    feature = "windows-subsystem"
+))]
+#[allow(unsafe_code)]
+fn show_startup_error_dialog(title: &str, message: &str) {
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let text_wide: Vec<u16> = message
+        .encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(core::iter::once(0))
+        .collect();
+    let title_wide: Vec<u16> = title
+        .encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(core::iter::once(0))
+        .collect();
+
+    // SAFETY: `text_wide` and `title_wide` are NUL-terminated UTF-16 buffers that
+    // outlive the synchronous `MessageBoxW` call, and `hwnd` is null (desktop-owned).
+    unsafe {
+        let _ = MessageBoxW(
+            core::ptr::null_mut(),
+            text_wide.as_ptr(),
+            title_wide.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 #[cfg(not(all(
@@ -81,16 +149,34 @@ fn attach_parent_console_if_cli() {}
     target_os = "windows",
     feature = "windows-subsystem"
 )))]
-fn ensure_parent_console_for_error() {}
+fn ensure_parent_console_for_error() -> bool {
+    true
+}
+
+#[cfg(not(all(
+    not(debug_assertions),
+    target_os = "windows",
+    feature = "windows-subsystem"
+)))]
+fn show_startup_error_dialog(_title: &str, _message: &str) {}
+
+fn report_startup_error(raw_args: &[OsString], stderr_text: &str, dialog_message: &str) {
+    let attached_to_parent_console = ensure_parent_console_for_error();
+    eprintln!("{stderr_text}");
+    if should_show_startup_error_dialog(attached_to_parent_console, raw_args) {
+        show_startup_error_dialog(STARTUP_ERROR_DIALOG_TITLE, dialog_message);
+    }
+}
 
 fn main() -> ExitCode {
     attach_parent_console_if_cli();
 
-    let opts = match cli::parse_args_os(std::env::args_os().skip(1)) {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let opts = match cli::parse_args_os(raw_args.iter().cloned()) {
         Ok(opts) => opts,
         Err(err) => {
-            ensure_parent_console_for_error();
-            eprintln!("wolf-shell: {err}\n\n{}", cli::usage());
+            let stderr_text = format!("wolf-shell: {err}\n\n{}", cli::usage());
+            report_startup_error(&raw_args, &stderr_text, &err);
             return ExitCode::FAILURE;
         }
     };
@@ -132,8 +218,8 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                ensure_parent_console_for_error();
-                eprintln!("wolf-shell: {err}");
+                let stderr_text = format!("wolf-shell: {err}");
+                report_startup_error(&raw_args, &stderr_text, &err);
                 ExitCode::FAILURE
             }
         }
@@ -141,10 +227,63 @@ fn main() -> ExitCode {
         match app::run_windowed(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                ensure_parent_console_for_error();
-                eprintln!("wolf-shell: {err}");
+                let stderr_text = format!("wolf-shell: {err}");
+                report_startup_error(&raw_args, &stderr_text, &err);
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn startup_error_dialog_shows_only_for_unattached_gui_launches() {
+        // Double-click from Explorer (no parent console, no args) -> show dialog.
+        assert!(should_show_startup_error_dialog(false, &[]));
+        // Desktop shortcut with GUI launch options -> show dialog.
+        assert!(should_show_startup_error_dialog(
+            false,
+            &os_args(&["--data-root", "Data", "--fullscreen"])
+        ));
+        // Attached parent console -> never show dialog.
+        assert!(!should_show_startup_error_dialog(true, &[]));
+        assert!(!should_show_startup_error_dialog(
+            true,
+            &os_args(&["--data-root", "Data"])
+        ));
+    }
+
+    #[test]
+    fn startup_error_dialog_is_suppressed_for_headless_cli_and_batch_flags() {
+        for case in [
+            &["--headless"][..],
+            &["--bench"][..],
+            &["--bench-json", "out.json"][..],
+            &["--bench-json=out.json"][..],
+            &["--capture", "shot.png"][..],
+            &["--capture=shot.png"][..],
+            &["--capture-out", "shot.png"][..],
+            &["--capture-out=shot.png"][..],
+            &["--frames", "120"][..],
+            &["--frames=120"][..],
+            &["--auto-new-game"][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["--version"][..],
+            &["-V"][..],
+            &["--data-root", "Data", "--capture=shot.png"][..],
+        ] {
+            assert!(
+                !should_show_startup_error_dialog(false, &os_args(case)),
+                "args {case:?} must suppress startup error dialog"
+            );
         }
     }
 }

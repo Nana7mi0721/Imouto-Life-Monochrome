@@ -138,7 +138,7 @@ impl Default for FrontendConfig {
     fn default() -> Self {
         Self {
             eye_care: EyeCarePreset::Off,
-            scale_mode: ScalePreset::Integer,
+            scale_mode: ScalePreset::FitNearest,
             auto_save_slot: Some(1),
             remember_window: true,
             idle_throttle: None,
@@ -837,6 +837,21 @@ window_position=\"vector2i(-50, 40)\"
         assert_eq!(to_save_after_edit.fps_tier, FpsTier::Med);
         assert_eq!(to_save_after_edit.eye_care, EyeCarePreset::Off);
         assert!(!to_save_after_edit.fullscreen);
+    }
+
+    #[test]
+    fn default_scale_mode_is_fit_nearest_and_explicit_integer_is_preserved() {
+        let default_cfg = FrontendConfig::default();
+        assert_eq!(default_cfg.scale_mode, ScalePreset::FitNearest);
+
+        let parsed_explicit = FrontendConfig::parse("[frontend]\nscale_mode=integer\n");
+        assert_eq!(parsed_explicit.scale_mode, ScalePreset::Integer);
+
+        let parsed_legacy_zero = FrontendConfig::parse("[frontend]\nscale_mode=0\n");
+        assert_eq!(parsed_legacy_zero.scale_mode, ScalePreset::Integer);
+
+        let roundtripped = FrontendConfig::parse(&parsed_explicit.serialize());
+        assert_eq!(roundtripped.scale_mode, ScalePreset::Integer);
     }
 
     #[test]

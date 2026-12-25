@@ -175,7 +175,7 @@ impl Default for QuickSettingsState {
             hover_segment: None,
             hover_close: false,
             eye_care: EyeCarePreset::Off,
-            scale_mode: ScalePreset::Integer,
+            scale_mode: ScalePreset::FitNearest,
             auto_save_slot: Some(1),
             remember_window: true,
             idle_throttle: false,
@@ -1066,16 +1066,21 @@ mod tests {
             Some(QuickSettingsChange::EyeCare(EyeCarePreset::Off))
         );
 
-        // Row 1: Scale mode cycles Integer -> FitNearest -> FitLinear.
+        // Row 1: Scale mode defaults to FitNearest and cycles FitNearest -> FitLinear -> Integer -> FitNearest.
         qs.move_cursor(1);
         assert_eq!(qs.cursor, 1);
-        assert_eq!(
-            qs.step_current(1),
-            Some(QuickSettingsChange::ScaleMode(ScalePreset::FitNearest))
-        );
+        assert_eq!(qs.scale_mode, ScalePreset::FitNearest);
         assert_eq!(
             qs.step_current(1),
             Some(QuickSettingsChange::ScaleMode(ScalePreset::FitLinear))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::ScaleMode(ScalePreset::Integer))
+        );
+        assert_eq!(
+            qs.step_current(1),
+            Some(QuickSettingsChange::ScaleMode(ScalePreset::FitNearest))
         );
 
         // Row 2: Daily auto-save slot steps 1..=4 and 0 (None).

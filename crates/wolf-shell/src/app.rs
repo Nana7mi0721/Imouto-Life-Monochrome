@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
@@ -71,6 +71,84 @@ pub fn window_size_for(monitor: Option<PhysicalSize<u32>>) -> PhysicalSize<u32> 
     PhysicalSize::new(LOGICAL_W * scale, LOGICAL_H * scale)
 }
 
+/// Host shell hotkey actions intercepted before forwarding keys to the WOLF runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellHotkey {
+    ToggleQuickSettings,
+    CycleScaleMode,
+    CycleFpsTier,
+    ToggleFpsTitle,
+    ToggleFullscreen,
+    AndroidBack,
+    Escape,
+    ToggleBacklog,
+    ToggleCleanView,
+}
+
+/// Classifies a key press into a host shell hotkey, or returns `None` to let
+/// active overlays or the WOLF runtime handle the key.
+#[must_use]
+fn classify_shell_hotkey(
+    code: KeyCode,
+    modifiers: ModifiersState,
+    repeat: bool,
+    show_fps_title: bool,
+    can_toggle_backlog: bool,
+    can_toggle_clean_view: bool,
+) -> Option<ShellHotkey> {
+    if repeat {
+        return None;
+    }
+
+    if code == KeyCode::Enter
+        && modifiers.alt_key()
+        && !modifiers.control_key()
+        && !modifiers.super_key()
+    {
+        return Some(ShellHotkey::ToggleFullscreen);
+    }
+
+    let has_modifier = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
+    if has_modifier {
+        return None;
+    }
+
+    match code {
+        KeyCode::F2 => Some(ShellHotkey::ToggleQuickSettings),
+        KeyCode::F4 => Some(ShellHotkey::CycleScaleMode),
+        KeyCode::F5 => Some(ShellHotkey::CycleFpsTier),
+        KeyCode::KeyW if show_fps_title => Some(ShellHotkey::CycleFpsTier),
+        KeyCode::F8 => Some(ShellHotkey::ToggleFpsTitle),
+        KeyCode::F11 => Some(ShellHotkey::ToggleFullscreen),
+        KeyCode::BrowserBack => Some(ShellHotkey::AndroidBack),
+        KeyCode::Escape => Some(ShellHotkey::Escape),
+        KeyCode::KeyL if can_toggle_backlog => Some(ShellHotkey::ToggleBacklog),
+        _ if is_clean_view_key(code) && can_toggle_clean_view => Some(ShellHotkey::ToggleCleanView),
+        _ => None,
+    }
+}
+
+/// Determines whether audio playback should be paused based on platform and
+/// host lifecycle state.
+///
+/// On Android, focus loss, surface detachment, or host audio-focus / Activity
+/// pause pauses audio immediately. On desktop, Alt+Tab focus loss keeps audio
+/// playing and only OS suspension or surface detachment pauses playback.
+#[must_use]
+const fn should_pause_audio(
+    is_android: bool,
+    window_focused: bool,
+    surface_attached: bool,
+    app_suspended: bool,
+    host_pause: bool,
+) -> bool {
+    if is_android {
+        !window_focused || !surface_attached || host_pause
+    } else {
+        app_suspended || !surface_attached
+    }
+}
+
 /// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
 pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
     let session = ShellSession::open(&opts, false)?;
@@ -81,6 +159,9 @@ pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
         .run_app(&mut app)
         .map_err(|err| format!("event loop failed: {err}"))?;
     app.session.shutdown_clean();
+    if let Some(err) = app.startup_error {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -127,6 +208,9 @@ pub fn run_android_with_media_and_audio(
         .run_app(&mut app)
         .map_err(|err| format!("android event loop failed: {err}"))?;
     app.session.shutdown_clean();
+    if let Some(err) = app.startup_error {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -162,6 +246,9 @@ pub fn run_android_with_staging(
         .map_err(|err| format!("android staging event loop failed: {err}"))?;
     if let AndroidHost::Running(mut app) = host {
         app.session.shutdown_clean();
+        if let Some(err) = app.startup_error {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -385,6 +472,9 @@ struct DesktopApp {
     frames_since_render: u64,
     window_focused: bool,
     surface_attached: bool,
+    app_suspended: bool,
+    modifiers: ModifiersState,
+    startup_error: Option<String>,
     device_lost_rebuild_failures: u32,
     device_lost_next_retry: Option<Instant>,
     last_cursor: [i32; 2],
@@ -418,6 +508,9 @@ impl DesktopApp {
             frames_since_render: 0,
             window_focused: false,
             surface_attached: false,
+            app_suspended: false,
+            modifiers: ModifiersState::empty(),
+            startup_error: None,
             device_lost_rebuild_failures: 0,
             device_lost_next_retry: None,
             last_cursor: [-1, -1],
@@ -493,7 +586,13 @@ impl DesktopApp {
         #[cfg(not(target_os = "android"))]
         let (host_pause, host_ducked) = (false, false);
 
-        let should_pause = !self.window_focused || !self.surface_attached || host_pause;
+        let should_pause = should_pause_audio(
+            cfg!(target_os = "android"),
+            self.window_focused,
+            self.surface_attached,
+            self.app_suspended,
+            host_pause,
+        );
         if should_pause {
             self.session.audio_bridge.pause();
         } else {
@@ -681,23 +780,36 @@ impl DesktopApp {
         ViewportTransform::from_surface_and_mode([size.width, size.height], renderer.scale_mode())
     }
 
-    fn handle_key_press(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
-        // Non-repeating shell hotkeys.
-        if !repeat {
-            match code {
-                KeyCode::F2 => {
+    fn handle_key_press(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        code: KeyCode,
+        repeat: bool,
+        modifiers: ModifiersState,
+    ) {
+        // Non-repeating shell hotkeys (guarded by modifier state).
+        let can_toggle_backlog =
+            self.session.overlay.modal.is_none() && !self.session.overlay.quick_settings.open;
+        let can_toggle_clean_view = !self.session.overlay.any_blocking_overlay();
+        if let Some(hotkey) = classify_shell_hotkey(
+            code,
+            modifiers,
+            repeat,
+            self.session.config.show_fps_title,
+            can_toggle_backlog,
+            can_toggle_clean_view,
+        ) {
+            match hotkey {
+                ShellHotkey::ToggleQuickSettings => {
                     self.session.toggle_quick_settings();
-                    return;
                 }
-                KeyCode::F4 => {
+                ShellHotkey::CycleScaleMode => {
                     self.session.cycle_scale_mode(self.renderer.as_mut());
-                    return;
                 }
-                KeyCode::F5 | KeyCode::KeyW => {
+                ShellHotkey::CycleFpsTier => {
                     self.session.cycle_fps_tier();
-                    return;
                 }
-                KeyCode::F8 => {
+                ShellHotkey::ToggleFpsTitle => {
                     self.session.config.show_fps_title = !self.session.config.show_fps_title;
                     self.session.overlay.show_fps_title = self.session.config.show_fps_title;
                     self.session.save_config_best_effort();
@@ -708,37 +820,28 @@ impl DesktopApp {
                         "标题栏 FPS 显示：关闭"
                     };
                     self.session.overlay.show_toast(label, 1.5);
-                    return;
                 }
-                KeyCode::F11 => {
+                ShellHotkey::ToggleFullscreen => {
                     self.toggle_fullscreen();
-                    return;
                 }
-                KeyCode::BrowserBack => {
+                ShellHotkey::AndroidBack => {
                     let _ = self.session.handle_android_back();
-                    return;
                 }
-                KeyCode::Escape => {
+                ShellHotkey::Escape => {
                     if self.session.opts.touch_mode {
                         let _ = self.session.handle_android_back();
                     } else {
                         self.session.handle_escape();
                     }
-                    return;
                 }
-                KeyCode::KeyL
-                    if self.session.overlay.modal.is_none()
-                        && !self.session.overlay.quick_settings.open =>
-                {
+                ShellHotkey::ToggleBacklog => {
                     self.session.toggle_backlog();
-                    return;
                 }
-                _ if is_clean_view_key(code) && !self.session.overlay.any_blocking_overlay() => {
+                ShellHotkey::ToggleCleanView => {
                     self.session.toggle_clean_view();
-                    return;
                 }
-                _ => {}
             }
+            return;
         }
 
         // Route navigation keys to the active blocking overlay (modal > quick settings > backlog).
@@ -982,7 +1085,7 @@ impl DesktopApp {
             if self.session.overlay.any_blocking_overlay() {
                 for &(bit, code) in &KEY_MAP {
                     if (pressed_bits & bit) != 0 {
-                        self.handle_key_press(event_loop, code, false);
+                        self.handle_key_press(event_loop, code, false, ModifiersState::empty());
                     }
                 }
             } else {
@@ -1159,7 +1262,9 @@ impl ApplicationHandler for DesktopApp {
         let window = match event_loop.create_window(attributes) {
             Ok(win) => Arc::new(win),
             Err(err) => {
-                eprintln!("[wolf-shell] could not create window: {err}");
+                let msg = format!("could not create window: {err}");
+                eprintln!("[wolf-shell] {msg}");
+                self.startup_error = Some(msg);
                 event_loop.exit();
                 return;
             }
@@ -1182,6 +1287,7 @@ impl ApplicationHandler for DesktopApp {
         };
 
         self.window = Some(Arc::clone(&window));
+        self.app_suspended = false;
         self.surface_attached = true;
         self.window_focused = true;
         self.session.on_focus_gained_deferred_audio();
@@ -1191,7 +1297,9 @@ impl ApplicationHandler for DesktopApp {
             let mut renderer = match Renderer::new(Arc::clone(&window)) {
                 Ok(r) => r,
                 Err(err) => {
-                    eprintln!("[wolf-shell] renderer init failed: {err}");
+                    let msg = format!("renderer init failed: {err}");
+                    eprintln!("[wolf-shell] {msg}");
+                    self.startup_error = Some(msg);
                     event_loop.exit();
                     return;
                 }
@@ -1235,6 +1343,8 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.app_suspended = true;
+        self.modifiers = ModifiersState::empty();
         if self.session.is_shutdown() {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.detach_surface();
@@ -1292,8 +1402,12 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::Moved(_) => {
                 self.record_current_window_rect();
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
+                self.modifiers = ModifiersState::empty();
                 self.held_confirm_keys.clear();
                 self.left_mouse_held = false;
                 self.clear_gamepad_state();
@@ -1302,7 +1416,7 @@ impl ApplicationHandler for DesktopApp {
                 self.session.update_release_guard(false);
                 self.session.set_return_title_hovered(false);
                 self.session.set_save_transfer_hover(false, false);
-                self.session.on_focus_lost(false);
+                self.session.input.clear_on_focus_loss();
                 self.sync_audio_lifecycle();
             }
             WindowEvent::Focused(true) => {
@@ -1329,10 +1443,17 @@ impl ApplicationHandler for DesktopApp {
                 };
                 match event.state {
                     ElementState::Pressed => {
-                        if self.is_confirm_key(code) && !self.held_confirm_keys.contains(&code) {
+                        let is_alt_enter = code == KeyCode::Enter
+                            && self.modifiers.alt_key()
+                            && !self.modifiers.control_key()
+                            && !self.modifiers.super_key();
+                        if !is_alt_enter
+                            && self.is_confirm_key(code)
+                            && !self.held_confirm_keys.contains(&code)
+                        {
                             self.held_confirm_keys.push(code);
                         }
-                        self.handle_key_press(event_loop, code, event.repeat);
+                        self.handle_key_press(event_loop, code, event.repeat, self.modifiers);
                     }
                     ElementState::Released => {
                         self.held_confirm_keys.retain(|&held| held != code);
@@ -1844,5 +1965,175 @@ impl ApplicationHandler for DesktopApp {
         }
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_wake));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_w_only_cycles_fps_when_fps_title_visible_and_unmodified() {
+        let none = ModifiersState::empty();
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyW, none, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyW, none, false, true, true, true),
+            Some(ShellHotkey::CycleFpsTier)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyW, none, true, true, true, true),
+            None
+        );
+        assert_eq!(
+            classify_shell_hotkey(
+                KeyCode::KeyW,
+                ModifiersState::CONTROL,
+                false,
+                true,
+                true,
+                true
+            ),
+            None
+        );
+        // F5 always cycles FPS tier when unmodified, even if F8 title display is off.
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F5, none, false, false, true, true),
+            Some(ShellHotkey::CycleFpsTier)
+        );
+    }
+
+    #[test]
+    fn single_key_shell_hotkeys_ignore_ctrl_alt_super_modifiers() {
+        for (code, mods) in [
+            (KeyCode::KeyW, ModifiersState::CONTROL),
+            (KeyCode::F4, ModifiersState::ALT),
+            (KeyCode::KeyL, ModifiersState::CONTROL),
+            (KeyCode::F5, ModifiersState::CONTROL),
+            (KeyCode::F11, ModifiersState::ALT),
+            (KeyCode::F2, ModifiersState::CONTROL),
+            (KeyCode::F8, ModifiersState::SUPER),
+            (KeyCode::KeyH, ModifiersState::CONTROL),
+            (KeyCode::Escape, ModifiersState::CONTROL),
+            (KeyCode::Escape, ModifiersState::ALT),
+        ] {
+            assert_eq!(
+                classify_shell_hotkey(code, mods, false, true, true, true),
+                None,
+                "modified hotkey {code:?} + {mods:?} must not trigger shell action"
+            );
+        }
+
+        let none = ModifiersState::empty();
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F2, none, false, false, true, true),
+            Some(ShellHotkey::ToggleQuickSettings)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F4, none, false, false, true, true),
+            Some(ShellHotkey::CycleScaleMode)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F8, none, false, false, true, true),
+            Some(ShellHotkey::ToggleFpsTitle)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F11, none, false, false, true, true),
+            Some(ShellHotkey::ToggleFullscreen)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyL, none, false, false, true, true),
+            Some(ShellHotkey::ToggleBacklog)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyL, none, false, false, false, true),
+            None
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyH, none, false, false, true, true),
+            Some(ShellHotkey::ToggleCleanView)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::KeyH, none, false, false, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn alt_enter_toggles_fullscreen_without_repeat_or_ctrl_super() {
+        assert_eq!(
+            classify_shell_hotkey(
+                KeyCode::Enter,
+                ModifiersState::ALT,
+                false,
+                false,
+                true,
+                true
+            ),
+            Some(ShellHotkey::ToggleFullscreen)
+        );
+        // Repeat does not re-toggle fullscreen.
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::Enter, ModifiersState::ALT, true, false, true, true),
+            None
+        );
+        // Ctrl+Alt+Enter and Super+Alt+Enter are ignored.
+        assert_eq!(
+            classify_shell_hotkey(
+                KeyCode::Enter,
+                ModifiersState::ALT | ModifiersState::CONTROL,
+                false,
+                false,
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            classify_shell_hotkey(
+                KeyCode::Enter,
+                ModifiersState::ALT | ModifiersState::SUPER,
+                false,
+                false,
+                true,
+                true
+            ),
+            None
+        );
+        // Plain Enter passes through to game/overlays.
+        assert_eq!(
+            classify_shell_hotkey(
+                KeyCode::Enter,
+                ModifiersState::empty(),
+                false,
+                false,
+                true,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn audio_lifecycle_policy_keeps_desktop_playing_on_focus_loss_and_mutes_android() {
+        // Desktop: focused + attached + active -> play.
+        assert!(!should_pause_audio(false, true, true, false, false));
+        // Desktop: Alt+Tab focus loss keeps audio running.
+        assert!(!should_pause_audio(false, false, true, false, false));
+        // Desktop: OS suspension pauses audio.
+        assert!(should_pause_audio(false, true, true, true, false));
+        // Desktop: detached surface pauses audio.
+        assert!(should_pause_audio(false, true, false, false, false));
+
+        // Android: focused + attached + no host pause -> play.
+        assert!(!should_pause_audio(true, true, true, false, false));
+        // Android: focus loss pauses audio immediately.
+        assert!(should_pause_audio(true, false, true, false, false));
+        // Android: host pause (audio focus loss / becoming noisy / Activity pause) pauses audio.
+        assert!(should_pause_audio(true, true, true, false, true));
+        // Android: detached surface pauses audio.
+        assert!(should_pause_audio(true, true, false, false, false));
     }
 }
