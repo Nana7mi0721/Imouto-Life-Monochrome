@@ -72,35 +72,90 @@ impl Rect {
     }
 }
 
-/// The five rows of the quick-settings panel (`F2` / `Esc`).
+/// Logical row kinds displayed in the 5-row quick-settings panel (`F2` / `Esc`).
+///
+/// Row 3 adapts to the input mode: [`Self::RememberWindow`] on desktop
+/// (`touch_mode == false`) and [`Self::TouchDock`] on touch devices
+/// (`touch_mode == true`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickSettingsRow {
     /// Row 0: Eye-care multiplicative tone (`Off / WarmPaper / Night`).
-    EyeCare = 0,
+    EyeCare,
     /// Row 1: Display scaling preset (`Integer / FitNearest / FitLinear`).
-    ScaleMode = 1,
-    /// Row 2: Daily auto-save slot (`Off` or `1..=4`).
-    AutoSaveSlot = 2,
-    /// Row 3: Remember desktop window geometry (`On / Off`).
-    RememberWindow = 3,
+    ScaleMode,
+    /// Row 2: Daily auto-save slot (`Off` or `1..=20`).
+    AutoSaveSlot,
+    /// Row 3 (desktop): Remember desktop window geometry (`On / Off`).
+    RememberWindow,
+    /// Row 3 (`touch_mode`): Floating quick-dock bar visibility (`Auto-fade / Hidden`).
+    TouchDock,
     /// Row 4: Static-scene idle throttle (`On / Off`).
-    IdleThrottle = 4,
+    IdleThrottle,
 }
 
 impl QuickSettingsRow {
     /// Total number of quick-settings rows.
     pub const COUNT: usize = 5;
 
-    /// Converts a row index `0..5` to [`QuickSettingsRow`].
+    /// Converts a row index `0..5` to [`QuickSettingsRow`] using desktop layout
+    /// (`touch_mode = false`).
     #[must_use]
     pub const fn from_index(index: usize) -> Option<Self> {
+        Self::from_index_for_mode(index, false)
+    }
+
+    /// Converts a row index `0..5` to [`QuickSettingsRow`] for the given `touch_mode`.
+    #[must_use]
+    pub const fn from_index_for_mode(index: usize, touch_mode: bool) -> Option<Self> {
         match index {
             0 => Some(Self::EyeCare),
             1 => Some(Self::ScaleMode),
             2 => Some(Self::AutoSaveSlot),
-            3 => Some(Self::RememberWindow),
+            3 => Some(if touch_mode {
+                Self::TouchDock
+            } else {
+                Self::RememberWindow
+            }),
             4 => Some(Self::IdleThrottle),
             _ => None,
+        }
+    }
+
+    /// 0-based vertical row index (`0..5`) in the quick-settings panel.
+    #[must_use]
+    pub const fn row_index(self) -> usize {
+        match self {
+            Self::EyeCare => 0,
+            Self::ScaleMode => 1,
+            Self::AutoSaveSlot => 2,
+            Self::RememberWindow | Self::TouchDock => 3,
+            Self::IdleThrottle => 4,
+        }
+    }
+
+    /// Localized row label displayed in the quick-settings panel.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EyeCare => "护眼色调",
+            Self::ScaleMode => "画面缩放",
+            Self::AutoSaveSlot => "每日自动存档",
+            Self::RememberWindow => "记住窗口位置",
+            Self::TouchDock => "快捷悬浮条",
+            Self::IdleThrottle => "静止节能降帧",
+        }
+    }
+
+    /// Localized segment labels for segmented-control rows (empty for the stepper row).
+    #[must_use]
+    pub const fn segment_labels(self) -> &'static [&'static str] {
+        match self {
+            Self::EyeCare => &["原色", "暖纸", "暗夜"],
+            Self::ScaleMode => &["整数", "锐利", "柔和"],
+            Self::AutoSaveSlot => &[],
+            Self::RememberWindow => &["记住", "不记住"],
+            Self::TouchDock => &["自动淡出", "隐藏"],
+            Self::IdleThrottle => &["开启", "关闭"],
         }
     }
 
@@ -110,7 +165,7 @@ impl QuickSettingsRow {
         match self {
             Self::EyeCare | Self::ScaleMode => 3,
             Self::AutoSaveSlot => 0,
-            Self::RememberWindow | Self::IdleThrottle => 2,
+            Self::RememberWindow | Self::TouchDock | Self::IdleThrottle => 2,
         }
     }
 }
@@ -122,10 +177,12 @@ pub enum QuickSettingsChange {
     EyeCare(EyeCarePreset),
     /// Scale preset updated.
     ScaleMode(ScalePreset),
-    /// Auto-save slot updated (`None` = off, `Some(1..=4)` = slot).
+    /// Auto-save slot updated (`None` = off, `Some(1..=20)` = slot).
     AutoSaveSlot(Option<u32>),
-    /// Remember-window toggle updated.
+    /// Remember-window toggle updated (desktop mode, row 3).
     RememberWindow(bool),
+    /// Quick-dock visibility toggle updated (`touch_mode`, row 3; `true` = auto-fade, `false` = hidden).
+    TouchDock(bool),
     /// Idle-throttle toggle updated.
     IdleThrottle(bool),
 }
@@ -154,14 +211,18 @@ pub struct QuickSettingsState {
     pub hover_segment: Option<usize>,
     /// Whether the pointer is hovering the close button.
     pub hover_close: bool,
+    /// Whether the panel is operating in touch/mobile mode (row 3 switches to `TouchDock`).
+    pub touch_mode: bool,
     /// Current eye-care tone preset.
     pub eye_care: EyeCarePreset,
     /// Current scale preset.
     pub scale_mode: ScalePreset,
-    /// Daily auto-save slot (`None` = off, `Some(1..=4)`).
+    /// Daily auto-save slot (`None` = off, `Some(1..=20)`).
     pub auto_save_slot: Option<u32>,
-    /// Whether window position/size memory is enabled.
+    /// Whether window position/size memory is enabled (desktop mode, row 3).
     pub remember_window: bool,
+    /// Whether the floating touch quick-dock is enabled (`touch_mode`, row 3).
+    pub dock_visible: bool,
     /// Whether idle throttling is enabled.
     pub idle_throttle: bool,
 }
@@ -174,10 +235,12 @@ impl Default for QuickSettingsState {
             hover_row: None,
             hover_segment: None,
             hover_close: false,
+            touch_mode: false,
             eye_care: EyeCarePreset::Off,
             scale_mode: ScalePreset::FitNearest,
             auto_save_slot: Some(1),
             remember_window: true,
+            dock_visible: true,
             idle_throttle: false,
         }
     }
@@ -201,21 +264,41 @@ impl QuickSettingsState {
     /// Width of left/right arrow hit zones on the auto-save stepper row.
     pub const STEPPER_ARROW_WIDTH: f32 = 44.0;
 
-    /// Initializes quick-settings values from a loaded [`FrontendConfig`].
+    /// Initializes quick-settings values from a loaded [`FrontendConfig`] using desktop mode.
     #[must_use]
     pub fn from_config(cfg: &FrontendConfig, resolved_idle_throttle: bool) -> Self {
+        Self::from_config_for_mode(cfg, resolved_idle_throttle, false)
+    }
+
+    /// Initializes quick-settings values from a loaded [`FrontendConfig`] for the given
+    /// `touch_mode`.
+    #[must_use]
+    pub fn from_config_for_mode(
+        cfg: &FrontendConfig,
+        resolved_idle_throttle: bool,
+        touch_mode: bool,
+    ) -> Self {
         Self {
             open: false,
             cursor: 0,
             hover_row: None,
             hover_segment: None,
             hover_close: false,
+            touch_mode,
             eye_care: cfg.eye_care,
             scale_mode: cfg.scale_mode,
             auto_save_slot: cfg.auto_save_slot,
             remember_window: cfg.remember_window,
+            dock_visible: cfg.dock_visible,
             idle_throttle: resolved_idle_throttle,
         }
+    }
+
+    /// Returns the logical [`QuickSettingsRow`] at vertical index `row` (`0..5`) for the
+    /// current `touch_mode`.
+    #[must_use]
+    pub const fn row_kind(&self, row: usize) -> Option<QuickSettingsRow> {
+        QuickSettingsRow::from_index_for_mode(row, self.touch_mode)
     }
 
     /// Writes current quick-settings values back into `cfg`.
@@ -223,7 +306,11 @@ impl QuickSettingsState {
         cfg.eye_care = self.eye_care;
         cfg.scale_mode = self.scale_mode;
         cfg.auto_save_slot = self.auto_save_slot;
-        cfg.remember_window = self.remember_window;
+        if self.touch_mode {
+            cfg.dock_visible = self.dock_visible;
+        } else {
+            cfg.remember_window = self.remember_window;
+        }
         cfg.idle_throttle = Some(self.idle_throttle);
     }
 
@@ -260,9 +347,9 @@ impl QuickSettingsState {
     }
 
     /// Activates the focused row with Enter/Space (cycles every row including the
-    /// auto-save slot `None -> 1 -> 2 -> 3 -> 4 -> None`).
+    /// auto-save slot `None -> 1 -> ... -> 20 -> None`).
     pub fn activate_current(&mut self) -> Option<QuickSettingsChange> {
-        if self.cursor == QuickSettingsRow::AutoSaveSlot as usize {
+        if self.cursor == QuickSettingsRow::AutoSaveSlot.row_index() {
             let next = match self.auto_save_slot {
                 None => Some(AUTO_SAVE_SLOT_MIN),
                 Some(slot) if slot >= AUTO_SAVE_SLOT_MAX => None,
@@ -349,7 +436,7 @@ impl QuickSettingsState {
             return QuickSettingsClick::Ignored;
         }
 
-        if row == QuickSettingsRow::AutoSaveSlot as usize {
+        if row == QuickSettingsRow::AutoSaveSlot.row_index() {
             let rect = Self::control_rect(row);
             if rect.contains(x, y) {
                 if x < rect.x + Self::STEPPER_ARROW_WIDTH {
@@ -367,7 +454,7 @@ impl QuickSettingsState {
     }
 
     fn set_segment(&mut self, row: usize, segment: usize) -> Option<QuickSettingsChange> {
-        match QuickSettingsRow::from_index(row)? {
+        match self.row_kind(row)? {
             QuickSettingsRow::EyeCare => {
                 let next = EyeCarePreset::from_index(segment.min(2));
                 if next == self.eye_care {
@@ -393,6 +480,14 @@ impl QuickSettingsState {
                 self.remember_window = next;
                 Some(QuickSettingsChange::RememberWindow(next))
             }
+            QuickSettingsRow::TouchDock => {
+                let next = segment == 0;
+                if next == self.dock_visible {
+                    return None;
+                }
+                self.dock_visible = next;
+                Some(QuickSettingsChange::TouchDock(next))
+            }
             QuickSettingsRow::IdleThrottle => {
                 let next = segment == 0;
                 if next == self.idle_throttle {
@@ -405,7 +500,7 @@ impl QuickSettingsState {
     }
 
     fn step_row(&mut self, row: usize, dir: i32) -> Option<QuickSettingsChange> {
-        let kind = QuickSettingsRow::from_index(row)?;
+        let kind = self.row_kind(row)?;
         if kind == QuickSettingsRow::AutoSaveSlot {
             return self.step_auto_save(dir);
         }
@@ -414,6 +509,7 @@ impl QuickSettingsState {
             QuickSettingsRow::EyeCare => self.eye_care.as_index(),
             QuickSettingsRow::ScaleMode => self.scale_mode.as_index(),
             QuickSettingsRow::RememberWindow => usize::from(!self.remember_window),
+            QuickSettingsRow::TouchDock => usize::from(!self.dock_visible),
             QuickSettingsRow::IdleThrottle => usize::from(!self.idle_throttle),
             QuickSettingsRow::AutoSaveSlot => 0,
         } as i32;
@@ -926,11 +1022,25 @@ impl OverlayState {
         Self::default()
     }
 
-    /// Initializes overlay state from a loaded [`FrontendConfig`].
+    /// Initializes overlay state from a loaded [`FrontendConfig`] using desktop mode.
     #[must_use]
     pub fn from_config(cfg: &FrontendConfig, resolved_idle_throttle: bool) -> Self {
+        Self::from_config_for_mode(cfg, resolved_idle_throttle, false)
+    }
+
+    /// Initializes overlay state from a loaded [`FrontendConfig`] for the given `touch_mode`.
+    #[must_use]
+    pub fn from_config_for_mode(
+        cfg: &FrontendConfig,
+        resolved_idle_throttle: bool,
+        touch_mode: bool,
+    ) -> Self {
         Self {
-            quick_settings: QuickSettingsState::from_config(cfg, resolved_idle_throttle),
+            quick_settings: QuickSettingsState::from_config_for_mode(
+                cfg,
+                resolved_idle_throttle,
+                touch_mode,
+            ),
             backlog: BacklogState::new(),
             modal: None,
             toast: None,
@@ -1083,7 +1193,7 @@ mod tests {
             Some(QuickSettingsChange::ScaleMode(ScalePreset::FitNearest))
         );
 
-        // Row 2: Daily auto-save slot steps 1..=4 and 0 (None).
+        // Row 2: Daily auto-save slot steps 1..=20 and 0 (None).
         qs.move_cursor(1);
         assert_eq!(qs.cursor, 2);
         assert_eq!(
@@ -1138,6 +1248,133 @@ mod tests {
             QuickSettingsClick::Closed
         );
         assert!(!qs.open);
+    }
+
+    #[test]
+    fn quick_settings_auto_save_slot_steps_and_wraps_1_through_20() {
+        let mut qs = QuickSettingsState::default();
+        qs.open();
+        qs.cursor = QuickSettingsRow::AutoSaveSlot.row_index();
+        assert_eq!(qs.auto_save_slot, Some(1));
+
+        // Stepping up walks through 2..=20 and clamps cleanly at 20.
+        for expected in 2..=AUTO_SAVE_SLOT_MAX {
+            assert_eq!(
+                qs.step_current(1),
+                Some(QuickSettingsChange::AutoSaveSlot(Some(expected)))
+            );
+        }
+        assert_eq!(qs.auto_save_slot, Some(20));
+        assert_eq!(qs.step_current(1), None);
+
+        // Enter/Space wraps 20 -> None -> 1.
+        assert_eq!(
+            qs.activate_current(),
+            Some(QuickSettingsChange::AutoSaveSlot(None))
+        );
+        assert_eq!(
+            qs.activate_current(),
+            Some(QuickSettingsChange::AutoSaveSlot(Some(1)))
+        );
+
+        // Clicking right arrow advances across 4 -> 5 and stops at 20.
+        qs.auto_save_slot = Some(4);
+        let ctrl = QuickSettingsState::control_rect(QuickSettingsRow::AutoSaveSlot.row_index());
+        let right_x = ctrl.x + ctrl.w - 10.0;
+        let left_x = ctrl.x + 10.0;
+        let mid_y = ctrl.y + ctrl.h * 0.5;
+        assert_eq!(
+            qs.on_mouse_click(right_x, mid_y),
+            QuickSettingsClick::Changed(QuickSettingsChange::AutoSaveSlot(Some(5)))
+        );
+        qs.auto_save_slot = Some(19);
+        assert_eq!(
+            qs.on_mouse_click(right_x, mid_y),
+            QuickSettingsClick::Changed(QuickSettingsChange::AutoSaveSlot(Some(20)))
+        );
+        assert_eq!(
+            qs.on_mouse_click(right_x, mid_y),
+            QuickSettingsClick::Ignored
+        );
+        assert_eq!(
+            qs.on_mouse_click(left_x, mid_y),
+            QuickSettingsClick::Changed(QuickSettingsChange::AutoSaveSlot(Some(19)))
+        );
+    }
+
+    #[test]
+    fn quick_settings_row_3_switches_between_remember_window_and_touch_dock() {
+        // Desktop mode (`touch_mode = false`): row 3 is RememberWindow and never touches dock_visible.
+        let mut desktop_cfg = FrontendConfig {
+            remember_window: true,
+            dock_visible: true,
+            ..FrontendConfig::default()
+        };
+        let mut desktop_qs = QuickSettingsState::from_config_for_mode(&desktop_cfg, false, false);
+        desktop_qs.open();
+        assert_eq!(
+            desktop_qs.row_kind(3),
+            Some(QuickSettingsRow::RememberWindow)
+        );
+        assert_eq!(QuickSettingsRow::RememberWindow.label(), "记住窗口位置");
+        assert_eq!(
+            QuickSettingsRow::RememberWindow.segment_labels(),
+            &["记住", "不记住"]
+        );
+
+        desktop_qs.cursor = 3;
+        assert_eq!(
+            desktop_qs.step_current(1),
+            Some(QuickSettingsChange::RememberWindow(false))
+        );
+        assert!(!desktop_qs.remember_window);
+        assert!(desktop_qs.dock_visible);
+        desktop_qs.apply_to_config(&mut desktop_cfg);
+        assert!(!desktop_cfg.remember_window);
+        assert!(desktop_cfg.dock_visible);
+
+        // Touch mode (`touch_mode = true`): row 3 is TouchDock (`自动淡出` / `隐藏`) and never touches remember_window.
+        let mut touch_cfg = FrontendConfig {
+            remember_window: false,
+            dock_visible: true,
+            ..FrontendConfig::default()
+        };
+        let mut touch_qs = QuickSettingsState::from_config_for_mode(&touch_cfg, true, true);
+        touch_qs.open();
+        assert_eq!(touch_qs.row_kind(3), Some(QuickSettingsRow::TouchDock));
+        assert_eq!(QuickSettingsRow::TouchDock.label(), "快捷悬浮条");
+        assert_eq!(
+            QuickSettingsRow::TouchDock.segment_labels(),
+            &["自动淡出", "隐藏"]
+        );
+
+        // Mouse click on segment 1 ("隐藏") sets dock_visible = false.
+        let ctrl3 = QuickSettingsState::control_rect(3);
+        assert_eq!(
+            touch_qs.on_mouse_click(ctrl3.x + ctrl3.w * 0.75, ctrl3.y + ctrl3.h * 0.5),
+            QuickSettingsClick::Changed(QuickSettingsChange::TouchDock(false))
+        );
+        assert!(!touch_qs.dock_visible);
+        assert!(!touch_qs.remember_window);
+        // Clicking the already-active segment is a no-op.
+        assert_eq!(
+            touch_qs.on_mouse_click(ctrl3.x + ctrl3.w * 0.75, ctrl3.y + ctrl3.h * 0.5),
+            QuickSettingsClick::Ignored
+        );
+        touch_qs.apply_to_config(&mut touch_cfg);
+        assert!(!touch_cfg.dock_visible);
+        assert!(!touch_cfg.remember_window);
+
+        // Keyboard activate toggles back to segment 0 ("自动淡出") -> dock_visible = true.
+        touch_qs.cursor = 3;
+        assert_eq!(
+            touch_qs.activate_current(),
+            Some(QuickSettingsChange::TouchDock(true))
+        );
+        assert!(touch_qs.dock_visible);
+        touch_qs.apply_to_config(&mut touch_cfg);
+        assert!(touch_cfg.dock_visible);
+        assert!(!touch_cfg.remember_window);
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub const CONFIG_FILENAME: &str = "frontend.cfg";
 pub const AUTO_SAVE_SLOT_MIN: u32 = 1;
 
 /// Maximum valid daily auto-save slot number.
-pub const AUTO_SAVE_SLOT_MAX: u32 = 4;
+pub const AUTO_SAVE_SLOT_MAX: u32 = 20;
 
 /// Default desktop window width in pixels (native logical width), used when migrating
 /// legacy Godot `window_position="x,y"` entries that only stored position.
@@ -114,7 +114,7 @@ pub struct FrontendConfig {
     pub eye_care: EyeCarePreset,
     /// Logical-to-window scaling mode.
     pub scale_mode: ScalePreset,
-    /// Daily auto-save slot (`None` = disabled, `Some(1..=4)` = target slot).
+    /// Daily auto-save slot (`None` = disabled, `Some(1..=20)` = target slot).
     pub auto_save_slot: Option<u32>,
     /// Whether to restore desktop window position and size across launches.
     pub remember_window: bool,
@@ -852,6 +852,47 @@ window_position=\"vector2i(-50, 40)\"
 
         let roundtripped = FrontendConfig::parse(&parsed_explicit.serialize());
         assert_eq!(roundtripped.scale_mode, ScalePreset::Integer);
+    }
+
+    #[test]
+    fn auto_save_slot_supports_slots_1_through_20_and_clamps_out_of_range() {
+        assert_eq!(AUTO_SAVE_SLOT_MIN, 1);
+        assert_eq!(AUTO_SAVE_SLOT_MAX, 20);
+
+        for (raw, expected) in [
+            ("0", None),
+            ("off", None),
+            ("1", Some(1)),
+            ("5", Some(5)),
+            ("15", Some(15)),
+            ("20", Some(20)),
+            ("21", Some(20)),
+            ("99", Some(20)),
+        ] {
+            let parsed = FrontendConfig::parse(&format!("[frontend]\nauto_save_slot={raw}\n"));
+            assert_eq!(
+                parsed.auto_save_slot, expected,
+                "unexpected parsed auto_save_slot for raw={raw:?}"
+            );
+        }
+
+        // Slots 5..=20 roundtrip without silent clamping to 4.
+        for slot in [1, 5, 12, 20] {
+            let cfg = FrontendConfig {
+                auto_save_slot: Some(slot),
+                ..FrontendConfig::default()
+            };
+            let text = cfg.serialize();
+            assert!(text.contains(&format!("auto_save_slot={slot}\n")));
+            assert_eq!(FrontendConfig::parse(&text).auto_save_slot, Some(slot));
+        }
+
+        // Out-of-range manual value clamps to AUTO_SAVE_SLOT_MAX on serialize.
+        let overflow = FrontendConfig {
+            auto_save_slot: Some(21),
+            ..FrontendConfig::default()
+        };
+        assert!(overflow.serialize().contains("auto_save_slot=20\n"));
     }
 
     #[test]

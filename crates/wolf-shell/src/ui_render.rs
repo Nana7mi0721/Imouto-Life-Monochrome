@@ -661,7 +661,7 @@ fn build_quick_settings(
 
     // Five setting rows aligned with QuickSettingsState::row_rect / control_rect.
     for row_idx in 0..QuickSettingsRow::COUNT {
-        let Some(row_kind) = QuickSettingsRow::from_index(row_idx) else {
+        let Some(row_kind) = qs.row_kind(row_idx) else {
             continue;
         };
         let row_rect = QuickSettingsState::row_rect(row_idx);
@@ -697,7 +697,7 @@ fn build_quick_settings(
             row_rect.h,
         );
         texts.push(centered_text(
-            quick_settings_row_label(row_kind),
+            row_kind.label(),
             label_rect,
             17.0,
             TextAlign::Left,
@@ -722,7 +722,7 @@ fn build_quick_settings(
             QuickSettingsRow::EyeCare => {
                 build_segmented_control(
                     ctrl_rect,
-                    &["原色", "暖纸", "暗夜"],
+                    row_kind.segment_labels(),
                     config.eye_care.as_index(),
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
@@ -733,7 +733,7 @@ fn build_quick_settings(
             QuickSettingsRow::ScaleMode => {
                 build_segmented_control(
                     ctrl_rect,
-                    &["整数", "锐利", "柔和"],
+                    row_kind.segment_labels(),
                     config.scale_mode.as_index(),
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
@@ -744,8 +744,19 @@ fn build_quick_settings(
             QuickSettingsRow::RememberWindow => {
                 build_segmented_control(
                     ctrl_rect,
-                    &["记住", "不记住"],
+                    row_kind.segment_labels(),
                     usize::from(!config.remember_window),
+                    if is_hovered { qs.hover_segment } else { None },
+                    viewport,
+                    &mut prims,
+                    &mut texts,
+                );
+            }
+            QuickSettingsRow::TouchDock => {
+                build_segmented_control(
+                    ctrl_rect,
+                    row_kind.segment_labels(),
+                    usize::from(!config.dock_visible),
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
                     &mut prims,
@@ -755,7 +766,7 @@ fn build_quick_settings(
             QuickSettingsRow::IdleThrottle => {
                 build_segmented_control(
                     ctrl_rect,
-                    &["开启", "关闭"],
+                    row_kind.segment_labels(),
                     usize::from(!idle_throttle_effective),
                     if is_hovered { qs.hover_segment } else { None },
                     viewport,
@@ -799,16 +810,6 @@ fn build_quick_settings(
     frame.push_base_sdf(SdfBatch::new(prims));
     for item in texts {
         frame.push_base_text(item);
-    }
-}
-
-fn quick_settings_row_label(row: QuickSettingsRow) -> &'static str {
-    match row {
-        QuickSettingsRow::EyeCare => "护眼色调",
-        QuickSettingsRow::ScaleMode => "画面缩放",
-        QuickSettingsRow::AutoSaveSlot => "每日自动存档",
-        QuickSettingsRow::RememberWindow => "记忆窗口位置",
-        QuickSettingsRow::IdleThrottle => "静止节能降帧",
     }
 }
 
@@ -1690,10 +1691,63 @@ mod tests {
         assert!(texts.contains(&"护眼色调"));
         assert!(texts.contains(&"画面缩放"));
         assert!(texts.contains(&"每日自动存档"));
-        assert!(texts.contains(&"记忆窗口位置"));
+        assert!(texts.contains(&"记住窗口位置"));
         assert!(texts.contains(&"静止节能降帧"));
         assert!(texts.contains(&"槽位 3"));
         assert!(texts.contains(&"↑↓ 选择  ←→/Enter 切换  Esc 关闭"));
+    }
+
+    #[test]
+    fn quick_settings_renders_touch_dock_row_in_touch_mode() {
+        let cfg_visible = FrontendConfig {
+            dock_visible: true,
+            ..FrontendConfig::default()
+        };
+        let mut overlay = OverlayState::from_config_for_mode(&cfg_visible, true, true);
+        overlay.quick_settings.open();
+        let viewport = ViewportTransform::identity();
+
+        let visible_frame = build_ui_overlay(&overlay, &cfg_visible, &[], true, viewport, None);
+        let texts: Vec<&str> = visible_frame
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(texts.contains(&"快捷悬浮条"));
+        assert!(texts.contains(&"自动淡出"));
+        assert!(texts.contains(&"隐藏"));
+        assert!(!texts.contains(&"记住窗口位置"));
+
+        let ctrl3 = QuickSettingsState::control_rect(3);
+        let seg0_rect = viewport.map_rect(Rect::new(ctrl3.x, ctrl3.y, ctrl3.w * 0.5, ctrl3.h));
+        let seg1_rect = viewport.map_rect(Rect::new(
+            ctrl3.x + ctrl3.w * 0.5,
+            ctrl3.y,
+            ctrl3.w * 0.5,
+            ctrl3.h,
+        ));
+        assert!(visible_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .any(|p| p.rect == seg0_rect && p.fill_color == INK_CTRL_ACTIVE_BG));
+        assert!(visible_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .any(|p| p.rect == seg1_rect && p.fill_color == INK_SURFACE_ALT));
+
+        let cfg_hidden = FrontendConfig {
+            dock_visible: false,
+            ..cfg_visible
+        };
+        let hidden_frame = build_ui_overlay(&overlay, &cfg_hidden, &[], true, viewport, None);
+        assert!(hidden_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .any(|p| p.rect == seg0_rect && p.fill_color == INK_SURFACE_ALT));
+        assert!(hidden_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .any(|p| p.rect == seg1_rect && p.fill_color == INK_CTRL_ACTIVE_BG));
     }
 
     #[test]

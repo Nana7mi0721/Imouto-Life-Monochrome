@@ -502,7 +502,8 @@ impl ShellSession {
             }
         }
 
-        let mut overlay = OverlayState::from_config(&config, idle_throttle_effective);
+        let mut overlay =
+            OverlayState::from_config_for_mode(&config, idle_throttle_effective, opts.touch_mode);
         if interactive_play && opts.frames.is_none() && game.on_title_screen() {
             probe_bg_resume_with_validation(&mut overlay, &mut flight, &save_dir);
         }
@@ -1550,6 +1551,7 @@ impl ShellSession {
         if outcome == AndroidBackOutcome::CloseModal {
             let _ = self.handle_modal_decision(ModalDecision::Cancel);
         }
+        self.sync_quick_dock_state();
         outcome
     }
 
@@ -1569,6 +1571,7 @@ impl ShellSession {
             }
             EscapeAction::CloseQuickSettings => {
                 self.overlay.quick_settings.close();
+                self.sync_quick_dock_state();
             }
             EscapeAction::CloseBacklog => {
                 self.overlay.backlog.close();
@@ -1581,9 +1584,13 @@ impl ShellSession {
                 self.input.release_key(KeyCode::Escape);
             }
             EscapeAction::OpenQuickSettings => {
-                self.overlay.quick_settings =
-                    QuickSettingsState::from_config(&self.config, self.idle_throttle_effective);
+                self.overlay.quick_settings = QuickSettingsState::from_config_for_mode(
+                    &self.config,
+                    self.idle_throttle_effective,
+                    self.opts.touch_mode,
+                );
                 self.overlay.quick_settings.open();
+                self.sync_quick_dock_state();
                 self.input.clear_on_focus_loss();
             }
         }
@@ -1623,6 +1630,11 @@ impl ShellSession {
             QuickSettingsChange::RememberWindow(enabled) => {
                 self.config.remember_window = enabled;
                 self.overlay.quick_settings.remember_window = enabled;
+            }
+            QuickSettingsChange::TouchDock(visible) => {
+                self.config.dock_visible = visible;
+                self.overlay.quick_settings.dock_visible = visible;
+                self.sync_quick_dock_state();
             }
             QuickSettingsChange::IdleThrottle(enabled) => {
                 self.config.idle_throttle = Some(enabled);
@@ -1881,12 +1893,17 @@ impl ShellSession {
         }
         if self.overlay.quick_settings.open {
             self.overlay.quick_settings.close();
+            self.sync_quick_dock_state();
             false
         } else {
             self.overlay.backlog.close();
-            self.overlay.quick_settings =
-                QuickSettingsState::from_config(&self.config, self.idle_throttle_effective);
+            self.overlay.quick_settings = QuickSettingsState::from_config_for_mode(
+                &self.config,
+                self.idle_throttle_effective,
+                self.opts.touch_mode,
+            );
             self.overlay.quick_settings.open();
+            self.sync_quick_dock_state();
             self.input.clear_on_focus_loss();
             true
         }
@@ -3645,5 +3662,149 @@ mod tests {
         assert_eq!(session2.installed_font_paths, vec![cjk_path, symbol_path]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_settings_desktop_and_touch_mode_row_3_and_auto_save_slot_persist() {
+        use crate::ui_state::{QuickSettingsClick, QuickSettingsRow};
+
+        // 1. Desktop mode (`touch_mode = false`): row 3 toggles `remember_window` without
+        //    altering `dock_visible`, and auto-save slots 5..=20 persist verbatim.
+        let desktop_root = create_synthetic_bootable_data_root("qs_desktop_row3");
+        let desktop_cfg_dir = desktop_root.join("cfg");
+        fs::create_dir_all(&desktop_cfg_dir).expect("create desktop cfg dir");
+        let desktop_opts = LaunchOptions {
+            data_root: Some(desktop_root.clone()),
+            save_dir: Some(desktop_root.join("Save")),
+            config_dir: Some(desktop_cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            touch_mode: false,
+            ..LaunchOptions::default()
+        };
+        let mut desktop = ShellSession::open(&desktop_opts, true).expect("open desktop session");
+        assert!(desktop.config.remember_window);
+        assert!(desktop.config.dock_visible);
+        assert!(!desktop.quick_dock.visible);
+
+        assert!(desktop.toggle_quick_settings());
+        assert!(!desktop.overlay.quick_settings.touch_mode);
+        assert_eq!(
+            desktop.overlay.quick_settings.row_kind(3),
+            Some(QuickSettingsRow::RememberWindow)
+        );
+        assert_eq!(QuickSettingsRow::RememberWindow.label(), "记住窗口位置");
+
+        desktop.overlay.quick_settings.cursor = 3;
+        let change = desktop
+            .overlay
+            .quick_settings
+            .step_current(1)
+            .expect("row 3 desktop step must emit change");
+        assert_eq!(change, QuickSettingsChange::RememberWindow(false));
+        desktop.apply_quick_settings_change(change, None);
+        assert!(!desktop.config.remember_window);
+        assert!(desktop.config.dock_visible);
+
+        desktop.apply_quick_settings_change(QuickSettingsChange::AutoSaveSlot(Some(20)), None);
+        assert_eq!(desktop.config.auto_save_slot, Some(20));
+        assert!(!desktop.toggle_quick_settings());
+
+        let desktop_saved =
+            FrontendConfig::load(&desktop_cfg_dir.join(CONFIG_FILENAME)).expect("load desktop cfg");
+        assert!(!desktop_saved.remember_window);
+        assert!(desktop_saved.dock_visible);
+        assert_eq!(desktop_saved.auto_save_slot, Some(20));
+
+        // 2. Touch mode (`touch_mode = true`): row 3 switches to `TouchDock` (`快捷悬浮条`),
+        //    updates `config.dock_visible` + live `quick_dock.visible`, and persists across reload.
+        let touch_root = create_synthetic_bootable_data_root("qs_touch_row3");
+        let touch_cfg_dir = touch_root.join("cfg");
+        fs::create_dir_all(&touch_cfg_dir).expect("create touch cfg dir");
+        let touch_opts = LaunchOptions {
+            data_root: Some(touch_root.clone()),
+            save_dir: Some(touch_root.join("Save")),
+            config_dir: Some(touch_cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            touch_mode: true,
+            ..LaunchOptions::default()
+        };
+        let mut touch = ShellSession::open(&touch_opts, true).expect("open touch session");
+        assert!(touch.config.dock_visible);
+        assert!(touch.config.remember_window);
+        assert!(touch.quick_dock.visible);
+
+        // Opening QuickSettings hides the floating dock while the modal panel is active,
+        // and exposes row 3 as `TouchDock`.
+        assert!(touch.toggle_quick_settings());
+        assert!(touch.overlay.quick_settings.touch_mode);
+        assert!(!touch.quick_dock.visible);
+        assert_eq!(
+            touch.overlay.quick_settings.row_kind(3),
+            Some(QuickSettingsRow::TouchDock)
+        );
+        assert_eq!(QuickSettingsRow::TouchDock.label(), "快捷悬浮条");
+        assert_eq!(
+            QuickSettingsRow::TouchDock.segment_labels(),
+            &["自动淡出", "隐藏"]
+        );
+
+        // Tap segment 1 ("隐藏") on row 3 -> emits `TouchDock(false)`.
+        let ctrl3 = QuickSettingsState::control_rect(3);
+        let click = touch
+            .overlay
+            .quick_settings
+            .on_mouse_click(ctrl3.x + ctrl3.w * 0.75, ctrl3.y + ctrl3.h * 0.5);
+        assert_eq!(
+            click,
+            QuickSettingsClick::Changed(QuickSettingsChange::TouchDock(false))
+        );
+        if let QuickSettingsClick::Changed(change) = click {
+            touch.apply_quick_settings_change(change, None);
+        }
+        assert!(!touch.config.dock_visible);
+        assert!(touch.config.remember_window);
+        assert!(!touch.quick_dock.visible);
+
+        // Closing QuickSettings keeps `quick_dock.visible == false` because `dock_visible == false`.
+        assert!(!touch.toggle_quick_settings());
+        assert!(!touch.quick_dock.visible);
+
+        // Persisted `frontend.cfg` preserves `dock_visible=false` across session reload.
+        let touch_saved =
+            FrontendConfig::load(&touch_cfg_dir.join(CONFIG_FILENAME)).expect("load touch cfg");
+        assert!(!touch_saved.dock_visible);
+        assert!(touch_saved.remember_window);
+
+        let mut reloaded_touch =
+            ShellSession::open(&touch_opts, true).expect("reopen touch session");
+        assert!(!reloaded_touch.config.dock_visible);
+        assert!(!reloaded_touch.quick_dock.visible);
+
+        // Re-open QuickSettings via toggle and restore `TouchDock(true)` ("自动淡出").
+        assert!(reloaded_touch.toggle_quick_settings());
+        assert!(!reloaded_touch.overlay.quick_settings.dock_visible);
+        let click_restore = reloaded_touch
+            .overlay
+            .quick_settings
+            .on_mouse_click(ctrl3.x + ctrl3.w * 0.25, ctrl3.y + ctrl3.h * 0.5);
+        assert_eq!(
+            click_restore,
+            QuickSettingsClick::Changed(QuickSettingsChange::TouchDock(true))
+        );
+        if let QuickSettingsClick::Changed(change) = click_restore {
+            reloaded_touch.apply_quick_settings_change(change, None);
+        }
+        assert!(reloaded_touch.config.dock_visible);
+        // Once QuickSettings closes, the floating quick-dock becomes visible again immediately.
+        assert!(!reloaded_touch.toggle_quick_settings());
+        assert!(reloaded_touch.quick_dock.visible);
+        let restored_cfg =
+            FrontendConfig::load(&touch_cfg_dir.join(CONFIG_FILENAME)).expect("load restored cfg");
+        assert!(restored_cfg.dock_visible);
+
+        let _ = fs::remove_dir_all(&desktop_root);
+        let _ = fs::remove_dir_all(&touch_root);
     }
 }
