@@ -23,6 +23,7 @@ import com.google.androidgamesdk.GameActivity
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +50,12 @@ class MainActivity : GameActivity() {
         private const val SAF_IMPORT_STAGING_NAME = "saf_import_staging.tmp"
         private const val SAF_IMPORT_STAGING_PART_NAME = "saf_import_staging.tmp.part"
         private const val SAF_EXPORT_STAGING_NAME = "saf_export_pending.tmp"
+        private const val SAF_IMPORT_STAGING_PREFIX = "saf_import_staging_"
+        private const val SAF_EXPORT_STAGING_PREFIX = "saf_export_pending_"
+        private const val STATE_PENDING_EXPORT_PATH = "wolf_shell_pending_export_path"
+        private const val STATE_EXPORT_IN_FLIGHT = "wolf_shell_export_in_flight"
+        private const val STATE_INSTANCE_STAGING_TOKEN = "wolf_shell_instance_staging_token"
+        private const val STATE_OWNED_STAGING_PATHS = "wolf_shell_owned_staging_paths"
         private val STALE_SAF_STAGING_NAMES = arrayOf(
             SAF_IMPORT_STAGING_NAME,
             SAF_IMPORT_STAGING_PART_NAME,
@@ -85,6 +92,10 @@ class MainActivity : GameActivity() {
     private val exportLock = Any()
     private var exportInFlight: Boolean = false
     private var pendingExportFilePath: String? = null
+    @Volatile
+    private var instanceStagingToken: String = ""
+    private val ownedStagingPathsLock = Any()
+    private val ownedStagingPaths = LinkedHashSet<String>()
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -121,14 +132,61 @@ class MainActivity : GameActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Sweep any residual SAF staging temps before GameActivity starts android_main.
-        sweepStaleSafStagingFiles()
+        if (savedInstanceState != null) {
+            instanceStagingToken = savedInstanceState
+                .getString(STATE_INSTANCE_STAGING_TOKEN)
+                ?.takeIf { it.isNotBlank() }
+                ?: UUID.randomUUID().toString()
+            val restoredExportPath = savedInstanceState
+                .getString(STATE_PENDING_EXPORT_PATH)
+                ?.takeIf { it.isNotBlank() }
+            val restoredExportInFlight = savedInstanceState.getBoolean(
+                STATE_EXPORT_IN_FLIGHT,
+                restoredExportPath != null
+            )
+            synchronized(exportLock) {
+                pendingExportFilePath = restoredExportPath
+                exportInFlight = restoredExportInFlight && restoredExportPath != null
+            }
+            val restoredOwned = savedInstanceState.getStringArrayList(STATE_OWNED_STAGING_PATHS)
+            synchronized(ownedStagingPathsLock) {
+                if (restoredOwned != null) {
+                    ownedStagingPaths.addAll(restoredOwned.filter { it.isNotBlank() })
+                }
+                if (restoredExportPath != null) {
+                    ownedStagingPaths.add(restoredExportPath)
+                }
+            }
+        } else {
+            instanceStagingToken = UUID.randomUUID().toString()
+            // Sweep residual SAF staging temps only on cold start before GameActivity enters
+            // android_main so recreated instances retain in-flight SAF picker files.
+            sweepStaleSafStagingFiles()
+        }
         configureEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         installWindowInsetsObserver()
         applyImmersiveSystemBars()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_INSTANCE_STAGING_TOKEN, instanceStagingToken)
+        val (exportPath, inFlight) = synchronized(exportLock) {
+            pendingExportFilePath to exportInFlight
+        }
+        if (exportPath != null) {
+            outState.putString(STATE_PENDING_EXPORT_PATH, exportPath)
+        }
+        outState.putBoolean(STATE_EXPORT_IN_FLIGHT, inFlight)
+        val ownedSnapshot = synchronized(ownedStagingPathsLock) {
+            ArrayList(ownedStagingPaths)
+        }
+        if (ownedSnapshot.isNotEmpty()) {
+            outState.putStringArrayList(STATE_OWNED_STAGING_PATHS, ownedSnapshot)
+        }
     }
 
     override fun onResume() {
@@ -148,22 +206,30 @@ class MainActivity : GameActivity() {
     }
 
     override fun onDestroy() {
-        val pendingExportPath = synchronized(exportLock) {
-            val path = pendingExportFilePath
-            pendingExportFilePath = null
-            exportInFlight = false
-            path
-        }
-        try {
-            safIoExecutor.execute {
-                pendingExportPath?.let { deleteFileQuietly(File(it)) }
-                deleteFileQuietly(File(filesDir, SAF_EXPORT_STAGING_NAME))
-                deleteFileQuietly(File(filesDir, SAF_IMPORT_STAGING_PART_NAME))
+        // Only clean up staging files belonging to this instance when the activity is truly
+        // finishing; configuration changes and system recreation ("Don't keep activities")
+        // hand pending SAF picker state to the recreated instance via onSaveInstanceState.
+        if (isFinishing) {
+            val pendingExportPath = synchronized(exportLock) {
+                val path = pendingExportFilePath
+                pendingExportFilePath = null
+                exportInFlight = false
+                path
             }
-        } catch (_: Exception) {
-            pendingExportPath?.let { deleteFileQuietly(File(it)) }
-            deleteFileQuietly(File(filesDir, SAF_EXPORT_STAGING_NAME))
-            deleteFileQuietly(File(filesDir, SAF_IMPORT_STAGING_PART_NAME))
+            val ownedPaths = drainOwnedStagingPaths()
+            val token = instanceStagingToken
+            val cleanupTask = Runnable {
+                pendingExportPath?.let { deleteFileQuietly(File(it)) }
+                for (path in ownedPaths) {
+                    deleteFileQuietly(File(path))
+                }
+                cleanupOwnedStagingFilesByToken(token)
+            }
+            try {
+                safIoExecutor.execute(cleanupTask)
+            } catch (_: Exception) {
+                cleanupTask.run()
+            }
         }
         safIoExecutor.shutdown()
         super.onDestroy()
@@ -224,22 +290,37 @@ class MainActivity : GameActivity() {
             notifySafExportResult(false, "missing_export_file")
             return
         }
+        val alreadyInFlight = synchronized(exportLock) { exportInFlight }
+        if (alreadyInFlight) {
+            Log.w(TAG, "SAF export already in progress; ignoring duplicate request")
+            val keep = synchronized(exportLock) { pendingExportFilePath == stagedFilePath }
+            if (!keep) {
+                deleteFileAsync(stagedFilePath)
+            }
+            return
+        }
+
+        val effectivePath = claimInstanceUniqueExportPath(stagedFilePath)
         var supersededPath: String? = null
         synchronized(exportLock) {
             if (exportInFlight) {
                 Log.w(TAG, "SAF export already in progress; ignoring duplicate request")
-                if (pendingExportFilePath != stagedFilePath) {
-                    deleteFileAsync(stagedFilePath)
+                if (pendingExportFilePath != effectivePath) {
+                    deleteFileAsync(effectivePath)
                 }
                 return
             }
-            if (pendingExportFilePath != null && pendingExportFilePath != stagedFilePath) {
+            if (pendingExportFilePath != null && pendingExportFilePath != effectivePath) {
                 supersededPath = pendingExportFilePath
             }
             exportInFlight = true
-            pendingExportFilePath = stagedFilePath
+            pendingExportFilePath = effectivePath
         }
-        supersededPath?.let { deleteFileAsync(it) }
+        trackOwnedStagingPath(effectivePath)
+        supersededPath?.let {
+            untrackOwnedStagingPath(it)
+            deleteFileAsync(it)
+        }
 
         runOnUiThread {
             if (isFinishing || isDestroyed) {
@@ -430,6 +511,7 @@ class MainActivity : GameActivity() {
                     notifySafExportResult(false, e.message ?: "write_failed")
                 } finally {
                     deleteFileQuietly(stagedFile)
+                    untrackOwnedStagingPath(stagedPath)
                     synchronized(exportLock) {
                         if (pendingExportFilePath == stagedPath) {
                             pendingExportFilePath = null
@@ -446,6 +528,7 @@ class MainActivity : GameActivity() {
                 path
             }
             stagedPath?.let { deleteFileQuietly(File(it)) }
+            untrackOwnedStagingPath(stagedPath)
             Log.w(TAG, "Failed to schedule SAF export stream", e)
             notifySafExportResult(false, e.message ?: "write_failed")
         }
@@ -456,6 +539,7 @@ class MainActivity : GameActivity() {
             val stagedPath = synchronized(exportLock) { pendingExportFilePath }
             try {
                 stagedPath?.let { deleteFileQuietly(File(it)) }
+                untrackOwnedStagingPath(stagedPath)
             } finally {
                 synchronized(exportLock) {
                     if (pendingExportFilePath == stagedPath) {
@@ -470,6 +554,76 @@ class MainActivity : GameActivity() {
             safIoExecutor.execute(cleanupAndNotify)
         } catch (_: Exception) {
             cleanupAndNotify.run()
+        }
+    }
+
+    private fun trackOwnedStagingPath(path: String) {
+        if (path.isBlank()) return
+        synchronized(ownedStagingPathsLock) {
+            ownedStagingPaths.add(path)
+        }
+    }
+
+    private fun untrackOwnedStagingPath(path: String?) {
+        if (path.isNullOrBlank()) return
+        synchronized(ownedStagingPathsLock) {
+            ownedStagingPaths.remove(path)
+        }
+    }
+
+    private fun drainOwnedStagingPaths(): List<String> {
+        synchronized(ownedStagingPathsLock) {
+            val snapshot = ownedStagingPaths.toList()
+            ownedStagingPaths.clear()
+            return snapshot
+        }
+    }
+
+    private fun isOwnedStagingFileName(name: String, token: String): Boolean {
+        if (token.isBlank()) return false
+        return name.startsWith("${SAF_IMPORT_STAGING_PREFIX}${token}_") ||
+            name.startsWith("${SAF_EXPORT_STAGING_PREFIX}${token}_")
+    }
+
+    private fun cleanupOwnedStagingFilesByToken(token: String) {
+        if (token.isBlank()) return
+        try {
+            val dir = filesDir ?: return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (child.isFile && isOwnedStagingFileName(child.name, token)) {
+                    deleteFileQuietly(child)
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort cleanup only.
+        }
+    }
+
+    private fun ensureInstanceStagingToken(): String {
+        val current = instanceStagingToken
+        if (current.isNotBlank()) return current
+        return synchronized(ownedStagingPathsLock) {
+            instanceStagingToken.ifBlank {
+                UUID.randomUUID().toString().also { instanceStagingToken = it }
+            }
+        }
+    }
+
+    private fun claimInstanceUniqueExportPath(stagedFilePath: String): String {
+        val src = File(stagedFilePath)
+        val dir = filesDir ?: return stagedFilePath
+        if (!src.isFile) return stagedFilePath
+        val token = ensureInstanceStagingToken()
+        val unique = File(dir, "${SAF_EXPORT_STAGING_PREFIX}${token}_${UUID.randomUUID()}.tmp")
+        return try {
+            if (src.renameTo(unique)) {
+                unique.absolutePath
+            } else {
+                stagedFilePath
+            }
+        } catch (_: Exception) {
+            stagedFilePath
         }
     }
 
@@ -498,6 +652,18 @@ class MainActivity : GameActivity() {
             for (name in STALE_SAF_STAGING_NAMES) {
                 deleteFileQuietly(File(dir, name))
             }
+            val token = instanceStagingToken
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (!child.isFile) continue
+                val name = child.name
+                val isTokenizedStaging =
+                    name.startsWith(SAF_IMPORT_STAGING_PREFIX) ||
+                        name.startsWith(SAF_EXPORT_STAGING_PREFIX)
+                if (isTokenizedStaging && !isOwnedStagingFileName(name, token)) {
+                    deleteFileQuietly(child)
+                }
+            }
         } catch (_: Exception) {
             // Best-effort startup sweep only.
         }
@@ -520,10 +686,14 @@ class MainActivity : GameActivity() {
     }
 
     private fun streamUriToStagingFile(uri: Uri): File {
-        val partFile = File(filesDir, SAF_IMPORT_STAGING_PART_NAME)
-        val dstFile = File(filesDir, SAF_IMPORT_STAGING_NAME)
+        val token = ensureInstanceStagingToken()
+        val opId = UUID.randomUUID().toString()
+        val partFile = File(filesDir, "${SAF_IMPORT_STAGING_PREFIX}${token}_${opId}.tmp.part")
+        val dstFile = File(filesDir, "${SAF_IMPORT_STAGING_PREFIX}${token}_${opId}.tmp")
         deleteFileQuietly(partFile)
         deleteFileQuietly(dstFile)
+        trackOwnedStagingPath(partFile.absolutePath)
+        trackOwnedStagingPath(dstFile.absolutePath)
 
         val inStream = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("content resolver returned null input stream")
@@ -551,10 +721,13 @@ class MainActivity : GameActivity() {
             if (!partFile.renameTo(dstFile)) {
                 throw IllegalStateException("failed to finalize SAF import staging file")
             }
+            untrackOwnedStagingPath(partFile.absolutePath)
             return dstFile
         } catch (e: Exception) {
             deleteFileQuietly(partFile)
             deleteFileQuietly(dstFile)
+            untrackOwnedStagingPath(partFile.absolutePath)
+            untrackOwnedStagingPath(dstFile.absolutePath)
             throw e
         }
     }
@@ -568,6 +741,8 @@ class MainActivity : GameActivity() {
             nativeOnSafeAreaChanged(left, top, right, bottom)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnSafeAreaChanged failed", t)
         }
     }
 
@@ -576,6 +751,8 @@ class MainActivity : GameActivity() {
             nativeOnAudioFocusChanged(paused, ducked)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnAudioFocusChanged failed", t)
         }
     }
 
@@ -584,6 +761,8 @@ class MainActivity : GameActivity() {
             nativeOnActivityLifecycleChanged(paused)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnActivityLifecycleChanged failed", t)
         }
     }
 
@@ -592,6 +771,8 @@ class MainActivity : GameActivity() {
             nativeOnAudioBecomingNoisy()
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnAudioBecomingNoisy failed", t)
         }
     }
 
@@ -600,6 +781,8 @@ class MainActivity : GameActivity() {
             nativeOnSafImportResult(displayName, stagedPath, error)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnSafImportResult failed", t)
         }
     }
 
@@ -608,6 +791,8 @@ class MainActivity : GameActivity() {
             nativeOnSafExportResult(success, error)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnSafExportResult failed", t)
         }
     }
 

@@ -10,6 +10,7 @@ const MAX_ENTRIES := 32
 const MAX_FILE_BYTES := 8192
 const MAX_DETAIL_CHARS := 200
 const CLEAN_EXIT_MARKER := "clean_exit"
+const FLUSH_THROTTLE_MSEC := 500
 
 var flight_log_path: String = DEFAULT_FLIGHT_LOG_PATH
 var last_crash_path: String = DEFAULT_LAST_CRASH_PATH
@@ -19,6 +20,9 @@ var _entries: Array[String] = []
 var _last_crash_log: String = ""
 var _start_msec: int = 0
 var _clean_exit_recorded: bool = false
+var _persistence_enabled: bool = true
+var _last_flush_msec: int = -1
+var _dirty: bool = false
 
 static var _cached_rules: Array[Dictionary] = []
 static var _cached_clean_exit_regex: RegEx = null
@@ -91,6 +95,9 @@ func boot(detail: String = "") -> bool:
 	_clean_exit_recorded = false
 	had_unclean_last_exit = false
 	_last_crash_log = ""
+	_persistence_enabled = true
+	_last_flush_msec = -1
+	_dirty = false
 
 	if FileAccess.file_exists(flight_log_path):
 		var prev_raw := FileAccess.get_file_as_string(flight_log_path)
@@ -100,8 +107,12 @@ func boot(detail: String = "") -> bool:
 			var prev_lines := _parse_sanitized_lines(prev_raw)
 			var snapshot := _cap_lines_to_bytes(prev_lines, MAX_FILE_BYTES)
 			_last_crash_log = snapshot.strip_edges()
-			if not snapshot.is_empty():
-				_write_text_atomic(last_crash_path, snapshot)
+			if not snapshot.is_empty() and not _write_text_atomic(last_crash_path, snapshot):
+				_persistence_enabled = false
+				push_warning(
+					"CrashFlightRecorder: failed to archive crash log (%s); degrading to memory-only mode"
+					% last_crash_path
+				)
 
 	if _last_crash_log.is_empty() and FileAccess.file_exists(last_crash_path):
 		var saved_raw := FileAccess.get_file_as_string(last_crash_path)
@@ -127,25 +138,84 @@ func record(event: String, detail: String = "", flush: bool = true) -> String:
 	_entries.append(line)
 	while _entries.size() > MAX_ENTRIES:
 		_entries.pop_front()
+	_dirty = true
 	if clean_event == CLEAN_EXIT_MARKER:
 		_clean_exit_recorded = true
-	if flush:
-		flush_to_disk()
+	if flush and _persistence_enabled:
+		var critical := _is_critical_event(clean_event, clean_detail) or _clean_exit_recorded
+		var now_msec := Time.get_ticks_msec()
+		var interval_elapsed := _last_flush_msec < 0 or (now_msec - _last_flush_msec) >= FLUSH_THROTTLE_MSEC
+		if critical or interval_elapsed:
+			flush_to_disk()
 	return line
 
 
 func mark_clean_exit(detail: String = "graceful") -> bool:
 	if _clean_exit_recorded:
+		if _dirty:
+			flush_to_disk()
 		return true
 	record(CLEAN_EXIT_MARKER, detail, true)
 	return _clean_exit_recorded
 
 
+func flush() -> bool:
+	return flush_to_disk()
+
+
 func flush_to_disk() -> bool:
+	if not _persistence_enabled:
+		return false
 	var payload := serialize_entries()
 	if payload.is_empty():
+		_dirty = false
 		return false
-	return _write_text_atomic(flight_log_path, payload)
+	var ok := _write_text_atomic(flight_log_path, payload)
+	if ok:
+		_last_flush_msec = Time.get_ticks_msec()
+		_dirty = false
+	else:
+		_persistence_enabled = false
+		push_warning(
+			"CrashFlightRecorder: disk write failed (%s); degrading to memory-only mode"
+			% flight_log_path
+		)
+	return ok
+
+
+func is_persistence_enabled() -> bool:
+	return _persistence_enabled
+
+
+static func _is_critical_event(clean_event: String, detail: String = "") -> bool:
+	if clean_event in [
+		"boot",
+		"open",
+		"game_data_loaded",
+		"font_loaded",
+		"audio_init_done",
+		"boot_done",
+		"window_created",
+		"first_frame_done",
+		"pause",
+		"resume",
+		"shutdown",
+		CLEAN_EXIT_MARKER,
+		"panic",
+		"error",
+		"crash",
+		"save",
+		"load",
+		"bg_resume",
+	]:
+		return true
+	if clean_event.begins_with("boot_") or clean_event.begins_with("renderer_init_") or clean_event.begins_with("device_lost_"):
+		return true
+	var combined := clean_event + " " + detail.to_lower()
+	for keyword in ["device_lost_", "clean_exit", "panic", "error", "crash", "corrupt", "failed"]:
+		if combined.contains(keyword):
+			return true
+	return false
 
 
 func serialize_entries() -> String:

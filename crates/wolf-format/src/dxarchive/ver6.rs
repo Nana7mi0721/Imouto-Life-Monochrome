@@ -177,10 +177,12 @@ impl Ver6 {
         if dest == 0 {
             return Ok(Vec::new());
         }
+        super::check_entry_size(dest, WHAT, entry.data_offset)?;
         let offset = super::size_of(entry.data_offset)?;
         if entry.press_size != NO_COMPRESSION {
-            let mut coded =
-                super::slice_of(data, offset, super::size_of(entry.press_size)?, WHAT)?.to_vec();
+            let press_size = super::size_of(entry.press_size)?;
+            super::check_entry_expansion(dest, press_size, WHAT, entry.data_offset)?;
+            let mut coded = super::slice_of(data, offset, press_size, WHAT)?.to_vec();
             key_conv(&mut coded, &self.key, entry.size);
             return super::expect_size(
                 lz::decode(&coded, dest, WHAT)?,
@@ -602,6 +604,56 @@ mod tests {
         match error {
             Error::Field { msg, .. } => assert!(msg.contains("entries"), "{msg}"),
             other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v6_entry_exceeding_max_entry_bytes_is_rejected_before_allocating() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let bomb = push_name(&mut names, "bomb.bin");
+        heads.extend_from_slice(&bomb.to_le_bytes());
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]);
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&(1024u64 * 1024 * 1024).to_le_bytes()); // 1 GiB
+        heads.extend_from_slice(&16u64.to_le_bytes()); // compressed
+        push_directory(&mut dirs, 1, 0);
+
+        let bytes = assemble_v6(&names, &heads, &dirs, &[0u8; 16]);
+        let archive = crate::dxarchive::DxArchive::open(&bytes).expect("open crafted v6 archive");
+        let err = archive
+            .read(&archive.entries()[0])
+            .expect_err("1 GiB v6 entry must be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("limit"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v6_compressed_entry_exceeding_expansion_ratio_is_rejected() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let mut dirs = Vec::new();
+        let bomb = push_name(&mut names, "ratio.bin");
+        heads.extend_from_slice(&bomb.to_le_bytes());
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]);
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&(2u64 * 1024 * 1024).to_le_bytes()); // 2 MiB
+        heads.extend_from_slice(&16u64.to_le_bytes()); // 16 compressed bytes
+        push_directory(&mut dirs, 1, 0);
+
+        let bytes = assemble_v6(&names, &heads, &dirs, &[0u8; 16]);
+        let archive = crate::dxarchive::DxArchive::open(&bytes).expect("open crafted v6 archive");
+        let err = archive
+            .read(&archive.entries()[0])
+            .expect_err("excessive v6 expansion ratio must be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("expansion bound"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
         }
     }
 }

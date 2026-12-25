@@ -24,6 +24,9 @@ pub const PAGE_SIZE: u32 = 1024;
 /// Maximum number of live pages before LRU eviction or a next-frame reset.
 pub const MAX_PAGES: usize = 16;
 
+/// Resident page limit for mobile low-memory profiles (8 pages = 32 MiB ceiling).
+pub const MOBILE_LOW_MEMORY_MAX_PAGES: usize = 8;
+
 /// Largest dimension allowed for a dedicated oversized page.
 pub const MAX_OVERSIZED_DIM: u32 = ATLAS_SIZE;
 
@@ -158,6 +161,12 @@ impl PagedAtlas {
         }
     }
 
+    /// Current maximum resident page limit.
+    #[must_use]
+    pub fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
     /// Updates the resident page limit, clamping it to at least 4.
     ///
     /// Growing is lazy and leaves resident pages untouched. Shrinking below the
@@ -174,8 +183,14 @@ impl PagedAtlas {
         }
     }
 
+    /// Applies the mobile low-memory page limit ([`MOBILE_LOW_MEMORY_MAX_PAGES`]).
+    pub fn apply_mobile_low_memory_profile(&mut self) {
+        self.set_max_pages(MOBILE_LOW_MEMORY_MAX_PAGES);
+    }
+
     /// Advances the frame clock, drops all pages when a reset is pending, and reclaims
-    /// idle non-pinned pages once more than [`IDLE_RECLAIM_MIN_ACTIVE_PAGES`] are active.
+    /// idle non-pinned pages once more than [`IDLE_RECLAIM_MIN_ACTIVE_PAGES`] (capped to
+    /// `max_pages - 2` for smaller mobile budgets) are active.
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.saturating_add(1);
         if self.reset_pending {
@@ -186,7 +201,8 @@ impl PagedAtlas {
             .iter()
             .filter(|slot| !slot.atlas.is_empty())
             .count();
-        if active_pages <= IDLE_RECLAIM_MIN_ACTIVE_PAGES {
+        let idle_reclaim_min = IDLE_RECLAIM_MIN_ACTIVE_PAGES.min(self.max_pages.saturating_sub(2));
+        if active_pages <= idle_reclaim_min {
             return;
         }
         for page_idx in 0..self.pages.len() {
@@ -1731,5 +1747,61 @@ mod tests {
         assert_eq!(reused.page, 0);
         assert!(atlas.page_has_pixels(0));
         assert!(!atlas.page_is_oversized(0));
+    }
+
+    #[test]
+    fn max_pages_four_caps_resident_pages_across_twenty_large_uploads() {
+        let mut atlas = PagedAtlas::new();
+        assert_eq!(atlas.max_pages(), MAX_PAGES);
+        atlas.set_max_pages(4);
+        assert_eq!(atlas.max_pages(), 4);
+
+        for index in 0..20 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(
+                    &format!("large_bg_{index}"),
+                    &solid_image(1024, 576, index as u8),
+                )
+                .expect("upload fits via LRU eviction");
+            assert!((slot.page as usize) < 4);
+            assert!(
+                atlas.page_count() <= 4,
+                "resident pages {} exceeded limit 4 on upload {index}",
+                atlas.page_count()
+            );
+        }
+        assert_eq!(atlas.page_count(), 4);
+    }
+
+    #[test]
+    fn mobile_low_memory_profile_shrinks_and_caps_resident_pages() {
+        let mut atlas = PagedAtlas::new();
+        assert_eq!(atlas.max_pages(), 16, "desktop default must stay 16");
+        for index in 0..10 {
+            atlas.begin_frame();
+            atlas
+                .add(
+                    &format!("desk_{index}"),
+                    &solid_image(1024, 576, index as u8),
+                )
+                .expect("desktop upload");
+        }
+        assert_eq!(atlas.page_count(), 10);
+
+        atlas.apply_mobile_low_memory_profile();
+        assert_eq!(atlas.max_pages(), MOBILE_LOW_MEMORY_MAX_PAGES);
+        assert!(atlas.page_count() <= MOBILE_LOW_MEMORY_MAX_PAGES);
+
+        for index in 0..12 {
+            atlas.begin_frame();
+            atlas
+                .add(
+                    &format!("mob_{index}"),
+                    &solid_image(1024, 576, index as u8),
+                )
+                .expect("mobile upload");
+            assert!(atlas.page_count() <= MOBILE_LOW_MEMORY_MAX_PAGES);
+        }
     }
 }

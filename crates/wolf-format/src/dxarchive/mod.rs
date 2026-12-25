@@ -93,6 +93,15 @@ const HEAD_RATIO_FLOOR: usize = 64 * 1024;
 /// Maximum decompression ratio allowed for a compressed head region.
 const MAX_HEAD_EXPANSION_RATIO: usize = 256;
 
+/// Hard ceiling on the uncompressed size of a single archive entry (256 MiB).
+pub const MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum allowed floor for compressed entry expansion checks (64 KiB).
+const ENTRY_RATIO_FLOOR: usize = 64 * 1024;
+
+/// Maximum decompression ratio allowed for a compressed entry body.
+pub const MAX_ENTRY_EXPANSION_RATIO: usize = 512;
+
 /// Hard ceiling on the number of file-head records a single archive may expand
 /// to. A real title stays far below this; the bound stops a crafted directory
 /// table from driving an unbounded walk.
@@ -494,6 +503,7 @@ impl DxArchive {
         if dest_size == 0 {
             return Ok(Vec::new());
         }
+        check_entry_size(dest_size, "DXArchive file data", entry.data_offset)?;
         let key = self.file_key(v8, entry);
         let whole_block = usize::from(v8.head.huffman_encode_kb) * 1024;
         let split = v8.head.huffman_encode_kb != HUFFMAN_KB_WHOLE;
@@ -503,11 +513,19 @@ impl DxArchive {
         if press != NO_COMPRESSION && huff != NO_COMPRESSION {
             // Huffman over LZ. The Huffman stage starts at the file's plaintext
             // size, not at zero, because the encoder only reset its key there.
-            let mut coded = self.body(entry.data_offset, huff)?.to_vec();
-            if let Some(key) = key.as_ref() {
-                key_conv(&mut coded, key, entry.size);
-            }
             let coded_size = size_of(press)?;
+            let huff_size = size_of(huff)?;
+            let middle_len = if split && coded_size > whole_block * 2 {
+                coded_size - whole_block * 2
+            } else {
+                0
+            };
+            check_entry_expansion(
+                dest_size,
+                huff_size.saturating_add(middle_len),
+                "DXArchive file data",
+                entry.data_offset,
+            )?;
             // The LZ stage can at most double each plaintext byte (the escape
             // byte is emitted twice) plus its nine-byte header. Cap the Huffman
             // output independently of the untrusted `press_size` directory field.
@@ -520,6 +538,10 @@ impl DxArchive {
                         "LZ stream size {coded_size} exceeds the worst-case bound {coded_limit} for {dest_size} plaintext byte(s)"
                     ),
                 ));
+            }
+            let mut coded = self.body(entry.data_offset, huff)?.to_vec();
+            if let Some(key) = key.as_ref() {
+                key_conv(&mut coded, key, entry.size);
             }
             let decoded = huffman::decode(&coded, coded_size, "DXArchive file data")?;
             let lz = if split && coded_size > whole_block * 2 {
@@ -536,7 +558,6 @@ impl DxArchive {
                         ),
                     ));
                 }
-                let middle_len = coded_size - whole_block * 2;
                 // Validate the on-disk middle before reserving the rebuilt buffer.
                 let middle_start = entry.data_offset.checked_add(huff).ok_or_else(|| {
                     Error::field("DXArchive file data", 0, "file body offset overflows u64")
@@ -579,6 +600,13 @@ impl DxArchive {
 
         if press != NO_COMPRESSION {
             // LZ only: one key reset at the file's plaintext size.
+            let press_size = size_of(press)?;
+            check_entry_expansion(
+                dest_size,
+                press_size,
+                "DXArchive file data",
+                entry.data_offset,
+            )?;
             let mut coded = self.body(entry.data_offset, press)?.to_vec();
             if let Some(key) = key.as_ref() {
                 key_conv(&mut coded, key, entry.size);
@@ -592,6 +620,18 @@ impl DxArchive {
         }
         if huff != NO_COMPRESSION {
             // Huffman only: no LZ stage, so the output is the plaintext itself.
+            let huff_size = size_of(huff)?;
+            let middle_len = if split && dest_size > whole_block * 2 {
+                dest_size - whole_block * 2
+            } else {
+                0
+            };
+            check_entry_expansion(
+                dest_size,
+                huff_size.saturating_add(middle_len),
+                "DXArchive file data",
+                entry.data_offset,
+            )?;
             let mut coded = self.body(entry.data_offset, huff)?.to_vec();
             if let Some(key) = key.as_ref() {
                 key_conv(&mut coded, key, entry.size);
@@ -609,7 +649,6 @@ impl DxArchive {
                         ),
                     ));
                 }
-                let middle_len = dest_size - whole_block * 2;
                 // Validate the on-disk middle before reserving the rebuilt buffer.
                 let middle_start = entry.data_offset.checked_add(huff).ok_or_else(|| {
                     Error::field("DXArchive file data", 0, "file body offset overflows u64")
@@ -982,6 +1021,41 @@ fn size_of(value: u64) -> Result<usize> {
     })
 }
 
+/// Reject an entry declaring an uncompressed body above [`MAX_ENTRY_BYTES`].
+pub(super) fn check_entry_size(dest_size: usize, what: &'static str, at: u64) -> Result<()> {
+    if dest_size > MAX_ENTRY_BYTES {
+        return Err(Error::field(
+            what,
+            size_of(at).unwrap_or(0),
+            format!("entry size {dest_size} exceeds the {MAX_ENTRY_BYTES}-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a compressed entry whose expansion ratio exceeds [`MAX_ENTRY_EXPANSION_RATIO`].
+pub(super) fn check_entry_expansion(
+    dest_size: usize,
+    compressed_len: usize,
+    what: &'static str,
+    at: u64,
+) -> Result<()> {
+    let max_expected = compressed_len
+        .max(1024)
+        .saturating_mul(MAX_ENTRY_EXPANSION_RATIO)
+        .max(ENTRY_RATIO_FLOOR);
+    if dest_size > max_expected {
+        return Err(Error::field(
+            what,
+            size_of(at).unwrap_or(0),
+            format!(
+                "entry size {dest_size} exceeds max expansion bound {max_expected} for {compressed_len} compressed byte(s)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject a decoded body whose length disagrees with the directory entry.
 fn expect_size(out: Vec<u8>, expected: usize, what: &'static str, at: u64) -> Result<Vec<u8>> {
     if out.len() != expected {
@@ -1234,5 +1308,78 @@ mod tests {
             .entry("sub/foo.png")
             .expect("subdirectory entry must be found");
         assert_eq!(found_sub.directory, "sub");
+    }
+
+    #[test]
+    fn v8_entry_exceeding_max_entry_bytes_is_rejected_before_allocating() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let name_address = push_name(&mut names, "bomb.bin");
+        heads.extend_from_slice(&name_address.to_le_bytes());
+        heads.extend_from_slice(&0u64.to_le_bytes()); // attributes
+        heads.extend_from_slice(&[0u8; 24]); // DARC_FILETIME
+        heads.extend_from_slice(&0u64.to_le_bytes()); // data_address
+        heads.extend_from_slice(&(1024u64 * 1024 * 1024).to_le_bytes()); // 1 GiB data_size
+        heads.extend_from_slice(&16u64.to_le_bytes()); // press_data_size
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes()); // huff_press_data_size
+
+        let mut directory = Vec::with_capacity(DIRECTORY_SIZE);
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&1u64.to_le_bytes());
+        directory.extend_from_slice(&0u64.to_le_bytes());
+
+        let bytes = assemble_v8(&names, &heads, &directory, &[0u8; 16]);
+        let archive = DxArchive::open(&bytes).expect("open crafted v8 archive");
+        let entry = &archive.entries()[0];
+        assert_eq!(entry.size, 1024 * 1024 * 1024);
+
+        let err = archive
+            .read(entry)
+            .expect_err("1 GiB entry must be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("limit"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
+        }
+
+        let mut stored = entry.clone();
+        stored.press_size = NO_COMPRESSION;
+        let err = archive
+            .read(&stored)
+            .expect_err("stored 1 GiB entry must also be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("limit"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v8_compressed_entry_exceeding_expansion_ratio_is_rejected() {
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let name_address = push_name(&mut names, "ratio.bin");
+        heads.extend_from_slice(&name_address.to_le_bytes());
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]);
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&(2u64 * 1024 * 1024).to_le_bytes()); // 2 MiB
+        heads.extend_from_slice(&16u64.to_le_bytes()); // 16 compressed bytes
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+
+        let mut directory = Vec::with_capacity(DIRECTORY_SIZE);
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&1u64.to_le_bytes());
+        directory.extend_from_slice(&0u64.to_le_bytes());
+
+        let bytes = assemble_v8(&names, &heads, &directory, &[0u8; 16]);
+        let archive = DxArchive::open(&bytes).expect("open crafted ratio archive");
+        let err = archive
+            .read(&archive.entries()[0])
+            .expect_err("excessive expansion ratio must be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("expansion bound"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
+        }
     }
 }

@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::write_text_atomic;
 
@@ -17,6 +17,9 @@ pub const MAX_ENTRIES: usize = 32;
 
 /// Maximum serialized UTF-8 payload size in bytes (8 KiB).
 pub const MAX_BYTES: usize = 8192;
+
+/// Minimum interval between disk flushes for non-critical high-frequency events.
+pub const FLUSH_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Active session flight log filename.
 pub const FLIGHT_LOG_FILENAME: &str = "flight_recorder.log";
@@ -38,6 +41,10 @@ pub struct CrashFlightRecorder {
     had_unclean_exit: bool,
     last_crash_log: Option<String>,
     clean_exit_recorded: bool,
+    persistence_enabled: bool,
+    last_flush_at: Option<Instant>,
+    flush_interval: Duration,
+    dirty: bool,
 }
 
 impl CrashFlightRecorder {
@@ -46,6 +53,8 @@ impl CrashFlightRecorder {
     ///
     /// If `dir/flight_recorder.log` already exists without a trailing clean-shutdown
     /// marker, its sanitized contents are preserved to `dir/last_crash_flight.log`.
+    /// When disk initialization or writes fail (e.g. read-only directory or `ENOSPC`),
+    /// the recorder degrades to an in-memory ring buffer instead of failing startup.
     pub fn begin_session(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let username = detect_os_username();
         let env_paths = detect_sensitive_env_paths();
@@ -60,7 +69,32 @@ impl CrashFlightRecorder {
         Self::begin_session_with_username_and_env(dir, username, Vec::new())
     }
 
+    /// Creates an in-memory-only flight recorder that never performs disk I/O.
+    #[must_use]
+    pub fn new_memory_only(dir: impl Into<PathBuf>) -> Self {
+        let mut recorder = Self {
+            dir: dir.into(),
+            entries: VecDeque::with_capacity(MAX_ENTRIES),
+            started_at: Instant::now(),
+            username: detect_os_username(),
+            env_paths: detect_sensitive_env_paths(),
+            had_unclean_exit: false,
+            last_crash_log: None,
+            clean_exit_recorded: false,
+            persistence_enabled: false,
+            last_flush_at: None,
+            flush_interval: FLUSH_THROTTLE_INTERVAL,
+            dirty: false,
+        };
+        recorder.record("[boot] session started");
+        recorder
+    }
+
     /// Starts a new session with explicit username and environment-path overrides.
+    ///
+    /// Disk I/O errors during directory creation, crash-log archiving, or initial write
+    /// log a warning to stderr and degrade the session to memory-only mode instead of
+    /// returning a fatal error.
     pub fn begin_session_with_username_and_env(
         dir: impl Into<PathBuf>,
         username: Option<String>,
@@ -70,7 +104,14 @@ impl CrashFlightRecorder {
         env_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+        let mut persistence_enabled = true;
+        if let Err(err) = fs::create_dir_all(&dir) {
+            eprintln!(
+                "[wolf-shell] flight recorder directory unavailable ({}): {err}; degrading to memory-only mode",
+                dir.display()
+            );
+            persistence_enabled = false;
+        }
 
         let flight_path = dir.join(FLIGHT_LOG_FILENAME);
         let crash_path = dir.join(LAST_CRASH_FILENAME);
@@ -87,8 +128,16 @@ impl CrashFlightRecorder {
                         let sanitized =
                             sanitize_multiline_with_env(&prev_raw, username.as_deref(), &env_paths);
                         if !sanitized.is_empty() {
-                            write_text_atomic(&crash_path, &sanitized)?;
-                            last_crash_log = Some(sanitized);
+                            last_crash_log = Some(sanitized.clone());
+                            if persistence_enabled {
+                                if let Err(err) = write_flight_file(&crash_path, &sanitized) {
+                                    eprintln!(
+                                        "[wolf-shell] flight recorder failed to archive crash log ({}): {err}; degrading to memory-only mode",
+                                        crash_path.display()
+                                    );
+                                    persistence_enabled = false;
+                                }
+                            }
                         }
                     }
                 }
@@ -114,12 +163,17 @@ impl CrashFlightRecorder {
             had_unclean_exit,
             last_crash_log,
             clean_exit_recorded: false,
+            persistence_enabled,
+            last_flush_at: None,
+            flush_interval: FLUSH_THROTTLE_INTERVAL,
+            dirty: false,
         };
         recorder.record("[boot] session started");
         Ok(recorder)
     }
 
-    /// Appends a timestamped, sanitized event and flushes the active log to disk.
+    /// Appends a timestamped, sanitized event and flushes to disk immediately for
+    /// critical lifecycle milestones or when the flush-throttle interval has elapsed.
     ///
     /// Once [`Self::mark_clean_exit`] has completed, further events are ignored so a
     /// late lifecycle callback cannot append after `[clean_exit]`.
@@ -127,8 +181,17 @@ impl CrashFlightRecorder {
         if self.clean_exit_recorded {
             return;
         }
+        let critical = is_critical_event(event);
         self.record_buffered(event);
-        let _ = self.flush();
+        if !self.persistence_enabled {
+            return;
+        }
+        let interval_elapsed = self
+            .last_flush_at
+            .is_none_or(|last| last.elapsed() >= self.flush_interval);
+        if critical || self.clean_exit_recorded || interval_elapsed {
+            self.flush_best_effort();
+        }
     }
 
     /// Appends a timestamped, sanitized event to the in-memory ring without flushing.
@@ -141,11 +204,15 @@ impl CrashFlightRecorder {
             self.clean_exit_recorded = true;
         }
         self.push_capped(line);
+        self.dirty = true;
     }
 
-    /// Records the clean-shutdown marker and flushes to disk. Idempotent.
+    /// Records the clean-shutdown marker and flushes all buffered entries to disk. Idempotent.
     pub fn mark_clean_exit(&mut self) {
         if self.clean_exit_recorded {
+            if self.dirty {
+                self.flush_best_effort();
+            }
             return;
         }
         self.clean_exit_recorded = true;
@@ -155,16 +222,51 @@ impl CrashFlightRecorder {
         // passed through username substitution.
         let line = format!("{utc} +{uptime:.1}s {CLEAN_EXIT_MARKER} graceful");
         self.push_capped(line);
-        let _ = self.flush();
+        self.dirty = true;
+        self.flush_best_effort();
     }
 
     /// Atomically writes the current ring buffer to `flight_recorder.log`.
-    pub fn flush(&self) -> io::Result<()> {
-        let payload = self.serialized();
-        if payload.is_empty() {
+    ///
+    /// Returns `Ok(())` without disk I/O when degraded to memory-only mode.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if !self.persistence_enabled {
             return Ok(());
         }
-        write_text_atomic(&self.flight_log_path(), &payload)
+        let payload = self.serialized();
+        if payload.is_empty() {
+            self.dirty = false;
+            return Ok(());
+        }
+        write_flight_file(&self.flight_log_path(), &payload)?;
+        self.last_flush_at = Some(Instant::now());
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn flush_best_effort(&mut self) {
+        if !self.persistence_enabled {
+            return;
+        }
+        if let Err(err) = self.flush() {
+            eprintln!(
+                "[wolf-shell] flight recorder write failed ({}): {err}; degrading to memory-only mode",
+                self.flight_log_path().display()
+            );
+            self.persistence_enabled = false;
+        }
+    }
+
+    /// Returns whether disk persistence is active (`false` when degraded to memory-only).
+    #[must_use]
+    pub const fn is_persistence_enabled(&self) -> bool {
+        self.persistence_enabled
+    }
+
+    /// Returns whether buffered entries are awaiting a throttled disk flush.
+    #[must_use]
+    pub const fn has_pending_flush(&self) -> bool {
+        self.dirty && self.persistence_enabled
     }
 
     /// Returns whether the previous session ended without a clean-shutdown marker.
@@ -308,8 +410,78 @@ fn is_meaningful_env_path(path: &str) -> bool {
     trimmed.contains('/') || trimmed.contains('\\')
 }
 
+fn write_flight_file(target: &Path, content: &str) -> io::Result<()> {
+    if target.is_dir() {
+        return Err(io::Error::other(format!(
+            "flight log target is a directory: {}",
+            target.display()
+        )));
+    }
+    write_text_atomic(target, content)
+}
+
 fn has_clean_exit_marker(line: &str) -> bool {
     line.to_ascii_lowercase().contains(CLEAN_EXIT_MARKER)
+}
+
+fn starts_with_event_token(tag: &str, token: &str) -> bool {
+    let Some(rest) = tag.strip_prefix(token) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(' ')
+        || rest.starts_with(']')
+        || rest.starts_with('_')
+        || rest.starts_with('=')
+        || rest.starts_with(':')
+}
+
+fn is_critical_event(event: &str) -> bool {
+    let trimmed = event.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let tag = lower.strip_prefix('[').unwrap_or(&lower);
+    const CRITICAL_TOKENS: &[&str] = &[
+        "boot",
+        "open",
+        "game_data_loaded",
+        "font_loaded",
+        "audio_init_done",
+        "boot_done",
+        "window_created",
+        "first_frame_done",
+        "pause",
+        "shutdown",
+        "clean_exit",
+        "panic",
+        "error",
+        "crash",
+        "save",
+        "load",
+        "loaded",
+        "bg_resume",
+    ];
+    if CRITICAL_TOKENS
+        .iter()
+        .any(|token| starts_with_event_token(tag, token))
+    {
+        return true;
+    }
+    if tag.starts_with("renderer_init_") {
+        return true;
+    }
+    const CRITICAL_KEYWORDS: &[&str] = &[
+        "device_lost_",
+        "[clean_exit]",
+        "panic",
+        "error",
+        "crash",
+        "failed",
+        "corrupt",
+    ];
+    CRITICAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn last_non_empty_line(raw: &str) -> Option<&str> {
@@ -1432,5 +1604,157 @@ mod tests {
             sanitize_line_with_env_paths(&false_prefix_ascii, None, &env_paths),
             r"<HOME>\file.txt"
         );
+    }
+
+    #[test]
+    fn degrades_to_memory_only_when_directory_cannot_be_created() {
+        let root = unique_temp_dir("blocked_dir");
+        let blocker = root.join("not_a_dir");
+        fs::write(&blocker, b"blocker").expect("create regular file blocker");
+        let unwritable_dir = blocker.join("nested_flight_dir");
+
+        let mut rec = CrashFlightRecorder::begin_session_with_username(
+            &unwritable_dir,
+            Some("Alice".to_owned()),
+        )
+        .expect("degraded flight recorder must not fail fatally");
+        assert!(!rec.is_persistence_enabled());
+        assert!(!rec.has_pending_flush());
+
+        rec.record("open entry=menu");
+        rec.record("resize 1280x720");
+        rec.mark_clean_exit();
+        rec.flush().expect("memory-only flush is a no-op");
+
+        let serialized = rec.serialized();
+        assert!(serialized.contains("[boot] session started"));
+        assert!(serialized.contains("open entry=menu"));
+        assert!(serialized.contains("resize 1280x720"));
+        assert!(serialized.contains(CLEAN_EXIT_MARKER));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn degrades_to_memory_only_when_crash_archive_or_log_write_fails() {
+        let dir = unique_temp_dir("unwritable_archive");
+        // Seed an unclean log, but block `last_crash_flight.log` with a directory so
+        // atomic replacement fails deterministically on Windows and Unix.
+        fs::write(
+            dir.join(FLIGHT_LOG_FILENAME),
+            "2026-01-01T00:00:00Z +0.0s [boot] session started by Alice\n",
+        )
+        .expect("seed unclean log");
+        fs::create_dir(dir.join(LAST_CRASH_FILENAME)).expect("block last_crash_flight.log");
+
+        let mut rec = CrashFlightRecorder::begin_session_with_username(&dir, Some("Alice".into()))
+            .expect("archive write failure must degrade rather than fail");
+        assert!(!rec.is_persistence_enabled());
+        assert!(rec.had_unclean_exit());
+        let crash_log = rec
+            .last_crash_log()
+            .expect("last_crash_log must remain preserved in memory");
+        assert!(crash_log.contains("<USER>"));
+        assert!(!crash_log.contains("Alice"));
+
+        rec.record("first_frame_done");
+        rec.mark_clean_exit();
+        assert!(rec.serialized().contains("first_frame_done"));
+        assert!(rec.serialized().contains(CLEAN_EXIT_MARKER));
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // Also verify initial flight_recorder.log write failure degrades cleanly.
+        let dir2 = unique_temp_dir("unwritable_log");
+        fs::create_dir(dir2.join(FLIGHT_LOG_FILENAME)).expect("block flight_recorder.log");
+        let mut rec2 = CrashFlightRecorder::begin_session_with_username(&dir2, None)
+            .expect("initial flight log write failure must degrade cleanly");
+        assert!(!rec2.is_persistence_enabled());
+        rec2.record("open entry=boot");
+        rec2.mark_clean_exit();
+        assert!(rec2.serialized().contains("open entry=boot"));
+        assert!(rec2.serialized().contains(CLEAN_EXIT_MARKER));
+
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn flush_throttles_non_critical_events_while_flushing_critical_events_immediately() {
+        let dir = unique_temp_dir("throttle");
+        let mut rec = CrashFlightRecorder::begin_session_with_username(&dir, None).unwrap();
+        assert!(rec.is_persistence_enabled());
+        assert!(!rec.has_pending_flush());
+
+        let initial_disk = fs::read_to_string(rec.flight_log_path()).expect("read initial log");
+        assert!(initial_disk.contains("[boot] session started"));
+
+        // Non-critical high-frequency events buffer in memory without immediate disk flushes.
+        rec.record("resize 1280x720");
+        rec.record("focus gained");
+        rec.record("throttle idle=true");
+        rec.record("input mouse_move");
+        assert!(rec.has_pending_flush());
+
+        let during_throttle = fs::read_to_string(rec.flight_log_path()).expect("read log");
+        assert!(!during_throttle.contains("resize 1280x720"));
+        assert!(!during_throttle.contains("focus gained"));
+        assert!(rec.serialized().contains("resize 1280x720"));
+        assert!(rec.serialized().contains("input mouse_move"));
+
+        // A critical lifecycle event flushes immediately along with buffered non-critical lines.
+        for critical in [
+            "open entry=menu headless=true",
+            "game_data_loaded",
+            "font_loaded primary=true",
+            "audio_init_done enabled=false",
+            "boot_done entry=menu",
+            "window_created 1024x576 scale=1.00",
+            "renderer_init_begin",
+            "renderer_init_done backend=gl",
+            "first_frame_done",
+            "pause app_paused",
+            "renderer device_lost_rebuilt",
+            "panic hook_test",
+            "error io_test",
+            "crash test",
+            "shutdown reason=clean_exit",
+        ] {
+            rec.record(critical);
+            assert!(
+                !rec.has_pending_flush(),
+                "critical event '{critical}' must flush immediately"
+            );
+            let disk = fs::read_to_string(rec.flight_log_path()).expect("read flushed log");
+            assert!(
+                disk.contains(critical),
+                "critical event '{critical}' missing from disk log"
+            );
+        }
+
+        let after_critical = fs::read_to_string(rec.flight_log_path()).expect("read log");
+        assert!(after_critical.contains("resize 1280x720"));
+        assert!(after_critical.contains("input mouse_move"));
+
+        // Non-critical event flushes once the throttle interval elapses.
+        rec.record("resize 1600x900");
+        assert!(rec.has_pending_flush());
+        rec.last_flush_at =
+            Instant::now().checked_sub(FLUSH_THROTTLE_INTERVAL + Duration::from_millis(50));
+        rec.record("focus lost");
+        assert!(!rec.has_pending_flush());
+        let after_interval = fs::read_to_string(rec.flight_log_path()).expect("read log");
+        assert!(after_interval.contains("resize 1600x900"));
+        assert!(after_interval.contains("focus lost"));
+
+        // mark_clean_exit flushes any trailing non-critical lines together with [clean_exit].
+        rec.record("resize 1920x1080");
+        assert!(rec.has_pending_flush());
+        rec.mark_clean_exit();
+        assert!(!rec.has_pending_flush());
+        let final_disk = fs::read_to_string(rec.flight_log_path()).expect("read final log");
+        assert!(final_disk.contains("resize 1920x1080"));
+        assert!(final_disk.contains(CLEAN_EXIT_MARKER));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

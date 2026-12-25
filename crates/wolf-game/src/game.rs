@@ -954,11 +954,33 @@ struct CachedParsedSave {
 struct SaveSummaryCache {
     generation: Cell<u64>,
     entries: RefCell<HashMap<i32, CachedSaveSummary>>,
+    entries_order: RefCell<std::collections::VecDeque<i32>>,
     parsed_saves: RefCell<HashMap<PathBuf, CachedParsedSave>>,
     latest_slot: RefCell<Option<(u64, Option<i32>)>>,
 }
 
+const MAX_CACHED_SAVE_SUMMARIES: usize = 256;
 const MAX_CACHED_SAVE_FILES: usize = 16;
+
+/// Maximum number of distinct keys stored in [`Game::diagnostics`].
+pub const MAX_DIAGNOSTICS_ENTRIES: usize = 512;
+
+fn record_diagnostic_entry(
+    diagnostics: &mut BTreeMap<String, u64>,
+    overflow: &mut u64,
+    key: String,
+    delta: u64,
+) {
+    if let Some(count) = diagnostics.get_mut(&key) {
+        *count = count.saturating_add(delta);
+        return;
+    }
+    if diagnostics.len() >= MAX_DIAGNOSTICS_ENTRIES {
+        *overflow = overflow.saturating_add(1);
+        return;
+    }
+    diagnostics.insert(key, delta);
+}
 
 impl SaveSummaryCache {
     /// Marks parsed summaries stale while keeping them for a metadata check.
@@ -973,6 +995,7 @@ impl SaveSummaryCache {
     fn invalidate(&self) {
         self.invalidate_summaries();
         self.entries.borrow_mut().clear();
+        self.entries_order.borrow_mut().clear();
         self.parsed_saves.borrow_mut().clear();
         self.latest_slot.replace(None);
     }
@@ -1005,6 +1028,19 @@ impl SaveSummaryCache {
             entry.fingerprint = fingerprint;
             entry.summary = summary.clone();
         } else {
+            let mut order = self.entries_order.borrow_mut();
+            while entries.len() >= MAX_CACHED_SAVE_SUMMARIES {
+                if let Some(oldest) = order.pop_front() {
+                    if entries.remove(&oldest).is_some() {
+                        break;
+                    }
+                } else if let Some(&any_key) = entries.keys().next() {
+                    entries.remove(&any_key);
+                    break;
+                } else {
+                    break;
+                }
+            }
             entries.insert(
                 slot,
                 CachedSaveSummary {
@@ -1013,6 +1049,7 @@ impl SaveSummaryCache {
                     summary: summary.clone(),
                 },
             );
+            order.push_back(slot);
         }
         summary
     }
@@ -1210,6 +1247,9 @@ pub struct Game {
     pub stats: GameStats,
     /// Deduplicated diagnostics, keyed by message, valued by hit count.
     pub diagnostics: BTreeMap<String, u64>,
+    /// Count of new diagnostic messages dropped once `diagnostics` reached
+    /// [`MAX_DIAGNOSTICS_ENTRIES`].
+    diagnostics_overflow: u64,
     /// Opcode 175 (`EndGame`) ran: the title's おわる option asks the process to exit.
     ///
     /// A port must not close a window from inside the interpreter; the front-end
@@ -1555,6 +1595,7 @@ impl Game {
             balloon_body_changed: false,
             stats: GameStats::default(),
             diagnostics: BTreeMap::new(),
+            diagnostics_overflow: 0,
             quit_requested: false,
             title_quit_enabled: true,
             replies: std::collections::VecDeque::new(),
@@ -1677,10 +1718,54 @@ impl Game {
         self.scene_epoch
     }
 
+    /// Current decoded RGBA asset cache budget in bytes.
+    #[must_use]
+    pub fn asset_cache_byte_limit(&self) -> usize {
+        self.assets.cache_byte_limit()
+    }
+
     /// Updates the decoded RGBA asset cache budget and immediately evicts
     /// least-recently-used entries beyond `limit`.
     pub fn set_asset_cache_bytes(&mut self, limit: usize) {
         self.assets.set_cache_byte_limit(limit);
+    }
+
+    /// Alias for [`Self::set_asset_cache_bytes`].
+    pub fn set_asset_cache_byte_limit(&mut self, limit: usize) {
+        self.assets.set_cache_byte_limit(limit);
+    }
+
+    /// Applies the mobile low-memory decoded asset cache budget
+    /// ([`crate::assets::MOBILE_LOW_MEMORY_CACHE_BYTES`]).
+    pub fn apply_mobile_low_memory_profile(&mut self) {
+        self.assets
+            .set_cache_byte_limit(crate::assets::MOBILE_LOW_MEMORY_CACHE_BYTES);
+    }
+
+    /// Number of distinct diagnostic messages dropped because [`Self::diagnostics`]
+    /// reached [`MAX_DIAGNOSTICS_ENTRIES`].
+    #[must_use]
+    pub fn diagnostics_overflow(&self) -> u64 {
+        self.diagnostics_overflow
+    }
+
+    /// Records one diagnostic message hit, respecting [`MAX_DIAGNOSTICS_ENTRIES`].
+    pub fn record_diagnostic(&mut self, key: impl Into<String>) {
+        record_diagnostic_entry(
+            &mut self.diagnostics,
+            &mut self.diagnostics_overflow,
+            key.into(),
+            1,
+        );
+    }
+
+    fn record_diagnostic_presence(&mut self, key: impl Into<String>) {
+        record_diagnostic_entry(
+            &mut self.diagnostics,
+            &mut self.diagnostics_overflow,
+            key.into(),
+            0,
+        );
     }
 
     /// Drops caches that can be rebuilt from disk or live runtime state.
@@ -1692,6 +1777,12 @@ impl Game {
         self.assets.clear();
         self.text_cache.borrow_mut().pictures.clear();
         self.save_summary_cache.invalidate();
+    }
+
+    /// Drops rebuildable game caches and reclaims non-pinned pages from `atlas`.
+    pub fn trim_memory_caches_with_atlas(&mut self, atlas: &mut crate::paged_atlas::PagedAtlas) {
+        self.trim_memory_caches();
+        atlas.reclaim_non_pinned_pages();
     }
 
     /// Marks cached save-slot summaries stale after an external file change.
@@ -2424,7 +2515,7 @@ impl Game {
             let text = format!(
                 "220 SaveLoad: {written} database cell(s) written, {missed} cell(s) could not be encoded"
             );
-            *self.diagnostics.entry(text).or_insert(0) += 1;
+            self.record_diagnostic(text);
             self.stats.unmodelled += 1;
         }
 
@@ -2935,14 +3026,14 @@ impl Game {
         let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
         match self.save_to(&path) {
             Ok(bytes) => {
-                self.diagnostics.insert(
-                    format!("auto save: wrote {bytes} byte(s) to {}", path.display()),
-                    1,
-                );
+                self.record_diagnostic(format!(
+                    "auto save: wrote {bytes} byte(s) to {}",
+                    path.display()
+                ));
                 self.auto_saved_frames = AUTO_SAVE_BANNER_FRAMES;
             }
             Err(err) => {
-                self.diagnostics.entry(err).or_insert(0);
+                self.record_diagnostic_presence(err);
             }
         }
     }
@@ -3185,10 +3276,7 @@ impl Game {
         self.engine_events_started = false;
         if let Err(err) = self.boot() {
             self.stats.warnings += 1;
-            *self
-                .diagnostics
-                .entry(format!("title: boot after reset failed: {err}"))
-                .or_insert(0) += 1;
+            self.record_diagnostic(format!("title: boot after reset failed: {err}"));
         }
         crate::raid_cleanup::reset_raid_hud_state(self);
         self.scene_epoch = self.scene_epoch.saturating_add(1);
@@ -3516,7 +3604,7 @@ impl Game {
     /// `1x ...` diagnostic stream every other note uses, instead of silently succeeding.
     fn drain_asset_fallbacks(&mut self) {
         for message in self.assets.take_fallbacks() {
-            *self.diagnostics.entry(message).or_insert(0) += 1;
+            self.record_diagnostic(message);
         }
     }
 
@@ -4650,15 +4738,14 @@ impl Game {
             Ok(name) => Ok(name),
             Err(err) => match self.switch_map("MapData/SampleMapA.mps") {
                 Ok(()) => {
-                    self.diagnostics.insert(
-                        format!("220 SaveLoad: map resume failed ({err}); using SampleMapA"),
-                        1,
-                    );
+                    self.record_diagnostic(format!(
+                        "220 SaveLoad: map resume failed ({err}); using SampleMapA"
+                    ));
                     Ok("SampleMapA".to_owned())
                 }
                 Err(fallback) => {
                     let message = format!("{err}; fallback to SampleMapA failed: {fallback}");
-                    self.diagnostics.insert(message.clone(), 1);
+                    self.record_diagnostic(message.clone());
                     Err(message)
                 }
             },
@@ -5861,6 +5948,7 @@ impl Game {
             translator: &self.translator,
             replies: &mut self.replies,
             diagnostics: &mut self.diagnostics,
+            diagnostics_overflow: &mut self.diagnostics_overflow,
             stats: &mut self.stats,
             key_bits: self.key_bits,
             previous_keys: self.previous_keys,
@@ -5953,13 +6041,10 @@ impl Game {
                             self.mouse_consumed_bits |= crate::key::OK | crate::key::CANCEL;
                             self.reserved_events.clear();
                             self.previous_mouse_buttons = self.mouse_buttons;
-                            self.diagnostics.insert(
-                                format!(
-                                    "220 SaveLoad: loaded {} picture(s), {} variable(s)",
-                                    loaded.pictures, loaded.normal_vars
-                                ),
-                                1,
-                            );
+                            self.record_diagnostic(format!(
+                                "220 SaveLoad: loaded {} picture(s), {} variable(s)",
+                                loaded.pictures, loaded.normal_vars
+                            ));
                             // The retail load is followed by the save-menu coroutine's
                             // map change; the port's CE14/CE131 chain does not issue it
                             // (the grid stays up until CANCEL). Install the saved map's
@@ -5968,13 +6053,14 @@ impl Game {
                             // loop all do nothing.
                             match self.resume_loaded_map_with_fallback() {
                                 Ok(name) => {
-                                    self.diagnostics
-                                        .insert(format!("220 SaveLoad: resumed map {name}"), 1);
+                                    self.record_diagnostic(format!(
+                                        "220 SaveLoad: resumed map {name}"
+                                    ));
                                 }
                                 Err(err) => {
-                                    self.diagnostics
-                                        .entry(format!("220 SaveLoad: map resume skipped: {err}"))
-                                        .or_insert(0);
+                                    self.record_diagnostic_presence(format!(
+                                        "220 SaveLoad: map resume skipped: {err}"
+                                    ));
                                 }
                             }
                             // `load_into` already synced raid HUD state against restored
@@ -5984,9 +6070,7 @@ impl Game {
                         }
                         Err(err) => {
                             self.last_load_failure = Some(path);
-                            self.diagnostics
-                                .entry(format!("220 SaveLoad: {err}"))
-                                .or_insert(0);
+                            self.record_diagnostic_presence(format!("220 SaveLoad: {err}"));
                         }
                     }
                 }
@@ -5998,11 +6082,10 @@ impl Game {
                         {
                             self.manual_saved_this_frame = true;
                         }
-                        self.diagnostics
-                            .insert(format!("220 SaveLoad: wrote {bytes} byte(s)"), 1);
+                        self.record_diagnostic(format!("220 SaveLoad: wrote {bytes} byte(s)"));
                     }
                     Err(err) => {
-                        self.diagnostics.entry(err).or_insert(0);
+                        self.record_diagnostic_presence(err);
                     }
                 },
             }
@@ -6015,24 +6098,21 @@ impl Game {
             // "-1 keeps the current map" convention (that is `150`).
             let path = self.databases.map_path(request.map).map(str::to_owned);
             let Some(path) = path else {
-                self.diagnostics.insert(
-                    format!("130 Teleport: no map registered for id {}", request.map),
-                    1,
-                );
+                self.record_diagnostic(format!(
+                    "130 Teleport: no map registered for id {}",
+                    request.map
+                ));
                 continue;
             };
             match self.switch_map(&path) {
                 Ok(()) => {
-                    self.diagnostics.insert(
-                        format!(
-                            "130 Teleport: {} at ({}, {}) target {} options {:#x}",
-                            path, request.x, request.y, request.target, request.options
-                        ),
-                        1,
-                    );
+                    self.record_diagnostic(format!(
+                        "130 Teleport: {} at ({}, {}) target {} options {:#x}",
+                        path, request.x, request.y, request.target, request.options
+                    ));
                 }
                 Err(err) => {
-                    self.diagnostics.insert(format!("130 Teleport: {err}"), 1);
+                    self.record_diagnostic(format!("130 Teleport: {err}"));
                 }
             }
         }
@@ -6076,13 +6156,9 @@ impl Game {
                     .iter()
                     .any(|instance| matches!(instance.event, BOOT_EVENT | 14 | 42 | 131))
             {
-                self.diagnostics.insert(
-                    "title: menu restarted after load-screen cancel".to_owned(),
-                    1,
-                );
+                self.record_diagnostic("title: menu restarted after load-screen cancel");
                 if let Err(err) = self.start_title() {
-                    self.diagnostics
-                        .insert(format!("title: restart after cancel failed: {err}"), 1);
+                    self.record_diagnostic(format!("title: restart after cancel failed: {err}"));
                 }
                 self.load_cancel_pending = false;
             }
@@ -6108,10 +6184,9 @@ impl Game {
                     .start_event_with_args(event, &args, &strings)
                     .is_none()
                 {
-                    self.diagnostics.insert(
-                        format!("211 Reserve: event {event} is not in CommonEvent.dat"),
-                        1,
-                    );
+                    self.record_diagnostic(format!(
+                        "211 Reserve: event {event} is not in CommonEvent.dat"
+                    ));
                 }
             }
         }
@@ -6605,6 +6680,7 @@ struct GameHost<'a> {
     translator: &'a Translator,
     replies: &'a mut std::collections::VecDeque<ChoiceReply>,
     diagnostics: &'a mut BTreeMap<String, u64>,
+    diagnostics_overflow: &'a mut u64,
     stats: &'a mut GameStats,
     key_bits: u32,
     /// Keys held on the previous frame, so message dismissal is edge-triggered.
@@ -6659,8 +6735,12 @@ struct GameHost<'a> {
 }
 
 impl GameHost<'_> {
+    fn record_diagnostic(&mut self, text: String, delta: u64) {
+        record_diagnostic_entry(self.diagnostics, self.diagnostics_overflow, text, delta);
+    }
+
     fn note(&mut self, text: String) {
-        *self.diagnostics.entry(text).or_insert(0) += 1;
+        self.record_diagnostic(text, 1);
         self.stats.unmodelled += 1;
     }
 
@@ -7067,9 +7147,7 @@ impl Host for GameHost<'_> {
     fn sound_db(&mut self, db_type: i32, entry: u16) -> Option<(String, i32)> {
         let resolved = self.databases.sound_entry(db_type, entry);
         if resolved.is_none() {
-            self.diagnostics
-                .entry(format!("140 sound DB {db_type}/{entry}: no entry"))
-                .or_insert(0);
+            self.record_diagnostic(format!("140 sound DB {db_type}/{entry}: no entry"), 0);
         }
         resolved
     }
@@ -7581,10 +7659,7 @@ impl Host for GameHost<'_> {
     /// missing feature. It is recorded under `diagnostics` (never `warnings`), so it can be
     /// inspected during a smoke run without being mistaken for an unmodelled instruction.
     fn debug_message(&mut self, text: &str) {
-        *self
-            .diagnostics
-            .entry(format!("106 debug line: {text}"))
-            .or_insert(0) += 1;
+        self.record_diagnostic(format!("106 debug line: {text}"), 1);
     }
 
     fn clear_debug(&mut self) {}
@@ -7610,7 +7685,7 @@ impl Host for GameHost<'_> {
         match level {
             LogLevel::Warn | LogLevel::Error => {
                 self.stats.warnings += 1;
-                *self.diagnostics.entry(text.to_owned()).or_insert(0) += 1;
+                self.record_diagnostic(text.to_owned(), 1);
             }
             LogLevel::Info => self.note(text.to_owned()),
             LogLevel::Trace => {}
@@ -8718,6 +8793,7 @@ mod tests {
             translator: &game.translator,
             replies: &mut game.replies,
             diagnostics: &mut game.diagnostics,
+            diagnostics_overflow: &mut game.diagnostics_overflow,
             stats: &mut game.stats,
             key_bits: game.key_bits,
             previous_keys: game.previous_keys,
@@ -12087,6 +12163,109 @@ mod tests {
         assert_eq!(metrics.fallback_count(), 1);
         assert_eq!(metrics.advance('A', 20.0), 12.0);
         assert_eq!(metrics.advance('妹', 20.0), 17.0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_enforces_hard_cap_and_tracks_overflow() {
+        let (root, mut game) = synthetic_game("diagnostics-cap", Vec::new());
+        for index in 0..1_000 {
+            game.record_diagnostic(format!("diag_key_{index}"));
+        }
+        assert_eq!(game.diagnostics.len(), MAX_DIAGNOSTICS_ENTRIES);
+        assert_eq!(
+            game.diagnostics_overflow(),
+            1_000 - MAX_DIAGNOSTICS_ENTRIES as u64
+        );
+
+        // Existing keys still increment without bumping overflow.
+        let overflow_before = game.diagnostics_overflow();
+        game.record_diagnostic("diag_key_0");
+        assert_eq!(game.diagnostics.get("diag_key_0"), Some(&2));
+        assert_eq!(game.diagnostics_overflow(), overflow_before);
+
+        // Host path shares the exact same cap and overflow counter.
+        {
+            let mut h = host(&mut game);
+            h.note("diag_key_overflow_from_host".to_owned());
+            h.note("diag_key_1".to_owned());
+        }
+        assert_eq!(game.diagnostics.len(), MAX_DIAGNOSTICS_ENTRIES);
+        assert_eq!(game.diagnostics_overflow(), overflow_before + 1);
+        assert_eq!(game.diagnostics.get("diag_key_1"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_summary_cache_entries_stay_capped_at_256() {
+        let (root, _) = synthetic_game("save-summary-cap", Vec::new());
+        let cache = SaveSummaryCache::default();
+        let path = root.join("Save").join("missing.sav");
+
+        for slot in 0..400 {
+            let _ = cache.get_or_load(slot, &path, || {
+                Some(SaveSummary {
+                    day: slot,
+                    weekday: 0,
+                    hour: 0,
+                    minute: 0,
+                    title: String::new(),
+                    playtime_frames: slot as u32,
+                })
+            });
+            assert!(cache.entries.borrow().len() <= MAX_CACHED_SAVE_SUMMARIES);
+        }
+
+        assert_eq!(cache.entries.borrow().len(), MAX_CACHED_SAVE_SUMMARIES);
+        assert_eq!(
+            cache.entries_order.borrow().len(),
+            MAX_CACHED_SAVE_SUMMARIES
+        );
+        assert!(!cache.entries.borrow().contains_key(&0));
+        assert!(cache.entries.borrow().contains_key(&399));
+
+        cache.invalidate();
+        assert!(cache.entries.borrow().is_empty());
+        assert!(cache.entries_order.borrow().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mobile_low_memory_profile_and_trim_with_atlas_reclaim_non_pinned_pages() {
+        let (root, mut game) = synthetic_game("mobile-profile-trim", Vec::new());
+        assert_eq!(
+            game.asset_cache_byte_limit(),
+            crate::assets::DEFAULT_CACHE_BYTES
+        );
+        game.apply_mobile_low_memory_profile();
+        assert_eq!(
+            game.asset_cache_byte_limit(),
+            crate::assets::MOBILE_LOW_MEMORY_CACHE_BYTES
+        );
+
+        let mut atlas = crate::paged_atlas::PagedAtlas::new();
+        let hud = atlas
+            .add(
+                "hud",
+                &crate::assets::ImageData::new(64, 64, vec![0x11; 64 * 64 * 4]).expect("hud"),
+            )
+            .expect("pinned hud");
+        atlas.begin_frame();
+        atlas
+            .add(
+                "scene",
+                &crate::assets::ImageData::new(1024, 576, vec![0x22; 1024 * 576 * 4])
+                    .expect("scene"),
+            )
+            .expect("scene page");
+        assert!(atlas.entry("scene").is_some());
+
+        game.trim_memory_caches_with_atlas(&mut atlas);
+        assert_eq!(atlas.entry("hud"), Some(hud));
+        assert!(atlas.entry("scene").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

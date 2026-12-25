@@ -424,13 +424,19 @@ impl ShellSession {
             opts.touch_mode,
         );
 
-        let mut flight = CrashFlightRecorder::begin_session(&config_dir).map_err(|err| {
-            format!(
-                "cannot initialize flight recorder in {}: {err}",
-                config_dir.display()
-            )
-        })?;
-        crate::lifecycle::register_flight_log_path(flight.flight_log_path());
+        let mut flight = match CrashFlightRecorder::begin_session(&config_dir) {
+            Ok(recorder) => recorder,
+            Err(err) => {
+                eprintln!(
+                    "[wolf-shell] cannot initialize flight recorder in {}: {err}; continuing in memory-only mode",
+                    config_dir.display()
+                );
+                CrashFlightRecorder::new_memory_only(&config_dir)
+            }
+        };
+        if flight.is_persistence_enabled() {
+            crate::lifecycle::register_flight_log_path(flight.flight_log_path());
+        }
         crate::lifecycle::set_stage("open");
         flight.record(&format!(
             "open entry={} headless={} touch={}",
@@ -2172,7 +2178,7 @@ impl ShellSession {
             match capture_res {
                 Ok(saved) => Some(saved),
                 Err(err) => {
-                    session.shutdown_clean_with_reason("clean_exit");
+                    session.shutdown_clean_with_reason("event_loop_error");
                     return Err((crate::lifecycle::ExitReason::EventLoopError, err));
                 }
             }
@@ -2184,7 +2190,7 @@ impl ShellSession {
         let (bench, bench_json_path) = match session.finish_bench_report_and_write() {
             Ok(res) => res,
             Err(err) => {
-                session.shutdown_clean_with_reason("clean_exit");
+                session.shutdown_clean_with_reason("event_loop_error");
                 return Err((crate::lifecycle::ExitReason::EventLoopError, err));
             }
         };
@@ -4013,6 +4019,40 @@ mod tests {
                 < flight_log.find("[clean_exit]").unwrap(),
             "shutdown reason must appear before [clean_exit]: {flight_log}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_open_succeeds_in_memory_only_flight_mode_when_config_dir_unwritable() {
+        let root = create_synthetic_bootable_data_root("unwritable_cfg_dir");
+        let blocker = root.join("cfg_blocker_file");
+        fs::write(&blocker, b"not a directory").expect("create regular file blocker");
+        let unwritable_cfg_dir = blocker.join("nested_cfg");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(unwritable_cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true)
+            .expect("session open must degrade flight recorder instead of failing");
+        assert!(!session.flight.is_persistence_enabled());
+
+        session.flight.record("resize 1280x720");
+        let _ = session.step_logic_only(false);
+        session.shutdown_clean_with_reason("event_loop_error");
+
+        let memory_log = session.flight.serialized();
+        assert!(memory_log.contains("open entry=boot headless=true touch=false"));
+        assert!(memory_log.contains("game_data_loaded"));
+        assert!(memory_log.contains("boot_done entry=boot"));
+        assert!(memory_log.contains("resize 1280x720"));
+        assert!(memory_log.contains("shutdown reason=event_loop_error"));
+        assert!(memory_log.contains("[clean_exit]"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -59,6 +59,12 @@ pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
 /// decode it again on every frame. All other images are evicted first.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Decoded RGBA cache budget for mobile low-memory profiles (96 MiB).
+pub const MOBILE_LOW_MEMORY_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Hard cap on pending fallback resolution notices buffered by [`Assets`].
+pub const MAX_FALLBACK_MESSAGES: usize = 256;
+
 /// Maximum entry count for negative and metadata caches (`missing`,
 /// `texture_sizes`, `alpha_bounds_cache`, `delta_depths`, and `asset_sources`).
 const MAX_METADATA_CACHE_ENTRIES: usize = 2_048;
@@ -1138,10 +1144,7 @@ impl Assets {
             if let Some(alias_key) = delta_base_key(alias) {
                 self.record_asset_source(alias_key, source);
             }
-            let message = format!("asset fallback: {name} -> {alias}");
-            if !self.fallbacks.iter().any(|existing| existing == &message) {
-                self.fallbacks.push(message);
-            }
+            self.record_fallback(format!("asset fallback: {name} -> {alias}"));
         }
 
         if let Some(delta) = parse_delta(name, &bytes)? {
@@ -1374,6 +1377,15 @@ impl Assets {
         }
     }
 
+    fn record_fallback(&mut self, message: String) {
+        if self.fallbacks.len() >= MAX_FALLBACK_MESSAGES {
+            return;
+        }
+        if !self.fallbacks.iter().any(|existing| existing == &message) {
+            self.fallbacks.push(message);
+        }
+    }
+
     fn record_missing(&mut self, name: &str) {
         if self.missing.contains(name) {
             return;
@@ -1536,7 +1548,7 @@ fn evict_metadata_preserving_cached<V>(
         if !map.contains_key(&oldest) {
             continue;
         }
-        if cached_keys.contains(&oldest) {
+        if cached_keys.contains(&oldest) || cache.is_delta_base_normalized(&oldest) {
             order.push_back(oldest);
             continue;
         }
@@ -3189,5 +3201,103 @@ mod tests {
         assert_eq!(assets.cache_bytes(), 16);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallbacks_list_is_hard_capped_at_256() {
+        let mut assets = Assets::new("no-such-root");
+        for index in 0..400 {
+            assets.record_fallback(format!("asset fallback: Picture/word_effect{index}.png"));
+        }
+        assert_eq!(assets.fallbacks.len(), MAX_FALLBACK_MESSAGES);
+        let drained = assets.take_fallbacks();
+        assert_eq!(drained.len(), MAX_FALLBACK_MESSAGES);
+        assert!(assets.take_fallbacks().is_empty());
+
+        assets.record_fallback("asset fallback: after_drain".to_owned());
+        assert_eq!(assets.take_fallbacks().len(), 1);
+    }
+
+    #[test]
+    fn set_cache_byte_limit_evicts_immediately_and_preserves_profile_constants() {
+        assert_eq!(DEFAULT_CACHE_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MOBILE_LOW_MEMORY_CACHE_BYTES, 96 * 1024 * 1024);
+
+        let root = scratch_dir("cache-limit-evict");
+        std::fs::create_dir_all(root.join("Picture")).expect("dir");
+        for (name, fill) in [("a.png", 1u8), ("b.png", 2), ("c.png", 3)] {
+            image::save_buffer(
+                root.join("Picture").join(name),
+                &[fill; 16],
+                2,
+                2,
+                image::ColorType::Rgba8,
+            )
+            .expect("write png");
+        }
+
+        let mut assets = Assets::new(&root);
+        assert_eq!(assets.cache_byte_limit(), DEFAULT_CACHE_BYTES);
+        assets.load("Picture/a.png").expect("load a");
+        assets.load("Picture/b.png").expect("load b");
+        assets.load("Picture/c.png").expect("load c");
+        assert_eq!(assets.cache_bytes(), 48);
+
+        assets.set_cache_byte_limit(32);
+        assert_eq!(assets.cache_byte_limit(), 32);
+        assert_eq!(assets.cache_bytes(), 32);
+        assert!(assets.cached("Picture/a.png").is_none());
+        assert!(assets.cached("Picture/b.png").is_some());
+        assert!(assets.cached("Picture/c.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_depths_eviction_skips_entries_active_in_delta_base_refs() {
+        let mut assets = Assets::new("no-such-root");
+        let pixel = Arc::new(ImageData::new(1, 1, vec![0; 4]).expect("1x1"));
+        // Insert a cached delta referencing `picture/active_base.png` without keeping
+        // `picture/active_base.png` itself in `cache.normalized_index`, so only
+        // `delta_base_refs` (refcount > 0) marks it active.
+        assets.cache.insert(
+            "Picture/child_delta.png".to_owned(),
+            pixel,
+            Some("Picture/active_base.png".to_owned()),
+            AssetSource::MediaPack,
+            2,
+        );
+        assert!(assets
+            .cache
+            .is_delta_base_normalized("picture/active_base.png"));
+        assert!(!assets
+            .cache
+            .normalized_keys()
+            .contains("picture/active_base.png"));
+
+        assets.record_delta_depth("picture/active_base.png".to_owned(), 1);
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES * 2) {
+            assets.record_delta_depth(format!("picture/churn_{index}.png"), 1);
+        }
+        assert_eq!(
+            assets.delta_depths.get("picture/active_base.png").copied(),
+            Some(1),
+            "active delta_base_refs entry must be skipped during delta_depths eviction"
+        );
+        assert!(assets.delta_depths.len() <= MAX_METADATA_CACHE_ENTRIES);
+
+        // Once the referencing delta leaves the cache, its base refcount drops to 0
+        // and the metadata entry becomes eligible for eviction.
+        assert!(assets.cache.remove("Picture/child_delta.png").is_some());
+        assert!(!assets
+            .cache
+            .is_delta_base_normalized("picture/active_base.png"));
+        for index in 0..(MAX_METADATA_CACHE_ENTRIES * 2) {
+            assets.record_delta_depth(format!("picture/after_{index}.png"), 1);
+        }
+        assert!(
+            !assets.delta_depths.contains_key("picture/active_base.png"),
+            "inactive base must be evictable once delta_base_refs drops to 0"
+        );
     }
 }
