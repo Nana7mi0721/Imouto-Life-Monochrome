@@ -1536,7 +1536,10 @@ mod tests {
         let mut load_modal = ModalState::new(ModalKind::TitleLoadSlot { slot: 1 });
         assert_eq!(load_modal.title(), "存档槽 1");
         assert_eq!(load_modal.body(), "该槽位已有存档。");
-        assert_eq!(load_modal.button_labels(), &["读取存档", "删除存档", "取消"]);
+        assert_eq!(
+            load_modal.button_labels(),
+            &["读取存档", "删除存档", "取消"]
+        );
         assert_eq!(load_modal.button_count(), 3);
         assert_eq!(load_modal.selected, 2);
         assert_eq!(load_modal.confirm_selected(), ModalDecision::Cancel);
