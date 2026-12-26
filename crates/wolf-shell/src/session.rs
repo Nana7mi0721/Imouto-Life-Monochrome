@@ -56,7 +56,7 @@ pub const ASSET_CACHE_MAX_MB: u32 = 512;
 
 /// Resolves the decoded RGBA asset cache byte budget from CLI `--asset-cache-mb`,
 /// optional `WOLF_ASSET_CACHE_MB` environment variable (clamped to `16..=512` MiB),
-/// and the platform profile default (`64 MiB` desktop / `96 MiB` mobile touch).
+/// and the platform profile default (`32 MiB` desktop / `32 MiB` mobile touch).
 #[must_use]
 pub fn resolve_asset_cache_bytes(
     cli_mb: Option<u32>,
@@ -1229,6 +1229,14 @@ impl ShellSession {
         self.input.clear_on_focus_loss();
         self.overlay.modal = Some(ModalState::new(modal_kind));
         true
+    }
+
+    /// Releases rebuildable game asset/text/save-summary caches and reclaims
+    /// non-pinned atlas pages under host memory pressure (e.g., Android `onTrimMemory`).
+    pub fn trim_memory_caches(&mut self) {
+        self.game
+            .trim_memory_caches_with_atlas(self.render_bridge.atlas_mut());
+        self.render_bridge.shrink_scratch_pixels();
     }
 
     /// Returns `true` while modal release-guard suppression is active.
@@ -4218,7 +4226,7 @@ mod tests {
             resolve_asset_cache_bytes(None, None, true),
             wolf_game::assets::MOBILE_LOW_MEMORY_CACHE_BYTES
         );
-        assert_eq!(resolve_asset_cache_bytes(None, None, true), 96 * MIB);
+        assert_eq!(resolve_asset_cache_bytes(None, None, true), 32 * MIB);
 
         // Env var valid values and 16..=512 MiB clamping.
         assert_eq!(resolve_asset_cache_bytes(None, Some("80"), false), 80 * MIB);
@@ -4247,9 +4255,9 @@ mod tests {
         assert_eq!(resolve_asset_cache_bytes(None, Some(""), false), 32 * MIB);
         assert_eq!(
             resolve_asset_cache_bytes(None, Some("nope"), true),
-            96 * MIB
+            32 * MIB
         );
-        assert_eq!(resolve_asset_cache_bytes(None, Some(""), true), 96 * MIB);
+        assert_eq!(resolve_asset_cache_bytes(None, Some(""), true), 32 * MIB);
 
         // CLI override takes precedence over env var and is clamped to 16..=512 MiB.
         assert_eq!(
@@ -4278,7 +4286,7 @@ mod tests {
         let expected_touch = resolve_asset_cache_bytes(None, env_mb.as_deref(), true);
         if env_mb.is_none() {
             assert_eq!(expected_desktop, 32 * MIB);
-            assert_eq!(expected_touch, 96 * MIB);
+            assert_eq!(expected_touch, 32 * MIB);
         }
 
         // Desktop profile applies 32 MiB on open and preserves it across reload.
@@ -4296,7 +4304,7 @@ mod tests {
         desktop.reload_after_save_transfer();
         assert_eq!(desktop.game.asset_cache_byte_limit(), expected_desktop);
 
-        // Touch profile applies 96 MiB on open and preserves it across reload.
+        // Touch profile applies 32 MiB on open and preserves it across reload.
         let touch_opts = LaunchOptions {
             touch_mode: true,
             ..desktop_opts.clone()
@@ -4467,7 +4475,10 @@ mod tests {
         assert!(session.overlay.modal.is_none());
         assert!(!slot2.exists());
         assert!(slot1.is_file());
-        assert_eq!(fs::read(&system_sav).expect("read System.sav after"), system_before);
+        assert_eq!(
+            fs::read(&system_sav).expect("read System.sav after"),
+            system_before
+        );
         assert_eq!(
             session.overlay.toast.as_ref().map(|t| t.message.as_str()),
             Some("已删除存档槽 02")
@@ -4477,7 +4488,10 @@ mod tests {
         // 5. Slot 0 is strictly refused so System.sav can never be targeted.
         session.overlay.modal = Some(ModalState::new(ModalKind::ConfirmDeleteSave { slot: 0 }));
         assert!(!session.handle_modal_decision(ModalDecision::Confirm));
-        assert_eq!(fs::read(&system_sav).expect("read System.sav slot 0"), system_before);
+        assert_eq!(
+            fs::read(&system_sav).expect("read System.sav slot 0"),
+            system_before
+        );
         assert_eq!(
             session.overlay.toast.as_ref().map(|t| t.message.as_str()),
             Some("删除存档失败")

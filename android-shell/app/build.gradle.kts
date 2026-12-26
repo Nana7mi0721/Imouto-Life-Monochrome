@@ -27,8 +27,10 @@ android {
 
     // Keep media.pak stored uncompressed inside the APK so AAssetManager::open_asset_fd
     // can provide (fd, startOffset, length) for zero-copy OffsetReadPackSource access.
+    // Override AGP's default `.*` ignore rule so `assets/Data/.staging_stamp` is bundled.
     androidResources {
         noCompress += listOf("pak")
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
 
     signingConfigs {

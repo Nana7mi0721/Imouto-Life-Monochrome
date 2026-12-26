@@ -59,6 +59,23 @@ const MAX_DEVICE_LOST_REBUILD_FAILURES: u32 = 5;
 /// Backoff delay between `DeviceLost` renderer rebuild attempts.
 const DEVICE_LOST_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
+/// Deduplication window preventing a single Android back gesture from firing both
+/// `GameActivity` `NamedKey::GoBack` and `OnBackPressedCallback` back-to-back.
+const BACK_DEDUP_WINDOW: Duration = Duration::from_millis(80);
+
+/// Returns `true` when an Android back press at `now` is outside [`BACK_DEDUP_WINDOW`]
+/// from the previously handled back press, updating `last` when accepted.
+#[must_use]
+fn should_handle_back_press(last: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(prev) = *last {
+        if now.saturating_duration_since(prev) < BACK_DEDUP_WINDOW {
+            return false;
+        }
+    }
+    *last = Some(now);
+    true
+}
+
 /// Computes the largest integer multiple of `1024x576` fitting within 94% width and
 /// 90% height of the primary monitor (leaving room for title bar and taskbar).
 #[must_use]
@@ -563,6 +580,7 @@ struct DesktopApp {
     current_fps: u32,
     pace_spin_lead: Duration,
     _timer_guard: HighResTimerGuard,
+    last_back_handled_at: Option<Instant>,
 }
 
 impl DesktopApp {
@@ -603,6 +621,7 @@ impl DesktopApp {
             current_fps: 0,
             pace_spin_lead: pace_spin_duration_from_env(),
             _timer_guard: HighResTimerGuard::new(),
+            last_back_handled_at: None,
         }
     }
 
@@ -1557,7 +1576,10 @@ impl ApplicationHandler for DesktopApp {
                     self.maybe_resume_audio_after_noisy_input();
                 }
                 if matches!(event.logical_key, Key::Named(NamedKey::GoBack)) {
-                    if event.state == ElementState::Pressed && !event.repeat {
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && should_handle_back_press(&mut self.last_back_handled_at, Instant::now())
+                    {
                         let _ = self.session.handle_android_back();
                     }
                     return;
@@ -1923,7 +1945,15 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
 
-            let (activity_paused, noisy_notice, safe_insets, saf_import, saf_export) = {
+            let (
+                activity_paused,
+                noisy_notice,
+                safe_insets,
+                saf_import,
+                saf_export,
+                back_presses,
+                trim_memory_level,
+            ) = {
                 let mut bridge = crate::android_entry::host_bridge()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1933,6 +1963,8 @@ impl ApplicationHandler for DesktopApp {
                     bridge.safe_area_insets(),
                     bridge.take_saf_import(),
                     bridge.take_saf_export(),
+                    bridge.take_back_presses(),
+                    bridge.take_trim_memory_level(),
                 )
             };
 
@@ -1940,6 +1972,24 @@ impl ApplicationHandler for DesktopApp {
 
             self.session.set_safe_area_insets(safe_insets);
             self.sync_safe_area_to_touch_controllers();
+
+            if let Some(level) = trim_memory_level {
+                self.session.trim_memory_caches();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.trim_text_atlas();
+                }
+                self.session
+                    .flight
+                    .record(&format!("android trim_memory level={level}"));
+            }
+            if back_presses > 0 {
+                for _ in 0..back_presses {
+                    if should_handle_back_press(&mut self.last_back_handled_at, Instant::now()) {
+                        let _ = self.session.handle_android_back();
+                        self.had_input_since_step = true;
+                    }
+                }
+            }
 
             if noisy_notice {
                 self.session
@@ -1981,9 +2031,12 @@ impl ApplicationHandler for DesktopApp {
             && self.session.config.fps_tier == FpsTier::High;
 
         let mut now = now;
-        if let WakePlan::SpinThenRun { target } =
-            plan_frame_wake(now, self.next_wake, self.pace_spin_lead, high_precision_pacing)
-        {
+        if let WakePlan::SpinThenRun { target } = plan_frame_wake(
+            now,
+            self.next_wake,
+            self.pace_spin_lead,
+            high_precision_pacing,
+        ) {
             spin_until(target);
             now = Instant::now();
         }
@@ -2322,5 +2375,24 @@ mod tests {
         // Returning to a previous size after a change records again.
         assert!(should_record_resize(&mut last, 1024, 576));
         assert_eq!(last, Some((1024, 576)));
+    }
+
+    #[test]
+    fn should_handle_back_press_deduplicates_within_window() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_handle_back_press(&mut last, t0));
+        assert!(!should_handle_back_press(
+            &mut last,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(!should_handle_back_press(
+            &mut last,
+            t0 + Duration::from_millis(79)
+        ));
+        assert!(should_handle_back_press(
+            &mut last,
+            t0 + Duration::from_millis(80)
+        ));
     }
 }

@@ -1,6 +1,7 @@
 package com.inusuku.imoutolife
 
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -171,6 +173,14 @@ class MainActivity : GameActivity() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         installWindowInsetsObserver()
         applyImmersiveSystemBars()
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    notifyBackPressed()
+                }
+            }
+        )
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -194,6 +204,7 @@ class MainActivity : GameActivity() {
 
     override fun onResume() {
         super.onResume()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveSystemBars()
         notifyActivityLifecycleChanged(paused = false)
         registerNoisyReceiver()
@@ -201,11 +212,25 @@ class MainActivity : GameActivity() {
     }
 
     override fun onPause() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         notifyActivityLifecycleChanged(paused = true)
         notifyAudioPaused(paused = true, ducked = false)
         unregisterNoisyReceiver()
         abandonGameAudioFocus()
         super.onPause()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            notifyTrimMemory(level)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
     override fun onDestroy() {
@@ -801,6 +826,26 @@ class MainActivity : GameActivity() {
         }
     }
 
+    private fun notifyBackPressed() {
+        try {
+            nativeOnBackPressed()
+        } catch (_: UnsatisfiedLinkError) {
+            // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnBackPressed failed", t)
+        }
+    }
+
+    private fun notifyTrimMemory(level: Int) {
+        try {
+            nativeOnTrimMemory(level)
+        } catch (_: UnsatisfiedLinkError) {
+            // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeOnTrimMemory failed", t)
+        }
+    }
+
     private external fun nativeOnSafeAreaChanged(left: Int, top: Int, right: Int, bottom: Int)
     private external fun nativeOnAudioFocusChanged(paused: Boolean, ducked: Boolean)
     private external fun nativeOnActivityLifecycleChanged(paused: Boolean)
@@ -811,4 +856,6 @@ class MainActivity : GameActivity() {
         error: String?
     )
     private external fun nativeOnSafExportResult(success: Boolean, error: String?)
+    private external fun nativeOnBackPressed()
+    private external fun nativeOnTrimMemory(level: Int)
 }

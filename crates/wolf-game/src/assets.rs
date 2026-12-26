@@ -64,8 +64,8 @@ pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Matches Godot `GameView.gd::DESKTOP_ASSET_CACHE_BYTES`.
 pub const DESKTOP_ASSET_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Decoded RGBA cache budget for mobile low-memory profiles (96 MiB).
-pub const MOBILE_LOW_MEMORY_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Decoded RGBA cache budget for mobile low-memory profiles (32 MiB).
+pub const MOBILE_LOW_MEMORY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard cap on pending fallback resolution notices buffered by [`Assets`].
 pub const MAX_FALLBACK_MESSAGES: usize = 256;
@@ -3344,7 +3344,7 @@ mod tests {
     #[test]
     fn set_cache_byte_limit_evicts_immediately_and_preserves_profile_constants() {
         assert_eq!(DEFAULT_CACHE_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MOBILE_LOW_MEMORY_CACHE_BYTES, 96 * 1024 * 1024);
+        assert_eq!(MOBILE_LOW_MEMORY_CACHE_BYTES, 32 * 1024 * 1024);
 
         let root = scratch_dir("cache-limit-evict");
         std::fs::create_dir_all(root.join("Picture")).expect("dir");

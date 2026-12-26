@@ -146,6 +146,8 @@ pub struct AndroidHostBridge {
     pending_export_uri: Option<String>,
     pending_saf_import: Option<SafImportResult>,
     pending_saf_export: Option<SafExportResult>,
+    pending_back_presses: u32,
+    pending_trim_memory_level: Option<i32>,
 }
 
 impl AndroidHostBridge {
@@ -327,6 +329,32 @@ impl AndroidHostBridge {
     #[must_use]
     pub fn take_saf_export(&mut self) -> Option<SafExportResult> {
         self.pending_saf_export.take()
+    }
+
+    /// Queues one back-press event delivered by `MainActivity.nativeOnBackPressed`.
+    pub fn push_back_press(&mut self) {
+        self.pending_back_presses = self.pending_back_presses.saturating_add(1);
+    }
+
+    /// Drains and returns the number of queued back-press events.
+    #[must_use]
+    pub fn take_back_presses(&mut self) -> u32 {
+        std::mem::replace(&mut self.pending_back_presses, 0)
+    }
+
+    /// Records a memory-trim pressure level from `MainActivity.nativeOnTrimMemory`,
+    /// retaining the highest (most severe) unconsumed level.
+    pub fn push_trim_memory(&mut self, level: i32) {
+        self.pending_trim_memory_level = Some(
+            self.pending_trim_memory_level
+                .map_or(level, |prev| prev.max(level)),
+        );
+    }
+
+    /// Consumes the highest pending memory-trim pressure level, if any.
+    #[must_use]
+    pub fn take_trim_memory_level(&mut self) -> Option<i32> {
+        self.pending_trim_memory_level.take()
     }
 }
 
@@ -847,6 +875,39 @@ pub mod platform {
             .resolve::<ClearExceptionAndLog>()
     }
 
+    /// JNI hook matching `MainActivity.nativeOnBackPressed()`.
+    #[no_mangle]
+    #[allow(unsafe_code, non_snake_case)]
+    pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeOnBackPressed<'local>(
+        mut unowned_env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+    ) {
+        unowned_env
+            .with_env(|_env| -> jni::errors::Result<()> {
+                let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                bridge.push_back_press();
+                Ok(())
+            })
+            .resolve::<ClearExceptionAndLog>()
+    }
+
+    /// JNI hook matching `MainActivity.nativeOnTrimMemory(level)`.
+    #[no_mangle]
+    #[allow(unsafe_code, non_snake_case)]
+    pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeOnTrimMemory<'local>(
+        mut unowned_env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        level: jint,
+    ) {
+        unowned_env
+            .with_env(|_env| -> jni::errors::Result<()> {
+                let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
+                bridge.push_trim_memory(level);
+                Ok(())
+            })
+            .resolve::<ClearExceptionAndLog>()
+    }
+
     /// JNI hook matching `MainActivity.nativeOnSafImportResult(displayName, stagedPath, error)`.
     #[no_mangle]
     #[allow(unsafe_code, non_snake_case)]
@@ -1282,5 +1343,22 @@ mod tests {
         assert_eq!(sweep_saf_staging_files(&dir), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_bridge_queues_back_presses_and_merges_max_trim_memory_level() {
+        let mut bridge = AndroidHostBridge::default();
+        assert_eq!(bridge.take_back_presses(), 0);
+        bridge.push_back_press();
+        bridge.push_back_press();
+        assert_eq!(bridge.take_back_presses(), 2);
+        assert_eq!(bridge.take_back_presses(), 0);
+
+        assert_eq!(bridge.take_trim_memory_level(), None);
+        bridge.push_trim_memory(10); // TRIM_MEMORY_RUNNING_LOW
+        bridge.push_trim_memory(60); // TRIM_MEMORY_MODERATE
+        bridge.push_trim_memory(20); // TRIM_MEMORY_UI_HIDDEN (lower than 60)
+        assert_eq!(bridge.take_trim_memory_level(), Some(60));
+        assert_eq!(bridge.take_trim_memory_level(), None);
     }
 }

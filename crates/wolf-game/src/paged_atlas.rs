@@ -24,8 +24,10 @@ pub const PAGE_SIZE: u32 = 1024;
 /// Maximum number of live pages before LRU eviction or a next-frame reset.
 pub const MAX_PAGES: usize = 16;
 
-/// Resident page limit for mobile low-memory profiles (8 pages = 32 MiB ceiling).
-pub const MOBILE_LOW_MEMORY_MAX_PAGES: usize = 8;
+/// Resident page limit for mobile low-memory profiles (24 pages gives
+/// transition headroom matching desktop while exact-sized dedicated pages keep
+/// per-page cost tight and pixels drop immediately after GPU upload).
+pub const MOBILE_LOW_MEMORY_MAX_PAGES: usize = 24;
 
 /// Largest dimension allowed for a dedicated oversized page.
 pub const MAX_OVERSIZED_DIM: u32 = ATLAS_SIZE;

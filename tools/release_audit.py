@@ -123,6 +123,8 @@ ANDROID_SHELL_MANIFEST_REQUIRED_ENTRIES = (
     "Save/System.sav",
     "Lolita.ttf",
 )
+# Stock AndroidX AppCompat drawable resource bundled inside APKs (not a repo test payload).
+ANDROID_ALLOWED_STOCK_RESOURCES = frozenset({"res/drawable/test_level_drawable.xml"})
 ANDROID_SHELL_STAGING_SIZE_RE = re.compile(r"^[0-9]+$")
 ANDROID_SHELL_STAGING_STAMP_RE = re.compile(
     r"^[0-9A-Za-z][0-9A-Za-z._+-]*-[0-9a-f]{12}$"
@@ -611,6 +613,12 @@ def _audit_archive(
                 _verify_android_shell_apk(archive, infos, relative, errors)
             for info in infos:
                 name = info.filename.replace("\\", "/")
+                if (
+                    platform == "android-shell"
+                    and path.suffix.lower() == ".apk"
+                    and name in ANDROID_ALLOWED_STOCK_RESOURCES
+                ):
+                    continue
                 _scan_name(name, errors, f"{relative}!")
                 suffix = PurePosixPath(name).suffix.lower()
                 if suffix in EXPORT_PACK_SUFFIXES:
