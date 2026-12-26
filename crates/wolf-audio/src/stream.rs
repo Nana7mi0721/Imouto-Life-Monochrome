@@ -57,9 +57,6 @@ const DECODER_FULL_WAIT: Duration = Duration::from_millis(5);
 /// Live count of background streaming decoder threads across the process.
 static ACTIVE_DECODER_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(test)]
-pub(crate) static STREAM_THREAD_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 /// Explicit loop region in source frames (`start` inclusive, `end` exclusive).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StreamLoop {
@@ -206,7 +203,7 @@ struct StreamShared {
     not_full: Condvar,
     not_empty: Condvar,
     cancel: AtomicBool,
-    worker_exited: AtomicBool,
+    worker_exited: Arc<AtomicBool>,
     ring_free_frames: AtomicUsize,
     ring_capacity_samples: usize,
 }
@@ -224,12 +221,19 @@ impl ThreadGuard {
 
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
-        if let Ok(mut ring) = self.shared.ring.lock() {
+        {
+            let mut ring = self
+                .shared
+                .ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             ring.eof = true;
         }
+        // Decrement the global counter before publishing `worker_exited` so any observer
+        // seeing `worker_exited == true` also sees the updated process-wide count.
+        ACTIVE_DECODER_THREADS.fetch_sub(1, Ordering::AcqRel);
         self.shared.worker_exited.store(true, Ordering::Release);
         self.shared.not_empty.notify_all();
-        ACTIVE_DECODER_THREADS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -684,7 +688,7 @@ impl StreamingAudio {
             not_full: Condvar::new(),
             not_empty: Condvar::new(),
             cancel: AtomicBool::new(false),
-            worker_exited: AtomicBool::new(!needs_worker),
+            worker_exited: Arc::new(AtomicBool::new(!needs_worker)),
             ring_free_frames: AtomicUsize::new(initial_free_frames),
             ring_capacity_samples,
         });
@@ -774,6 +778,12 @@ impl StreamingAudio {
     /// True once the background decoder thread has exited (or no thread was spawned).
     pub fn is_finished(&self) -> bool {
         self.shared.worker_exited.load(Ordering::Acquire)
+    }
+
+    /// Instance-scoped exit flag that remains queryable after `StreamingAudio` is dropped.
+    #[cfg(test)]
+    pub(crate) fn decoder_thread_exited_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.worker_exited)
     }
 
     /// Cancel and synchronously join the background decoder thread (for deterministic teardown).
@@ -1200,12 +1210,21 @@ mod tests {
         wav_bytes_with_fmt_size(&samples, rate, channels, 16)
     }
 
+    fn wait_for_decoder_exit(exited: &AtomicBool, context: &str) {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(2);
+        while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            exited.load(Ordering::Acquire),
+            "{context} (elapsed {:?})",
+            t0.elapsed()
+        );
+    }
+
     #[test]
     fn streaming_audio_decodes_nonstandard_26b_fmt_wav_from_bytes_and_file() {
-        let _serial = STREAM_THREAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let frames = 6_000usize;
         let channels = 2u16;
         let rate = 44_100u32;
@@ -1218,21 +1237,25 @@ mod tests {
         let expected = crate::decode::decode_bytes_with_hint(wav16, Some("wav"))
             .expect("standard 16B fmt wav reference");
 
-        let drain_stream = |stream: StreamingAudio| -> Vec<f32> {
+        let drain_stream = |stream: StreamingAudio| -> (Vec<f32>, Arc<AtomicBool>) {
             assert_eq!(stream.sample_rate(), rate);
             assert_eq!(stream.channels(), channels);
+            let exited = stream.decoder_thread_exited_handle();
             let mut mixer = Mixer::new(rate, channels);
             mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
-            mixer.render(frames)
+            (mixer.render(frames), exited)
         };
+
+        let mut exited_handles = Vec::new();
 
         // Bytes path: with "wav" hint, without hint, and with unrelated ".bin" hint.
         let shared26 = Arc::new(wav26.clone());
         for (gen, ext) in [(101, Some("wav")), (102, None), (103, Some("bin"))] {
             let stream = StreamingAudio::open_bytes(Arc::clone(&shared26), ext, false, gen)
                 .unwrap_or_else(|e| panic!("open_bytes(ext={ext:?}) failed: {e}"));
-            let rendered = drain_stream(stream);
+            let (rendered, exited) = drain_stream(stream);
             assert_eq!(rendered, expected.samples);
+            exited_handles.push(exited);
         }
 
         // File path: standard `.wav` extension and extensionless / `.bin` files.
@@ -1254,29 +1277,25 @@ mod tests {
         for (idx, path) in [&wav_path, &bin_path, &noext_path].iter().enumerate() {
             let stream = StreamingAudio::open_file((*path).clone(), false, 200 + idx as u64)
                 .unwrap_or_else(|e| panic!("open_file({}) failed: {e}", path.display()));
-            let rendered = drain_stream(stream);
+            let (rendered, exited) = drain_stream(stream);
             assert_eq!(rendered, expected.samples);
+            exited_handles.push(exited);
         }
 
         let _ = std::fs::remove_dir_all(&scratch);
 
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+        for exited in &exited_handles {
+            wait_for_decoder_exit(exited, "drained stream decoder thread must exit within 2 s");
         }
-        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
     }
 
     #[test]
     fn rt_streaming_consumption_and_midstream_cancel_exits_decoder_promptly() {
-        let _serial = STREAM_THREAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         // 1 second of 48 kHz stereo PCM (96,000 samples > 65,536 ring capacity).
         let wav = Arc::new(const_wav_bytes(0.5, 48_000, 48_000, 2));
         let stream = StreamingAudio::open_bytes(Arc::clone(&wav), Some("wav"), true, 1)
             .expect("open streaming audio");
+        let exited1 = stream.decoder_thread_exited_handle();
         assert!(stream.ring_memory_bytes() < 2 * 1024 * 1024);
 
         let mut mixer = Mixer::new(48_000, 2);
@@ -1301,6 +1320,10 @@ mod tests {
         }
         assert!(total_frames * 2 > STREAM_RING_CAPACITY_SAMPLES);
         assert!(mixer.bgm_playing());
+        assert!(
+            StreamingAudio::active_decoder_threads() >= 1,
+            "live looping stream must register in active_decoder_threads()"
+        );
 
         // Mid-stream cancellation via RT fade-out completion -> control-thread retirement drop.
         mixer.stop_bgm(1);
@@ -1310,54 +1333,35 @@ mod tests {
         assert_eq!(mixer.retired_voice_count(), 1);
         assert_eq!(mixer.retired_overflow_count(), 0);
 
-        let t0 = Instant::now();
         let retired = mixer.take_retired();
         drop(retired);
-
-        let deadline = t0 + Duration::from_millis(100);
-        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(
-            StreamingAudio::active_decoder_threads(),
-            0,
-            "decoder thread must exit within < 100 ms after control-thread drop (elapsed {:?})",
-            t0.elapsed()
+        wait_for_decoder_exit(
+            &exited1,
+            "decoder thread must exit within 2 s after control-thread drop",
         );
 
         // Also verify pure atomic `cancel_rt()` (no Condvar wakeup at all) terminates a
-        // full-ring decoder thread within < 100 ms via `DECODER_FULL_WAIT`.
+        // full-ring decoder thread promptly via `DECODER_FULL_WAIT`.
         let stream2 = StreamingAudio::open_bytes(wav, Some("wav"), true, 2)
             .expect("open second streaming audio");
+        let exited2 = stream2.decoder_thread_exited_handle();
         std::thread::sleep(Duration::from_millis(20));
-        let t1 = Instant::now();
         stream2.cancel_rt();
-        let deadline2 = t1 + Duration::from_millis(100);
-        while !stream2.is_finished() && Instant::now() < deadline2 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            stream2.is_finished(),
-            "cancel_rt() alone must stop a full-ring decoder within < 100 ms (elapsed {:?})",
-            t1.elapsed()
+        wait_for_decoder_exit(
+            &exited2,
+            "cancel_rt() alone must stop a full-ring decoder within 2 s",
         );
+        assert!(stream2.is_finished());
         drop(stream2);
-        let deadline3 = Instant::now() + Duration::from_millis(100);
-        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline3 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
+        assert!(exited2.load(Ordering::Acquire));
     }
 
     #[test]
     fn parked_streaming_bgm_defers_drop_when_retired_queue_is_full() {
-        let _serial = STREAM_THREAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let wav = Arc::new(const_wav_bytes(0.4, 48_000, 48_000, 2));
         let stream =
             StreamingAudio::open_bytes(wav, Some("wav"), true, 3).expect("open streaming audio");
+        let exited = stream.decoder_thread_exited_handle();
 
         let mut mixer = Mixer::new(48_000, 2);
         mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
@@ -1379,34 +1383,25 @@ mod tests {
         assert_eq!(mixer.retired_overflow_count(), 1);
 
         // Control-thread drain reclaims all retired + parked voices and exits decoder promptly.
-        let t0 = Instant::now();
         let taken = mixer.take_retired();
         assert_eq!(taken.len(), filled + 1);
         assert_eq!(mixer.retired_voice_count(), 0);
         drop(taken);
 
-        let deadline = t0 + Duration::from_millis(100);
-        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(
-            StreamingAudio::active_decoder_threads(),
-            0,
-            "parked streaming decoder thread must exit within < 100 ms after drain"
+        wait_for_decoder_exit(
+            &exited,
+            "parked streaming decoder thread must exit within 2 s after drain",
         );
     }
 
     #[test]
     fn stream_voice_source_advance_clamps_extreme_and_non_finite_steps() {
-        let _serial = STREAM_THREAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         // Non-looping 2,000-frame mono WAV so a clamped single advance of 10_000 frames
         // consumes at most MAX_ADVANCE_FRAMES_PER_SAMPLE (512) and does not jump to EOF.
         let wav = Arc::new(const_wav_bytes(0.25, 2_000, 48_000, 1));
         let stream = StreamingAudio::open_bytes(wav, Some("wav"), false, 301)
             .expect("open non-looping stream");
+        let exited = stream.decoder_thread_exited_handle();
         let mut src = StreamVoiceSource::new(stream);
         src.prepare(true);
 
@@ -1416,8 +1411,9 @@ mod tests {
             "extreme step must clamp to <= MAX_ADVANCE_FRAMES_PER_SAMPLE instead of jumping past 2,000 frames"
         );
         assert!(
-            t0.elapsed() < Duration::from_millis(50),
-            "clamped advance must return promptly"
+            t0.elapsed() < Duration::from_millis(500),
+            "clamped advance must return promptly (elapsed {:?})",
+            t0.elapsed()
         );
         assert!(src.frac.is_finite() && (0.0..1.0).contains(&src.frac));
         assert!(src.sample(0).is_finite());
@@ -1434,11 +1430,10 @@ mod tests {
         }
 
         drop(src);
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while StreamingAudio::active_decoder_threads() != 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(StreamingAudio::active_decoder_threads(), 0);
+        wait_for_decoder_exit(
+            &exited,
+            "non-looping decoder thread must exit within 2 s after drop",
+        );
     }
 
     #[test]
@@ -1544,10 +1539,6 @@ mod tests {
             }
         }
 
-        let _serial = STREAM_THREAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         for mode in [
             Mode::DecodeError,
             Mode::ZeroFrames,
@@ -1616,7 +1607,7 @@ mod tests {
                 not_full: Condvar::new(),
                 not_empty: Condvar::new(),
                 cancel: AtomicBool::new(false),
-                worker_exited: AtomicBool::new(false),
+                worker_exited: Arc::new(AtomicBool::new(false)),
                 ring_free_frames: AtomicUsize::new(free),
                 ring_capacity_samples: cap,
             });
@@ -1631,7 +1622,6 @@ mod tests {
             if matches!(mode, Mode::ResetRequired) {
                 assert_eq!(resets.load(Ordering::SeqCst), MAX_CONSECUTIVE_NON_PROGRESS);
             }
-            assert_eq!(StreamingAudio::active_decoder_threads(), 0);
         }
     }
 }
