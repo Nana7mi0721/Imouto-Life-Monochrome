@@ -9,6 +9,7 @@
 //! `#[allow(unsafe_code)]` FFI/OS blocks live strictly in:
 //! - [`android_entry`] (Android-only `GameActivity` / JNI / `__android_log_write` bridge),
 //! - [`font_loader`] (read-only `memmap2::Mmap::map` for large system font files),
+//! - [`frame_pacing`] (Windows-only `winmm` `timeBeginPeriod` / `timeEndPeriod`),
 //! - [`gamepad`] (Windows-only `LoadLibraryW` / `GetProcAddress` / `XInputGetState`),
 //! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
 //! - [`perf_stats`] (Windows-only `K32GetProcessMemoryInfo` working-set query),
@@ -24,6 +25,7 @@ pub mod cli;
 pub mod config;
 pub mod flight_recorder;
 pub mod font_loader;
+pub mod frame_pacing;
 pub mod gamepad;
 pub mod input;
 pub mod lifecycle;

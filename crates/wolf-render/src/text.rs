@@ -25,6 +25,8 @@
 //! why `layout_box` derives the width when the rectangle is degenerate.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use glyphon::cosmic_text::Align;
@@ -64,6 +66,9 @@ pub const MAX_SIZE_PX: f32 = 256.0;
 /// engine sizes the window from the text; a renderer that trusted the rectangle
 /// would clip that picture to a single pixel.
 pub const AUTO_BOX_THRESHOLD: f32 = 2.0;
+
+/// Maximum number of distinct glyph hashes tracked to skip no-op periodic atlas trims.
+const MAX_TRACKED_GLYPH_HASHES: usize = 4_096;
 
 /// Locale handed to cosmic-text.
 ///
@@ -716,6 +721,12 @@ pub struct TextRenderer {
     /// (`0` after `clear` or single-layer `prepare`). Used by `trim` to shrink
     /// trailing idle `layer_glyphs` / `layer_frames`.
     active_layers: usize,
+    /// Distinct glyph keys uploaded since the last `trim()`; capped at
+    /// `MAX_TRACKED_GLYPH_HASHES` so memory stays bounded.
+    seen_glyph_hashes: HashSet<u64>,
+    /// True when new glyphs were rasterized into `atlas` (or tracking overflowed)
+    /// since the last `trim()`.
+    atlas_needs_trim: bool,
 }
 
 impl TextRenderer {
@@ -774,6 +785,8 @@ impl TextRenderer {
             frame: PreparedFrame::default(),
             layer_frames: Vec::new(),
             active_layers: 0,
+            seen_glyph_hashes: HashSet::new(),
+            atlas_needs_trim: false,
         }
     }
 
@@ -836,6 +849,8 @@ impl TextRenderer {
         self.primary_has_real_bold = primary_has_real_bold;
         self.swash = SwashCache::new();
         self.atlas.trim();
+        self.seen_glyph_hashes.clear();
+        self.atlas_needs_trim = false;
         if had_font {
             self.atlas_dirty = true;
         }
@@ -978,6 +993,8 @@ impl TextRenderer {
         {
             // AtlasFull or transient cache pressure: evict unused glyphs and retry once.
             self.atlas.trim();
+            self.seen_glyph_hashes.clear();
+            self.atlas_needs_trim = false;
             let retry_areas = build_text_areas(&self.frame);
             self.glyphs
                 .prepare(
@@ -991,6 +1008,11 @@ impl TextRenderer {
                 )
                 .map_err(|err| TextError::Prepare(format!("{err}")))?;
         }
+        record_buffers_glyphs(
+            &self.frame.buffers,
+            &mut self.seen_glyph_hashes,
+            &mut self.atlas_needs_trim,
+        );
 
         Ok(self.frame.stats.clone())
     }
@@ -1067,6 +1089,8 @@ impl TextRenderer {
                     if !trimmed {
                         trimmed = true;
                         self.atlas.trim();
+                        self.seen_glyph_hashes.clear();
+                        self.atlas_needs_trim = false;
                         idx = 0;
                         continue;
                     }
@@ -1074,6 +1098,13 @@ impl TextRenderer {
                 }
             }
             idx += 1;
+        }
+        for idx in 0..layers.len() {
+            record_buffers_glyphs(
+                &self.layer_frames[idx].buffers,
+                &mut self.seen_glyph_hashes,
+                &mut self.atlas_needs_trim,
+            );
         }
 
         self.frame.stats = total.clone();
@@ -1119,6 +1150,31 @@ impl TextRenderer {
         &self.frame.stats
     }
 
+    fn seed_active_glyph_hashes(&mut self) {
+        self.seen_glyph_hashes.clear();
+        let mut overflow = false;
+        let mut _ignored_dirty = false;
+        if self.active_layers > 0 {
+            for idx in 0..self.active_layers.min(self.layer_frames.len()) {
+                if !record_buffers_glyphs(
+                    &self.layer_frames[idx].buffers,
+                    &mut self.seen_glyph_hashes,
+                    &mut _ignored_dirty,
+                ) {
+                    overflow = true;
+                    break;
+                }
+            }
+        } else if !record_buffers_glyphs(
+            &self.frame.buffers,
+            &mut self.seen_glyph_hashes,
+            &mut _ignored_dirty,
+        ) {
+            overflow = true;
+        }
+        self.atlas_needs_trim = overflow;
+    }
+
     /// Release glyphs the atlas no longer needs, reset the CPU swash cache, and
     /// shrink trailing idle per-layer GPU text renderers.
     ///
@@ -1136,7 +1192,49 @@ impl TextRenderer {
         if self.layer_frames.len() > keep {
             self.layer_frames.truncate(keep);
         }
+        // Keep the glyphs retained by `atlas.trim()` seeded so steady-state
+        // frames showing identical text skip subsequent periodic trims.
+        self.seed_active_glyph_hashes();
     }
+
+    /// Runs [`Self::trim`] only when new glyphs were written since the previous
+    /// trim or trailing idle layer renderers can be reclaimed.
+    ///
+    /// Returns `true` if a trim actually executed, or `false` when skipped.
+    pub fn trim_if_dirty(&mut self) -> bool {
+        let layers_can_shrink = self.layer_glyphs.len() > self.active_layers
+            || self.layer_frames.len() > self.active_layers;
+        if !self.atlas_needs_trim && !layers_can_shrink {
+            return false;
+        }
+        self.trim();
+        true
+    }
+}
+
+/// Tracks distinct glyph keys from `buffers` in `seen` up to `MAX_TRACKED_GLYPH_HASHES`.
+/// Sets `*dirty = true` whenever a new glyph is observed or tracking capacity overflows.
+/// Returns `true` when all glyphs fit inside `MAX_TRACKED_GLYPH_HASHES`, or `false` on overflow.
+fn record_buffers_glyphs(buffers: &[Buffer], seen: &mut HashSet<u64>, dirty: &mut bool) -> bool {
+    for buffer in buffers {
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let key = glyph.physical((0.0, 0.0), 1.0).cache_key;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut hasher);
+                let h = hasher.finish();
+                if seen.len() >= MAX_TRACKED_GLYPH_HASHES && !seen.contains(&h) {
+                    seen.clear();
+                    *dirty = true;
+                    return false;
+                }
+                if seen.insert(h) {
+                    *dirty = true;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Shape `text` into a fresh buffer appended to `frame.buffers`.
@@ -2180,5 +2278,44 @@ mod tests {
         text.trim();
         assert_eq!(text.layer_glyphs.len(), 0);
         assert_eq!(text.layer_frames.len(), 0);
+    }
+
+    #[test]
+    fn trim_if_dirty_skips_unchanged_glyph_sets_and_runs_after_new_glyphs() {
+        let Some(font) = any_test_font() else {
+            eprintln!("skipping trim_if_dirty test: no system or game font found");
+            return;
+        };
+        let renderer = match crate::Renderer::new_offscreen() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("skipping trim_if_dirty test: {err}");
+                return;
+            }
+        };
+        let (device, queue) = renderer.test_device_queue();
+        let mut text = TextRenderer::new(device, queue, crate::FRAME_FORMAT, [1024, 576]);
+        text.set_font(&font).expect("font load");
+
+        // Freshly initialized with no glyphs prepared -> skip.
+        assert!(!text.trim_if_dirty());
+
+        let hello = [TextItem::new("Hello", [10.0, 10.0, 200.0, 32.0], 18.0)];
+        text.prepare(device, queue, &hello).expect("prepare hello");
+        // New glyphs were rasterized -> trim executes.
+        assert!(text.trim_if_dirty());
+        // Immediately calling again without new glyphs -> skip.
+        assert!(!text.trim_if_dirty());
+
+        // Preparing the exact same glyphs after trim must NOT re-dirty the atlas.
+        text.prepare(device, queue, &hello)
+            .expect("prepare hello again");
+        assert!(!text.trim_if_dirty());
+
+        // Introducing a brand-new glyph marks the atlas dirty again.
+        let world = [TextItem::new("Hello!", [10.0, 10.0, 200.0, 32.0], 18.0)];
+        text.prepare(device, queue, &world).expect("prepare hello!");
+        assert!(text.trim_if_dirty());
+        assert!(!text.trim_if_dirty());
     }
 }

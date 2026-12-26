@@ -18,6 +18,9 @@ use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
 use crate::cli::{FpsTier, LaunchOptions};
 use crate::config::WindowRect;
+use crate::frame_pacing::{
+    pace_spin_duration_from_env, plan_frame_wake, spin_until, HighResTimerGuard, WakePlan,
+};
 use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
@@ -558,6 +561,8 @@ struct DesktopApp {
     fps_frames: u32,
     fps_since: Instant,
     current_fps: u32,
+    pace_spin_lead: Duration,
+    _timer_guard: HighResTimerGuard,
 }
 
 impl DesktopApp {
@@ -596,6 +601,8 @@ impl DesktopApp {
             fps_frames: 0,
             fps_since: now,
             current_fps: 0,
+            pace_spin_lead: pace_spin_duration_from_env(),
+            _timer_guard: HighResTimerGuard::new(),
         }
     }
 
@@ -1969,6 +1976,18 @@ impl ApplicationHandler for DesktopApp {
             self.next_wake = now;
         }
 
+        let high_precision_pacing = !cfg!(target_os = "android")
+            && !self.last_idle_throttled
+            && self.session.config.fps_tier == FpsTier::High;
+
+        let mut now = now;
+        if let WakePlan::SpinThenRun { target } =
+            plan_frame_wake(now, self.next_wake, self.pace_spin_lead, high_precision_pacing)
+        {
+            spin_until(target);
+            now = Instant::now();
+        }
+
         if now >= self.next_wake {
             // Advance 60 Hz logic ticks matching real elapsed time (capped at
             // MAX_CATCHUP_TICKS) even when waking from a 33 ms idle-throttle sleep so
@@ -2087,7 +2106,20 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_wake));
+        let high_precision_next = !cfg!(target_os = "android")
+            && !self.last_idle_throttled
+            && self.session.config.fps_tier == FpsTier::High;
+        let wake_at = match plan_frame_wake(
+            Instant::now(),
+            self.next_wake,
+            self.pace_spin_lead,
+            high_precision_next,
+        ) {
+            WakePlan::RunNow => Instant::now(),
+            WakePlan::WaitUntil(at) => at,
+            WakePlan::SpinThenRun { target } => target,
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
 }
 

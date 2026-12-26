@@ -1316,6 +1316,21 @@ impl Renderer {
         }
     }
 
+    /// Drop unused glyph atlas entries only when new glyphs were rasterized or
+    /// trailing layer renderers grew since the last trim.
+    ///
+    /// Returns `true` if either text pass performed a trim.
+    pub fn trim_text_atlas_if_dirty(&mut self) -> bool {
+        let mut trimmed = false;
+        if let Some(text) = self.text.as_mut() {
+            trimmed |= text.trim_if_dirty();
+        }
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            trimmed |= ui_text.trim_if_dirty();
+        }
+        trimmed
+    }
+
     /// Whether this renderer owns a swapchain.
     #[must_use]
     pub fn has_surface(&self) -> bool {
@@ -3095,6 +3110,15 @@ fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Textur
         .or_else(|| formats.first().copied())
 }
 
+/// Resolves `desired_maximum_frame_latency` from optional `WOLF_FRAME_LATENCY`
+/// env override (clamped to `1..=3`), defaulting to `2`.
+#[must_use]
+fn resolve_frame_latency(env_value: Option<&str>) -> u32 {
+    env_value
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .map_or(2, |v| v.clamp(1, 3))
+}
+
 fn build_surface_configuration(
     caps: &wgpu::SurfaceCapabilities,
     size: PhysicalSize<u32>,
@@ -3102,6 +3126,8 @@ fn build_surface_configuration(
 ) -> Result<wgpu::SurfaceConfiguration, RenderError> {
     let format = select_surface_format(&caps.formats).ok_or(RenderError::UnsupportedSurface)?;
     let (width, height) = clamp_surface_dimensions(size, max_dim);
+    let latency_env = std::env::var("WOLF_FRAME_LATENCY").ok();
+    let desired_maximum_frame_latency = resolve_frame_latency(latency_env.as_deref());
     Ok(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -3109,7 +3135,7 @@ fn build_surface_configuration(
         width,
         height,
         present_mode: wgpu::PresentMode::AutoVsync,
-        desired_maximum_frame_latency: 2,
+        desired_maximum_frame_latency,
         alpha_mode: caps
             .alpha_modes
             .first()
@@ -4865,5 +4891,17 @@ mod tests {
             "rejecting empty font sources must not lazily create an uninitialized TextRenderer"
         );
         assert!(!renderer.has_font());
+    }
+
+    #[test]
+    fn resolve_frame_latency_defaults_to_two_and_clamps_env_override() {
+        assert_eq!(resolve_frame_latency(None), 2);
+        assert_eq!(resolve_frame_latency(Some("")), 2);
+        assert_eq!(resolve_frame_latency(Some("abc")), 2);
+        assert_eq!(resolve_frame_latency(Some("0")), 1);
+        assert_eq!(resolve_frame_latency(Some("1")), 1);
+        assert_eq!(resolve_frame_latency(Some("2")), 2);
+        assert_eq!(resolve_frame_latency(Some("3")), 3);
+        assert_eq!(resolve_frame_latency(Some("99")), 3);
     }
 }

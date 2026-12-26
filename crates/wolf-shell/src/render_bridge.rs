@@ -394,6 +394,12 @@ impl RenderBridge {
         self.trimmed_text_this_frame = true;
     }
 
+    fn trim_text_atlas_if_dirty(&mut self, renderer: &mut Renderer) {
+        let _ = renderer.trim_text_atlas_if_dirty();
+        self.frames_since_text_trim = 0;
+        self.trimmed_text_this_frame = true;
+    }
+
     /// Resets CPU atlas state and GPU upload tracking after the caller rebuilds
     /// [`Renderer`] following a `DeviceLost` event.
     pub fn on_renderer_rebuilt(&mut self) {
@@ -590,7 +596,7 @@ impl RenderBridge {
         if !self.trimmed_text_this_frame {
             self.frames_since_text_trim = self.frames_since_text_trim.saturating_add(1);
             if self.frames_since_text_trim >= PERIODIC_TEXT_TRIM_INTERVAL {
-                self.trim_text_atlas(renderer);
+                self.trim_text_atlas_if_dirty(renderer);
             }
         }
 
