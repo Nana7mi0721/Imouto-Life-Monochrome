@@ -488,7 +488,15 @@ impl PagedAtlas {
         if let Some(slot) = self.lookup_region_and_touch(name, src) {
             return Some(slot);
         }
-        let image = match assets.load(name) {
+        let is_full = assets
+            .texture_size(name)
+            .is_some_and(|(w, h)| src == [0, 0, w, h]);
+        let loaded = if is_full {
+            assets.load_for_atlas(name)
+        } else {
+            assets.load_for_atlas_region(name)
+        };
+        let image = match loaded {
             Ok(image) => image,
             Err(_) => {
                 let key = format_region_key(name, src);
@@ -629,10 +637,12 @@ impl PagedAtlas {
             return None;
         }
 
+        let half_page = self.page_size / 2;
         let exceeds_page = w > self.page_size || h > self.page_size;
         let dedicated = exceeds_page
-            || (w >= self.page_size && h > self.page_size / 2)
-            || (h >= self.page_size && w > self.page_size / 2);
+            || (w > half_page && h > half_page)
+            || (w >= self.page_size && h > half_page)
+            || (h >= self.page_size && w > half_page);
         let wants_pinned = self.qualifies_pinned(w, h, exceeds_page);
 
         if wants_pinned {
@@ -1430,6 +1440,8 @@ mod tests {
         let bounds = assets
             .alpha_bounds_in("Picture/cg.png", [0, 0, 64, 64], 1)
             .expect("bounds");
+        assert_eq!(assets.cache_bytes(), 0);
+        assets.load("Picture/cg.png").expect("reload cg");
         assert!(assets.cache_bytes() > 0);
         assert!(assets.evict_non_base("Picture/cg.png"));
         assert_eq!(assets.cache_bytes(), 0);
@@ -1444,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn add_asset_delta_keeps_base_and_reuses_it_without_redecoding() {
+    fn add_asset_delta_drops_transient_base_and_reuses_already_cached_base() {
         let root = scratch_dir("asset-delta-base");
         std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
         image::save_buffer(
@@ -1465,13 +1477,14 @@ mod tests {
             .add_asset(&mut assets, "Picture/delta1.png")
             .expect("pack delta1");
         assert!(atlas.entry("Picture/delta1.png").is_some());
-        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/base.png").is_none());
         assert!(assets.cached("Picture/delta1.png").is_none());
-        assert_eq!(assets.len(), 1);
-        assert_eq!(assets.cache_bytes(), 4 * 4 * 4);
+        assert_eq!(assets.len(), 0);
+        assert_eq!(assets.cache_bytes(), 0);
 
-        // A real re-decode would fail after removing the base file; the cached base
-        // must serve the next delta from the same sheet.
+        // When the base is already resident in the cache, packing a delta reuses it
+        // without touching disk and still drops the packed delta itself.
+        assets.load("Picture/base.png").expect("cache base");
         std::fs::remove_file(root.join("Picture/base.png")).expect("remove base");
         atlas
             .add_asset(&mut assets, "Picture/delta2.png")
@@ -1550,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn add_asset_region_full_delta_keeps_base_and_evicts_delta() {
+    fn add_asset_region_full_delta_drops_transient_base_and_evicts_delta() {
         let root = scratch_dir("asset-region-delta");
         std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
         image::save_buffer(
@@ -1570,16 +1583,19 @@ mod tests {
         atlas
             .add_asset_region(&mut assets, "Picture/delta1.png", [0, 0, 4, 4])
             .expect("pack delta1 region");
-        assert!(assets.cached("Picture/base.png").is_some());
+        assert!(assets.cached("Picture/base.png").is_none());
         assert!(assets.cached("Picture/delta1.png").is_none());
-        assert_eq!(assets.len(), 1);
+        assert_eq!(assets.len(), 0);
+        assert_eq!(assets.cache_bytes(), 0);
 
+        assets.load("Picture/base.png").expect("cache base");
         std::fs::remove_file(root.join("Picture/base.png")).expect("remove base");
         atlas
             .add_asset_region(&mut assets, "Picture/delta2.png", [0, 0, 4, 4])
             .expect("delta2 region must reuse cached base");
         assert!(assets.cached("Picture/base.png").is_some());
         assert!(assets.cached("Picture/delta2.png").is_none());
+        assert_eq!(assets.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2042,5 +2058,43 @@ mod tests {
         assert!(atlas.page_has_pixels(hud_page));
         assert!(atlas.memory_stats().cpu_atlas_pixel_bytes > 0);
         assert_eq!(atlas.entry("hud_icon"), Some(hud));
+    }
+
+    #[test]
+    fn half_page_exceeding_square_uses_exact_dedicated_page_and_drops_pixels_on_ack() {
+        let mut atlas = PagedAtlas::new();
+        let first = atlas
+            .add("cg_540_a", &solid_image(540, 540, 0x33))
+            .expect("540x540 dedicated page");
+        assert_eq!(first.page, 0);
+        assert_eq!(first.page_size, [540, 540]);
+        assert_eq!(atlas.page_content_size(0), [540, 540]);
+        assert!(atlas.page_is_oversized(0));
+        assert!(atlas.page_is_sealed(0));
+        assert_eq!(atlas.memory_stats().cpu_atlas_pixel_bytes, 540 * 540 * 4);
+
+        let rev0 = atlas.page_revision(0);
+        assert!(atlas.ack_page_uploaded(0, rev0));
+        assert_eq!(atlas.memory_stats().cpu_atlas_pixel_bytes, 0);
+        assert!(!atlas.page_has_pixels(0));
+        assert_eq!(atlas.entry("cg_540_a"), Some(first));
+
+        // A second 540x540 also gets its own exact dedicated page, while a 512x512
+        // still fits two-per-axis and stays on a standard shared 1024x1024 page.
+        let second = atlas
+            .add("cg_540_b", &solid_image(540, 540, 0x44))
+            .expect("second 540x540 dedicated page");
+        assert_eq!(second.page, 1);
+        assert_eq!(second.page_size, [540, 540]);
+        assert!(atlas.page_is_oversized(1));
+        assert!(atlas.ack_page_uploaded(1, atlas.page_revision(1)));
+        assert_eq!(atlas.memory_stats().cpu_atlas_pixel_bytes, 0);
+
+        let half = atlas
+            .add("tile_512", &solid_image(512, 512, 0x55))
+            .expect("512x512 shared page");
+        assert_eq!(half.page, 2);
+        assert_eq!(half.page_size, [PAGE_SIZE, PAGE_SIZE]);
+        assert!(!atlas.page_is_oversized(2));
     }
 }

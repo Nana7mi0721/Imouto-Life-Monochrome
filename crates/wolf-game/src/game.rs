@@ -12386,8 +12386,8 @@ mod tests {
     }
 
     #[test]
-    fn desktop_memory_profile_applies_64_mib_asset_cache_limit() {
-        assert_eq!(crate::assets::DESKTOP_ASSET_CACHE_BYTES, 64 * 1024 * 1024);
+    fn desktop_memory_profile_applies_32_mib_asset_cache_limit() {
+        assert_eq!(crate::assets::DESKTOP_ASSET_CACHE_BYTES, 32 * 1024 * 1024);
         assert_eq!(crate::assets::DEFAULT_CACHE_BYTES, 256 * 1024 * 1024);
 
         let (root, mut game) = synthetic_game("desktop-memory-profile", Vec::new());
@@ -12396,7 +12396,7 @@ mod tests {
             crate::assets::DEFAULT_CACHE_BYTES
         );
         game.apply_desktop_memory_profile();
-        assert_eq!(game.asset_cache_byte_limit(), 64 * 1024 * 1024);
+        assert_eq!(game.asset_cache_byte_limit(), 32 * 1024 * 1024);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -251,6 +251,8 @@ enum DrawOp {
         start: u32,
         end: u32,
     },
+    /// Pass 1 logical-space SDF batches (`logical_sdf_ranges`) interleaved at `logical_sdf_z`.
+    SdfLayer,
     /// Consecutive texts prepared as `layer_index` inside `TextRenderer`.
     TextLayer { layer_index: usize },
 }
@@ -336,6 +338,7 @@ pub struct Renderer {
     logical_sdf_buffer: wgpu::Buffer,
     logical_sdf_capacity: u32,
     logical_sdf_ranges: Vec<SdfDrawRange>,
+    logical_sdf_z: Option<i32>,
     ui_screen_buffer: wgpu::Buffer,
     ui_screen_bind: wgpu::BindGroup,
     ui_sdf_buffer: wgpu::Buffer,
@@ -351,6 +354,12 @@ pub struct Renderer {
     instance_count: u32,
     /// `true` when the active frame was queued by `draw_paged_scene`.
     paged_mode: bool,
+    /// Retained inputs from the last `draw_paged_scene` so changing `logical_sdf_z`
+    /// after `draw_paged_scene` re-interleaves before Pass 1.
+    paged_sprites: Vec<PagedSprite>,
+    paged_texts: Vec<LayeredText>,
+    /// `sdf_z` used when building the current `paged_ops` and `paged_text_layers`.
+    paged_planned_sdf_z: Option<i32>,
     /// Z-interleaved draw operations for paged mode.
     paged_ops: Vec<DrawOp>,
     /// Per-layer text slices referenced by `DrawOp::TextLayer`.
@@ -932,6 +941,7 @@ impl Renderer {
             logical_sdf_buffer,
             logical_sdf_capacity: sdf_capacity,
             logical_sdf_ranges: Vec::new(),
+            logical_sdf_z: None,
             ui_screen_buffer,
             ui_screen_bind,
             ui_sdf_buffer,
@@ -942,6 +952,9 @@ impl Renderer {
             instance_capacity,
             instance_count: 0,
             paged_mode: false,
+            paged_sprites: Vec::new(),
+            paged_texts: Vec::new(),
+            paged_planned_sdf_z: None,
             paged_ops: Vec::new(),
             paged_text_layers: Vec::new(),
             overlays: Vec::new(),
@@ -1699,6 +1712,9 @@ impl Renderer {
     /// switches back from paged Z-interleaved mode to legacy single-page mode.
     pub fn draw(&mut self, sprites: &[SpriteInstance]) {
         self.paged_mode = false;
+        self.paged_sprites.clear();
+        self.paged_texts.clear();
+        self.paged_planned_sdf_z = None;
         self.paged_ops.clear();
         self.paged_text_layers.clear();
         let uploaded = self.upload_sprite_instances(sprites);
@@ -1708,25 +1724,28 @@ impl Renderer {
         }
     }
 
-    /// Queue a multi-page, multi-blend, Z-interleaved logical scene for the next `present`.
-    ///
-    /// Sprites and texts are merged in ascending `z` order (stable; sprites precede
-    /// texts at equal `z`). Consecutive sprites sharing `(page, blend)` coalesce into
-    /// a single instanced draw call, while consecutive texts between sprite segments
-    /// form a text layer rendered at that exact Z position inside the logical pass.
-    pub fn draw_paged_scene(&mut self, sprites: &[PagedSprite], texts: &[LayeredText]) {
-        self.paged_mode = true;
-        let (packed_sprites, ops, text_layers) = plan_paged_scene(sprites, texts);
+    fn active_logical_sdf_z(&self) -> Option<i32> {
+        (!self.logical_sdf_ranges.is_empty())
+            .then_some(self.logical_sdf_z)
+            .flatten()
+    }
+
+    fn rebuild_paged_plan(&mut self, caller: &str) {
+        let sdf_z = self.active_logical_sdf_z();
+        let (packed_sprites, ops, text_layers) =
+            plan_paged_scene(&self.paged_sprites, &self.paged_texts, sdf_z);
         let uploaded = self.upload_sprite_instances(&packed_sprites);
         self.instance_count = uploaded;
         if uploaded as usize != packed_sprites.len() {
-            self.record_instance_overflow("draw_paged_scene", packed_sprites.len(), uploaded);
+            self.record_instance_overflow(caller, packed_sprites.len(), uploaded);
             self.paged_ops.clear();
             self.paged_text_layers.clear();
+            self.paged_planned_sdf_z = sdf_z;
             return;
         }
         self.paged_ops = ops;
         self.paged_text_layers = text_layers;
+        self.paged_planned_sdf_z = sdf_z;
         if self.paged_text_layers.is_empty() {
             if let Some(text) = self.text.as_mut() {
                 text.clear();
@@ -1735,17 +1754,27 @@ impl Renderer {
         }
     }
 
+    /// Queue a multi-page, multi-blend, Z-interleaved logical scene for the next `present`.
+    ///
+    /// Sprites, optional Z-ordered logical SDF batches, and texts are merged in ascending `z`
+    /// order (stable; `SpriteBatch < SdfLayer < TextLayer` at equal `z`). Consecutive sprites
+    /// sharing `(page, blend)` coalesce into a single instanced draw call, while consecutive
+    /// texts between segments form a text layer rendered at that exact Z position inside Pass 1.
+    pub fn draw_paged_scene(&mut self, sprites: &[PagedSprite], texts: &[LayeredText]) {
+        self.paged_mode = true;
+        self.paged_sprites.clear();
+        self.paged_sprites.extend_from_slice(sprites);
+        self.paged_texts.clear();
+        self.paged_texts.extend_from_slice(texts);
+        self.rebuild_paged_plan("draw_paged_scene");
+    }
+
     /// Clear any scene queued via [`Renderer::draw_paged_scene`].
     pub fn clear_paged_scene(&mut self) {
         self.draw_paged_scene(&[], &[]);
     }
 
-    /// Queue 2D SDF vector batches to render in the `1024x576` logical pass.
-    ///
-    /// Rendered after sprites and texts and *before* whole-screen `overlays` inside
-    /// Pass 1, so in-game vector widgets (e.g. AP gauge) never pierce blackout,
-    /// flash, or frozen-frame transitions while remaining inspectable via `capture_rgba`.
-    pub fn set_logical_sdf(&mut self, batches: &[SdfBatch]) {
+    fn upload_logical_sdf(&mut self, batches: &[SdfBatch]) {
         upload_sdf_batches(
             &self.device,
             &self.queue,
@@ -1757,9 +1786,29 @@ impl Renderer {
         );
     }
 
-    /// Clear any logical-pass SDF batches queued via [`Renderer::set_logical_sdf`].
+    /// Queue 2D SDF vector batches to render in the `1024x576` logical pass.
+    ///
+    /// Rendered after sprites and texts and *before* whole-screen `overlays` inside
+    /// Pass 1, so in-game vector widgets (e.g. AP gauge) never pierce blackout,
+    /// flash, or frozen-frame transitions while remaining inspectable via `capture_rgba`.
+    pub fn set_logical_sdf(&mut self, batches: &[SdfBatch]) {
+        self.logical_sdf_z = None;
+        self.upload_logical_sdf(batches);
+    }
+
+    /// Uploads Pass 1 logical-space SDF batches interleaved into the paged scene at `z`.
+    ///
+    /// At the same `z`, draw order is `SpriteBatch < SdfLayer < TextLayer`.
+    pub fn set_logical_sdf_at_z(&mut self, z: i32, batches: &[SdfBatch]) {
+        self.upload_logical_sdf(batches);
+        self.logical_sdf_z = (!self.logical_sdf_ranges.is_empty()).then_some(z);
+    }
+
+    /// Clear any logical-pass SDF batches queued via [`Renderer::set_logical_sdf`]
+    /// or [`Renderer::set_logical_sdf_at_z`].
     pub fn clear_logical_sdf(&mut self) {
         self.logical_sdf_ranges.clear();
+        self.logical_sdf_z = None;
     }
 
     /// Queue single-layer native-DPI shell UI overlay SDF batches and texts for Pass 4.
@@ -2049,6 +2098,12 @@ impl Renderer {
             [self.size.width.max(1), self.size.height.max(1)]
         };
 
+        // Re-interleave before text shaping when `set_logical_sdf*`/`clear_logical_sdf`
+        // changed `active_logical_sdf_z()` after the last `draw_paged_scene` call.
+        if self.paged_mode && self.active_logical_sdf_z() != self.paged_planned_sdf_z {
+            self.rebuild_paged_plan("present");
+        }
+
         // Text is shaped and uploaded *before* the pass opens: prepare() only
         // writes to the queue and to the glyph atlas, and the pass then just
         // encodes draws. That ordering lets sprites and glyphs share one pass.
@@ -2175,6 +2230,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
+            let mut drew_logical_sdf = false;
             if self.paged_mode {
                 for op in &self.paged_ops {
                     match *op {
@@ -2192,6 +2248,17 @@ impl Renderer {
                             pass.set_bind_group(1, self.atlas_bind_for_page(page as usize), &[]);
                             pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
                             pass.draw(0..4, start..end);
+                        }
+                        DrawOp::SdfLayer => {
+                            encode_sdf_pass(
+                                &mut pass,
+                                &self.sdf_logical_pipeline,
+                                &self.sprite_screen_bind,
+                                &self.logical_sdf_buffer,
+                                &self.logical_sdf_ranges,
+                                [LOGICAL_W, LOGICAL_H],
+                            );
+                            drew_logical_sdf = true;
                         }
                         DrawOp::TextLayer { layer_index } => {
                             if let Some(text) = self.text.as_ref() {
@@ -2217,17 +2284,19 @@ impl Renderer {
                 }
             }
 
-            // Logical-canvas SDF vector primitives (e.g. AP gauge) render before
+            // Logical-canvas SDF batches without a paged Z slot render before
             // whole-screen overlays so blackouts, flashes, and frozen transitions
             // cleanly cover HUD widgets instead of being pierced.
-            encode_sdf_pass(
-                &mut pass,
-                &self.sdf_logical_pipeline,
-                &self.sprite_screen_bind,
-                &self.logical_sdf_buffer,
-                &self.logical_sdf_ranges,
-                [LOGICAL_W, LOGICAL_H],
-            );
+            if !drew_logical_sdf && (!self.paged_mode || self.logical_sdf_z.is_none()) {
+                encode_sdf_pass(
+                    &mut pass,
+                    &self.sdf_logical_pipeline,
+                    &self.sprite_screen_bind,
+                    &self.logical_sdf_buffer,
+                    &self.logical_sdf_ranges,
+                    [LOGICAL_W, LOGICAL_H],
+                );
+            }
 
             // Whole-screen overlays always use Normal blending so a flash or
             // frozen transition never inherits a preceding Add/Sub/Mul batch.
@@ -3392,24 +3461,31 @@ fn build_sdf_pipeline(
     })
 }
 
-/// Merge sprites and texts in ascending Z order (stable; sprites before texts at equal Z),
-/// coalescing consecutive sprites sharing `(page, blend)` and consecutive texts into layers.
+/// Merge sprites, optional logical SDF, and texts in ascending Z order (stable;
+/// `SpriteBatch < SdfLayer < TextLayer` at equal Z), coalescing consecutive sprites
+/// sharing `(page, blend)` and consecutive texts into layers.
 fn plan_paged_scene(
     sprites: &[PagedSprite],
     texts: &[LayeredText],
+    sdf_z: Option<i32>,
 ) -> (Vec<SpriteInstance>, Vec<DrawOp>, Vec<Vec<TextItem>>) {
     #[derive(Clone, Copy)]
     enum Entry {
         Sprite(usize),
+        Sdf,
         Text(usize),
     }
 
-    let mut entries: Vec<(i32, u8, Entry)> = Vec::with_capacity(sprites.len() + texts.len());
+    let mut entries: Vec<(i32, u8, Entry)> =
+        Vec::with_capacity(sprites.len() + texts.len() + usize::from(sdf_z.is_some()));
     for (idx, sprite) in sprites.iter().enumerate() {
         entries.push((sprite.z, 0, Entry::Sprite(idx)));
     }
+    if let Some(z) = sdf_z {
+        entries.push((z, 1, Entry::Sdf));
+    }
     for (idx, text) in texts.iter().enumerate() {
-        entries.push((text.z, 1, Entry::Text(idx)));
+        entries.push((text.z, 2, Entry::Text(idx)));
     }
     entries.sort_by_key(|&(z, kind, _)| (z, kind));
 
@@ -3438,6 +3514,9 @@ fn plan_paged_scene(
                         end: pos + 1,
                     }),
                 }
+            }
+            Entry::Sdf => {
+                ops.push(DrawOp::SdfLayer);
             }
             Entry::Text(idx) => {
                 let item = texts[idx].item.clone();
@@ -4042,7 +4121,7 @@ mod tests {
             mk_text(16, "mid-b"),
         ];
 
-        let (packed, ops, layers) = plan_paged_scene(&sprites, &texts);
+        let (packed, ops, layers) = plan_paged_scene(&sprites, &texts, None);
         assert_eq!(packed.len(), 4);
         assert_eq!(packed[0].rect[0], 1.0);
         assert_eq!(packed[1].rect[0], 2.0);
@@ -4086,6 +4165,54 @@ mod tests {
         assert_eq!(layers[0][1].text, "mid-b");
         assert_eq!(layers[1].len(), 1);
         assert_eq!(layers[1][0].text, "same-z-as-sprite");
+    }
+
+    #[test]
+    fn plan_paged_scene_interleaves_sdf_layer_between_sprites_and_text_at_same_z() {
+        let mk_sprite = |z: i32, x: f32| PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z,
+            instance: SpriteInstance::new([x, 0.0, 10.0, 10.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        let mk_text = |z: i32, s: &str| LayeredText {
+            z,
+            item: TextItem::new(s, [0.0, 0.0, 100.0, 20.0], 16.0),
+        };
+
+        let sprites = [mk_sprite(300, 2.0), mk_sprite(230, 1.0)];
+        let texts = [mk_text(230, "hud-label")];
+
+        let (packed, ops, layers) = plan_paged_scene(&sprites, &texts, Some(230));
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].rect[0], 1.0);
+        assert_eq!(packed[1].rect[0], 2.0);
+        assert_eq!(
+            ops,
+            vec![
+                DrawOp::SpriteBatch {
+                    page: 0,
+                    blend: BlendMode::Normal,
+                    start: 0,
+                    end: 1,
+                },
+                DrawOp::SdfLayer,
+                DrawOp::TextLayer { layer_index: 0 },
+                DrawOp::SpriteBatch {
+                    page: 0,
+                    blend: BlendMode::Normal,
+                    start: 1,
+                    end: 2,
+                },
+            ]
+        );
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0][0].text, "hud-label");
+
+        let (empty_packed, sdf_only_ops, empty_layers) = plan_paged_scene(&[], &[], Some(230));
+        assert!(empty_packed.is_empty());
+        assert!(empty_layers.is_empty());
+        assert_eq!(sdf_only_ops, vec![DrawOp::SdfLayer]);
     }
 
     #[test]
@@ -4144,6 +4271,77 @@ mod tests {
             [0, 0, 0, 255],
             "opaque blackout overlay must cover logical SDF HUD widgets"
         );
+    }
+
+    #[test]
+    fn logical_sdf_at_z_renders_above_lower_sprites_and_under_higher_sprites() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        let white_2x2 = [255u8; 2 * 2 * 4];
+        renderer
+            .set_atlas_page(0, &white_2x2, 2, 2)
+            .expect("upload white atlas page");
+
+        let sprites = [
+            PagedSprite {
+                page: 0,
+                blend: BlendMode::Normal,
+                z: 100,
+                instance: SpriteInstance::new(
+                    [0.0, 0.0, LOGICAL_W as f32, LOGICAL_H as f32],
+                    [0.0, 0.0, 1.0, 1.0],
+                )
+                .with_tint_rgb(1.0, 0.0, 0.0),
+            },
+            PagedSprite {
+                page: 0,
+                blend: BlendMode::Normal,
+                z: 300,
+                instance: SpriteInstance::new([512.0, 238.0, 100.0, 100.0], [0.0, 0.0, 1.0, 1.0])
+                    .with_tint_rgb(0.0, 0.0, 1.0),
+            },
+        ];
+        let green_sdf = [SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            [412.0, 238.0, 200.0, 100.0],
+            0.0,
+            [0.0, 1.0, 0.0, 1.0],
+            0.0,
+            [0.0; 4],
+        )])];
+
+        // Call order A: `draw_paged_scene` followed by `set_logical_sdf_at_z`.
+        renderer.draw_paged_scene(&sprites, &[]);
+        renderer.set_logical_sdf_at_z(230, &green_sdf);
+        renderer.present();
+        let pixels = renderer.capture_rgba().expect("readback");
+        assert_eq!(
+            frame_pixel(&pixels, 462, 288),
+            [0, 255, 0, 255],
+            "left half of z=230 SDF rect must render above z=100 red sprite"
+        );
+        assert_eq!(
+            frame_pixel(&pixels, 562, 288),
+            [0, 0, 255, 255],
+            "right half of z=230 SDF rect must be covered by z=300 blue sprite"
+        );
+        assert_eq!(
+            frame_pixel(&pixels, 100, 100),
+            [255, 0, 0, 255],
+            "background outside SDF/blue rect must show z=100 red sprite"
+        );
+
+        // Call order B: `set_logical_sdf_at_z` before `draw_paged_scene` at a lower Z.
+        renderer.set_logical_sdf_at_z(50, &green_sdf);
+        renderer.draw_paged_scene(&sprites, &[]);
+        renderer.present();
+        let lower_z_pixels = renderer.capture_rgba().expect("readback lower z");
+        assert_eq!(
+            frame_pixel(&lower_z_pixels, 462, 288),
+            [255, 0, 0, 255],
+            "z=50 SDF rect must be covered by z=100 red sprite"
+        );
+        assert_eq!(renderer.validation_error_count(), 0);
     }
 
     #[test]

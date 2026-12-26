@@ -4147,7 +4147,7 @@ mod tests {
             resolve_asset_cache_bytes(None, None, false),
             wolf_game::assets::DESKTOP_ASSET_CACHE_BYTES
         );
-        assert_eq!(resolve_asset_cache_bytes(None, None, false), 64 * MIB);
+        assert_eq!(resolve_asset_cache_bytes(None, None, false), 32 * MIB);
         assert_eq!(
             resolve_asset_cache_bytes(None, None, true),
             wolf_game::assets::MOBILE_LOW_MEMORY_CACHE_BYTES
@@ -4176,9 +4176,9 @@ mod tests {
         // Invalid / empty env strings fall back to platform defaults.
         assert_eq!(
             resolve_asset_cache_bytes(None, Some("nope"), false),
-            64 * MIB
+            32 * MIB
         );
-        assert_eq!(resolve_asset_cache_bytes(None, Some(""), false), 64 * MIB);
+        assert_eq!(resolve_asset_cache_bytes(None, Some(""), false), 32 * MIB);
         assert_eq!(
             resolve_asset_cache_bytes(None, Some("nope"), true),
             96 * MIB
@@ -4211,11 +4211,11 @@ mod tests {
         let expected_desktop = resolve_asset_cache_bytes(None, env_mb.as_deref(), false);
         let expected_touch = resolve_asset_cache_bytes(None, env_mb.as_deref(), true);
         if env_mb.is_none() {
-            assert_eq!(expected_desktop, 64 * MIB);
+            assert_eq!(expected_desktop, 32 * MIB);
             assert_eq!(expected_touch, 96 * MIB);
         }
 
-        // Desktop profile applies 64 MiB on open and preserves it across reload.
+        // Desktop profile applies 32 MiB on open and preserves it across reload.
         let desktop_opts = LaunchOptions {
             data_root: Some(root.clone()),
             save_dir: Some(root.join("Save")),

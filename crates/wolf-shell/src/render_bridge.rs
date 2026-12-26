@@ -21,8 +21,12 @@ use wolf_render::{
 
 use crate::ui_render::build_logical_hud;
 
-/// Maximum resident atlas page budget aligned with `PagedAtlas::MAX_PAGES`.
-pub const ATLAS_MAX_PAGES: usize = 16;
+/// Maximum resident atlas page budget (lazily allocated; 24 gives transition headroom
+/// during multi-layer cutscene handoffs without increasing steady-state page count).
+pub const ATLAS_MAX_PAGES: usize = 24;
+
+/// Draw order for the top-bar AP gauge SDF, matching `HUD_ACTION_PICTURE = 230`.
+const HUD_ACTION_PICTURE_Z: i32 = 230;
 
 /// Maximum retained byte capacity of the reusable atlas upload scratch buffer (4 MiB).
 const SCRATCH_PIXELS_RETAIN_CAP: usize = 4 * 1024 * 1024;
@@ -626,7 +630,15 @@ impl RenderBridge {
             *self.warning_counts.entry(warning).or_insert(0) += 1;
         }
 
-        // 10. Submit paged scene, whole-screen overlays, and top-bar AP gauge.
+        // 10. Submit top-bar AP gauge interleaved at z = 230 (matching HUD_ACTION_PICTURE
+        //     and Godot `sprite < ap < text`), then submit paged scene and overlays.
+        let hud_batches = build_logical_hud(game.hud_action_points(), clean_view);
+        if hud_batches.is_empty() {
+            renderer.clear_logical_sdf();
+        } else {
+            renderer.set_logical_sdf_at_z(HUD_ACTION_PICTURE_Z, &hud_batches);
+        }
+
         renderer.draw_paged_scene(&self.scratch_sprites, &self.scratch_texts);
 
         self.scratch_overlays.clear();
@@ -634,17 +646,6 @@ impl RenderBridge {
             self.scratch_overlays.push(convert_screen_overlay(overlay));
         }
         renderer.set_overlays(&self.scratch_overlays);
-
-        let hud_batches = if !game.save_grid_open() && !game.in_submenu() {
-            build_logical_hud(game.hud_action_points(), clean_view)
-        } else {
-            Vec::new()
-        };
-        if hud_batches.is_empty() {
-            renderer.clear_logical_sdf();
-        } else {
-            renderer.set_logical_sdf(&hud_batches);
-        }
 
         FramePerfSample {
             atlas_sync_us,

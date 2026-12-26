@@ -59,11 +59,10 @@ pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
 /// decode it again on every frame. All other images are evicted first.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Decoded RGBA cache budget for desktop sessions (64 MiB).
+/// Decoded RGBA cache budget for desktop sessions (32 MiB).
 ///
-/// Desktop S3b night UI keeps ~57 MiB decoded; 64 MiB avoids LRU thrashing and
-/// matches Godot `GameView.gd::DESKTOP_ASSET_CACHE_BYTES`.
-pub const DESKTOP_ASSET_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Matches Godot `GameView.gd::DESKTOP_ASSET_CACHE_BYTES`.
+pub const DESKTOP_ASSET_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Decoded RGBA cache budget for mobile low-memory profiles (96 MiB).
 pub const MOBILE_LOW_MEMORY_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -92,6 +91,7 @@ pub struct ImageData {
 
 type AlphaBoundsKey = ([u32; 4], u8);
 type AlphaBoundsCache = HashMap<String, HashMap<AlphaBoundsKey, (Option<[u32; 4]>, u64)>>;
+type TransientAncestors = HashMap<String, (Arc<ImageData>, AssetSource, u8)>;
 
 /// Where an asset body came from before decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -891,8 +891,13 @@ impl Assets {
         {
             return cached;
         }
-        let bounds = self
-            .load(name)
+        let was_cached = self.cache.get(name).is_some();
+        let loaded = if was_cached {
+            self.load(name)
+        } else {
+            self.load_for_atlas(name)
+        };
+        let bounds = loaded
             .ok()
             .and_then(|image| image.alpha_bounds_in(region, key.1));
         if self.alpha_bounds_entries >= MAX_METADATA_CACHE_ENTRIES {
@@ -1072,25 +1077,39 @@ impl Assets {
     /// `Io`/`Decode` for unreadable or corrupt files, `BadSize` for zero or absurd
     /// dimensions.
     pub fn load(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
-        self.load_inner(name, 1, &mut Vec::new())
+        self.load_inner(name, 1, &mut Vec::new(), None, true)
     }
 
     /// Decodes an image for [`crate::paged_atlas::PagedAtlas`].
     ///
-    /// A cache hit is returned untouched. On a miss, `WOLFDLT1` bases stay cached
-    /// through `load_inner`, while the requested image itself is dropped again
-    /// unless another cached delta names it as its base.
+    /// Cache hits are evicted unless referenced as an active delta base. Cache
+    /// misses decode any uncached `WOLFDLT1` ancestors transiently so neither the
+    /// packed leaf nor cross-scene ancestors remain in [`Self::cache`].
     ///
     /// # Errors
     ///
     /// Same as [`Self::load`].
     pub fn load_for_atlas(&mut self, name: &str) -> Result<Arc<ImageData>, AssetError> {
         if let Some(hit) = self.cache.get_and_touch_with_bases(name) {
+            self.restore_cached_metadata(name);
+            let _ = self.evict_non_base(name);
             return Ok(hit);
         }
-        let image = self.load_inner(name, 1, &mut Vec::new())?;
-        let _ = self.evict_non_base(name);
-        Ok(image)
+        let mut transient = HashMap::new();
+        self.load_inner(name, 1, &mut Vec::new(), Some(&mut transient), false)
+    }
+
+    /// Decodes a multi-cell sprite sheet for [`crate::paged_atlas::PagedAtlas`].
+    ///
+    /// Keeps the materialized sheet itself in [`Self::cache`] for neighboring cell
+    /// crops while decoding any uncached `WOLFDLT1` ancestors transiently so they
+    /// never bloat or pin the persistent cache.
+    pub(crate) fn load_for_atlas_region(
+        &mut self,
+        name: &str,
+    ) -> Result<Arc<ImageData>, AssetError> {
+        let mut transient = HashMap::new();
+        self.load_inner(name, 1, &mut Vec::new(), Some(&mut transient), true)
     }
 
     /// Drops a cached whole image unless a cached `WOLFDLT1` delta still uses it
@@ -1106,11 +1125,15 @@ impl Assets {
     ///
     /// `depth` counts delta nodes in the active chain, so a caller-visible delta
     /// starts at depth 1. `chain` holds the canonical names of those delta nodes.
+    /// When `transient_ancestors` is `Some`, recursive delta bases not already in
+    /// `self.cache` live only in that per-call map instead of entering `self.cache`.
     fn load_inner(
         &mut self,
         name: &str,
         depth: u8,
         chain: &mut Vec<String>,
+        mut transient_ancestors: Option<&mut TransientAncestors>,
+        cache_result: bool,
     ) -> Result<Arc<ImageData>, AssetError> {
         // Invalid names are never inserted into the cache, so a top-level raw-name
         // hit bypasses normalization without weakening path validation.
@@ -1143,6 +1166,14 @@ impl Assets {
                 self.restore_metadata_for_key(&normalized_key, source, delta_depth);
                 return Ok(hit);
             }
+            if let Some((hit, source, delta_depth)) = transient_ancestors
+                .as_deref()
+                .and_then(|map| map.get(&normalized_key))
+                .map(|(img, src, d)| (Arc::clone(img), *src, *d))
+            {
+                self.restore_metadata_for_key(&normalized_key, source, delta_depth);
+                return Ok(hit);
+            }
         }
         let (bytes, alias, source) = self.read_bytes(name)?;
         self.record_asset_source(normalized_key.clone(), source);
@@ -1160,7 +1191,7 @@ impl Assets {
                     format!("delta depth {depth} exceeds MAX_DELTA_DEPTH ({MAX_DELTA_DEPTH})"),
                 ));
             }
-            let mut identity_keys = vec![normalized_key];
+            let mut identity_keys = vec![normalized_key.clone()];
             if let Some(alias_key) = alias.as_deref().and_then(delta_base_key) {
                 if !identity_keys.contains(&alias_key) {
                     identity_keys.push(alias_key);
@@ -1176,15 +1207,36 @@ impl Assets {
             }
             let chain_len = chain.len();
             chain.extend(identity_keys.iter().cloned());
-            let composed = self.compose_delta(name, depth, &delta, source, chain);
+            let composed = self.compose_delta(
+                name,
+                depth,
+                &delta,
+                source,
+                chain,
+                transient_ancestors.as_deref_mut(),
+            );
             chain.truncate(chain_len);
             let (composed, delta_depth) = composed?;
             for key in identity_keys {
                 self.record_delta_depth(key, delta_depth);
             }
-            let delta_base = (!delta.base_path.is_empty())
-                .then(|| delta_base_key(delta.base_path))
-                .flatten();
+            if !cache_result {
+                let shared = Arc::new(composed);
+                self.record_texture_size(name, shared.size());
+                if !chain.is_empty() {
+                    if let Some(map) = transient_ancestors {
+                        map.insert(normalized_key, (Arc::clone(&shared), source, delta_depth));
+                    }
+                }
+                return Ok(shared);
+            }
+            let delta_base = if transient_ancestors.is_some() {
+                None
+            } else {
+                (!delta.base_path.is_empty())
+                    .then(|| delta_base_key(delta.base_path))
+                    .flatten()
+            };
             return Ok(self.cache_decoded(name, composed, delta_base, source, delta_depth));
         }
 
@@ -1200,6 +1252,16 @@ impl Assets {
                 height,
             },
         })?;
+        if !cache_result {
+            let shared = Arc::new(data);
+            self.record_texture_size(name, shared.size());
+            if !chain.is_empty() {
+                if let Some(map) = transient_ancestors {
+                    map.insert(normalized_key, (Arc::clone(&shared), source, 0));
+                }
+            }
+            return Ok(shared);
+        }
         Ok(self.cache_decoded(name, data, None, source, 0))
     }
 
@@ -1211,6 +1273,7 @@ impl Assets {
         delta: &DeltaHeader<'_>,
         delta_source: AssetSource,
         chain: &mut Vec<String>,
+        transient_ancestors: Option<&mut TransientAncestors>,
     ) -> Result<(ImageData, u8), AssetError> {
         let patch = decode_image_bounded(delta.payload, MAX_DIMENSION, Some((delta.w, delta.h)))
             .map_err(|err| match err {
@@ -1245,12 +1308,15 @@ impl Assets {
 
         let (mut rgba, delta_depth) = match delta.mode {
             DELTA_MODE_RECT_PATCH | DELTA_MODE_MASKED_PATCH => {
+                let cache_base = transient_ancestors.is_none();
                 let base = self.load_inner(
                     delta.base_path,
                     depth
                         .checked_add(1)
                         .ok_or_else(|| delta_error(name, "delta depth overflow"))?,
                     chain,
+                    transient_ancestors,
+                    cache_base,
                 )?;
                 let base_key = delta_base_key(delta.base_path)
                     .ok_or_else(|| delta_error(name, "delta base path is invalid"))?;
@@ -1498,8 +1564,9 @@ impl Assets {
 
     /// tex_size callback for [`crate::picture::Screen::quads`](crate::picture::Screen).
     ///
-    /// Decodes on demand; a missing asset returns None, which makes the picture layer
-    /// skip that slot instead of drawing a garbage-sized quad.
+    /// Probes container or `WOLFDLT1` headers without decoding pixels into
+    /// [`Self::cache`], falling back to [`Self::load_for_atlas`] only for exotic
+    /// formats whose headers cannot be probed directly.
     pub fn texture_size(&mut self, name: &str) -> Option<(u32, u32)> {
         if name.is_empty() {
             return None;
@@ -1512,18 +1579,45 @@ impl Assets {
         if let Some(&size) = self.texture_sizes.get(name) {
             return Some(size);
         }
+        if let Some(image) = self.cache.get(name) {
+            let size = image.size();
+            self.record_texture_size(name, size);
+            return Some(size);
+        }
         if self.missing.contains(name) {
             return None;
         }
-        match self.load(name) {
+        let Ok((bytes, alias, _source)) = self.read_bytes(name) else {
+            self.record_missing(name);
+            return None;
+        };
+        if let Some(alias) = &alias {
+            self.record_fallback(format!("asset fallback: {name} -> {alias}"));
+        }
+        if bytes.starts_with(DELTA_MAGIC) {
+            return match parse_delta(name, &bytes) {
+                Ok(Some(delta)) => {
+                    let size = (delta.canvas_w, delta.canvas_h);
+                    self.record_texture_size(name, size);
+                    Some(size)
+                }
+                _ => {
+                    self.record_missing(name);
+                    None
+                }
+            };
+        }
+        if let Some(size) = probe_image_dimensions(&bytes) {
+            self.record_texture_size(name, size);
+            return Some(size);
+        }
+        match self.load_for_atlas(name) {
             Ok(image) => {
                 let size = image.size();
                 self.record_texture_size(name, size);
                 Some(size)
             }
-            Err(err) => {
-                // Remember the miss so subsequent frames do not repeat the filesystem probe.
-                let _ = err;
+            Err(_) => {
                 self.record_missing(name);
                 None
             }
@@ -1750,6 +1844,28 @@ enum BoundedDecodeError {
         expected_width: u32,
         expected_height: u32,
     },
+}
+
+/// Reads image dimensions from container headers without allocating or decoding pixels.
+fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions().ok()?;
+    let pixel_count = u64::from(width).checked_mul(u64::from(height))?;
+    if width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || pixel_count > MAX_DECODE_PIXELS
+    {
+        return None;
+    }
+    Some((width, height))
 }
 
 /// Validates container header dimensions against `max_dim`, pixel cap, and optional
@@ -2684,6 +2800,7 @@ mod tests {
         .expect("write cg");
 
         let mut assets = Assets::new(&root);
+        assets.load("Picture/cg.png").expect("load cg");
         assert_eq!(assets.texture_size("Picture/cg.png"), Some((8, 6)));
         assert!(assets.evict_non_base("Picture/cg.png"));
         assert_eq!(assets.cache_bytes(), 0);
@@ -3305,5 +3422,204 @@ mod tests {
             !assets.delta_depths.contains_key("picture/active_base.png"),
             "inactive base must be evictable once delta_base_refs drops to 0"
         );
+    }
+
+    #[test]
+    fn texture_size_reads_header_without_populating_pixel_cache() {
+        const WEBP_2X2: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x16, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4C, 0x0A, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x00, 0x88, 0xFE, 0x47,
+            0xFF, 0x03,
+        ];
+        let root = scratch_dir("texture-size-header");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/loose.png"),
+            &[12u8, 34, 56, 255].repeat(8 * 6),
+            8,
+            6,
+            image::ColorType::Rgba8,
+        )
+        .expect("write png");
+        std::fs::write(root.join("Picture/packed.webp"), WEBP_2X2).expect("write webp");
+        let base_ref = b"Picture/loose.png";
+        let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + WEBP_2X2.len());
+        delta.extend_from_slice(DELTA_MAGIC);
+        delta.push(DELTA_MODE_RECT_PATCH);
+        delta.push(0);
+        for val in [16u16, 12u16, 0u16, 0u16, 2u16, 2u16, base_ref.len() as u16] {
+            delta.extend_from_slice(&val.to_le_bytes());
+        }
+        delta.extend_from_slice(base_ref);
+        delta.extend_from_slice(WEBP_2X2);
+        std::fs::write(root.join("Picture/delta.png"), &delta).expect("write delta");
+
+        let mut assets = Assets::new(&root);
+        assert_eq!(assets.texture_size("Picture/loose.png"), Some((8, 6)));
+        assert_eq!(assets.texture_size("Picture/packed.webp"), Some((2, 2)));
+        assert_eq!(assets.texture_size("Picture/delta.png"), Some((16, 12)));
+        assert_eq!(assets.cache_bytes(), 0);
+        assert!(assets.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_for_atlas_evicts_non_base_even_on_cache_hit() {
+        let root = scratch_dir("load-for-atlas-hit");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        image::save_buffer(
+            root.join("Picture/cg.png"),
+            &[10u8, 20, 30, 255].repeat(4 * 4),
+            4,
+            4,
+            image::ColorType::Rgba8,
+        )
+        .expect("write cg");
+
+        let mut assets = Assets::new(&root);
+        assets.load("Picture/cg.png").expect("warm cache");
+        assert_eq!(assets.cache_bytes(), 4 * 4 * 4);
+
+        let hit = assets
+            .load_for_atlas("Picture/cg.png")
+            .expect("load_for_atlas cache hit");
+        assert_eq!(hit.size(), (4, 4));
+        assert!(assets.cached("Picture/cg.png").is_none());
+        assert_eq!(assets.cache_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn alpha_bounds_in_does_not_retain_uncached_image_in_cache() {
+        let root = scratch_dir("alpha-bounds-no-leak");
+        std::fs::create_dir_all(root.join("Picture")).expect("picture dir");
+        let (w, h) = (16u32, 16u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 5..9 {
+            for x in 6..10 {
+                let off = (y * w + x) as usize * 4;
+                rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        image::save_buffer(
+            root.join("Picture/btn.png"),
+            &rgba,
+            w,
+            h,
+            image::ColorType::Rgba8,
+        )
+        .expect("write btn");
+
+        let mut assets = Assets::new(&root);
+        assert_eq!(
+            assets.alpha_bounds_in("Picture/btn.png", [0, 0, 16, 16], 1),
+            Some([6, 5, 4, 4])
+        );
+        assert_eq!(assets.cache_bytes(), 0);
+        assert!(assets.cached("Picture/btn.png").is_none());
+
+        // An already-cached sprite sheet must remain cached when alpha_bounds_in scans a new cell.
+        assets.load("Picture/btn.png").expect("cache sheet");
+        let cached_bytes = assets.cache_bytes();
+        assert_eq!(
+            assets.alpha_bounds_in("Picture/btn.png", [4, 4, 8, 8], 1),
+            Some([6, 5, 4, 4])
+        );
+        assert_eq!(assets.cache_bytes(), cached_bytes);
+        assert!(assets.cached("Picture/btn.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_transient_ancestors_do_not_bloat_cache_after_leaf_materializes() {
+        const PNG_1X1: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let root = scratch_dir("delta-transient-ancestors");
+        std::fs::create_dir_all(root.join("cg")).expect("cg dir");
+        image::save_buffer(
+            root.join("cg/scene05_root.png"),
+            &[10u8, 20, 30, 255].repeat(16 * 16),
+            16,
+            16,
+            image::ColorType::Rgba8,
+        )
+        .expect("write root");
+        let make_delta = |base_ref: &[u8], x: u16, y: u16| {
+            let mut delta = Vec::with_capacity(DELTA_HEADER_LEN + base_ref.len() + PNG_1X1.len());
+            delta.extend_from_slice(DELTA_MAGIC);
+            delta.push(DELTA_MODE_RECT_PATCH);
+            delta.push(0);
+            for val in [16u16, 16u16, x, y, 1u16, 1u16, base_ref.len() as u16] {
+                delta.extend_from_slice(&val.to_le_bytes());
+            }
+            delta.extend_from_slice(base_ref);
+            delta.extend_from_slice(&PNG_1X1);
+            delta
+        };
+        std::fs::write(
+            root.join("cg/scene02_mid1.png"),
+            make_delta(b"cg/scene05_root.png", 1, 0),
+        )
+        .expect("write mid1");
+        std::fs::write(
+            root.join("cg/scene02_mid2.png"),
+            make_delta(b"cg/scene02_mid1.png", 2, 0),
+        )
+        .expect("write mid2");
+        std::fs::write(
+            root.join("cg/scene01_full.png"),
+            make_delta(b"cg/scene02_mid2.png", 3, 0),
+        )
+        .expect("write full");
+        std::fs::write(
+            root.join("cg/scene01_sheet.png"),
+            make_delta(b"cg/scene02_mid2.png", 4, 0),
+        )
+        .expect("write sheet");
+        std::fs::write(
+            root.join("cg/scene01_depth4.png"),
+            make_delta(b"cg/scene01_sheet.png", 5, 0),
+        )
+        .expect("write depth4");
+
+        let mut assets = Assets::new(&root);
+        let full = assets
+            .load_for_atlas("cg/scene01_full.png")
+            .expect("depth-3 full atlas load");
+        assert_eq!(full.size(), (16, 16));
+        assert_eq!(full.pixel(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(assets.cache_bytes(), 0);
+        assert!(assets.is_empty());
+
+        let sheet = assets
+            .load_for_atlas_region("cg/scene01_sheet.png")
+            .expect("depth-3 sprite sheet load");
+        assert_eq!(sheet.size(), (16, 16));
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets.cache_bytes(), 16 * 16 * 4);
+        assert!(assets.cached("cg/scene01_sheet.png").is_some());
+        assert!(assets.cached("cg/scene02_mid2.png").is_none());
+        assert!(assets.cached("cg/scene02_mid1.png").is_none());
+        assert!(assets.cached("cg/scene05_root.png").is_none());
+
+        // Depth-4 deltas are still rejected even when ancestors were decoded transiently.
+        assert!(matches!(
+            assets.load_for_atlas("cg/scene01_depth4.png"),
+            Err(AssetError::Delta { .. })
+        ));
+        assert!(matches!(
+            assets.load_for_atlas_region("cg/scene01_depth4.png"),
+            Err(AssetError::Delta { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
