@@ -76,6 +76,17 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BYTES_NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn normalize_bytes_origin(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    BYTES_NORMALIZE_CALLS.with(|c| c.set(c.get() + 1));
+    normalize_nonstandard_pcm_wav_slice(data)
+}
+
 #[derive(Clone)]
 enum StreamOrigin {
     File(PathBuf),
@@ -86,6 +97,22 @@ enum StreamOrigin {
 }
 
 impl StreamOrigin {
+    /// Normalize non-standard PCM WAV headers once on construction so looping `reopen()`
+    /// calls share the prepared `Arc<Vec<u8>>` without reallocating on every loop.
+    fn from_bytes(data: Arc<Vec<u8>>, ext: Option<&str>) -> Self {
+        if let Some(normalized) = normalize_bytes_origin(&data) {
+            StreamOrigin::Bytes {
+                data: Arc::new(normalized),
+                ext: Some("wav".to_owned()),
+            }
+        } else {
+            StreamOrigin::Bytes {
+                data,
+                ext: ext.map(str::to_owned),
+            }
+        }
+    }
+
     fn open_source(&self) -> Result<(Box<dyn MediaSource>, Hint), AudioError> {
         let mut hint = Hint::new();
         match self {
@@ -103,15 +130,10 @@ impl StreamOrigin {
                 Ok((source, hint))
             }
             StreamOrigin::Bytes { data, ext } => {
-                if let Some(normalized) = normalize_nonstandard_pcm_wav_slice(data) {
-                    hint.with_extension("wav");
-                    Ok((Box::new(Cursor::new(normalized)), hint))
-                } else {
-                    if let Some(ext) = ext.as_deref().filter(|s| !s.is_empty()) {
-                        hint.with_extension(ext);
-                    }
-                    Ok((Box::new(Cursor::new(SharedBytes(Arc::clone(data)))), hint))
+                if let Some(ext) = ext.as_deref().filter(|s| !s.is_empty()) {
+                    hint.with_extension(ext);
                 }
+                Ok((Box::new(Cursor::new(SharedBytes(Arc::clone(data)))), hint))
             }
         }
     }
@@ -610,10 +632,7 @@ impl StreamingAudio {
         generation: u64,
     ) -> Result<Self, AudioError> {
         Self::open_origin(
-            StreamOrigin::Bytes {
-                data,
-                ext: ext.map(str::to_owned),
-            },
+            StreamOrigin::from_bytes(data, ext),
             looping,
             loop_override,
             generation,
@@ -1286,6 +1305,118 @@ mod tests {
 
         for exited in &exited_handles {
             wait_for_decoder_exit(exited, "drained stream decoder thread must exit within 2 s");
+        }
+    }
+
+    #[test]
+    fn bytes_origin_normalizes_nonstandard_wav_once_and_reuses_arc_on_reopen() {
+        let frames = 1_024usize;
+        let channels = 2u16;
+        let rate = 44_100u32;
+        let samples: Vec<i16> = (0..frames * usize::from(channels))
+            .map(|i| (((i * 2503 + 131) % 65_536) as i32 - 32_768) as i16)
+            .collect();
+        let wav26 = wav_bytes_with_fmt_size(&samples, rate, channels, 26);
+        let expected_norm = normalize_nonstandard_pcm_wav_slice(&wav26)
+            .expect("26B fmt wav requires normalization");
+
+        // Non-standard PCM WAV: normalized once at StreamOrigin construction; repeated
+        // open_source() and DecoderState::reopen() calls share the prepared Arc without copying.
+        BYTES_NORMALIZE_CALLS.with(|c| c.set(0));
+        let raw_arc = Arc::new(wav26.clone());
+        let origin = StreamOrigin::from_bytes(Arc::clone(&raw_arc), Some("bin"));
+        assert_eq!(BYTES_NORMALIZE_CALLS.with(|c| c.get()), 1);
+
+        let prepared_arc = match &origin {
+            StreamOrigin::Bytes { data, ext } => {
+                assert_eq!(ext.as_deref(), Some("wav"));
+                assert!(!crate::decode::is_nonstandard_pcm_wav(data));
+                assert_eq!(data.as_slice(), expected_norm.as_slice());
+                assert!(!Arc::ptr_eq(data, &raw_arc));
+                Arc::clone(data)
+            }
+            StreamOrigin::File(_) => unreachable!(),
+        };
+        assert_eq!(Arc::strong_count(&prepared_arc), 2);
+
+        let mut opened = Vec::new();
+        for i in 0..4 {
+            let (source, _hint) = origin.open_source().expect("open_source succeeds");
+            opened.push(source);
+            assert_eq!(
+                Arc::strong_count(&prepared_arc),
+                2 + i + 1,
+                "open_source() must clone the prepared Arc without copying"
+            );
+        }
+        assert_eq!(
+            BYTES_NORMALIZE_CALLS.with(|c| c.get()),
+            1,
+            "open_source() must never re-run WAV normalization"
+        );
+        drop(opened);
+        assert_eq!(Arc::strong_count(&prepared_arc), 2);
+
+        // Simulate looping DecoderState::reopen() multiple times on the same StreamOrigin.
+        let probed = probe_stream(&origin).expect("initial probe_stream");
+        let mut state = DecoderState::new(origin, probed, true, None);
+        assert_eq!(Arc::strong_count(&prepared_arc), 3);
+        for _ in 0..3 {
+            state.reopen(0).expect("reopen succeeds");
+            assert_eq!(Arc::strong_count(&prepared_arc), 3);
+        }
+        assert_eq!(BYTES_NORMALIZE_CALLS.with(|c| c.get()), 1);
+        drop(state);
+        assert_eq!(Arc::strong_count(&prepared_arc), 1);
+
+        // open_bytes_with_loop() also normalizes exactly once on the calling thread and loops cleanly.
+        BYTES_NORMALIZE_CALLS.with(|c| c.set(0));
+        let loop_region = Some(StreamLoop {
+            start: 128,
+            end: Some(512),
+        });
+        let stream = StreamingAudio::open_bytes_with_loop(
+            Arc::clone(&raw_arc),
+            Some("bin"),
+            true,
+            loop_region,
+            401,
+        )
+        .expect("open_bytes_with_loop on 26B fmt wav");
+        assert_eq!(BYTES_NORMALIZE_CALLS.with(|c| c.get()), 1);
+        let exited = stream.decoder_thread_exited_handle();
+        let mut mixer = Mixer::new(rate, channels);
+        mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
+        // Render > 3 loop iterations (512 + 3 * 384 = 1,664 frames).
+        let rendered = mixer.render(1_800);
+        assert_eq!(rendered.len(), 1_800 * usize::from(channels));
+        assert!(rendered.iter().any(|&s| s.abs() > 0.01));
+        drop(mixer);
+        wait_for_decoder_exit(&exited, "looping 26B fmt wav decoder must exit after drop");
+
+        // Standard 16B PCM WAV and non-WAV bytes must keep the caller's Arc untouched (zero copy).
+        let wav16 = Arc::new(wav_bytes_with_fmt_size(&samples, rate, channels, 16));
+        match StreamOrigin::from_bytes(Arc::clone(&wav16), Some("wav")) {
+            StreamOrigin::Bytes { data, ext } => {
+                assert!(
+                    Arc::ptr_eq(&data, &wav16),
+                    "standard WAV must retain original Arc without copying"
+                );
+                assert_eq!(ext.as_deref(), Some("wav"));
+            }
+            StreamOrigin::File(_) => unreachable!(),
+        }
+
+        let ogg_like = Arc::new(b"OggS\x00\x02dummy".to_vec());
+        match StreamOrigin::from_bytes(Arc::clone(&ogg_like), Some("ogg")) {
+            StreamOrigin::Bytes { data, ext } => {
+                assert!(
+                    Arc::ptr_eq(&data, &ogg_like),
+                    "non-WAV bytes must retain original Arc without copying"
+                );
+                assert_eq!(ext.as_deref(), Some("ogg"));
+            }
+            StreamOrigin::File(_) => unreachable!(),
         }
     }
 

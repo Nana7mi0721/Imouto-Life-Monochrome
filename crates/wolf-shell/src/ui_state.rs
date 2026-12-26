@@ -586,9 +586,11 @@ impl BacklogState {
         self.scroll_offset = self.max_scroll();
     }
 
-    /// Closes the backlog overlay.
+    /// Closes the backlog overlay and releases cloned transcript entries.
     pub fn close(&mut self) {
         self.open = false;
+        self.entries.clear();
+        self.entries.shrink_to_fit();
     }
 
     /// Largest valid `scroll_offset`.
@@ -1432,6 +1434,23 @@ mod tests {
 
         bl.close();
         assert!(!bl.open);
+    }
+
+    #[test]
+    fn backlog_close_clears_entries_and_releases_capacity() {
+        let history: Vec<String> = (0..BacklogState::MAX_ENTRIES)
+            .map(|i| format!("dialogue line {i}"))
+            .collect();
+        let mut bl = BacklogState::new();
+        bl.open_with(&history);
+        assert!(bl.open);
+        assert_eq!(bl.entries.len(), BacklogState::MAX_ENTRIES);
+        assert!(bl.entries.capacity() >= BacklogState::MAX_ENTRIES);
+
+        bl.close();
+        assert!(!bl.open);
+        assert!(bl.entries.is_empty());
+        assert_eq!(bl.entries.capacity(), 0);
     }
 
     #[test]

@@ -1526,6 +1526,126 @@ mod tests {
         });
         cache.insert("huge".into(), huge);
         assert_eq!(cache.stats(), before);
+
+        // Byte-budget eviction deducts exact evicted bytes and clear() resets to (0, 0).
+        cache.clear();
+        assert_eq!(cache.stats(), (0, 0));
+
+        let mib = 1024 * 1024;
+        let samples_per_mib = mib / std::mem::size_of::<f32>();
+        let ten_a = Arc::new(constant(0.1, 10 * samples_per_mib, 48_000, 1));
+        let ten_b = Arc::new(constant(0.2, 10 * samples_per_mib, 48_000, 1));
+        let eight_c = Arc::new(constant(0.3, 8 * samples_per_mib, 48_000, 1));
+        let sixteen_d = Arc::new(constant(0.4, 16 * samples_per_mib, 48_000, 1));
+
+        cache.insert("a".into(), ten_a);
+        cache.insert("b".into(), ten_b);
+        assert_eq!(cache.stats(), (2, 20 * mib));
+
+        // Touch `a` so `b` is evicted when `c` pushes total over 24 MiB.
+        assert!(cache.get("a").is_some());
+        assert_eq!(cache.stats(), (2, 20 * mib));
+        cache.insert("c".into(), eight_c);
+        assert_eq!(cache.stats(), (2, 18 * mib));
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("a").is_some());
+
+        // Touch `c` so `a` (10 MiB) is LRU; inserting `d` (16 MiB) evicts `a` and lands
+        // cleanly on `SE_CACHE_MAX_BYTES` (8 + 16 = 24 MiB).
+        assert!(cache.get("c").is_some());
+        cache.insert("d".into(), sixteen_d);
+        assert_eq!(cache.stats(), (2, SE_CACHE_MAX_BYTES));
+        assert!(cache.get("a").is_none());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("d").is_some());
+
+        cache.clear();
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn engine_se_cache_stats_tracks_insert_hit_eviction_and_clear() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rate = 48_000u32;
+        let wav_a = constant_wav_bytes(0.2, 100, rate); // 100 f32 = 400 bytes
+        let wav_b = constant_wav_bytes(0.3, 250, rate); // 250 f32 = 1_000 bytes
+        let wav_small = constant_wav_bytes(0.4, 10, rate); // 10 f32 = 40 bytes
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let loader: AudioLoader = Arc::new(move |key: &str| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            match key {
+                "SE/a.wav" => Ok(wav_a.clone()),
+                "SE/b.wav" => Ok(wav_b.clone()),
+                k if k.starts_with("SE/k") && k.ends_with(".wav") => Ok(wav_small.clone()),
+                _ => Err(AudioError::Io(format!("missing {key}"))),
+            }
+        });
+
+        let mut engine = Engine::null_with_loader(rate, 1, Arc::clone(&loader));
+        assert_eq!(engine.se_cache_stats(), (0, 0));
+
+        // First load populates cache with exact PCM byte size.
+        engine.play_se("SE/a.wav").expect("load SE/a.wav");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.se_cache_stats(), (1, 100 * 4));
+
+        // Cache hit (including backslash-normalized spelling) does not reload or double-count.
+        engine.play_se("SE/a.wav").expect("hit SE/a.wav");
+        engine.play_se("SE\\a.wav").expect("hit SE\\a.wav");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.se_cache_stats(), (1, 100 * 4));
+
+        // Second distinct SE adds its exact PCM bytes.
+        assert_eq!(engine.prewarm_se(&["SE/b.wav"]), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.se_cache_stats(), (2, (100 + 250) * 4));
+
+        // Touch SE/a.wav so SE/b.wav becomes LRU, then fill up to SE_CACHE_MAX_ENTRIES.
+        engine.play_se("SE/a.wav").expect("touch SE/a.wav");
+        let fill_count = SE_CACHE_MAX_ENTRIES - 2;
+        for i in 0..fill_count {
+            engine
+                .play_se(&format!("SE/k{i}.wav"))
+                .expect("load filler SE");
+        }
+        assert_eq!(
+            engine.se_cache_stats(),
+            (SE_CACHE_MAX_ENTRIES, (100 + 250 + fill_count * 10) * 4)
+        );
+
+        // One more distinct SE evicts LRU SE/b.wav and deducts its exact 1_000 bytes.
+        engine
+            .play_se(&format!("SE/k{fill_count}.wav"))
+            .expect("evict SE/b.wav");
+        assert_eq!(
+            engine.se_cache_stats(),
+            (SE_CACHE_MAX_ENTRIES, (100 + (fill_count + 1) * 10) * 4)
+        );
+
+        // SE/a.wav is still cached (no loader call); SE/b.wav was evicted (triggers reload).
+        let calls_before_probe = calls.load(Ordering::SeqCst);
+        engine.play_se("SE/a.wav").expect("SE/a.wav still cached");
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_probe);
+
+        engine.play_se("SE/b.wav").expect("reload evicted SE/b.wav");
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_probe + 1);
+        assert_eq!(
+            engine.se_cache_stats(),
+            (SE_CACHE_MAX_ENTRIES, (100 + 250 + fill_count * 10) * 4)
+        );
+
+        // Clearing loader or changing asset root clears the SE cache back to (0, 0).
+        engine.clear_loader();
+        assert_eq!(engine.se_cache_stats(), (0, 0));
+
+        engine.set_loader(loader);
+        engine.play_se("SE/a.wav").expect("reload after set_loader");
+        assert_eq!(engine.se_cache_stats(), (1, 100 * 4));
+        engine.set_asset_root(".");
+        assert_eq!(engine.se_cache_stats(), (0, 0));
     }
 
     #[test]

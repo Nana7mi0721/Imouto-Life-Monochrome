@@ -991,12 +991,20 @@ impl SaveSummaryCache {
         self.generation.set(self.generation.get().wrapping_add(1));
     }
 
+    /// Releases cached full [`wolf_save::SaveFile`] blocks while keeping lightweight
+    /// slot summaries and the latest-slot answer intact.
+    pub(crate) fn clear_parsed_saves(&self) {
+        let mut parsed = self.parsed_saves.borrow_mut();
+        parsed.clear();
+        parsed.shrink_to_fit();
+    }
+
     /// Drops cached save metadata after a write, delete, import or memory trim.
     fn invalidate(&self) {
         self.invalidate_summaries();
         self.entries.borrow_mut().clear();
         self.entries_order.borrow_mut().clear();
-        self.parsed_saves.borrow_mut().clear();
+        self.clear_parsed_saves();
         self.latest_slot.replace(None);
     }
 
@@ -6141,6 +6149,9 @@ impl Game {
         // the title" instead of a soft lock. A successful load clears
         // `boot_map_active`, so this only fires on the cancel path.
         let load_grid_now = self.save_grid_active();
+        if (self.load_grid_open || save_grid_now) && !load_grid_now {
+            self.save_summary_cache.clear_parsed_saves();
+        }
         if self.load_grid_open && !load_grid_now && self.boot_map_active && !loaded_save {
             self.load_cancel_pending = true;
         }
@@ -12228,6 +12239,116 @@ mod tests {
         cache.invalidate();
         assert!(cache.entries.borrow().is_empty());
         assert!(cache.entries_order.borrow().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_summary_cache_clear_parsed_saves_preserves_lightweight_summaries() {
+        let (root, _) = synthetic_game("save-summary-clear-parsed", Vec::new());
+        let path = root.join("Save").join("SaveData01.sav");
+        std::fs::create_dir_all(path.parent().expect("save parent")).expect("save dir");
+        std::fs::write(&path, b"seed").expect("seed slot");
+
+        let cache = SaveSummaryCache::default();
+        let loaded_summary = cache.get_or_load(1, &path, || {
+            Some(SaveSummary {
+                day: 3,
+                weekday: 2,
+                hour: 18,
+                minute: 30,
+                title: "test".to_owned(),
+                playtime_frames: 3600,
+            })
+        });
+        assert_eq!(
+            loaded_summary.as_ref().map(|s| s.playtime_frames),
+            Some(3600)
+        );
+        assert_eq!(cache.latest_slot(|| Some(1)), Some(1));
+        assert!(cache
+            .parsed_save(&path, || Some(crate::savegame::synthetic_save_for_tests()))
+            .is_some());
+        assert_eq!(cache.parsed_saves.borrow().len(), 1);
+        assert!(cache.parsed_saves.borrow().capacity() > 0);
+
+        cache.clear_parsed_saves();
+        assert!(cache.parsed_saves.borrow().is_empty());
+        assert_eq!(cache.parsed_saves.borrow().capacity(), 0);
+        assert_eq!(cache.entries.borrow().len(), 1);
+        assert_eq!(cache.entries_order.borrow().len(), 1);
+        assert_eq!(
+            cache
+                .get_or_load(1, &path, || panic!("lightweight summary must stay cached"))
+                .map(|s| s.playtime_frames),
+            Some(3600)
+        );
+        assert_eq!(
+            cache.latest_slot(|| panic!("latest_slot must stay cached")),
+            Some(1)
+        );
+
+        assert!(cache
+            .parsed_save(&path, || Some(crate::savegame::synthetic_save_for_tests()))
+            .is_some());
+        cache.invalidate();
+        assert!(cache.parsed_saves.borrow().is_empty());
+        assert_eq!(cache.parsed_saves.borrow().capacity(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_summary_exiting_save_grid_clears_parsed_saves_and_keeps_summaries() {
+        let grid_event = common_event(131, "save_grid", vec![cmd(180, &[2], &[])]);
+        let (root, mut game) = synthetic_game("save-summary-exit-grid", vec![grid_event]);
+        game.base_save = Some(crate::savegame::synthetic_save_for_tests());
+        let path = game.save_dir().join("SaveData01.sav");
+        game.set_playtime_frames(3600);
+        game.save_to(&path).expect("seed slot");
+
+        assert!(game.start_event(131));
+        game.frame();
+        assert!(game.save_grid_open(), "CE131 should stay open on frame 1");
+
+        assert_eq!(game.save_summary(1).map(|s| s.playtime_frames), Some(3600));
+        assert_eq!(game.latest_save_slot(), Some(1));
+        let op = SaveOp {
+            opcode: 221,
+            mode: 0,
+            file: SaveTarget::Slot(1),
+            destination: 0,
+            address: 9_000_029,
+            value: 0,
+            flag: 0,
+            owner: 0,
+        };
+        assert_eq!(host(&mut game).save_load(&op), Some(DbValue::Num(60)));
+        assert_eq!(game.save_summary_cache.parsed_saves.borrow().len(), 1);
+        assert!(game.save_summary_cache.parsed_saves.borrow().capacity() > 0);
+
+        // Advance until CE131 finishes and closes the save/load grid.
+        for _ in 0..5 {
+            if !game.save_grid_open() {
+                break;
+            }
+            game.frame();
+        }
+        assert!(!game.save_grid_open(), "CE131 should have exited");
+        assert!(
+            game.save_summary_cache.parsed_saves.borrow().is_empty(),
+            "exiting save/load grid must release parsed_saves"
+        );
+        assert_eq!(
+            game.save_summary_cache.parsed_saves.borrow().capacity(),
+            0,
+            "exiting save/load grid must shrink parsed_saves capacity to 0"
+        );
+        assert!(
+            game.save_summary_cache.entries.borrow().contains_key(&1),
+            "lightweight summary entry must be retained after exiting save grid"
+        );
+        assert_eq!(game.save_summary(1).map(|s| s.playtime_frames), Some(3600));
 
         let _ = std::fs::remove_dir_all(&root);
     }
