@@ -428,7 +428,7 @@ impl Zoom {
             return self.to;
         }
         let step = f64::from(self.elapsed) / f64::from(self.duration);
-        let value = f64::from(self.from) + f64::from(self.to - self.from) * step;
+        let value = f64::from(self.from) + (f64::from(self.to) - f64::from(self.from)) * step;
         value.round() as i32
     }
 
@@ -484,7 +484,10 @@ impl Shake {
         if (self.elapsed / self.period).is_multiple_of(2) {
             self.offset
         } else {
-            (-self.offset.0, -self.offset.1)
+            (
+                self.offset.0.saturating_neg(),
+                self.offset.1.saturating_neg(),
+            )
         }
     }
 
@@ -635,7 +638,7 @@ impl PatternFx {
         // The sequence runs from `from` to `to` in whichever direction, so `order` is the
         // step in pattern space and `direction` says whether the animation walks forward.
         let order = if self.to > self.from { 1 } else { -1 };
-        let mut next = self.current + self.direction * order;
+        let mut next = self.current.saturating_add(self.direction * order);
         let past_far = if order > 0 {
             next > self.to
         } else {
@@ -659,7 +662,7 @@ impl PatternFx {
                 // field something to mean.
                 _ => {
                     self.direction = -self.direction;
-                    next = self.current + self.direction * order;
+                    next = self.current.saturating_add(self.direction * order);
                 }
             }
         }
@@ -1716,19 +1719,7 @@ impl Screen {
                 continue;
             }
             let (src, dst) = if picture.kind.is_text() {
-                // Text boxes carry their own metrics and have never been scaled by the 150
-                // percent slot, so they keep the plain placement law and only gain the
-                // positional effects - a message window has to shake with its picture.
-                let (w, h) = picture.window.unwrap_or((0, 0));
-                let placed = place(
-                    picture.anchor,
-                    picture.x,
-                    picture.y,
-                    w.max(0) as f32,
-                    h.max(0) as f32,
-                );
-                let dst = picture.transform(placed);
-                ([0, 0, 0, 0], dst)
+                ([0, 0, 0, 0], picture.text_destination())
             } else {
                 let Some((src, (w, h))) = picture_frame(picture, &mut tex_size) else {
                     continue;
@@ -1774,8 +1765,7 @@ impl Screen {
             }
             picture.destination(w as f32, h as f32)
         } else if picture.kind.is_text() {
-            let (w, h) = picture.text_size.or(picture.window).unwrap_or((0, 0));
-            picture.destination(w.max(0) as f32, h.max(0) as f32)
+            picture.text_destination()
         } else {
             // Prefer the real draw size (texture or built-in shape). A picture with no
             // resolvable graphic still owns the window box the script declared, and
@@ -1809,6 +1799,21 @@ pub fn on_screen(dst: [f32; 4]) -> bool {
 }
 
 impl Picture {
+    /// Placement rectangle for a text picture: measured `text_size` (falling back to
+    /// `window`), unscaled by the `150` percent slot, with positional effects applied.
+    #[must_use]
+    fn text_destination(&self) -> [f32; 4] {
+        let (w, h) = self.text_size.or(self.window).unwrap_or((0, 0));
+        let placed = place(
+            self.anchor,
+            self.x,
+            self.y,
+            w.max(0) as f32,
+            h.max(0) as f32,
+        );
+        self.transform(placed)
+    }
+
     /// Where this picture lands when it draws w*h pixels, anchor, scale and effects applied.
     ///
     /// The message-window metrics need the frame rectangle without the texture lookup
@@ -4106,5 +4111,77 @@ mod effect_tests {
 
         let active = PatternFx::new(EFFECT_PATTERN_LOOP, 1, 3, 4, 1);
         assert!(active.is_running());
+    }
+
+    #[test]
+    fn text_quads_and_picture_rect_agree_with_text_size_and_zero_scale() {
+        let mut screen = Screen::new();
+        // Text picture with 1x1 declared window and scale == 0: text metrics are never
+        // scaled by the 150 percent slot, so neither quads nor picture_rect may collapse.
+        screen.apply(&PictureCmd {
+            number: 27002,
+            kind: 2,
+            action: PictureAction::Draw,
+            file: String::new(),
+            text: "measured".to_owned(),
+            args: vec![0, 1, 1, 1, 255, 40, 30, 0, 0],
+            animate: Vec::new(),
+            keep_shift: false,
+            relative: false,
+            scale_mode: 0,
+            anchor: ANCHOR_TOP_LEFT,
+            owner_event: None,
+            span: None,
+        });
+        {
+            let picture = screen.get_mut(27002).expect("text");
+            picture.text_size = Some((320, 48));
+            picture.shift = (6, -4);
+        }
+
+        let rect = screen.picture_rect(27002, |_| None).expect("text rect");
+        let quads = screen.quads(|_| None);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(rect, [46.0, 26.0, 320.0, 48.0]);
+        assert_eq!(quads[0].dst, rect);
+    }
+
+    #[test]
+    fn zoom_percent_handles_extreme_i32_bounds_without_overflow() {
+        // Midpoint of [i32::MIN, i32::MAX] is -0.5, which `f64::round` rounds to -1.
+        let mut up = Zoom::new((512, 288), i32::MIN, i32::MAX, 4);
+        assert_eq!(up.percent(), i32::MIN);
+        up.advance();
+        up.advance();
+        assert_eq!(up.percent(), -1);
+        up.advance();
+        up.advance();
+        assert_eq!(up.percent(), i32::MAX);
+
+        let mut down = Zoom::new((512, 288), i32::MAX, i32::MIN, 4);
+        down.advance();
+        down.advance();
+        assert_eq!(down.percent(), -1);
+    }
+
+    #[test]
+    fn shake_and_pattern_fx_handle_i32_bounds_without_panic() {
+        let mut shake = Shake::new((i32::MIN, i32::MIN), 4, 1);
+        assert_eq!(shake.displacement(), (i32::MIN, i32::MIN));
+        shake.advance();
+        assert_eq!(shake.displacement(), (i32::MAX, i32::MAX));
+
+        let mut max_loop = PatternFx::new(EFFECT_PATTERN_LOOP, i32::MAX - 1, i32::MAX, 1, 0);
+        max_loop.advance();
+        assert_eq!(max_loop.current, i32::MAX);
+        max_loop.advance();
+        assert_eq!(max_loop.current, i32::MAX);
+
+        let mut min_pingpong =
+            PatternFx::new(EFFECT_PATTERN_PINGPONG, i32::MIN + 1, i32::MIN, 1, 0);
+        min_pingpong.advance();
+        assert_eq!(min_pingpong.current, i32::MIN);
+        min_pingpong.advance();
+        assert_eq!(min_pingpong.current, i32::MIN);
     }
 }

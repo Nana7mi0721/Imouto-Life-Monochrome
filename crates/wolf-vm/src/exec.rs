@@ -62,6 +62,13 @@ pub const DEFAULT_BUDGET: usize = 200_000;
 /// multi-billion-iteration loop.
 pub const MAX_BATCH_COUNT: i32 = 10_000;
 
+/// Largest frame count accepted by a wait instruction (`180` or `1000(5)`).
+///
+/// Ten minutes at 60 fps keeps a corrupt or overflowed operand (`i32::MAX`)
+/// from permanently freezing a coroutine while still accommodating any real
+/// scripted delay.
+pub const MAX_WAIT_FRAMES: u32 = 60 * 60 * 10;
+
 /// How many addresses a hot spot report keeps per coroutine.
 pub const HOT_SPOTS: usize = 5;
 /// Hard cap on concurrently running coroutines; a runaway `210` chain stops here.
@@ -3281,7 +3288,19 @@ fn execute(
                     inst.pc += 1;
                     None
                 } else {
-                    inst.wait = WaitState::Frames(frames as u32);
+                    let raw = frames as u32;
+                    let clamped = if raw > MAX_WAIT_FRAMES {
+                        host.log(
+                            LogLevel::Warn,
+                            &format!(
+                                "180 Wait: clamped {raw} frames to {MAX_WAIT_FRAMES} at pc {pc}"
+                            ),
+                        );
+                        MAX_WAIT_FRAMES
+                    } else {
+                        raw
+                    };
+                    inst.wait = WaitState::Frames(clamped);
                     inst.pc += 1;
                     Some(Signal::Blocked)
                 }
@@ -3561,7 +3580,19 @@ fn execute(
                 let milliseconds = eval_num(arg(cmd, 1), inst, vars);
                 host.pro_feature(kind, milliseconds);
                 if kind == 5 {
-                    inst.wait = WaitState::Frames((milliseconds / 16).max(1) as u32);
+                    let raw = (milliseconds / 16).max(1) as u32;
+                    let clamped = if raw > MAX_WAIT_FRAMES {
+                        host.log(
+                            LogLevel::Warn,
+                            &format!(
+                                "1000 ProFeature wait: clamped {raw} frames ({milliseconds} ms) to {MAX_WAIT_FRAMES} at pc {pc}"
+                            ),
+                        );
+                        MAX_WAIT_FRAMES
+                    } else {
+                        raw
+                    };
+                    inst.wait = WaitState::Frames(clamped);
                     inst.pc += 1;
                     Some(Signal::Blocked)
                 } else {
@@ -6748,5 +6779,69 @@ two"],
         assert_eq!(vm.vars.get(3), 500_100);
         assert_eq!(vm.vars.get(11), 500_202);
         assert_eq!(vm.vars.get(14), 500_203);
+    }
+
+    #[test]
+    fn op180_wait_clamps_excessive_frames_and_warns() {
+        let ev = event(
+            1,
+            "huge_wait",
+            vec![
+                cmd(180, &[0], &[]),
+                cmd(180, &[-5], &[]),
+                cmd(180, &[i32::MAX], &[]),
+            ],
+        );
+        let mut vm = vm_with(vec![ev]);
+        let mut host = Recorder::default();
+        let id = vm.start_event(1).expect("event");
+        vm.step_frame(&mut host);
+
+        let inst = vm.instance(id).expect("waiting instance");
+        assert_eq!(inst.wait, WaitState::Frames(MAX_WAIT_FRAMES));
+        assert_eq!(MAX_WAIT_FRAMES, 36_000);
+        assert_eq!(
+            host.logs
+                .iter()
+                .filter(|(level, msg)| *level == LogLevel::Warn && msg.contains("180 Wait"))
+                .count(),
+            1,
+            "clamping 180 Wait must emit one warning, got {:?}",
+            host.logs
+        );
+    }
+
+    #[test]
+    fn op1000_wait_clamps_excessive_milliseconds_and_warns() {
+        let clamp_ev = event(
+            1,
+            "huge_pro_wait",
+            vec![cmd(1000, &[5 << 16, i32::MAX], &[])],
+        );
+        let floor_ev = event(2, "min_pro_wait", vec![cmd(1000, &[5 << 16, -16], &[])]);
+        let mut vm = vm_with(vec![clamp_ev, floor_ev]);
+        let mut host = Recorder::default();
+        let id_clamp = vm.start_event(1).expect("clamp_ev");
+        let id_floor = vm.start_event(2).expect("floor_ev");
+        vm.step_frame(&mut host);
+
+        assert_eq!(
+            vm.instance(id_clamp).expect("clamped instance").wait,
+            WaitState::Frames(MAX_WAIT_FRAMES)
+        );
+        assert_eq!(
+            vm.instance(id_floor).expect("floor instance").wait,
+            WaitState::Frames(1),
+            "1000(5) must keep its 1-frame lower bound"
+        );
+        assert_eq!(
+            host.logs
+                .iter()
+                .filter(|(level, msg)| *level == LogLevel::Warn && msg.contains("1000 ProFeature"))
+                .count(),
+            1,
+            "clamping 1000(5) must emit one warning, got {:?}",
+            host.logs
+        );
     }
 }

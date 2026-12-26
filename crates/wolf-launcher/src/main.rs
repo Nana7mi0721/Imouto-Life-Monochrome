@@ -206,18 +206,18 @@ fn fail(dir: &Path, message: &str) {
     message_box("妹！生活 - 启动失败", &full);
 }
 
+#[cfg(any(windows, test))]
+fn wide(value: &str) -> Vec<u16> {
+    // Strip interior NUL code units so Win32 MessageBoxW never truncates early.
+    value
+        .encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 #[cfg(windows)]
 fn message_box(title: &str, message: &str) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    fn wide(value: &str) -> Vec<u16> {
-        OsStr::new(value)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
@@ -352,5 +352,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&err_one).expect("read err_one"), "one");
         assert_eq!(fs::read_to_string(&err_two).expect("read err_two"), "two");
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn wide_strips_embedded_nuls_and_appends_single_terminator() {
+        let encoded = wide("hello\0world\0!");
+        assert_eq!(encoded.last(), Some(&0));
+        assert!(!encoded[..encoded.len() - 1].contains(&0));
+        assert_eq!(
+            String::from_utf16(&encoded[..encoded.len() - 1]).expect("valid utf-16"),
+            "helloworld!"
+        );
+
+        let only_nuls = wide("\0\0");
+        assert_eq!(only_nuls, vec![0]);
+
+        let cjk = wide("妹！生活\0提示");
+        assert_eq!(cjk.last(), Some(&0));
+        assert!(!cjk[..cjk.len() - 1].contains(&0));
+        assert_eq!(
+            String::from_utf16(&cjk[..cjk.len() - 1]).expect("valid utf-16"),
+            "妹！生活提示"
+        );
     }
 }

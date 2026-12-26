@@ -1167,7 +1167,10 @@ fn mix_voice(
     }
     let gain = voice.volume * master * fade_gain * fade_in_gain;
     for (channel, sample) in frame.iter_mut().enumerate() {
-        *sample += voice.sample(channel) * gain;
+        let contribution = voice.sample(channel) * gain;
+        if contribution.is_finite() {
+            *sample += contribution;
+        }
     }
     if !voice.advance(out_rate, wait_for_stream) {
         voice.done = true;
@@ -1571,13 +1574,13 @@ mod tests {
                 "sample {idx} out of finite [-1.0, 1.0]: {sample:?}"
             );
         }
-        // Frame 0: NaN + 0.25 -> NaN -> sanitized to 0.0.
+        // Frame 0: BGM is NaN and SE interpolates 0.25 toward frame 1 NaN -> both non-finite -> 0.0.
         assert_eq!(rendered[0], 0.0);
         assert_eq!(rendered[1], 0.0);
-        // Frame 1: +inf + NaN -> NaN -> sanitized to 0.0.
+        // Frame 1: +inf and NaN are both skipped -> 0.0.
         assert_eq!(rendered[2], 0.0);
-        // Frame 2: -inf + 0.25 -> -inf -> sanitized to 0.0.
-        assert_eq!(rendered[4], 0.0);
+        // Frame 2: BGM -inf is skipped per voice, preserving SE 0.25.
+        assert!((rendered[4] - 0.25).abs() < 1e-6);
         // Frame 3: 2.5 -> clamped to 1.0.
         assert_eq!(rendered[6], 1.0);
         // Frame 4: -2.5 -> clamped to -1.0.
@@ -1604,5 +1607,32 @@ mod tests {
         assert_eq!(rt_out[0], 0.0);
         assert_eq!(rt_out[1], 0.0);
         assert_eq!(rt_out[2], 0.0);
+    }
+
+    #[test]
+    fn nan_voice_does_not_silence_healthy_voice() {
+        let rate = 48_000;
+        let mut mixer = Mixer::new(rate, 2);
+        mixer.play_bgm(
+            DecodedAudio {
+                sample_rate: rate,
+                channels: 1,
+                samples: vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                loop_start: None,
+                loop_end: None,
+            },
+            false,
+            1.0,
+        );
+        mixer.play_se(constant_audio(0.25, 4, rate), 1.0);
+
+        let rendered = mixer.render(4);
+        assert_eq!(rendered.len(), 8);
+        for (idx, &sample) in rendered.iter().enumerate() {
+            assert!(
+                (sample - 0.25).abs() < 1e-6,
+                "sample {idx} should preserve healthy voice 0.25, got {sample:?}"
+            );
+        }
     }
 }

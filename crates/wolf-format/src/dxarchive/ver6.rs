@@ -159,6 +159,16 @@ fn read_head_region(data: &[u8], head: &HeadVer6, key: &[u8; KEY_LEN]) -> Result
     let start = super::size_of(head.file_name_table_start)?;
     let len = usize::try_from(head.head_size)
         .map_err(|_| Error::field(WHAT, 0, "head size does not fit this platform"))?;
+    if len > super::MAX_HEAD_BYTES {
+        return Err(Error::field(
+            WHAT,
+            start,
+            format!(
+                "head size {len} exceeds the {}-byte limit",
+                super::MAX_HEAD_BYTES
+            ),
+        ));
+    }
     let mut bytes = super::slice_of(data, start, len, WHAT)?.to_vec();
     key_conv(&mut bytes, key, 0);
     Ok(bytes)
@@ -653,6 +663,31 @@ mod tests {
             .expect_err("excessive v6 expansion ratio must be rejected");
         match err {
             Error::Field { msg, .. } => assert!(msg.contains("expansion bound"), "{msg}"),
+            other => panic!("expected field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_v6_head_size_is_rejected_before_allocating() {
+        let key = key_create(&KEY_SRC_V220);
+        let head_size = (super::super::MAX_HEAD_BYTES as u32) + (DIRECTORY_SIZE_VER6 as u32);
+        let dir_start = super::super::MAX_HEAD_BYTES as u64;
+        let data_start = HEAD_SIZE_VER6 as u64 + u64::from(head_size);
+        let mut header = Vec::with_capacity(HEAD_SIZE_VER6);
+        header.extend_from_slice(&DXA_HEAD.to_le_bytes());
+        header.extend_from_slice(&6u16.to_le_bytes());
+        header.extend_from_slice(&head_size.to_le_bytes());
+        header.extend_from_slice(&data_start.to_le_bytes());
+        header.extend_from_slice(&(HEAD_SIZE_VER6 as u64).to_le_bytes());
+        header.extend_from_slice(&0u64.to_le_bytes());
+        header.extend_from_slice(&dir_start.to_le_bytes());
+        header.extend_from_slice(&932u64.to_le_bytes());
+        assert_eq!(header.len(), HEAD_SIZE_VER6);
+        key_conv(&mut header, &key, 0);
+
+        let err = open(&header).expect_err("oversized v6 head must be rejected");
+        match err {
+            Error::Field { msg, .. } => assert!(msg.contains("limit"), "{msg}"),
             other => panic!("expected field error, got {other:?}"),
         }
     }

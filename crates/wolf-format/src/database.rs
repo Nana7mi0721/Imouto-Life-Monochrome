@@ -30,7 +30,7 @@ pub struct Database {
     /// itself carries no label at all.
     pub names: ProjectNames,
     /// The `version_header` byte read from the container (0x00 for the 2.00
-    /// line, 0x55 for 2.10). Kept so [`Database::to_bytes`] can rebuild a file
+    /// line, 0x55 for 2.10). Kept so [`Database::try_to_bytes`] can rebuild a file
     /// byte for byte even though the parser only needs it to pick a generation.
     version_header: u8,
     /// The bytes after the footer. Every shipped file ends right after the
@@ -209,7 +209,7 @@ impl Database {
     ///
     /// The `version_header` is derived from `version` (0xC2 -> 2.10 header 0x55,
     /// otherwise 2.00 header 0x00), the trailing padding is empty, and no original
-    /// string chunks are retained, so [`Database::to_bytes`] encodes every string
+    /// string chunks are retained, so [`Database::try_to_bytes`] encodes every string
     /// fresh. This is the constructor to use when a `Database` has to be built
     /// without a `.dat` on disk.
     #[must_use]
@@ -225,26 +225,14 @@ impl Database {
         }
     }
 
-    /// Rebuilds the whole container, byte for byte.
+    /// Rebuilds the whole container, byte for byte, returning an error if any
+    /// length prefix overflows `u32`.
     ///
     /// For a database produced by [`Database::parse`] and never edited, the result
     /// equals the input: the `version_header`, the trailing padding, and every
     /// original encoded string chunk are replayed verbatim. A string changed through
     /// [`Database::set_text`] (or any other edit) is re-encoded with a fresh length
     /// word, so a longer replacement needs no separate size fixup pass.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any length prefix exceeds `u32::MAX`; prefer [`Database::try_to_bytes`]
-    /// when encoding untrusted or unbounded data.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.try_to_bytes()
-            .expect("database length prefix exceeds u32::MAX")
-    }
-
-    /// Rebuilds the whole container, returning an error if any length prefix
-    /// overflows `u32`.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(&Self::MAGIC);
@@ -308,7 +296,7 @@ impl Database {
 
     /// Sets one text cell, addressed by logical column index or editor name.
     ///
-    /// The stored string may change length; [`Database::to_bytes`] encodes the new
+    /// The stored string may change length; [`Database::try_to_bytes`] encodes the new
     /// value with a fresh length word.
     ///
     /// # Errors
@@ -434,7 +422,7 @@ pub struct DatabaseType {
     pub rows: Vec<Row>,
     /// The original encoded `t_str` chunk of each string cell, aligned to
     /// `rows[i].strings[j]`. Empty for a synthetic type. Keeping the source bytes
-    /// lets [`Database::to_bytes`] replay an unedited database byte for byte even
+    /// lets [`Database::try_to_bytes`] replay an unedited database byte for byte even
     /// though the strings decode through a CP932/GBK heuristic that cannot be
     /// inverted losslessly.
     raw_strings: Vec<Vec<RawStr>>,
@@ -560,7 +548,7 @@ impl DatabaseType {
 
     /// Builds a type from parts, for tests and tooling.
     ///
-    /// No raw string chunks are retained, so [`Database::to_bytes`] encodes every
+    /// No raw string chunks are retained, so [`Database::try_to_bytes`] encodes every
     /// string fresh.
     #[must_use]
     pub fn synthetic(data_id_method: u32, fields: Vec<FieldKind>, rows: Vec<Row>) -> Self {
@@ -1190,14 +1178,19 @@ mod tests {
     #[test]
     fn a_synthetic_database_round_trips_through_bytes() {
         let database = sample_database();
-        let bytes = database.to_bytes();
+        let bytes = database
+            .try_to_bytes()
+            .expect("serialize synthetic database");
         let parsed = Database::parse(&bytes).expect("parse synthetic bytes");
         assert_eq!(parsed.types.len(), 1);
         assert_eq!(parsed.types[0].rows.len(), 2);
         assert_eq!(parsed.types[0].rows[0].numbers, vec![7]);
         assert_eq!(parsed.types[0].rows[0].strings, vec!["hello".to_owned()]);
         // A parsed copy re-serializes to exactly the same bytes.
-        assert_eq!(parsed.to_bytes(), bytes);
+        assert_eq!(
+            parsed.try_to_bytes().expect("re-serialize parsed database"),
+            bytes
+        );
     }
 
     #[test]
@@ -1210,7 +1203,7 @@ mod tests {
             .set_text(0, 0, ColumnRef::Index(1), "a much longer replacement")
             .expect("text patch");
 
-        let bytes = database.to_bytes();
+        let bytes = database.try_to_bytes().expect("serialize patched database");
         let parsed = Database::parse(&bytes).expect("re-parse after patch");
         assert_eq!(parsed.types[0].rows[0].numbers, vec![42]);
         assert_eq!(

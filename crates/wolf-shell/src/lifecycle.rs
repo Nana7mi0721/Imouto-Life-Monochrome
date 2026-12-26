@@ -9,7 +9,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::write_text_atomic;
@@ -152,6 +152,17 @@ fn lock_lifecycle() -> MutexGuard<'static, ProcessLifecycle> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+// Non-blocking lock for panic-hook paths: avoids self-deadlock if a panic fires while
+// the current thread already holds the lifecycle mutex.
+fn try_lock_lifecycle() -> Option<MutexGuard<'static, ProcessLifecycle>> {
+    let mutex = PROCESS_LIFECYCLE.get_or_init(|| Mutex::new(ProcessLifecycle::new()));
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Initializes or resets the process-level lifecycle state.
 pub fn init_process(exit_reason_file: Option<PathBuf>) {
     let mut guard = lock_lifecycle();
@@ -232,6 +243,48 @@ pub fn record_exit_reason(reason: ExitReason, exit_code: i32, detail: &str) {
     let _ = report.write_atomic(&path);
 }
 
+fn record_panic_from_hook(raw_detail: &str) -> bool {
+    let snapshot = {
+        let Some(mut guard) = try_lock_lifecycle() else {
+            return false;
+        };
+        let was_recorded = guard.panic_recorded;
+        guard.panic_recorded = true;
+        let elapsed_ms = u64::try_from(guard.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (
+            guard.flight_log_path.clone(),
+            guard.exit_reason_path.clone(),
+            guard.last_stage.clone(),
+            elapsed_ms,
+            guard.username.clone(),
+            was_recorded,
+        )
+    };
+
+    let (flight_log_path, exit_reason_path, last_stage, elapsed_ms, username, was_recorded) =
+        snapshot;
+
+    if let Some(flight_path) = flight_log_path {
+        let _ = append_panic_to_flight_log(&flight_path, raw_detail, username.as_deref());
+    }
+
+    if !was_recorded {
+        if let Some(exit_path) = exit_reason_path {
+            let sanitized_detail = sanitize_line(raw_detail, username.as_deref());
+            let report = ExitReasonReport {
+                reason: ExitReason::Panic,
+                exit_code: ExitReason::Panic.default_exit_code(),
+                last_stage,
+                elapsed_ms,
+                detail: sanitized_detail,
+            };
+            let _ = report.write_atomic(&exit_path);
+        }
+    }
+
+    true
+}
+
 /// Idempotently installs a panic hook that appends a sanitized panic line to the
 /// registered `flight_recorder.log`, writes [`ExitReason::Panic`] atomically to the
 /// configured exit-reason file, and delegates to the previous hook for stderr output.
@@ -253,39 +306,7 @@ pub fn install_panic_hook() {
                 .map(|loc| (loc.file(), loc.line(), loc.column()));
             let raw_detail = format_panic_info(payload, location);
 
-            let (flight_log_path, exit_reason_path, last_stage, elapsed_ms, username, was_recorded) = {
-                let mut guard = lock_lifecycle();
-                let was_recorded = guard.panic_recorded;
-                guard.panic_recorded = true;
-                let elapsed_ms =
-                    u64::try_from(guard.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                (
-                    guard.flight_log_path.clone(),
-                    guard.exit_reason_path.clone(),
-                    guard.last_stage.clone(),
-                    elapsed_ms,
-                    guard.username.clone(),
-                    was_recorded,
-                )
-            };
-
-            if let Some(flight_path) = flight_log_path {
-                let _ = append_panic_to_flight_log(&flight_path, &raw_detail, username.as_deref());
-            }
-
-            if !was_recorded {
-                if let Some(exit_path) = exit_reason_path {
-                    let sanitized_detail = sanitize_line(&raw_detail, username.as_deref());
-                    let report = ExitReasonReport {
-                        reason: ExitReason::Panic,
-                        exit_code: ExitReason::Panic.default_exit_code(),
-                        last_stage,
-                        elapsed_ms,
-                        detail: sanitized_detail,
-                    };
-                    let _ = report.write_atomic(&exit_path);
-                }
-            }
+            let _ = record_panic_from_hook(&raw_detail);
 
             previous_hook(info);
         }));
@@ -656,6 +677,38 @@ mod tests {
         assert!(clean_json.contains("\"last_stage\": \"startup\""));
 
         // Reset global state so no temp path lingers after test completion.
+        init_process(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_lock_and_panic_hook_helper_degrade_without_deadlock_when_lock_is_held() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_temp_dir("reentrant_panic");
+        let exit_path = dir.join("exit_reason.json");
+        let flight_path = dir.join("flight_recorder.log");
+
+        init_process(Some(exit_path.clone()));
+        register_flight_log_path(flight_path.clone());
+        set_stage("mid_stage_update");
+
+        let held = lock_lifecycle();
+        assert!(try_lock_lifecycle().is_none());
+        assert!(!record_panic_from_hook("oom while holding lifecycle lock"));
+        assert!(!exit_path.exists());
+        assert!(!flight_path.exists());
+        drop(held);
+
+        assert!(try_lock_lifecycle().is_some());
+        assert!(record_panic_from_hook(
+            "panic after lock release at src/app.rs:12:3"
+        ));
+        let json = fs::read_to_string(&exit_path).expect("read panic exit report");
+        assert!(json.contains("\"reason\": \"panic\""));
+        assert!(json.contains("\"last_stage\": \"mid_stage_update\""));
+        let log = fs::read_to_string(&flight_path).expect("read panic flight log");
+        assert!(log.contains("panic panic after lock release at src/app.rs:12:3"));
+
         init_process(None);
         let _ = fs::remove_dir_all(&dir);
     }

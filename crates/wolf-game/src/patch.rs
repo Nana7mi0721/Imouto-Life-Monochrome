@@ -734,7 +734,7 @@ mod tests {
                 .unwrap(),
             2
         );
-        let bytes = db.to_bytes();
+        let bytes = db.try_to_bytes().expect("serialize patched database");
         let parsed = Database::parse(&bytes).unwrap();
         assert_eq!(parsed.types[0].rows[0].numbers, vec![42]);
         assert_eq!(

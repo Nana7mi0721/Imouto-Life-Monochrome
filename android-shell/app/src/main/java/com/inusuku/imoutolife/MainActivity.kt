@@ -54,6 +54,7 @@ class MainActivity : GameActivity() {
         private const val SAF_EXPORT_STAGING_PREFIX = "saf_export_pending_"
         private const val STATE_PENDING_EXPORT_PATH = "wolf_shell_pending_export_path"
         private const val STATE_EXPORT_IN_FLIGHT = "wolf_shell_export_in_flight"
+        private const val STATE_IMPORT_IN_FLIGHT = "wolf_shell_import_in_flight"
         private const val STATE_INSTANCE_STAGING_TOKEN = "wolf_shell_instance_staging_token"
         private const val STATE_OWNED_STAGING_PATHS = "wolf_shell_owned_staging_paths"
         private val STALE_SAF_STAGING_NAMES = arrayOf(
@@ -148,6 +149,7 @@ class MainActivity : GameActivity() {
                 pendingExportFilePath = restoredExportPath
                 exportInFlight = restoredExportInFlight && restoredExportPath != null
             }
+            importInFlight.set(savedInstanceState.getBoolean(STATE_IMPORT_IN_FLIGHT, false))
             val restoredOwned = savedInstanceState.getStringArrayList(STATE_OWNED_STAGING_PATHS)
             synchronized(ownedStagingPathsLock) {
                 if (restoredOwned != null) {
@@ -181,6 +183,7 @@ class MainActivity : GameActivity() {
             outState.putString(STATE_PENDING_EXPORT_PATH, exportPath)
         }
         outState.putBoolean(STATE_EXPORT_IN_FLIGHT, inFlight)
+        outState.putBoolean(STATE_IMPORT_IN_FLIGHT, importInFlight.get())
         val ownedSnapshot = synchronized(ownedStagingPathsLock) {
             ArrayList(ownedStagingPaths)
         }
@@ -450,6 +453,8 @@ class MainActivity : GameActivity() {
                     displayName = queryDisplayName(uri) ?: "imported.sav"
                     val stagedFile = streamUriToStagingFile(uri)
                     notifySafImportResult(displayName, stagedFile.absolutePath, null)
+                    // Ownership of the staged file passes to Rust once delivered.
+                    untrackOwnedStagingPath(stagedFile.absolutePath)
                 } catch (_: SafFileTooLargeException) {
                     notifySafImportResult(displayName, null, "file_too_large")
                 } catch (e: Exception) {

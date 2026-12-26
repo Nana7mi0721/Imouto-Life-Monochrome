@@ -96,8 +96,12 @@ const MAX_HEAD_EXPANSION_RATIO: usize = 256;
 /// Hard ceiling on the uncompressed size of a single archive entry (256 MiB).
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Minimum allowed floor for compressed entry expansion checks (64 KiB).
-const ENTRY_RATIO_FLOOR: usize = 64 * 1024;
+/// Minimum allowed floor for compressed entry expansion checks (1 MiB).
+///
+/// Small highly compressible assets (such as solid-colour or sparse images
+/// whose compressed stream is under 1 KiB) can legitimately expand to hundreds
+/// of KiB while remaining well below [`MAX_ENTRY_BYTES`].
+const ENTRY_RATIO_FLOOR: usize = 1024 * 1024;
 
 /// Maximum decompression ratio allowed for a compressed entry body.
 pub const MAX_ENTRY_EXPANSION_RATIO: usize = 512;
@@ -1381,5 +1385,63 @@ mod tests {
             Error::Field { msg, .. } => assert!(msg.contains("expansion bound"), "{msg}"),
             other => panic!("expected field error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn small_highly_compressible_entry_under_ratio_floor_is_accepted() {
+        // Direct guard check: 64 compressed bytes expanding to 768 KiB fits
+        // under the 1 MiB ratio floor.
+        let dest = 768 * 1024usize;
+        check_entry_expansion(dest, 64, "test", 0)
+            .expect("64 B -> 768 KiB must not be flagged as a decompression bomb");
+
+        // End-to-end LZ decode through DxArchive::read for a < 1 KiB solid-fill
+        // stream expanding to 768 KiB.
+        const KEYCODE: u8 = 0xFF;
+        const FILL: u8 = 0x2A;
+        const MAX_RUN: usize = ((255usize << 5) | 31) + 4; // 8195 bytes per 4-byte token
+        let mut coded = Vec::new();
+        coded.push(FILL);
+        let mut remaining = dest - 1;
+        while remaining > 0 {
+            let run = remaining.min(MAX_RUN);
+            let encoded = run - 4;
+            let low = (encoded & 0x1F) as u8;
+            let high = (encoded >> 5) as u8;
+            let code = (low << 3) | 4; // 2-byte length, 1-byte distance (index_size = 0)
+            coded.extend_from_slice(&[KEYCODE, code, high, 0]);
+            remaining -= run;
+        }
+        let mut lz_block = Vec::with_capacity(9 + coded.len());
+        lz_block.extend_from_slice(&(dest as u32).to_le_bytes());
+        lz_block.extend_from_slice(&((9 + coded.len()) as u32).to_le_bytes());
+        lz_block.push(KEYCODE);
+        lz_block.extend_from_slice(&coded);
+        assert!(lz_block.len() < 1024, "compressed stream must be < 1 KiB");
+
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        let name_address = push_name(&mut names, "solid.bin");
+        heads.extend_from_slice(&name_address.to_le_bytes());
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&[0u8; 24]);
+        heads.extend_from_slice(&0u64.to_le_bytes());
+        heads.extend_from_slice(&(dest as u64).to_le_bytes());
+        heads.extend_from_slice(&(lz_block.len() as u64).to_le_bytes());
+        heads.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+
+        let mut directory = Vec::with_capacity(DIRECTORY_SIZE);
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&NO_COMPRESSION.to_le_bytes());
+        directory.extend_from_slice(&1u64.to_le_bytes());
+        directory.extend_from_slice(&0u64.to_le_bytes());
+
+        let bytes = assemble_v8(&names, &heads, &directory, &lz_block);
+        let archive = DxArchive::open(&bytes).expect("open archive with sparse entry");
+        let decoded = archive
+            .read(&archive.entries()[0])
+            .expect("legitimate < 1 KiB -> 768 KiB entry must decode");
+        assert_eq!(decoded.len(), dest);
+        assert!(decoded.iter().all(|&b| b == FILL));
     }
 }

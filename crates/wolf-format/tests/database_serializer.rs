@@ -36,7 +36,7 @@ fn assert_round_trips(name: &str) {
         }
     };
     let database = Database::parse(&bytes).expect("parse shipped database");
-    let rebuilt = database.to_bytes();
+    let rebuilt = database.try_to_bytes().expect("serialize shipped database");
     if let Some(offset) = first_mismatch(&bytes, &rebuilt) {
         panic!(
             "{name} did not round-trip: first difference at offset {offset:#x} \

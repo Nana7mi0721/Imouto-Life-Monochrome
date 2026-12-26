@@ -362,11 +362,16 @@ func _prune_orphan_touches(now_ms: int) -> void:
 			if idx == _scroll_touch_index:
 				_scroll_touch_index = -1
 			pruned_any = true
-	if pruned_any and _touch_points.is_empty():
-		_scroll_touch_index = -1
-		_touch_max_fingers = 0
-		_touch_max_move = 0.0
-		_touch_last_usec = 0
+	if pruned_any:
+		if _touch_points.is_empty():
+			_scroll_touch_index = -1
+			_touch_max_fingers = 0
+			_touch_max_move = 0.0
+			_touch_last_usec = 0
+			_velocity = 0.0
+		elif _scroll_touch_index == -1:
+			_scroll_touch_index = int(_touch_points.keys()[0])
+			_touch_last_usec = Time.get_ticks_usec()
 
 
 func _handle_touch(event: InputEventScreenTouch, local: Vector2) -> void:

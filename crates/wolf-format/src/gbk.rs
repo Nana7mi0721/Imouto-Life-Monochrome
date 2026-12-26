@@ -18,7 +18,7 @@ pub fn decode(bytes: &[u8]) -> (String, bool) {
             let key = (u16::from(b) << 8) | u16::from(bytes[i + 1]);
             match TABLE.binary_search_by_key(&key, |e| e.0) {
                 Ok(idx) => {
-                    out.push(char::from_u32(u32::from(TABLE[idx].1)).unwrap());
+                    out.push(char::from_u32(u32::from(TABLE[idx].1)).unwrap_or('\u{FFFD}'));
                     i += 2;
                 }
                 Err(_) => {

@@ -1162,8 +1162,9 @@ impl WolfGame {
             )
         });
         let mut choice_texts: Vec<TextQuad> = Vec::new();
-        if let Some((cursor, (x, y), font_px, touch, bottom_limit_y)) = choice_data {
-            let choices = game.choices.as_ref().expect("choice_data implies choices");
+        if let (Some((cursor, (x, y), font_px, touch, bottom_limit_y)), Some(choices)) =
+            (choice_data, game.choices.as_ref())
+        {
             let options = &choices.options;
             if let Some((panel, rows)) = wolf_game::choice::overlay_at_sized_touch_paged(
                 atlas,
@@ -1292,10 +1293,13 @@ impl WolfGame {
                         text
                     }
                     TextEntrySource::Message(index) => {
-                        let layout = message_layout
+                        let Some(run) = message_layout
                             .as_ref()
-                            .expect("message text entry implies message_layout");
-                        message_run_dict(&layout.runs[index])
+                            .and_then(|layout| layout.runs.get(index))
+                        else {
+                            continue;
+                        };
+                        message_run_dict(run)
                     }
                 };
                 texts_arr.push(&text);

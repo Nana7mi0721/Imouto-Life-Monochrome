@@ -88,13 +88,11 @@ impl Trigger {
     /// Action key and player touch both need a player, so they stay dormant until
     /// an input or movement layer exists. [`MapRuntime::action_key_at`] is that
     /// layer for trigger 0 (a point-and-click press); trigger 3 (player touch)
-    /// still has no movement model in this fixed-screen game and stays dormant.
+    /// still has no movement model in this fixed-screen game and stays dormant,
+    /// and unknown trigger bytes stay dormant rather than firing unexpectedly.
     #[must_use]
     pub fn is_automatic(self) -> bool {
-        matches!(
-            self,
-            Trigger::Autorun | Trigger::Parallel | Trigger::Unknown(_)
-        )
+        matches!(self, Trigger::Autorun | Trigger::Parallel)
     }
 
     /// True when the page is restarted after its stream ends.
@@ -211,7 +209,15 @@ impl MapRuntime {
             let pages = event
                 .pages
                 .iter()
-                .map(|page| {
+                .enumerate()
+                .map(|(page_index, page)| {
+                    let trigger = Trigger::from_byte(page.trigger);
+                    if let Trigger::Unknown(raw) = trigger {
+                        eprintln!(
+                            "map_runtime: event {} ({:?}) page {} has unknown trigger byte {}; treating as dormant",
+                            event.id, event.name, page_index, raw
+                        );
+                    }
                     let program = if page.commands.is_empty() {
                         None
                     } else {
@@ -220,7 +226,7 @@ impl MapRuntime {
                         Some(Arc::new(program))
                     };
                     PageState {
-                        trigger: Trigger::from_byte(page.trigger),
+                        trigger,
                         conditions: page.conditions(),
                         collision_width: page.collision_width,
                         collision_height: page.collision_height,
@@ -492,22 +498,15 @@ impl MapRuntime {
         if state.instance.is_some_and(|id| vm.instance(id).is_some()) {
             return None;
         }
-        let page_index = state
-            .pages
-            .iter()
-            .position(|page| page.trigger == Trigger::ActionKey && page.program.is_some())?;
-        let conditions = state.pages.get(page_index)?.conditions;
-        let live = state
-            .instance
-            .and_then(|id| vm.instance(id))
-            .map(|instance| &instance.self_vars);
-        let self_vars = live.or(state.self_vars.as_ref());
-        if !conditions_met_except(
-            &conditions,
-            self_vars,
-            &vm.vars,
-            Some(INTERACTION_MODE_MAGIC),
-        ) {
+        let (page_index, page) = state.pages.iter().enumerate().rev().find(|(_, page)| {
+            conditions_met_except(
+                &page.conditions,
+                state.self_vars.as_ref(),
+                &vm.vars,
+                Some(INTERACTION_MODE_MAGIC),
+            )
+        })?;
+        if page.trigger != Trigger::ActionKey || page.program.is_none() {
             return None;
         }
         self.start_action_page(vm, index, page_index)
@@ -844,6 +843,7 @@ mod tests {
         assert_eq!(Trigger::from_byte(9), Trigger::Unknown(9));
         assert!(!Trigger::from_byte(0).is_automatic());
         assert!(!Trigger::from_byte(3).is_automatic());
+        assert!(!Trigger::from_byte(9).is_automatic());
         assert!(Trigger::from_byte(1).is_automatic());
         assert!(Trigger::from_byte(2).is_looping());
         assert!(!Trigger::from_byte(1).is_looping());
@@ -1441,5 +1441,87 @@ mod tests {
             Some(21),
             "only the interaction-mode variable may be skipped"
         );
+    }
+
+    #[test]
+    fn the_bridge_selects_the_highest_matching_page_and_blocks_fallthrough() {
+        // Page 0: ActionKey gated on interaction mode (v100 == 1).
+        // Page 1: ActionKey gated on v100 == 1 and v20 == 1 (higher matching ActionKey page).
+        // Page 2: Parallel gated on v20 == 2 (higher non-ActionKey page that must mask page 0).
+        let map = map_with(vec![MapEvent {
+            id: 21,
+            name: "multi".to_owned(),
+            x: 1,
+            y: 1,
+            pages: vec![
+                page_with(
+                    0,
+                    [0x21, 0, 0, 0],
+                    [INTERACTION_MODE_MAGIC, 0, 0, 0],
+                    [1, 0, 0, 0],
+                    vec![Slot::Blank],
+                ),
+                page_with(
+                    0,
+                    [0x21, 0x21, 0, 0],
+                    [INTERACTION_MODE_MAGIC, 2_000_020, 0, 0],
+                    [1, 1, 0, 0],
+                    vec![Slot::Blank],
+                ),
+                page_with(
+                    2,
+                    [0x21, 0, 0, 0],
+                    [2_000_020, 0, 0, 0],
+                    [2, 0, 0, 0],
+                    vec![Slot::Blank],
+                ),
+            ],
+        }]);
+        let mut runtime = MapRuntime::collect(&map);
+        let mut vm = Vm::new(ProgramSet::default());
+
+        // Both page 0 and page 1 match (ignoring v100): highest page (1) must win.
+        vm.vars.set(100, 0);
+        vm.vars.set(20, 1);
+        assert_eq!(
+            runtime.action_key_event_ignoring_interaction_mode(&mut vm, 21),
+            Some(21)
+        );
+        assert_eq!(
+            runtime.slots()[0].page,
+            1,
+            "highest matching ActionKey page must win"
+        );
+
+        // When page 2 (non-ActionKey) is the highest matching page, lower ActionKey
+        // pages must NOT be penetrated.
+        runtime.stop_all(&mut vm);
+        vm.vars.set(20, 2);
+        assert_eq!(
+            runtime.action_key_event_ignoring_interaction_mode(&mut vm, 21),
+            None,
+            "non-ActionKey highest page must not fall through to lower ActionKey page"
+        );
+    }
+
+    #[test]
+    fn unknown_trigger_pages_stay_dormant_on_start_pending() {
+        let map = map_with(vec![MapEvent {
+            id: 9,
+            name: "unknown-trigger".to_owned(),
+            x: 0,
+            y: 0,
+            pages: vec![page(9, vec![Slot::Blank])],
+        }]);
+        let mut runtime = MapRuntime::collect(&map);
+        let mut vm = Vm::new(ProgramSet::default());
+        assert_eq!(
+            runtime.start_pending(&mut vm),
+            0,
+            "unknown trigger bytes must not auto-start"
+        );
+        assert_eq!(runtime.slots().len(), 1);
+        assert_eq!(runtime.slots()[0].trigger, Trigger::Unknown(9));
+        assert!(runtime.slots()[0].instance().is_none());
     }
 }

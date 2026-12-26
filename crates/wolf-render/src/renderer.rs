@@ -1142,6 +1142,9 @@ impl Renderer {
     /// Installed sources are mirrored lazily into the native-DPI shell UI text pass
     /// without duplicating the underlying bytes.
     pub fn set_font_sources(&mut self, sources: &[SharedFontBytes]) -> Result<(), RenderError> {
+        if sources.is_empty() {
+            return Err(RenderError::Text(crate::text::TextError::EmptyFont));
+        }
         let text = self.text.get_or_insert_with(|| {
             TextRenderer::new(
                 &self.device,
@@ -2516,6 +2519,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        let mut ui_render_error: Option<String> = None;
         {
             let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2541,13 +2545,21 @@ impl Renderer {
                     ui_target,
                 );
                 if let Some(ui_text) = self.ui_text.as_ref() {
-                    let _ = ui_text.render_layer(layer_idx, &mut pass);
+                    if let Err(err) = ui_text.render_layer(layer_idx, &mut pass) {
+                        if ui_render_error.is_none() {
+                            ui_render_error = Some(err.to_string());
+                        }
+                    }
                 }
             }
         }
         self.queue.submit(Some(encoder.finish()));
 
-        readback_logical_texture(&self.device, &self.queue, target)
+        let pixels = readback_logical_texture(&self.device, &self.queue, target);
+        if let Some(err) = ui_render_error {
+            self.record_ui_text_error("render_layer", err);
+        }
+        pixels
     }
 
     fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
@@ -4638,5 +4650,22 @@ mod tests {
         renderer.detach_surface();
         assert!(!renderer.has_frozen_frame());
         assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    #[test]
+    fn set_font_sources_rejects_empty_slice_without_initializing_text_renderer() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        assert!(renderer.text.is_none());
+        assert!(matches!(
+            renderer.set_font_sources(&[]),
+            Err(RenderError::Text(crate::text::TextError::EmptyFont))
+        ));
+        assert!(
+            renderer.text.is_none(),
+            "rejecting empty font sources must not lazily create an uninitialized TextRenderer"
+        );
+        assert!(!renderer.has_font());
     }
 }

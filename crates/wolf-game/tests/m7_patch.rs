@@ -39,7 +39,8 @@ fn sample_database_bytes() -> Vec<u8> {
         )],
         0xC1,
     )
-    .to_bytes()
+    .try_to_bytes()
+    .expect("serialize synthetic database")
 }
 
 fn write_base_database(base: &Path) -> PathBuf {

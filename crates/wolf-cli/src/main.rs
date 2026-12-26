@@ -4045,8 +4045,7 @@ fn render_capture_frame(
     // which is the order the interpreter produces.
     let native_layout = game.message_layout();
     let rendered_layout = game.rendered_message_layout();
-    if let Some(layout) = native_layout {
-        let message = game.messages.last().expect("layout implies a message");
+    if let (Some(layout), Some(message)) = (native_layout, game.messages.last()) {
         let vars = game.message_vars();
         let preview: String = message.text.chars().take(60).collect();
         let typing = if layout.typing { ", typing" } else { "" };

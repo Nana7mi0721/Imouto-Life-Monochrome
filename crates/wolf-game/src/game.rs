@@ -5396,14 +5396,9 @@ impl Game {
         let choice_count = self.choices.as_ref().map(|choices| choices.options.len());
         if let Some(count) = choice_count {
             if count > 0 {
-                for _ in 0..notches.unsigned_abs() as usize {
-                    if notches > 0 {
-                        self.choice_cursor = (self.choice_cursor + count - 1) % count;
-                    } else {
-                        self.choice_cursor = (self.choice_cursor + 1) % count;
-                    }
-                }
-                self.choice_cursor = self.choice_cursor.min(count - 1);
+                let count_i = count as i128;
+                let cur = (self.choice_cursor % count) as i128;
+                self.choice_cursor = (cur - i128::from(notches)).rem_euclid(count_i) as usize;
             }
             return 0;
         }
@@ -12402,6 +12397,50 @@ mod tests {
         );
         game.apply_desktop_memory_profile();
         assert_eq!(game.asset_cache_byte_limit(), 64 * 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_wheel_wraps_choice_cursor_in_constant_time() {
+        let (root, mut game) = synthetic_game("apply-wheel-o1", Vec::new());
+        game.choices = Some(Choices {
+            options: vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            sources: vec![0, 1, 2],
+            frames: 1,
+        });
+        game.choice_cursor = 0;
+
+        // Positive notch moves up (decrement mod 3): 0 -> 2.
+        game.wheel = 1;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 2);
+
+        // Negative notch moves down (increment mod 3): 2 -> 0.
+        game.wheel = -1;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 0);
+
+        // Multi-wrap positive and negative notches.
+        game.wheel = 7;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 2);
+
+        game.wheel = -7;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 0);
+
+        // Extreme i32 bounds complete in O(1) with exact Euclidean wrapping.
+        // 2147483647 % 3 == 1 => (0 - 2147483647).rem_euclid(3) == 2.
+        game.choice_cursor = 0;
+        game.wheel = i32::MAX;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 2);
+
+        // -2147483648 => (2 - (-2147483648)).rem_euclid(3) == (2 + 2) % 3 == 1.
+        game.wheel = i32::MIN;
+        assert_eq!(game.apply_wheel(), 0);
+        assert_eq!(game.choice_cursor, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1059,7 +1059,9 @@ fn clean_database(
         report.scanned_files.push(file.to_owned());
         return Ok(());
     }
-    let after = database.to_bytes();
+    let after = database
+        .try_to_bytes()
+        .map_err(|error| format!("cannot serialize {file}: {error}"))?;
     verify_database_rewrite(&before, &after, &targets)?;
     if !dry_run {
         write_atomic(&path, &after)?;

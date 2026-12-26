@@ -406,7 +406,7 @@ fn lcm(a: u32, b: u32) -> u32 {
     if a == 0 || b == 0 {
         return 0;
     }
-    a / gcd(a, b) * b
+    (a / gcd(a, b)).saturating_mul(b)
 }
 
 /// Turns a base chip index into a source rectangle inside the tileset base image.
@@ -510,5 +510,13 @@ mod tests {
         assert_eq!(rows, 162..170);
         let (cols, _) = cull_range([10, 10], [-64, -64], [1024, 576], 16);
         assert_eq!(cols, 0..10);
+    }
+
+    #[test]
+    fn lcm_saturates_on_large_coprime_inputs() {
+        assert_eq!(lcm(0, 5), 0);
+        assert_eq!(lcm(6, 4), 12);
+        assert_eq!(lcm(100_000, 100_003), u32::MAX);
+        assert_eq!(lcm(u32::MAX, u32::MAX - 1), u32::MAX);
     }
 }

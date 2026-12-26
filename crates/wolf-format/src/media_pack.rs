@@ -325,7 +325,9 @@ impl Header {
 
     fn decode(bytes: &[u8; HEADER_SIZE as usize], file_len: u64) -> Result<Self, MediaPackError> {
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        let magic: [u8; 8] = bytes[0..8].try_into().expect("header slice is eight bytes");
+        let magic = [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ];
         match (version, magic) {
             (1, MAGIC_V1) | (2, MAGIC) => {}
             (1 | 2, _) => return Err(corrupt("bad magic for the declared version")),
@@ -1060,6 +1062,8 @@ impl MediaPackWriter {
             // Close the handle before renaming so Windows does not reject the swap.
             drop(out);
             std::fs::rename(&temp, output).map_err(|source| io_error(output, source))?;
+            #[cfg(unix)]
+            sync_parent_dir(output);
             Ok(PackStats {
                 files: entries.len(),
                 compressed_files,
@@ -1073,6 +1077,19 @@ impl MediaPackWriter {
             let _ = std::fs::remove_file(&temp);
         }
         result
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(handle) = std::fs::File::open(dir) {
+        // Best-effort directory entry durability after rename; filesystems
+        // that reject directory fsync must not turn a completed pack into an error.
+        let _ = handle.sync_all();
     }
 }
 
@@ -1136,8 +1153,12 @@ fn xor_bytes(bytes: &mut [u8], absolute_offset: u64) {
         let mut dst_chunks = bytes[done..done + take].chunks_exact_mut(8);
         let mut src_chunks = stream[within..within + take].chunks_exact(8);
         for (dst, src) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
-            let a = u64::from_ne_bytes(dst.try_into().expect("8-byte chunk"));
-            let b = u64::from_ne_bytes(src.try_into().expect("8-byte chunk"));
+            let a = u64::from_ne_bytes([
+                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+            ]);
+            let b = u64::from_ne_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
             dst.copy_from_slice(&(a ^ b).to_ne_bytes());
         }
         for (dst, &src) in dst_chunks

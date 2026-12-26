@@ -230,8 +230,6 @@ pub fn load_into(game: &mut Game, path: &Path) -> Result<LoadedSave, String> {
     let save =
         SaveFile::parse(&bytes).map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
     let loaded = apply(game, &save);
-    game.ce258_running = false;
-    game.auto_saved_frames = 0;
     if !loaded.checksum_valid {
         let message = format!(
             "SaveChecksum: {} has a mismatched checksum (stored {}, computed {}); loaded anyway",
@@ -246,6 +244,8 @@ pub fn load_into(game: &mut Game, path: &Path) -> Result<LoadedSave, String> {
 
 /// Applies an already parsed save. Kept separate so tests can build a \`SaveFile\` in memory.
 pub fn apply(game: &mut Game, save: &SaveFile) -> LoadedSave {
+    game.ce258_running = false;
+    game.auto_saved_frames = 0;
     // A load starts a different conversation; the M5-F transcript belongs to the scene
     // the player was in, not to the variables the save replaces. Transient prompts,
     // tint and transition belong to the previous scene too.
@@ -1379,6 +1379,38 @@ mod tests {
         std::fs::write(&backup, &flipped_backup).expect("write bit-flipped .prev");
         assert!(!has_valid_previous_save(&path));
         assert!(recover_previous_save(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_resets_ce258_running_and_auto_saved_frames() {
+        use wolf_format::commonevent::CommonEventData;
+
+        let dir = scratch_dir("apply-resets-auto-save-state");
+        let basic = dir.join("BasicData");
+        std::fs::create_dir_all(&basic).expect("BasicData dir");
+        let mut empty_ce = Vec::with_capacity(16);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC);
+        empty_ce.push(0x00);
+        empty_ce.extend_from_slice(&CommonEventData::MAGIC_TYPE);
+        empty_ce.push(0x8F);
+        empty_ce.extend_from_slice(&0u32.to_le_bytes());
+        empty_ce.push(0x8F);
+        std::fs::write(basic.join("CommonEvent.dat"), &empty_ce).expect("write CommonEvent.dat");
+
+        let mut game = Game::new(&dir).expect("synthetic game");
+        game.ce258_running = true;
+        game.auto_saved_frames = 42;
+
+        let save = synthetic_save_for_tests();
+        let _ = apply(&mut game, &save);
+
+        assert!(!game.ce258_running, "apply must clear ce258_running");
+        assert_eq!(
+            game.auto_saved_frames, 0,
+            "apply must clear auto_saved_frames"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

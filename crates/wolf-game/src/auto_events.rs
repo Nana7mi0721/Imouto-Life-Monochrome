@@ -309,7 +309,10 @@ impl AutoEvents {
                     self.latched[index] = true;
                     true
                 }
-                None => false,
+                None => {
+                    self.latched[index] = false;
+                    false
+                }
             }
         } else {
             if let Some(pos) = self.extra_running.iter().position(|&(id, _)| id == event) {
@@ -375,13 +378,9 @@ impl AutoEvents {
             .flatten()
             .filter(|&instance| vm.instance(instance).is_some())
             .count();
-        if !self.extra_running.is_empty() {
-            report.running += self
-                .extra_running
-                .iter()
-                .filter(|(_, instance)| vm.instance(*instance).is_some())
-                .count();
-        }
+        self.extra_running
+            .retain(|(_, instance)| vm.instance(*instance).is_some());
+        report.running += self.extra_running.len();
         report
     }
 }
@@ -872,5 +871,65 @@ mod tests {
         let report = auto.sync(&mut vm);
         assert_eq!(report.started, 2);
         assert_eq!(auto.running_ids(), vec![10, 30]);
+    }
+
+    #[test]
+    fn sync_prunes_finished_extra_running_entries() {
+        let mut data = synthetic_parallel_data(0, Vec::new());
+        data.events[0].id = 10;
+        let mut untracked = data.events[0].clone();
+        untracked.id = 20;
+        untracked.raw_condition = 0x20; // run_condition 0 (untracked -> extra_running)
+        data.events.push(untracked);
+
+        let mut vm = Vm::new(ProgramSet::from_common_events(&data));
+        let mut auto = AutoEvents::from_common_events(&data);
+
+        assert!(auto.restart(20, &mut vm));
+        assert_eq!(auto.running_count(), 1);
+        assert!(auto.instance(20).is_some());
+
+        // Stepping one frame lets the blank untracked event finish.
+        let mut host = Quiet;
+        vm.step_frame(&mut host);
+
+        let report = auto.sync(&mut vm);
+        assert_eq!(report.running, 0);
+        assert_eq!(
+            auto.running_count(),
+            0,
+            "sync must prune finished extra_running entries"
+        );
+        assert!(auto.instance(20).is_none());
+        assert!(auto.running_ids().is_empty());
+    }
+
+    #[test]
+    fn failed_restart_clears_latch_so_one_shot_event_can_retry() {
+        // CE43 is one-shot (edge-triggered via `latched`), so if an explicit
+        // restart fails its latch must clear or subsequent syncs can never retry.
+        let mut data = synthetic_parallel_data(0, Vec::new());
+        data.events[0].id = 43;
+        data.events[0].condition_value = 0;
+
+        let mut vm = Vm::new(ProgramSet::from_common_events(&data));
+        let mut auto = AutoEvents::from_common_events(&data);
+        auto.set_title_menu_active(true);
+
+        // First sync latches CE43 and starts it.
+        let report = auto.sync(&mut vm);
+        assert_eq!(report.started, 1);
+
+        // Simulate a restart failure (e.g. missing program / start failure).
+        let mut empty_vm = Vm::new(ProgramSet::default());
+        assert!(!auto.restart(43, &mut empty_vm));
+
+        // Because restart cleared `latched[index]`, the next sync starts CE43 again.
+        let report = auto.sync(&mut vm);
+        assert_eq!(
+            report.started, 1,
+            "cleared latch must allow sync to retry CE43"
+        );
+        assert!(auto.instance(43).is_some());
     }
 }
