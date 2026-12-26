@@ -59,6 +59,12 @@ pub const MAX_DELTA_PIXELS: u64 = 4096 * 4096;
 /// decode it again on every frame. All other images are evicted first.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Decoded RGBA cache budget for desktop sessions (64 MiB).
+///
+/// Desktop S3b night UI keeps ~57 MiB decoded; 64 MiB avoids LRU thrashing and
+/// matches Godot `GameView.gd::DESKTOP_ASSET_CACHE_BYTES`.
+pub const DESKTOP_ASSET_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decoded RGBA cache budget for mobile low-memory profiles (96 MiB).
 pub const MOBILE_LOW_MEMORY_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
