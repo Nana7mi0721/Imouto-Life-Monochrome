@@ -28,8 +28,8 @@ use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracke
 use crate::session::ShellSession;
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
-    ModalDecision, ModalKind, QuickSettingsClick, RETURN_TITLE_RECT, SAVE_EXPORT_RECT,
-    SAVE_IMPORT_RECT,
+    ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
+    SAVE_RETURN_RECT,
 };
 use crate::window_polish::{
     clamp_window_rect_to_monitors, load_embedded_platform_window_icon, MonitorBounds,
@@ -1047,19 +1047,19 @@ impl DesktopApp {
     fn update_pointer_hover(&mut self, lx: f32, ly: f32) -> bool {
         if let Some(modal) = self.session.overlay.modal.as_mut() {
             modal.on_mouse_move(lx, ly);
-            let rt_changed = self.session.set_return_title_hovered(false);
+            let rt_changed = self.session.set_save_return_hovered(false);
             let st_changed = self.session.set_save_transfer_hover(false, false);
             return rt_changed || st_changed;
         }
         if self.session.overlay.quick_settings.open {
             self.session.overlay.quick_settings.on_mouse_move(lx, ly);
-            let rt_changed = self.session.set_return_title_hovered(false);
+            let rt_changed = self.session.set_save_return_hovered(false);
             let st_changed = self.session.set_save_transfer_hover(false, false);
             return rt_changed || st_changed;
         }
         let rt_changed = self
             .session
-            .set_return_title_hovered(RETURN_TITLE_RECT.contains(lx, ly));
+            .set_save_return_hovered(SAVE_RETURN_RECT.contains(lx, ly));
         let st_changed = self.session.set_save_transfer_hover(
             SAVE_EXPORT_RECT.contains(lx, ly),
             SAVE_IMPORT_RECT.contains(lx, ly),
@@ -1072,7 +1072,7 @@ impl DesktopApp {
         if self.handle_overlay_left_click(event_loop, lx, ly) {
             return true;
         }
-        if self.session.return_title_button_visible() && RETURN_TITLE_RECT.contains(lx, ly) {
+        if self.session.save_return_button_visible() && SAVE_RETURN_RECT.contains(lx, ly) {
             self.session.open_return_to_title_modal();
             return true;
         }
@@ -1473,7 +1473,7 @@ impl ApplicationHandler for DesktopApp {
         self.edge_swipe.reset();
         self.session.quick_dock.reset_input();
         self.session.update_release_guard(false);
-        self.session.set_return_title_hovered(false);
+        self.session.set_save_return_hovered(false);
         self.session.set_save_transfer_hover(false, false);
         self.session.on_focus_lost(true);
         self.session.persist_dirty_settings();
@@ -1530,7 +1530,7 @@ impl ApplicationHandler for DesktopApp {
                 self.edge_swipe.reset();
                 self.session.quick_dock.reset_input();
                 self.session.update_release_guard(false);
-                self.session.set_return_title_hovered(false);
+                self.session.set_save_return_hovered(false);
                 self.session.set_save_transfer_hover(false, false);
                 self.session.input.clear_on_focus_loss();
                 self.sync_audio_lifecycle();
@@ -1618,7 +1618,7 @@ impl ApplicationHandler for DesktopApp {
                 self.last_cursor = [-1, -1];
                 self.session.input.set_mouse_pos([-1, -1]);
                 self.session.overlay.quick_settings.clear_hover();
-                let rt_changed = self.session.set_return_title_hovered(false);
+                let rt_changed = self.session.set_save_return_hovered(false);
                 let st_changed = self.session.set_save_transfer_hover(false, false);
                 if rt_changed || st_changed {
                     self.had_input_since_step = true;
@@ -1804,8 +1804,8 @@ impl ApplicationHandler for DesktopApp {
                             }
                             TouchGesture::SingleTap(tap) => {
                                 let (tx, ty) = (tap[0] as f32, tap[1] as f32);
-                                if self.session.return_title_button_visible()
-                                    && RETURN_TITLE_RECT.contains(tx, ty)
+                                if self.session.save_return_button_visible()
+                                    && SAVE_RETURN_RECT.contains(tx, ty)
                                 {
                                     self.session.open_return_to_title_modal();
                                 } else if self.session.save_transfer_buttons_visible()

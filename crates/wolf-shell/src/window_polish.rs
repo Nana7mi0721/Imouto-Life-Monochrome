@@ -23,8 +23,11 @@ const ICON_TITLEBAR_32_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar
 /// Embedded 40×40 PNG titlebar icon (250% DPI).
 const ICON_TITLEBAR_40_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_40.png");
 
-/// Embedded 48×48 PNG titlebar/taskbar icon (300% DPI).
+/// Embedded 48×48 PNG titlebar icon (300% DPI).
 const ICON_TITLEBAR_48_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_48.png");
+
+/// Embedded 48×48 monochrome PNG taskbar / Alt-Tab icon matching `icon_windows.png` / `icon_windows.ico`.
+const ICON_TASKBAR_48_PNG: &[u8] = include_bytes!("../../../godot/icon_taskbar_48.png");
 
 /// Minimum restored window width accepted by [`clamp_window_rect_to_monitors`].
 pub const MIN_RESTORE_WIDTH: u32 = 320;
@@ -75,10 +78,13 @@ pub fn titlebar_icon_png_bytes(scale_factor: f64) -> &'static [u8] {
     }
 }
 
-/// Returns the embedded 48×48 PNG bytes intended for taskbar and Alt-Tab icons.
+/// Returns the embedded 48×48 monochrome PNG bytes intended for taskbar and Alt-Tab icons.
+///
+/// Uses the monochrome imouto 48×48 artwork matching `icon_windows.png` / `icon_windows.ico`,
+/// distinct from the colored titlebar head crop used for `ICON_SMALL`.
 #[must_use]
 pub const fn taskbar_icon_png_bytes() -> &'static [u8] {
-    ICON_TITLEBAR_48_PNG
+    ICON_TASKBAR_48_PNG
 }
 
 /// Decodes embedded PNG bytes into a [`winit::window::Icon`].
@@ -315,6 +321,52 @@ mod tests {
                 "load_embedded_platform_window_icon failed for scale {scale}"
             );
         }
+    }
+
+    #[test]
+    fn taskbar_icon_is_monochrome_and_distinct_from_colored_titlebar_icon() {
+        let taskbar_bytes = taskbar_icon_png_bytes();
+        assert_ne!(taskbar_bytes, ICON_TITLEBAR_48_PNG);
+
+        let taskbar_rgba =
+            image::load_from_memory_with_format(taskbar_bytes, image::ImageFormat::Png)
+                .expect("taskbar PNG icon must decode")
+                .into_rgba8();
+        assert_eq!(taskbar_rgba.dimensions(), (48, 48));
+
+        let mut visible_pixels = 0usize;
+        for pixel in taskbar_rgba.pixels() {
+            let [r, g, b, a] = pixel.0;
+            if a > 0 {
+                visible_pixels += 1;
+                let max_rgb = r.max(g).max(b);
+                let min_rgb = r.min(g).min(b);
+                assert!(
+                    max_rgb - min_rgb <= 8,
+                    "taskbar icon pixel ({r}, {g}, {b}, {a}) exceeds monochrome tolerance"
+                );
+            }
+        }
+        assert!(
+            visible_pixels > 0,
+            "taskbar icon must contain visible non-transparent pixels"
+        );
+
+        let titlebar_48_bytes = titlebar_icon_png_bytes(3.0);
+        assert_eq!(titlebar_48_bytes, ICON_TITLEBAR_48_PNG);
+
+        let titlebar_rgba =
+            image::load_from_memory_with_format(titlebar_48_bytes, image::ImageFormat::Png)
+                .expect("titlebar 48x48 PNG icon must decode")
+                .into_rgba8();
+        let has_colored_pixel = titlebar_rgba.pixels().any(|pixel| {
+            let [r, g, b, a] = pixel.0;
+            a > 0 && r.max(g).max(b) - r.min(g).min(b) > 8
+        });
+        assert!(
+            has_colored_pixel,
+            "titlebar 48x48 icon should retain colored artwork"
+        );
     }
 
     #[test]

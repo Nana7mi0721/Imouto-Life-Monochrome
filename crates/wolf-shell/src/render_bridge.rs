@@ -35,6 +35,15 @@ pub const ATLAS_TEXTURE_TIER_ROWS: u32 = 512;
 /// and pause cursor). Sits above every picture slot, including the `12xxx` save grid.
 pub const UI_Z: i32 = 1_000_000;
 
+/// Draw order for the save-page notice and in-game return button, matching Godot SAVE_NOTICE_Z.
+pub const SAVE_NOTICE_Z: i32 = 99_990;
+
+/// Retail asset path for the in-game save-page return-to-title arrow button.
+pub const SAVE_RETURN_TEXTURE_FILE: &str = "Picture/endbutton.png";
+
+/// Internal negative picture slot ID used when packing the save-page return button sprite.
+pub const SAVE_RETURN_SPRITE_SLOT: i32 = -100_001;
+
 /// Draw-order Z coordinate for a WOLF picture slot, matching `wolf-gdext`.
 ///
 /// Picture slots `2998` (engine hand cursor) and `2999` (script pointer) ride above
@@ -216,6 +225,9 @@ pub struct FramePerfSample {
     /// True when `renderer.is_device_lost()` was set and GPU submission was skipped
     /// so the outer app loop can rebuild [`Renderer`] and call [`RenderBridge::on_renderer_rebuilt`].
     pub device_lost: bool,
+    /// True when `Picture/endbutton.png` was successfully packed for the in-game
+    /// save-grid return-to-title button on this frame.
+    pub save_return_textured: bool,
 }
 
 /// Persistent per-session bridge owning the multi-page CPU atlas and frame scratch buffers.
@@ -225,6 +237,7 @@ pub struct RenderBridge {
     last_atlas_revision: u64,
     pending_gpu_clear: bool,
     needs_renderer_rebuild: bool,
+    save_return_textured: bool,
     uploaded_revisions: Vec<u64>,
     uploaded_sizes: Vec<[u32; 2]>,
     scratch_pixels: Vec<u8>,
@@ -254,6 +267,7 @@ impl RenderBridge {
             last_atlas_revision: 0,
             pending_gpu_clear: true,
             needs_renderer_rebuild: false,
+            save_return_textured: false,
             uploaded_revisions: Vec::new(),
             uploaded_sizes: Vec::new(),
             scratch_pixels: Vec::new(),
@@ -295,6 +309,13 @@ impl RenderBridge {
         self.needs_renderer_rebuild
     }
 
+    /// Returns `true` when the last [`Self::prepare_frame`] packed `Picture/endbutton.png`
+    /// for the in-game save-grid return-to-title button.
+    #[must_use]
+    pub const fn save_return_textured(&self) -> bool {
+        self.save_return_textured
+    }
+
     /// Resets CPU atlas state and GPU upload tracking after the caller rebuilds
     /// [`Renderer`] following a `DeviceLost` event.
     pub fn on_renderer_rebuilt(&mut self) {
@@ -304,6 +325,7 @@ impl RenderBridge {
         self.last_atlas_revision = 0;
         self.pending_gpu_clear = true;
         self.needs_renderer_rebuild = false;
+        self.save_return_textured = false;
     }
 
     /// Recovers from a GPU `DeviceLost` event by dropping all CPU and GPU atlas
@@ -345,6 +367,7 @@ impl RenderBridge {
         //    flag intact for the app loop to detect and rebuild `Renderer`.
         if renderer.is_device_lost() {
             self.needs_renderer_rebuild = true;
+            self.save_return_textured = false;
             return FramePerfSample {
                 device_lost: true,
                 ..FramePerfSample::default()
@@ -450,6 +473,30 @@ impl RenderBridge {
             }
         }
 
+        // Pack the retail in-game save-page return-to-title arrow sprite above the
+        // `12xxx` save grid (`SAVE_NOTICE_Z`) and below pointer slots `2998`/`2999`.
+        let mut save_return_textured = false;
+        if !clean_view && game.save_grid_open() && !game.on_title_screen() {
+            if let Some((w, h)) = game.assets.texture_size(SAVE_RETURN_TEXTURE_FILE) {
+                if w > 0 && h > 0 {
+                    let rect = crate::ui_state::SAVE_RETURN_RECT;
+                    if let Some(entry) = sprite_from_with(
+                        &mut self.atlas,
+                        &mut game.assets,
+                        SAVE_RETURN_TEXTURE_FILE,
+                        SAVE_RETURN_SPRITE_SLOT,
+                        [0, 0, w, h],
+                        [rect.x, rect.y, rect.w, rect.h],
+                        1.0,
+                    ) {
+                        self.scratch_raw_sprites.push((entry, SAVE_NOTICE_Z));
+                        save_return_textured = true;
+                    }
+                }
+            }
+        }
+        self.save_return_textured = save_return_textured;
+
         // 6. Sync dirty atlas pages BEFORE converting sprite UVs so every page's
         //    uploaded tier dimensions are finalized in `self.uploaded_sizes`.
         let sync_started = Instant::now();
@@ -519,6 +566,7 @@ impl RenderBridge {
             sprite_count: self.scratch_sprites.len(),
             text_count: self.scratch_texts.len(),
             device_lost: false,
+            save_return_textured,
         }
     }
 
@@ -660,7 +708,7 @@ mod tests {
     use super::{
         ap_gauge_batch, convert_screen_overlay, drain_atlas_warnings_into, is_hidden_ui_slot,
         layered_text_from_message_run, layered_text_from_quad, paged_sprite_from_quad, rescale_uv,
-        sprite_z, upload_tier_size, ATLAS_MAX_PAGES, UI_Z,
+        sprite_z, upload_tier_size, ATLAS_MAX_PAGES, SAVE_NOTICE_Z, UI_Z,
     };
 
     #[test]
@@ -672,6 +720,15 @@ mod tests {
         assert_eq!(sprite_z(2998), UI_Z + 100);
         assert_eq!(sprite_z(2999), UI_Z + 100);
         assert_eq!(sprite_z(3000), 3000);
+    }
+
+    #[test]
+    fn save_notice_z_sits_between_save_grid_and_pointer_slots() {
+        const {
+            assert!(SAVE_NOTICE_Z > 12_999);
+            assert!(SAVE_NOTICE_Z < sprite_z(2998));
+            assert!(SAVE_NOTICE_Z < sprite_z(2999));
+        }
     }
 
     #[test]
@@ -833,6 +890,7 @@ mod tests {
     #[test]
     fn on_renderer_rebuilt_clears_atlas_and_tracking_preserving_revision() {
         let mut bridge = super::RenderBridge::new();
+        assert!(!bridge.save_return_textured());
         let img = ImageData {
             width: 32,
             height: 32,
@@ -843,10 +901,12 @@ mod tests {
         bridge.uploaded_revisions.push(1);
         bridge.uploaded_sizes.push([1024, 512]);
         bridge.needs_renderer_rebuild = true;
+        bridge.save_return_textured = true;
 
         bridge.on_renderer_rebuilt();
 
         assert!(!bridge.needs_renderer_rebuild());
+        assert!(!bridge.save_return_textured());
         assert!(bridge.atlas().is_empty());
         assert!(bridge.atlas().total_revision() > rev_before);
         assert!(bridge.uploaded_revisions.is_empty());

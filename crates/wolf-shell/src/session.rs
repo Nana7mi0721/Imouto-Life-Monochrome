@@ -48,6 +48,58 @@ use crate::ui_state::{
 /// Consecutive idle frames required before static-scene idle throttling engages (3 s at 60 Hz).
 pub const IDLE_THROTTLE_AFTER_FRAMES: u64 = 180;
 
+/// Minimum allowed decoded RGBA asset cache budget in MiB.
+pub const ASSET_CACHE_MIN_MB: u32 = 16;
+
+/// Maximum allowed decoded RGBA asset cache budget in MiB.
+pub const ASSET_CACHE_MAX_MB: u32 = 512;
+
+/// Resolves the decoded RGBA asset cache byte budget from CLI `--asset-cache-mb`,
+/// optional `WOLF_ASSET_CACHE_MB` environment variable (clamped to `16..=512` MiB),
+/// and the platform profile default (`64 MiB` desktop / `96 MiB` mobile touch).
+#[must_use]
+pub fn resolve_asset_cache_bytes(
+    cli_mb: Option<u32>,
+    env_mb: Option<&str>,
+    touch_mode: bool,
+) -> usize {
+    if let Some(mb) = cli_mb {
+        let clamped = mb.clamp(ASSET_CACHE_MIN_MB, ASSET_CACHE_MAX_MB);
+        return (clamped as usize) * 1024 * 1024;
+    }
+    if let Some(raw) = env_mb {
+        if let Ok(mb) = raw.trim().parse::<u32>() {
+            let clamped = mb.clamp(ASSET_CACHE_MIN_MB, ASSET_CACHE_MAX_MB);
+            return (clamped as usize) * 1024 * 1024;
+        }
+    }
+    if touch_mode {
+        wolf_game::assets::MOBILE_LOW_MEMORY_CACHE_BYTES
+    } else {
+        wolf_game::assets::DESKTOP_ASSET_CACHE_BYTES
+    }
+}
+
+fn apply_session_memory_profile(game: &mut Game, opts: &LaunchOptions) {
+    let env_mb = std::env::var("WOLF_ASSET_CACHE_MB").ok();
+    let env_parsed = env_mb
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    if opts.asset_cache_mb.is_none() && env_parsed.is_none() {
+        if opts.touch_mode {
+            game.apply_mobile_low_memory_profile();
+        } else {
+            game.apply_desktop_memory_profile();
+        }
+    } else {
+        game.set_asset_cache_byte_limit(resolve_asset_cache_bytes(
+            opts.asset_cache_mb,
+            env_mb.as_deref(),
+            opts.touch_mode,
+        ));
+    }
+}
+
 /// Per-frame timing, upload, and control summary returned by [`ShellSession::step_and_render`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepSummary {
@@ -334,7 +386,7 @@ pub struct ShellSession {
     active_saf_import_path: Option<PathBuf>,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
-    return_title_hovered: bool,
+    save_return_hovered: bool,
     save_export_hovered: bool,
     save_import_hovered: bool,
     gamepad_cursor_overlay: Option<([f32; 2], f32, bool)>,
@@ -456,9 +508,7 @@ impl ShellSession {
         crate::lifecycle::set_stage("game_data_loaded");
         flight.record("game_data_loaded");
 
-        if let Some(mb) = opts.asset_cache_mb {
-            game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
-        }
+        apply_session_memory_profile(&mut game, opts);
         if opts.touch_mode {
             game.set_touch_mode(true);
         }
@@ -569,7 +619,7 @@ impl ShellSession {
             active_saf_import_path: None,
             last_auto_saved_banner: false,
             shutdown_done: false,
-            return_title_hovered: false,
+            save_return_hovered: false,
             save_export_hovered: false,
             save_import_hovered: false,
             gamepad_cursor_overlay: None,
@@ -696,7 +746,8 @@ impl ShellSession {
             save_grid_loading,
             in_submenu: self.game.in_submenu(),
             clean_view: self.overlay.clean_view,
-            return_title_hovered: self.return_title_hovered,
+            save_return_hovered: self.save_return_hovered,
+            save_return_textured: self.render_bridge.save_return_textured(),
             save_export_hovered: self.save_export_hovered,
             save_import_hovered: self.save_import_hovered,
         }
@@ -1023,7 +1074,7 @@ impl ShellSession {
         self.delete_bg_resume_snapshot();
         self.save_export_hovered = false;
         self.save_import_hovered = false;
-        self.return_title_hovered = false;
+        self.save_return_hovered = false;
         self.touch_skip_active = false;
         self.quick_dock.collapse();
         self.quick_dock.suppress_skip();
@@ -1037,9 +1088,7 @@ impl ShellSession {
             &self.save_dir,
             self.media_pack.clone(),
         ) {
-            if let Some(mb) = self.opts.asset_cache_mb {
-                fresh_game.set_asset_cache_bytes((mb as usize).saturating_mul(1024 * 1024));
-            }
+            apply_session_memory_profile(&mut fresh_game, &self.opts);
             if self.opts.touch_mode {
                 fresh_game.set_touch_mode(true);
             }
@@ -1101,23 +1150,23 @@ impl ShellSession {
         self.overlay.show_toast("已重新加载存档", 2.2);
     }
 
-    /// Returns `true` when the subtle in-game return-to-title pill is visible and clickable.
+    /// Returns `true` when the in-game save-page return-to-title ("结束") button is visible and clickable.
     #[must_use]
-    pub fn return_title_button_visible(&self) -> bool {
+    pub fn save_return_button_visible(&self) -> bool {
         !self.game.on_title_screen()
-            && !self.game.save_grid_open()
+            && self.game.save_grid_open()
             && !self.overlay.clean_view
             && !self.overlay.any_blocking_overlay()
     }
 
-    /// Updates pointer hover state for the in-game return-to-title pill.
+    /// Updates pointer hover state for the in-game save-page return-to-title ("结束") button.
     /// Returns `true` when the hover state changed.
-    pub fn set_return_title_hovered(&mut self, hovered: bool) -> bool {
-        let effective = hovered && self.return_title_button_visible();
-        if self.return_title_hovered == effective {
+    pub fn set_save_return_hovered(&mut self, hovered: bool) -> bool {
+        let effective = hovered && self.save_return_button_visible();
+        if self.save_return_hovered == effective {
             return false;
         }
-        self.return_title_hovered = effective;
+        self.save_return_hovered = effective;
         true
     }
 
@@ -1127,7 +1176,7 @@ impl ShellSession {
         if self.overlay.any_blocking_overlay() || self.game.on_title_screen() {
             return;
         }
-        self.return_title_hovered = false;
+        self.save_return_hovered = false;
         self.overwrite_guard.release_guard = true;
         self.input.clear_on_focus_loss();
         self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
@@ -1164,7 +1213,7 @@ impl ShellSession {
         else {
             return false;
         };
-        self.return_title_hovered = false;
+        self.save_return_hovered = false;
         self.input.clear_on_focus_loss();
         self.overlay.modal = Some(ModalState::new(modal_kind));
         true
@@ -1756,6 +1805,17 @@ impl ShellSession {
                 }
                 false
             }
+            (ModalKind::OverwriteSave { slot, .. }, ModalDecision::Secondary) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                self.touch_skip_active = false;
+                let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
+                self.flight.record(&format!("load save_slot={slot:02}"));
+                if self.game.request_load(&path).is_err() {
+                    self.overlay.show_toast("读取存档失败", 2.5);
+                }
+                false
+            }
             (ModalKind::OverwriteSave { .. }, ModalDecision::Cancel) => {
                 self.overwrite_guard.cancel();
                 self.input.clear_on_focus_loss();
@@ -1881,7 +1941,7 @@ impl ShellSession {
                 self.overwrite_guard.release_guard = true;
                 false
             }
-            (_, ModalDecision::Cancel) => {
+            (_, ModalDecision::Cancel | ModalDecision::Secondary) => {
                 self.overwrite_guard.cancel();
                 false
             }
@@ -4053,6 +4113,278 @@ mod tests {
         assert!(memory_log.contains("resize 1280x720"));
         assert!(memory_log.contains("shutdown reason=event_loop_error"));
         assert!(memory_log.contains("[clean_exit]"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_asset_cache_bytes_respects_cli_env_clamping_and_platform_defaults() {
+        const MIB: usize = 1024 * 1024;
+
+        // Platform defaults when neither CLI nor env is provided.
+        assert_eq!(
+            resolve_asset_cache_bytes(None, None, false),
+            wolf_game::assets::DESKTOP_ASSET_CACHE_BYTES
+        );
+        assert_eq!(resolve_asset_cache_bytes(None, None, false), 64 * MIB);
+        assert_eq!(
+            resolve_asset_cache_bytes(None, None, true),
+            wolf_game::assets::MOBILE_LOW_MEMORY_CACHE_BYTES
+        );
+        assert_eq!(resolve_asset_cache_bytes(None, None, true), 96 * MIB);
+
+        // Env var valid values and 16..=512 MiB clamping.
+        assert_eq!(resolve_asset_cache_bytes(None, Some("80"), false), 80 * MIB);
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some(" 128 "), true),
+            128 * MIB
+        );
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some("4"), false),
+            (ASSET_CACHE_MIN_MB as usize) * MIB
+        );
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some("0"), true),
+            (ASSET_CACHE_MIN_MB as usize) * MIB
+        );
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some("1024"), false),
+            (ASSET_CACHE_MAX_MB as usize) * MIB
+        );
+
+        // Invalid / empty env strings fall back to platform defaults.
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some("nope"), false),
+            64 * MIB
+        );
+        assert_eq!(resolve_asset_cache_bytes(None, Some(""), false), 64 * MIB);
+        assert_eq!(
+            resolve_asset_cache_bytes(None, Some("nope"), true),
+            96 * MIB
+        );
+        assert_eq!(resolve_asset_cache_bytes(None, Some(""), true), 96 * MIB);
+
+        // CLI override takes precedence over env var and is clamped to 16..=512 MiB.
+        assert_eq!(
+            resolve_asset_cache_bytes(Some(200), Some("80"), false),
+            200 * MIB
+        );
+        assert_eq!(
+            resolve_asset_cache_bytes(Some(4), Some("80"), false),
+            (ASSET_CACHE_MIN_MB as usize) * MIB
+        );
+        assert_eq!(
+            resolve_asset_cache_bytes(Some(999), Some("80"), true),
+            (ASSET_CACHE_MAX_MB as usize) * MIB
+        );
+    }
+
+    #[test]
+    fn session_open_and_reload_apply_desktop_and_touch_memory_profiles() {
+        const MIB: usize = 1024 * 1024;
+        let root = create_synthetic_bootable_data_root("memory_profile");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let env_mb = std::env::var("WOLF_ASSET_CACHE_MB").ok();
+        let expected_desktop = resolve_asset_cache_bytes(None, env_mb.as_deref(), false);
+        let expected_touch = resolve_asset_cache_bytes(None, env_mb.as_deref(), true);
+        if env_mb.is_none() {
+            assert_eq!(expected_desktop, 64 * MIB);
+            assert_eq!(expected_touch, 96 * MIB);
+        }
+
+        // Desktop profile applies 64 MiB on open and preserves it across reload.
+        let desktop_opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            touch_mode: false,
+            ..LaunchOptions::default()
+        };
+        let mut desktop = ShellSession::open(&desktop_opts, true).expect("open desktop session");
+        assert_eq!(desktop.game.asset_cache_byte_limit(), expected_desktop);
+        desktop.reload_after_save_transfer();
+        assert_eq!(desktop.game.asset_cache_byte_limit(), expected_desktop);
+
+        // Touch profile applies 96 MiB on open and preserves it across reload.
+        let touch_opts = LaunchOptions {
+            touch_mode: true,
+            ..desktop_opts.clone()
+        };
+        let mut touch = ShellSession::open(&touch_opts, true).expect("open touch session");
+        assert_eq!(touch.game.asset_cache_byte_limit(), expected_touch);
+        touch.reload_after_save_transfer();
+        assert_eq!(touch.game.asset_cache_byte_limit(), expected_touch);
+
+        // Explicit CLI override takes precedence and survives reload.
+        let cli_opts = LaunchOptions {
+            asset_cache_mb: Some(128),
+            ..desktop_opts
+        };
+        let mut custom = ShellSession::open(&cli_opts, true).expect("open cli-override session");
+        assert_eq!(custom.game.asset_cache_byte_limit(), 128 * MIB);
+        custom.reload_after_save_transfer();
+        assert_eq!(custom.game.asset_cache_byte_limit(), 128 * MIB);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_save_secondary_cancels_overwrite_holds_release_guard_and_queues_load() {
+        let root = create_synthetic_bootable_data_root("overwrite_secondary_load");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        // Plant an existing SaveData02.sav so `Game::request_load` succeeds.
+        let slot2_path = root.join("Save").join("SaveData02.sav");
+        fs::write(&slot2_path, synthetic_valid_save("slot2")).expect("write SaveData02.sav");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // Intercept an occupied save slot and arm a pending overwrite click.
+        let modal_kind = session
+            .overwrite_guard
+            .begin_intercept(2, [366, 256], true, false)
+            .expect("occupied non-loading slot must intercept");
+        session.overlay.modal = Some(ModalState::new(modal_kind));
+        session.touch_skip_active = true;
+        session.input.latch_key_press(KeyCode::Enter);
+
+        // Selecting the middle "读取此存档" button (ModalDecision::Secondary) discards
+        // the pending overwrite click, keeps release_guard active, clears touch_skip,
+        // records the flight event, and queues loading SaveData02.sav without error toast.
+        assert!(!session.handle_modal_decision(ModalDecision::Secondary));
+        assert!(session.overlay.modal.is_none());
+        assert_eq!(session.overwrite_guard.pending_overwrite_center, None);
+        assert_eq!(session.overwrite_guard.confirmed_overwrite_click, None);
+        assert!(session.release_guard_active());
+        assert!(!session.touch_skip_active());
+        assert!(session.overlay.toast.is_none());
+        assert!(session.flight.serialized().contains("load save_slot=02"));
+        assert!(
+            !session.game.can_idle_throttle(),
+            "queued SaveRequest::Load must keep runtime active for next frame"
+        );
+
+        // Missing slot file still cancels overwrite, holds release_guard, and shows toast.
+        let missing_modal = session
+            .overwrite_guard
+            .begin_intercept(4, [366, 488], true, false)
+            .expect("occupied slot 4 intercept");
+        session.overlay.modal = Some(ModalState::new(missing_modal));
+        assert!(!session.handle_modal_decision(ModalDecision::Secondary));
+        assert_eq!(session.overwrite_guard.pending_overwrite_center, None);
+        assert!(session.release_guard_active());
+        assert_eq!(
+            session.overlay.toast.as_ref().map(|t| t.message.as_str()),
+            Some("读取存档失败")
+        );
+
+        // Non-OverwriteSave modals treat Secondary safely as Cancel.
+        session.overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
+        session.overwrite_guard.release_guard = false;
+        assert!(!session.handle_modal_decision(ModalDecision::Secondary));
+        assert!(session.overlay.modal.is_none());
+        assert!(session.release_guard_active());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_return_button_visible_only_on_ingame_save_grid_and_never_on_bedroom_or_title() {
+        let root = create_synthetic_bootable_data_root("save_return_visibility");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        // 1. Title screen (even with CE131 open) must never show the in-game save-return button.
+        assert!(session.game.on_title_screen());
+        assert!(!session.save_return_button_visible());
+        assert!(!session.set_save_return_hovered(true));
+        let ce131 = Arc::new(wolf_vm::program::Program::from_slots(
+            131,
+            "save_grid",
+            Vec::new(),
+        ));
+        let title_ce131_id = session
+            .game
+            .vm
+            .start_program(Arc::clone(&ce131))
+            .expect("spawn CE131 on title");
+        assert!(session.game.save_grid_open());
+        assert!(!session.save_return_button_visible());
+        session.game.vm.stop_instance(title_ce131_id);
+
+        // 2. Switch into a playable gameplay map (bedroom): !on_title && !save_grid_open -> false.
+        let map = session
+            .game
+            .current_map
+            .clone()
+            .expect("booted session has map");
+        let _ = session.game.start_pages(&map, None);
+        assert!(!session.game.on_title_screen());
+        assert!(!session.game.save_grid_open());
+        assert!(
+            !session.save_return_button_visible(),
+            "bedroom gameplay screen must not show floating return-to-title button"
+        );
+        assert!(!session.set_save_return_hovered(true));
+
+        // 3. Open CE131 save grid in-game -> visible and hoverable.
+        let _ = session
+            .game
+            .vm
+            .start_program(ce131)
+            .expect("spawn CE131 in-game");
+        assert!(session.game.save_grid_open());
+        assert!(session.save_return_button_visible());
+        assert!(session.set_save_return_hovered(true));
+        let chrome = session.chrome_context();
+        assert!(chrome.save_return_hovered);
+        assert!(!chrome.save_return_textured);
+
+        // 4. Hidden under clean_view.
+        session.overlay.clean_view = true;
+        assert!(!session.save_return_button_visible());
+        session.overlay.clean_view = false;
+        assert!(session.save_return_button_visible());
+
+        // 5. Hidden under blocking overlays (QuickSettings, Backlog, Modal).
+        session.overlay.quick_settings.open();
+        assert!(!session.save_return_button_visible());
+        session.overlay.quick_settings.close();
+
+        session.overlay.backlog.open_with(&["line".to_owned()]);
+        assert!(!session.save_return_button_visible());
+        session.overlay.backlog.close();
+
+        session.open_return_to_title_modal();
+        assert!(matches!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::ConfirmReturnToTitle)
+        ));
+        assert!(!session.save_return_button_visible());
+        assert!(!session.chrome_context().save_return_hovered);
 
         let _ = fs::remove_dir_all(&root);
     }

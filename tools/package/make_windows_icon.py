@@ -7,11 +7,12 @@ The 16/20/24/32/40/48 px title-bar images are direct LANCZOS reductions of
 keeps the original face, hair, ornaments and bear.
 
 The program ICO files (``window_icon.ico`` and the NSIS
-``icon_windows.ico``) are built entirely from the 2048x2048
-``icon_windows.png`` artwork, including their small frames.  When the
-unpacked data tree is absent, the tracked ``godot/icon_windows.png`` copy is
-used instead.  The inusuku crop is only used for the runtime title-bar PNGs;
-it must not leak into the program or installer icon.
+``icon_windows.ico``) and the 48x48 taskbar PNG (``godot/icon_taskbar_48.png``)
+are built entirely from the 2048x2048 ``icon_windows.png`` artwork, including
+their small frames.  When the unpacked data tree is absent, the tracked
+``godot/icon_windows.png`` copy is used instead.  The inusuku crop is only used
+for the runtime title-bar PNGs; it must not leak into the program, taskbar, or
+installer icon.
 
 Every ICO frame is a PNG-compressed RGBA entry.  The source title-bar image
 and its Godot ``.import`` files are left unchanged; callers regenerate the
@@ -36,6 +37,7 @@ ICO_SIZES = SMALL_SIZES + (64, 128, 256)
 WORK_LARGE_SOURCE = ROOT / "work" / "Data" / "icon_windows.png"
 TRACKED_LARGE_SOURCE = ROOT / "godot" / "icon_windows.png"
 TITLEBAR_SOURCE = ROOT / "godot" / "icon_titlebar.png"
+TASKBAR_PNG = ROOT / "godot" / "icon_taskbar_48.png"
 WINDOW_ICO = ROOT / "godot" / "window_icon.ico"
 PACKAGE_ICO = ROOT / "tools" / "package" / "icon_windows.ico"
 
@@ -291,6 +293,15 @@ def main() -> None:
     program_frames = {
         size: downsample(large_source, size) for size in ICO_SIZES
     }
+    # Normalize to pure grayscale RGBA so LANCZOS un-premultiplication rounding
+    # on near-transparent edge pixels does not introduce spurious RGB spread.
+    taskbar_image = program_frames[48].convert("LA").convert("RGBA")
+    write_atomic(TASKBAR_PNG, png_bytes(taskbar_image))
+    print(
+        f"wrote {TASKBAR_PNG.relative_to(ROOT)} "
+        f"({taskbar_image.width}x{taskbar_image.height}, {TASKBAR_PNG.stat().st_size} bytes)"
+    )
+
     ico = ico_bytes(program_frames)
     for target in (WINDOW_ICO, PACKAGE_ICO):
         write_atomic(target, ico)

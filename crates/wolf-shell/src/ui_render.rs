@@ -16,7 +16,8 @@ use wolf_render::{
 use crate::config::FrontendConfig;
 use crate::ui_state::{
     save_import_target_label, BacklogState, ModalKind, ModalState, OverlayState, QuickSettingsRow,
-    QuickSettingsState, Rect, ToastState, RETURN_TITLE_RECT, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
+    QuickSettingsState, Rect, ToastState, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT, SAVE_NOTICE_LINES,
+    SAVE_NOTICE_RECT, SAVE_RETURN_RECT,
 };
 
 /// Backlog panel bounding rectangle in `1024x576` logical coordinates.
@@ -27,14 +28,6 @@ pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
 pub const BACKLOG_CLOSE_RECT: Rect = Rect::new(856.0, 50.0, 68.0, 28.0);
 /// Backlog vertical scrollbar track rectangle in `1024x576` logical coordinates.
 pub const BACKLOG_SCROLL_TRACK_RECT: Rect = Rect::new(922.0, 96.0, 6.0, 396.0);
-/// Bottom safe-strip banner rectangle shown while the `12xxx` save/load grid is open.
-pub const SAVE_GRID_BANNER_RECT: Rect = Rect::new(232.0, 546.0, 560.0, 26.0);
-
-/// Save-mode warning banner text displayed below the `12xxx` save grid.
-pub const SAVE_GRID_SAVE_BANNER_TEXT: &str =
-    "保存模式：点击已有存档位将弹出覆盖确认 · 右键/Esc 返回";
-/// Load-mode hint banner text displayed below the `12xxx` save grid.
-pub const SAVE_GRID_LOAD_BANNER_TEXT: &str = "读取模式：点击存档位读取进度 · 右键/Esc 返回";
 
 /// Subtle full-surface backdrop scrim for blocking overlays.
 const INK_SCRIM: [f32; 4] = [0.00, 0.00, 0.00, 0.62];
@@ -68,14 +61,34 @@ const INK_ENTRY_BAR: [f32; 4] = [0.82, 0.84, 0.88, 0.50];
 const INK_ENTRY_TINT: [f32; 4] = [1.00, 1.00, 1.00, 0.03];
 /// Floating toast banner background base colour.
 const INK_TOAST_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
-/// Resting fill for the subtle in-game return-to-title pill.
-const INK_CHROME_PILL_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.72];
-/// Resting border for the subtle in-game return-to-title pill.
-const INK_CHROME_PILL_BORDER: [f32; 4] = [0.82, 0.84, 0.88, 0.48];
-/// Translucent bottom banner fill for the `12xxx` save/load grid mode hint.
-const INK_SAVE_BANNER_BG: [f32; 4] = [0.09, 0.10, 0.12, 0.84];
-/// Border for the `12xxx` save/load grid mode hint banner.
-const INK_SAVE_BANNER_BORDER: [f32; 4] = [0.82, 0.84, 0.88, 0.50];
+/// Save-grid right-hand notice panel fill.
+const INK_SAVE_NOTICE_BG: [f32; 4] = [0.07, 0.07, 0.09, 0.88];
+/// Save-grid right-hand notice panel border.
+const INK_SAVE_NOTICE_BORDER: [f32; 4] = [0.78, 0.80, 0.84, 0.90];
+/// Save-grid sharp-corner action button resting fill.
+const INK_SAVE_BTN_BG: [f32; 4] = [0.09, 0.09, 0.11, 0.94];
+/// Save-grid sharp-corner action button resting border.
+const INK_SAVE_BTN_BORDER: [f32; 4] = [0.82, 0.82, 0.86, 0.95];
+/// Save-grid sharp-corner action button hovered fill.
+const INK_SAVE_BTN_HOVER_BG: [f32; 4] = [0.16, 0.16, 0.20, 0.96];
+/// Save-grid sharp-corner action button hovered border.
+const INK_SAVE_BTN_HOVER_BORDER: [f32; 4] = [0.95, 0.95, 0.98, 1.0];
+/// Modal panel fill.
+const INK_MODAL_BG: [f32; 4] = [0.09, 0.09, 0.11, 0.97];
+/// Modal panel border.
+const INK_MODAL_BORDER: [f32; 4] = [0.82, 0.82, 0.86, 0.95];
+/// Modal button focused fill.
+const INK_MODAL_BTN_FOCUS_BG: [f32; 4] = [0.26, 0.26, 0.30, 0.98];
+/// Modal button focused border.
+const INK_MODAL_BTN_FOCUS_BORDER: [f32; 4] = [0.95, 0.95, 0.98, 1.0];
+/// Modal button hovered (non-focused) fill.
+const INK_MODAL_BTN_HOVER_BG: [f32; 4] = [0.18, 0.18, 0.22, 0.98];
+/// Modal button hovered (non-focused) border.
+const INK_MODAL_BTN_HOVER_BORDER: [f32; 4] = [0.78, 0.78, 0.84, 1.0];
+/// Modal button resting fill.
+const INK_MODAL_BTN_IDLE_BG: [f32; 4] = [0.14, 0.14, 0.16, 0.98];
+/// Modal button resting border.
+const INK_MODAL_BTN_IDLE_BORDER: [f32; 4] = [0.52, 0.52, 0.58, 1.0];
 /// Touch ripple ring stroke colour base.
 const INK_RIPPLE: [f32; 4] = [0.94, 0.95, 0.98, 0.78];
 /// Logical AP gauge empty track fill (`#646464` matching `v0.1.5`).
@@ -91,6 +104,18 @@ const TEXT_PRIMARY: [u8; 3] = [242, 243, 247];
 const TEXT_MUTED: [u8; 3] = [174, 176, 188];
 /// High-contrast dark ink drawn on bright active pills.
 const TEXT_ACTIVE_DARK: [u8; 3] = [23, 24, 28];
+/// Notice panel text colour (`0.95` luminance).
+const TEXT_SAVE_NOTICE: [u8; 3] = [242, 242, 242];
+/// Save-grid button label colour.
+const TEXT_SAVE_BTN: [u8; 3] = [245, 245, 250];
+/// Modal title and button label colour (`[0.95, 0.95, 0.98]`).
+const TEXT_MODAL_PRIMARY: [u8; 3] = [242, 242, 250];
+/// Modal multi-line body text colour.
+const TEXT_MODAL_BODY_MULTI: [u8; 3] = [209, 209, 224];
+/// Modal single-line body text colour (`[0.72, 0.72, 0.78]`).
+const TEXT_MODAL_BODY_SINGLE: [u8; 3] = [184, 184, 199];
+/// Solid black outline colour for outlined overlay labels.
+const TEXT_OUTLINE_BLACK: [u8; 3] = [0, 0, 0];
 
 /// Affine transform mapping `1024x576` logical coordinates into native HiDPI
 /// physical swapchain pixels for Pass 4 overlays.
@@ -230,6 +255,10 @@ impl ViewportTransform {
     fn font_px(&self, logical_px: f32) -> f32 {
         self.map_len(logical_px).clamp(MIN_SIZE_PX, MAX_SIZE_PX)
     }
+
+    fn outline_px(&self, logical_px: f32) -> u8 {
+        (self.map_len(logical_px).round() as u8).max(1)
+    }
 }
 
 /// One Z-ordered Pass 4 overlay layer whose SDF batches render behind its own text items.
@@ -251,11 +280,13 @@ impl UiOverlayLayer {
 
 /// Complete Pass 4 native-DPI shell overlay submission for one frame.
 ///
-/// Separates Pass 4 into three ordered layers so higher layers never suffer
+/// Separates Pass 4 into four ordered layers so higher layers never suffer
 /// text-over-SDF Z-inversion against lower layers:
-/// 0. `base_layer`: non-blocking chrome, save-grid banner, and blocking panels.
-/// 1. `floating_layer`: transient floating chrome (Toast, QuickDock).
-/// 2. `top_layer`: topmost pointer feedback (touch ripple, gamepad virtual reticle).
+/// 0. `chrome_layer`: non-blocking save-grid notice panel and right-column buttons
+///    (dimmed cleanly beneath any modal scrim).
+/// 1. `base_layer`: blocking panels (modal, quick settings, backlog).
+/// 2. `floating_layer`: transient floating chrome (Toast, QuickDock).
+/// 3. `top_layer`: topmost pointer feedback (touch ripple, gamepad virtual reticle).
 ///
 /// The flat `sdf_batches` / `text_items` fields stay populated for callers and tests
 /// that inspect or append to them directly (e.g. `quick_dock::append_quick_dock_sdf`).
@@ -265,11 +296,13 @@ pub struct UiOverlayFrame {
     pub sdf_batches: Vec<SdfBatch>,
     /// Flattened text items (compatibility view).
     pub text_items: Vec<TextItem>,
-    /// Layer 0: regular chrome, bottom save-grid strip, and blocking panels.
+    /// Layer 0: non-blocking save-grid chrome rendered beneath blocking modal scrims.
+    pub chrome_layer: UiOverlayLayer,
+    /// Layer 1: blocking panels (modal, quick settings, backlog).
     pub base_layer: UiOverlayLayer,
-    /// Layer 1: floating Toast and QuickDock overlay elements.
+    /// Layer 2: floating Toast and QuickDock overlay elements.
     pub floating_layer: UiOverlayLayer,
-    /// Layer 2: topmost touch ripple and gamepad virtual reticle.
+    /// Layer 3: topmost touch ripple and gamepad virtual reticle.
     pub top_layer: UiOverlayLayer,
     tracked_sdf_count: usize,
     tracked_text_count: usize,
@@ -281,6 +314,7 @@ impl UiOverlayFrame {
     pub fn is_empty(&self) -> bool {
         self.sdf_batches.is_empty()
             && self.text_items.is_empty()
+            && self.chrome_layer.is_empty()
             && self.base_layer.is_empty()
             && self.floating_layer.is_empty()
             && self.top_layer.is_empty()
@@ -303,7 +337,23 @@ impl UiOverlayFrame {
         }
     }
 
-    /// Appends an SDF batch to Layer 0 (base chrome / blocking panel).
+    /// Appends an SDF batch to Layer 0 (non-blocking save-grid chrome beneath modals).
+    pub fn push_chrome_sdf(&mut self, batch: SdfBatch) {
+        self.absorb_untracked_into_floating();
+        self.chrome_layer.sdf_batches.push(batch.clone());
+        self.sdf_batches.push(batch);
+        self.tracked_sdf_count = self.sdf_batches.len();
+    }
+
+    /// Appends a text item to Layer 0 (non-blocking save-grid chrome beneath modals).
+    pub fn push_chrome_text(&mut self, item: TextItem) {
+        self.absorb_untracked_into_floating();
+        self.chrome_layer.text_items.push(item.clone());
+        self.text_items.push(item);
+        self.tracked_text_count = self.text_items.len();
+    }
+
+    /// Appends an SDF batch to Layer 1 (blocking panel).
     pub fn push_base_sdf(&mut self, batch: SdfBatch) {
         self.absorb_untracked_into_floating();
         self.base_layer.sdf_batches.push(batch.clone());
@@ -311,7 +361,7 @@ impl UiOverlayFrame {
         self.tracked_sdf_count = self.sdf_batches.len();
     }
 
-    /// Appends a text item to Layer 0 (base chrome / blocking panel).
+    /// Appends a text item to Layer 1 (blocking panel).
     pub fn push_base_text(&mut self, item: TextItem) {
         self.absorb_untracked_into_floating();
         self.base_layer.text_items.push(item.clone());
@@ -319,7 +369,7 @@ impl UiOverlayFrame {
         self.tracked_text_count = self.text_items.len();
     }
 
-    /// Appends an SDF batch to Layer 1 (floating Toast / QuickDock).
+    /// Appends an SDF batch to Layer 2 (floating Toast / QuickDock).
     pub fn push_floating_sdf(&mut self, batch: SdfBatch) {
         self.absorb_untracked_into_floating();
         self.floating_layer.sdf_batches.push(batch.clone());
@@ -327,7 +377,7 @@ impl UiOverlayFrame {
         self.tracked_sdf_count = self.sdf_batches.len();
     }
 
-    /// Appends a text item to Layer 1 (floating Toast / QuickDock).
+    /// Appends a text item to Layer 2 (floating Toast / QuickDock).
     pub fn push_floating_text(&mut self, item: TextItem) {
         self.absorb_untracked_into_floating();
         self.floating_layer.text_items.push(item.clone());
@@ -335,7 +385,7 @@ impl UiOverlayFrame {
         self.tracked_text_count = self.text_items.len();
     }
 
-    /// Appends an SDF batch to Layer 2 (topmost touch ripple / gamepad reticle).
+    /// Appends an SDF batch to Layer 3 (topmost touch ripple / gamepad reticle).
     pub fn push_top_sdf(&mut self, batch: SdfBatch) {
         self.absorb_untracked_into_floating();
         self.top_layer.sdf_batches.push(batch.clone());
@@ -343,7 +393,7 @@ impl UiOverlayFrame {
         self.tracked_sdf_count = self.sdf_batches.len();
     }
 
-    /// Appends a text item to Layer 2 (topmost overlay).
+    /// Appends a text item to Layer 3 (topmost overlay).
     pub fn push_top_text(&mut self, item: TextItem) {
         self.absorb_untracked_into_floating();
         self.top_layer.text_items.push(item.clone());
@@ -351,7 +401,7 @@ impl UiOverlayFrame {
         self.tracked_text_count = self.text_items.len();
     }
 
-    /// Returns the ordered non-empty Pass 4 layers (`base -> floating -> top`),
+    /// Returns the ordered non-empty Pass 4 layers (`chrome -> base -> floating -> top`),
     /// folding any directly appended flat items into `floating`.
     #[must_use]
     pub fn ordered_layers(&self) -> Vec<UiOverlayLayer> {
@@ -367,7 +417,10 @@ impl UiOverlayFrame {
                 .extend_from_slice(&self.text_items[self.tracked_text_count..]);
         }
 
-        let mut layers = Vec::with_capacity(3);
+        let mut layers = Vec::with_capacity(4);
+        if !self.chrome_layer.is_empty() {
+            layers.push(self.chrome_layer.clone());
+        }
         if !self.base_layer.is_empty() {
             layers.push(self.base_layer.clone());
         }
@@ -396,22 +449,23 @@ impl UiOverlayFrame {
     }
 }
 
-/// Runtime chrome visibility context for non-blocking shell widgets (in-game
-/// return-to-title pill and `12xxx` save/load grid mode banner).
+/// Runtime chrome visibility context for non-blocking `12xxx` save-grid chrome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChromeContext {
     /// True while the runtime is on the title screen.
     pub on_title: bool,
-    /// True while the `12xxx` save/load grid (CE131) is open.
+    /// True while the `12xxx` save-grid (CE131) is open.
     pub save_grid_open: bool,
-    /// True while the open save/load grid is in load mode (`CSelf600 == 1`).
+    /// True while the open save-grid is in load mode (`CSelf600 == 1`).
     pub save_grid_loading: bool,
     /// True while a dialog, menu, or other secondary screen owns the input.
     pub in_submenu: bool,
     /// True when clean-view mode (`H` / middle-click) is active.
     pub clean_view: bool,
-    /// True when the pointer is hovering over [`RETURN_TITLE_RECT`].
-    pub return_title_hovered: bool,
+    /// True when the pointer is hovering over [`SAVE_RETURN_RECT`].
+    pub save_return_hovered: bool,
+    /// True when Pass 1 has rendered `Picture/endbutton.png` at [`SAVE_RETURN_RECT`].
+    pub save_return_textured: bool,
     /// True when the pointer is hovering over [`SAVE_EXPORT_RECT`].
     pub save_export_hovered: bool,
     /// True when the pointer is hovering over [`SAVE_IMPORT_RECT`].
@@ -451,7 +505,7 @@ pub fn build_ui_overlay(
 }
 
 /// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items including
-/// non-blocking in-game chrome (return-to-title pill and save-grid mode banner).
+/// non-blocking `12xxx` save-grid chrome.
 #[must_use]
 pub fn build_ui_overlay_with_chrome(
     overlay: &OverlayState,
@@ -464,20 +518,22 @@ pub fn build_ui_overlay_with_chrome(
 ) -> UiOverlayFrame {
     let mut frame = UiOverlayFrame::default();
 
-    // Non-blocking in-game chrome (hidden in clean-view and beneath blocking overlays).
-    if !chrome.clean_view && !overlay.any_blocking_overlay() {
-        if !chrome.on_title && !chrome.save_grid_open {
-            build_return_title_pill(chrome.return_title_hovered, viewport, &mut frame);
-        } else if chrome.save_grid_open {
-            build_save_grid_chrome(
-                chrome.on_title,
-                chrome.save_grid_loading,
-                chrome.save_export_hovered,
-                chrome.save_import_hovered,
-                viewport,
-                &mut frame,
-            );
-        }
+    // Non-blocking save-grid chrome renders in `chrome_layer` behind modal scrims;
+    // hidden in clean-view or while QuickSettings / Backlog replaces the viewport.
+    if !chrome.clean_view
+        && chrome.save_grid_open
+        && !overlay.quick_settings.open
+        && !overlay.backlog.open
+    {
+        build_save_grid_chrome(
+            chrome.on_title,
+            chrome.save_export_hovered,
+            chrome.save_import_hovered,
+            chrome.save_return_hovered,
+            chrome.save_return_textured,
+            viewport,
+            &mut frame,
+        );
     }
 
     // Blocking overlays (at most one active layer rendered, highest precedence wins).
@@ -1221,10 +1277,11 @@ fn build_backlog(
 
 fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
     let card = ModalState::PANEL_RECT;
-    let buttons = ModalState::button_rects();
+    let buttons = modal.button_rects();
     let labels = modal.button_labels();
+    let outline_px = viewport.outline_px(2.0);
 
-    let mut prims = Vec::with_capacity(6);
+    let mut prims = Vec::with_capacity(2 + buttons.len() + 1);
     // Full-surface dim backdrop.
     prims.push(SdfPrimitive::rounded_rect(
         viewport.surface_rect(),
@@ -1233,218 +1290,249 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
         0.0,
         [0.0; 4],
     ));
-    // Centered rounded modal card matching ModalState::PANEL_RECT.
+    // Centered sharp-corner modal card matching ModalState::PANEL_RECT.
     prims.push(SdfPrimitive::rounded_rect(
         viewport.map_rect(card),
-        viewport.map_len(12.0),
-        INK_PANEL_BG,
-        viewport.stroke_px(1.5),
-        INK_BORDER_MAIN,
-    ));
-    // Divider under title.
-    prims.push(SdfPrimitive::rounded_rect(
-        viewport.map_rect(Rect::new(card.x + 24.0, card.y + 62.0, card.w - 48.0, 1.0)),
         0.0,
-        INK_DIVIDER,
-        0.0,
-        [0.0; 4],
+        INK_MODAL_BG,
+        viewport.stroke_px(2.0),
+        INK_MODAL_BORDER,
     ));
 
-    // Title and explanatory body text.
-    frame.push_base_text(centered_text(
-        modal.title(),
-        Rect::new(card.x + 24.0, card.y + 18.0, card.w - 48.0, 36.0),
-        21.0,
-        TextAlign::Center,
-        TEXT_PRIMARY,
-        700,
-        1.0,
-        viewport,
-    ));
+    // Title text.
+    frame.push_base_text(
+        centered_text(
+            modal.title(),
+            Rect::new(card.x + 24.0, card.y + 26.0, card.w - 48.0, 34.0),
+            26.0,
+            TextAlign::Center,
+            TEXT_MODAL_PRIMARY,
+            700,
+            1.0,
+            viewport,
+        )
+        .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+    );
 
+    let body = modal.body();
     if let ModalKind::SelectSavImportTarget { target_index, .. } = &modal.kind {
         frame.push_base_text(
             TextItem::new(
-                modal.body(),
+                body,
                 viewport.map_rect(Rect::new(card.x + 32.0, card.y + 72.0, card.w - 64.0, 50.0)),
                 viewport.font_px(15.5),
             )
             .with_align(TextAlign::Center)
             .with_colour(TEXT_MUTED)
-            .with_weight(400),
+            .with_weight(400)
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
         );
 
         let badge = ModalState::TARGET_BADGE_RECT;
         prims.push(SdfPrimitive::rounded_rect(
             viewport.map_rect(badge),
-            viewport.map_len(8.0),
-            INK_SURFACE_ALT,
+            0.0,
+            INK_MODAL_BTN_IDLE_BG,
             viewport.stroke_px(1.5),
-            INK_BORDER_FOCUS,
+            INK_MODAL_BTN_FOCUS_BORDER,
         ));
-        frame.push_base_text(centered_text(
-            format!("◀ {} ▶", save_import_target_label(*target_index)),
-            badge,
-            16.0,
-            TextAlign::Center,
-            TEXT_PRIMARY,
-            700,
-            1.0,
-            viewport,
-        ));
-    } else {
+        frame.push_base_text(
+            centered_text(
+                format!("◀ {} ▶", save_import_target_label(*target_index)),
+                badge,
+                16.0,
+                TextAlign::Center,
+                TEXT_MODAL_PRIMARY,
+                700,
+                1.0,
+                viewport,
+            )
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+        );
+    } else if body.contains('\n') {
         frame.push_base_text(
             TextItem::new(
-                modal.body(),
-                viewport.map_rect(Rect::new(card.x + 32.0, card.y + 84.0, card.w - 64.0, 86.0)),
-                viewport.font_px(17.0),
+                body,
+                viewport.map_rect(Rect::new(card.x + 24.0, card.y + 78.0, card.w - 48.0, 72.0)),
+                viewport.font_px(18.0),
             )
             .with_align(TextAlign::Center)
-            .with_colour(TEXT_PRIMARY)
-            .with_weight(400),
+            .with_colour(TEXT_MODAL_BODY_MULTI)
+            .with_weight(400)
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+        );
+    } else if !body.is_empty() {
+        frame.push_base_text(
+            centered_text(
+                body,
+                Rect::new(card.x + 24.0, card.y + 84.0, card.w - 48.0, 26.0),
+                19.0,
+                TextAlign::Center,
+                TEXT_MODAL_BODY_SINGLE,
+                400,
+                1.0,
+                viewport,
+            )
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
         );
     }
 
-    // Confirm (0) and Cancel (1) buttons aligned with ModalState::button_rects().
-    for idx in 0..2 {
-        let selected = modal.selected == idx;
+    // Action buttons (2 or 3) aligned with modal.button_rects().
+    for (idx, (rect, label)) in buttons.iter().zip(labels.iter()).enumerate() {
+        let focused = modal.selected == idx;
         let hovered = modal.hover_button == Some(idx);
-        let (fill, border_w, border_col, text_col, weight) = if selected {
+        let (fill, border_w, border_col) = if focused {
             (
-                INK_CTRL_ACTIVE_BG,
+                INK_MODAL_BTN_FOCUS_BG,
                 viewport.stroke_px(2.0),
-                INK_BORDER_MAIN,
-                TEXT_ACTIVE_DARK,
-                700,
+                INK_MODAL_BTN_FOCUS_BORDER,
             )
         } else if hovered {
             (
-                INK_CTRL_HOVER_BG,
+                INK_MODAL_BTN_HOVER_BG,
                 viewport.stroke_px(1.5),
-                INK_BORDER_FOCUS,
-                TEXT_PRIMARY,
-                700,
+                INK_MODAL_BTN_HOVER_BORDER,
             )
         } else {
             (
-                INK_SURFACE_ALT,
+                INK_MODAL_BTN_IDLE_BG,
                 viewport.stroke_px(1.0),
-                INK_BORDER_SUB,
-                TEXT_PRIMARY,
-                400,
+                INK_MODAL_BTN_IDLE_BORDER,
             )
         };
 
         prims.push(SdfPrimitive::rounded_rect(
-            viewport.map_rect(buttons[idx]),
-            viewport.map_len(8.0),
+            viewport.map_rect(*rect),
+            0.0,
             fill,
             border_w,
             border_col,
         ));
-        frame.push_base_text(centered_text(
-            labels[idx],
-            buttons[idx],
-            16.0,
-            TextAlign::Center,
-            text_col,
-            weight,
-            1.0,
-            viewport,
-        ));
+        frame.push_base_text(
+            centered_text(
+                *label,
+                *rect,
+                20.0,
+                TextAlign::Center,
+                TEXT_MODAL_PRIMARY,
+                700,
+                1.0,
+                viewport,
+            )
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+        );
     }
 
     frame.push_base_sdf(SdfBatch::new(prims));
 }
 
-fn build_return_title_pill(hovered: bool, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
-    let (fill, border, text_alpha) = if hovered {
-        (INK_CTRL_HOVER_BG, INK_BORDER_FOCUS, 1.0)
+fn push_save_grid_button(
+    rect: Rect,
+    label: &str,
+    hovered: bool,
+    outline_px: u8,
+    viewport: ViewportTransform,
+    prims: &mut Vec<SdfPrimitive>,
+    frame: &mut UiOverlayFrame,
+) {
+    let (fill, border) = if hovered {
+        (INK_SAVE_BTN_HOVER_BG, INK_SAVE_BTN_HOVER_BORDER)
     } else {
-        (INK_CHROME_PILL_BG, INK_CHROME_PILL_BORDER, 0.85)
+        (INK_SAVE_BTN_BG, INK_SAVE_BTN_BORDER)
     };
-    frame.push_base_sdf(SdfBatch::new(vec![SdfPrimitive::rounded_rect(
-        viewport.map_rect(RETURN_TITLE_RECT),
-        viewport.map_len(6.0),
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(rect),
+        0.0,
         fill,
-        viewport.stroke_px(1.0),
+        viewport.stroke_px(1.5),
         border,
-    )]));
-    frame.push_base_text(centered_text(
-        "返回标题",
-        RETURN_TITLE_RECT,
-        13.5,
-        TextAlign::Center,
-        TEXT_PRIMARY,
-        700,
-        text_alpha,
-        viewport,
     ));
+    frame.push_chrome_text(
+        centered_text(
+            label,
+            rect,
+            20.0,
+            TextAlign::Center,
+            TEXT_SAVE_BTN,
+            700,
+            1.0,
+            viewport,
+        )
+        .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+    );
 }
 
 fn build_save_grid_chrome(
     on_title: bool,
-    loading: bool,
     export_hovered: bool,
     import_hovered: bool,
+    save_return_hovered: bool,
+    save_return_textured: bool,
     viewport: ViewportTransform,
     frame: &mut UiOverlayFrame,
 ) {
-    let label = if loading {
-        SAVE_GRID_LOAD_BANNER_TEXT
-    } else {
-        SAVE_GRID_SAVE_BANNER_TEXT
-    };
-    let mut prims = Vec::with_capacity(if on_title { 3 } else { 1 });
+    let outline_px = viewport.outline_px(2.0);
+    let mut prims = Vec::with_capacity(if on_title { 3 } else { 2 });
+
+    // Right-hand sharp-corner notice panel (`716, 96, 276, 216`).
     prims.push(SdfPrimitive::rounded_rect(
-        viewport.map_rect(SAVE_GRID_BANNER_RECT),
-        viewport.map_len(SAVE_GRID_BANNER_RECT.h * 0.5),
-        INK_SAVE_BANNER_BG,
+        viewport.map_rect(SAVE_NOTICE_RECT),
+        0.0,
+        INK_SAVE_NOTICE_BG,
         viewport.stroke_px(1.0),
-        INK_SAVE_BANNER_BORDER,
-    ));
-    frame.push_base_text(centered_text(
-        label,
-        SAVE_GRID_BANNER_RECT,
-        13.0,
-        TextAlign::Center,
-        TEXT_PRIMARY,
-        700,
-        0.95,
-        viewport,
+        INK_SAVE_NOTICE_BORDER,
     ));
 
-    if on_title {
-        for (rect, text, hovered) in [
-            (SAVE_EXPORT_RECT, "导出存档", export_hovered),
-            (SAVE_IMPORT_RECT, "导入存档", import_hovered),
-        ] {
-            let (fill, border, border_w, text_alpha) = if hovered {
-                (INK_CTRL_HOVER_BG, INK_BORDER_FOCUS, 1.5, 1.0)
-            } else {
-                (INK_CHROME_PILL_BG, INK_CHROME_PILL_BORDER, 1.0, 0.92)
-            };
-            prims.push(SdfPrimitive::rounded_rect(
-                viewport.map_rect(rect),
-                viewport.map_len(7.0),
-                fill,
-                viewport.stroke_px(border_w),
-                border,
-            ));
-            frame.push_base_text(centered_text(
-                text,
-                rect,
-                14.5,
-                TextAlign::Center,
-                TEXT_PRIMARY,
-                700,
-                text_alpha,
-                viewport,
-            ));
-        }
+    for (idx, line) in SAVE_NOTICE_LINES.iter().enumerate() {
+        let line_rect = Rect::new(
+            SAVE_NOTICE_RECT.x + 16.0,
+            SAVE_NOTICE_RECT.y + 16.0 + idx as f32 * 30.0,
+            244.0,
+            26.0,
+        );
+        frame.push_chrome_text(
+            TextItem::new(*line, viewport.map_rect(line_rect), viewport.font_px(18.0))
+                .with_align(TextAlign::Left)
+                .with_colour(TEXT_SAVE_NOTICE)
+                .with_weight(400)
+                .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+        );
     }
 
-    frame.push_base_sdf(SdfBatch::new(prims));
+    if on_title {
+        // Title save-grid: left "导入" (`800, 330, 90, 70`), right "导出" (`898, 330, 90, 70`).
+        push_save_grid_button(
+            SAVE_IMPORT_RECT,
+            "导入",
+            import_hovered,
+            outline_px,
+            viewport,
+            &mut prims,
+            frame,
+        );
+        push_save_grid_button(
+            SAVE_EXPORT_RECT,
+            "导出",
+            export_hovered,
+            outline_px,
+            viewport,
+            &mut prims,
+            frame,
+        );
+    } else if !save_return_textured {
+        // In-game save-grid fallback when `Picture/endbutton.png` is unavailable in Pass 1.
+        push_save_grid_button(
+            SAVE_RETURN_RECT,
+            "结束",
+            save_return_hovered,
+            outline_px,
+            viewport,
+            &mut prims,
+            frame,
+        );
+    }
+
+    frame.push_chrome_sdf(SdfBatch::new(prims));
 }
 
 /// Appends the double-ring virtual right-stick gamepad reticle matching
@@ -1838,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_renders_card_two_buttons_and_text_for_all_variants() {
+    fn modal_renders_sharp_card_no_divider_and_variable_buttons_for_all_variants() {
         let kinds = [
             ModalKind::OverwriteSave {
                 slot: 2,
@@ -1865,15 +1953,15 @@ mod tests {
         ];
         let viewport = ViewportTransform::new([1920, 1080], [0.0, 0.0], 1.875);
         let expected_card = viewport.map_rect(ModalState::PANEL_RECT);
-        let expected_buttons = ModalState::button_rects();
 
         for kind in kinds {
             let is_select = matches!(kind, ModalKind::SelectSavImportTarget { .. });
-            let mut modal = ModalState::new(kind);
-            modal.selected = 1;
-            let expected_title = modal.title().to_owned();
+            let modal = ModalState::new(kind);
+            let expected_title = modal.title();
             let expected_body = modal.body();
             let expected_labels = modal.button_labels();
+            let expected_buttons = modal.button_rects();
+            let focused_idx = modal.selected;
 
             let mut overlay = OverlayState::new();
             overlay.modal = Some(modal);
@@ -1888,27 +1976,120 @@ mod tests {
             );
             assert_eq!(frame.sdf_batches.len(), 1);
             let prims = &frame.sdf_batches[0].primitives;
+            // Exact primitive count: scrim + card + optional target badge + buttons (no title divider).
+            let expected_prim_count = 2 + usize::from(is_select) + expected_buttons.len();
+            assert_eq!(prims.len(), expected_prim_count);
             approx_rect(prims[1].rect, expected_card);
+            assert_eq!(prims[1].fill_color, INK_MODAL_BG);
+            assert_eq!(prims[1].border_color, INK_MODAL_BORDER);
 
-            // Both confirm and cancel buttons match ModalState::button_rects().
-            let confirm_rect = viewport.map_rect(expected_buttons[0]);
-            let cancel_rect = viewport.map_rect(expected_buttons[1]);
-            assert!(prims.iter().any(|p| p.rect == confirm_rect));
-            assert!(prims
-                .iter()
-                .any(|p| p.rect == cancel_rect && p.fill_color == INK_CTRL_ACTIVE_BG));
+            // Every modal primitive uses sharp corners (radius == 0.0) and never emits INK_DIVIDER.
+            for prim in prims {
+                assert_eq!(prim.params[0], 0.0, "expected sharp corner radius 0.0");
+                assert_ne!(
+                    prim.fill_color, INK_DIVIDER,
+                    "modal must not draw a title divider"
+                );
+            }
+
+            // Every button matches modal.button_rects() with focused dark-grey fill `[0.26, 0.26, 0.30, 0.98]`.
+            for (idx, rect) in expected_buttons.iter().enumerate() {
+                let phys_rect = viewport.map_rect(*rect);
+                let btn = prims
+                    .iter()
+                    .find(|p| p.rect == phys_rect)
+                    .expect("missing rendered modal button");
+                if idx == focused_idx {
+                    assert_eq!(btn.fill_color, [0.26, 0.26, 0.30, 0.98]);
+                    assert_eq!(btn.border_color, [0.95, 0.95, 0.98, 1.0]);
+                } else {
+                    assert_eq!(btn.fill_color, [0.14, 0.14, 0.16, 0.98]);
+                    assert_eq!(btn.border_color, [0.52, 0.52, 0.58, 1.0]);
+                }
+            }
 
             let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
             assert!(texts.contains(&expected_title.as_str()));
             assert!(texts.contains(&expected_body.as_str()));
-            assert!(texts.contains(&expected_labels[0]));
-            assert!(texts.contains(&expected_labels[1]));
+            for label in expected_labels {
+                assert!(texts.contains(label));
+            }
+            // All modal labels use white/light ink with black outline (never dark-on-white active fill).
+            for item in &frame.text_items {
+                assert!(item.outline.is_some(), "modal text should carry outline");
+                assert_ne!(item.colour, TEXT_ACTIVE_DARK);
+            }
             if is_select {
                 assert!(texts
                     .iter()
                     .any(|t| t.contains("◀") && t.contains("SaveData03.sav") && t.contains("▶")));
             }
         }
+    }
+
+    #[test]
+    fn overwrite_save_and_return_title_modals_match_godot_copy_and_default_focus() {
+        let viewport = ViewportTransform::identity();
+
+        let mut overwrite_overlay = OverlayState::new();
+        overwrite_overlay.modal = Some(ModalState::new(ModalKind::OverwriteSave {
+            slot: 2,
+            label: "存档槽 02".to_owned(),
+        }));
+        let overwrite_frame = build_ui_overlay(
+            &overwrite_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let ow_texts: Vec<&str> = overwrite_frame
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(ow_texts.contains(&"存档槽 2"));
+        assert!(ow_texts.contains(&"该槽位已有存档。"));
+        assert!(ow_texts.contains(&"保存到此槽"));
+        assert!(ow_texts.contains(&"读取此存档"));
+        assert!(ow_texts.contains(&"取消"));
+        assert!(!ow_texts.contains(&"覆盖存档确认"));
+        let ow_buttons = overwrite_overlay.modal.as_ref().unwrap().button_rects();
+        assert_eq!(ow_buttons.len(), 3);
+        let cancel_prim = overwrite_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .find(|p| p.rect == viewport.map_rect(ow_buttons[2]))
+            .expect("cancel button");
+        assert_eq!(cancel_prim.fill_color, [0.26, 0.26, 0.30, 0.98]);
+
+        let mut ret_overlay = OverlayState::new();
+        ret_overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
+        let ret_frame = build_ui_overlay(
+            &ret_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let ret_texts: Vec<&str> = ret_frame
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(ret_texts.contains(&"返回标题画面？"));
+        assert!(ret_texts.contains(&"未保存的进度将会丢失。"));
+        assert!(ret_texts.contains(&"是"));
+        assert!(ret_texts.contains(&"否"));
+        let ret_buttons = ret_overlay.modal.as_ref().unwrap().button_rects();
+        let no_prim = ret_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .find(|p| p.rect == viewport.map_rect(ret_buttons[1]))
+            .expect("default '否' button");
+        assert_eq!(no_prim.fill_color, [0.26, 0.26, 0.30, 0.98]);
     }
 
     #[test]
@@ -2068,12 +2249,11 @@ mod tests {
     }
 
     #[test]
-    fn return_title_pill_renders_in_game_and_hides_on_title_save_grid_clean_view_and_modal() {
+    fn bedroom_gameplay_emits_no_floating_return_title_pill() {
         let overlay = OverlayState::new();
         let cfg = FrontendConfig::default();
         let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
 
-        // Active gameplay: pill renders at RETURN_TITLE_RECT and brightens on hover.
         let in_game = build_ui_overlay_with_chrome(
             &overlay,
             &cfg,
@@ -2083,35 +2263,12 @@ mod tests {
             None,
             ChromeContext::default(),
         );
-        assert_eq!(in_game.sdf_batches.len(), 1);
-        approx_rect(
-            in_game.sdf_batches[0].primitives[0].rect,
-            viewport.map_rect(RETURN_TITLE_RECT),
-        );
-        assert_eq!(
-            in_game.sdf_batches[0].primitives[0].fill_color,
-            INK_CHROME_PILL_BG
-        );
-        assert!(in_game.text_items.iter().any(|t| t.text == "返回标题"));
+        assert!(in_game.is_empty());
+        assert!(!in_game
+            .text_items
+            .iter()
+            .any(|t| t.text.contains("返回标题")));
 
-        let hovered = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                return_title_hovered: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert_eq!(
-            hovered.sdf_batches[0].primitives[0].fill_color,
-            INK_CTRL_HOVER_BG
-        );
-
-        // Suppressed on title screen.
         let on_title = build_ui_overlay_with_chrome(
             &overlay,
             &cfg,
@@ -2125,147 +2282,100 @@ mod tests {
             },
         );
         assert!(on_title.is_empty());
-
-        // Suppressed in clean-view mode.
-        let clean = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                clean_view: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert!(clean.is_empty());
-
-        // Suppressed while save grid is open (replaced by save-grid banner).
-        let on_save = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                save_grid_open: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert!(!on_save.text_items.iter().any(|t| t.text == "返回标题"));
-
-        // Suppressed beneath blocking overlays (e.g. quick settings).
-        let mut qs_overlay = OverlayState::new();
-        qs_overlay.quick_settings.open();
-        let with_qs = build_ui_overlay_with_chrome(
-            &qs_overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext::default(),
-        );
-        assert!(!with_qs.text_items.iter().any(|t| t.text == "返回标题"));
     }
 
     #[test]
-    fn save_grid_banner_distinguishes_save_vs_load_and_hides_in_clean_view() {
-        let overlay = OverlayState::new();
-        let cfg = FrontendConfig::default();
-        let viewport = ViewportTransform::identity();
-
-        let save_mode = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                save_grid_open: true,
-                save_grid_loading: false,
-                ..ChromeContext::default()
-            },
-        );
-        assert_eq!(save_mode.sdf_batches.len(), 1);
-        approx_rect(
-            save_mode.sdf_batches[0].primitives[0].rect,
-            viewport.map_rect(SAVE_GRID_BANNER_RECT),
-        );
-        assert!(save_mode
-            .text_items
-            .iter()
-            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
-
-        let load_mode = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                on_title: true,
-                save_grid_open: true,
-                save_grid_loading: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert_eq!(load_mode.sdf_batches.len(), 1);
-        assert!(load_mode
-            .text_items
-            .iter()
-            .any(|t| t.text == SAVE_GRID_LOAD_BANNER_TEXT));
-
-        let clean = build_ui_overlay_with_chrome(
-            &overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                save_grid_open: true,
-                save_grid_loading: false,
-                clean_view: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert!(clean.is_empty());
-
-        let mut modal_overlay = OverlayState::new();
-        modal_overlay.modal = Some(ModalState::new(ModalKind::OverwriteSave {
-            slot: 1,
-            label: "存档槽 01".to_owned(),
-        }));
-        let blocked = build_ui_overlay_with_chrome(
-            &modal_overlay,
-            &cfg,
-            &[],
-            false,
-            viewport,
-            None,
-            ChromeContext {
-                save_grid_open: true,
-                ..ChromeContext::default()
-            },
-        );
-        assert!(!blocked
-            .text_items
-            .iter()
-            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
-    }
-
-    #[test]
-    fn title_save_grid_renders_export_import_buttons_and_hides_them_in_game() {
+    fn in_game_save_grid_renders_notice_panel_and_end_button_fallback_only_when_untextured() {
         let overlay = OverlayState::new();
         let cfg = FrontendConfig::default();
         let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
 
-        // Title save-grid shows both export and import pills alongside the mode banner.
+        // Untextured fallback: notice panel + sharp "结束" button at SAVE_RETURN_RECT.
+        let untextured = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: false,
+                save_grid_open: true,
+                save_grid_loading: false,
+                save_return_hovered: true,
+                save_return_textured: false,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(untextured.chrome_layer.sdf_batches.len(), 1);
+        let prims = &untextured.chrome_layer.sdf_batches[0].primitives;
+        assert_eq!(prims.len(), 2);
+        approx_rect(prims[0].rect, viewport.map_rect(SAVE_NOTICE_RECT));
+        assert_eq!(prims[0].params[0], 0.0);
+        assert_eq!(prims[0].fill_color, INK_SAVE_NOTICE_BG);
+        approx_rect(prims[1].rect, viewport.map_rect(SAVE_RETURN_RECT));
+        assert_eq!(prims[1].params[0], 0.0);
+        assert_eq!(prims[1].fill_color, INK_SAVE_BTN_HOVER_BG);
+
+        let texts: Vec<&str> = untextured
+            .chrome_layer
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        for line in SAVE_NOTICE_LINES {
+            assert!(texts.contains(&line), "missing notice line: {line}");
+        }
+        assert!(texts.contains(&"结束"));
+        assert!(!texts.iter().any(|t| t.contains("保存模式")));
+        assert!(!texts.iter().any(|t| t.contains("读取模式")));
+        assert!(!texts.contains(&"导入"));
+        assert!(!texts.contains(&"导出"));
+
+        // Textured (`Picture/endbutton.png` drawn in Pass 1): Pass 4 omits the fallback button.
+        let textured = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: false,
+                save_grid_open: true,
+                save_grid_loading: false,
+                save_return_textured: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert_eq!(textured.chrome_layer.sdf_batches[0].primitives.len(), 1);
+        assert_eq!(textured.chrome_layer.text_items.len(), 6);
+        assert!(!textured.text_items.iter().any(|t| t.text == "结束"));
+
+        // Clean-view hides save-grid chrome completely.
+        let clean = build_ui_overlay_with_chrome(
+            &overlay,
+            &cfg,
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext {
+                on_title: false,
+                save_grid_open: true,
+                clean_view: true,
+                ..ChromeContext::default()
+            },
+        );
+        assert!(clean.is_empty());
+    }
+
+    #[test]
+    fn title_save_grid_renders_notice_and_side_by_side_import_export_buttons() {
+        let overlay = OverlayState::new();
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+
         let title_grid = build_ui_overlay_with_chrome(
             &overlay,
             &cfg,
@@ -2277,23 +2387,51 @@ mod tests {
                 on_title: true,
                 save_grid_open: true,
                 save_grid_loading: true,
-                save_export_hovered: true,
-                save_import_hovered: false,
+                save_import_hovered: true,
+                save_export_hovered: false,
                 ..ChromeContext::default()
             },
         );
-        assert_eq!(title_grid.sdf_batches.len(), 1);
-        let prims = &title_grid.sdf_batches[0].primitives;
+        assert_eq!(title_grid.chrome_layer.sdf_batches.len(), 1);
+        let prims = &title_grid.chrome_layer.sdf_batches[0].primitives;
         assert_eq!(prims.len(), 3);
-        approx_rect(prims[1].rect, viewport.map_rect(SAVE_EXPORT_RECT));
-        approx_rect(prims[2].rect, viewport.map_rect(SAVE_IMPORT_RECT));
-        assert_eq!(prims[1].fill_color, INK_CTRL_HOVER_BG);
-        assert_eq!(prims[2].fill_color, INK_CHROME_PILL_BG);
-        assert!(title_grid.text_items.iter().any(|t| t.text == "导出存档"));
-        assert!(title_grid.text_items.iter().any(|t| t.text == "导入存档"));
+        approx_rect(prims[0].rect, viewport.map_rect(SAVE_NOTICE_RECT));
+        approx_rect(prims[1].rect, viewport.map_rect(SAVE_IMPORT_RECT));
+        approx_rect(prims[2].rect, viewport.map_rect(SAVE_EXPORT_RECT));
+        for prim in prims {
+            assert_eq!(prim.params[0], 0.0);
+        }
+        assert_eq!(prims[1].fill_color, INK_SAVE_BTN_HOVER_BG);
+        assert_eq!(prims[2].fill_color, INK_SAVE_BTN_BG);
 
-        // In-game save-grid hides the title-only transfer buttons.
-        let ingame_grid = build_ui_overlay_with_chrome(
+        let texts: Vec<&str> = title_grid
+            .chrome_layer
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        for line in SAVE_NOTICE_LINES {
+            assert!(texts.contains(&line));
+        }
+        assert!(texts.contains(&"导入"));
+        assert!(texts.contains(&"导出"));
+        assert!(!texts.contains(&"导入存档"));
+        assert!(!texts.contains(&"导出存档"));
+        assert!(!texts.contains(&"结束"));
+        assert!(!texts.iter().any(|t| t.contains("读取模式")));
+    }
+
+    #[test]
+    fn modal_over_save_grid_orders_chrome_layer_beneath_modal_base_layer() {
+        let mut overlay = OverlayState::new();
+        overlay.modal = Some(ModalState::new(ModalKind::OverwriteSave {
+            slot: 2,
+            label: "存档槽 02".to_owned(),
+        }));
+        let cfg = FrontendConfig::default();
+        let viewport = ViewportTransform::identity();
+
+        let frame = build_ui_overlay_with_chrome(
             &overlay,
             &cfg,
             &[],
@@ -2303,14 +2441,20 @@ mod tests {
             ChromeContext {
                 on_title: false,
                 save_grid_open: true,
-                save_grid_loading: false,
+                save_return_textured: true,
                 ..ChromeContext::default()
             },
         );
-        assert_eq!(ingame_grid.sdf_batches.len(), 1);
-        assert_eq!(ingame_grid.sdf_batches[0].primitives.len(), 1);
-        assert!(!ingame_grid.text_items.iter().any(|t| t.text == "导出存档"));
-        assert!(!ingame_grid.text_items.iter().any(|t| t.text == "导入存档"));
+        let layers = frame.ordered_layers();
+        assert_eq!(
+            layers.len(),
+            2,
+            "expected chrome_layer followed by base_layer"
+        );
+        assert!(layers[0].text_items.iter().any(|t| t.text == "烦请注意："));
+        assert!(layers[1].text_items.iter().any(|t| t.text == "存档槽 2"));
+        // Modal scrim is the first primitive of layer 1, dimming layer 0 cleanly.
+        assert_eq!(layers[1].sdf_batches[0].primitives[0].fill_color, INK_SCRIM);
     }
 
     #[test]
@@ -2348,13 +2492,14 @@ mod tests {
     }
 
     #[test]
-    fn ordered_layers_separate_base_panel_floating_toast_and_top_reticle() {
+    fn ordered_layers_separate_chrome_base_floating_and_top_reticle() {
         let mut overlay = OverlayState::new();
+        overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
         overlay.show_toast("保存成功", 2.0);
         let cfg = FrontendConfig::default();
         let viewport = ViewportTransform::identity();
 
-        // Save-grid banner (Layer 0) + Toast (Layer 1) + touch ripple (Layer 2).
+        // Save-grid chrome (Layer 0) + Modal (Layer 1) + Toast (Layer 2) + touch ripple (Layer 3).
         let mut frame = build_ui_overlay_with_chrome(
             &overlay,
             &cfg,
@@ -2368,7 +2513,7 @@ mod tests {
                 ..ChromeContext::default()
             },
         );
-        // Simulate external QuickDock append into flat fields (routed into Layer 1).
+        // Simulate external QuickDock append into flat fields (routed into floating Layer 2).
         frame
             .sdf_batches
             .push(SdfBatch::new(vec![SdfPrimitive::circle(
@@ -2379,18 +2524,23 @@ mod tests {
         frame
             .text_items
             .push(TextItem::new("工具", [940.0, 110.0, 48.0, 24.0], 15.0));
-        // Gamepad virtual reticle must land in Layer 2 above both base and floating text.
+        // Gamepad virtual reticle must land in Layer 3 above chrome, modal, and floating text.
         append_gamepad_cursor(&mut frame, [512.0, 288.0], 1.0, false, viewport);
 
         let layers = frame.ordered_layers();
-        assert_eq!(layers.len(), 3, "expected base + floating + top layers");
-        assert!(layers[0]
+        assert_eq!(
+            layers.len(),
+            4,
+            "expected chrome + base + floating + top layers"
+        );
+        assert!(layers[0].text_items.iter().any(|t| t.text == "烦请注意："));
+        assert!(layers[1]
             .text_items
             .iter()
-            .any(|t| t.text == SAVE_GRID_SAVE_BANNER_TEXT));
-        assert!(layers[1].text_items.iter().any(|t| t.text == "保存成功"));
-        assert!(layers[1].text_items.iter().any(|t| t.text == "工具"));
-        assert!(layers[2].text_items.is_empty());
-        assert_eq!(layers[2].sdf_batches.len(), 2); // touch ripple + gamepad cursor
+            .any(|t| t.text == "返回标题画面？"));
+        assert!(layers[2].text_items.iter().any(|t| t.text == "保存成功"));
+        assert!(layers[2].text_items.iter().any(|t| t.text == "工具"));
+        assert!(layers[3].text_items.is_empty());
+        assert_eq!(layers[3].sdf_batches.len(), 2); // touch ripple + gamepad cursor
     }
 }

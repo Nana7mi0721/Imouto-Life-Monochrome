@@ -2303,6 +2303,133 @@ impl Renderer {
         readback_logical_texture(&self.device, &self.queue, target)
     }
 
+    /// Read the logical `1024x576` framebuffer composited with queued Pass 4 shell
+    /// UI overlay layers (SDF + UI text) into tightly packed RGBA8, top row first.
+    ///
+    /// Intended for headless UI visual verification when no window swapchain is attached
+    /// (`self.swapchain_format == FRAME_FORMAT`). Leaves the logical framebuffer untouched.
+    pub fn capture_rgba_with_ui(&mut self) -> Result<Vec<u8>, RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        if self.ui_layer_sdf_ranges.is_empty() || self.swapchain_format != FRAME_FORMAT {
+            return self.capture_rgba();
+        }
+        let ui_target = [LOGICAL_W, LOGICAL_H];
+        if !self.ui_sdf_ranges.is_empty() {
+            self.queue.write_buffer(
+                &self.ui_screen_buffer,
+                0,
+                bytemuck::bytes_of(&ScreenUniform {
+                    size: [ui_target[0] as f32, ui_target[1] as f32],
+                    _pad: [0.0; 2],
+                }),
+            );
+        }
+        let has_ui_text = self.ui_text_layers.iter().any(|layer| !layer.is_empty());
+        if has_ui_text && !self.installed_fonts.is_empty() {
+            let mut ui_init_failed = false;
+            if self.ui_text.is_none() {
+                let mut created =
+                    TextRenderer::new(&self.device, &self.queue, self.swapchain_format, ui_target);
+                if let Err(err) = created.set_font_sources(&self.installed_fonts) {
+                    self.record_ui_text_error("init_fonts", err);
+                    ui_init_failed = true;
+                } else {
+                    self.ui_text = Some(created);
+                }
+            }
+            if !ui_init_failed {
+                let layer_slices: Vec<&[TextItem]> =
+                    self.ui_text_layers.iter().map(Vec::as_slice).collect();
+                if let Some(ui_text) = self.ui_text.as_mut() {
+                    ui_text.set_screen_size(&self.queue, ui_target);
+                    if let Err(err) =
+                        ui_text.prepare_layers(&self.device, &self.queue, &layer_slices)
+                    {
+                        ui_text.clear();
+                        self.record_ui_text_error("prepare_layers", err);
+                    }
+                }
+            }
+        }
+        let target: &wgpu::Texture = self.filtered_frame.get_or_insert_with(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wolf-render ui capture scratch frame"),
+                size: wgpu::Extent3d {
+                    width: LOGICAL_W,
+                    height: LOGICAL_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FRAME_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-render ui overlay capture"),
+            });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.frame,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: LOGICAL_W,
+                height: LOGICAL_H,
+                depth_or_array_layers: 1,
+            },
+        );
+        {
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render ui capture pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            for (layer_idx, sdf_range) in self.ui_layer_sdf_ranges.iter().enumerate() {
+                encode_sdf_pass(
+                    &mut pass,
+                    &self.sdf_ui_pipeline,
+                    &self.ui_screen_bind,
+                    &self.ui_sdf_buffer,
+                    &self.ui_sdf_ranges[sdf_range.clone()],
+                    ui_target,
+                );
+                if let Some(ui_text) = self.ui_text.as_ref() {
+                    let _ = ui_text.render_layer(layer_idx, &mut pass);
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        readback_logical_texture(&self.device, &self.queue, target)
+    }
+
     fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
         // `take` rather than `as_ref` so the borrow checker lets us call
         // `surface.configure` (which needs `&self.device`) in the Outdated arm.
@@ -4209,5 +4336,37 @@ mod tests {
         assert_eq!(renderer.scaler(), Scaler::new(LOGICAL_W, LOGICAL_H));
         renderer.present();
         assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    #[test]
+    fn capture_rgba_with_ui_composites_sdf_overlay_over_logical_frame() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.present();
+        let plain = renderer.capture_rgba().expect("plain capture");
+        let batch = [SdfBatch::new(vec![SdfPrimitive::rounded_rect(
+            [100.0, 100.0, 80.0, 60.0],
+            0.0,
+            [1.0, 1.0, 1.0, 1.0],
+            0.0,
+            [0.0; 4],
+        )])];
+        renderer.set_ui_overlay(&batch, &[]);
+        let composited = renderer.capture_rgba_with_ui().expect("ui capture");
+        assert_eq!(composited.len(), plain.len());
+        let inside = (130usize * LOGICAL_W as usize + 140usize) * 4;
+        assert!(
+            composited[inside] > 200
+                && composited[inside + 1] > 200
+                && composited[inside + 2] > 200,
+            "expected white Pass 4 SDF rect at (140, 130), got {:?}",
+            &composited[inside..inside + 4]
+        );
+        let outside = (10usize * LOGICAL_W as usize + 10usize) * 4;
+        assert_eq!(
+            &composited[outside..outside + 4],
+            &plain[outside..outside + 4]
+        );
     }
 }
