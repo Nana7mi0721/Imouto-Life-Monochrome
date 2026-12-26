@@ -1932,6 +1932,8 @@ mod tests {
                 slot: 2,
                 label: "Day 4".to_owned(),
             },
+            ModalKind::TitleLoadSlot { slot: 1 },
+            ModalKind::ConfirmDeleteSave { slot: 1 },
             ModalKind::RecoverBgResume {
                 path: PathBuf::from("_bg_resume.sav"),
             },
@@ -2063,6 +2065,37 @@ mod tests {
             .find(|p| p.rect == viewport.map_rect(ow_buttons[2]))
             .expect("cancel button");
         assert_eq!(cancel_prim.fill_color, [0.26, 0.26, 0.30, 0.98]);
+
+        let mut title_load_overlay = OverlayState::new();
+        title_load_overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 1 }));
+        let title_load_frame = build_ui_overlay(
+            &title_load_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let tl_texts: Vec<&str> = title_load_frame
+            .text_items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(tl_texts.contains(&"存档槽 1"));
+        assert!(tl_texts.contains(&"该槽位已有存档。"));
+        assert!(tl_texts.contains(&"读取存档"));
+        assert!(tl_texts.contains(&"删除存档"));
+        assert!(tl_texts.contains(&"取消"));
+        let tl_buttons = title_load_overlay.modal.as_ref().unwrap().button_rects();
+        assert_eq!(tl_buttons.len(), 3);
+        let tl_cancel_prim = title_load_frame.sdf_batches[0]
+            .primitives
+            .iter()
+            .find(|p| p.rect == viewport.map_rect(tl_buttons[2]))
+            .expect("title load cancel button");
+        assert_eq!(tl_cancel_prim.fill_color, [0.26, 0.26, 0.30, 0.98]);
+        assert_eq!(tl_cancel_prim.border_color, [0.95, 0.95, 0.98, 1.0]);
+        assert_eq!(tl_cancel_prim.params[0], 0.0);
 
         let mut ret_overlay = OverlayState::new();
         ret_overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));

@@ -1182,8 +1182,9 @@ impl ShellSession {
         self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
     }
 
-    /// Intercepts a left-click on an occupied CE131 save slot (save mode only),
-    /// opening [`ModalKind::OverwriteSave`] and returning `true` if consumed.
+    /// Intercepts a left-click on an occupied CE131 save slot (save mode or title load mode),
+    /// opening [`ModalKind::OverwriteSave`] or [`ModalKind::TitleLoadSlot`] and returning `true`
+    /// if consumed.
     pub fn try_intercept_save_click(&mut self, logical_pos: [i32; 2]) -> bool {
         if !self.game.save_grid_open() || self.overlay.any_blocking_overlay() {
             return false;
@@ -1194,8 +1195,9 @@ impl ShellSession {
         self.intercept_save_slot_hit(hit)
     }
 
-    /// Intercepts a keyboard Confirm press on an occupied CE131 save slot (save mode only),
-    /// opening [`ModalKind::OverwriteSave`] and returning `true` if consumed.
+    /// Intercepts a keyboard Confirm press on an occupied CE131 save slot (save mode or title
+    /// load mode), opening [`ModalKind::OverwriteSave`] or [`ModalKind::TitleLoadSlot`] and
+    /// returning `true` if consumed.
     pub fn try_intercept_save_confirm(&mut self) -> bool {
         if !self.game.save_grid_open() || self.overlay.any_blocking_overlay() {
             return false;
@@ -1207,6 +1209,16 @@ impl ShellSession {
     }
 
     fn intercept_save_slot_hit(&mut self, hit: SaveSlotHit) -> bool {
+        if hit.occupied && hit.loading && self.game.on_title_screen() {
+            let slot = u32::try_from(hit.slot).unwrap_or(0);
+            self.overwrite_guard.pending_overwrite_center = None;
+            self.overwrite_guard.confirmed_overwrite_click = None;
+            self.overwrite_guard.release_guard = true;
+            self.save_return_hovered = false;
+            self.input.clear_on_focus_loss();
+            self.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot }));
+            return true;
+        }
         let Some(modal_kind) =
             self.overwrite_guard
                 .begin_intercept(hit.slot, hit.center, hit.occupied, hit.loading)
@@ -1833,6 +1845,60 @@ impl ShellSession {
                 false
             }
             (ModalKind::OverwriteSave { .. }, ModalDecision::Cancel) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                false
+            }
+            (ModalKind::TitleLoadSlot { slot }, ModalDecision::Confirm) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                self.touch_skip_active = false;
+                self.delete_bg_resume_snapshot();
+                let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
+                self.flight.record(&format!("load save_slot={slot:02}"));
+                if self.game.request_load(&path).is_err() {
+                    self.overlay.show_toast("读取存档失败", 2.5);
+                }
+                false
+            }
+            (ModalKind::TitleLoadSlot { slot }, ModalDecision::Secondary) => {
+                self.overwrite_guard.release_guard = true;
+                self.input.clear_on_focus_loss();
+                self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmDeleteSave { slot }));
+                false
+            }
+            (ModalKind::TitleLoadSlot { .. }, ModalDecision::Cancel) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                false
+            }
+            (ModalKind::ConfirmDeleteSave { slot }, ModalDecision::Confirm) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                if slot >= 1 {
+                    let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            self.game.invalidate_save_summaries();
+                            self.flight.record(&format!("save delete slot={slot:02}"));
+                            self.overlay
+                                .show_toast(format!("已删除存档槽 {slot:02}"), 2.0);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            self.game.invalidate_save_summaries();
+                            self.overlay
+                                .show_toast(format!("存档槽 {slot:02} 不存在"), 2.0);
+                        }
+                        Err(_) => {
+                            self.overlay.show_toast("删除存档失败", 2.5);
+                        }
+                    }
+                } else {
+                    self.overlay.show_toast("删除存档失败", 2.5);
+                }
+                false
+            }
+            (ModalKind::ConfirmDeleteSave { .. }, ModalDecision::Cancel) => {
                 self.overwrite_guard.cancel();
                 self.input.clear_on_focus_loss();
                 false
@@ -4318,6 +4384,104 @@ mod tests {
         assert!(!session.handle_modal_decision(ModalDecision::Secondary));
         assert!(session.overlay.modal.is_none());
         assert!(session.release_guard_active());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn title_load_slot_modal_handles_load_delete_confirm_and_cancel() {
+        let root = create_synthetic_bootable_data_root("title_load_slot_modal");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let save_dir = root.join("Save");
+        let system_sav = save_dir.join("System.sav");
+        let slot1 = save_dir.join("SaveData01.sav");
+        let slot2 = save_dir.join("SaveData02.sav");
+        fs::create_dir_all(&save_dir).expect("create save dir");
+        fs::write(&system_sav, b"system-bytes").expect("write System.sav");
+        fs::write(&slot1, b"slot1-bytes").expect("write slot1");
+        fs::write(&slot2, b"slot2-bytes").expect("write slot2");
+        let system_before = fs::read(&system_sav).expect("read System.sav");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir.clone()),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+        assert!(session.game.on_title_screen());
+
+        // 1. Occupied slot in title load mode opens TitleLoadSlot (default focus = Cancel).
+        assert!(session.intercept_save_slot_hit(SaveSlotHit {
+            slot: 1,
+            occupied: true,
+            path: slot1.clone(),
+            center: [366, 140],
+            loading: true,
+        }));
+        assert_eq!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(&ModalKind::TitleLoadSlot { slot: 1 })
+        );
+        assert_eq!(session.overlay.modal.as_ref().map(|m| m.selected), Some(2));
+        assert!(session.release_guard_active());
+
+        // Empty slot never opens a modal.
+        session.overlay.modal = None;
+        assert!(!session.intercept_save_slot_hit(SaveSlotHit {
+            slot: 3,
+            occupied: false,
+            path: save_dir.join("SaveData03.sav"),
+            center: [366, 372],
+            loading: true,
+        }));
+        assert!(session.overlay.modal.is_none());
+
+        // 2. Confirm ("读取存档") queues load for slot 1.
+        session.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 1 }));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(session.overlay.modal.is_none());
+        assert!(session.flight.serialized().contains("load save_slot=01"));
+        assert!(slot1.is_file());
+
+        // 3. Secondary ("删除存档") opens ConfirmDeleteSave with default focus 1 ("否").
+        session.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 2 }));
+        assert!(!session.handle_modal_decision(ModalDecision::Secondary));
+        assert_eq!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(&ModalKind::ConfirmDeleteSave { slot: 2 })
+        );
+        assert_eq!(session.overlay.modal.as_ref().map(|m| m.selected), Some(1));
+
+        // Cancelling deletion keeps SaveData02.sav intact.
+        assert!(!session.handle_modal_decision(ModalDecision::Cancel));
+        assert!(session.overlay.modal.is_none());
+        assert!(slot2.is_file());
+
+        // 4. Confirming deletion removes ONLY SaveData02.sav and leaves System.sav untouched.
+        session.overlay.modal = Some(ModalState::new(ModalKind::ConfirmDeleteSave { slot: 2 }));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(session.overlay.modal.is_none());
+        assert!(!slot2.exists());
+        assert!(slot1.is_file());
+        assert_eq!(fs::read(&system_sav).expect("read System.sav after"), system_before);
+        assert_eq!(
+            session.overlay.toast.as_ref().map(|t| t.message.as_str()),
+            Some("已删除存档槽 02")
+        );
+        assert!(session.flight.serialized().contains("save delete slot=02"));
+
+        // 5. Slot 0 is strictly refused so System.sav can never be targeted.
+        session.overlay.modal = Some(ModalState::new(ModalKind::ConfirmDeleteSave { slot: 0 }));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert_eq!(fs::read(&system_sav).expect("read System.sav slot 0"), system_before);
+        assert_eq!(
+            session.overlay.toast.as_ref().map(|t| t.message.as_str()),
+            Some("删除存档失败")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

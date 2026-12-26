@@ -660,6 +660,16 @@ pub enum ModalKind {
         /// Existing slot summary label.
         label: String,
     },
+    /// Title load-grid action selector for an occupied save slot.
+    TitleLoadSlot {
+        /// 1-based save slot number.
+        slot: u32,
+    },
+    /// Confirmation before permanently deleting a save slot file.
+    ConfirmDeleteSave {
+        /// 1-based save slot number.
+        slot: u32,
+    },
     /// Prompt to recover an interrupted background snapshot (`_bg_resume.sav`).
     RecoverBgResume {
         /// Absolute path to `_bg_resume.sav`.
@@ -733,8 +743,9 @@ impl ModalState {
     #[must_use]
     pub fn new(kind: ModalKind) -> Self {
         let selected = match &kind {
-            ModalKind::OverwriteSave { .. } => 2,
-            ModalKind::ConfirmReturnToTitle
+            ModalKind::OverwriteSave { .. } | ModalKind::TitleLoadSlot { .. } => 2,
+            ModalKind::ConfirmDeleteSave { .. }
+            | ModalKind::ConfirmReturnToTitle
             | ModalKind::ConfirmQuit
             | ModalKind::ConfirmSaveImport { .. }
             | ModalKind::SelectSavImportTarget { .. } => 1,
@@ -751,7 +762,10 @@ impl ModalState {
     #[must_use]
     pub fn title(&self) -> String {
         match &self.kind {
-            ModalKind::OverwriteSave { slot, .. } => format!("存档槽 {slot}"),
+            ModalKind::OverwriteSave { slot, .. } | ModalKind::TitleLoadSlot { slot } => {
+                format!("存档槽 {slot}")
+            }
+            ModalKind::ConfirmDeleteSave { slot } => format!("删除存档槽 {slot}？"),
             ModalKind::RecoverBgResume { .. } => "恢复上次进度".to_owned(),
             ModalKind::ConfirmReturnToTitle => "返回标题画面？".to_owned(),
             ModalKind::ConfirmQuit => "退出游戏？".to_owned(),
@@ -765,7 +779,10 @@ impl ModalState {
     #[must_use]
     pub fn body(&self) -> String {
         match &self.kind {
-            ModalKind::OverwriteSave { .. } => "该槽位已有存档。".to_owned(),
+            ModalKind::OverwriteSave { .. } | ModalKind::TitleLoadSlot { .. } => {
+                "该槽位已有存档。".to_owned()
+            }
+            ModalKind::ConfirmDeleteSave { .. } => "删除后将无法恢复。".to_owned(),
             ModalKind::RecoverBgResume { .. } => {
                 "检测到上次在后台意外中断，是否从中断处继续？".to_owned()
             }
@@ -790,6 +807,8 @@ impl ModalState {
     pub const fn button_labels(&self) -> &'static [&'static str] {
         match &self.kind {
             ModalKind::OverwriteSave { .. } => &["保存到此槽", "读取此存档", "取消"],
+            ModalKind::TitleLoadSlot { .. } => &["读取存档", "删除存档", "取消"],
+            ModalKind::ConfirmDeleteSave { .. } => &["是", "否"],
             ModalKind::RecoverBgResume { .. } => &["继续上次进度", "回到标题"],
             ModalKind::ConfirmReturnToTitle => &["是", "否"],
             ModalKind::ConfirmQuit => &["是", "否"],
@@ -1510,6 +1529,32 @@ mod tests {
         );
         assert_eq!(modal.hover_button, None);
         assert_eq!(modal.on_mouse_click(5.0, 5.0), Some(ModalDecision::Cancel));
+    }
+
+    #[test]
+    fn title_load_slot_and_confirm_delete_modals_have_safe_defaults() {
+        let mut load_modal = ModalState::new(ModalKind::TitleLoadSlot { slot: 1 });
+        assert_eq!(load_modal.title(), "存档槽 1");
+        assert_eq!(load_modal.body(), "该槽位已有存档。");
+        assert_eq!(load_modal.button_labels(), &["读取存档", "删除存档", "取消"]);
+        assert_eq!(load_modal.button_count(), 3);
+        assert_eq!(load_modal.selected, 2);
+        assert_eq!(load_modal.confirm_selected(), ModalDecision::Cancel);
+
+        load_modal.move_selection(1);
+        assert_eq!(load_modal.confirm_selected(), ModalDecision::Confirm);
+        load_modal.move_selection(1);
+        assert_eq!(load_modal.confirm_selected(), ModalDecision::Secondary);
+        load_modal.move_selection(1);
+        assert_eq!(load_modal.confirm_selected(), ModalDecision::Cancel);
+
+        let delete_modal = ModalState::new(ModalKind::ConfirmDeleteSave { slot: 1 });
+        assert_eq!(delete_modal.title(), "删除存档槽 1？");
+        assert_eq!(delete_modal.body(), "删除后将无法恢复。");
+        assert_eq!(delete_modal.button_labels(), &["是", "否"]);
+        assert_eq!(delete_modal.button_count(), 2);
+        assert_eq!(delete_modal.selected, 1);
+        assert_eq!(delete_modal.confirm_selected(), ModalDecision::Cancel);
     }
 
     #[test]
