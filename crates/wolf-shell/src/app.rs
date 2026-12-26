@@ -1478,6 +1478,7 @@ impl ApplicationHandler for DesktopApp {
         self.session.on_focus_lost(true);
         self.session.persist_dirty_settings();
         self.session.game.trim_memory_caches();
+        self.session.render_bridge.shrink_scratch_pixels();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.trim_text_atlas();
             renderer.detach_surface();

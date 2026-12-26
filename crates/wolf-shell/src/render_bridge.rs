@@ -21,9 +21,15 @@ use wolf_render::{
 
 use crate::ui_render::build_logical_hud;
 
-/// Shared lazy atlas page budget matching `v0.1.5` so dense multi-layer transitions
-/// do not exhaust non-pinned pages.
-pub const ATLAS_MAX_PAGES: usize = 24;
+/// Maximum resident atlas page budget aligned with `PagedAtlas::MAX_PAGES`.
+pub const ATLAS_MAX_PAGES: usize = 16;
+
+/// Maximum retained byte capacity of the reusable atlas upload scratch buffer (4 MiB).
+const SCRATCH_PIXELS_RETAIN_CAP: usize = 4 * 1024 * 1024;
+
+/// Logic-frame interval between periodic `Renderer::trim_text_atlas()` sweeps when
+/// no scene transition or atlas compaction has trimmed the glyph cache.
+pub const PERIODIC_TEXT_TRIM_INTERVAL: u64 = 240;
 
 /// Fixed width of standard (non-oversized) tiered GPU atlas textures.
 pub const ATLAS_TEXTURE_WIDTH: u32 = 1024;
@@ -230,6 +236,21 @@ pub struct FramePerfSample {
     pub save_return_textured: bool,
 }
 
+/// Read-only memory usage snapshot for [`RenderBridge`] GPU/CPU atlas state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderBridgeMemoryStats {
+    /// Number of non-empty GPU atlas textures currently resident.
+    pub live_gpu_pages: usize,
+    /// Estimated resident GPU atlas texture bytes (RGBA8).
+    pub gpu_atlas_bytes: usize,
+    /// Total CPU RGBA8 backing bytes currently retained across all atlas pages.
+    pub cpu_atlas_pixel_bytes: usize,
+    /// Number of active dedicated oversized pages.
+    pub oversized_pages: usize,
+    /// Allocated capacity in bytes of the reusable upload scratch buffer.
+    pub scratch_pixels_cap: usize,
+}
+
 /// Persistent per-session bridge owning the multi-page CPU atlas and frame scratch buffers.
 pub struct RenderBridge {
     atlas: PagedAtlas,
@@ -238,6 +259,8 @@ pub struct RenderBridge {
     pending_gpu_clear: bool,
     needs_renderer_rebuild: bool,
     save_return_textured: bool,
+    frames_since_text_trim: u64,
+    trimmed_text_this_frame: bool,
     uploaded_revisions: Vec<u64>,
     uploaded_sizes: Vec<[u32; 2]>,
     scratch_pixels: Vec<u8>,
@@ -268,6 +291,8 @@ impl RenderBridge {
             pending_gpu_clear: true,
             needs_renderer_rebuild: false,
             save_return_textured: false,
+            frames_since_text_trim: 0,
+            trimmed_text_this_frame: false,
             uploaded_revisions: Vec::new(),
             uploaded_sizes: Vec::new(),
             scratch_pixels: Vec::new(),
@@ -302,6 +327,31 @@ impl RenderBridge {
         &self.warning_counts
     }
 
+    /// Read-only memory usage snapshot for atlas GPU/CPU allocations and scratch buffers.
+    #[must_use]
+    pub fn memory_stats(&self) -> RenderBridgeMemoryStats {
+        let atlas_stats = self.atlas.memory_stats();
+        let mut live_gpu_pages = 0usize;
+        let mut gpu_atlas_bytes = 0usize;
+        for &size in &self.uploaded_sizes {
+            if size[0] > 0 && size[1] > 0 {
+                live_gpu_pages += 1;
+                gpu_atlas_bytes = gpu_atlas_bytes.saturating_add(
+                    (size[0] as usize)
+                        .saturating_mul(size[1] as usize)
+                        .saturating_mul(4),
+                );
+            }
+        }
+        RenderBridgeMemoryStats {
+            live_gpu_pages,
+            gpu_atlas_bytes,
+            cpu_atlas_pixel_bytes: atlas_stats.cpu_atlas_pixel_bytes,
+            oversized_pages: atlas_stats.oversized_pages,
+            scratch_pixels_cap: self.scratch_pixels.capacity(),
+        }
+    }
+
     /// Returns `true` when the last [`Self::prepare_frame`] observed a lost GPU
     /// device and skipped submission until the caller rebuilds [`Renderer`].
     #[must_use]
@@ -316,6 +366,30 @@ impl RenderBridge {
         self.save_return_textured
     }
 
+    /// Number of rendered frames elapsed since the last `Renderer::trim_text_atlas()` call.
+    #[must_use]
+    pub const fn frames_since_text_trim(&self) -> u64 {
+        self.frames_since_text_trim
+    }
+
+    /// Shrinks the reusable atlas upload scratch buffer back to at most 4 MiB after
+    /// transient oversized uploads or suspension.
+    pub fn shrink_scratch_pixels(&mut self) {
+        if self.scratch_pixels.capacity() > SCRATCH_PIXELS_RETAIN_CAP {
+            self.scratch_pixels.clear();
+            self.scratch_pixels.shrink_to(SCRATCH_PIXELS_RETAIN_CAP);
+            if self.scratch_pixels.capacity() > SCRATCH_PIXELS_RETAIN_CAP {
+                self.scratch_pixels = Vec::new();
+            }
+        }
+    }
+
+    fn trim_text_atlas(&mut self, renderer: &mut Renderer) {
+        renderer.trim_text_atlas();
+        self.frames_since_text_trim = 0;
+        self.trimmed_text_this_frame = true;
+    }
+
     /// Resets CPU atlas state and GPU upload tracking after the caller rebuilds
     /// [`Renderer`] following a `DeviceLost` event.
     pub fn on_renderer_rebuilt(&mut self) {
@@ -326,6 +400,9 @@ impl RenderBridge {
         self.pending_gpu_clear = true;
         self.needs_renderer_rebuild = false;
         self.save_return_textured = false;
+        self.frames_since_text_trim = 0;
+        self.trimmed_text_this_frame = false;
+        self.shrink_scratch_pixels();
     }
 
     /// Recovers from a GPU `DeviceLost` event by dropping all CPU and GPU atlas
@@ -334,6 +411,7 @@ impl RenderBridge {
         self.on_renderer_rebuilt();
         renderer.clear_atlas_pages();
         self.pending_gpu_clear = false;
+        self.shrink_scratch_pixels();
     }
 
     /// Returns `true` when either Pass 1 logical text or Pass 4 shell UI text
@@ -376,12 +454,14 @@ impl RenderBridge {
         self.needs_renderer_rebuild = false;
 
         // 2. Atlas frame clock + scene-change non-pinned page reclamation and text atlas trim.
+        self.trimmed_text_this_frame = false;
         self.atlas.begin_frame();
         let scene_epoch = game.scene_epoch();
         if scene_epoch != self.last_scene_epoch {
             self.last_scene_epoch = scene_epoch;
             self.atlas.reclaim_non_pinned_pages();
-            renderer.trim_text_atlas();
+            self.trim_text_atlas(renderer);
+            self.shrink_scratch_pixels();
         }
 
         // 3. Snapshot the previously presented logical frame before overwriting it.
@@ -503,6 +583,13 @@ impl RenderBridge {
         let (uploaded_pages, page_rebuilds) = self.sync_atlas_pages(renderer);
         let atlas_sync_us = sync_started.elapsed().as_micros() as u64;
 
+        if !self.trimmed_text_this_frame {
+            self.frames_since_text_trim = self.frames_since_text_trim.saturating_add(1);
+            if self.frames_since_text_trim >= PERIODIC_TEXT_TRIM_INTERVAL {
+                self.trim_text_atlas(renderer);
+            }
+        }
+
         // 7. Convert raw quads into `PagedSprite` with tier-adjusted UVs.
         self.scratch_sprites.clear();
         for &(entry, z) in &self.scratch_raw_sprites {
@@ -570,6 +657,38 @@ impl RenderBridge {
         }
     }
 
+    fn handle_atlas_upload_error(
+        &mut self,
+        renderer: &mut Renderer,
+        page: usize,
+        rev: u64,
+        err: RenderError,
+    ) -> bool {
+        let key = format!("atlas page {page} upload failed: {err}");
+        let count = self.warning_counts.entry(key.clone()).or_insert(0);
+        *count += 1;
+        let seen = *count;
+        if seen == 1 || seen.is_multiple_of(60) {
+            eprintln!("[wolf-shell] {key} (x{seen})");
+        }
+        let non_retryable = matches!(
+            err,
+            RenderError::AtlasTooLarge { .. }
+                | RenderError::AtlasSizeOverflow { .. }
+                | RenderError::AtlasPageOutOfRange { .. }
+                | RenderError::AtlasSizeMismatch { .. }
+                | RenderError::ZeroSizedSurface
+        );
+        if non_retryable {
+            renderer.release_atlas_page(page);
+            self.uploaded_revisions[page] = rev;
+            self.uploaded_sizes[page] = [0, 0];
+            false
+        } else {
+            true
+        }
+    }
+
     fn sync_atlas_pages(&mut self, renderer: &mut Renderer) -> (u32, u32) {
         if self.pending_gpu_clear {
             renderer.clear_atlas_pages();
@@ -580,6 +699,7 @@ impl RenderBridge {
 
         let total_rev = self.atlas.total_revision();
         if total_rev == self.last_atlas_revision {
+            self.shrink_scratch_pixels();
             return (0, 0);
         }
 
@@ -589,18 +709,19 @@ impl RenderBridge {
                 renderer.clear_atlas_pages();
                 self.uploaded_revisions.clear();
                 self.uploaded_sizes.clear();
-                renderer.trim_text_atlas();
+                self.trim_text_atlas(renderer);
             }
             self.last_atlas_revision = total_rev;
+            self.shrink_scratch_pixels();
             return (0, 0);
         }
 
         if self.uploaded_revisions.len() > page_count {
-            // 24-page overflow reset shrunk active page count; release trailing GPU slots.
+            // Page overflow reset shrunk active page count; release trailing GPU slots.
             renderer.truncate_atlas_pages(page_count);
             self.uploaded_revisions.truncate(page_count);
             self.uploaded_sizes.truncate(page_count);
-            renderer.trim_text_atlas();
+            self.trim_text_atlas(renderer);
         } else if self.uploaded_revisions.len() < page_count {
             self.uploaded_revisions.resize(page_count, 0);
             self.uploaded_sizes.resize(page_count, [0, 0]);
@@ -628,7 +749,63 @@ impl RenderBridge {
                 continue;
             }
 
-            let target = upload_tier_size(content_size, self.atlas.page_is_oversized(page));
+            let is_oversized = self.atlas.page_is_oversized(page);
+            let prev_size = self.uploaded_sizes[page];
+            let target = upload_tier_size(content_size, is_oversized);
+
+            // Non-oversized shared pages with an unchanged GPU tier upload only dirty rows
+            // via `set_atlas_page_rows`; atlas sampling uses Nearest filtering so unreachable
+            // tail rows on LRU-reused pages never bleed into active sprite UVs.
+            let mut uploaded_partial = false;
+            if !self.pending_gpu_clear
+                && !is_oversized
+                && prev_size == target
+                && renderer.atlas_page_size(page) == Some(target)
+            {
+                if let Some((y0, y1)) = self.atlas.page_dirty_rows(page) {
+                    if y0 < y1 && y1 <= target[1] {
+                        let row_count = y1 - y0;
+                        if let Some(row_bytes) = (target[0] as usize)
+                            .checked_mul(row_count as usize)
+                            .and_then(|px| px.checked_mul(4))
+                        {
+                            self.scratch_pixels.resize(row_bytes, 0);
+                            if self.atlas.copy_page_rows_pixels(
+                                page,
+                                target[0],
+                                y0,
+                                row_count,
+                                &mut self.scratch_pixels[..row_bytes],
+                            ) {
+                                uploaded_partial = true;
+                                match renderer.set_atlas_page_rows(
+                                    page,
+                                    &self.scratch_pixels[..row_bytes],
+                                    target[0],
+                                    y0,
+                                    row_count,
+                                ) {
+                                    Ok(()) => {
+                                        self.uploaded_revisions[page] = rev;
+                                        uploaded_pages += 1;
+                                        let _ = self.atlas.ack_page_uploaded(page, rev);
+                                    }
+                                    Err(err) => {
+                                        if self.handle_atlas_upload_error(renderer, page, rev, err)
+                                        {
+                                            had_error = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if uploaded_partial {
+                continue;
+            }
+
             let Some(bytes) = (target[0] as usize)
                 .checked_mul(target[1] as usize)
                 .and_then(|px| px.checked_mul(4))
@@ -652,7 +829,7 @@ impl RenderBridge {
             match renderer.set_atlas_page(page, &self.scratch_pixels[..bytes], target[0], target[1])
             {
                 Ok(()) => {
-                    if self.uploaded_sizes[page] != target {
+                    if prev_size != target {
                         page_rebuilds += 1;
                     }
                     self.uploaded_revisions[page] = rev;
@@ -661,26 +838,7 @@ impl RenderBridge {
                     let _ = self.atlas.ack_page_uploaded(page, rev);
                 }
                 Err(err) => {
-                    let key = format!("atlas page {page} upload failed: {err}");
-                    let count = self.warning_counts.entry(key.clone()).or_insert(0);
-                    *count += 1;
-                    let seen = *count;
-                    if seen == 1 || seen.is_multiple_of(60) {
-                        eprintln!("[wolf-shell] {key} (x{seen})");
-                    }
-                    let non_retryable = matches!(
-                        err,
-                        RenderError::AtlasTooLarge { .. }
-                            | RenderError::AtlasSizeOverflow { .. }
-                            | RenderError::AtlasPageOutOfRange { .. }
-                            | RenderError::AtlasSizeMismatch { .. }
-                            | RenderError::ZeroSizedSurface
-                    );
-                    if non_retryable {
-                        renderer.release_atlas_page(page);
-                        self.uploaded_revisions[page] = rev;
-                        self.uploaded_sizes[page] = [0, 0];
-                    } else {
+                    if self.handle_atlas_upload_error(renderer, page, rev, err) {
                         had_error = true;
                     }
                 }
@@ -690,6 +848,7 @@ impl RenderBridge {
         if !had_error {
             self.last_atlas_revision = total_rev;
         }
+        self.shrink_scratch_pixels();
         (uploaded_pages, page_rebuilds)
     }
 }
@@ -941,5 +1100,219 @@ mod tests {
             "reclaimed pages must release their GPU atlas slots"
         );
         assert!(bridge.uploaded_sizes.iter().all(|&sz| sz == [0, 0]));
+    }
+
+    #[test]
+    fn scratch_pixels_shrinks_back_after_oversized_upload() {
+        let Ok(mut renderer) = wolf_render::Renderer::new_offscreen() else {
+            return;
+        };
+        let mut bridge = super::RenderBridge::new();
+        let oversized = ImageData {
+            width: 1024,
+            height: 1280,
+            rgba: vec![0x7Au8; 1024 * 1280 * 4],
+        };
+        assert!(bridge
+            .atlas_mut()
+            .add("oversized_5mb", &oversized)
+            .is_some());
+
+        let (uploaded, rebuilds) = bridge.sync_atlas_pages(&mut renderer);
+        assert_eq!(uploaded, 1);
+        assert_eq!(rebuilds, 1);
+        assert!(
+            bridge.memory_stats().scratch_pixels_cap <= super::SCRATCH_PIXELS_RETAIN_CAP,
+            "scratch_pixels capacity must shrink back to <= 4 MiB, got {}",
+            bridge.memory_stats().scratch_pixels_cap
+        );
+        assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    #[test]
+    fn dirty_row_upload_reuses_gpu_texture_and_matches_full_render() {
+        let Ok(mut renderer_partial) = wolf_render::Renderer::new_offscreen() else {
+            return;
+        };
+        let Ok(mut renderer_full) = wolf_render::Renderer::new_offscreen() else {
+            return;
+        };
+
+        let make_pattern = |w: u32, h: u32, r_bias: u8, g_bias: u8, b_bias: u8| -> ImageData {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    rgba.push(r_bias.wrapping_add((x & 0x7F) as u8));
+                    rgba.push(g_bias.wrapping_add((y & 0x7F) as u8));
+                    rgba.push(b_bias);
+                    rgba.push(255);
+                }
+            }
+            ImageData {
+                width: w,
+                height: h,
+                rgba,
+            }
+        };
+
+        // Two 600x128 images share one non-pinned 1024x1024 page across two shelves
+        // (y=0..128 and y=128..256), keeping the uploaded GPU tier fixed at 1024x512.
+        let img1 = make_pattern(600, 128, 30, 80, 180);
+        let img2 = make_pattern(600, 128, 190, 40, 70);
+
+        let mut bridge_partial = super::RenderBridge::new();
+        let slot1 = bridge_partial
+            .atlas_mut()
+            .add("shared_row_a", &img1)
+            .expect("pack first shared image");
+        let (uploaded_1, rebuilds_1) = bridge_partial.sync_atlas_pages(&mut renderer_partial);
+        assert_eq!(uploaded_1, 1);
+        assert_eq!(rebuilds_1, 1);
+
+        let slot2 = bridge_partial
+            .atlas_mut()
+            .add("shared_row_b", &img2)
+            .expect("pack second shared image");
+        assert_eq!(slot1.page, slot2.page);
+        assert_eq!(
+            bridge_partial.atlas().page_dirty_rows(slot2.page as usize),
+            Some((128, 256))
+        );
+        let (uploaded_2, rebuilds_2) = bridge_partial.sync_atlas_pages(&mut renderer_partial);
+        assert_eq!(uploaded_2, 1);
+        assert_eq!(
+            rebuilds_2, 0,
+            "dirty-row upload must reuse existing GPU texture"
+        );
+        assert_eq!(
+            bridge_partial.atlas().page_dirty_rows(slot2.page as usize),
+            None
+        );
+
+        let mut bridge_full = super::RenderBridge::new();
+        let full_slot1 = bridge_full
+            .atlas_mut()
+            .add("shared_row_a", &img1)
+            .expect("pack first full image");
+        let full_slot2 = bridge_full
+            .atlas_mut()
+            .add("shared_row_b", &img2)
+            .expect("pack second full image");
+        let (uploaded_full, rebuilds_full) = bridge_full.sync_atlas_pages(&mut renderer_full);
+        assert_eq!(uploaded_full, 1);
+        assert_eq!(rebuilds_full, 1);
+
+        let make_sprites = |bridge: &super::RenderBridge,
+                            s1: wolf_game::atlas::AtlasSlot,
+                            s2: wolf_game::atlas::AtlasSlot| {
+            let q1 = PagedSpriteQuad {
+                page: s1.page,
+                page_size: s1.page_size,
+                quad: SpriteQuad {
+                    number: 1,
+                    rect: [40.0, 40.0, 600.0, 128.0],
+                    uv: s1.rect.uv(s1.page_size[0], s1.page_size[1]),
+                    alpha: 1.0,
+                    tint: [1.0, 1.0, 1.0],
+                    blend: 0,
+                },
+            };
+            let q2 = PagedSpriteQuad {
+                page: s2.page,
+                page_size: s2.page_size,
+                quad: SpriteQuad {
+                    number: 2,
+                    rect: [40.0, 220.0, 600.0, 128.0],
+                    uv: s2.rect.uv(s2.page_size[0], s2.page_size[1]),
+                    alpha: 1.0,
+                    tint: [1.0, 1.0, 1.0],
+                    blend: 0,
+                },
+            };
+            vec![
+                paged_sprite_from_quad(
+                    &q1,
+                    1,
+                    bridge.uploaded_sizes.get(s1.page as usize).copied(),
+                ),
+                paged_sprite_from_quad(
+                    &q2,
+                    2,
+                    bridge.uploaded_sizes.get(s2.page as usize).copied(),
+                ),
+            ]
+        };
+
+        let sprites_partial = make_sprites(&bridge_partial, slot1, slot2);
+        let sprites_full = make_sprites(&bridge_full, full_slot1, full_slot2);
+
+        renderer_partial.draw_paged_scene(&sprites_partial, &[]);
+        renderer_partial.present();
+        let rgba_partial = renderer_partial
+            .capture_rgba()
+            .expect("capture partial render");
+
+        renderer_full.draw_paged_scene(&sprites_full, &[]);
+        renderer_full.present();
+        let rgba_full = renderer_full.capture_rgba().expect("capture full render");
+
+        assert_eq!(rgba_partial, rgba_full);
+        assert!(rgba_partial.iter().any(|&b| b != 0));
+        assert_eq!(renderer_partial.validation_error_count(), 0);
+        assert_eq!(renderer_full.validation_error_count(), 0);
+    }
+
+    #[test]
+    fn periodic_text_trim_triggers_every_240_frames_without_scene_change() {
+        let Ok(mut renderer) = wolf_render::Renderer::new_offscreen() else {
+            return;
+        };
+        let root = crate::session::create_synthetic_bootable_data_root_for_tests("periodic_trim");
+        let mut game =
+            wolf_game::Game::with_overlays_and_save_dir(&root, Vec::new(), root.join("Save"))
+                .expect("open synthetic game");
+        game.messages.push(wolf_game::Message {
+            text: "Periodic trim check 0123".to_owned(),
+            face: None,
+            frames: 120,
+        });
+
+        let mut bridge = super::RenderBridge::new();
+        let initial_epoch = game.scene_epoch();
+        bridge.last_scene_epoch = initial_epoch;
+
+        let first = bridge.prepare_frame(&mut game, &mut renderer, false);
+        assert!(!first.device_lost);
+        assert!(first.text_count > 0);
+        assert_eq!(bridge.frames_since_text_trim(), 1);
+        renderer.present();
+        let baseline_rgba = renderer.capture_rgba().expect("capture baseline frame");
+
+        for expected in 2..super::PERIODIC_TEXT_TRIM_INTERVAL {
+            let sample = bridge.prepare_frame(&mut game, &mut renderer, false);
+            assert!(!sample.device_lost);
+            assert_eq!(game.scene_epoch(), initial_epoch);
+            assert_eq!(bridge.frames_since_text_trim(), expected);
+        }
+
+        // Frame 240 triggers periodic `trim_text_atlas()` and resets counter to 0.
+        let trigger = bridge.prepare_frame(&mut game, &mut renderer, false);
+        assert!(!trigger.device_lost);
+        assert!(trigger.text_count > 0);
+        assert_eq!(bridge.frames_since_text_trim(), 0);
+        renderer.present();
+        let after_trim_rgba = renderer.capture_rgba().expect("capture post-trim frame");
+
+        // Frame 241 starts counting up again from 1.
+        let next = bridge.prepare_frame(&mut game, &mut renderer, false);
+        assert!(!next.device_lost);
+        assert_eq!(bridge.frames_since_text_trim(), 1);
+        renderer.present();
+
+        assert_eq!(after_trim_rgba, baseline_rgba);
+        assert!(!bridge.has_missing_glyphs(&renderer));
+        assert_eq!(renderer.validation_error_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

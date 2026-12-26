@@ -263,6 +263,8 @@ pub struct Atlas {
     /// Set by [`Atlas::drop_pixels`] / [`Atlas::clear_to_empty`] so an unloaded page
     /// rejects further writes or pixel copies until cleared for reuse.
     pixels_dropped: bool,
+    /// Half-open row interval `[y0, y1)` written since the last clear.
+    dirty_rows: Option<(u32, u32)>,
     shelves: Vec<Shelf>,
     entries: HashMap<String, AtlasRect>,
     sources: HashMap<String, [u32; 2]>,
@@ -305,6 +307,7 @@ impl Atlas {
             height,
             pixels: Vec::new(),
             pixels_dropped: false,
+            dirty_rows: None,
             shelves: Vec::new(),
             entries: HashMap::new(),
             sources: HashMap::new(),
@@ -346,6 +349,7 @@ impl Atlas {
         self.misses.clear();
         self.missed.clear();
         self.pixels_dropped = false;
+        self.dirty_rows = None;
         self.pixels = Vec::new();
         self.revision = self.revision.wrapping_add(1).max(1);
     }
@@ -358,6 +362,7 @@ impl Atlas {
     pub(crate) fn drop_pixels(&mut self) {
         self.pixels = Vec::new();
         self.pixels_dropped = true;
+        self.dirty_rows = None;
     }
 
     /// Clears all packed state and releases the pixel buffer without reallocating it.
@@ -395,6 +400,7 @@ impl Atlas {
         self.used_area = 0;
         self.content_extent = [0, 0];
         self.pixels_dropped = false;
+        self.dirty_rows = None;
         self.pixels.fill(0);
         self.revision = self.revision.wrapping_add(1).max(1);
     }
@@ -468,6 +474,77 @@ impl Atlas {
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Half-open dirty row range `[y0, y1)` written since the last clear.
+    #[must_use]
+    pub fn dirty_rows(&self) -> Option<(u32, u32)> {
+        self.dirty_rows
+    }
+
+    /// Clears the accumulated dirty row range after a front-end upload.
+    pub fn clear_dirty_rows(&mut self) {
+        self.dirty_rows = None;
+    }
+
+    fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {
+        let end = y1.min(self.height);
+        if end <= y0 {
+            return;
+        }
+        self.dirty_rows = Some(match self.dirty_rows {
+            Some((a, b)) => (a.min(y0), b.max(end)),
+            None => (y0, end),
+        });
+    }
+
+    /// Copies `row_count` RGBA8 rows starting at `y_offset` (each `width` pixels wide) into `out`.
+    ///
+    /// Rows beyond [`Atlas::allocated_height`] are zero-filled without out-of-bounds slicing.
+    pub fn copy_rows_pixels(
+        &self,
+        width: u32,
+        y_offset: u32,
+        row_count: u32,
+        out: &mut [u8],
+    ) -> bool {
+        if width == 0
+            || row_count == 0
+            || width > self.width
+            || y_offset
+                .checked_add(row_count)
+                .is_none_or(|end| end > self.height)
+            || self.pixels_dropped
+        {
+            return false;
+        }
+        let Some(source_stride) = (self.width as usize).checked_mul(4) else {
+            return false;
+        };
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
+            return false;
+        };
+        let Some(needed) = row_bytes.checked_mul(row_count as usize) else {
+            return false;
+        };
+        if out.len() != needed {
+            return false;
+        }
+        let allocated_rows = self.allocated_height() as usize;
+        for (row, dest) in out
+            .chunks_exact_mut(row_bytes)
+            .take(row_count as usize)
+            .enumerate()
+        {
+            let src_y = y_offset as usize + row;
+            if src_y < allocated_rows {
+                let src_start = src_y * source_stride;
+                dest.copy_from_slice(&self.pixels[src_start..src_start + row_bytes]);
+            } else {
+                dest.fill(0);
+            }
+        }
+        true
     }
 
     /// Smallest top-left rectangle that contains every packed entry, in pixels.
@@ -869,12 +946,14 @@ impl Atlas {
 
     fn blit(&mut self, image: &ImageData, x: u32, y: u32) {
         self.ensure_pixel_height(y.saturating_add(image.height));
+        self.mark_dirty_rows(y, y.saturating_add(image.height));
         self.blit_region(image, [0, 0, image.width, image.height], x, y);
     }
 
     fn blit_region(&mut self, image: &ImageData, src: [u32; 4], dst_x: u32, dst_y: u32) {
         let [src_x, src_y, w, h] = src;
         self.ensure_pixel_height(dst_y.saturating_add(h));
+        self.mark_dirty_rows(dst_y, dst_y.saturating_add(h));
         let dst_stride = self.width as usize * 4;
         let src_stride = image.width as usize * 4;
         let row_bytes = w as usize * 4;
@@ -2306,5 +2385,92 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn dirty_rows_tracks_union_clears_and_copy_rows_pixels_handles_unallocated_tail() {
+        let mut atlas = Atlas::with_size(512, 1024);
+        assert_eq!(atlas.dirty_rows(), None);
+
+        // First pack on shelf 0: y=0..20.
+        let top = rgba_image(16, 20, &[10, 20, 30, 255].repeat(16 * 20));
+        atlas.add("top", &top).expect("top");
+        assert_eq!(atlas.dirty_rows(), Some((0, 20)));
+
+        // Second pack on a new shelf: y=20..50 extends the dirty union.
+        let mid = rgba_image(24, 30, &[40, 50, 60, 255].repeat(24 * 30));
+        atlas.add("mid", &mid).expect("mid");
+        assert_eq!(atlas.dirty_rows(), Some((0, 50)));
+
+        // Clearing dirty rows resets to None until the next blit.
+        atlas.clear_dirty_rows();
+        assert_eq!(atlas.dirty_rows(), None);
+
+        // Direct region blit taller than existing shelves (40 > 30) opens shelf 2 at y=50..90.
+        let sheet = rgba_image(16, 44, &[70, 80, 90, 255].repeat(16 * 44));
+        atlas
+            .add_region_if_fits("sheet#2,2,8,40", &sheet, [2, 2, 8, 40])
+            .expect("region");
+        assert_eq!(atlas.dirty_rows(), Some((50, 90)));
+
+        // Packing into an earlier shelf (y=0..20) widens the union upward to [0, 90).
+        atlas
+            .add(
+                "backfill",
+                &rgba_image(8, 20, &[1, 2, 3, 255].repeat(8 * 20)),
+            )
+            .expect("backfill");
+        assert_eq!(atlas.dirty_rows(), Some((0, 90)));
+
+        // Copy exact band across shelf 1..2 (y=20..90) at cropped width 32.
+        let mut band = vec![0xEEu8; 32 * 70 * 4];
+        assert!(atlas.copy_rows_pixels(32, 20, 70, &mut band));
+        assert_eq!(&band[..4], &[40, 50, 60, 255]);
+        let mid_end = (29 * 32 + 23) * 4;
+        assert_eq!(&band[mid_end..mid_end + 4], &[40, 50, 60, 255]);
+        let region_start = (30 * 32) * 4;
+        assert_eq!(&band[region_start..region_start + 4], &[70, 80, 90, 255]);
+        let region_end = (69 * 32 + 7) * 4;
+        assert_eq!(&band[region_end..region_end + 4], &[70, 80, 90, 255]);
+        let region_pad = (30 * 32 + 8) * 4;
+        assert_eq!(&band[region_pad..region_pad + 4], &[0, 0, 0, 0]);
+
+        // Copy spanning across `allocated_height()` (256): rows >= 256 zero-fill cleanly.
+        assert_eq!(atlas.allocated_height(), ATLAS_HEIGHT_ALIGN);
+        let mut span = vec![0xCCu8; 64 * 20 * 4];
+        assert!(atlas.copy_rows_pixels(64, ATLAS_HEIGHT_ALIGN - 4, 20, &mut span));
+        assert!(span.iter().all(|&b| b == 0));
+
+        // Copy completely beyond `allocated_height()` up to `height` zero-fills without panic.
+        let mut tail = vec![0xBBu8; 64 * 16 * 4];
+        assert!(atlas.copy_rows_pixels(64, 1024 - 16, 16, &mut tail));
+        assert!(tail.iter().all(|&b| b == 0));
+
+        // Reject invalid dimensions, out-of-bounds ranges, wrong buffer lengths, and dropped pages.
+        assert!(!atlas.copy_rows_pixels(0, 0, 1, &mut []));
+        assert!(!atlas.copy_rows_pixels(1, 0, 0, &mut []));
+        assert!(!atlas.copy_rows_pixels(513, 0, 1, &mut vec![0u8; 513 * 4]));
+        assert!(!atlas.copy_rows_pixels(8, 1020, 5, &mut [0u8; 8 * 5 * 4]));
+        assert!(!atlas.copy_rows_pixels(8, u32::MAX, 1, &mut [0u8; 8 * 4]));
+        assert!(!atlas.copy_rows_pixels(8, 0, 2, &mut [0u8; 8 * 2 * 4 - 1]));
+        assert!(!atlas.copy_rows_pixels(8, 0, 2, &mut [0u8; 8 * 2 * 4 + 4]));
+
+        // Reset paths clear dirty_rows.
+        atlas.drop_pixels();
+        assert_eq!(atlas.dirty_rows(), None);
+        assert!(!atlas.copy_rows_pixels(8, 0, 1, &mut [0u8; 8 * 4]));
+
+        atlas.clear_page_reusing_buffer();
+        assert_eq!(atlas.dirty_rows(), None);
+        atlas.add("again", &image(8, 8, 0x55)).expect("again");
+        assert_eq!(atlas.dirty_rows(), Some((0, 8)));
+        atlas.clear_to_empty();
+        assert_eq!(atlas.dirty_rows(), None);
+
+        atlas.clear_page_reusing_buffer();
+        atlas.add("again2", &image(8, 8, 0x66)).expect("again2");
+        assert_eq!(atlas.dirty_rows(), Some((0, 8)));
+        atlas.clear_preserving_revision();
+        assert_eq!(atlas.dirty_rows(), None);
     }
 }

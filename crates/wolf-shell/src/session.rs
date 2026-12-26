@@ -1357,6 +1357,22 @@ impl ShellSession {
                 perf.text_count,
             );
         }
+        if self.opts.log_perf && self.frame_index > 0 && self.frame_index.is_multiple_of(300) {
+            let mem = self.render_bridge.memory_stats();
+            let asset_cache_bytes = self.game.assets.cache_bytes();
+            let (_, se_cache_bytes) = self.audio_bridge.se_cache_stats();
+            println!(
+                "perf-mem: frame={} live_gpu_pages={} gpu_atlas_bytes={} cpu_atlas_pixel_bytes={} oversized_pages={} scratch_pixels_cap={} asset_cache_bytes={} se_cache_bytes={}",
+                self.frame_index,
+                mem.live_gpu_pages,
+                mem.gpu_atlas_bytes,
+                mem.cpu_atlas_pixel_bytes,
+                mem.oversized_pages,
+                mem.scratch_pixels_cap,
+                asset_cache_bytes,
+                se_cache_bytes,
+            );
+        }
 
         StepSummary {
             frame_index: self.frame_index,
@@ -2693,6 +2709,11 @@ fn inspect_single_sav_for_import(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn create_synthetic_bootable_data_root_for_tests(tag: &str) -> PathBuf {
+    tests::create_synthetic_bootable_data_root(tag)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::{DEFAULT_KEY_CONFIG, MOUSE_RIGHT};
@@ -3473,7 +3494,7 @@ mod tests {
 
     /// Creates a minimal synthetic WOLF `data_root` with an empty `CommonEvent.dat` and a
     /// bootable `MapData/TitleMap.mps` containing `BOOT_EVENT` (event ID 2).
-    fn create_synthetic_bootable_data_root(tag: &str) -> PathBuf {
+    pub(super) fn create_synthetic_bootable_data_root(tag: &str) -> PathBuf {
         use wolf_format::commonevent::CommonEventData;
         use wolf_format::mps::Map;
 

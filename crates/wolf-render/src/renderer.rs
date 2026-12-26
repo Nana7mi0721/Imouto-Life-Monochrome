@@ -72,6 +72,10 @@ const SDF_WGSL: &str = include_str!("shaders/sdf.wgsl");
 /// Maximum number of atlas pages accepted by [`Renderer::set_atlas_page`].
 pub const MAX_ATLAS_PAGES: usize = 64;
 
+/// Consecutive presented frames without an [`OverlayKind::Frozen`] overlay
+/// before the lazily allocated `frozen` snapshot texture is released.
+pub const FROZEN_IDLE_RELEASE_FRAMES: u32 = 60;
+
 /// Instances the batch buffer starts with. Grows by powers of two on demand;
 /// 256 covers a title screen and the first map frame without a reallocation.
 const INITIAL_INSTANCE_CAPACITY: u32 = 256;
@@ -368,6 +372,8 @@ pub struct Renderer {
     frozen: Option<wgpu::Texture>,
     /// Atlas-style bind group over `frozen` (same layout and sampler as the atlas).
     frozen_bind: Option<wgpu::BindGroup>,
+    /// Consecutive presented frames that did not sample `frozen`.
+    frozen_idle_frames: u32,
 
     /// Shared font sources mirrored lazily into both `text` and `ui_text`.
     installed_fonts: Vec<SharedFontBytes>,
@@ -945,6 +951,7 @@ impl Renderer {
             overlay_white_bind,
             frozen: None,
             frozen_bind: None,
+            frozen_idle_frames: 0,
             installed_fonts: Vec::new(),
             text: None,
             text_items: Vec::new(),
@@ -1327,6 +1334,7 @@ impl Renderer {
     pub fn detach_surface(&mut self) {
         self.surface = None;
         self.config = None;
+        self.clear_frozen_frame();
     }
 
     /// Attach a fresh window surface to the existing GPU device without
@@ -1539,6 +1547,95 @@ impl Renderer {
             size: [width, height],
         });
         self.atlas_allocations += 1;
+        Ok(())
+    }
+
+    /// Upload a contiguous band of RGBA8 rows (`y_offset..y_offset + row_count`)
+    /// into an already-allocated atlas `page` without recreating its GPU texture.
+    ///
+    /// Fails if `page` is unallocated, `width` differs from the allocated width,
+    /// or `y_offset + row_count` exceeds the allocated height.
+    pub fn set_atlas_page_rows(
+        &mut self,
+        page: usize,
+        rgba: &[u8],
+        width: u32,
+        y_offset: u32,
+        row_count: u32,
+    ) -> Result<(), RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        if page >= MAX_ATLAS_PAGES {
+            return Err(RenderError::AtlasPageOutOfRange {
+                page,
+                max: MAX_ATLAS_PAGES,
+            });
+        }
+        if row_count == 0 {
+            return Ok(());
+        }
+        let row_bytes = validate_atlas_upload(
+            rgba.len(),
+            width,
+            row_count,
+            self.device.limits().max_texture_dimension_2d,
+        )?;
+        let Some(existing) = self.atlas_pages.get(page).and_then(|slot| slot.as_ref()) else {
+            return Err(RenderError::AtlasPageOutOfRange {
+                page,
+                max: self.atlas_pages.len().min(page),
+            });
+        };
+        if existing.size[0] != width {
+            let expected = usize::try_from(
+                u64::from(existing.size[0])
+                    .saturating_mul(u64::from(row_count))
+                    .saturating_mul(4),
+            )
+            .unwrap_or(usize::MAX);
+            return Err(RenderError::AtlasSizeMismatch {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+        let Some(end_y) = y_offset.checked_add(row_count) else {
+            return Err(RenderError::AtlasSizeOverflow {
+                width,
+                height: row_count,
+            });
+        };
+        if end_y > existing.size[1] {
+            return Err(RenderError::AtlasTooLarge {
+                width,
+                height: end_y,
+                max: existing.size[1],
+            });
+        }
+
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &existing.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: y_offset,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(row_count),
+            },
+            wgpu::Extent3d {
+                width,
+                height: row_count,
+                depth_or_array_layers: 1,
+            },
+        );
         Ok(())
     }
 
@@ -1819,6 +1916,14 @@ impl Renderer {
             },
         );
         self.queue.submit(Some(encoder.finish()));
+        self.frozen_idle_frames = 0;
+    }
+
+    /// Release the frozen frame snapshot texture and reset its idle counter.
+    pub fn clear_frozen_frame(&mut self) {
+        self.frozen = None;
+        self.frozen_bind = None;
+        self.frozen_idle_frames = 0;
     }
 
     /// Queue whole-screen overlays for the next `present`, replacing the list.
@@ -2204,6 +2309,21 @@ impl Renderer {
             self.queue.present(frame);
         } else {
             self.queue.submit(Some(encoder.finish()));
+        }
+
+        // Release the frozen snapshot after `FROZEN_IDLE_RELEASE_FRAMES` idle frames
+        // (do not clear in `trim_text_atlas`, which runs between `freeze()` and fade-out).
+        let used_frozen = self
+            .overlays
+            .iter()
+            .any(|o| matches!(o.kind, OverlayKind::Frozen));
+        if used_frozen {
+            self.frozen_idle_frames = 0;
+        } else if self.frozen.is_some() {
+            self.frozen_idle_frames = self.frozen_idle_frames.saturating_add(1);
+            if self.frozen_idle_frames >= FROZEN_IDLE_RELEASE_FRAMES {
+                self.clear_frozen_frame();
+            }
         }
     }
 
@@ -4368,5 +4488,155 @@ mod tests {
             &composited[outside..outside + 4],
             &plain[outside..outside + 4]
         );
+    }
+
+    #[test]
+    fn set_atlas_page_rows_matches_full_upload_pixel_for_pixel() {
+        let Some(mut partial) = offscreen_or_skip() else {
+            return;
+        };
+        let Some(mut full) = offscreen_or_skip() else {
+            return;
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let row_stride = (width * 4) as usize;
+        let mut initial_rgba = vec![0u8; row_stride * height as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let off = (y * width + x) as usize * 4;
+                initial_rgba[off] = (x * 4) as u8;
+                initial_rgba[off + 1] = (y * 4) as u8;
+                initial_rgba[off + 2] = 40;
+                initial_rgba[off + 3] = 255;
+            }
+        }
+
+        let y_offset = 16u32;
+        let row_count = 20u32;
+        let mut updated_rgba = initial_rgba.clone();
+        for y in y_offset..(y_offset + row_count) {
+            for x in 0..width {
+                let off = (y * width + x) as usize * 4;
+                updated_rgba[off] = 220;
+                updated_rgba[off + 1] = (x * 3) as u8;
+                updated_rgba[off + 2] = ((y - y_offset) * 12) as u8;
+                updated_rgba[off + 3] = 255;
+            }
+        }
+
+        partial
+            .set_atlas_page(0, &initial_rgba, width, height)
+            .expect("initial full upload");
+        let allocs_before = partial.atlas_allocation_count();
+        assert_eq!(allocs_before, 1);
+
+        // Zero-row upload is a no-op.
+        partial
+            .set_atlas_page_rows(0, &[], width, y_offset, 0)
+            .expect("zero-row upload is a no-op");
+        // Invalid page/width/bounds are rejected without touching the GPU texture.
+        assert!(partial
+            .set_atlas_page_rows(1, &updated_rgba[..row_stride], width, 0, 1)
+            .is_err());
+        assert!(partial
+            .set_atlas_page_rows(0, &vec![0u8; (width as usize - 1) * 4], width - 1, 0, 1)
+            .is_err());
+        assert!(partial
+            .set_atlas_page_rows(0, &updated_rgba[..row_stride * 2], width, height - 1, 2)
+            .is_err());
+
+        let dirty_start = y_offset as usize * row_stride;
+        let dirty_end = (y_offset + row_count) as usize * row_stride;
+        partial
+            .set_atlas_page_rows(
+                0,
+                &updated_rgba[dirty_start..dirty_end],
+                width,
+                y_offset,
+                row_count,
+            )
+            .expect("partial row upload");
+        assert_eq!(
+            partial.atlas_allocation_count(),
+            allocs_before,
+            "partial row upload must not allocate a new GPU texture"
+        );
+
+        full.set_atlas_page(0, &updated_rgba, width, height)
+            .expect("reference full upload");
+
+        // Sprite covers the entire atlas (untouched top, dirty middle, untouched bottom).
+        let sprite = SpriteInstance::new([64.0, 32.0, 256.0, 256.0], [0.0, 0.0, 1.0, 1.0]);
+        partial.draw(&[sprite]);
+        partial.present();
+        full.draw(&[sprite]);
+        full.present();
+
+        let partial_px = partial.capture_rgba().expect("partial readback");
+        let full_px = full.capture_rgba().expect("full readback");
+        assert_eq!(
+            partial_px, full_px,
+            "partial dirty-row upload must match full upload pixel-for-pixel"
+        );
+        // Verify dirty band and untouched bands actually rendered distinct non-black content.
+        assert_eq!(frame_pixel(&partial_px, 64 + 4, 32 + 4 * 20)[0], 220);
+        assert_ne!(frame_pixel(&partial_px, 64 + 4, 32 + 4 * 4)[0], 220);
+        assert_eq!(partial.validation_error_count(), 0);
+        assert_eq!(full.validation_error_count(), 0);
+    }
+
+    #[test]
+    fn frozen_texture_releases_after_60_idle_frames_and_rebuilds_cleanly() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+
+        renderer.draw(&[]);
+        renderer.set_overlays(&[ScreenOverlay::colour([200, 40, 80], 1.0)]);
+        renderer.present();
+        renderer.freeze();
+        assert!(renderer.has_frozen_frame());
+
+        // Presenting with OverlayKind::Frozen keeps the texture alive and resets idle count.
+        renderer.set_overlays(&[ScreenOverlay::frozen(1.0)]);
+        for _ in 0..5 {
+            renderer.present();
+            assert!(renderer.has_frozen_frame());
+        }
+        let frozen_px = renderer.capture_rgba().expect("frozen readback");
+        assert_eq!(frame_pixel(&frozen_px, 512, 288), [200, 40, 80, 255]);
+
+        // Without Frozen overlay: alive for 59 consecutive frames, released on frame 60.
+        renderer.set_overlays(&[]);
+        for frame in 1..FROZEN_IDLE_RELEASE_FRAMES {
+            renderer.present();
+            assert!(
+                renderer.has_frozen_frame(),
+                "frozen texture should still be alive after {frame} idle frames"
+            );
+        }
+        renderer.present();
+        assert!(
+            !renderer.has_frozen_frame(),
+            "frozen texture must release on idle frame {FROZEN_IDLE_RELEASE_FRAMES}"
+        );
+
+        // Subsequent freeze() cleanly rebuilds the texture with the new logical frame.
+        renderer.set_overlays(&[ScreenOverlay::colour([30, 180, 90], 1.0)]);
+        renderer.present();
+        renderer.freeze();
+        assert!(renderer.has_frozen_frame());
+
+        renderer.set_overlays(&[ScreenOverlay::frozen(1.0)]);
+        renderer.present();
+        let rebuilt_px = renderer.capture_rgba().expect("rebuilt frozen readback");
+        assert_eq!(frame_pixel(&rebuilt_px, 512, 288), [30, 180, 90, 255]);
+
+        // Background suspend (`detach_surface`) also drops the frozen texture immediately.
+        renderer.detach_surface();
+        assert!(!renderer.has_frozen_frame());
+        assert_eq!(renderer.validation_error_count(), 0);
     }
 }

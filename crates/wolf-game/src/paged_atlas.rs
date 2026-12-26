@@ -34,22 +34,28 @@ pub const MAX_OVERSIZED_DIM: u32 = ATLAS_SIZE;
 pub const PINNED_MAX_DIM: u32 = 256;
 
 /// Only reclaim idle pages once more than this many non-empty pages are resident.
-const IDLE_RECLAIM_MIN_ACTIVE_PAGES: usize = 12;
+const IDLE_RECLAIM_MIN_ACTIVE_PAGES: usize = 8;
 
 /// Frames without a hit before a non-pinned page becomes eligible for idle reclaim.
 ///
-/// A 15 second window at 60 FPS keeps short looping UI pages resident between
+/// A 5 second window at 60 FPS keeps short looping UI pages resident between
 /// uses; scene changes still reclaim immediately through
 /// `reclaim_non_pinned_pages`.
-const IDLE_RECLAIM_AFTER_FRAMES: u64 = 900;
+const IDLE_RECLAIM_AFTER_FRAMES: u64 = 300;
+
+/// Frames without a new pack before an uploaded non-pinned shared page auto-seals
+/// and drops its CPU pixel backing.
+const SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES: u64 = 120;
 
 struct PageSlot {
     atlas: Atlas,
     revision: u64,
+    uploaded_revision: u64,
     oversized: bool,
     pinned: bool,
     sealed: bool,
     last_used_frame: u64,
+    last_pack_frame: u64,
     full_keys: Vec<String>,
     region_keys: Vec<(String, [u32; 4])>,
 }
@@ -110,6 +116,17 @@ fn parse_region_key(key: &str) -> Option<(&str, [u32; 4])> {
         return None;
     }
     Some((name, [x, y, w, h]))
+}
+
+/// Read-only memory usage snapshot for a [`PagedAtlas`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PagedAtlasMemoryStats {
+    /// Active non-empty atlas pages currently tracked.
+    pub active_pages: usize,
+    /// Active dedicated oversized pages.
+    pub oversized_pages: usize,
+    /// Total CPU RGBA8 backing bytes currently retained across all pages.
+    pub cpu_atlas_pixel_bytes: usize,
 }
 
 /// Lazily allocated multi-page atlas backed by [`Atlas`] shelf packers.
@@ -188,13 +205,28 @@ impl PagedAtlas {
         self.set_max_pages(MOBILE_LOW_MEMORY_MAX_PAGES);
     }
 
-    /// Advances the frame clock, drops all pages when a reset is pending, and reclaims
-    /// idle non-pinned pages once more than [`IDLE_RECLAIM_MIN_ACTIVE_PAGES`] (capped to
-    /// `max_pages - 2` for smaller mobile budgets) are active.
+    /// Advances the frame clock, drops all pages when a reset is pending, auto-seals
+    /// uploaded shared pages that have been pack-idle for [`SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES`],
+    /// and reclaims idle non-pinned pages once more than [`IDLE_RECLAIM_MIN_ACTIVE_PAGES`]
+    /// (capped to `max_pages - 2` for smaller mobile budgets) are active.
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.saturating_add(1);
         if self.reset_pending {
             self.clear_preserving_revision();
+        }
+        for slot in &mut self.pages {
+            if !slot.pinned
+                && !slot.oversized
+                && !slot.sealed
+                && !slot.atlas.is_empty()
+                && slot.atlas.has_pixels()
+                && slot.uploaded_revision == slot.revision
+                && self.frame_counter.saturating_sub(slot.last_pack_frame)
+                    >= SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES
+            {
+                slot.sealed = true;
+                slot.atlas.drop_pixels();
+            }
         }
         let active_pages = self
             .pages
@@ -283,6 +315,28 @@ impl PagedAtlas {
             .is_some_and(|slot| slot.atlas.copy_content_pixels_size(target, out))
     }
 
+    /// Half-open dirty row range `[y0, y1)` for `page`, or `None` when clean or out of range.
+    #[must_use]
+    pub fn page_dirty_rows(&self, page: usize) -> Option<(u32, u32)> {
+        self.pages
+            .get(page)
+            .and_then(|slot| slot.atlas.dirty_rows())
+    }
+
+    /// Copies `row_count` RGBA8 rows starting at `y_offset` (each `width` pixels wide) from `page`.
+    pub fn copy_page_rows_pixels(
+        &self,
+        page: usize,
+        width: u32,
+        y_offset: u32,
+        row_count: u32,
+        out: &mut [u8],
+    ) -> bool {
+        self.pages
+            .get(page)
+            .is_some_and(|slot| slot.atlas.copy_rows_pixels(width, y_offset, row_count, out))
+    }
+
     /// True when `page` is a dedicated oversized page.
     #[must_use]
     pub fn page_is_oversized(&self, page: usize) -> bool {
@@ -303,16 +357,39 @@ impl PagedAtlas {
             .is_some_and(|slot| slot.atlas.has_pixels())
     }
 
-    /// Releases the CPU pixel backing of an uploaded read-only or sealed page.
+    /// Returns a read-only memory snapshot across all tracked pages.
+    #[must_use]
+    pub fn memory_stats(&self) -> PagedAtlasMemoryStats {
+        let mut stats = PagedAtlasMemoryStats::default();
+        for slot in &self.pages {
+            let active = !slot.atlas.is_empty();
+            if active {
+                stats.active_pages += 1;
+                if slot.oversized {
+                    stats.oversized_pages += 1;
+                }
+            }
+            stats.cpu_atlas_pixel_bytes = stats
+                .cpu_atlas_pixel_bytes
+                .saturating_add(slot.atlas.pixels().len());
+        }
+        stats
+    }
+
+    /// Records that `revision` of `page` has been uploaded to the GPU, clears its dirty
+    /// row range, and drops CPU pixel backing immediately when the page is oversized or sealed.
     ///
-    /// Returns `true` only when `page` is valid, its current revision matches `revision`,
-    /// and the page is oversized or sealed so no further CPU blits will target it before
-    /// LRU eviction reallocates its backing.
+    /// Returns `true` only when CPU pixels were released immediately (oversized or sealed).
     pub fn ack_page_uploaded(&mut self, page: usize, revision: u64) -> bool {
         let Some(slot) = self.pages.get_mut(page) else {
             return false;
         };
-        if slot.revision != revision || !(slot.oversized || slot.sealed) {
+        if slot.revision != revision {
+            return false;
+        }
+        slot.uploaded_revision = revision;
+        slot.atlas.clear_dirty_rows();
+        if !(slot.oversized || slot.sealed) {
             return false;
         }
         slot.atlas.drop_pixels();
@@ -597,6 +674,8 @@ impl PagedAtlas {
             victim.pinned = false;
             victim.sealed = dedicated;
             victim.last_used_frame = self.frame_counter;
+            victim.last_pack_frame = self.frame_counter;
+            victim.uploaded_revision = 0;
             let packed = req.pack_into(&mut victim.atlas);
             let Some(rect) = packed else {
                 victim.atlas.clear_to_empty();
@@ -604,6 +683,8 @@ impl PagedAtlas {
                 victim.pinned = false;
                 victim.sealed = false;
                 victim.last_used_frame = 0;
+                victim.last_pack_frame = 0;
+                victim.uploaded_revision = 0;
                 let rev = self.bump_revision();
                 self.pages[victim_idx].revision = rev;
                 self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
@@ -645,6 +726,7 @@ impl PagedAtlas {
             if let Some(rect) = req.pack_into(&mut slot.atlas) {
                 let page_size = slot.atlas.size();
                 slot.last_used_frame = self.frame_counter;
+                slot.last_pack_frame = self.frame_counter;
                 if slot.atlas.is_nearly_full() {
                     slot.sealed = true;
                 }
@@ -695,6 +777,8 @@ impl PagedAtlas {
             slot.pinned = pinned;
             slot.sealed = false;
             slot.last_used_frame = self.frame_counter;
+            slot.last_pack_frame = self.frame_counter;
+            slot.uploaded_revision = 0;
             idx
         } else {
             let mut atlas = Atlas::with_size(pw, ph);
@@ -709,10 +793,12 @@ impl PagedAtlas {
             self.pages.push(PageSlot {
                 atlas,
                 revision: rev,
+                uploaded_revision: 0,
                 oversized,
                 pinned,
                 sealed,
                 last_used_frame: self.frame_counter,
+                last_pack_frame: self.frame_counter,
                 full_keys: Vec::new(),
                 region_keys: Vec::new(),
             });
@@ -730,6 +816,8 @@ impl PagedAtlas {
             self.pages[page_idx].pinned = false;
             self.pages[page_idx].sealed = false;
             self.pages[page_idx].last_used_frame = 0;
+            self.pages[page_idx].last_pack_frame = 0;
+            self.pages[page_idx].uploaded_revision = 0;
             let rev = self.bump_revision();
             self.pages[page_idx].revision = rev;
             self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
@@ -782,6 +870,8 @@ impl PagedAtlas {
         slot.oversized = false;
         slot.sealed = false;
         slot.last_used_frame = 0;
+        slot.last_pack_frame = 0;
+        slot.uploaded_revision = 0;
         slot.revision = rev;
     }
 
@@ -1496,9 +1586,10 @@ mod tests {
 
     #[test]
     fn idle_reclaim_clears_old_non_pinned_page_in_place_and_reuses_slot() {
+        assert_eq!(IDLE_RECLAIM_MIN_ACTIVE_PAGES, 8);
         assert_eq!(
-            IDLE_RECLAIM_AFTER_FRAMES, 900,
-            "runtime budget keeps looping pages resident for 15 s"
+            IDLE_RECLAIM_AFTER_FRAMES, 300,
+            "runtime budget keeps looping pages resident for 5 s"
         );
         let mut atlas = PagedAtlas::new();
         let hud = atlas
@@ -1874,5 +1965,82 @@ mod tests {
                 assert_eq!(&p0_buf[dst..dst + len], &img.rgba[src..src + len]);
             }
         }
+    }
+
+    #[test]
+    fn uploaded_shared_page_auto_seals_and_drops_pixels_while_pinned_stays_open() {
+        assert_eq!(SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES, 120);
+        let mut atlas = PagedAtlas::new();
+
+        // Non-pinned shared page (300x300 > PINNED_MAX_DIM, < PAGE_SIZE).
+        let sprite_a =
+            ImageData::new(300, 300, [0x12, 0x34, 0x56, 0xFF].repeat(300 * 300)).expect("a");
+        let slot_a = atlas.add("sprite_a", &sprite_a).expect("sprite_a");
+        assert_eq!(slot_a.page, 0);
+        assert!(!atlas.page_is_oversized(0));
+        assert!(!atlas.page_is_sealed(0));
+        assert!(atlas.page_has_pixels(0));
+        assert_eq!(atlas.page_dirty_rows(0), Some((0, 300)));
+        assert!(atlas.memory_stats().cpu_atlas_pixel_bytes > 0);
+
+        // Partial row copy works while CPU pixels are still resident.
+        let mut row_buf = vec![0u8; 300 * 4 * 4];
+        assert!(atlas.copy_page_rows_pixels(0, 300, 10, 4, &mut row_buf));
+        assert_eq!(&row_buf[..4], &[0x12, 0x34, 0x56, 0xFF]);
+
+        // Acknowledge upload on the open shared page: returns false, clears dirty rows, keeps pixels.
+        let rev0 = atlas.page_revision(0);
+        assert!(!atlas.ack_page_uploaded(0, rev0));
+        assert_eq!(atlas.page_dirty_rows(0), None);
+        assert!(atlas.page_has_pixels(0));
+        assert!(!atlas.page_is_sealed(0));
+
+        // 119 frames without new packs keep the shared page open and resident.
+        for _ in 0..(SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES - 1) {
+            atlas.begin_frame();
+        }
+        assert!(!atlas.page_is_sealed(0));
+        assert!(atlas.page_has_pixels(0));
+        assert!(atlas.memory_stats().cpu_atlas_pixel_bytes > 0);
+
+        // 120th frame auto-seals and drops CPU pixels without bumping revision.
+        atlas.begin_frame();
+        assert!(atlas.page_is_sealed(0));
+        assert!(!atlas.page_has_pixels(0));
+        assert_eq!(atlas.page_revision(0), rev0);
+        assert_eq!(atlas.memory_stats().cpu_atlas_pixel_bytes, 0);
+        assert_eq!(atlas.entry("sprite_a"), Some(slot_a));
+        assert!(!atlas.copy_page_rows_pixels(0, 300, 10, 4, &mut row_buf));
+
+        // Packing another shared sprite allocates a fresh page and preserves sprite_a.
+        let sprite_b = solid_image(300, 300, 0x77);
+        let slot_b = atlas.add("sprite_b", &sprite_b).expect("sprite_b");
+        assert_eq!(slot_b.page, 1);
+        assert_eq!(atlas.entry("sprite_a"), Some(slot_a));
+        assert_eq!(atlas.entry("sprite_b"), Some(slot_b));
+        assert!(atlas.page_has_pixels(1));
+
+        // An unacknowledged shared page is never auto-sealed even after 120+ frames.
+        for _ in 0..(SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES + 10) {
+            atlas.begin_frame();
+        }
+        assert!(!atlas.page_is_sealed(1));
+        assert!(atlas.page_has_pixels(1));
+
+        // Pinned HUD page (<= PINNED_MAX_DIM) is never auto-sealed even after upload ack + 120 frames.
+        let hud = atlas
+            .add("hud_icon", &solid_image(64, 64, 0x99))
+            .expect("hud");
+        let hud_page = hud.page as usize;
+        assert_eq!(hud_page, 2);
+        let hud_rev = atlas.page_revision(hud_page);
+        assert!(!atlas.ack_page_uploaded(hud_page, hud_rev));
+        for _ in 0..(SHARED_PAGE_AUTO_SEAL_AFTER_FRAMES + 10) {
+            atlas.begin_frame();
+        }
+        assert!(!atlas.page_is_sealed(hud_page));
+        assert!(atlas.page_has_pixels(hud_page));
+        assert!(atlas.memory_stats().cpu_atlas_pixel_bytes > 0);
+        assert_eq!(atlas.entry("hud_icon"), Some(hud));
     }
 }
