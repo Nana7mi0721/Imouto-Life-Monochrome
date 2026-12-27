@@ -1,7 +1,8 @@
 //! Desktop interactive `winit 0.30` event loop (`ApplicationHandler`) for `wolf-shell`.
 //!
-//! Drives a fixed 60 Hz logic accumulator over [`ShellSession`], respects `FpsTier`
-//! presentation skipping and 180-frame static-scene idle throttling, restores/saves
+//! Drives a fixed 60 Hz logic accumulator over [`ShellSession`] decoupled from
+//! the `effective_target_fps` presentation cadence, and respects static-scene
+//! idle throttling, restores/saves
 //! window geometry, loads a DPI-appropriate titlebar icon, and routes keyboard, mouse,
 //! scroll wheel, and touch inputs cleanly across overlays and the WOLF runtime.
 
@@ -16,10 +17,12 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
 
-use crate::cli::{FpsTier, LaunchOptions};
+use crate::cli::LaunchOptions;
 use crate::config::WindowRect;
 use crate::frame_pacing::{
-    pace_spin_duration_from_env, plan_frame_wake, spin_until, HighResTimerGuard, WakePlan,
+    advance_deadline_no_burst_ns, available_fps_tiers, effective_spin_lead, host_refresh_platform,
+    logic_ticks_due_ns, pace_spin_duration_from_env, plan_frame_wake, render_interval_for_fps,
+    spin_until, HighResTimerGuard, RefreshPlatform, WakePlan,
 };
 use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
@@ -28,7 +31,7 @@ use crate::input::{
 };
 use crate::lifecycle::ExitReason;
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
-use crate::session::ShellSession;
+use crate::session::{ShellSession, StepSummary};
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
     ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
@@ -49,9 +52,6 @@ const IDLE_THROTTLE_WAIT: Duration = Duration::from_millis(33);
 
 /// Touch ripple animation duration.
 const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(280);
-
-/// Maximum logic ticks processed in a single wake after an OS hiccup.
-const MAX_CATCHUP_TICKS: u32 = 4;
 
 /// Maximum consecutive `Renderer::new` rebuild failures after `DeviceLost` before exiting cleanly.
 const MAX_DEVICE_LOST_REBUILD_FAILURES: u32 = 5;
@@ -553,6 +553,9 @@ struct DesktopApp {
     renderer: Option<Renderer>,
     next_frame: Instant,
     next_wake: Instant,
+    next_render: Instant,
+    pacing_epoch: Instant,
+    applied_frame_rate_generation: u64,
     frames_since_render: u64,
     window_focused: bool,
     surface_attached: bool,
@@ -594,6 +597,9 @@ impl DesktopApp {
             renderer: None,
             next_frame: now,
             next_wake: now,
+            next_render: now,
+            pacing_epoch: now,
+            applied_frame_rate_generation: u64::MAX,
             frames_since_render: 0,
             window_focused: false,
             surface_attached: false,
@@ -647,6 +653,7 @@ impl DesktopApp {
         app.window_focused = window_focused;
         app.next_frame = Instant::now() + LOGIC_FRAME_TIME;
         app.next_wake = app.next_frame;
+        app.next_render = app.next_frame;
         app
     }
 
@@ -737,7 +744,7 @@ impl DesktopApp {
         self.edge_swipe.set_left_inset_logical(logical_insets[0]);
         self.session
             .quick_dock
-            .set_right_inset_logical(logical_insets[2]);
+            .set_safe_area_insets_logical(logical_insets);
     }
 
     /// Rebuilds [`Renderer`] in place after a GPU `DeviceLost` event, with bounded retry
@@ -825,11 +832,132 @@ impl DesktopApp {
     }
 
     fn render_stride(&self) -> u64 {
-        match self.session.config.fps_tier {
-            FpsTier::High => 1,
-            FpsTier::Med => 2,
-            FpsTier::Low => 4,
+        u64::from(self.session.fps_power_saving_stride.max(1))
+    }
+
+    fn render_interval(&self) -> Duration {
+        render_interval_for_fps(self.session.effective_target_fps)
+    }
+
+    /// Applies presentation FPS changes to platform display-rate bridges and resets
+    /// the render deadline. Called once per `about_to_wait` and on surface rebuild.
+    fn sync_target_fps_application(&mut self, force: bool) {
+        let generation = self.session.target_fps_generation();
+        if !force && self.applied_frame_rate_generation == generation {
+            return;
         }
+        self.applied_frame_rate_generation = generation;
+        self.next_render = Instant::now();
+
+        #[cfg(target_os = "android")]
+        {
+            let fps = self.session.effective_target_fps;
+            if let Some(app) = self.android_app.as_ref() {
+                if let Err(err) = crate::android_entry::apply_android_target_fps(app, fps) {
+                    eprintln!("[wolf-shell] applyTargetFrameRate failed: {err}");
+                }
+            } else {
+                crate::android_entry::record_android_target_fps_request(fps);
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            crate::ios_display::apply_ios_target_fps(self.session.effective_target_fps);
+        }
+    }
+
+    /// Probes the monitor hosting the window for `video_modes()` refresh rates and
+    /// updates `session.target_fps_tiers`, clamping effective FPS without losing
+    /// the saved `target_fps` preference.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn update_desktop_monitor_modes(&mut self) {
+        let rates: Vec<f32> = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .map(|monitor| {
+                let mut hz: Vec<f32> = monitor
+                    .video_modes()
+                    .map(|mode| mode.refresh_rate_millihertz() as f32 / 1000.0)
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .collect();
+                if hz.is_empty() {
+                    if let Some(mhz) = monitor.refresh_rate_millihertz() {
+                        hz.push(mhz as f32 / 1000.0);
+                    }
+                }
+                hz
+            })
+            .unwrap_or_default();
+        let tiers = available_fps_tiers(RefreshPlatform::Desktop, &rates);
+        self.session.set_available_fps_tiers(tiers);
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_refresh_modes(&mut self) {
+        let rates = crate::android_entry::supported_refresh_rates_hz();
+        let tiers = available_fps_tiers(RefreshPlatform::Android, &rates);
+        self.session.set_available_fps_tiers(tiers);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn update_ios_refresh_modes(&mut self) {
+        let max_hz = crate::ios_display::query_ios_max_refresh_hz();
+        let tiers = available_fps_tiers(RefreshPlatform::Ios, &[max_hz]);
+        self.session.set_available_fps_tiers(tiers);
+    }
+
+    fn render_tick_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: Instant,
+        had_input: bool,
+        ripple: Option<([f32; 2], f32)>,
+    ) -> StepSummary {
+        let renderer_ready = self.try_recover_device_lost(event_loop, now);
+        if event_loop.exiting() || self.session.is_shutdown() {
+            return self.session.step_logic_only(had_input);
+        }
+        if renderer_ready {
+            if let Some(mut renderer) = self.renderer.take() {
+                let viewport = Self::viewport_for_renderer(&renderer);
+                let summary =
+                    self.session
+                        .step_and_render(&mut renderer, had_input, viewport, ripple);
+                let device_lost = summary.device_lost || renderer.is_device_lost();
+                self.renderer = Some(renderer);
+                if !device_lost {
+                    self.frames_since_render = 0;
+                    self.fps_frames += 1;
+                }
+                self.record_first_frame_if_needed();
+                return summary;
+            }
+        }
+        self.session.step_logic_only(had_input)
+    }
+
+    fn render_only_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: Instant,
+        ripple: Option<([f32; 2], f32)>,
+    ) -> Option<StepSummary> {
+        let renderer_ready = self.try_recover_device_lost(event_loop, now);
+        if !renderer_ready || event_loop.exiting() || self.session.is_shutdown() {
+            return None;
+        }
+        let mut renderer = self.renderer.take()?;
+        let viewport = Self::viewport_for_renderer(&renderer);
+        let summary = self.session.render_only(&mut renderer, viewport, ripple);
+        let device_lost = summary.device_lost || renderer.is_device_lost();
+        self.renderer = Some(renderer);
+        if !device_lost {
+            self.frames_since_render = 0;
+            self.fps_frames += 1;
+        }
+        self.record_first_frame_if_needed();
+        Some(summary)
     }
 
     fn current_ripple(&mut self, now: Instant) -> Option<([f32; 2], f32)> {
@@ -1032,6 +1160,7 @@ impl DesktopApp {
                 }
                 _ => {}
             }
+            self.session.drain_quick_settings_pending_toast();
             return;
         }
 
@@ -1266,6 +1395,7 @@ impl DesktopApp {
                 self.session
                     .apply_quick_settings_change(change, self.renderer.as_mut());
             }
+            self.session.drain_quick_settings_pending_toast();
             return true;
         }
         if self.session.overlay.backlog.open {
@@ -1411,6 +1541,10 @@ impl ApplicationHandler for DesktopApp {
         };
 
         self.window = Some(Arc::clone(&window));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.update_desktop_monitor_modes();
+        #[cfg(target_os = "ios")]
+        self.update_ios_refresh_modes();
         self.app_suspended = false;
         self.surface_attached = true;
         self.window_focused = true;
@@ -1477,6 +1611,8 @@ impl ApplicationHandler for DesktopApp {
         let next = Instant::now() + LOGIC_FRAME_TIME;
         self.next_frame = next;
         self.next_wake = next;
+        self.next_render = next;
+        self.sync_target_fps_application(true);
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1529,6 +1665,8 @@ impl ApplicationHandler for DesktopApp {
                         window.set_window_icon(Some(icon));
                     }
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.update_desktop_monitor_modes();
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -1541,9 +1679,13 @@ impl ApplicationHandler for DesktopApp {
                 }
                 self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
+                #[cfg(target_os = "android")]
+                self.sync_target_fps_application(true);
             }
             WindowEvent::Moved(_) => {
                 self.record_current_window_rect();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.update_desktop_monitor_modes();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -1569,6 +1711,7 @@ impl ApplicationHandler for DesktopApp {
                 let now = Instant::now();
                 self.next_frame = now;
                 self.next_wake = now;
+                self.next_render = now;
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.had_input_since_step = true;
@@ -2026,116 +2169,133 @@ impl ApplicationHandler for DesktopApp {
             self.next_wake = now;
         }
 
-        let high_precision_pacing = !cfg!(target_os = "android")
-            && !self.last_idle_throttled
-            && self.session.config.fps_tier == FpsTier::High;
+        self.sync_target_fps_application(false);
+        #[cfg(target_os = "android")]
+        self.sync_android_refresh_modes();
+        #[cfg(target_os = "ios")]
+        self.update_ios_refresh_modes();
+
+        let platform = host_refresh_platform();
+        let render_interval = self.render_interval();
+        let interval_ns = (render_interval.as_nanos() as u64).max(1);
+        let spin_lead = effective_spin_lead(
+            platform,
+            self.session.effective_target_fps,
+            render_interval,
+            self.pace_spin_lead,
+        );
+        let high_precision_pacing =
+            !matches!(platform, RefreshPlatform::Android | RefreshPlatform::Ios)
+                && !self.last_idle_throttled
+                && self.session.fps_power_saving_stride == 1
+                && !spin_lead.is_zero();
 
         let mut now = now;
-        if let WakePlan::SpinThenRun { target } = plan_frame_wake(
-            now,
-            self.next_wake,
-            self.pace_spin_lead,
-            high_precision_pacing,
-        ) {
+        if let WakePlan::SpinThenRun { target } =
+            plan_frame_wake(now, self.next_wake, spin_lead, high_precision_pacing)
+        {
             spin_until(target);
             now = Instant::now();
         }
 
         if now >= self.next_wake {
-            // Advance 60 Hz logic ticks matching real elapsed time (capped at
-            // MAX_CATCHUP_TICKS) even when waking from a 33 ms idle-throttle sleep so
-            // animations and timers never run at half speed.
-            let behind = now.saturating_duration_since(self.next_frame);
-            let ticks_to_run = if behind > LOGIC_FRAME_TIME * MAX_CATCHUP_TICKS {
-                self.next_frame = now + LOGIC_FRAME_TIME;
-                if self.last_idle_throttled && !self.had_input_since_step {
-                    MAX_CATCHUP_TICKS
-                } else {
-                    1
-                }
-            } else {
-                let mut count = 0u32;
-                while now >= self.next_frame && count < MAX_CATCHUP_TICKS {
-                    self.next_frame += LOGIC_FRAME_TIME;
-                    count += 1;
-                }
-                count.max(1)
-            };
-
             let stride = self.render_stride();
-            for tick in 0..ticks_to_run {
-                let gp_active = self.poll_gamepad_tick(event_loop, now);
-                if event_loop.exiting() || self.session.is_shutdown() {
-                    return;
-                }
-                let had_input = (self.had_input_since_step && tick == 0) || gp_active;
-                if tick == 0 {
-                    self.had_input_since_step = false;
-                }
+            let idle_catchup_all = self.last_idle_throttled && !self.had_input_since_step;
+            let epoch = self.pacing_epoch;
+            let now_ns = now.saturating_duration_since(epoch).as_nanos() as u64;
+            let next_logic_ns = self.next_frame.saturating_duration_since(epoch).as_nanos() as u64;
+            let (ticks_to_run, new_next_logic_ns) =
+                logic_ticks_due_ns(now_ns, next_logic_ns, idle_catchup_all);
+            self.next_frame = epoch + Duration::from_nanos(new_next_logic_ns);
 
-                self.frames_since_render = self.frames_since_render.saturating_add(1);
-                let ripple = self.current_ripple(now);
-                let is_last_tick = tick + 1 == ticks_to_run;
-                let cadence_hit = self.frames_since_render >= stride;
-                let force_render = had_input
-                    || self.session.overlay.any_blocking_overlay()
-                    || self.session.overlay.toast.is_some()
-                    || ripple.is_some()
-                    || self.gamepad_router.cursor().is_visible();
-                let should_render = is_last_tick && (cadence_hit || force_render);
+            // `render_due` is suppressed while idle-throttled until input or the
+            // IDLE_THROTTLE_WAIT wake arrives, preserving idle power savings.
+            let render_due = if stride == 1 {
+                now >= self.next_render && (!self.last_idle_throttled || self.had_input_since_step)
+            } else {
+                true
+            };
+            if stride == 1 && render_due {
+                let next_render_ns =
+                    self.next_render.saturating_duration_since(epoch).as_nanos() as u64;
+                let updated = advance_deadline_no_burst_ns(next_render_ns, now_ns, interval_ns);
+                self.next_render = epoch + Duration::from_nanos(updated);
+            }
 
-                let summary = if should_render {
-                    let renderer_ready = self.try_recover_device_lost(event_loop, now);
+            let mut shutdown_reason: Option<&'static str> = None;
+            if ticks_to_run > 0 {
+                for tick in 0..ticks_to_run {
+                    let gp_active = self.poll_gamepad_tick(event_loop, now);
                     if event_loop.exiting() || self.session.is_shutdown() {
                         return;
                     }
-                    if renderer_ready {
-                        if let Some(mut renderer) = self.renderer.take() {
-                            let viewport = Self::viewport_for_renderer(&renderer);
-                            let summary = self.session.step_and_render(
-                                &mut renderer,
-                                had_input,
-                                viewport,
-                                ripple,
-                            );
-                            let device_lost = summary.device_lost || renderer.is_device_lost();
-                            self.renderer = Some(renderer);
-                            if !device_lost {
-                                self.frames_since_render = 0;
-                                self.fps_frames += 1;
-                            }
-                            self.record_first_frame_if_needed();
-                            summary
-                        } else {
-                            self.session.step_logic_only(had_input)
-                        }
+                    let had_input = (self.had_input_since_step && tick == 0) || gp_active;
+                    if tick == 0 {
+                        self.had_input_since_step = false;
+                    }
+
+                    let should_render = if stride == 1 {
+                        tick + 1 == ticks_to_run && render_due
+                    } else {
+                        self.frames_since_render = self.frames_since_render.saturating_add(1);
+                        let cadence_hit = self.frames_since_render >= stride;
+                        let ripple_active = self.current_ripple(now).is_some();
+                        let force_render = had_input
+                            || self.session.overlay.any_blocking_overlay()
+                            || self.session.overlay.toast.is_some()
+                            || ripple_active
+                            || self.gamepad_router.cursor().is_visible();
+                        tick + 1 == ticks_to_run && (cadence_hit || force_render)
+                    };
+                    let ripple = self.current_ripple(now);
+
+                    let summary = if should_render {
+                        self.render_tick_frame(event_loop, now, had_input, ripple)
                     } else {
                         self.session.step_logic_only(had_input)
+                    };
+                    self.last_idle_throttled = summary.idle_throttled;
+
+                    if summary.quit_requested {
+                        shutdown_reason = Some("quit_requested");
+                        break;
                     }
-                } else {
-                    self.session.step_logic_only(had_input)
-                };
-
-                self.last_idle_throttled = summary.idle_throttled;
-
-                if summary.quit_requested
-                    || self
+                    if self
                         .session
                         .opts
                         .frames
                         .is_some_and(|limit| self.session.frame_index >= limit)
-                {
-                    self.record_current_window_rect();
-                    let _ = self.session.write_bench_json_if_requested();
-                    self.session
-                        .shutdown_clean_with_reason(if summary.quit_requested {
-                            "quit_requested"
-                        } else {
-                            "frames_limit"
-                        });
-                    event_loop.exit();
-                    return;
+                    {
+                        shutdown_reason = Some("frames_limit");
+                        break;
+                    }
                 }
+            } else if render_due {
+                // High-refresh presentation tick between 60 Hz logic deadlines:
+                // updates ripple/Pass 4 motion and presents without `Game::frame()`.
+                let ripple = self.current_ripple(now);
+                if let Some(summary) = self.render_only_frame(event_loop, now, ripple) {
+                    self.last_idle_throttled = summary.idle_throttled;
+                    self.had_input_since_step = false;
+                    if summary.quit_requested {
+                        shutdown_reason = Some("quit_requested");
+                    } else if self
+                        .session
+                        .opts
+                        .frames
+                        .is_some_and(|limit| self.session.frame_index >= limit)
+                    {
+                        shutdown_reason = Some("frames_limit");
+                    }
+                }
+            }
+
+            if let Some(reason) = shutdown_reason {
+                self.record_current_window_rect();
+                let _ = self.session.write_bench_json_if_requested();
+                self.session.shutdown_clean_with_reason(reason);
+                event_loop.exit();
+                return;
             }
 
             if self.last_idle_throttled {
@@ -2144,7 +2304,11 @@ impl ApplicationHandler for DesktopApp {
                 if self.next_frame <= now {
                     self.next_frame = now + LOGIC_FRAME_TIME;
                 }
-                self.next_wake = self.next_frame;
+                self.next_wake = if stride == 1 {
+                    self.next_frame.min(self.next_render)
+                } else {
+                    self.next_frame
+                };
             }
 
             let fps_elapsed = now.saturating_duration_since(self.fps_since);
@@ -2159,13 +2323,15 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        let high_precision_next = !cfg!(target_os = "android")
-            && !self.last_idle_throttled
-            && self.session.config.fps_tier == FpsTier::High;
+        let high_precision_next =
+            !matches!(platform, RefreshPlatform::Android | RefreshPlatform::Ios)
+                && !self.last_idle_throttled
+                && self.session.fps_power_saving_stride == 1
+                && !spin_lead.is_zero();
         let wake_at = match plan_frame_wake(
             Instant::now(),
             self.next_wake,
-            self.pace_spin_lead,
+            spin_lead,
             high_precision_next,
         ) {
             WakePlan::RunNow => Instant::now(),

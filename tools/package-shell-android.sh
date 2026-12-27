@@ -39,7 +39,7 @@ STAGE_OUT_OPT=""
 BUILD_MODE="debug"
 KEYSTORE_OPT=""
 KS_USER_OPT=""
-KS_PASS_OPT=""
+KS_PASS_FILE_OPT=""
 EXPECTED_RELEASE_CERT_SHA256="568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
 EXPECTED_CERT_SHA256_OPT=""
 EXPECTED_CERT_SHA256_SET=0
@@ -115,11 +115,15 @@ Usage: tools/package-shell-android.sh [options]
   --debug               Assemble debug APK via :app:assembleDebug (default)
   --release             Assemble release APK via :app:assembleRelease
                         (requires --keystore/IMOUTO_KEYSTORE_FILE,
-                        IMOUTO_KEY_ALIAS, and IMOUTO_KEYSTORE_PASSWORD)
+                        IMOUTO_KEY_ALIAS, and IMOUTO_KEYSTORE_PASSWORD
+                        or --ks-pass-file)
   --keystore <file>     Signing keystore path (mapped to IMOUTO_KEYSTORE_FILE)
   --ks-user <alias>     Keystore key alias (mapped to IMOUTO_KEY_ALIAS)
-  --ks-pass <pass>      Deprecated: keystore & key password on CLI (prefer
-                        IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars)
+  --ks-pass-file <file> Read keystore password from the first line of <file>
+                        (line ending stripped; key password uses IMOUTO_KEY_PASSWORD
+                        if set, otherwise the keystore password). Migration:
+                        plaintext CLI password flags are removed; use this option
+                        or IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars
   --expected-cert-sha256 <hex>
                         Expected --release APK signing certificate SHA-256 fingerprint
                         (default: v0.1.5 release cert 568b54bb...d36f; also overridable
@@ -761,8 +765,10 @@ while [ "$#" -gt 0 ]; do
         --keystore)      need_arg "$@"; KEYSTORE_OPT="$2"; shift 2 ;;
         --ks-user=*)     KS_USER_OPT="${1#*=}"; [ -n "$KS_USER_OPT" ] || die "--ks-user requires a value"; shift ;;
         --ks-user)       need_arg "$@"; KS_USER_OPT="$2"; shift 2 ;;
-        --ks-pass=*)     KS_PASS_OPT="${1#*=}"; [ -n "$KS_PASS_OPT" ] || die "--ks-pass requires a value"; shift ;;
-        --ks-pass)       need_arg "$@"; KS_PASS_OPT="$2"; shift 2 ;;
+        --ks-pass-file=*) KS_PASS_FILE_OPT="${1#*=}"; [ -n "$KS_PASS_FILE_OPT" ] || die "--ks-pass-file requires a value"; shift ;;
+        --ks-pass-file)  need_arg "$@"; KS_PASS_FILE_OPT="$2"; shift 2 ;;
+        --ks-pass|--ks-pass=*)
+            die "--ks-pass plaintext command-line password option has been removed; use IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD environment variables or --ks-pass-file <path> instead" ;;
         --expected-cert-sha256=*)
             EXPECTED_CERT_SHA256_SET=1
             EXPECTED_CERT_SHA256_OPT="${1#*=}"
@@ -826,12 +832,20 @@ elif [ -n "${IMOUTO_KEYSTORE_FILE:-}" ]; then
 fi
 
 KEY_ALIAS="${KS_USER_OPT:-${IMOUTO_KEY_ALIAS:-}}"
-KEYSTORE_PASS="${KS_PASS_OPT:-${IMOUTO_KEYSTORE_PASSWORD:-}}"
-KEY_PASS="${KS_PASS_OPT:-${IMOUTO_KEY_PASSWORD:-$KEYSTORE_PASS}}"
-
-if [ -n "$KS_PASS_OPT" ]; then
-    echo "warning: --ks-pass passes secrets via command-line arguments; prefer IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars" >&2
+KEYSTORE_PASS=""
+if [ -n "$KS_PASS_FILE_OPT" ]; then
+    KS_PASS_FILE="$(abs_path "$KS_PASS_FILE_OPT")"
+    [ -f "$KS_PASS_FILE" ] || die "--ks-pass-file file not found: $KS_PASS_FILE"
+    [ -r "$KS_PASS_FILE" ] || die "--ks-pass-file is not readable: $KS_PASS_FILE"
+    IFS= read -r KEYSTORE_PASS < "$KS_PASS_FILE" || [ -n "$KEYSTORE_PASS" ] || \
+        die "--ks-pass-file is empty or first line is empty: $KS_PASS_FILE"
+    KEYSTORE_PASS="${KEYSTORE_PASS%$'\r'}"
+    [ -n "$KEYSTORE_PASS" ] || die "--ks-pass-file first line is empty: $KS_PASS_FILE"
 fi
+if [ -z "$KEYSTORE_PASS" ]; then
+    KEYSTORE_PASS="${IMOUTO_KEYSTORE_PASSWORD:-}"
+fi
+KEY_PASS="${IMOUTO_KEY_PASSWORD:-$KEYSTORE_PASS}"
 
 if [ "$BUILD_MODE" = "release" ]; then
     if [ -z "$KEYSTORE_PATH" ]; then
@@ -841,7 +855,7 @@ if [ "$BUILD_MODE" = "release" ]; then
         die "--release requires IMOUTO_KEY_ALIAS (or --ks-user <alias>)"
     fi
     if [ -z "$KEYSTORE_PASS" ]; then
-        die "--release requires IMOUTO_KEYSTORE_PASSWORD (env var recommended; or --ks-pass)"
+        die "--release requires IMOUTO_KEYSTORE_PASSWORD env var or --ks-pass-file <file>"
     fi
 fi
 

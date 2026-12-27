@@ -37,6 +37,8 @@ use glyphon::{
 };
 use wgpu::{Device, MultisampleState, Queue, RenderPass, TextureFormat};
 
+use crate::scaler::{LOGICAL_H, LOGICAL_W};
+
 /// Zero-copy shared font bytes backed by an owned buffer or memory-mapped file.
 pub type SharedFontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
@@ -55,8 +57,8 @@ pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
 /// Smallest font size the pass will honour (guards `Metrics` against 0).
 pub const MIN_SIZE_PX: f32 = 6.0;
 
-/// Largest font size the pass will honour (a 1024x576 canvas cannot show more).
-pub const MAX_SIZE_PX: f32 = 256.0;
+/// Largest font size the pass will honour (allows 4K / high-DPR Pass 2.5 glyphs).
+pub const MAX_SIZE_PX: f32 = 512.0;
 
 /// A rectangle whose width or height is at most this many logical pixels is
 /// treated as "size me from my content".
@@ -254,6 +256,64 @@ pub struct LayeredText {
     pub z: i32,
     /// Text layout and style payload.
     pub item: TextItem,
+}
+
+/// Maps a logical `1024x576` text item into physical swapchain pixels for Pass 2.5.
+///
+/// Position, size and font pixels scale uniformly; outline width scales with
+/// `round().max(1.0)` so stroke stamps stay integer-aligned and evenly thick at
+/// high magnification instead of landing on fractional offsets. Degenerate
+/// auto-size boxes (`w`/`h <= AUTO_BOX_THRESHOLD`) keep an auto-size sentinel so
+/// `layout_box` derives them from the physical screen rather than clipping.
+#[must_use]
+pub fn map_text_item_to_physical(item: &TextItem, offset: [f32; 2], scale: f32) -> TextItem {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let mut mapped = item.clone();
+    let mapped_w = if item.rect[2] <= AUTO_BOX_THRESHOLD {
+        AUTO_BOX_THRESHOLD
+    } else {
+        item.rect[2] * scale
+    };
+    let mapped_h = if item.rect[3] <= AUTO_BOX_THRESHOLD {
+        AUTO_BOX_THRESHOLD
+    } else {
+        item.rect[3] * scale
+    };
+    mapped.rect = [
+        offset[0] + item.rect[0] * scale,
+        offset[1] + item.rect[1] * scale,
+        mapped_w,
+        mapped_h,
+    ];
+    if item.size_px.is_finite() {
+        mapped.size_px = item.size_px * scale;
+    }
+    mapped.outline = item.outline.map(|outline| Outline {
+        width_px: (f32::from(outline.width_px) * scale)
+            .round()
+            .max(1.0)
+            .min(f32::from(u8::MAX)) as u8,
+        colour: outline.colour,
+    });
+    mapped
+}
+
+/// Logical `[x0, y0, x1, y1]` bounds of an item (including outline radius),
+/// used for cross-layer occlusion checks before routing to Pass 2.5.
+#[must_use]
+pub fn logical_item_bounds(item: &TextItem) -> Option<[f32; 4]> {
+    let bx = layout_box(item.rect, [LOGICAL_W, LOGICAL_H])?;
+    let pad = item.outline.map_or(0.0, |o| f32::from(o.width_px));
+    Some([
+        bx.left - pad,
+        bx.top - pad,
+        bx.left + bx.width + pad,
+        bx.top + bx.height + pad,
+    ])
 }
 
 /// Resolved placement of one `TextItem` inside the framebuffer.
@@ -2317,5 +2377,48 @@ mod tests {
         text.prepare(device, queue, &world).expect("prepare hello!");
         assert!(text.trim_if_dirty());
         assert!(!text.trim_if_dirty());
+    }
+
+    #[test]
+    fn max_size_px_accommodates_4k_hidpi_scaling() {
+        assert_eq!(MAX_SIZE_PX, 512.0);
+        let big = TextItem::new("4K", [0.0, 0.0, 200.0, 50.0], 160.0);
+        let mapped = map_text_item_to_physical(&big, [40.0, 20.0], 3.0);
+        assert_eq!(mapped.size_px, 480.0);
+        assert_eq!(mapped.rect, [40.0, 20.0, 600.0, 150.0]);
+        assert!(mapped.size_px <= MAX_SIZE_PX);
+    }
+
+    #[test]
+    fn physical_mapping_rounds_outline_width_and_keeps_auto_boxes() {
+        let item =
+            TextItem::new("text", [10.0, 20.0, 120.0, 24.0], 18.0).with_outline(2, [0, 0, 0]);
+        let mapped = map_text_item_to_physical(&item, [100.0, 60.0], 2.5);
+        assert_eq!(mapped.rect, [125.0, 110.0, 300.0, 60.0]);
+        assert_eq!(mapped.size_px, 45.0);
+        assert_eq!(mapped.outline.map(|o| o.width_px), Some(5));
+        assert_eq!(mapped.outline.map(|o| o.colour), Some([0, 0, 0]));
+
+        // Thin outline on small scale never rounds to 0 (would disable outline).
+        let thin = TextItem::new("x", [0.0, 0.0, 50.0, 20.0], 16.0).with_outline(1, [0, 0, 0]);
+        let mapped_thin = map_text_item_to_physical(&thin, [0.0, 0.0], 1.2);
+        assert_eq!(mapped_thin.outline.map(|o| o.width_px), Some(1));
+        let mapped_thick = map_text_item_to_physical(&thin, [0.0, 0.0], 1.6);
+        assert_eq!(mapped_thick.outline.map(|o| o.width_px), Some(2));
+
+        // Degenerate WOLF 1x1 picture rect must stay auto-sized at scale 3.
+        let auto = TextItem::new("多行\n文本", [50.0, 60.0, 1.0, 1.0], 16.0);
+        let mapped_auto = map_text_item_to_physical(&auto, [10.0, 10.0], 3.0);
+        assert_eq!(mapped_auto.rect[2], AUTO_BOX_THRESHOLD);
+        assert_eq!(mapped_auto.rect[3], AUTO_BOX_THRESHOLD);
+        let bx = layout_box(mapped_auto.rect, [3072, 1728]).expect("auto box");
+        assert!(bx.width > 100.0 && bx.height > 50.0);
+
+        // Bounds helper covers outline radius and rejects offscreen rects.
+        let bounds = logical_item_bounds(&item).expect("bounds");
+        assert_eq!(bounds, [8.0, 18.0, 132.0, 46.0]);
+        assert!(
+            logical_item_bounds(&TextItem::new("x", [5000.0, 0.0, 10.0, 10.0], 12.0)).is_none()
+        );
     }
 }

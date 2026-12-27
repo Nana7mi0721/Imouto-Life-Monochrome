@@ -146,7 +146,15 @@ def _posix(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
+def _is_forbidden_save_name(name: str) -> bool:
+    normalized = name.replace("\\", "/")
+    base = PurePosixPath(normalized).name
+    return FORBIDDEN_SAVE_RE.match(base) is not None
+
+
 def _scan_name(relative: str, errors: list[str], label: str) -> None:
+    if _is_forbidden_save_name(relative):
+        errors.append(f"{label}: forbidden save artifact (SaveData*.sav): {relative}")
     normalized = relative.replace("\\", "/")
     for pattern_label, pattern in FORBIDDEN_PATTERNS:
         if pattern.search(normalized):
@@ -350,6 +358,55 @@ def _verify_checksums(
         stats["hashed"] += 1
 
 
+def _checksum_listed_relpaths(manifest: Path) -> set[str]:
+    listed: set[str] = set()
+    for raw_line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = CHECKSUM_RE.match(line)
+        if match is None:
+            continue
+        relative = match.group(2)
+        rel_posix = PurePosixPath(relative.replace("\\", "/"))
+        if (
+            Path(relative).is_absolute()
+            or rel_posix.is_absolute()
+            or re.match(r"^[A-Za-z]:", relative)
+            or ".." in rel_posix.parts
+        ):
+            continue
+        listed.add(rel_posix.as_posix())
+    return listed
+
+
+def _verify_windows_archive_directory(path: Path, errors: list[str]) -> None:
+    top_files = sorted(
+        (item for item in path.iterdir() if item.is_file()),
+        key=lambda item: item.name,
+    )
+    has_installer = any(
+        item.name != "SHA256SUMS.txt" and item.suffix.lower() in (".zip", ".exe")
+        for item in top_files
+    )
+    if not has_installer:
+        errors.append(
+            "Windows archive directory has no top-level .zip or .exe installer"
+        )
+    manifest = path / "SHA256SUMS.txt"
+    if not manifest.is_file():
+        errors.append("Windows archive directory missing: SHA256SUMS.txt")
+        return
+    listed = _checksum_listed_relpaths(manifest)
+    for item in top_files:
+        if item.name == "SHA256SUMS.txt":
+            continue
+        if item.name not in listed:
+            errors.append(
+                f"SHA256SUMS.txt does not cover top-level file: {item.name}"
+            )
+
+
 def _verify_ios_ipa_has_data(
     names: list[str], relative: str, errors: list[str]
 ) -> None:
@@ -424,7 +481,7 @@ def _verify_android_shell_apk(
         base = PurePosixPath(name).name
         lower = base.casefold()
         if (
-            FORBIDDEN_SAVE_RE.match(base)
+            _is_forbidden_save_name(name)
             or lower.endswith(".prev")
             or lower == "_bg_resume.sav"
             or (
@@ -717,8 +774,7 @@ def _audit_path(
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("iOS release missing: SHA256SUMS.txt")
     elif platform == "windows-archive":
-        if not (path / "SHA256SUMS.txt").is_file():
-            errors.append("Windows archive directory missing: SHA256SUMS.txt")
+        _verify_windows_archive_directory(path, errors)
 
     for item in sorted(path.rglob("*")):
         if not item.is_file():

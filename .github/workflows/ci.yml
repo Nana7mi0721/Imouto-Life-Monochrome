@@ -87,6 +87,8 @@ jobs:
     env:
       GODOT_VERSION: "4.7.2"
       GODOT_RELEASE: "4.7.2-stable"
+      # Official GitHub release digest for Godot_v4.7.2-stable_win64.exe.zip
+      GODOT_WIN64_SHA256: "731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -131,6 +133,11 @@ jobs:
           curl -L --fail --retry 3 \
             -o "$ZIP_PATH" \
             "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_win64.exe.zip"
+          if ! (cd "$(dirname "$ZIP_PATH")" && printf '%s  %s\n' "$GODOT_WIN64_SHA256" "$(basename "$ZIP_PATH")" | sha256sum -c -); then
+            echo "Godot Windows archive SHA-256 verification failed" >&2
+            rm -f "$ZIP_PATH"
+            exit 1
+          fi
           python -m zipfile -e "$ZIP_PATH" work/out/ci-godot
           rm -f "$ZIP_PATH"
 

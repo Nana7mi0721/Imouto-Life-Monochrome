@@ -639,7 +639,7 @@ fn build_quick_settings(
 ) {
     let panel = QuickSettingsState::PANEL_RECT;
     let close = QuickSettingsState::CLOSE_RECT;
-    let mut prims = Vec::with_capacity(32);
+    let mut prims = Vec::with_capacity(48);
 
     // Full-surface dim backdrop.
     prims.push(SdfPrimitive::rounded_rect(
@@ -715,7 +715,7 @@ fn build_quick_settings(
         [0.0; 4],
     ));
 
-    // Five setting rows aligned with QuickSettingsState::row_rect / control_rect.
+    // Six setting rows aligned with QuickSettingsState::row_rect / control_rect.
     for row_idx in 0..QuickSettingsRow::COUNT {
         let Some(row_kind) = qs.row_kind(row_idx) else {
             continue;
@@ -829,6 +829,36 @@ fn build_quick_settings(
                     &mut prims,
                     &mut texts,
                 );
+            }
+            QuickSettingsRow::FpsCap => {
+                let only_limit = qs.fps_cap_only_screen_limit();
+                let fill = if !only_limit && is_hovered {
+                    INK_CTRL_HOVER_BG
+                } else {
+                    INK_SURFACE_ALT
+                };
+                let border = if is_selected {
+                    INK_BORDER_FOCUS
+                } else {
+                    INK_BORDER_SUB
+                };
+                prims.push(SdfPrimitive::rounded_rect(
+                    viewport.map_rect(ctrl_rect),
+                    viewport.map_len(6.0),
+                    fill,
+                    viewport.stroke_px(1.0),
+                    border,
+                ));
+                texts.push(centered_text(
+                    qs.fps_cap_display_label(),
+                    ctrl_rect,
+                    16.0,
+                    TextAlign::Center,
+                    if only_limit { TEXT_MUTED } else { TEXT_PRIMARY },
+                    600,
+                    1.0,
+                    viewport,
+                ));
             }
         }
     }
@@ -1724,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_settings_renders_panel_five_rows_and_matches_viewport_transform() {
+    fn quick_settings_renders_panel_six_rows_and_matches_viewport_transform() {
         let mut overlay = OverlayState::new();
         overlay.quick_settings.open();
         overlay.quick_settings.cursor = 2;
@@ -1773,7 +1803,7 @@ mod tests {
             "expected auto-save stepper aligned with QuickSettingsState::control_rect(2)"
         );
 
-        // Verify all 5 row labels, title, value badge, and footer hint exist.
+        // Verify all 6 row labels, title, value badges, and footer hint exist.
         let texts: Vec<&str> = frame.text_items.iter().map(|t| t.text.as_str()).collect();
         assert!(texts.contains(&"快捷设置"));
         assert!(texts.contains(&"护眼色调"));
@@ -1781,6 +1811,8 @@ mod tests {
         assert!(texts.contains(&"每日自动存档"));
         assert!(texts.contains(&"记住窗口位置"));
         assert!(texts.contains(&"静止节能降帧"));
+        assert!(texts.contains(&"帧率上限"));
+        assert!(texts.contains(&"60 FPS（屏幕上限）"));
         assert!(texts.contains(&"槽位 3"));
         assert!(texts.contains(&"↑↓ 选择  ←→/Enter 切换  Esc 关闭"));
     }

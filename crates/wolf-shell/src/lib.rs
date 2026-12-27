@@ -11,6 +11,7 @@
 //! - [`font_loader`] (read-only `memmap2::Mmap::map` for large system font files),
 //! - [`frame_pacing`] (Windows-only `winmm` `timeBeginPeriod` / `timeEndPeriod`),
 //! - [`gamepad`] (Windows-only `LoadLibraryW` / `GetProcAddress` / `XInputGetState`),
+//! - [`ios_display`] (iOS-only `UIScreen` / `CADisplayLink` `objc_msgSend` FFI bridge),
 //! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
 //! - [`perf_stats`] (Windows-only `K32GetProcessMemoryInfo` working-set query),
 //! - [`platform_dialog`] (Windows-only `comdlg32` `GetOpenFileNameW` / `GetSaveFileNameW`).
@@ -28,6 +29,7 @@ pub mod font_loader;
 pub mod frame_pacing;
 pub mod gamepad;
 pub mod input;
+pub mod ios_display;
 pub mod lifecycle;
 pub mod localclock;
 pub mod perf_stats;

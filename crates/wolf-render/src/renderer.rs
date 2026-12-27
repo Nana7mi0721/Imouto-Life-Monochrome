@@ -32,7 +32,10 @@ use crate::overlay::{overlay_instances, OverlayKind, ScreenOverlay, INITIAL_OVER
 use crate::scaler::{fit_scale, FitScaler, ScaleMode, Scaler, LOGICAL_H, LOGICAL_W};
 use crate::sdf::{clamp_scissor, SdfBatch, SdfPrimitive, INITIAL_SDF_CAPACITY, SDF_ATTRS};
 use crate::sprite::{BlendMode, PagedSprite, SpriteInstance, INSTANCE_ATTRS};
-use crate::text::{LayeredText, SharedFontBytes, TextItem, TextRenderer, TextStats};
+use crate::text::{
+    logical_item_bounds, map_text_item_to_physical, LayeredText, SharedFontBytes, TextItem,
+    TextRenderer, TextStats,
+};
 
 /// Colour format of the logical 1024x576 framebuffer.
 ///
@@ -404,6 +407,30 @@ pub struct Renderer {
     ui_text_error: Option<String>,
     /// Rate-limit counter for Pass 4 shell UI text diagnostic warnings.
     ui_text_error_count: u64,
+    /// Native-DPI game text pass (Pass 2.5) using `swapchain_format` and physical size.
+    game_hidpi_text: Option<TextRenderer>,
+    /// Physical-pixel `TextItem`s prepared for Pass 2.5 on the current frame.
+    game_hidpi_text_items: Vec<TextItem>,
+    /// Whether Pass 2.5 has non-empty prepared glyphs to draw this frame.
+    game_hidpi_text_active: bool,
+    /// Statistics of the last Pass 2.5 `prepare`.
+    game_hidpi_text_stats: TextStats,
+    /// Last Pass 2.5 text error, if any.
+    game_hidpi_text_error: Option<String>,
+    /// Master switch for Pass 2.5 (guards still force per-item/per-frame fallback).
+    game_hidpi_text_enabled: bool,
+    /// Set by `freeze()` so the immediately following frame stays in Pass 1.
+    freeze_pending_guard: bool,
+    /// Set by caller when an external screenshot/capture is about to read Pass 1.
+    capture_pending_guard: bool,
+    /// Which `paged_texts` indices stay in Pass 1 (`true` = Pass 1, `false` = Pass 2.5).
+    paged_pass1_mask: Vec<bool>,
+    /// Logical text items drawn in the last Pass 2.5 frame, composited into snapshots/readbacks.
+    last_hidpi_logical_items: Vec<TextItem>,
+    /// Reusable `1024x576` text renderer for compositing Pass 2.5 text into `freeze`/captures.
+    logical_composite_text: Option<TextRenderer>,
+    /// Logical bounding boxes of uploaded logical SDF batches (for occlusion guard).
+    logical_sdf_bounds: Vec<[f32; 4]>,
     /// Rate-limit counter for sprite instance-buffer overflow warnings.
     instance_overflow_count: u64,
 }
@@ -975,6 +1002,18 @@ impl Renderer {
             ui_text_stats: TextStats::default(),
             ui_text_error: None,
             ui_text_error_count: 0,
+            game_hidpi_text: None,
+            game_hidpi_text_items: Vec::new(),
+            game_hidpi_text_active: false,
+            game_hidpi_text_stats: TextStats::default(),
+            game_hidpi_text_error: None,
+            game_hidpi_text_enabled: true,
+            freeze_pending_guard: false,
+            capture_pending_guard: false,
+            paged_pass1_mask: Vec::new(),
+            last_hidpi_logical_items: Vec::new(),
+            logical_composite_text: None,
+            logical_sdf_bounds: Vec::new(),
             instance_overflow_count: 0,
         })
     }
@@ -1173,6 +1212,16 @@ impl Renderer {
                 self.record_ui_text_error("set_font_sources", err);
             }
         }
+        if let Some(game_text) = self.game_hidpi_text.as_mut() {
+            if let Err(err) = game_text.set_font_sources(&self.installed_fonts) {
+                self.game_hidpi_text_error = Some(err.to_string());
+            }
+        }
+        if let Some(logical_text) = self.logical_composite_text.as_mut() {
+            if let Err(err) = logical_text.set_font_sources(&self.installed_fonts) {
+                self.game_hidpi_text_error = Some(err.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -1187,8 +1236,18 @@ impl Renderer {
             .map_err(RenderError::Text)?;
         self.installed_fonts.push(Arc::clone(&source));
         if let Some(ui_text) = self.ui_text.as_mut() {
-            if let Err(err) = ui_text.add_fallback_font_source(source) {
+            if let Err(err) = ui_text.add_fallback_font_source(Arc::clone(&source)) {
                 self.record_ui_text_error("add_fallback_font_source", err);
+            }
+        }
+        if let Some(game_text) = self.game_hidpi_text.as_mut() {
+            if let Err(err) = game_text.add_fallback_font_source(Arc::clone(&source)) {
+                self.game_hidpi_text_error = Some(err.to_string());
+            }
+        }
+        if let Some(logical_text) = self.logical_composite_text.as_mut() {
+            if let Err(err) = logical_text.add_fallback_font_source(source) {
+                self.game_hidpi_text_error = Some(err.to_string());
             }
         }
         Ok(())
@@ -1238,18 +1297,66 @@ impl Renderer {
         &self.ui_text_stats
     }
 
-    /// Returns `true` when either Pass 1 logical text or Pass 4 shell UI text
-    /// reported uncovered characters on the last presented frame.
-    #[must_use]
-    pub fn has_missing_glyphs(&self) -> bool {
-        !self.text_stats.missing.is_empty() || !self.ui_text_stats.missing.is_empty()
+    /// Enables or disables Pass 2.5 physical-resolution game text (enabled by default).
+    pub fn set_game_hidpi_text_enabled(&mut self, enabled: bool) {
+        self.game_hidpi_text_enabled = enabled;
     }
 
-    /// Deduplicated missing characters across Pass 1 logical text and Pass 4 shell UI text.
+    /// Whether Pass 2.5 physical-resolution game text is enabled.
+    #[must_use]
+    pub const fn game_hidpi_text_enabled(&self) -> bool {
+        self.game_hidpi_text_enabled
+    }
+
+    /// Whether Pass 2.5 drew non-empty glyphs on the last prepared frame.
+    #[must_use]
+    pub const fn game_hidpi_text_active(&self) -> bool {
+        self.game_hidpi_text_active
+    }
+
+    /// Physical-pixel text items prepared for Pass 2.5 on the last prepared frame.
+    #[must_use]
+    pub fn game_hidpi_text_items(&self) -> &[TextItem] {
+        &self.game_hidpi_text_items
+    }
+
+    /// Statistics of the last Pass 2.5 `prepare`.
+    #[must_use]
+    pub const fn game_hidpi_text_stats(&self) -> &TextStats {
+        &self.game_hidpi_text_stats
+    }
+
+    /// Last Pass 2.5 text error, if any.
+    #[must_use]
+    pub fn game_hidpi_text_error(&self) -> Option<&str> {
+        self.game_hidpi_text_error.as_deref()
+    }
+
+    /// Sets a caller-driven capture guard: while `true`, Pass 2.5 is disabled so
+    /// upcoming frames render all text into Pass 1 for external readback.
+    pub fn set_text_capture_pending(&mut self, pending: bool) {
+        self.capture_pending_guard = pending;
+    }
+
+    /// Returns `true` when Pass 1 logical text, Pass 2.5 game text, or Pass 4
+    /// shell UI text reported uncovered characters on the last presented frame.
+    #[must_use]
+    pub fn has_missing_glyphs(&self) -> bool {
+        !self.text_stats.missing.is_empty()
+            || !self.game_hidpi_text_stats.missing.is_empty()
+            || !self.ui_text_stats.missing.is_empty()
+    }
+
+    /// Deduplicated missing characters across Pass 1, Pass 2.5, and Pass 4 text.
     #[must_use]
     pub fn combined_missing_glyphs(&self) -> Vec<char> {
         let mut out = self.text_stats.missing.clone();
-        for &ch in &self.ui_text_stats.missing {
+        for &ch in self
+            .game_hidpi_text_stats
+            .missing
+            .iter()
+            .chain(self.ui_text_stats.missing.iter())
+        {
             if !out.contains(&ch) {
                 out.push(ch);
             }
@@ -1314,6 +1421,9 @@ impl Renderer {
         if let Some(ui_text) = self.ui_text.as_mut() {
             ui_text.trim();
         }
+        if let Some(game_text) = self.game_hidpi_text.as_mut() {
+            game_text.trim();
+        }
     }
 
     /// Drop unused glyph atlas entries only when new glyphs were rasterized or
@@ -1327,6 +1437,9 @@ impl Renderer {
         }
         if let Some(ui_text) = self.ui_text.as_mut() {
             trimmed |= ui_text.trim_if_dirty();
+        }
+        if let Some(game_text) = self.game_hidpi_text.as_mut() {
+            trimmed |= game_text.trim_if_dirty();
         }
         trimmed
     }
@@ -1434,6 +1547,8 @@ impl Renderer {
         );
         // Rebuild lazily for the new swapchain format on the next present.
         self.ui_text = None;
+        self.game_hidpi_text = None;
+        self.game_hidpi_text_active = false;
     }
 
     /// React to a window resize.
@@ -1729,6 +1844,7 @@ impl Renderer {
         self.paged_mode = false;
         self.paged_sprites.clear();
         self.paged_texts.clear();
+        self.paged_pass1_mask.clear();
         self.paged_planned_sdf_z = None;
         self.paged_ops.clear();
         self.paged_text_layers.clear();
@@ -1747,8 +1863,19 @@ impl Renderer {
 
     fn rebuild_paged_plan(&mut self, caller: &str) {
         let sdf_z = self.active_logical_sdf_z();
+        let pass1_texts: Vec<LayeredText> = if self.paged_pass1_mask.len() == self.paged_texts.len()
+        {
+            self.paged_texts
+                .iter()
+                .zip(&self.paged_pass1_mask)
+                .filter(|(_, &keep)| keep)
+                .map(|(t, _)| t.clone())
+                .collect()
+        } else {
+            self.paged_texts.clone()
+        };
         let (packed_sprites, ops, text_layers) =
-            plan_paged_scene(&self.paged_sprites, &self.paged_texts, sdf_z);
+            plan_paged_scene(&self.paged_sprites, &pass1_texts, sdf_z);
         let uploaded = self.upload_sprite_instances(&packed_sprites);
         self.instance_count = uploaded;
         if uploaded as usize != packed_sprites.len() {
@@ -1779,8 +1906,14 @@ impl Renderer {
         self.paged_mode = true;
         self.paged_sprites.clear();
         self.paged_sprites.extend_from_slice(sprites);
+        let previous_mask = std::mem::take(&mut self.paged_pass1_mask);
         self.paged_texts.clear();
         self.paged_texts.extend_from_slice(texts);
+        self.paged_pass1_mask = if previous_mask.len() == texts.len() {
+            previous_mask
+        } else {
+            vec![true; texts.len()]
+        };
         self.rebuild_paged_plan("draw_paged_scene");
     }
 
@@ -1790,6 +1923,7 @@ impl Renderer {
     }
 
     fn upload_logical_sdf(&mut self, batches: &[SdfBatch]) {
+        self.logical_sdf_bounds = logical_sdf_bounds_for_batches(batches);
         upload_sdf_batches(
             &self.device,
             &self.queue,
@@ -1823,6 +1957,7 @@ impl Renderer {
     /// or [`Renderer::set_logical_sdf_at_z`].
     pub fn clear_logical_sdf(&mut self) {
         self.logical_sdf_ranges.clear();
+        self.logical_sdf_bounds.clear();
         self.logical_sdf_z = None;
     }
 
@@ -1931,6 +2066,7 @@ impl Renderer {
         if self.is_device_lost() {
             return;
         }
+        self.prepare_logical_composite_text();
         let frozen: &wgpu::Texture = self.frozen.get_or_insert_with(|| {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("wolf-render frozen frame"),
@@ -1943,7 +2079,9 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FRAME_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1956,6 +2094,7 @@ impl Renderer {
             ));
             texture
         });
+        let frozen_view = frozen.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1982,8 +2121,27 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(text) = self.logical_composite_text.as_ref() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render freeze text composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frozen_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Err(err) = text.render(&mut pass) {
+                self.game_hidpi_text_error = Some(err.to_string());
+            }
+        }
         self.queue.submit(Some(encoder.finish()));
         self.frozen_idle_frames = 0;
+        self.freeze_pending_guard = true;
     }
 
     /// Release the frozen frame snapshot texture and reset its idle counter.
@@ -2078,12 +2236,14 @@ impl Renderer {
             return;
         }
         if self.surface.is_some() && (self.size.width == 0 || self.size.height == 0) {
+            self.freeze_pending_guard = false;
             return;
         }
 
         let frame = self.acquire_frame();
         if self.surface.is_some() && frame.is_none() {
             // Out of date (reconfigured, retry next frame) or occluded.
+            self.freeze_pending_guard = false;
             return;
         }
 
@@ -2093,135 +2253,18 @@ impl Renderer {
             let surf_w = frame.texture.width();
             let surf_h = frame.texture.height();
             if surf_w == 0 || surf_h == 0 {
+                self.freeze_pending_guard = false;
                 return;
             }
-            let (centre, half) = if self.scale_mode.is_fit() {
-                fit_scale(surf_w, surf_h).ndc_quad(surf_w, surf_h)
-            } else {
-                Scaler::new(surf_w, surf_h).ndc_quad(surf_w, surf_h)
-            };
-            self.queue.write_buffer(
-                &self.blit_quad_buffer,
-                0,
-                bytemuck::bytes_of(&QuadUniform {
-                    centre: centre.to_array(),
-                    half: half.to_array(),
-                }),
-            );
+            self.write_blit_quad_for_target([surf_w, surf_h]);
             [surf_w, surf_h]
         } else {
             [self.size.width.max(1), self.size.height.max(1)]
         };
 
-        // Re-interleave before text shaping when `set_logical_sdf*`/`clear_logical_sdf`
-        // changed `active_logical_sdf_z()` after the last `draw_paged_scene` call.
-        if self.paged_mode && self.active_logical_sdf_z() != self.paged_planned_sdf_z {
-            self.rebuild_paged_plan("present");
-        }
-
-        // Text is shaped and uploaded *before* the pass opens: prepare() only
-        // writes to the queue and to the glyph atlas, and the pass then just
-        // encodes draws. That ordering lets sprites and glyphs share one pass.
-        self.text_stats = TextStats::default();
-        if let Some(text) = self.text.as_mut() {
-            if self.paged_mode {
-                if self.paged_text_layers.is_empty() {
-                    text.clear();
-                } else {
-                    let layer_slices: Vec<&[TextItem]> =
-                        self.paged_text_layers.iter().map(Vec::as_slice).collect();
-                    match text.prepare_layers(&self.device, &self.queue, &layer_slices) {
-                        Ok(stats) => {
-                            self.text_stats = stats;
-                            self.text_error = None;
-                        }
-                        Err(err) => {
-                            text.clear();
-                            self.text_error = Some(err.to_string());
-                        }
-                    }
-                }
-            } else if self.text_items.is_empty() {
-                text.clear();
-            } else {
-                match text.prepare(&self.device, &self.queue, &self.text_items) {
-                    Ok(stats) => {
-                        self.text_stats = stats;
-                        self.text_error = None;
-                    }
-                    Err(err) => {
-                        text.clear();
-                        self.text_error = Some(err.to_string());
-                    }
-                }
-            }
-        }
-
-        // Prepare swapchain-side uniforms and HiDPI shell UI text before opening the encoder.
-        let active_tint = self.eyecare_mode.sanitized_tint();
-        self.ui_text_stats = TextStats::default();
-        let has_ui_text = self.ui_text_layers.iter().any(|layer| !layer.is_empty());
+        self.prepare_frame_text_and_swapchain_resources(ui_target, frame.is_some());
         if frame.is_some() {
-            if let Some(rgb) = active_tint {
-                self.queue.write_buffer(
-                    &self.eyecare_buffer,
-                    0,
-                    bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
-                );
-            }
-            if !self.ui_sdf_ranges.is_empty() {
-                self.queue.write_buffer(
-                    &self.ui_screen_buffer,
-                    0,
-                    bytemuck::bytes_of(&ScreenUniform {
-                        size: [ui_target[0] as f32, ui_target[1] as f32],
-                        _pad: [0.0; 2],
-                    }),
-                );
-            }
-            if !has_ui_text {
-                if let Some(ui_text) = self.ui_text.as_mut() {
-                    ui_text.clear();
-                }
-            } else if !self.installed_fonts.is_empty() {
-                let mut ui_init_failed = false;
-                if self.ui_text.is_none() {
-                    let mut created = TextRenderer::new(
-                        &self.device,
-                        &self.queue,
-                        self.swapchain_format,
-                        ui_target,
-                    );
-                    if let Err(err) = created.set_font_sources(&self.installed_fonts) {
-                        self.record_ui_text_error("init_fonts", err);
-                        ui_init_failed = true;
-                    } else {
-                        self.ui_text = Some(created);
-                    }
-                }
-                if !ui_init_failed {
-                    let layer_slices: Vec<&[TextItem]> =
-                        self.ui_text_layers.iter().map(Vec::as_slice).collect();
-                    let prepare_result = self.ui_text.as_mut().map(|ui_text| {
-                        ui_text.set_screen_size(&self.queue, ui_target);
-                        let res = ui_text.prepare_layers(&self.device, &self.queue, &layer_slices);
-                        if res.is_err() {
-                            ui_text.clear();
-                        }
-                        res
-                    });
-                    match prepare_result {
-                        Some(Ok(stats)) => {
-                            self.ui_text_stats = stats;
-                            self.ui_text_error = None;
-                        }
-                        Some(Err(err)) => {
-                            self.record_ui_text_error("prepare_layers", err);
-                        }
-                        None => {}
-                    }
-                }
-            }
+            self.prepare_shell_ui_for_swapchain(ui_target);
         }
 
         let mut encoder = self
@@ -2231,172 +2274,20 @@ impl Renderer {
             });
 
         // Pass 1: the game's 1024x576 canvas (clean, un-tinted for freeze() and capture_rgba()).
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("wolf-render logical pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.frame_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let mut drew_logical_sdf = false;
-            if self.paged_mode {
-                for op in &self.paged_ops {
-                    match *op {
-                        DrawOp::SpriteBatch {
-                            page,
-                            blend,
-                            start,
-                            end,
-                        } => {
-                            if end <= start {
-                                continue;
-                            }
-                            pass.set_pipeline(&self.sprite_pipelines[blend.index()]);
-                            pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
-                            pass.set_bind_group(1, self.atlas_bind_for_page(page as usize), &[]);
-                            pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                            pass.draw(0..4, start..end);
-                        }
-                        DrawOp::SdfLayer => {
-                            encode_sdf_pass(
-                                &mut pass,
-                                &self.sdf_logical_pipeline,
-                                &self.sprite_screen_bind,
-                                &self.logical_sdf_buffer,
-                                &self.logical_sdf_ranges,
-                                [LOGICAL_W, LOGICAL_H],
-                            );
-                            drew_logical_sdf = true;
-                        }
-                        DrawOp::TextLayer { layer_index } => {
-                            if let Some(text) = self.text.as_ref() {
-                                if let Err(err) = text.render_layer(layer_index, &mut pass) {
-                                    self.text_error = Some(err.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                if self.instance_count > 0 {
-                    pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
-                    pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
-                    pass.set_bind_group(1, self.atlas_bind_for_page(0), &[]);
-                    pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                    pass.draw(0..4, 0..self.instance_count);
-                }
-                if let Some(text) = self.text.as_ref() {
-                    if let Err(err) = text.render(&mut pass) {
-                        self.text_error = Some(err.to_string());
-                    }
-                }
-            }
+        self.encode_logical_pass(&mut encoder);
 
-            // Logical-canvas SDF batches without a paged Z slot render before
-            // whole-screen overlays so blackouts, flashes, and frozen transitions
-            // cleanly cover HUD widgets instead of being pierced.
-            if !drew_logical_sdf && (!self.paged_mode || self.logical_sdf_z.is_none()) {
-                encode_sdf_pass(
-                    &mut pass,
-                    &self.sdf_logical_pipeline,
-                    &self.sprite_screen_bind,
-                    &self.logical_sdf_buffer,
-                    &self.logical_sdf_ranges,
-                    [LOGICAL_W, LOGICAL_H],
-                );
-            }
-
-            // Whole-screen overlays always use Normal blending so a flash or
-            // frozen transition never inherits a preceding Add/Sub/Mul batch.
-            for (index, overlay) in self.overlays.iter().enumerate() {
-                let bind = match overlay.kind {
-                    OverlayKind::Colour => &self.overlay_white_bind,
-                    OverlayKind::Frozen => match self.frozen_bind.as_ref() {
-                        Some(bind) => bind,
-                        None => continue,
-                    },
-                };
-                pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
-                pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
-                pass.set_bind_group(1, bind, &[]);
-                pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
-                pass.draw(0..4, index as u32..index as u32 + 1);
-            }
-        }
-
-        // Passes 2-4 on the swapchain: Blit -> optional EyeCare Multiply -> HiDPI Shell UI.
+        // Passes on the swapchain: Blit -> Pass 2.5 HiDPI game text -> EyeCare -> Shell UI.
         if let Some(frame) = frame {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut ui_render_error: Option<String> = None;
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("wolf-render swapchain pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        // The letterbox bars are this clear colour.
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                // Pass 2: Blit logical 1024x576 frame into the centred viewport rect.
-                pass.set_pipeline(&self.blit_pipeline);
-                let bind = if self.scale_mode == ScaleMode::FitLinear {
-                    &self.blit_bind_linear
-                } else {
-                    &self.blit_bind_nearest
-                };
-                pass.set_bind_group(0, bind, &[]);
-                pass.draw(0..4, 0..1);
-
-                // Pass 3: Zero-readback fullscreen multiply eye-care filter.
-                if active_tint.is_some() {
-                    pass.set_pipeline(&self.eyecare_swapchain_pipeline);
-                    pass.set_bind_group(0, &self.eyecare_bind, &[]);
-                    pass.draw(0..4, 0..1);
-                }
-
-                // Pass 4: Native physical-resolution HiDPI shell UI overlay, layered so
-                // each layer's SDF draws behind its own text and above prior layers.
-                for (layer_idx, sdf_range) in self.ui_layer_sdf_ranges.iter().enumerate() {
-                    encode_sdf_pass(
-                        &mut pass,
-                        &self.sdf_ui_pipeline,
-                        &self.ui_screen_bind,
-                        &self.ui_sdf_buffer,
-                        &self.ui_sdf_ranges[sdf_range.clone()],
-                        ui_target,
-                    );
-                    if let Some(ui_text) = self.ui_text.as_ref() {
-                        if let Err(err) = ui_text.render_layer(layer_idx, &mut pass) {
-                            if ui_render_error.is_none() {
-                                ui_render_error = Some(err.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(err) = ui_render_error {
-                self.record_ui_text_error("render_layer", err);
-            }
+            self.encode_swapchain_pass(&mut encoder, &view, ui_target);
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
         } else {
             self.queue.submit(Some(encoder.finish()));
         }
+        self.freeze_pending_guard = false;
 
         // Release the frozen snapshot after `FROZEN_IDLE_RELEASE_FRAMES` idle frames
         // (do not clear in `trim_text_atlas`, which runs between `freeze()` and fade-out).
@@ -2423,6 +2314,9 @@ impl Renderer {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
+        if self.has_hidpi_logical_to_composite() {
+            return self.capture_logical_composite(false);
+        }
         readback_logical_texture(&self.device, &self.queue, &self.frame)
     }
 
@@ -2434,6 +2328,9 @@ impl Renderer {
     pub fn capture_rgba_filtered(&mut self) -> Result<Vec<u8>, RenderError> {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
+        }
+        if self.has_hidpi_logical_to_composite() {
+            return self.capture_logical_composite(true);
         }
         let Some(rgb) = self.eyecare_mode.sanitized_tint() else {
             return self.capture_rgba();
@@ -2692,6 +2589,782 @@ impl Renderer {
         }
         frame
     }
+}
+
+impl Renderer {
+    fn write_blit_quad_for_target(&self, ui_target: [u32; 2]) {
+        let (centre, half) = if self.scale_mode.is_fit() {
+            fit_scale(ui_target[0], ui_target[1]).ndc_quad(ui_target[0], ui_target[1])
+        } else {
+            Scaler::new(ui_target[0], ui_target[1]).ndc_quad(ui_target[0], ui_target[1])
+        };
+        self.queue.write_buffer(
+            &self.blit_quad_buffer,
+            0,
+            bytemuck::bytes_of(&QuadUniform {
+                centre: centre.to_array(),
+                half: half.to_array(),
+            }),
+        );
+    }
+
+    fn swapchain_viewport(&self, ui_target: [u32; 2]) -> ([f32; 2], f32) {
+        swapchain_viewport_for_mode(self.scale_mode, ui_target)
+    }
+
+    fn force_all_text_to_pass1(&mut self) {
+        self.paged_pass1_mask = vec![true; self.paged_texts.len()];
+        if self.paged_mode {
+            self.rebuild_paged_plan("pass2.5-fallback");
+        }
+        self.prepare_pass1_text();
+    }
+
+    fn prepare_pass1_text(&mut self) {
+        self.text_stats = TextStats::default();
+        if let Some(text) = self.text.as_mut() {
+            if self.paged_mode {
+                if self.paged_text_layers.is_empty() {
+                    text.clear();
+                } else {
+                    let layer_slices: Vec<&[TextItem]> =
+                        self.paged_text_layers.iter().map(Vec::as_slice).collect();
+                    match text.prepare_layers(&self.device, &self.queue, &layer_slices) {
+                        Ok(stats) => {
+                            self.text_stats = stats;
+                            self.text_error = None;
+                        }
+                        Err(err) => {
+                            text.clear();
+                            self.text_error = Some(err.to_string());
+                        }
+                    }
+                }
+            } else if self.text_items.is_empty() {
+                text.clear();
+            } else {
+                match text.prepare(&self.device, &self.queue, &self.text_items) {
+                    Ok(stats) => {
+                        self.text_stats = stats;
+                        self.text_error = None;
+                    }
+                    Err(err) => {
+                        text.clear();
+                        self.text_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_frame_text_and_swapchain_resources(
+        &mut self,
+        ui_target: [u32; 2],
+        allow_hidpi: bool,
+    ) {
+        // Re-interleave before text shaping when `set_logical_sdf*`/`clear_logical_sdf`
+        // changed `active_logical_sdf_z()` after the last `draw_paged_scene` call.
+        if self.paged_mode && self.active_logical_sdf_z() != self.paged_planned_sdf_z {
+            self.rebuild_paged_plan("present");
+        }
+
+        let (offset, scale) = self.swapchain_viewport(ui_target);
+        let frame_allowed = allow_hidpi
+            && self.game_hidpi_text_enabled
+            && self.paged_mode
+            && !self.freeze_pending_guard
+            && !self.capture_pending_guard
+            && overlays_allow_hidpi(&self.overlays)
+            && scale.is_finite()
+            && scale > 1.0 + 1e-3
+            && !self.installed_fonts.is_empty();
+
+        let sdf_z = if self.logical_sdf_ranges.is_empty() {
+            None
+        } else {
+            Some(self.logical_sdf_z.unwrap_or(i32::MAX))
+        };
+        let new_mask = compute_pass1_mask(
+            &self.paged_texts,
+            &self.paged_sprites,
+            sdf_z,
+            &self.logical_sdf_bounds,
+            frame_allowed,
+        );
+        if self.paged_mode {
+            let current_mask = if self.paged_pass1_mask.len() == self.paged_texts.len() {
+                self.paged_pass1_mask.clone()
+            } else {
+                vec![true; self.paged_texts.len()]
+            };
+            if new_mask != current_mask {
+                self.paged_pass1_mask = new_mask;
+                self.rebuild_paged_plan("pass2.5-split");
+            }
+        }
+
+        // Text is shaped and uploaded *before* the pass opens: prepare() only
+        // writes to the queue and to the glyph atlas, and the pass then just
+        // encodes draws. That ordering lets sprites and glyphs share one pass.
+        self.prepare_pass1_text();
+
+        self.game_hidpi_text_stats = TextStats::default();
+        let mut logical_items: Vec<TextItem> = Vec::new();
+        if self.paged_mode {
+            let mut selected: Vec<(i32, usize)> = Vec::new();
+            for (idx, text) in self.paged_texts.iter().enumerate() {
+                if !self.paged_pass1_mask.get(idx).copied().unwrap_or(true) {
+                    selected.push((text.z, idx));
+                }
+            }
+            selected.sort_by_key(|&(z, _)| z);
+            logical_items = selected
+                .into_iter()
+                .map(|(_, idx)| self.paged_texts[idx].item.clone())
+                .collect();
+        }
+
+        if logical_items.is_empty() {
+            self.game_hidpi_text_items.clear();
+            self.game_hidpi_text_active = false;
+            self.last_hidpi_logical_items.clear();
+            if let Some(game_text) = self.game_hidpi_text.as_mut() {
+                game_text.clear();
+            }
+            return;
+        }
+
+        let physical_items: Vec<TextItem> = logical_items
+            .iter()
+            .map(|item| map_text_item_to_physical(item, offset, scale))
+            .collect();
+
+        if self.game_hidpi_text.is_none() {
+            let mut created =
+                TextRenderer::new(&self.device, &self.queue, self.swapchain_format, ui_target);
+            if let Err(err) = created.set_font_sources(&self.installed_fonts) {
+                self.game_hidpi_text_error = Some(err.to_string());
+                self.game_hidpi_text_active = false;
+                self.game_hidpi_text_items.clear();
+                self.last_hidpi_logical_items.clear();
+                self.force_all_text_to_pass1();
+                return;
+            }
+            self.game_hidpi_text = Some(created);
+        }
+
+        let prepare_result = self.game_hidpi_text.as_mut().map(|game_text| {
+            game_text.set_screen_size(&self.queue, ui_target);
+            let res = game_text.prepare(&self.device, &self.queue, &physical_items);
+            if res.is_err() {
+                game_text.clear();
+            }
+            res
+        });
+        match prepare_result {
+            Some(Ok(stats)) => {
+                self.game_hidpi_text_stats = stats;
+                self.game_hidpi_text_error = None;
+                self.game_hidpi_text_active = !physical_items.is_empty();
+                self.game_hidpi_text_items = physical_items;
+                self.last_hidpi_logical_items = logical_items;
+            }
+            Some(Err(err)) => {
+                self.game_hidpi_text_error = Some(err.to_string());
+                self.game_hidpi_text_active = false;
+                self.game_hidpi_text_items.clear();
+                self.last_hidpi_logical_items.clear();
+                self.force_all_text_to_pass1();
+            }
+            None => {
+                self.game_hidpi_text_active = false;
+                self.force_all_text_to_pass1();
+            }
+        }
+    }
+
+    fn prepare_shell_ui_for_swapchain(&mut self, ui_target: [u32; 2]) {
+        let active_tint = self.eyecare_mode.sanitized_tint();
+        self.ui_text_stats = TextStats::default();
+        let has_ui_text = self.ui_text_layers.iter().any(|layer| !layer.is_empty());
+        if let Some(rgb) = active_tint {
+            self.queue.write_buffer(
+                &self.eyecare_buffer,
+                0,
+                bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
+            );
+        }
+        if !self.ui_sdf_ranges.is_empty() {
+            self.queue.write_buffer(
+                &self.ui_screen_buffer,
+                0,
+                bytemuck::bytes_of(&ScreenUniform {
+                    size: [ui_target[0] as f32, ui_target[1] as f32],
+                    _pad: [0.0; 2],
+                }),
+            );
+        }
+        if !has_ui_text {
+            if let Some(ui_text) = self.ui_text.as_mut() {
+                ui_text.clear();
+            }
+        } else if !self.installed_fonts.is_empty() {
+            let mut ui_init_failed = false;
+            if self.ui_text.is_none() {
+                let mut created =
+                    TextRenderer::new(&self.device, &self.queue, self.swapchain_format, ui_target);
+                if let Err(err) = created.set_font_sources(&self.installed_fonts) {
+                    self.record_ui_text_error("init_fonts", err);
+                    ui_init_failed = true;
+                } else {
+                    self.ui_text = Some(created);
+                }
+            }
+            if !ui_init_failed {
+                let layer_slices: Vec<&[TextItem]> =
+                    self.ui_text_layers.iter().map(Vec::as_slice).collect();
+                let prepare_result = self.ui_text.as_mut().map(|ui_text| {
+                    ui_text.set_screen_size(&self.queue, ui_target);
+                    let res = ui_text.prepare_layers(&self.device, &self.queue, &layer_slices);
+                    if res.is_err() {
+                        ui_text.clear();
+                    }
+                    res
+                });
+                match prepare_result {
+                    Some(Ok(stats)) => {
+                        self.ui_text_stats = stats;
+                        self.ui_text_error = None;
+                    }
+                    Some(Err(err)) => {
+                        self.record_ui_text_error("prepare_layers", err);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn encode_logical_pass(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wolf-render logical pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.frame_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let mut drew_logical_sdf = false;
+        if self.paged_mode {
+            for op in &self.paged_ops {
+                match *op {
+                    DrawOp::SpriteBatch {
+                        page,
+                        blend,
+                        start,
+                        end,
+                    } => {
+                        if end <= start {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.sprite_pipelines[blend.index()]);
+                        pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
+                        pass.set_bind_group(1, self.atlas_bind_for_page(page as usize), &[]);
+                        pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                        pass.draw(0..4, start..end);
+                    }
+                    DrawOp::SdfLayer => {
+                        encode_sdf_pass(
+                            &mut pass,
+                            &self.sdf_logical_pipeline,
+                            &self.sprite_screen_bind,
+                            &self.logical_sdf_buffer,
+                            &self.logical_sdf_ranges,
+                            [LOGICAL_W, LOGICAL_H],
+                        );
+                        drew_logical_sdf = true;
+                    }
+                    DrawOp::TextLayer { layer_index } => {
+                        if let Some(text) = self.text.as_ref() {
+                            if let Err(err) = text.render_layer(layer_index, &mut pass) {
+                                self.text_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if self.instance_count > 0 {
+                pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
+                pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
+                pass.set_bind_group(1, self.atlas_bind_for_page(0), &[]);
+                pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                pass.draw(0..4, 0..self.instance_count);
+            }
+            if let Some(text) = self.text.as_ref() {
+                if let Err(err) = text.render(&mut pass) {
+                    self.text_error = Some(err.to_string());
+                }
+            }
+        }
+
+        // Logical-canvas SDF batches without a paged Z slot render before
+        // whole-screen overlays so blackouts, flashes, and frozen transitions
+        // cleanly cover HUD widgets instead of being pierced.
+        if !drew_logical_sdf && (!self.paged_mode || self.logical_sdf_z.is_none()) {
+            encode_sdf_pass(
+                &mut pass,
+                &self.sdf_logical_pipeline,
+                &self.sprite_screen_bind,
+                &self.logical_sdf_buffer,
+                &self.logical_sdf_ranges,
+                [LOGICAL_W, LOGICAL_H],
+            );
+        }
+
+        // Whole-screen overlays always use Normal blending so a flash or
+        // frozen transition never inherits a preceding Add/Sub/Mul batch.
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            let bind = match overlay.kind {
+                OverlayKind::Colour => &self.overlay_white_bind,
+                OverlayKind::Frozen => match self.frozen_bind.as_ref() {
+                    Some(bind) => bind,
+                    None => continue,
+                },
+            };
+            pass.set_pipeline(&self.sprite_pipelines[BlendMode::Normal.index()]);
+            pass.set_bind_group(0, &self.sprite_screen_bind, &[]);
+            pass.set_bind_group(1, bind, &[]);
+            pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
+            pass.draw(0..4, index as u32..index as u32 + 1);
+        }
+    }
+
+    fn encode_swapchain_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        ui_target: [u32; 2],
+    ) {
+        let active_tint = self.eyecare_mode.sanitized_tint();
+        let mut ui_render_error: Option<String> = None;
+        let mut hidpi_render_error: Option<String> = None;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render swapchain pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    // The letterbox bars are this clear colour.
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            // Pass 2: Blit logical 1024x576 frame into the centred viewport rect.
+            pass.set_pipeline(&self.blit_pipeline);
+            let bind = if self.scale_mode == ScaleMode::FitLinear {
+                &self.blit_bind_linear
+            } else {
+                &self.blit_bind_nearest
+            };
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..4, 0..1);
+
+            // Pass 2.5: Native physical-resolution game text, strictly clipped to
+            // the centred game viewport so glyphs never spill into letterbox bars.
+            if self.game_hidpi_text_active {
+                if let Some(game_text) = self.game_hidpi_text.as_ref() {
+                    let (offset, scale) = self.swapchain_viewport(ui_target);
+                    let [sx, sy, sw, sh] = viewport_scissor_rect(offset, scale, ui_target);
+                    if sw > 0 && sh > 0 {
+                        pass.set_scissor_rect(sx, sy, sw, sh);
+                        if let Err(err) = game_text.render(&mut pass) {
+                            hidpi_render_error = Some(err.to_string());
+                        }
+                        pass.set_scissor_rect(0, 0, ui_target[0], ui_target[1]);
+                    }
+                }
+            }
+
+            // Pass 3: Zero-readback fullscreen multiply eye-care filter (tints both
+            // the blitted frame and Pass 2.5 text together).
+            if active_tint.is_some() {
+                pass.set_pipeline(&self.eyecare_swapchain_pipeline);
+                pass.set_bind_group(0, &self.eyecare_bind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+
+            // Pass 4: Native physical-resolution HiDPI shell UI overlay, layered so
+            // each layer's SDF draws behind its own text and above prior layers.
+            for (layer_idx, sdf_range) in self.ui_layer_sdf_ranges.iter().enumerate() {
+                encode_sdf_pass(
+                    &mut pass,
+                    &self.sdf_ui_pipeline,
+                    &self.ui_screen_bind,
+                    &self.ui_sdf_buffer,
+                    &self.ui_sdf_ranges[sdf_range.clone()],
+                    ui_target,
+                );
+                if let Some(ui_text) = self.ui_text.as_ref() {
+                    if let Err(err) = ui_text.render_layer(layer_idx, &mut pass) {
+                        if ui_render_error.is_none() {
+                            ui_render_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = hidpi_render_error {
+            self.game_hidpi_text_error = Some(err);
+        }
+        if let Some(err) = ui_render_error {
+            self.record_ui_text_error("render_layer", err);
+        }
+    }
+
+    fn has_hidpi_logical_to_composite(&self) -> bool {
+        !self.last_hidpi_logical_items.is_empty() && !self.installed_fonts.is_empty()
+    }
+
+    fn prepare_logical_composite_text(&mut self) {
+        if !self.has_hidpi_logical_to_composite() {
+            return;
+        }
+        if self.logical_composite_text.is_none() {
+            let mut created = TextRenderer::new(
+                &self.device,
+                &self.queue,
+                FRAME_FORMAT,
+                [LOGICAL_W, LOGICAL_H],
+            );
+            if let Err(err) = created.set_font_sources(&self.installed_fonts) {
+                self.game_hidpi_text_error = Some(err.to_string());
+                return;
+            }
+            self.logical_composite_text = Some(created);
+        }
+        let items = self.last_hidpi_logical_items.clone();
+        if let Some(text) = self.logical_composite_text.as_mut() {
+            text.set_screen_size(&self.queue, [LOGICAL_W, LOGICAL_H]);
+            if let Err(err) = text.prepare(&self.device, &self.queue, &items) {
+                text.clear();
+                self.game_hidpi_text_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn capture_logical_composite(&mut self, tinted: bool) -> Result<Vec<u8>, RenderError> {
+        let rgb = if tinted {
+            self.eyecare_mode.sanitized_tint()
+        } else {
+            None
+        };
+        self.prepare_logical_composite_text();
+
+        let target: &wgpu::Texture = self.filtered_frame.get_or_insert_with(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wolf-render filtered scratch frame"),
+                size: wgpu::Extent3d {
+                    width: LOGICAL_W,
+                    height: LOGICAL_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FRAME_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        if let Some(rgb) = rgb {
+            self.queue.write_buffer(
+                &self.eyecare_buffer,
+                0,
+                bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
+            );
+        }
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-render logical composite capture"),
+            });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.frame,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: LOGICAL_W,
+                height: LOGICAL_H,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut render_err: Option<String> = None;
+        if let Some(text) = self.logical_composite_text.as_ref() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render logical text overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Err(err) = text.render(&mut pass) {
+                render_err = Some(err.to_string());
+            }
+        }
+        if rgb.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf-render eyecare logical pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.eyecare_logical_pipeline);
+            pass.set_bind_group(0, &self.eyecare_bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        if let Some(err) = render_err {
+            self.game_hidpi_text_error = Some(err);
+        }
+        readback_logical_texture(&self.device, &self.queue, target)
+    }
+
+    /// Renders Pass 1 into the logical frame and composites the full swapchain
+    /// pipeline (Pass 2 Blit -> Pass 2.5 HiDPI game text -> Pass 3 EyeCare -> Pass 4
+    /// Shell UI) into an offscreen `self.size` texture, returning RGBA8 pixels.
+    ///
+    /// Uses the exact same Pass 2.5 eligibility guards and scissor geometry as
+    /// [`Renderer::present`], so offscreen and headless tests can verify swapchain
+    /// composition without attaching a window surface.
+    pub fn capture_swapchain_rgba(&mut self) -> Result<Vec<u8>, RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        let ui_target = [self.size.width.max(1), self.size.height.max(1)];
+        self.write_blit_quad_for_target(ui_target);
+        self.prepare_frame_text_and_swapchain_resources(ui_target, true);
+        self.prepare_shell_ui_for_swapchain(ui_target);
+
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wolf-render swapchain capture target"),
+            size: wgpu::Extent3d {
+                width: ui_target[0],
+                height: ui_target[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.swapchain_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-render swapchain capture"),
+            });
+        self.encode_logical_pass(&mut encoder);
+        self.encode_swapchain_pass(&mut encoder, &view, ui_target);
+        self.queue.submit(Some(encoder.finish()));
+        self.freeze_pending_guard = false;
+
+        let mut pixels = readback_texture(
+            &self.device,
+            &self.queue,
+            &target,
+            ui_target[0],
+            ui_target[1],
+        )?;
+        if matches!(
+            self.swapchain_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+fn overlays_allow_hidpi(overlays: &[ScreenOverlay]) -> bool {
+    !overlays.iter().any(|o| match o.kind {
+        OverlayKind::Frozen => true,
+        OverlayKind::Colour => o.alpha > 0.0,
+    })
+}
+
+fn swapchain_viewport_for_mode(scale_mode: ScaleMode, ui_target: [u32; 2]) -> ([f32; 2], f32) {
+    if scale_mode.is_fit() {
+        let fit = fit_scale(ui_target[0], ui_target[1]);
+        (fit.offset, fit.scale)
+    } else {
+        let sc = Scaler::new(ui_target[0], ui_target[1]);
+        ([sc.offset[0] as f32, sc.offset[1] as f32], sc.scale as f32)
+    }
+}
+
+fn viewport_scissor_rect(offset: [f32; 2], scale: f32, target: [u32; 2]) -> [u32; 4] {
+    if !(offset[0].is_finite() && offset[1].is_finite() && scale.is_finite()) || scale <= 0.0 {
+        return [0, 0, target[0], target[1]];
+    }
+    let sw = target[0] as f32;
+    let sh = target[1] as f32;
+    let x0 = offset[0].floor().clamp(0.0, sw);
+    let y0 = offset[1].floor().clamp(0.0, sh);
+    let x1 = (offset[0] + LOGICAL_W as f32 * scale).ceil().clamp(0.0, sw);
+    let y1 = (offset[1] + LOGICAL_H as f32 * scale).ceil().clamp(0.0, sh);
+    [
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0).max(0.0) as u32,
+        (y1 - y0).max(0.0) as u32,
+    ]
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn sprite_bounds_xyxy(rect: [f32; 4]) -> [f32; 4] {
+    [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]
+}
+
+fn compute_pass1_mask(
+    texts: &[LayeredText],
+    sprites: &[PagedSprite],
+    sdf_z: Option<i32>,
+    sdf_bounds: &[[f32; 4]],
+    frame_allowed: bool,
+) -> Vec<bool> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    if !frame_allowed {
+        return vec![true; texts.len()];
+    }
+    let bounds: Vec<Option<[f32; 4]>> =
+        texts.iter().map(|t| logical_item_bounds(&t.item)).collect();
+    let mut pass1: Vec<bool> = vec![true; texts.len()];
+    for (i, text) in texts.iter().enumerate() {
+        if !text.item.alpha.is_finite() || text.item.alpha <= 0.0 || text.item.text.is_empty() {
+            continue;
+        }
+        let Some(tb) = bounds[i] else {
+            continue;
+        };
+        let higher_sprite_hit = sprites.iter().any(|s| {
+            s.z > text.z
+                && (s.instance.tint[3] > 0.0 || s.blend == BlendMode::Mul)
+                && s.instance.rect[2] > 0.0
+                && s.instance.rect[3] > 0.0
+                && rects_overlap(sprite_bounds_xyxy(s.instance.rect), tb)
+        });
+        if higher_sprite_hit {
+            continue;
+        }
+        let sdf_hit =
+            sdf_z.is_some_and(|z| z > text.z && sdf_bounds.iter().any(|sb| rects_overlap(*sb, tb)));
+        if !sdf_hit {
+            pass1[i] = false;
+        }
+    }
+    // Avoid cross-pass Z inversion when a Pass 2.5 candidate overlaps a Pass 1 text.
+    for i in 0..texts.len() {
+        if pass1[i] {
+            continue;
+        }
+        let Some(bi) = bounds[i] else {
+            continue;
+        };
+        let overlaps_pass1_text = (0..texts.len()).any(|j| {
+            i != j
+                && pass1[j]
+                && texts[j].item.alpha > 0.0
+                && !texts[j].item.text.is_empty()
+                && bounds[j].is_some_and(|bj| rects_overlap(bi, bj))
+        });
+        if overlaps_pass1_text {
+            pass1[i] = true;
+        }
+    }
+    pass1
+}
+
+fn logical_sdf_bounds_for_batches(batches: &[SdfBatch]) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let mut acc: Option<[f32; 4]> = None;
+        for p in &batch.primitives {
+            if !is_finite_sdf_primitive(p) {
+                continue;
+            }
+            if p.fill_color[3] <= 0.0 && p.border_color[3] <= 0.0 {
+                continue;
+            }
+            let r = sprite_bounds_xyxy(p.rect);
+            acc = Some(match acc {
+                None => r,
+                Some(a) => [
+                    a[0].min(r[0]),
+                    a[1].min(r[1]),
+                    a[2].max(r[2]),
+                    a[3].max(r[3]),
+                ],
+            });
+        }
+        if let Some(mut b) = acc {
+            if let Some([cx, cy, cw, ch]) = batch.clip {
+                b = [
+                    b[0].max(cx as f32),
+                    b[1].max(cy as f32),
+                    b[2].min(cx as f32 + cw as f32),
+                    b[3].min(cy as f32 + ch as f32),
+                ];
+            }
+            if b[2] > b[0] && b[3] > b[1] {
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 fn duration_millis(duration: Duration) -> u64 {
@@ -3668,9 +4341,20 @@ fn readback_logical_texture(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
 ) -> Result<Vec<u8>, RenderError> {
-    // 1024 * 4 == 4096, already a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
-    let bytes_per_row = LOGICAL_W * 4;
-    let size = u64::from(bytes_per_row) * u64::from(LOGICAL_H);
+    readback_texture(device, queue, texture, LOGICAL_W, LOGICAL_H)
+}
+
+fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, RenderError> {
+    let unpadded_bytes_per_row = width.saturating_mul(4);
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+    let size = u64::from(bytes_per_row) * u64::from(height);
 
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("wolf-render readback"),
@@ -3694,12 +4378,12 @@ fn readback_logical_texture(
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(LOGICAL_H),
+                rows_per_image: Some(height),
             },
         },
         wgpu::Extent3d {
-            width: LOGICAL_W,
-            height: LOGICAL_H,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
@@ -3722,7 +4406,17 @@ fn readback_logical_texture(
     let view = slice
         .get_mapped_range()
         .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
-    let pixels = view.to_vec();
+    let pixels = if bytes_per_row == unpadded_bytes_per_row {
+        view.to_vec()
+    } else {
+        let mut out = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
+        let stride = bytes_per_row as usize;
+        let row_bytes = unpadded_bytes_per_row as usize;
+        for row in view.chunks_exact(stride) {
+            out.extend_from_slice(&row[..row_bytes]);
+        }
+        out
+    };
     drop(view);
     buffer.unmap();
     Ok(pixels)
@@ -3731,6 +4425,99 @@ fn readback_logical_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass2_5_pure_guards_cover_scale_overlays_occlusion_and_scissor() {
+        assert_eq!(crate::text::MAX_SIZE_PX, 512.0);
+        let text = LayeredText {
+            z: 100,
+            item: TextItem::new("hello", [10.0, 20.0, 100.0, 24.0], 18.0),
+        };
+        let texts = [text];
+        assert_eq!(
+            compute_pass1_mask(&texts, &[], None, &[], false),
+            vec![true]
+        );
+        assert_eq!(
+            compute_pass1_mask(&texts, &[], None, &[], true),
+            vec![false]
+        );
+
+        // Scale <= 1.0 is rejected by frame guard.
+        assert_eq!(
+            viewport_scissor_rect([240.0, 0.0], 2.0, [2560, 1152]),
+            [240, 0, 2048, 1152]
+        );
+        assert_eq!(
+            viewport_scissor_rect([0.0, 0.0], 2.0, [2048, 1152]),
+            [0, 0, 2048, 1152]
+        );
+
+        // Overlays: Frozen and Colour alpha > 0 disallow Pass 2.5.
+        assert!(!overlays_allow_hidpi(&[ScreenOverlay::frozen(0.2)]));
+        assert!(!overlays_allow_hidpi(&[ScreenOverlay::colour(
+            [0, 0, 0],
+            0.05
+        )]));
+        assert!(overlays_allow_hidpi(&[ScreenOverlay::colour(
+            [0, 0, 0],
+            0.0
+        )]));
+
+        // High-Z sprite overlapping bbox falls back; non-overlapping stays Pass 2.5.
+        let covering = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 101,
+            instance: SpriteInstance::new([5.0, 15.0, 120.0, 40.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        assert_eq!(
+            compute_pass1_mask(&texts, &[covering], None, &[], true),
+            vec![true]
+        );
+        let far_sprite = PagedSprite {
+            z: 101,
+            instance: SpriteInstance::new([500.0, 400.0, 60.0, 60.0], [0.0, 0.0, 1.0, 1.0]),
+            ..covering
+        };
+        assert_eq!(
+            compute_pass1_mask(&texts, &[far_sprite], None, &[], true),
+            vec![false]
+        );
+        // Lower-Z sprite behind text does not force fallback.
+        let low_sprite = PagedSprite { z: 50, ..covering };
+        assert_eq!(
+            compute_pass1_mask(&texts, &[low_sprite], None, &[], true),
+            vec![false]
+        );
+
+        // Higher-Z overlapping SDF forces fallback; lower-Z does not.
+        let sdf_rects = [[5.0, 15.0, 125.0, 55.0]];
+        assert_eq!(
+            compute_pass1_mask(&texts, &[], Some(150), &sdf_rects, true),
+            vec![true]
+        );
+        assert_eq!(
+            compute_pass1_mask(&texts, &[], Some(50), &sdf_rects, true),
+            vec![false]
+        );
+
+        // Overlap between a Pass 2.5 candidate and a Pass 1 text avoids cross-pass inversion.
+        let text_b = LayeredText {
+            z: 200,
+            item: TextItem::new("other", [20.0, 20.0, 80.0, 24.0], 18.0),
+        };
+        let two_texts = [texts[0].clone(), text_b];
+        // text_b (z=200) is overlapped by high-z sprite? Add one covering text_b only partially:
+        let partial = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 201,
+            instance: SpriteInstance::new([60.0, 20.0, 60.0, 24.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        let mask = compute_pass1_mask(&two_texts, &[partial], None, &[], true);
+        assert_eq!(mask, vec![true, true]);
+    }
 
     #[test]
     fn atlas_uploads_are_validated_against_the_device_limit() {

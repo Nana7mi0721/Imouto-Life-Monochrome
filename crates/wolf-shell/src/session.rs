@@ -22,10 +22,14 @@ use crate::android_entry::{
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
 use crate::config::{
-    discover_legacy_godot_config, CliConfigOverrides, FrontendConfig, CONFIG_FILENAME,
+    config_text_has_frontend_key, discover_legacy_godot_config, CliConfigOverrides, FrontendConfig,
+    CONFIG_FILENAME,
 };
 use crate::flight_recorder::CrashFlightRecorder;
 use crate::font_loader;
+use crate::frame_pacing::{
+    available_fps_tiers, host_refresh_platform, next_fps_in_tiers, resolve_frame_rate, RefreshCap,
+};
 use crate::input::{
     effective_auto_advance, evaluate_fast_forward, keycode_to_raw_wolf_code,
     route_escape_with_root_title, EscapeAction, FastForwardContext, FrameInputSnapshot,
@@ -351,6 +355,18 @@ pub struct ShellSession {
     cli_overrides: CliConfigOverrides,
     /// Effective idle-throttle setting after CLI / env / config / platform resolution.
     pub idle_throttle_effective: bool,
+    /// Available FPS tiers for the current platform and display (60/80/90/120 subset).
+    pub target_fps_tiers: Vec<u32>,
+    /// Currently resolved presentation FPS (`60`/`80`/`90`/`120` or legacy `30`/`15`).
+    pub effective_target_fps: u32,
+    /// Render stride in logic ticks (`1` normal, `2` legacy Med 30 Hz, `4` legacy Low 15 Hz).
+    pub fps_power_saving_stride: u32,
+    /// Monotonic counter bumped whenever presentation pacing inputs change.
+    frame_rate_generation: u64,
+    /// Whether `frontend.cfg` explicitly wrote an `fps_tier=` key.
+    fps_tier_explicit_in_file: bool,
+    /// Whether `--config-dir` was explicitly supplied on the command line.
+    explicit_config_dir: bool,
     /// Ring-buffered sanitized crash flight recorder.
     pub flight: CrashFlightRecorder,
     /// Core WOLF RPG runtime.
@@ -446,6 +462,10 @@ impl ShellSession {
         let _ = sweep_saf_staging_files(&config_dir);
 
         let cfg_path = config_dir.join(CONFIG_FILENAME);
+        let fps_tier_explicit_in_file = cfg_path.is_file()
+            && fs::read_to_string(&cfg_path)
+                .ok()
+                .is_some_and(|text| config_text_has_frontend_key(&text, "fps_tier"));
         let persisted_config = if cfg_path.is_file() {
             FrontendConfig::load_or_default(&cfg_path)
         } else if opts.config_dir.is_none() {
@@ -579,9 +599,27 @@ impl ShellSession {
         let mut input = InputRouter::new();
         input.set_key_config(game.live_settings().key_config);
 
+        let initial_platform = host_refresh_platform();
+        let initial_fps_tiers = available_fps_tiers(initial_platform, &[]);
+        let initial_fps_res = resolve_frame_rate(
+            initial_platform,
+            &initial_fps_tiers,
+            config.target_fps,
+            config.fps_tier,
+            cli_overrides.fps_tier,
+            fps_tier_explicit_in_file,
+            opts.config_dir.is_some(),
+        );
+        overlay
+            .quick_settings
+            .set_fps_cap_state(initial_fps_tiers.clone(), initial_fps_res.target_fps);
+
         let mut quick_dock = QuickDockState::new();
-        quick_dock.visible =
-            opts.touch_mode && config.dock_visible && !overlay.any_blocking_overlay();
+        quick_dock.visible = opts.touch_mode
+            && config.dock_visible
+            && !overlay.any_blocking_overlay()
+            && !game.on_title_screen()
+            && !game.blocking_system_menu_active();
         quick_dock.auto_active = game.auto_advance;
 
         let startup_us = open_started.elapsed().as_micros() as u64;
@@ -598,6 +636,12 @@ impl ShellSession {
             persisted_config,
             cli_overrides,
             idle_throttle_effective,
+            target_fps_tiers: initial_fps_tiers,
+            effective_target_fps: initial_fps_res.target_fps,
+            fps_power_saving_stride: initial_fps_res.stride,
+            frame_rate_generation: 0,
+            fps_tier_explicit_in_file,
+            explicit_config_dir: opts.config_dir.is_some(),
             flight,
             game,
             render_bridge,
@@ -774,10 +818,13 @@ impl ShellSession {
     pub fn sync_quick_dock_state(&mut self) {
         let visible = self.opts.touch_mode
             && self.config.dock_visible
-            && !self.overlay.any_blocking_overlay();
+            && !self.overlay.any_blocking_overlay()
+            && !self.game.on_title_screen()
+            && !self.game.blocking_system_menu_active();
         self.quick_dock.visible = visible;
         if !visible {
             self.quick_dock.collapse();
+            self.quick_dock.reset_input();
         }
         self.quick_dock.auto_active = self.game.auto_advance;
         self.quick_dock.skip_active = self.gamepad_skip_held || self.touch_skip_active;
@@ -1274,6 +1321,8 @@ impl ShellSession {
 
     /// Advances one 60 Hz logic frame, synchronizes audio and dirty atlas pages, submits
     /// the logical game scene and Pass 4 native-DPI shell overlays, and presents to `renderer`.
+    /// Advances one 60 Hz logic frame, synchronizes audio and dirty atlas pages, submits
+    /// the logical game scene and Pass 4 native-DPI shell overlays, and presents to `renderer`.
     pub fn step_and_render(
         &mut self,
         renderer: &mut Renderer,
@@ -1282,7 +1331,36 @@ impl ShellSession {
         touch_ripple: Option<([f32; 2], f32)>,
     ) -> StepSummary {
         let (frame_us, active_input) = self.advance_logic_tick(had_input);
+        self.render_frame(
+            renderer,
+            viewport,
+            touch_ripple,
+            frame_us,
+            active_input,
+            true,
+        )
+    }
 
+    /// Renders and presents the current game/shell state at `effective_target_fps`
+    /// without advancing the fixed 60 Hz logic state machine (`Game::frame`).
+    pub fn render_only(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: ViewportTransform,
+        touch_ripple: Option<([f32; 2], f32)>,
+    ) -> StepSummary {
+        self.render_frame(renderer, viewport, touch_ripple, 0, false, false)
+    }
+
+    fn render_frame(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: ViewportTransform,
+        touch_ripple: Option<([f32; 2], f32)>,
+        frame_us: u64,
+        active_input: bool,
+        update_idle: bool,
+    ) -> StepSummary {
         renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
         renderer.set_scale_mode(self.config.scale_mode.to_render_mode());
 
@@ -1291,10 +1369,14 @@ impl ShellSession {
                 .prepare_frame(&mut self.game, renderer, self.overlay.clean_view);
 
         if perf.device_lost {
-            let idle_throttled = self.update_idle_tracking(
-                active_input,
-                touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
-            );
+            let idle_throttled = if update_idle {
+                self.update_idle_tracking(
+                    active_input,
+                    touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
+                )
+            } else {
+                self.idle_throttle_effective && self.idle_frames >= IDLE_THROTTLE_AFTER_FRAMES
+            };
             return StepSummary {
                 frame_index: self.frame_index,
                 frame_us,
@@ -1321,7 +1403,7 @@ impl ShellSession {
             chrome,
         );
         let logical_insets = quick_dock::safe_area_insets_logical(self.safe_area_insets, viewport);
-        self.quick_dock.set_right_inset_logical(logical_insets[2]);
+        self.quick_dock.set_safe_area_insets_logical(logical_insets);
         self.sync_quick_dock_state();
         if self.quick_dock.visible {
             quick_dock::append_quick_dock_sdf(&mut ui, &self.quick_dock, viewport);
@@ -1347,24 +1429,29 @@ impl ShellSession {
             ));
         }
 
-        let idle_throttled = self.update_idle_tracking(
-            active_input,
-            touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
-        );
+        let idle_throttled = if update_idle {
+            self.update_idle_tracking(
+                active_input,
+                touch_ripple.is_some() || self.gamepad_cursor_overlay.is_some(),
+            )
+        } else {
+            self.idle_throttle_effective && self.idle_frames >= IDLE_THROTTLE_AFTER_FRAMES
+        };
 
         let total_us = frame_us
             .saturating_add(perf.atlas_sync_us)
             .saturating_add(present_us);
         self.last_sprites = perf.sprite_count;
         self.last_texts = perf.text_count;
-        self.perf_collector.record_frame(
-            frame_us,
-            total_us,
-            u64::from(perf.uploaded_pages),
-            u64::from(perf.page_rebuilds),
-        );
-        if self.opts.log_perf && total_us > PERF_SPIKE_THRESHOLD_US {
-            println!(
+        if update_idle {
+            self.perf_collector.record_frame(
+                frame_us,
+                total_us,
+                u64::from(perf.uploaded_pages),
+                u64::from(perf.page_rebuilds),
+            );
+            if self.opts.log_perf && total_us > PERF_SPIKE_THRESHOLD_US {
+                println!(
                 "perf-spike: frame={} total_us={} frame_us={} atlas_sync_us={} present_us={} uploaded_pages={} rebuilds={} sprites={} texts={}",
                 self.frame_index,
                 total_us,
@@ -1376,12 +1463,12 @@ impl ShellSession {
                 perf.sprite_count,
                 perf.text_count,
             );
-        }
-        if self.opts.log_perf && self.frame_index > 0 && self.frame_index.is_multiple_of(300) {
-            let mem = self.render_bridge.memory_stats();
-            let asset_cache_bytes = self.game.assets.cache_bytes();
-            let (_, se_cache_bytes) = self.audio_bridge.se_cache_stats();
-            println!(
+            }
+            if self.opts.log_perf && self.frame_index > 0 && self.frame_index.is_multiple_of(300) {
+                let mem = self.render_bridge.memory_stats();
+                let asset_cache_bytes = self.game.assets.cache_bytes();
+                let (_, se_cache_bytes) = self.audio_bridge.se_cache_stats();
+                println!(
                 "perf-mem: frame={} live_gpu_pages={} gpu_atlas_bytes={} cpu_atlas_pixel_bytes={} oversized_pages={} scratch_pixels_cap={} asset_cache_bytes={} se_cache_bytes={}",
                 self.frame_index,
                 mem.live_gpu_pages,
@@ -1392,6 +1479,7 @@ impl ShellSession {
                 asset_cache_bytes,
                 se_cache_bytes,
             );
+            }
         }
 
         StepSummary {
@@ -1718,6 +1806,9 @@ impl ShellSession {
                     self.idle_throttle_effective,
                     self.opts.touch_mode,
                 );
+                self.overlay
+                    .quick_settings
+                    .set_fps_cap_state(self.target_fps_tiers.clone(), self.effective_target_fps);
                 self.overlay.quick_settings.open();
                 self.sync_quick_dock_state();
                 self.input.clear_on_focus_loss();
@@ -1772,6 +1863,9 @@ impl ShellSession {
                 if !enabled {
                     self.idle_frames = 0;
                 }
+            }
+            QuickSettingsChange::FpsCap(fps) => {
+                self.apply_target_fps_selection(fps);
             }
         }
         self.save_config_best_effort();
@@ -2080,7 +2174,7 @@ impl ShellSession {
         }
     }
 
-    /// Toggles the 5-row quick-settings overlay (`F2`).
+    /// Toggles the 6-row quick-settings overlay (`F2`).
     pub fn toggle_quick_settings(&mut self) -> bool {
         if self.overlay.modal.is_some() {
             return false;
@@ -2096,6 +2190,9 @@ impl ShellSession {
                 self.idle_throttle_effective,
                 self.opts.touch_mode,
             );
+            self.overlay
+                .quick_settings
+                .set_fps_cap_state(self.target_fps_tiers.clone(), self.effective_target_fps);
             self.overlay.quick_settings.open();
             self.sync_quick_dock_state();
             self.input.clear_on_focus_loss();
@@ -2103,16 +2200,78 @@ impl ShellSession {
         }
     }
 
-    /// Cycles the presentation FPS tier (`High -> Med -> Low -> High`) and shows a toast.
+    /// Cycles presentation target FPS through the current platform/display tiers
+    /// (same tiers and values as the QuickSettings `帧率上限` row) and shows a toast.
     pub fn cycle_fps_tier(&mut self) -> FpsTier {
-        self.config.fps_tier = self.config.fps_tier.next();
-        self.cli_overrides.clear_fps_tier();
+        let next = next_fps_in_tiers(&self.target_fps_tiers, self.effective_target_fps);
+        self.apply_target_fps_selection(next);
         self.save_config_best_effort();
-        self.overlay.show_toast(
-            format!("帧率上限：{} FPS", self.config.fps_tier.target_fps()),
-            1.8,
-        );
         self.config.fps_tier
+    }
+
+    /// Updates available FPS tiers from the current monitor/display modes; clamps
+    /// effective FPS without overwriting the saved `target_fps` preference.
+    pub fn set_available_fps_tiers(&mut self, mut tiers: Vec<u32>) {
+        tiers.retain(|&t| t > 0);
+        tiers.sort_unstable();
+        tiers.dedup();
+        if tiers.is_empty() {
+            tiers.push(60);
+        }
+        if tiers != self.target_fps_tiers {
+            self.target_fps_tiers = tiers;
+            self.recompute_frame_rate();
+        }
+    }
+
+    /// Monotonic generation counter for frame-rate setting changes.
+    #[must_use]
+    pub const fn target_fps_generation(&self) -> u64 {
+        self.frame_rate_generation
+    }
+
+    /// Drains a one-shot informational toast queued by QuickSettings (e.g. 60 Hz limit hint).
+    pub fn drain_quick_settings_pending_toast(&mut self) {
+        if let Some(msg) = self.overlay.quick_settings.take_pending_toast() {
+            self.overlay.show_toast(msg, 1.8);
+        }
+    }
+
+    fn apply_target_fps_selection(&mut self, fps: u32) {
+        self.config.target_fps = RefreshCap::from_hz(fps).unwrap_or(RefreshCap::Auto);
+        self.config.fps_tier = FpsTier::High;
+        self.cli_overrides.clear_fps_tier();
+        self.recompute_frame_rate();
+        self.overlay
+            .quick_settings
+            .set_fps_cap_state(self.target_fps_tiers.clone(), self.effective_target_fps);
+        self.overlay
+            .show_toast(format!("帧率上限：{} FPS", self.effective_target_fps), 1.8);
+    }
+
+    fn recompute_frame_rate(&mut self) {
+        let res = resolve_frame_rate(
+            host_refresh_platform(),
+            &self.target_fps_tiers,
+            self.config.target_fps,
+            self.config.fps_tier,
+            self.cli_overrides.fps_tier,
+            self.fps_tier_explicit_in_file,
+            self.explicit_config_dir,
+        );
+        let panel_tiers_match = self.overlay.quick_settings.fps_tiers == self.target_fps_tiers
+            && self.overlay.quick_settings.fps_cap == res.target_fps;
+        let changed = self.effective_target_fps != res.target_fps
+            || self.fps_power_saving_stride != res.stride
+            || !panel_tiers_match;
+        self.effective_target_fps = res.target_fps;
+        self.fps_power_saving_stride = res.stride;
+        self.overlay
+            .quick_settings
+            .set_fps_cap_state(self.target_fps_tiers.clone(), res.target_fps);
+        if changed {
+            self.frame_rate_generation = self.frame_rate_generation.saturating_add(1);
+        }
     }
 
     /// Cycles the scaling preset (`Integer -> FitNearest -> FitLinear -> Integer`) and shows a toast.
@@ -4021,6 +4180,18 @@ mod tests {
         let mut touch = ShellSession::open(&touch_opts, true).expect("open touch session");
         assert!(touch.config.dock_visible);
         assert!(touch.config.remember_window);
+        // Touch boot starts on the title screen, where the floating dock is gated off.
+        assert!(touch.game.on_title_screen());
+        assert!(!touch.quick_dock.visible);
+        // Entering a playable map reveals the dock.
+        let map = touch
+            .game
+            .current_map
+            .clone()
+            .expect("booted touch session has a map");
+        let _ = touch.game.start_pages(&map, None);
+        touch.sync_quick_dock_state();
+        assert!(!touch.game.on_title_screen());
         assert!(touch.quick_dock.visible);
 
         // Opening QuickSettings hides the floating dock while the modal panel is active,
@@ -4069,6 +4240,12 @@ mod tests {
             ShellSession::open(&touch_opts, true).expect("reopen touch session");
         assert!(!reloaded_touch.config.dock_visible);
         assert!(!reloaded_touch.quick_dock.visible);
+        let map = reloaded_touch
+            .game
+            .current_map
+            .clone()
+            .expect("reopened touch session has a map");
+        let _ = reloaded_touch.game.start_pages(&map, None);
 
         // Re-open QuickSettings via toggle and restore `TouchDock(true)` ("自动淡出").
         assert!(reloaded_touch.toggle_quick_settings());
@@ -4584,6 +4761,333 @@ mod tests {
         ));
         assert!(!session.save_return_button_visible());
         assert!(!session.chrome_context().save_return_hovered);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_dock_gated_on_title_save_grid_and_system_submenus_visible_in_gameplay() {
+        let root = create_synthetic_bootable_data_root("quick_dock_gating");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            touch_mode: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open touch session");
+
+        // Title screen: hidden.
+        assert!(session.game.on_title_screen());
+        assert!(!session.quick_dock.visible);
+        session.sync_quick_dock_state();
+        assert!(!session.quick_dock.visible);
+
+        // Gameplay: visible; ordinary message and choice prompts keep it usable.
+        let map = session
+            .game
+            .current_map
+            .clone()
+            .expect("booted touch session has a map");
+        let _ = session.game.start_pages(&map, None);
+        assert!(!session.game.on_title_screen());
+        session.sync_quick_dock_state();
+        assert!(session.quick_dock.visible);
+
+        session.game.choices = Some(wolf_game::Choices {
+            options: vec!["はい".to_owned(), "いいえ".to_owned()],
+            sources: vec![0, 1],
+            frames: 0,
+        });
+        session.sync_quick_dock_state();
+        assert!(
+            session.quick_dock.visible,
+            "ordinary dialogue choices must keep the quick dock usable"
+        );
+        session.game.choices = None;
+        session.game.messages.push(wolf_game::Message {
+            text: "你好".to_owned(),
+            face: None,
+            frames: 0,
+        });
+        session.sync_quick_dock_state();
+        assert!(
+            session.quick_dock.visible,
+            "ordinary dialogue messages must keep the quick dock usable"
+        );
+        session.game.messages.clear();
+
+        // System submenus hide and collapse the dock until they close.
+        for (ce_id, name) in [
+            (131u32, "CE131"),
+            (132, "CE132"),
+            (301, "CE301"),
+            (303, "CE303"),
+        ] {
+            let program = Arc::new(wolf_vm::program::Program::from_slots(
+                ce_id,
+                name,
+                Vec::new(),
+            ));
+            let inst = session
+                .game
+                .vm
+                .start_program(program)
+                .expect("spawn system submenu CE");
+            assert!(
+                session.game.blocking_system_menu_active(),
+                "{name} must block"
+            );
+            session.sync_quick_dock_state();
+            assert!(
+                !session.quick_dock.visible,
+                "{name} must hide the quick dock"
+            );
+            session.quick_dock.expanded = true;
+            session.sync_quick_dock_state();
+            assert!(
+                !session.quick_dock.expanded,
+                "{name} must collapse the quick dock"
+            );
+            session.game.vm.stop_instance(inst);
+            session.sync_quick_dock_state();
+            assert!(
+                session.quick_dock.visible,
+                "quick dock must return after {name} closes"
+            );
+        }
+
+        // Back on the title screen with the save grid open, the dock stays hidden.
+        session.game.reset_to_title();
+        session.sync_quick_dock_state();
+        assert!(session.game.on_title_screen());
+        assert!(!session.quick_dock.visible);
+        let program = Arc::new(wolf_vm::program::Program::from_slots(
+            131,
+            "save_grid",
+            Vec::new(),
+        ));
+        let inst = session
+            .game
+            .vm
+            .start_program(program)
+            .expect("spawn CE131 on title");
+        assert!(session.game.save_grid_open());
+        session.sync_quick_dock_state();
+        assert!(!session.quick_dock.visible);
+
+        // A hidden dock never intercepts touch-down inside its old rectangle.
+        let t0 = Instant::now();
+        let (cx, cy) = (
+            QuickDockState::COLLAPSED_RECT.x + 20.0,
+            QuickDockState::COLLAPSED_RECT.y + 18.0,
+        );
+        assert_eq!(
+            session.quick_dock.on_touch_down(1, cx, cy, t0),
+            quick_dock::DockTouchOutcome::Ignored
+        );
+
+        session.game.vm.stop_instance(inst);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod frame_rate_session_tests {
+    use super::tests::create_synthetic_bootable_data_root;
+    use super::*;
+    use crate::ui_state::QuickSettingsRow;
+
+    fn open_test_touch_session(
+        tag: &str,
+        extra_opts: impl FnOnce(&mut LaunchOptions),
+    ) -> (PathBuf, ShellSession) {
+        let root = create_synthetic_bootable_data_root(tag);
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let mut opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        extra_opts(&mut opts);
+        let session = ShellSession::open(&opts, true).expect("open session");
+        (root, session)
+    }
+
+    #[test]
+    fn session_quick_settings_fps_cap_row_applies_persists_and_f5_stays_synced() {
+        // Note: default cfg_dir is Some in opts above, which would trigger explicit_config_dir
+        // legacy fps_tier lock only if file explicitly sets fps_tier (synthetic root has no file).
+        let (root, mut session) = open_test_touch_session("fps_cap_qs", |opts| {
+            opts.touch_mode = true;
+        });
+        session.set_available_fps_tiers(vec![60, 90, 120]);
+        assert_eq!(session.target_fps_tiers, vec![60, 90, 120]);
+        // `opts.config_dir` was Some with an existing empty cfg? Synthetic root did not write
+        // frontend.cfg, so `fps_tier_explicit_in_file` is false -> PC auto default = 120.
+        assert_eq!(session.effective_target_fps, 120);
+        assert_eq!(session.fps_power_saving_stride, 1);
+
+        assert!(session.toggle_quick_settings());
+        assert_eq!(
+            session.overlay.quick_settings.row_kind(5),
+            Some(QuickSettingsRow::FpsCap)
+        );
+        assert_eq!(session.overlay.quick_settings.fps_cap, 120);
+        session.overlay.quick_settings.cursor = 5;
+        let first = session
+            .overlay
+            .quick_settings
+            .step_current(1)
+            .expect("cycle 120 -> 60");
+        assert_eq!(first, QuickSettingsChange::FpsCap(60));
+        session.apply_quick_settings_change(first, None);
+        assert_eq!(session.effective_target_fps, 60);
+        let second = session
+            .overlay
+            .quick_settings
+            .step_current(1)
+            .expect("cycle 60 -> 90");
+        assert_eq!(second, QuickSettingsChange::FpsCap(90));
+        session.apply_quick_settings_change(second, None);
+        assert_eq!(session.effective_target_fps, 90);
+        assert_eq!(session.config.target_fps, RefreshCap::Hz90);
+        assert_eq!(
+            session.overlay.toast.as_ref().map(|t| t.message.as_str()),
+            Some("帧率上限：90 FPS")
+        );
+        assert!(session.overlay.quick_settings.open);
+
+        let saved =
+            FrontendConfig::load(&root.join("cfg").join(CONFIG_FILENAME)).expect("load saved");
+        assert_eq!(saved.target_fps, RefreshCap::Hz90);
+
+        // Close panel and press F5 (cycle_fps_tier): cycles available tiers 90 -> 120 and keeps panel synced.
+        assert!(!session.toggle_quick_settings());
+        session.cycle_fps_tier();
+        assert_eq!(session.effective_target_fps, 120);
+        assert_eq!(session.config.target_fps, RefreshCap::Hz120);
+        assert_eq!(session.overlay.quick_settings.fps_cap, 120);
+
+        // Moving window to 60 Hz-only monitor clamps effective FPS without erasing preference.
+        session.set_available_fps_tiers(vec![60]);
+        assert_eq!(session.effective_target_fps, 60);
+        assert_eq!(
+            session.config.target_fps,
+            RefreshCap::Hz120,
+            "preference survives 60 Hz monitor"
+        );
+        assert!(session.toggle_quick_settings());
+        assert_eq!(
+            session.overlay.quick_settings.fps_cap_display_label(),
+            "60 FPS（屏幕上限）"
+        );
+        session.overlay.quick_settings.cursor = 5;
+        assert_eq!(session.overlay.quick_settings.step_current(1), None);
+        session.drain_quick_settings_pending_toast();
+        assert_eq!(
+            session.overlay.toast.as_ref().map(|t| t.message.as_str()),
+            Some("当前屏幕仅支持 60 Hz")
+        );
+        assert!(!session.toggle_quick_settings());
+
+        // Plug back into high-refresh monitor restores 120 automatically.
+        session.set_available_fps_tiers(vec![60, 90, 120]);
+        assert_eq!(session.effective_target_fps, 120);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_fps_tier_60_and_high_lock_60_overriding_pc_default() {
+        for cli in [Some(FpsTier::High), None] {
+            let (root, mut session) = open_test_touch_session("fps_cli_lock", |opts| {
+                opts.fps_tier = cli;
+            });
+            session.set_available_fps_tiers(vec![60, 90, 120]);
+            if cli.is_some() {
+                assert_eq!(session.effective_target_fps, 60);
+                assert_eq!(session.fps_power_saving_stride, 1);
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // ImoutoBench style: `--config-dir` with legacy `fps_tier=high` locks 60 Hz.
+        let bench_root = create_synthetic_bootable_data_root("imouto_bench_cfg");
+        let bench_cfg = bench_root.join("cfg");
+        fs::create_dir_all(&bench_cfg).expect("create bench cfg");
+        fs::write(
+            bench_cfg.join(CONFIG_FILENAME),
+            FrontendConfig {
+                fps_tier: FpsTier::High,
+                idle_throttle: None,
+                ..FrontendConfig::default()
+            }
+            .serialize()
+            .replace("target_fps=auto\n", ""),
+        )
+        .expect("write bench frontend.cfg");
+        let bench_opts = LaunchOptions {
+            data_root: Some(bench_root.clone()),
+            save_dir: Some(bench_root.join("Save")),
+            config_dir: Some(bench_cfg.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut bench_session = ShellSession::open(&bench_opts, true).expect("open bench session");
+        bench_session.set_available_fps_tiers(vec![60, 90, 120]);
+        assert_eq!(
+            bench_session.effective_target_fps, 60,
+            "legacy fps_tier=high in --config-dir must lock 60 Hz for ImoutoBench"
+        );
+        let _ = fs::remove_dir_all(&bench_root);
+    }
+
+    #[test]
+    fn render_only_presents_without_advancing_60hz_game_logic() {
+        let Ok(mut renderer) = Renderer::new_offscreen() else {
+            eprintln!("skipping render_only test: offscreen renderer unavailable");
+            return;
+        };
+        let root = create_synthetic_bootable_data_root("render_only_no_tick");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open session");
+        session.install_renderer_font(&mut renderer);
+        let viewport = ViewportTransform::identity();
+
+        session.step_logic_only(false);
+        session.step_logic_only(false);
+        let idx = session.frame_index;
+        let playtime = session.game.playtime_frames();
+
+        // Ten intermediate high-refresh presents between 60 Hz ticks never step logic.
+        for _ in 0..10 {
+            let summary = session.render_only(&mut renderer, viewport, None);
+            assert_eq!(summary.frame_index, idx);
+        }
+        assert_eq!(session.frame_index, idx);
+        assert_eq!(session.game.playtime_frames(), playtime);
+
+        session.step_logic_only(false);
+        assert_eq!(session.frame_index, idx + 1);
 
         let _ = fs::remove_dir_all(&root);
     }

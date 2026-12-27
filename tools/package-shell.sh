@@ -630,7 +630,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ -n "$SHELL_BIN_OPT" ]; then
         echo "    would reuse: $SHELL_BIN (--exe)"
     elif [ "$SKIP_BUILD" -eq 0 ]; then
-        echo "    would run: IMOUTO_PE_VERSION=$VERSION cargo ${CARGO_BUILD_ARGS[*]}"
+        echo "    would run: WOLF_REQUIRE_WIN32_RES=1 IMOUTO_PE_VERSION=$VERSION cargo ${CARGO_BUILD_ARGS[*]}"
     else
         echo "    would reuse: $SHELL_BIN (--skip-build)"
     fi
@@ -770,7 +770,7 @@ elif [ "$SKIP_BUILD" -eq 0 ]; then
         # shellcheck source=/dev/null
         source "$REPO/tools/env.sh" >/dev/null
     fi
-    IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"
+    WOLF_REQUIRE_WIN32_RES=1 IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"
 else
     echo "==> Step 1/$TOTAL_STEPS: skipping build (--skip-build)"
 fi

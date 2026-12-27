@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::{EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
+use crate::frame_pacing::RefreshCap;
 
 /// Canonical filename for frontend preferences.
 pub const CONFIG_FILENAME: &str = "frontend.cfg";
@@ -120,8 +121,10 @@ pub struct FrontendConfig {
     pub remember_window: bool,
     /// Optional explicit idle-throttle preference (`None` defers to platform default).
     pub idle_throttle: Option<bool>,
-    /// Presentation refresh tier.
+    /// Presentation refresh tier (legacy `fps_tier`; `med`/`low` select 30/15 Hz power steps).
     pub fps_tier: FpsTier,
+    /// Presentation FPS cap (`target_fps=auto|60|80|90|120`); `Auto` follows platform default.
+    pub target_fps: RefreshCap,
     /// Last non-minimized, non-maximized window rectangle.
     pub window_rect: Option<WindowRect>,
     /// Launch in borderless fullscreen.
@@ -143,6 +146,7 @@ impl Default for FrontendConfig {
             remember_window: true,
             idle_throttle: None,
             fps_tier: FpsTier::High,
+            target_fps: RefreshCap::Auto,
             window_rect: None,
             fullscreen: false,
             show_fps_title: false,
@@ -232,6 +236,11 @@ impl FrontendConfig {
                         cfg.fps_tier = tier;
                     }
                 }
+                "target_fps" => {
+                    if let Some(cap) = RefreshCap::parse(val) {
+                        cfg.target_fps = cap;
+                    }
+                }
                 "window_rect" | "window_position" => {
                     if val.is_empty() || val.eq_ignore_ascii_case("none") {
                         cfg.window_rect = None;
@@ -293,6 +302,7 @@ impl FrontendConfig {
             None => out.push_str("idle_throttle=auto\n"),
         }
         out.push_str(&format!("fps_tier={}\n", self.fps_tier.as_str()));
+        out.push_str(&format!("target_fps={}\n", self.target_fps.as_str()));
         if let Some(rect) = self.window_rect.filter(|r| r.is_valid()) {
             out.push_str(&format!("window_rect={}\n", rect.format()));
         } else {
@@ -399,6 +409,7 @@ impl CliConfigOverrides {
         }
         if self.fps_tier.is_some() {
             out.fps_tier = persisted.fps_tier;
+            out.target_fps = persisted.target_fps;
         }
         if self.fullscreen {
             out.fullscreen = persisted.fullscreen;
@@ -583,6 +594,7 @@ mod tests {
             remember_window: false,
             idle_throttle: Some(true),
             fps_tier: FpsTier::Low,
+            target_fps: RefreshCap::Hz80,
             window_rect: Some(WindowRect {
                 x: -1200,
                 y: 80,
@@ -955,5 +967,87 @@ window_position=\"vector2i(-50, 40)\"
         assert!(to_save.fullscreen);
         assert_eq!(to_save.window_rect, Some(saved_rect));
         assert!(to_save.show_fps_title);
+    }
+}
+
+/// Returns `true` when `frontend.cfg` text explicitly assigns `target_key` inside
+/// the `[frontend]` section (ignoring blank lines and `#` / `;` comments).
+#[must_use]
+pub fn config_text_has_frontend_key(text: &str, target_key: &str) -> bool {
+    let mut in_frontend_section = true;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_frontend_section = section.eq_ignore_ascii_case("frontend");
+            continue;
+        }
+        if !in_frontend_section {
+            continue;
+        }
+        if let Some((raw_key, _)) = line.split_once('=') {
+            if raw_key.trim().eq_ignore_ascii_case(target_key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod target_fps_config_tests {
+    use super::*;
+
+    #[test]
+    fn target_fps_round_trips_and_legacy_fps_tier_reads() {
+        let mut cfg = FrontendConfig {
+            target_fps: RefreshCap::Hz120,
+            fps_tier: FpsTier::High,
+            ..FrontendConfig::default()
+        };
+        let text = cfg.serialize();
+        assert!(text.contains("target_fps=120\n"));
+        assert_eq!(FrontendConfig::parse(&text), cfg);
+
+        cfg.target_fps = RefreshCap::Hz60;
+        assert_eq!(cfg.target_fps.as_str(), "60");
+        assert_eq!(
+            FrontendConfig::parse(&cfg.serialize()).target_fps,
+            RefreshCap::Hz60
+        );
+
+        // Legacy config without target_fps defaults to Auto and keeps fps_tier.
+        let legacy = "[frontend]\nfps_tier=high\n";
+        let parsed = FrontendConfig::parse(legacy);
+        assert_eq!(parsed.target_fps, RefreshCap::Auto);
+        assert_eq!(parsed.fps_tier, FpsTier::High);
+        assert!(config_text_has_frontend_key(legacy, "fps_tier"));
+        assert!(!config_text_has_frontend_key(legacy, "target_fps"));
+
+        let med = "[other]\nfps_tier=med\n[frontend]\nfps_tier = low\ntarget_fps = auto\n";
+        assert!(config_text_has_frontend_key(med, "fps_tier"));
+        assert!(config_text_has_frontend_key(med, "target_fps"));
+        let parsed_med = FrontendConfig::parse(med);
+        assert_eq!(parsed_med.fps_tier, FpsTier::Low);
+        assert_eq!(parsed_med.target_fps, RefreshCap::Auto);
+
+        // CLI --fps-tier override preserves persisted target_fps on save.
+        let persisted = FrontendConfig {
+            target_fps: RefreshCap::Hz120,
+            ..FrontendConfig::default()
+        };
+        let mut overrides = CliConfigOverrides {
+            fps_tier: Some(FpsTier::High),
+            ..CliConfigOverrides::default()
+        };
+        let runtime = overrides.apply(&persisted);
+        assert_eq!(runtime.fps_tier, FpsTier::High);
+        let saved = overrides.merge_for_save(&persisted, &runtime);
+        assert_eq!(saved.target_fps, RefreshCap::Hz120);
+        overrides.clear_fps_tier();
+        assert_eq!(overrides.fps_tier, None);
     }
 }

@@ -225,8 +225,14 @@ pub struct QuickDockState {
     pub skip_active: bool,
     /// Active visual highlight indicator for clean-view (UI hidden) mode.
     pub clean_view_active: bool,
+    /// Left-edge safe-area cutout margin in `1024x576` logical pixels (`0.0..=160.0`).
+    pub left_inset_logical: f32,
+    /// Top-edge safe-area cutout margin in `1024x576` logical pixels (`0.0..=96.0`).
+    pub top_inset_logical: f32,
     /// Right-edge safe-area cutout shift in `1024x576` logical pixels (`0.0..=160.0`).
     pub right_inset_logical: f32,
+    /// Bottom-edge safe-area margin in `1024x576` logical pixels (`0.0..=96.0`).
+    pub bottom_inset_logical: f32,
     /// Touch ID currently owned by the dock so its move/lift never leaks to the game.
     tracked_touch_id: Option<u64>,
     /// Last timestamp observed for `tracked_touch_id` (for 15 s orphan pruning).
@@ -256,10 +262,40 @@ impl QuickDockState {
             auto_active: false,
             skip_active: false,
             clean_view_active: false,
+            left_inset_logical: 0.0,
+            top_inset_logical: 0.0,
             right_inset_logical: 0.0,
+            bottom_inset_logical: 0.0,
             tracked_touch_id: None,
             tracked_touch_last: None,
         }
+    }
+
+    /// Stores all four logical safe-area insets (`[left, top, right, bottom]`).
+    ///
+    /// The right inset shifts the dock leftward and the top inset pushes it
+    /// downward; left/bottom are retained so hit-testing and layout share one
+    /// source of truth with the left-edge swipe recognizer.
+    pub fn set_safe_area_insets_logical(&mut self, insets: [f32; 4]) {
+        self.set_left_inset_logical(insets[0]);
+        self.set_top_inset_logical(insets[1]);
+        self.set_right_inset_logical(insets[2]);
+        self.set_bottom_inset_logical(insets[3]);
+    }
+
+    /// Updates the left-edge safe-area inset in logical pixels (`0.0..=160.0`).
+    pub fn set_left_inset_logical(&mut self, inset: f32) {
+        self.left_inset_logical = sanitize_inset_x(inset);
+    }
+
+    /// Updates the top-edge safe-area inset in logical pixels (`0.0..=96.0`).
+    pub fn set_top_inset_logical(&mut self, inset: f32) {
+        self.top_inset_logical = sanitize_inset_y(inset);
+    }
+
+    /// Updates the bottom-edge safe-area inset in logical pixels (`0.0..=96.0`).
+    pub fn set_bottom_inset_logical(&mut self, inset: f32) {
+        self.bottom_inset_logical = sanitize_inset_y(inset);
     }
 
     /// Updates the right-edge safe-area inset in logical pixels (`0.0..=160.0`).
@@ -267,11 +303,19 @@ impl QuickDockState {
     /// Both hit-testing and SDF rendering shift the collapsed pill and expanded bar
     /// leftward by this amount so right-edge display cutouts never clip the dock.
     pub fn set_right_inset_logical(&mut self, inset: f32) {
-        self.right_inset_logical = if inset.is_finite() {
-            inset.clamp(0.0, MAX_SAFE_INSET_X_LOGICAL)
-        } else {
-            0.0
-        };
+        self.right_inset_logical = sanitize_inset_x(inset);
+    }
+
+    /// Returns the active left-edge logical safe-area inset.
+    #[must_use]
+    pub const fn left_inset_logical(&self) -> f32 {
+        self.left_inset_logical
+    }
+
+    /// Returns the active top-edge logical safe-area inset.
+    #[must_use]
+    pub const fn top_inset_logical(&self) -> f32 {
+        self.top_inset_logical
     }
 
     /// Returns the active right-edge logical safe-area shift.
@@ -280,32 +324,51 @@ impl QuickDockState {
         self.right_inset_logical
     }
 
-    /// Collapsed floating pill rectangle shifted left by `right_inset_logical`.
+    /// Returns the active bottom-edge logical safe-area inset.
+    #[must_use]
+    pub const fn bottom_inset_logical(&self) -> f32 {
+        self.bottom_inset_logical
+    }
+
+    /// Applies both the right-edge leftward shift and the top-edge downward clamp.
+    fn place_rect(&self, base: Rect) -> Rect {
+        let x = (base.x - self.right_inset_logical).max(0.0);
+        let y = if self.top_inset_logical > 0.0 {
+            base.y
+                .max(self.top_inset_logical + 8.0)
+                .min(LOGICAL_H as f32 - base.h - 8.0)
+        } else {
+            base.y
+        };
+        Rect::new(x, y, base.w, base.h)
+    }
+
+    /// Collapsed floating pill rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn collapsed_rect(&self) -> Rect {
-        shift_rect_left(Self::COLLAPSED_RECT, self.right_inset_logical)
+        self.place_rect(Self::COLLAPSED_RECT)
     }
 
-    /// Expanded floating action bar rectangle shifted left by `right_inset_logical`.
+    /// Expanded floating action bar rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn expanded_panel_rect(&self) -> Rect {
-        shift_rect_left(Self::EXPANDED_PANEL_RECT, self.right_inset_logical)
+        self.place_rect(Self::EXPANDED_PANEL_RECT)
     }
 
-    /// Expanded button `index` (`0..5`) rectangle shifted left by `right_inset_logical`.
+    /// Expanded button `index` (`0..5`) rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn button_rect_shifted(&self, index: usize) -> Rect {
         let base = Self::button_rect(index);
         if base.w <= 0.0 || base.h <= 0.0 {
             return base;
         }
-        shift_rect_left(base, self.right_inset_logical)
+        self.place_rect(base)
     }
 
-    /// Trailing `"×"` collapse button rectangle shifted left by `right_inset_logical`.
+    /// Trailing `"×"` collapse button rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn collapse_button_rect_shifted(&self) -> Rect {
-        shift_rect_left(Self::collapse_button_rect(), self.right_inset_logical)
+        self.place_rect(Self::collapse_button_rect())
     }
 
     /// Returns which shifted expanded action button contains logical point `(x, y)`, if any.
@@ -1056,8 +1119,20 @@ pub fn build_staging_overlay_sdf(
     frame
 }
 
-fn shift_rect_left(rect: Rect, shift_x: f32) -> Rect {
-    Rect::new((rect.x - shift_x).max(0.0), rect.y, rect.w, rect.h)
+fn sanitize_inset_x(inset: f32) -> f32 {
+    if inset.is_finite() {
+        inset.clamp(0.0, MAX_SAFE_INSET_X_LOGICAL)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_inset_y(inset: f32) -> f32 {
+    if inset.is_finite() {
+        inset.clamp(0.0, MAX_SAFE_INSET_Y_LOGICAL)
+    } else {
+        0.0
+    }
 }
 
 fn stroke_px(viewport: ViewportTransform, logical_px: f32) -> f32 {
@@ -1858,5 +1933,103 @@ mod tests {
             DockTouchOutcome::SwallowedCollapse
         );
         assert!(!dock.expanded);
+    }
+
+    #[test]
+    fn quick_dock_safe_area_insets_shift_geometry_and_hit_testing() {
+        let insets = SafeAreaInsets {
+            left: 96,
+            top: 64,
+            right: 96,
+            bottom: 0,
+        };
+        let viewport = ViewportTransform::new([1024, 576], [0.0, 0.0], 1.0);
+        let logical = safe_area_insets_logical(insets, viewport);
+        assert_eq!(logical, [96.0, 64.0, 96.0, 0.0]);
+
+        let mut dock = QuickDockState::new();
+        dock.set_safe_area_insets_logical(logical);
+        assert_eq!(dock.left_inset_logical(), 96.0);
+        assert_eq!(dock.top_inset_logical(), 64.0);
+        assert_eq!(dock.right_inset_logical(), 96.0);
+        assert_eq!(dock.bottom_inset_logical(), 0.0);
+
+        let collapsed = dock.collapsed_rect();
+        assert_eq!(collapsed.x, QuickDockState::COLLAPSED_RECT.x - 96.0);
+        assert_eq!(
+            collapsed.y,
+            QuickDockState::COLLAPSED_RECT.y.max(64.0 + 8.0)
+        );
+        assert!(collapsed.y + collapsed.h <= LOGICAL_H as f32 - 8.0);
+
+        // Old unshifted pill position no longer hit-tests; shifted position expands.
+        let t0 = Instant::now();
+        let (old_x, old_y) = rect_center(QuickDockState::COLLAPSED_RECT);
+        assert_eq!(
+            dock.on_touch_down(1, old_x, old_y, t0),
+            DockTouchOutcome::Ignored
+        );
+        let (cx, cy) = rect_center(collapsed);
+        assert_eq!(
+            dock.on_touch_down(2, cx, cy, t0 + Duration::from_millis(10)),
+            DockTouchOutcome::SwallowedToggleExpand
+        );
+        assert_eq!(
+            dock.on_touch_up(2, cx, cy, t0 + Duration::from_millis(20)),
+            DockTouchOutcome::SwallowedPendingLift
+        );
+
+        let panel = dock.expanded_panel_rect();
+        assert_eq!(panel.x, QuickDockState::EXPANDED_PANEL_RECT.x - 96.0);
+        for (idx, button) in QuickDockButton::ALL.into_iter().enumerate() {
+            let rect = dock.button_rect_shifted(idx);
+            assert_eq!(rect.x, QuickDockState::button_rect(idx).x - 96.0);
+            assert!(rect.y >= 64.0 + 8.0);
+            assert!(rect.y + rect.h <= panel.y + panel.h);
+            let (bx, by) = rect_center(rect);
+            assert_eq!(dock.button_at_shifted(bx, by), Some(button));
+        }
+        let collapse = dock.collapse_button_rect_shifted();
+        assert_eq!(collapse.x, QuickDockState::collapse_button_rect().x - 96.0);
+        assert_eq!(
+            dock.button_at_shifted(collapse.x + collapse.w * 0.5, collapse.y + collapse.h * 0.5),
+            None
+        );
+
+        // SDF frame uses the same shifted geometry.
+        let mut frame = UiOverlayFrame::default();
+        append_quick_dock_sdf(&mut frame, &dock, viewport);
+        approx_rect(
+            frame.sdf_batches[0].primitives[0].rect,
+            viewport.map_rect(panel),
+        );
+
+        // A deeper top inset pushes the dock below the cutout, and the bottom cap applies.
+        dock.top_inset_logical = 200.0;
+        assert_eq!(dock.collapsed_rect().y, 208.0);
+        assert_eq!(dock.expanded_panel_rect().y, 208.0);
+        assert_eq!(dock.button_rect_shifted(0).y, 208.0);
+        dock.top_inset_logical = 10_000.0;
+        assert!(dock.collapsed_rect().y + dock.collapsed_rect().h <= LOGICAL_H as f32 - 8.0 + 1e-3);
+
+        // Left-edge swipe zone expands rightward past the left cutout.
+        let mut tracker = EdgeSwipeTracker::new();
+        tracker.set_left_inset_logical(logical[0]);
+        assert_eq!(tracker.edge_zone_end_x(), 96.0 + EDGE_ZONE_WIDTH);
+        tracker.on_touch_down(7, 120.0, 150.0, false, t0);
+        assert!(tracker.is_tracking());
+        assert_eq!(
+            tracker.on_touch_move(7, 180.0, 152.0, false, t0 + Duration::from_millis(30)),
+            EdgeSwipeAction::OpenStatusSidebar
+        );
+        assert_eq!(
+            tracker.on_touch_up(7, 190.0, 152.0, false, t0 + Duration::from_millis(40)),
+            EdgeSwipeAction::None
+        );
+
+        // Just outside the expanded zone is not tracked.
+        tracker.reset();
+        tracker.on_touch_down(8, 129.0, 150.0, false, t0 + Duration::from_millis(60));
+        assert!(!tracker.is_tracking());
     }
 }

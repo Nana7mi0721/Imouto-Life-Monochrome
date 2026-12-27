@@ -100,11 +100,13 @@ pub enum QuickSettingsRow {
     TouchDock,
     /// Row 4: Static-scene idle throttle (`On / Off`).
     IdleThrottle,
+    /// Row 5: Presentation FPS cap (`60` / platform tiers; screen-limited when 60 Hz only).
+    FpsCap,
 }
 
 impl QuickSettingsRow {
     /// Total number of quick-settings rows.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     /// Converts a row index `0..5` to [`QuickSettingsRow`] using desktop layout
     /// (`touch_mode = false`).
@@ -126,11 +128,12 @@ impl QuickSettingsRow {
                 Self::RememberWindow
             }),
             4 => Some(Self::IdleThrottle),
+            5 => Some(Self::FpsCap),
             _ => None,
         }
     }
 
-    /// 0-based vertical row index (`0..5`) in the quick-settings panel.
+    /// 0-based vertical row index (`0..6`) in the quick-settings panel.
     #[must_use]
     pub const fn row_index(self) -> usize {
         match self {
@@ -139,6 +142,7 @@ impl QuickSettingsRow {
             Self::AutoSaveSlot => 2,
             Self::RememberWindow | Self::TouchDock => 3,
             Self::IdleThrottle => 4,
+            Self::FpsCap => 5,
         }
     }
 
@@ -152,6 +156,7 @@ impl QuickSettingsRow {
             Self::RememberWindow => "记住窗口位置",
             Self::TouchDock => "快捷悬浮条",
             Self::IdleThrottle => "静止节能降帧",
+            Self::FpsCap => "帧率上限",
         }
     }
 
@@ -165,6 +170,7 @@ impl QuickSettingsRow {
             Self::RememberWindow => &["记住", "不记住"],
             Self::TouchDock => &["自动淡出", "隐藏"],
             Self::IdleThrottle => &["开启", "关闭"],
+            Self::FpsCap => &[],
         }
     }
 
@@ -175,6 +181,7 @@ impl QuickSettingsRow {
             Self::EyeCare | Self::ScaleMode => 3,
             Self::AutoSaveSlot => 0,
             Self::RememberWindow | Self::TouchDock | Self::IdleThrottle => 2,
+            Self::FpsCap => 0,
         }
     }
 }
@@ -194,6 +201,8 @@ pub enum QuickSettingsChange {
     TouchDock(bool),
     /// Idle-throttle toggle updated.
     IdleThrottle(bool),
+    /// Presentation FPS cap selected (`60`, `80`, `90`, or `120`).
+    FpsCap(u32),
 }
 
 /// Outcome of a mouse click on the quick-settings overlay.
@@ -207,7 +216,7 @@ pub enum QuickSettingsClick {
     Ignored,
 }
 
-/// State and hit-test geometry of the 5-row quick-settings panel.
+/// State and hit-test geometry of the 6-row quick-settings panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickSettingsState {
     /// Whether the panel is currently open.
@@ -234,6 +243,12 @@ pub struct QuickSettingsState {
     pub dock_visible: bool,
     /// Whether idle throttling is enabled.
     pub idle_throttle: bool,
+    /// Current effective presentation FPS displayed on the `FpsCap` row.
+    pub fps_cap: u32,
+    /// Available FPS tiers for the current platform and display (for `FpsCap` cycling).
+    pub fps_tiers: Vec<u32>,
+    /// One-shot informational toast queued by `FpsCap` on 60 Hz-only screens.
+    pub pending_toast: Option<String>,
 }
 
 impl Default for QuickSettingsState {
@@ -251,13 +266,16 @@ impl Default for QuickSettingsState {
             remember_window: true,
             dock_visible: true,
             idle_throttle: false,
+            fps_cap: 60,
+            fps_tiers: vec![60],
+            pending_toast: None,
         }
     }
 }
 
 impl QuickSettingsState {
     /// Panel bounding rectangle aligned with `QuickSettingsPanel.gd`.
-    pub const PANEL_RECT: Rect = Rect::new(222.0, 102.0, 580.0, 372.0);
+    pub const PANEL_RECT: Rect = Rect::new(222.0, 102.0, 580.0, 428.0);
     /// Close button rectangle in the panel header.
     pub const CLOSE_RECT: Rect = Rect::new(710.0, 116.0, 68.0, 28.0);
     /// Top Y coordinate of row 0.
@@ -300,6 +318,12 @@ impl QuickSettingsState {
             remember_window: cfg.remember_window,
             dock_visible: cfg.dock_visible,
             idle_throttle: resolved_idle_throttle,
+            fps_cap: cfg
+                .target_fps
+                .explicit_hz()
+                .unwrap_or_else(|| cfg.fps_tier.target_fps()),
+            fps_tiers: vec![60],
+            pending_toast: None,
         }
     }
 
@@ -327,12 +351,14 @@ impl QuickSettingsState {
     pub fn open(&mut self) {
         self.open = true;
         self.cursor = 0;
+        self.pending_toast = None;
         self.clear_hover();
     }
 
     /// Closes the panel and clears hover state.
     pub fn close(&mut self) {
         self.open = false;
+        self.pending_toast = None;
         self.clear_hover();
     }
 
@@ -343,7 +369,67 @@ impl QuickSettingsState {
         self.hover_close = false;
     }
 
-    /// Moves the focused row cursor by `delta` with wrap-around across the 5 rows.
+    /// Updates available FPS tiers and current effective FPS for the `FpsCap` row.
+    pub fn set_fps_cap_state(&mut self, mut tiers: Vec<u32>, effective_fps: u32) {
+        tiers.retain(|&t| t > 0);
+        tiers.sort_unstable();
+        tiers.dedup();
+        if tiers.is_empty() {
+            tiers.push(60);
+        }
+        self.fps_tiers = tiers;
+        self.fps_cap = effective_fps;
+    }
+
+    /// Returns `true` when the current screen only supports a single (60 Hz) tier.
+    #[must_use]
+    pub fn fps_cap_only_screen_limit(&self) -> bool {
+        self.fps_tiers.len() <= 1
+    }
+
+    /// Formatted value text for the `FpsCap` row control.
+    #[must_use]
+    pub fn fps_cap_display_label(&self) -> String {
+        if self.fps_cap_only_screen_limit() {
+            "60 FPS（屏幕上限）".to_owned()
+        } else {
+            format!("{} FPS", self.fps_cap)
+        }
+    }
+
+    /// Drains a queued informational toast (e.g. `当前屏幕仅支持 60 Hz`).
+    pub fn take_pending_toast(&mut self) -> Option<String> {
+        self.pending_toast.take()
+    }
+
+    fn step_fps_cap(&mut self, dir: i32) -> Option<QuickSettingsChange> {
+        if self.fps_tiers.is_empty() {
+            self.pending_toast = Some("当前屏幕仅支持 60 Hz".to_owned());
+            return None;
+        }
+        let count = self.fps_tiers.len() as i32;
+        if count <= 1 {
+            self.pending_toast = Some("当前屏幕仅支持 60 Hz".to_owned());
+            return None;
+        }
+        let current_idx = self
+            .fps_tiers
+            .iter()
+            .position(|&t| t == self.fps_cap)
+            .unwrap_or_else(|| {
+                self.fps_tiers
+                    .iter()
+                    .position(|&t| t > self.fps_cap)
+                    .unwrap_or(self.fps_tiers.len() - 1)
+            }) as i32;
+        let dir = if dir < 0 { -1 } else { 1 };
+        let next_idx = (current_idx + dir).rem_euclid(count) as usize;
+        let next = self.fps_tiers[next_idx];
+        self.fps_cap = next;
+        Some(QuickSettingsChange::FpsCap(next))
+    }
+
+    /// Moves the focused row cursor by `delta` with wrap-around across the 6 rows.
     pub fn move_cursor(&mut self, delta: i32) {
         let count = QuickSettingsRow::COUNT as i32;
         self.cursor = (self.cursor as i32 + delta).rem_euclid(count) as usize;
@@ -438,6 +524,15 @@ impl QuickSettingsState {
         };
         self.cursor = row;
 
+        if self.row_kind(row) == Some(QuickSettingsRow::FpsCap) {
+            if Self::control_rect(row).contains(x, y) {
+                if let Some(change) = self.step_fps_cap(1) {
+                    return QuickSettingsClick::Changed(change);
+                }
+            }
+            return QuickSettingsClick::Ignored;
+        }
+
         if let Some(seg) = Self::segment_at(row, x, y) {
             if let Some(change) = self.set_segment(row, seg) {
                 return QuickSettingsClick::Changed(change);
@@ -505,6 +600,7 @@ impl QuickSettingsState {
                 self.idle_throttle = next;
                 Some(QuickSettingsChange::IdleThrottle(next))
             }
+            QuickSettingsRow::FpsCap => None,
         }
     }
 
@@ -513,6 +609,9 @@ impl QuickSettingsState {
         if kind == QuickSettingsRow::AutoSaveSlot {
             return self.step_auto_save(dir);
         }
+        if kind == QuickSettingsRow::FpsCap {
+            return self.step_fps_cap(dir);
+        }
         let count = kind.segment_count() as i32;
         let current = match kind {
             QuickSettingsRow::EyeCare => self.eye_care.as_index(),
@@ -520,7 +619,7 @@ impl QuickSettingsState {
             QuickSettingsRow::RememberWindow => usize::from(!self.remember_window),
             QuickSettingsRow::TouchDock => usize::from(!self.dock_visible),
             QuickSettingsRow::IdleThrottle => usize::from(!self.idle_throttle),
-            QuickSettingsRow::AutoSaveSlot => 0,
+            QuickSettingsRow::AutoSaveSlot | QuickSettingsRow::FpsCap => 0,
         } as i32;
         let next = (current + dir).rem_euclid(count) as usize;
         self.set_segment(row, next)
@@ -1207,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_settings_navigates_and_mutates_all_five_rows() {
+    fn quick_settings_navigates_and_mutates_all_six_rows() {
         let mut qs = QuickSettingsState::default();
         qs.open();
         assert_eq!(qs.cursor, 0);
@@ -1276,11 +1375,18 @@ mod tests {
             Some(QuickSettingsChange::IdleThrottle(true))
         );
 
-        // Cursor wraps around 5 rows.
+        // Row 5: FpsCap (default single 60 Hz tier queues a toast and stays 60).
+        qs.move_cursor(1);
+        assert_eq!(qs.cursor, 5);
+        assert_eq!(qs.row_kind(qs.cursor), Some(QuickSettingsRow::FpsCap));
+        assert_eq!(qs.step_current(1), None);
+        assert!(qs.take_pending_toast().is_some());
+
+        // Cursor wraps around 6 rows.
         qs.move_cursor(1);
         assert_eq!(qs.cursor, 0);
         qs.move_cursor(-1);
-        assert_eq!(qs.cursor, 4);
+        assert_eq!(qs.cursor, 5);
 
         // Mouse hit-testing: click row 0 segment 2 (Night), then close button.
         let r0 = QuickSettingsState::control_rect(0);
@@ -1831,5 +1937,108 @@ mod tests {
             ),
             AndroidBackOutcome::ForwardCancelToGame
         );
+    }
+}
+
+#[cfg(test)]
+mod fps_cap_ui_tests {
+    use super::*;
+    use wolf_render::LOGICAL_H;
+
+    #[test]
+    fn fps_cap_row_6_layout_has_no_overlap_and_stays_in_panel() {
+        assert_eq!(QuickSettingsRow::COUNT, 6);
+        assert_eq!(QuickSettingsRow::FpsCap.label(), "帧率上限");
+        assert_eq!(QuickSettingsRow::FpsCap.segment_count(), 0);
+        for touch_mode in [false, true] {
+            assert_eq!(
+                QuickSettingsRow::from_index_for_mode(5, touch_mode),
+                Some(QuickSettingsRow::FpsCap)
+            );
+            assert_eq!(QuickSettingsRow::from_index_for_mode(6, touch_mode), None);
+        }
+        assert_eq!(QuickSettingsRow::FpsCap.row_index(), 5);
+
+        let panel = QuickSettingsState::PANEL_RECT;
+        assert!(panel.y + panel.h <= LOGICAL_H as f32);
+        let footer_divider_y = panel.y + panel.h - 46.0;
+        for row in 0..QuickSettingsRow::COUNT {
+            let r = QuickSettingsState::row_rect(row);
+            let c = QuickSettingsState::control_rect(row);
+            assert!(r.y >= panel.y);
+            assert!(r.y + r.h <= panel.y + panel.h);
+            assert!(
+                r.y + r.h < footer_divider_y,
+                "row {row} overlaps footer divider"
+            );
+            assert!(c.x >= r.x && c.x + c.w <= r.x + r.w);
+            assert!(c.y >= r.y && c.y + c.h <= r.y + r.h);
+            // Hit test maps the row center and control center to this exact row only.
+            assert_eq!(
+                QuickSettingsState::row_at(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                Some(row)
+            );
+            assert_eq!(
+                QuickSettingsState::row_at(c.x + c.w * 0.5, c.y + c.h * 0.5),
+                Some(row)
+            );
+            if row + 1 < QuickSettingsRow::COUNT {
+                let next = QuickSettingsState::row_rect(row + 1);
+                assert!(r.y + r.h <= next.y, "rows {row} and {} overlap", row + 1);
+                let next_c = QuickSettingsState::control_rect(row + 1);
+                assert!(c.y + c.h <= next_c.y);
+            }
+        }
+    }
+
+    #[test]
+    fn fps_cap_cycles_tiers_and_shows_hint_on_60hz_only_screen() {
+        let mut qs = QuickSettingsState::default();
+        qs.open();
+        qs.set_fps_cap_state(vec![60, 90, 120], 120);
+        assert_eq!(qs.fps_cap_display_label(), "120 FPS");
+        assert_eq!(qs.row_kind(5), Some(QuickSettingsRow::FpsCap));
+        qs.cursor = 5;
+        assert_eq!(qs.step_current(1), Some(QuickSettingsChange::FpsCap(60)));
+        assert_eq!(qs.fps_cap, 60);
+        assert_eq!(qs.fps_cap_display_label(), "60 FPS");
+        assert_eq!(qs.step_current(1), Some(QuickSettingsChange::FpsCap(90)));
+        assert_eq!(
+            qs.activate_current(),
+            Some(QuickSettingsChange::FpsCap(120))
+        );
+        assert_eq!(qs.step_current(-1), Some(QuickSettingsChange::FpsCap(90)));
+
+        // Mouse click anywhere inside the FpsCap control cycles +1.
+        let ctrl = QuickSettingsState::control_rect(5);
+        assert_eq!(
+            qs.on_mouse_click(ctrl.x + ctrl.w * 0.5, ctrl.y + ctrl.h * 0.5),
+            QuickSettingsClick::Changed(QuickSettingsChange::FpsCap(120))
+        );
+        assert!(qs.open);
+
+        // iOS tiers never include 90.
+        qs.set_fps_cap_state(vec![60, 80, 120], 60);
+        assert_eq!(qs.step_current(1), Some(QuickSettingsChange::FpsCap(80)));
+        assert_eq!(qs.step_current(1), Some(QuickSettingsChange::FpsCap(120)));
+        assert_eq!(qs.step_current(1), Some(QuickSettingsChange::FpsCap(60)));
+
+        // 60 Hz-only screen: does not switch, shows hint toast via mouse and keyboard.
+        qs.set_fps_cap_state(vec![60], 60);
+        assert_eq!(qs.fps_cap_display_label(), "60 FPS（屏幕上限）");
+        assert_eq!(
+            qs.on_mouse_click(ctrl.x + ctrl.w * 0.5, ctrl.y + ctrl.h * 0.5),
+            QuickSettingsClick::Ignored
+        );
+        assert_eq!(qs.fps_cap, 60);
+        assert_eq!(
+            qs.take_pending_toast().as_deref(),
+            Some("当前屏幕仅支持 60 Hz")
+        );
+        assert_eq!(qs.take_pending_toast(), None);
+        assert_eq!(qs.step_current(1), None);
+        assert!(qs.take_pending_toast().is_some());
+        assert_eq!(qs.activate_current(), None);
+        assert!(qs.take_pending_toast().is_some());
     }
 }

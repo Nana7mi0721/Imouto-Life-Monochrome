@@ -196,13 +196,18 @@ class PackageShellAndroidTests(unittest.TestCase):
                 "--release",
                 "--keystore",
                 "--ks-user",
-                "--ks-pass",
+                "--ks-pass-file",
                 "--expected-cert-sha256",
                 "--gradle",
                 "--dry-run",
                 "--help",
             ):
                 self.assertIn(opt, result.stdout)
+            self.assertIsNone(
+                re.search(r"--ks-pass(?:\s|=|<)", result.stdout),
+                msg=f"--help still advertises plaintext --ks-pass usage:\n{result.stdout}",
+            )
+            self.assertNotIn("--ks-pass <pass>", result.stdout)
 
     def test_dry_run_exits_zero_without_modifying_files(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
@@ -697,6 +702,163 @@ class PackageShellAndroidTests(unittest.TestCase):
         )
         self.assertNotIn("secret-pass", res_ok.stdout)
         self.assertNotIn("secret-pass", res_ok.stderr)
+
+    def test_ks_pass_rejected_and_ks_pass_file_reads_password(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        ks_file = self.root / "release-pass.jks"
+        ks_file.write_bytes(b"fake-keystore-bytes")
+        pass_file = self.root / "ks pass.txt"
+        pass_file.write_bytes(b"file-store-pass\r\nignored-second-line\n")
+        pass_file_no_nl = self.root / "ks pass no newline.txt"
+        pass_file_no_nl.write_bytes(b"no-newline-pass")
+
+        release_dry_args = [
+            "--version",
+            "0.2.0-ks",
+            "--release",
+            "--keystore",
+            str(ks_file),
+            "--ks-user",
+            "release-key",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--skip-build",
+            "--dry-run",
+        ]
+
+        for ks_args in (
+            ["--ks-pass", "plaintext-topsecret-123"],
+            ["--ks-pass=plaintext-topsecret-123"],
+            ["--ks-pass"],
+            ["--ks-pass="],
+        ):
+            with self.subTest(ks_args=ks_args):
+                res = self._run_script([*ks_args, *release_dry_args])
+                self.assertNotEqual(res.returncode, 0, msg=f"{ks_args} must be rejected")
+                self.assertIn("IMOUTO_KEYSTORE_PASSWORD", res.stderr)
+                self.assertIn("IMOUTO_KEY_PASSWORD", res.stderr)
+                self.assertIn("--ks-pass-file", res.stderr)
+                self.assertIn("removed", res.stderr.lower())
+                self.assertNotIn("plaintext-topsecret-123", res.stdout)
+                self.assertNotIn("plaintext-topsecret-123", res.stderr)
+
+        # --ks-pass-file <path> and --ks-pass-file=<path> both satisfy --release password gate.
+        for ks_args in (
+            ["--ks-pass-file", str(pass_file)],
+            [f"--ks-pass-file={pass_file}"],
+            ["--ks-pass-file", str(pass_file_no_nl)],
+        ):
+            with self.subTest(pass_args=ks_args):
+                res = self._run_script([*release_dry_args, *ks_args])
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+                )
+                self.assertNotIn("file-store-pass", res.stdout)
+                self.assertNotIn("file-store-pass", res.stderr)
+                self.assertNotIn("no-newline-pass", res.stdout)
+                self.assertNotIn("no-newline-pass", res.stderr)
+
+        env_key_override = self._clean_env()
+        env_key_override["IMOUTO_KEY_PASSWORD"] = "key-env-override-pass"
+        res_override = self._run_script(
+            [*release_dry_args, "--ks-pass-file", str(pass_file)],
+            env=env_key_override,
+        )
+        self.assertEqual(res_override.returncode, 0, msg=res_override.stderr)
+        self.assertNotIn("key-env-override-pass", res_override.stdout)
+
+        # Missing or empty pass file fails with a clear --ks-pass-file error.
+        res_missing = self._run_script(
+            [*release_dry_args, "--ks-pass-file", str(self.root / "missing-pass.txt")]
+        )
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertIn("--ks-pass-file", res_missing.stderr)
+
+        empty_pass = self.root / "empty-pass.txt"
+        empty_pass.write_bytes(b"")
+        res_empty = self._run_script(
+            [*release_dry_args, "--ks-pass-file", str(empty_pass)]
+        )
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("--ks-pass-file", res_empty.stderr)
+
+        # Verify actual KEYSTORE_PASS / KEY_PASS values exported to Gradle:
+        # KEYSTORE_PASS comes from pass-file first line; KEY_PASS prefers IMOUTO_KEY_PASSWORD.
+        sdk_dir = self._make_synthetic_sdk(self.root / "sdk-ks-file")
+        jdk21 = self._make_fake_jdk(self.root / "jdk-21-ks-file", "21.0.5")
+        impl_gradle = self._make_mock_gradle(self.root / "mock-gradle-ks-impl")
+        store_out = self.root / "recorded-store.txt"
+        key_out = self.root / "recorded-key.txt"
+        recorder_gradle = self.root / "mock-gradle-ks-recorder"
+        recorder_gradle.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf "%s" "${IMOUTO_KEYSTORE_PASSWORD-}" > "$RECORD_STORE_OUT"\n'
+            'printf "%s" "${IMOUTO_KEY_PASSWORD-}" > "$RECORD_KEY_OUT"\n'
+            f'exec bash "{impl_gradle.as_posix()}" "$@"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        recorder_gradle.chmod(0o755)
+
+        base_env = self._clean_env()
+        base_env["ANDROID_HOME"] = str(sdk_dir)
+        base_env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+        base_env["JAVA_HOME"] = str(jdk21)
+        base_env["RECORD_STORE_OUT"] = str(store_out)
+        base_env["RECORD_KEY_OUT"] = str(key_out)
+        base_env["IMOUTO_KEYSTORE_PASSWORD"] = "env-store-should-not-override-file"
+
+        debug_args = [
+            "--version",
+            "0.2.0-ksdbg",
+            "--data-root",
+            str(mock_data),
+            "--system-save",
+            str(clean_sys),
+            "--media-pak",
+            str(media_pak),
+            "--so",
+            str(dummy_so),
+            "--gradle",
+            str(recorder_gradle),
+            "--skip-build",
+            "--keystore",
+            str(ks_file),
+            "--ks-user",
+            "release-key",
+            "--ks-pass-file",
+            str(pass_file),
+        ]
+
+        with self._preserve_android_shell_outputs():
+            res_a = self._run_script(debug_args, env=base_env)
+            self.assertEqual(
+                res_a.returncode,
+                0,
+                msg=f"stdout:\n{res_a.stdout}\nstderr:\n{res_a.stderr}",
+            )
+            self.assertEqual(store_out.read_text(encoding="utf-8"), "file-store-pass")
+            self.assertEqual(key_out.read_text(encoding="utf-8"), "file-store-pass")
+
+            env_with_key = dict(base_env)
+            env_with_key["IMOUTO_KEY_PASSWORD"] = "key-pass-env-wins"
+            res_b = self._run_script(debug_args, env=env_with_key)
+            self.assertEqual(
+                res_b.returncode,
+                0,
+                msg=f"stdout:\n{res_b.stdout}\nstderr:\n{res_b.stderr}",
+            )
+            self.assertEqual(store_out.read_text(encoding="utf-8"), "file-store-pass")
+            self.assertEqual(key_out.read_text(encoding="utf-8"), "key-pass-env-wins")
 
     def test_auto_selects_compile_sdk_36_when_only_36_installed_and_jdk_21_over_27(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()

@@ -340,7 +340,7 @@ pub const fn usage() -> &'static str {
        --idle-throttle               Force idle throttling on\n\
        --no-idle-throttle            Force idle throttling off\n\
        --no-audio                    Disable audio backend\n\
-       --fps-tier <high|med|low>     Presentation refresh tier\n\
+       --fps-tier <60|high|med|low>  Presentation tier (60/high lock 60 Hz; med/low 30/15 Hz)\n\
        --eye-care <off|warm|night>   Display tone filter preset\n\
        -h, --help                    Show this help message"
 }

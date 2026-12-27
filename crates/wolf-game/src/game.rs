@@ -2808,6 +2808,21 @@ impl Game {
         self.save_grid_active()
     }
 
+    /// True while a system submenu (save/load grid or a VM settings/gallery/album
+    /// instance) owns the screen and should block floating touch chrome.
+    ///
+    /// Unlike [`Self::in_submenu`], ordinary dialogue, choice prompts and map
+    /// `ActionKey` pages return `false` so the quick dock stays usable during play.
+    #[must_use]
+    pub fn blocking_system_menu_active(&self) -> bool {
+        self.save_grid_active()
+            || self
+                .vm
+                .instances()
+                .iter()
+                .any(|instance| matches!(instance.event, 14 | 95 | 132 | 301 | 303))
+    }
+
     /// True while a dialog, menu or other secondary screen owns the input.
     ///
     /// The front-end uses this to route Escape to WOLF's cancel key instead of
@@ -2815,14 +2830,7 @@ impl Game {
     /// screen. Free exploration has no choice, message or active action-key page.
     #[must_use]
     pub fn in_submenu(&self) -> bool {
-        if self.choices.is_some() || !self.messages.is_empty() || self.save_grid_active() {
-            return true;
-        }
-        if self
-            .vm
-            .instances()
-            .iter()
-            .any(|instance| matches!(instance.event, 14 | 95 | 132 | 301 | 303))
+        if self.choices.is_some() || !self.messages.is_empty() || self.blocking_system_menu_active()
         {
             return true;
         }
@@ -12442,6 +12450,58 @@ mod tests {
         assert_eq!(game.apply_wheel(), 0);
         assert_eq!(game.choice_cursor, 1);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocking_system_menu_active_excludes_dialogue_choices_and_messages() {
+        let grid_event = common_event(131, "save_grid", vec![cmd(180, &[1000], &[])]);
+        let settings_event = common_event(132, "settings", vec![cmd(180, &[1000], &[])]);
+        let gallery_event = common_event(301, "gallery", vec![cmd(180, &[1000], &[])]);
+        let album_event = common_event(303, "album", vec![cmd(180, &[1000], &[])]);
+        let dialogue_event = common_event(14, "dialogue", vec![cmd(180, &[1000], &[])]);
+        let other_event = common_event(95, "other", vec![cmd(180, &[1000], &[])]);
+        let (root, mut game) = synthetic_game(
+            "blocking-system-menu",
+            vec![
+                grid_event,
+                settings_event,
+                gallery_event,
+                album_event,
+                dialogue_event,
+                other_event,
+            ],
+        );
+        assert!(!game.blocking_system_menu_active());
+
+        // Ordinary choice prompt and message overlay stay non-blocking.
+        game.choices = Some(Choices {
+            options: vec!["はい".to_owned(), "いいえ".to_owned()],
+            sources: vec![0, 1],
+            frames: 0,
+        });
+        assert!(game.in_submenu());
+        assert!(!game.blocking_system_menu_active());
+        game.choices = None;
+        game.messages.push(Message {
+            text: "notice".to_owned(),
+            face: None,
+            frames: 0,
+        });
+        assert!(game.in_submenu());
+        assert!(!game.blocking_system_menu_active());
+        game.messages.clear();
+
+        for ce_id in [14u32, 95, 131, 132, 301, 303] {
+            let inst = game.vm.start_event(ce_id).expect("start system CE");
+            assert!(
+                game.blocking_system_menu_active(),
+                "CE{ce_id} must block floating touch chrome"
+            );
+            assert!(game.in_submenu(), "CE{ce_id} must remain in_submenu");
+            game.vm.stop_instance(inst);
+            assert!(!game.blocking_system_menu_active());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

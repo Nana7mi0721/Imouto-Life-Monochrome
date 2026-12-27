@@ -1,0 +1,308 @@
+//! iOS ProMotion refresh-rate bridge: pure-Rust tier clamping on every host, plus a
+//! zero-dependency libobjc `CADisplayLink.preferredFrameRateRange` boundary on iOS.
+//!
+//! Requires iOS 15.0+ (`CAFrameRateRange` / `preferredFrameRateRange` availability)
+//! and `<key>CADisableMinimumFrameDurationOnPhone</key><true/>` in host `Info.plist`.
+//! 90 Hz is intentionally never offered or applied on ProMotion panels (iOS native
+//! integer divisor tiers are 60 / 80 / 120 Hz).
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// ProMotion presentation tiers in Hz (never includes 90).
+pub const IOS_SUPPORTED_FPS: [u32; 3] = [60, 80, 120];
+
+const DEFAULT_IOS_TARGET_FPS: u32 = 60;
+
+static IOS_LAST_TARGET_FPS: AtomicU32 = AtomicU32::new(DEFAULT_IOS_TARGET_FPS);
+
+/// Clamps `target_fps` to `{60, 80, 120}`: exact tiers pass through, other values snap
+/// to the nearest tier (ties pick the smaller tier, e.g. `70 -> 60`, `100 -> 80`; `90 -> 80`).
+#[must_use]
+pub fn clamp_ios_target_fps(target_fps: u32) -> u32 {
+    let mut best = IOS_SUPPORTED_FPS[0];
+    let mut best_distance = target_fps.abs_diff(best);
+    for &candidate in &IOS_SUPPORTED_FPS[1..] {
+        let distance = target_fps.abs_diff(candidate);
+        if distance < best_distance {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Clamps `target_fps` to an iOS-supported tier, records it for [`last_ios_target_fps`],
+/// and applies `min == max == preferred == fps` on the `CADisplayLink` on iOS.
+///
+/// Returns the clamped fps that was applied.
+pub fn apply_ios_target_fps(target_fps: u32) -> u32 {
+    let fps = clamp_ios_target_fps(target_fps);
+    IOS_LAST_TARGET_FPS.store(fps, Ordering::Relaxed);
+    #[cfg(target_os = "ios")]
+    imp::apply_preferred_frame_rate(fps);
+    fps
+}
+
+/// Returns the last clamped fps applied by [`apply_ios_target_fps`] (initially `60`).
+#[must_use]
+pub fn last_ios_target_fps() -> u32 {
+    IOS_LAST_TARGET_FPS.load(Ordering::Relaxed)
+}
+
+/// Reads `UIScreen.mainScreen.maximumFramesPerSecond` on iOS (falling back to `60.0`
+/// when non-positive or non-finite); returns `60.0` on non-iOS hosts.
+#[must_use]
+pub fn query_ios_max_refresh_hz() -> f32 {
+    #[cfg(target_os = "ios")]
+    {
+        let hz = imp::query_max_refresh_hz();
+        if hz.is_finite() && hz > 0.0 {
+            hz
+        } else {
+            60.0
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        60.0
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod imp {
+    #![allow(unsafe_code)]
+
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CAFrameRateRange {
+        minimum: f32,
+        maximum: f32,
+        preferred: f32,
+    }
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {
+        static NSRunLoopCommonModes: Id;
+    }
+
+    static DISPLAY_LINK: OnceLock<usize> = OnceLock::new();
+
+    fn sel(name: &[u8]) -> Sel {
+        // SAFETY: all callers pass static NUL-terminated ASCII selector names.
+        unsafe { sel_registerName(name.as_ptr().cast()) }
+    }
+
+    // `objc_msgSend` is cast to concrete non-variadic `extern "C"` signatures per selector
+    // to avoid C-variadic ABI differences on arm64 (including HFA struct arguments).
+
+    fn send_id(recv: Id, op: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `recv` is a live ObjC object/class implementing `op` with `id` return.
+        unsafe { f(recv, op) }
+    }
+
+    fn send_isize(recv: Id, op: Sel) -> isize {
+        let f: unsafe extern "C" fn(Id, Sel) -> isize =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `recv` implements `maximumFramesPerSecond` returning `NSInteger` (`isize`).
+        unsafe { f(recv, op) }
+    }
+
+    fn send_id_target_sel(recv: Id, op: Sel, target: Id, action: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `displayLinkWithTarget:selector:` takes `(id, SEL)` and returns an object.
+        unsafe { f(recv, op, target, action) }
+    }
+
+    fn send_void_id_id(recv: Id, op: Sel, a: Id, b: Id) {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `addToRunLoop:forMode:` takes `(NSRunLoop *, NSRunLoopMode)` and returns void.
+        unsafe { f(recv, op, a, b) }
+    }
+
+    fn send_void_range(recv: Id, op: Sel, range: CAFrameRateRange) {
+        let f: unsafe extern "C" fn(Id, Sel, CAFrameRateRange) =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `setPreferredFrameRateRange:` takes one by-value `CAFrameRateRange` (3 x f32 HFA).
+        unsafe { f(recv, op, range) }
+    }
+
+    extern "C" fn tick(_: Id, _: Sel, _: Id) {}
+
+    // Constraint: UIKit and CADisplayLink calls must run on the main thread.
+    fn create_display_link() -> Id {
+        // SAFETY: `NSObject` is a process-lifetime Foundation class.
+        let superclass = unsafe { objc_getClass(b"NSObject\0".as_ptr().cast()) };
+        if superclass.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(class_name) =
+            CString::new(format!("WolfShellDisplayLinkTarget{}", std::process::id()))
+        else {
+            return std::ptr::null_mut();
+        };
+        let allocated = unsafe { objc_allocateClassPair(superclass, class_name.as_ptr(), 0) };
+        let cls = if allocated.is_null() {
+            unsafe { objc_getClass(class_name.as_ptr()) }
+        } else {
+            // SAFETY: `tick` is an `extern "C"` function with matching `v@:@` signature
+            // (`void`, `self`, `_cmd`, one object arg); types literal is NUL-terminated.
+            unsafe {
+                class_addMethod(
+                    allocated,
+                    sel(b"tick:\0"),
+                    tick as extern "C" fn(Id, Sel, Id) as *const c_void,
+                    b"v@:@\0".as_ptr().cast(),
+                );
+                objc_registerClassPair(allocated);
+            }
+            allocated
+        };
+        if cls.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let instance = send_id(send_id(cls, sel(b"alloc\0")), sel(b"init\0"));
+        if instance.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let display_link_cls = unsafe { objc_getClass(b"CADisplayLink\0".as_ptr().cast()) };
+        let run_loop_cls = unsafe { objc_getClass(b"NSRunLoop\0".as_ptr().cast()) };
+        if display_link_cls.is_null() || run_loop_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let link = send_id_target_sel(
+            display_link_cls,
+            sel(b"displayLinkWithTarget:selector:\0"),
+            instance,
+            sel(b"tick:\0"),
+        );
+        if link.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let main_loop = send_id(run_loop_cls, sel(b"mainRunLoop\0"));
+        // SAFETY: `NSRunLoopCommonModes` is a process-lifetime Foundation string constant;
+        // common modes keep the display link active during touch-tracking run-loop modes.
+        let common_mode = unsafe { NSRunLoopCommonModes };
+        if main_loop.is_null() || common_mode.is_null() {
+            return std::ptr::null_mut();
+        }
+        send_void_id_id(
+            link,
+            sel(b"addToRunLoop:forMode:\0"),
+            main_loop,
+            common_mode,
+        );
+
+        // The run loop retains the display link; never invalidated, lives with the process.
+        link
+    }
+
+    fn shared_display_link() -> Id {
+        let raw = *DISPLAY_LINK.get_or_init(|| create_display_link() as usize);
+        raw as Id
+    }
+
+    pub(super) fn apply_preferred_frame_rate(fps: u32) {
+        let link = shared_display_link();
+        if link.is_null() {
+            return;
+        }
+        let value = fps as f32;
+        let range = CAFrameRateRange {
+            minimum: value,
+            maximum: value,
+            preferred: value,
+        };
+        send_void_range(link, sel(b"setPreferredFrameRateRange:\0"), range);
+    }
+
+    pub(super) fn query_max_refresh_hz() -> f32 {
+        let screen_cls = unsafe { objc_getClass(b"UIScreen\0".as_ptr().cast()) };
+        if screen_cls.is_null() {
+            return 0.0;
+        }
+        let screen = send_id(screen_cls, sel(b"mainScreen\0"));
+        if screen.is_null() {
+            return 0.0;
+        }
+        send_isize(screen, sel(b"maximumFramesPerSecond\0")) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_ios_target_fps_maps_to_pro_motion_tiers_only() {
+        assert_eq!(clamp_ios_target_fps(60), 60);
+        assert_eq!(clamp_ios_target_fps(80), 80);
+        assert_eq!(clamp_ios_target_fps(120), 120);
+        assert_eq!(clamp_ios_target_fps(90), 80);
+        assert_ne!(clamp_ios_target_fps(90), 90);
+        assert_eq!(clamp_ios_target_fps(70), 60);
+        assert_eq!(clamp_ios_target_fps(100), 80);
+        assert_eq!(clamp_ios_target_fps(0), 60);
+        assert_eq!(clamp_ios_target_fps(200), 120);
+
+        for raw in (0..=1000).chain(std::iter::once(u32::MAX)) {
+            let clamped = clamp_ios_target_fps(raw);
+            assert!(
+                IOS_SUPPORTED_FPS.contains(&clamped),
+                "clamp_ios_target_fps({raw}) produced non-tier {clamped}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_ios_target_fps_records_clamped_value_atomically() {
+        assert_eq!(last_ios_target_fps(), 60);
+        for (input, expected) in [
+            (60, 60),
+            (80, 80),
+            (120, 120),
+            (90, 80),
+            (70, 60),
+            (100, 80),
+            (0, 60),
+            (200, 120),
+        ] {
+            let applied = apply_ios_target_fps(input);
+            assert_eq!(applied, expected);
+            assert_eq!(last_ios_target_fps(), applied);
+            assert_ne!(applied, 90);
+            assert!(IOS_SUPPORTED_FPS.contains(&last_ios_target_fps()));
+        }
+        apply_ios_target_fps(60);
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn query_ios_max_refresh_hz_non_ios_stub_returns_60() {
+        let hz = query_ios_max_refresh_hz();
+        assert!(hz.is_finite() && hz > 0.0);
+        assert_eq!(hz, 60.0);
+    }
+}

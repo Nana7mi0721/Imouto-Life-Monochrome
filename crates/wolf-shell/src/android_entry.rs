@@ -7,7 +7,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::android_staging::{
     is_save_rel_path, validate_staging_rel_path, AndroidUserPaths, StagingEntry,
@@ -367,6 +368,107 @@ pub fn host_bridge() -> &'static Mutex<AndroidHostBridge> {
     HOST_BRIDGE.get_or_init(|| Mutex::new(AndroidHostBridge::default()))
 }
 
+static ANDROID_REFRESH_RATES_HZ: OnceLock<Mutex<Vec<f32>>> = OnceLock::new();
+static ANDROID_TARGET_FPS_REQUEST: AtomicU32 = AtomicU32::new(0);
+
+/// Adjacent refresh rates within 0.1 Hz merge into one bucket so nominal 59.94 Hz
+/// and 60.0 Hz reports (0.06 Hz apart) collapse to their bucket average.
+const REFRESH_RATE_MERGE_TOLERANCE_HZ: f32 = 0.1;
+
+fn android_refresh_rates_cell() -> &'static Mutex<Vec<f32>> {
+    ANDROID_REFRESH_RATES_HZ.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn normalize_refresh_rates(mut values: Vec<f32>) -> Vec<f32> {
+    values.retain(|rate| rate.is_finite());
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mut out = Vec::with_capacity(values.len());
+    let mut group_sum = 0.0f32;
+    let mut group_count = 0usize;
+    let mut group_anchor = 0.0f32;
+    for rate in values {
+        if group_count > 0 && (rate - group_anchor).abs() <= REFRESH_RATE_MERGE_TOLERANCE_HZ {
+            group_sum += rate;
+            group_count += 1;
+            continue;
+        }
+        if group_count > 0 {
+            out.push(group_sum / group_count as f32);
+        }
+        group_sum = rate;
+        group_count = 1;
+        group_anchor = rate;
+    }
+    if group_count > 0 {
+        out.push(group_sum / group_count as f32);
+    }
+    out
+}
+
+/// Snapshot of supported refresh rates (Hz) reported by Android for the current
+/// physical display resolution. Empty before the first report or on non-Android hosts.
+#[must_use]
+pub fn supported_refresh_rates_hz() -> Vec<f32> {
+    android_refresh_rates_cell()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Normalizes and stores Android-supported refresh rates reported over JNI (or host tests).
+#[doc(hidden)]
+pub fn store_supported_refresh_rates_hz(rates: Vec<f32>) {
+    let normalized = normalize_refresh_rates(rates);
+    *android_refresh_rates_cell()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = normalized;
+}
+
+/// Records the latest requested Android target frame rate (used to replay after
+/// `Surface` recreation). Initial value is `0` (no request recorded).
+pub fn record_android_target_fps_request(fps: u32) {
+    ANDROID_TARGET_FPS_REQUEST.store(fps, Ordering::Relaxed);
+}
+
+/// Returns the last value passed to [`record_android_target_fps_request`] (`0` initially).
+#[must_use]
+pub fn last_android_target_fps_request() -> u32 {
+    ANDROID_TARGET_FPS_REQUEST.load(Ordering::Relaxed)
+}
+
+/// Applies `fps` on Android via `MainActivity.applyTargetFrameRate` and records the
+/// request so it can be replayed after a `Surface` rebuild.
+#[cfg(target_os = "android")]
+pub fn apply_android_target_fps(
+    app: &android_activity::AndroidApp,
+    fps: u32,
+) -> Result<(), String> {
+    record_android_target_fps_request(fps);
+    platform::call_apply_target_frame_rate(app, fps as f32)
+}
+
+/// Filters `(width, height, refresh_rate_hz)` display modes to `width` x `height`,
+/// drops non-finite or `<= 0` rates, sorts ascending, and merges adjacent rates within
+/// 0.1 Hz (averaging each bucket so 59.94/60.0 nominal variants collapse together).
+#[must_use]
+pub fn filter_display_modes_for_refresh_rates(
+    modes: &[(i32, i32, f32)],
+    width: i32,
+    height: i32,
+) -> Vec<f32> {
+    let matching: Vec<f32> = modes
+        .iter()
+        .filter_map(|&(w, h, rate)| {
+            if w == width && h == height && rate.is_finite() && rate > 0.0 {
+                Some(rate)
+            } else {
+                None
+            }
+        })
+        .collect();
+    normalize_refresh_rates(matching)
+}
+
 /// Builds [`LaunchOptions`] wired to Android private storage (`Context.getFilesDir()`).
 ///
 /// Leaves `idle_throttle = None` so [`crate::cli::resolve_idle_throttle`] applies the
@@ -440,7 +542,7 @@ pub mod platform {
 
     use android_activity::AndroidApp;
     use jni::errors::ErrorPolicy;
-    use jni::objects::{JObject, JString};
+    use jni::objects::{JFloatArray, JObject, JString};
     use jni::sys::{jboolean, jint, jobject};
     use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 
@@ -735,6 +837,53 @@ pub mod platform {
         .map_err(|err| format!("JNI launchExportSavePicker failed: {err}"))
     }
 
+    /// Invokes `MainActivity.applyTargetFrameRate(fps)` via JNI on the Android UI thread.
+    #[allow(unsafe_code)]
+    pub fn call_apply_target_frame_rate(app: &AndroidApp, fps: f32) -> Result<(), String> {
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(format!("invalid target frame rate: {fps}"));
+        }
+        let vm_ptr = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
+        let activity_ptr = app.activity_as_ptr() as jobject;
+        if vm_ptr.is_null() || activity_ptr.is_null() {
+            return Err("Android JavaVM or Activity pointer is null".to_owned());
+        }
+        // SAFETY: `AndroidApp::vm_as_ptr()` returns the live process-wide `JavaVM*`
+        // owned by Android's `GameActivity` for the lifetime of the native process.
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let outcome = (|| -> jni::errors::Result<()> {
+                // SAFETY: `AndroidApp::activity_as_ptr()` is a valid JNI global reference
+                // owned by `GameActivity` for the lifetime of `app`. `Env::as_cast_raw`
+                // borrows the raw reference without taking ownership or deleting it on drop.
+                let activity = unsafe { env.as_cast_raw::<JObject>(&activity_ptr)? };
+                env.call_method(
+                    &*activity,
+                    jni_str!("applyTargetFrameRate"),
+                    jni_sig!("(F)V"),
+                    &[JValue::Float(fps)],
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = outcome {
+                clear_pending_java_exception(env);
+                android_log_error(&format!("JNI applyTargetFrameRate failed: {err}"));
+                return Err(err);
+            }
+            Ok(())
+        })
+        .map_err(|err| format!("JNI applyTargetFrameRate failed: {err}"))
+    }
+
+    /// Replays the most recent non-zero target frame rate request after `Surface` rebuild.
+    pub fn apply_android_target_fps_stored(app: &AndroidApp) -> Result<(), String> {
+        let fps = super::last_android_target_fps_request();
+        if fps == 0 {
+            return Ok(());
+        }
+        super::apply_android_target_fps(app, fps)
+    }
+
     fn resolve_apk_staging_stamp(app: &AndroidApp) -> String {
         let Ok(c_path) = CString::new(STAGING_STAMP_ASSET_PATH) else {
             return DEFAULT_STAGING_STAMP.to_owned();
@@ -903,6 +1052,33 @@ pub mod platform {
             .with_env(|_env| -> jni::errors::Result<()> {
                 let mut bridge = host_bridge().lock().unwrap_or_else(PoisonError::into_inner);
                 bridge.push_trim_memory(level);
+                Ok(())
+            })
+            .resolve::<ClearExceptionAndLog>()
+    }
+
+    /// JNI hook matching `MainActivity.nativeNotifySupportedRefreshRates(rates)`.
+    #[no_mangle]
+    #[allow(unsafe_code, non_snake_case)]
+    pub extern "system" fn Java_com_inusuku_imoutolife_MainActivity_nativeNotifySupportedRefreshRates<
+        'local,
+    >(
+        mut unowned_env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        rates: JFloatArray<'local>,
+    ) {
+        unowned_env
+            .with_env(|env| -> jni::errors::Result<()> {
+                if rates.is_null() {
+                    super::store_supported_refresh_rates_hz(Vec::new());
+                    return Ok(());
+                }
+                let len = rates.len(env)?;
+                let mut buf = vec![0.0f32; len];
+                if len > 0 {
+                    rates.get_region(env, 0, &mut buf)?;
+                }
+                super::store_supported_refresh_rates_hz(buf);
                 Ok(())
             })
             .resolve::<ClearExceptionAndLog>()
@@ -1360,5 +1536,70 @@ mod tests {
         bridge.push_trim_memory(20); // TRIM_MEMORY_UI_HIDDEN (lower than 60)
         assert_eq!(bridge.take_trim_memory_level(), Some(60));
         assert_eq!(bridge.take_trim_memory_level(), None);
+    }
+
+    #[test]
+    fn filter_display_modes_filters_resolution_dedups_and_sorts() {
+        let modes = [
+            (1080, 2400, 120.0),
+            (1080, 2400, 60.0),
+            (1080, 2400, 90.0),
+            (1080, 2400, 59.94),
+            (1080, 2400, 120.0),
+            (1080, 2400, f32::NAN),
+            (1080, 2400, f32::INFINITY),
+            (1080, 2400, 0.0),
+            (1080, 2400, -60.0),
+            (1440, 3120, 144.0),
+            (2400, 1080, 240.0),
+        ];
+        let rates = filter_display_modes_for_refresh_rates(&modes, 1080, 2400);
+        assert_eq!(rates.len(), 3);
+        assert!(
+            (rates[0] - 59.97).abs() < 0.01,
+            "unexpected merged 60 Hz bucket: {rates:?}"
+        );
+        assert_eq!(rates[1], 90.0);
+        assert_eq!(rates[2], 120.0);
+
+        let only_60_120 = [(2400, 1080, 60.0), (2400, 1080, 120.0), (1080, 2400, 90.0)];
+        assert_eq!(
+            filter_display_modes_for_refresh_rates(&only_60_120, 2400, 1080),
+            vec![60.0, 120.0]
+        );
+        assert!(filter_display_modes_for_refresh_rates(&modes, 999, 999).is_empty());
+        assert!(filter_display_modes_for_refresh_rates(&[], 1080, 2400).is_empty());
+    }
+
+    #[test]
+    fn android_refresh_rate_and_target_fps_globals_roundtrip() {
+        store_supported_refresh_rates_hz(Vec::new());
+        assert_eq!(supported_refresh_rates_hz(), Vec::<f32>::new());
+
+        store_supported_refresh_rates_hz(vec![
+            120.0,
+            59.94,
+            60.0,
+            60.0,
+            90.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ]);
+        let snapshot = supported_refresh_rates_hz();
+        assert_eq!(snapshot.len(), 3);
+        assert!((snapshot[0] - 59.97).abs() < 0.01);
+        assert_eq!(snapshot[1], 90.0);
+        assert_eq!(snapshot[2], 120.0);
+
+        store_supported_refresh_rates_hz(Vec::new());
+        assert!(supported_refresh_rates_hz().is_empty());
+
+        let previous_fps = last_android_target_fps_request();
+        record_android_target_fps_request(120);
+        assert_eq!(last_android_target_fps_request(), 120);
+        record_android_target_fps_request(60);
+        assert_eq!(last_android_target_fps_request(), 60);
+        record_android_target_fps_request(previous_fps);
     }
 }

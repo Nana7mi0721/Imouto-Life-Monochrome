@@ -149,6 +149,9 @@ pub fn paged_sprite_from_quad(
 }
 
 /// Converts one `wolf_game::atlas::TextQuad` into a `wolf_render::LayeredText` at `z`.
+///
+/// Keeps the quad's logical `rect` and `z` unchanged so `Renderer` can apply its
+/// Pass 2.5 occlusion guard without touching `TextQuadKey` or Balloon contracts.
 #[must_use]
 pub fn layered_text_from_quad(text: &TextQuad, default_font_px: f32, z: i32) -> LayeredText {
     let size_px = if text.font_px > 0.0 {
@@ -1321,5 +1324,57 @@ mod tests {
         assert_eq!(renderer.validation_error_count(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scene_text_items_preserve_z_and_logical_bounds_for_pass2_5_split() {
+        // Balloon body/name text quads (e.g. 36014) arrive through text_quads at their
+        // picture-number z with unchanged logical rect, including lift-adjusted y.
+        let balloon_tq = TextQuad {
+            number: 36_014,
+            text: "妹妹".to_owned(),
+            rect: [412.0, 233.0, 140.0, 26.0],
+            alpha: 1.0,
+            font_px: 18.0,
+            colour: [255, 255, 255],
+            outline: true,
+            weight: 700,
+        };
+        let lt = layered_text_from_quad(&balloon_tq, 20.0, balloon_tq.number);
+        assert_eq!(lt.z, 36_014);
+        assert_eq!(lt.item.rect, balloon_tq.rect);
+
+        // Native frame slot contract 19500..=19503 stays untouched by text routing.
+        assert!(is_hidden_ui_slot(19_500));
+        assert!(is_hidden_ui_slot(19_503));
+        assert!(is_hidden_ui_slot(36_014));
+
+        // Choice text rows and native message runs share UI_Z and keep logical bbox.
+        let choice_tq = TextQuad {
+            number: -1,
+            text: "はい".to_owned(),
+            rect: [100.0, 200.0, 180.0, 24.0],
+            alpha: 1.0,
+            font_px: 22.0,
+            colour: [255, 255, 255],
+            outline: false,
+            weight: 700,
+        };
+        let choice_lt = layered_text_from_quad(&choice_tq, 20.0, UI_Z);
+        assert_eq!(choice_lt.z, UI_Z);
+        assert_eq!(choice_lt.item.rect, choice_tq.rect);
+
+        let run = MessageRun {
+            text: "字幕".to_owned(),
+            rect: [64.0, 410.0, 200.0, 23.0],
+            font_px: 22.0,
+            colour: None,
+            outline: false,
+        };
+        let msg_lt = layered_text_from_message_run(&run);
+        assert_eq!(msg_lt.z, UI_Z);
+        assert_eq!(msg_lt.item.rect[0], 64.0);
+        assert_eq!(msg_lt.item.rect[1], 410.0);
+        assert_eq!(msg_lt.item.rect[3], 23.0);
     }
 }

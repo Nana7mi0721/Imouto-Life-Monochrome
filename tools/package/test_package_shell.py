@@ -225,6 +225,21 @@ class PackageShellTests(unittest.TestCase):
         ):
             self.assertIn(flag, result.stdout)
 
+    def test_cargo_build_requires_win32_resource_embedding(self) -> None:
+        script_text = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            'WOLF_REQUIRE_WIN32_RES=1 IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"',
+            script_text,
+        )
+        self.assertNotIn(
+            '\n    IMOUTO_PE_VERSION="$VERSION" cargo "${CARGO_BUILD_ARGS[@]}"',
+            script_text,
+        )
+        self.assertIn(
+            "would run: WOLF_REQUIRE_WIN32_RES=1 IMOUTO_PE_VERSION=$VERSION cargo",
+            script_text,
+        )
+
     def test_dry_run_and_nsis_dry_run_succeed(self) -> None:
         bash = _require_bash()
         extra_args: list[str] = []

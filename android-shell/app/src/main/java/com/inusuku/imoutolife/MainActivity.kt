@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -13,6 +14,11 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.Display
+import android.view.Surface
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +35,7 @@ import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * Minimal GameActivity host for the pure-Rust `wolf_shell` native library.
@@ -41,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    (headphone unplug) pause/resume hooks.
  * 4. Bridge Storage Access Framework (`OpenDocument` / `CreateDocument`) save
  *    archive import/export pickers without requesting broad storage permissions.
+ * 5. Report supported display refresh rates and apply target frame rate requests.
  */
 class MainActivity : GameActivity() {
 
@@ -85,6 +93,18 @@ class MainActivity : GameActivity() {
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var noisyReceiverRegistered: Boolean = false
+    private var displayManager: DisplayManager? = null
+    private var displayListenerRegistered: Boolean = false
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            reportSupportedRefreshRates()
+        }
+    }
 
     // Single-threaded background executor keeps streaming ContentResolver SAF I/O
     // off the UI thread and serializes staged file reads/writes/deletes.
@@ -181,6 +201,7 @@ class MainActivity : GameActivity() {
                 }
             }
         )
+        reportSupportedRefreshRates()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -209,6 +230,8 @@ class MainActivity : GameActivity() {
         notifyActivityLifecycleChanged(paused = false)
         registerNoisyReceiver()
         requestGameAudioFocus()
+        registerDisplayListener()
+        reportSupportedRefreshRates()
     }
 
     override fun onPause() {
@@ -217,6 +240,7 @@ class MainActivity : GameActivity() {
         notifyAudioPaused(paused = true, ducked = false)
         unregisterNoisyReceiver()
         abandonGameAudioFocus()
+        unregisterDisplayListener()
         super.onPause()
     }
 
@@ -259,6 +283,7 @@ class MainActivity : GameActivity() {
                 cleanupTask.run()
             }
         }
+        unregisterDisplayListener()
         safIoExecutor.shutdown()
         super.onDestroy()
     }
@@ -362,6 +387,152 @@ class MainActivity : GameActivity() {
                 finishPendingExportWithError("picker_launch_failed: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Applies a target presentation frame rate in Hz on the UI thread via
+     * `Surface.setFrameRate` (API 30+) and `preferredDisplayModeId` (API 23+).
+     *
+     * JNI signature: `(F)V`.
+     */
+    fun applyTargetFrameRate(fps: Float) {
+        if (!fps.isFinite() || fps <= 0f) {
+            Log.w(TAG, "Ignoring invalid target frame rate: $fps")
+            return
+        }
+        runOnUiThread {
+            applySurfaceFrameRate(fps)
+            applyPreferredDisplayMode(fps)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Display refresh rates
+    // -------------------------------------------------------------------------
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplay(): Display? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            windowManager.defaultDisplay
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun querySupportedRefreshRates(): FloatArray {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return FloatArray(0)
+        return try {
+            val activeDisplay = currentDisplay() ?: return FloatArray(0)
+            val currentMode = activeDisplay.mode
+            activeDisplay.supportedModes
+                .filter { mode ->
+                    mode.physicalWidth == currentMode.physicalWidth &&
+                        mode.physicalHeight == currentMode.physicalHeight
+                }
+                .map { it.refreshRate }
+                .filter { it.isFinite() && it > 0f }
+                .distinct()
+                .sorted()
+                .toFloatArray()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to read display supportedModes", t)
+            FloatArray(0)
+        }
+    }
+
+    private fun reportSupportedRefreshRates() {
+        notifySupportedRefreshRates(querySupportedRefreshRates())
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        try {
+            val manager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+            manager.registerDisplayListener(displayListener, null)
+            displayManager = manager
+            displayListenerRegistered = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to register DisplayListener", t)
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        try {
+            displayManager?.unregisterDisplayListener(displayListener)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to unregister DisplayListener", t)
+        }
+        displayListenerRegistered = false
+        displayManager = null
+    }
+
+    private fun applySurfaceFrameRate(fps: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val surfaceView = findSurfaceView(window.decorView)
+            val surface = surfaceView?.holder?.surface
+            if (surface == null || !surface.isValid) {
+                Log.w(TAG, "Surface is not valid yet; skipping Surface.setFrameRate($fps)")
+                return
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    surface.setFrameRate(
+                        fps,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    )
+                } else {
+                    surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Surface.setFrameRate failed for fps=$fps", t)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to locate SurfaceView for fps=$fps", t)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyPreferredDisplayMode(fps: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val activeDisplay = currentDisplay() ?: return
+            val currentMode = activeDisplay.mode
+            val matched = activeDisplay.supportedModes
+                .filter { mode ->
+                    mode.physicalWidth == currentMode.physicalWidth &&
+                        mode.physicalHeight == currentMode.physicalHeight &&
+                        abs(mode.refreshRate - fps) <= 1.5f
+                }
+                .minByOrNull { abs(it.refreshRate - fps) }
+            if (matched == null) {
+                Log.w(
+                    TAG,
+                    "No display mode within 1.5 Hz of fps=$fps at ${currentMode.physicalWidth}x${currentMode.physicalHeight}"
+                )
+                return
+            }
+            val attrs = window.attributes
+            attrs.preferredDisplayModeId = matched.modeId
+            window.attributes = attrs
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to apply preferredDisplayModeId for fps=$fps", t)
+        }
+    }
+
+    private fun findSurfaceView(root: View?): SurfaceView? {
+        if (root == null) return null
+        if (root is SurfaceView) return root
+        if (root is ViewGroup) {
+            for (index in 0 until root.childCount) {
+                val found = findSurfaceView(root.getChildAt(index))
+                if (found != null) return found
+            }
+        }
+        return null
     }
 
     // -------------------------------------------------------------------------
@@ -846,6 +1017,16 @@ class MainActivity : GameActivity() {
         }
     }
 
+    private fun notifySupportedRefreshRates(rates: FloatArray) {
+        try {
+            nativeNotifySupportedRefreshRates(rates)
+        } catch (_: UnsatisfiedLinkError) {
+            // Native hook not linked yet during early skeleton bring-up.
+        } catch (t: Throwable) {
+            Log.e(TAG, "JNI callback nativeNotifySupportedRefreshRates failed", t)
+        }
+    }
+
     private external fun nativeOnSafeAreaChanged(left: Int, top: Int, right: Int, bottom: Int)
     private external fun nativeOnAudioFocusChanged(paused: Boolean, ducked: Boolean)
     private external fun nativeOnActivityLifecycleChanged(paused: Boolean)
@@ -858,4 +1039,5 @@ class MainActivity : GameActivity() {
     private external fun nativeOnSafExportResult(success: Boolean, error: String?)
     private external fun nativeOnBackPressed()
     private external fun nativeOnTrimMemory(level: Int)
+    private external fun nativeNotifySupportedRefreshRates(rates: FloatArray)
 }

@@ -675,6 +675,199 @@ class ReleaseAuditTests(unittest.TestCase):
             msg=errors,
         )
 
+    def _write_sums(self, directory: Path, names: list[str]) -> None:
+        lines = [f"{sha256(directory / name)}  {name}" for name in names]
+        (directory / "SHA256SUMS.txt").write_text(
+            "".join(f"{line}\n" for line in lines), encoding="utf-8"
+        )
+
+    def _make_windows_archive_dir(self, name: str = "win-archive") -> Path:
+        out = self.root / name
+        out.mkdir()
+        with zipfile.ZipFile(out / "ImoutoLife-0.2.0-shell-windows-amd64.zip", "w") as zf:
+            zf.writestr("Imouto Life.exe", b"MZpayload")
+            zf.writestr("Data/Save/System.sav", b"CLEAN-SYS")
+        (out / "ImoutoLife-0.2.0-shell-windows-amd64-setup.exe").write_bytes(b"MZsetup")
+        self._write_sums(
+            out,
+            [
+                "ImoutoLife-0.2.0-shell-windows-amd64.zip",
+                "ImoutoLife-0.2.0-shell-windows-amd64-setup.exe",
+            ],
+        )
+        return out
+
+    def test_windows_archive_requires_payload_and_complete_sums(self) -> None:
+        empty_dir = self.root / "win-empty"
+        empty_dir.mkdir()
+        errors, _stats = self.audit(empty_dir, "windows-archive")
+        self.assertTrue(any("top-level .zip or .exe" in e for e in errors), msg=errors)
+        self.assertTrue(any("missing: SHA256SUMS.txt" in e for e in errors), msg=errors)
+
+        (empty_dir / "SHA256SUMS.txt").write_text("", encoding="utf-8")
+        errors, _stats = self.audit(empty_dir, "windows-archive")
+        self.assertTrue(any("top-level .zip or .exe" in e for e in errors), msg=errors)
+
+        non_installer_dir = self.root / "win-non-installer"
+        non_installer_dir.mkdir()
+        (non_installer_dir / "README.txt").write_text("docs only\n", encoding="utf-8")
+        self._write_sums(non_installer_dir, ["README.txt"])
+        errors, _stats = self.audit(non_installer_dir, "windows-archive")
+        self.assertTrue(any("top-level .zip or .exe" in e for e in errors), msg=errors)
+        self.assertFalse(any("does not cover" in e for e in errors), msg=errors)
+
+        nested_only_dir = self.root / "win-nested-zip"
+        (nested_only_dir / "sub").mkdir(parents=True)
+        (nested_only_dir / "sub" / "inner.zip").write_bytes(b"PK")
+        self._write_sums(nested_only_dir, ["sub/inner.zip"])
+        errors, _stats = self.audit(nested_only_dir, "windows-archive")
+        self.assertTrue(any("top-level .zip or .exe" in e for e in errors), msg=errors)
+
+        no_sums_dir = self.root / "win-no-sums"
+        no_sums_dir.mkdir()
+        (no_sums_dir / "game.zip").write_bytes(b"PK")
+        errors, _stats = self.audit(no_sums_dir, "windows-archive")
+        self.assertTrue(any("missing: SHA256SUMS.txt" in e for e in errors), msg=errors)
+
+    def test_windows_archive_valid_payload_passes_and_incomplete_sums_fail(self) -> None:
+        release = self._make_windows_archive_dir()
+        errors, stats = self.audit(release, "windows-archive")
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["hashed"], 2)
+        self.assertEqual(
+            release_audit.main(
+                ["--dist", str(release), "--platform", "windows-archive"]
+            ),
+            0,
+        )
+
+        # Top-level extra regular file omitted from SHA256SUMS.txt must fail coverage.
+        (release / "EXTRA_NOTES.txt").write_text("uncovered\n", encoding="utf-8")
+        errors, _stats = self.audit(release, "windows-archive")
+        self.assertTrue(
+            any("does not cover top-level file: EXTRA_NOTES.txt" in e for e in errors),
+            msg=errors,
+        )
+
+        # Covering the extra file fixes coverage.
+        self._write_sums(
+            release,
+            [
+                "ImoutoLife-0.2.0-shell-windows-amd64.zip",
+                "ImoutoLife-0.2.0-shell-windows-amd64-setup.exe",
+                "EXTRA_NOTES.txt",
+            ],
+        )
+        errors, _stats = self.audit(release, "windows-archive")
+        self.assertEqual(errors, [])
+
+        # Hash mismatch is still reported independently of coverage.
+        sums = release / "SHA256SUMS.txt"
+        lines = sums.read_text(encoding="utf-8").splitlines()
+        lines[0] = "0" * 64 + "  ImoutoLife-0.2.0-shell-windows-amd64.zip"
+        sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        errors, _stats = self.audit(release, "windows-archive")
+        self.assertTrue(any("checksum mismatch" in e for e in errors), msg=errors)
+        self.assertFalse(any("does not cover" in e for e in errors), msg=errors)
+
+        # Hash mismatch on one entry does not hide missing coverage on another file.
+        (release / "SECOND_EXE.exe").write_bytes(b"MZother")
+        errors, _stats = self.audit(release, "windows-archive")
+        self.assertTrue(any("checksum mismatch" in e for e in errors), msg=errors)
+        self.assertTrue(
+            any("does not cover top-level file: SECOND_EXE.exe" in e for e in errors),
+            msg=errors,
+        )
+
+    def test_savedata_sav_rejected_in_directory_scans_across_platforms(self) -> None:
+        win_dir = self._make_windows_archive_dir("win-save-scan")
+        save_sub = win_dir / "Data" / "Save"
+        save_sub.mkdir(parents=True)
+        (save_sub / "System.sav").write_bytes(b"clean-system")
+        (save_sub / "SaveData01.sav").write_bytes(b"player-slot")
+
+        ios_dir = self.root / "ios-save-scan"
+        ios_dir.mkdir()
+        ipa = ios_dir / "ImoutoLife-0.1.5-ios-arm64-unsigned.ipa"
+        with zipfile.ZipFile(ipa, "w") as archive:
+            archive.writestr("Payload/ImoutoLife.app/Info.plist", b"<plist/>")
+            archive.writestr("Payload/ImoutoLife.app/Data/BasicData/Game.dat", b"dat")
+            archive.writestr("Payload/ImoutoLife.app/Data/Save/System.sav", b"sys")
+        self._write_sums(ios_dir, [ipa.name])
+        (ios_dir / "SaveData").mkdir()
+        (ios_dir / "SaveData" / "notes.txt").write_text("dir name only\n", encoding="utf-8")
+
+        # Clean directories must pass first (System.sav and SaveData/ directory allowed).
+        (save_sub / "SaveData01.sav").unlink()
+        errors, _stats = self.audit(win_dir, "windows-archive")
+        self.assertEqual(errors, [], msg=f"clean windows-archive failed: {errors}")
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertEqual(errors, [], msg=f"clean ios dir failed: {errors}")
+
+        # Mixed-case SaveData*.sav variants are caught in both directory platforms.
+        for bad_name in ("SaveData01.sav", "savedata02.SAV", "SAVEDATA10.sav"):
+            with self.subTest(case=f"win-dir-{bad_name}"):
+                (save_sub / bad_name).write_bytes(b"dirty")
+                errors, _stats = self.audit(win_dir, "windows-archive")
+                self.assertTrue(
+                    any("forbidden save artifact" in e and bad_name in e for e in errors),
+                    msg=f"{bad_name} not caught in windows-archive dir: {errors}",
+                )
+                (save_sub / bad_name).unlink()
+
+        (ios_dir / "SaveData" / "SaVeDaTa99.SaV").write_bytes(b"dirty")
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertTrue(
+            any("forbidden save artifact" in e and "SaVeDaTa99.SaV" in e for e in errors),
+            msg=errors,
+        )
+        self.assertFalse(any("notes.txt" in e for e in errors), msg=errors)
+
+    def test_savedata_sav_rejected_inside_zip_ipa_and_apk_archives(self) -> None:
+        # ZIP under windows-archive: loose SaveData01.sav inside archive caught, System.sav allowed.
+        win_dir = self.root / "win-archive-entry-scan"
+        win_dir.mkdir()
+        zip_path = win_dir / "bundle.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("Pkg/Data/Save/System.sav", b"clean")
+            archive.writestr("Pkg/Data/Save/SaveData03.sav", b"dirty")
+            archive.writestr("Pkg/SaveData/readme.txt", b"not a sav")
+        self._write_sums(win_dir, [zip_path.name])
+        errors, _stats = self.audit(win_dir, "windows-archive")
+        self.assertTrue(
+            any("forbidden save artifact" in e and "SaveData03.sav" in e for e in errors),
+            msg=errors,
+        )
+        self.assertFalse(
+            any("System.sav" in e and "forbidden" in e for e in errors), msg=errors
+        )
+
+        # IPA under ios: cross-platform rule fires even outside assets/Data paths.
+        ios_dir = self.root / "ios-archive-entry-scan"
+        ios_dir.mkdir()
+        ipa = ios_dir / "ImoutoLife-0.1.5-ios-arm64-unsigned.ipa"
+        with zipfile.ZipFile(ipa, "w") as archive:
+            archive.writestr("Payload/App.app/Info.plist", b"<plist/>")
+            archive.writestr("Payload/App.app/Data/BasicData/Game.dat", b"dat")
+            archive.writestr("Payload/App.app/Data/Save/System.sav", b"clean")
+            archive.writestr("Payload/App.app/Data/Save/savedata07.sav", b"dirty")
+        self._write_sums(ios_dir, [ipa.name])
+        errors, _stats = self.audit(ios_dir, "ios")
+        self.assertEqual(len(errors), 1, msg=errors)
+        self.assertIn("savedata07.sav", errors[0])
+        self.assertIn("forbidden save artifact", errors[0])
+
+        # APK under generic platform (no android-shell staging check active).
+        apk = self.root / "generic-app.apk"
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("assets/Save/SaveData09.sav", b"dirty")
+            archive.writestr("assets/Save/System.sav", b"clean")
+        errors: list[str] = []
+        stats = {"files": 0, "bytes": 0, "archives": 0, "hashed": 0}
+        release_audit._audit_path(apk, "generic", errors, stats)
+        self.assertEqual(len(errors), 1, msg=errors)
+        self.assertIn("SaveData09.sav", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
