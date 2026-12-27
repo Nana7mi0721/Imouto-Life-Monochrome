@@ -150,11 +150,12 @@ IOS_SHELL_ENGINE_ONLY_NAME_RE = re.compile(
     r"ImoutoLife-.*-shell-ios-arm64-unsigned(?!-full).*\.ipa$", re.IGNORECASE
 )
 IOS_SHELL_FULL_NAME_RE = re.compile(
-    r"ImoutoLife-.*-shell-ios-arm64-unsigned-full[^/]*\.ipa$", re.IGNORECASE
+    r"ImoutoLife-.*-shell-ios-arm64-(?:unsigned-)?full[^/]*\.ipa$", re.IGNORECASE
 )
 IOS_FULL_IPA_GLOBS = (
     "ImoutoLife-*-ios-arm64-unsigned*.ipa",
     "ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa",
+    "ImoutoLife-*-shell-ios-arm64-full*.ipa",
 )
 IOS_SHELL_IPA_GLOB = "ImoutoLife-*-shell-ios-arm64-unsigned*.ipa"
 IOS_SHELL_LANDSCAPE_ORIENTATIONS = frozenset(

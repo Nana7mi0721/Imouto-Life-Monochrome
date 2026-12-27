@@ -1,6 +1,6 @@
-# 玩家操作说明（Windows / Android / iOS）
+# 玩家操作说明（Windows / macOS / Linux-Steam Deck / Android / iOS）
 
-> 本文档为《妹！生活 ～单色～》（Imouto! Life ~Monochrome~）现代重构版的统一玩家操作指南，适用于 `v0.1.5` 起的 Godot 前端正式发行包。Windows 发行包内另附 `按键功能指引.txt` 与 `README.txt` 作键鼠速查；三端完整安装说明、快捷键、触控手势、手柄映射、跨端传档与故障排查均以本文档为准。
+> 本文档为《妹！生活 ～单色～》（Imouto! Life ~Monochrome~）纯 Rust `wolf-shell` 跨平台运行时的统一玩家操作指南。GitHub Releases 最新已发布正式版标签为 `v0.1.5`；当前 `master` 主干已切换为纯 Rust `wolf-shell`（`wgpu`），覆盖 Windows、macOS、Linux（Steam Deck）、Android 与 iOS。各端完整安装说明、快捷键、长按快进、智能返回、手柄虚拟准星、跨端传档与故障排查均以本文档为准。
 
 ---
 
@@ -22,10 +22,12 @@
 
 | 平台 | 发行文件 | 安装与升级说明 |
 | :--- | :--- | :--- |
-| **Windows x64（便携 ZIP）** | `ImoutoLife-0.1.5-windows-amd64.zip` | 完整解压到一个可写的文件夹后，进入 `妹！生活 ～单色～ Godot` 子文件夹运行 `Imouto Life.exe`。不要只拖出 exe 单独运行。若以后要手动删掉旧解压目录换新版，请先把里面的 `Data\Save\` 复制出来。 |
-| **Windows x64（NSIS 安装版）** | `ImoutoLife-0.1.5-windows-amd64-setup.exe` | 向导默认安装到当前用户目录（`%LOCALAPPDATA%\Programs\` 下，无需管理员权限），也可自选安装目录。覆盖安装和卸载都会保留 `Data\Save\` 存档目录（详见第 5.1 节）。 |
-| **Android (arm64-v8a)** | `ImoutoLife-0.1.5-android-arm64.apk` | 64 位 ARM 设备专用（API 24 / Android 7.0 及以上）。`0.1.3`、`0.1.4` 与 `0.1.5` 使用同一正式签名证书（`versionCode` 105），可直接覆盖安装保留存档。`0.1.2` 及更早版本证书不同，请先用游戏内「导出」备份存档后卸载旧版再安装（卸载会清除应用私有目录里的存档）。 |
-| **iOS (arm64)** | `ImoutoLife-0.1.5-ios-arm64-unsigned.ipa` | iOS 15.0+ 的**已注入完整游戏数据**无签名完整包（不是 engine-only 中间包）。请用 AltStore / SideStore / Sideloadly 等工具自签后安装；更换自签证书身份覆盖时若提示冲突，请先备份存档。iPhone 与 iPad 均为左右横屏。 |
+| **Windows x64（便携 ZIP）** | `ImoutoLife-<ver>-shell-windows-amd64.zip` | 完整解压到一个可写文件夹后运行主程序（含 `PerMonitorV2` DPI 感知与静默启动外壳）。不要只拖出 exe 单独运行。若以后要手动删掉旧解压目录换新版，请先把里面的 `Data\Save\` 复制出来。 |
+| **Windows x64（NSIS 安装版）** | `ImoutoLife-<ver>-shell-windows-amd64-setup.exe` | 向导默认安装到当前用户目录（`%LOCALAPPDATA%\Programs\` 下，无需管理员权限），也可自选安装目录。覆盖安装和卸载都会保留 `Data\Save\` 存档目录（详见第 5.1 节）。 |
+| **macOS（源码/原生运行）** | 从源码构建 `wolf-shell` | 基于 `wgpu`（Metal 后端）与原生 `rfd` 文件对话框；支持 `gilrs` 手柄与 `~/Library/Application Support/ImoutoLifeMonochrome/` 配置目录。 |
+| **Linux / Steam Deck (x86_64)** | 从源码构建 `wolf-shell` | 基于 `wgpu` 原生窗口，`rfd` 仅启用 `xdg-portal`（不依赖 GTK3，避免 SteamOS/AppImage 冲突），内置 `gilrs` 手柄与虚拟右摇杆准星，配置位于 `~/.config/ImoutoLifeMonochrome/`（或 `$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`）。在 Steam Deck 游戏模式下可直接映射十字键/ABXY/扳机与右摇杆游玩。 |
+| **Android (arm64-v8a)** | `ImoutoLife-<ver>-shell-android-arm64.apk` | 64 位 ARM 设备专用（API 24 / Android 7.0 及以上），仅提供正式签名 Release 包（`shortEdges` 刘海屏适配）。`0.1.3`、`0.1.4` 与 `0.1.5` 使用同一正式签名证书，可直接覆盖安装保留存档。`0.1.2` 及更早版本证书不同，请先用游戏内「导出」备份存档后卸载旧版再安装（卸载会清除应用私有目录里的存档）。 |
+| **iOS (arm64)** | `ImoutoLife-<ver>-shell-ios-arm64-unsigned.ipa` | iOS 15.0+ 的**已注入完整游戏数据**无签名完整包（纯 Rust Metal 壳，不是 engine-only 中间包）。请用 AltStore / SideStore / Sideloadly 等工具自签后安装；已开启「文件」App 与 Finder 文件共享备份。iPhone 与 iPad 均为左右横屏。 |
 
 补充说明：
 
@@ -68,6 +70,7 @@
 | `Esc` / `X` / `Backspace` / 鼠标右键 | 取消、返回上一级 |
 | `Shift` / `C` | 副键（原版特定交互功能） |
 | 鼠标左键 | 点击画面按钮、选择菜单/存档槽、场景互动 |
+| 鼠标左键**长按不动**（约 0.38 秒） | **三端统一长按快进**：在对话或转场期间按住不动即连续快进；松开左键、移动超过 24 逻辑像素、出现选项/叠加界面，或对话/转场结束超过约 0.75 秒后自动停止。 |
 | 鼠标滚轮上下 | 菜单、选项列表或存档页滚动/翻页 |
 
 ### 2.4 「显示与辅助设置」面板（`F2`）说明
@@ -96,9 +99,9 @@
 
 ---
 
-## 3. 手柄键位说明（试验性 / Experimental）
+## 3. 手柄键位说明（Windows / macOS / Linux-Steam Deck）
 
-> ⚠️ **试验性功能声明**：本版本的手柄适配定位为 **试验性功能（Experimental）**，主要围绕十字键导航、右摇杆虚拟光标与基础扳机操作实现，尚未完成全品牌手柄型号与全部菜单/小游戏场景的真机验证。**手柄移动目前以十字键（D-Pad）为主，左摇杆方向推进尚未完整接入前端映射**。日常游玩推荐以键鼠（Windows）或触控（移动端）为主；欢迎反馈手柄型号与具体异常场景。
+> 桌面端（Windows / macOS / Linux / Steam Deck）通过纯 Rust **`gilrs`** 驱动手柄轮询，零 `unsafe` 代码，并内置 `1024×576` 逻辑坐标右摇杆虚拟准星（闲置 2.5 秒自动淡出，移动真实鼠标超过 6 像素立即交还鼠标）。移动端（Android / iOS）当前不编译 `gilrs` 依赖。由于手柄型号与按键映射差异较大，建议以键鼠或触控作兜底并欢迎反馈具体型号与异常场景。
 
 ### 3.1 手柄按键映射表（默认布局：A 确认、B 取消）
 
@@ -139,8 +142,9 @@
 | 手势 / 操作 | 对应功能 |
 | :--- | :--- |
 | **单指轻点**（位移小于 24 像素后抬起） | 模拟鼠标左键点击：推进对话、点击按钮、选择菜单或存档槽（带触点涟漪提示；点击已有存档的槽位会先弹出确认框，不会直接覆盖）。 |
-| **双指轻点**（两根手指先后/同时轻点一下再全部抬起，位移很小） | 模拟鼠标**右键**：取消 / 返回上一级。 |
-| **单指长按不动**（约 0.38 秒后） | 开始**按住连续快进**对话文本；松开手指、手指移动超过阈值离开原位立即停下。多指同时触碰屏幕不会误触发长按快进。 |
+| **单指双击返回**（上下文感知，300 ms / 48 像素内） | 在移动端触控模式下，**仅当**无对话、无转场、无选项窗、不在标题根菜单、无叠加界面且未处于长按快进状态时，快速双击屏幕等效**取消 / 返回上一级**（避免误打断对话推进或标题菜单）。 |
+| **双指轻点**（两根手指先后/同时轻点一下再全部抬起，位移小于 36 像素） | 模拟鼠标**右键**：取消 / 返回上一级。 |
+| **单指长按不动**（约 0.38 秒后） | 开始**按住连续快进**对话与转场；松开手指、手指移动超过阈值离开原位、进入选项/叠加界面，或对话/转场结束约 0.75 秒后立即停下。多指同时触碰屏幕不会误触发长按快进。 |
 | **列表 / 选项 / 存档页单指上下滑动** | 模拟滚轮滚动列表或预览选项（滑动时不触发快进）。 |
 | **左边缘上半段向右滑**（起点在屏幕左缘约 60 像素内、y 坐标位于上方 0–210 像素区域内，向右滑过 56 像素） | 展开原版**状态信息侧边栏**。 |
 | **左边缘下半段向右滑**（起点在屏幕左缘约 60 像素内、y 坐标在 210 像素及以下区域） | 展开原版**物品列表侧边栏**。 |
@@ -174,11 +178,15 @@
 
 | 平台 | 存档实际位置 | 升级 / 卸载 / 覆盖说明 |
 | :--- | :--- | :--- |
-| **Windows（便携 ZIP / NSIS 安装版）** | 游戏目录下的 **`Data\Save\`**（便携版在解压后的 `妹！生活 ～单色～ Godot\Data\Save\`；安装版在所选安装目录的 `Data\Save\`） | **NSIS 升级与卸载均保留存档**：升级安装前会把旧 `System.sav` 改名备份，覆盖文件后再恢复回去，编号 `SaveData*.sav` 不动；卸载时会先把整个 `Save` 文件夹移出再删除其余数据文件，最后把 `Save` 放回原处（若 `Save` 被占用无法安全移动，则整个 `Data` 原样保留不删）。**但直接删除整个游戏文件夹会删掉存档**，清理前请手动备份 `Data\Save\`。 |
+| **Windows（便携 ZIP / NSIS 安装版）** | 游戏目录下的 **`Data\Save\`**（便携版在解压后的 `ImoutoLife-<ver>-shell-windows-amd64\Data\Save\`；安装版在所选安装目录的 `Data\Save\`） | **NSIS 升级与卸载均保留存档**：升级安装前会把旧 `System.sav` 改名备份，覆盖文件后再恢复回去，编号 `SaveData*.sav` 不动；卸载时会先把整个 `Save` 文件夹移出再删除其余数据文件，最后把 `Save` 放回原处（若 `Save` 被占用无法安全移动，则整个 `Data` 原样保留不删）。**但直接删除整个游戏文件夹会删掉存档**，清理前请手动备份 `Data\Save\`。 |
 | **Android** | 应用私有存储内的 **`Save/`**（`user://Save`，与释放数据的 `user://data` 分开存放） | 覆盖安装升级不会清除已有存档，首次启动释放资源也不会覆盖已有 `Save/`。**但卸载 App 或清除应用数据会删除全部存档**，且普通文件管理器无法直接浏览私有目录——换机或重装前务必用第 5.3 节的「导出」功能备份。 |
-| **iOS** | App 的 `Documents/Save/` 目录（对应前端 `user://Save`） | 已在工程里开启「文件」App 与 iTunes/Finder 文件共享。可直接打开系统**「文件」App → 我的 iPhone/iPad → 本游戏目录 → `Save`**，把 `.sav` 文件复制到其他文件夹或 iCloud 备份。 |
+| **iOS** | App 的 `Documents/Save/` 目录（对应前端 `user://Save`） | 已开启 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`。可直接打开系统**「文件」App → 我的 iPhone/iPad → 本游戏目录 → `Save`**（或连接 Mac Finder / Windows iTunes），备份、导出或放回 `.sav` 文件。 |
 
-- **前端偏好与日志目录（`user://`）**：与存档目录不完全相同。Windows 上位于 `%APPDATA%\Godot\app_userdata\妹！生活 ～单色～\`，里面存放的是前端偏好 `frontend.cfg`、崩溃黑匣子日志（见第 7 节）等。**删除 `frontend.cfg` 不会丢游戏存档**，只会把护眼色调、缩放、自动存档槽等前端开关恢复默认。
+- **前端偏好与日志目录**：与游戏存档目录分离，存放 `frontend.cfg` 与崩溃黑匣子日志（删除 `frontend.cfg` 不会丢失游戏存档）：
+  - **Windows**：`%APPDATA%\ImoutoLifeMonochrome\`（首次启动会自动探测并迁移旧版 Godot 目录中的 `frontend.cfg`）
+  - **macOS**：`~/Library/Application Support/ImoutoLifeMonochrome/`
+  - **Linux / Steam Deck**：`$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`（未设置时为 `~/.config/ImoutoLifeMonochrome/`）
+  - **iOS**：App `Documents/` 根目录（可在「文件」App 直接查看）
 
 ### 5.2 游戏内防误覆盖与自动备份保护
 
@@ -231,7 +239,7 @@
 
 **重要边界（请先看）**：
 
-- **Godot 图形发行前端目前不提供游戏内 Mod 管理器，也不会自动挂载 `mods/` 目录**。三端发行包的图形主程序（`Imouto Life.exe` / APK / IPA）固定以纯净底座数据启动。
+- **纯 Rust 图形发行前端目前不提供游戏内 Mod 管理器，也不会自动挂载 `mods/` 目录**。三端发行包的图形主程序固定以纯净底座数据启动。
 - **不要直接往发行包的 `Data/` 目录里覆盖 `CommonEvent.dat` 等原版二进制文件**来装 Mod——这既没有依赖顺序保护，又会在下次安装/重打或校验时造成文件不一致。目录式 Mod 请通过 `wolf-cli` 的 `--mod` 叠加方式加载。
 
 ### 6.1 通过 `wolf-cli` 加载目录式 Mod（PC 试验性）
@@ -302,9 +310,9 @@ requires=base, base-ui
 - 两个 `.log` 文件就在 `user://` 目录下，各平台取出方式如下：
   - **Windows**：按 `Win+R`，粘贴以下路径回车即可打开目录，把里面的 `last_crash_flight.log`（若有）和 `flight_recorder.log` 直接发给开发者：
     ```
-    %APPDATA%\Godot\app_userdata\妹！生活 ～单色～
+    %APPDATA%\ImoutoLifeMonochrome
     ```
-    （若目录下存在 `logs` 子目录，也可一并附上日志文件。）
+  - **macOS / Linux (Steam Deck)**：分别位于 `~/Library/Application Support/ImoutoLifeMonochrome/` 与 `~/.config/ImoutoLifeMonochrome/`（或 `$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`）。
   - **iOS**：直接打开系统**「文件」App → 我的 iPhone/iPad → 本游戏目录**，根目录下就能看到 `flight_recorder.log` / `last_crash_flight.log`（`user://` 在 iOS 即 `Documents` 且已开启文件共享），长按即可分享导出。
   - **Android**：黑匣子位于应用私有数据目录内，普通设备不便直接取出；如遇闪退请尽量写清机型、系统版本与复现操作步骤（具备 root 或 ADB 调试条件的用户可在应用数据目录内提取同名文件）。
 

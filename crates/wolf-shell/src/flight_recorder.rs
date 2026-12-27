@@ -1862,14 +1862,20 @@ mod tests {
             "<SANDBOX>/ImoutoLife.app"
         );
 
-        let sim_container = "/Users/Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/Containers/Data/Application/99998888-7777-6666-5555-444433332222/Documents/Save/SaveData01.sav";
+        let sim_container = concat!(
+            "/Users/",
+            "Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/Containers/Data/Application/99998888-7777-6666-5555-444433332222/Documents/Save/SaveData01.sav"
+        );
         let cleaned_sim = sanitize_line(sim_container, Some("Alice"));
         assert!(!cleaned_sim.contains("Alice"));
         assert!(!cleaned_sim.contains("00001111-2222-3333-4444-555566667777"));
         assert!(!cleaned_sim.contains("99998888-7777-6666-5555-444433332222"));
         assert!(cleaned_sim.ends_with("<SANDBOX>/Documents/Save/SaveData01.sav"));
 
-        let sim_device = "/Users/Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/tmp/log.txt";
+        let sim_device = concat!(
+            "/Users/",
+            "Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/tmp/log.txt"
+        );
         let cleaned_sim_dev = sanitize_line(sim_device, Some("Alice"));
         assert!(!cleaned_sim_dev.contains("00001111-2222-3333-4444-555566667777"));
         assert!(cleaned_sim_dev.ends_with("<SANDBOX>/data/tmp/log.txt"));

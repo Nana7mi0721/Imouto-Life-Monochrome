@@ -1,29 +1,22 @@
 # 发布流水线与资产管理（docs/release）
 
-本目录包含 Windows / Android / iOS 三端自动化打包流程、资源封包规范与仓库资产清理台账。
+本目录包含纯 Rust `wolf-shell` Windows / Android / iOS 三端自动化打包流程、资源封包规范与仓库资产清理台账。
+
+> **历史 Godot 流水线归档**：原 Godot 4.7.2 / `wolf-gdext` 打包文档与脚本（`GODOT_TEMPLATE.md`、`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`ios-unsigned.yml` 等）已从 git 移除并归档至本地备份 `work/backup/godot-legacy-c98fc04/`。
 
 ## 文档清单
 
 | 文档 | 状态 | 核心内容 |
 |---|---|---|
-| [PACKAGE_TUI.md](PACKAGE_TUI.md) | **现行 · 入口** | 三端打包控制台（TUI/CLI）：Windows/Android 本地构建、iOS GitHub Actions + 本地注入与产物校验 |
-| [PACKAGING.md](PACKAGING.md) | **现行 · 交付** | 全平台打包指南：Windows NSIS 安装包、便携 ZIP、Android ARM64 Release APK 签名流水线与 iOS 构建入口 |
-| [IOS_PRIVATE_BUILD.md](IOS_PRIVATE_BUILD.md) | 现行 · 私有 | iOS 未签名 IPA：Actions 构建、Data/字体注入、Sideloadly 安装与 7 天重签边界 |
-| [GODOT_TEMPLATE.md](GODOT_TEMPLATE.md) | 现行 · 构建 | 定制 Godot 4.7.2 导出模板：safe/aggressive 参数、实测体积与打包接入 |
+| [PACKAGE_TUI.md](PACKAGE_TUI.md) | **现行 · 入口** | 三端纯 Rust shell 打包控制台（TUI/CLI）：`windows` / `android` / `ios` / `ios-inject` / `cli` 与 `release` 宏 |
+| [PACKAGING.md](PACKAGING.md) | **现行 · 交付** | 全平台打包指南：Windows 流式 ZIP / 可选 NSIS、Android 纯 release 正式签名 APK、iOS Metal 壳与 Data 注入 |
+| [IOS_PRIVATE_BUILD.md](IOS_PRIVATE_BUILD.md) | **现行 · iOS** | iOS 未签名 shell IPA：`ios-shell-unsigned.yml` CI 构建、流式 Data 注入、Sideloadly 重签与 7 天重签边界 |
 | [ASSETS.md](ASSETS.md) | 现行 · 规范 | 素材导出与封包规范：`wolf-cli assets`、媒体清单校验与数据库资源提取 |
 | [PROJECT_ASSETS.md](PROJECT_ASSETS.md) | 现行 · 资产 | 仓库资产盘点：发布后清理记录、保留资产与证据链清单 |
 
 ## 产物与交付路径
 
-- **Windows 发行包**：`work/out/dist/godot/<version>/` 与命名规范的
-  `ImoutoLife-<version>-windows-amd64-setup.exe` / `.zip`。
-- **Android 安装包**：`work/out/dist/android/<version>/`，文件名为
-  `ImoutoLife-<version>-android-arm64.apk`。
-  `media.pak` 以未压缩的 `.blob.cfb` 留在 APK 内并由运行时直接随机读取，
-  首次启动不再复制第二份到应用数据目录。
-- **iOS IPA**：`work/out/dist/ios/<version>/`。TUI `ios` profile 通过 GitHub
-  Actions 产出并下载 engine-only IPA 到
-  `work/out/ios-actions/ImoutoLife-<version>-ios-arm64-unsigned-engine.ipa`，
-  本地注入 Data 后的 Release 附件为
-  `ImoutoLife-<version>-ios-arm64-unsigned.ipa`。engine-only IPA 仅保留在
-  CI artifact/本地；IPA 与注入后的 Data 均不提交仓库。
+- **Windows 单文件便携包 / 安装器**：`work/out/dist/shell/<version>/`（`tools/package-shell.sh`，流式 ZIP 且 `media.pak` 使用 `ZIP_STORED`，可选 `--nsis` 生成 `ImoutoLife-<version>-shell-windows-amd64-setup.exe`）。
+- **Android 正式签名安装包**：`work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk`（`tools/package-shell-android.sh`，仅支持 `:app:assembleRelease` 正式签名并经 `apksigner` SHA-256 校验；`media.pak` 通过 `noCompress += listOf("pak")` 留在 APK 内零拷贝直读）。
+- **iOS Metal 壳 IPA**：CI 工作流 `.github/workflows/ios-shell-unsigned.yml` 仅产出内部构建中间产物（engine-only IPA，**禁止**上传到 GitHub Release 或任何面向用户的发布资产）；下载至 `work/out/ios-actions/` 后经 `tools/package/ios_inject_data.py`（流式注入，`media.pak` `ZIP_STORED`）生成可重签 full IPA，输出于 `work/out/dist/shell-ios/<version>/`。`tools/release_audit.py` 覆盖 `ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa` 校验。
+- 所有 IPA、APK、ZIP、签名私钥与注入后的 Data 均不提交仓库。

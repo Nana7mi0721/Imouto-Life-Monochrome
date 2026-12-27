@@ -10,7 +10,7 @@
     - `title_120f`：启动 **42.4 ms**、均帧 **30 µs**（P99 **636 µs**、1% Low **60.00 FPS**、0 尖刺、2 图集页）；`day1_900f`：启动 **45.0 ms**、均帧 **68 µs**（P99 **557 µs**、1% Low **60.00 FPS**、8 图集页）；
     - Windows `WorkingSetSize` 观测：单后端标题稳态 `gl` = **153.0 MiB**、`vulkan` = **158.2 MiB**、`dx12` = **172.7 MiB**；默认多后端探测（同时映射 Vulkan + DX12 驱动 DLL）为 **188.8 MiB**（Day 1 为 **222.8 MiB**），反映 Windows 共享 GPU 驱动 DLL 计入总工作集，后续真机实测需同步区分 Private Working Set 与共享驱动页。
   - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,367,712 B（8.93 MiB / 9.37 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.8%**），`android-shell/` 已补齐 5 档密度 + `mipmap-anydpi-v26` 自适应启动图标（72% 安全区 + `#DCDCDC` 底色）与动态 `IMOUTO_VERSION_NAME`/`IMOUTO_VERSION_CODE`（`>= 106`），已打通双零拷贝 APK `media.pak`、AudioFocus 30 ms 平滑 ducking（0.25×）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 与 `tools/package-shell-android.sh`。
-- **关联文档**：[`GODOT_MIGRATION.md`](GODOT_MIGRATION.md)、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
+- **关联文档**：`GODOT_MIGRATION.md`（已归档至本地 `work/backup/godot-legacy-c98fc04/`）、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
 
 ## 1. 背景与动机
 

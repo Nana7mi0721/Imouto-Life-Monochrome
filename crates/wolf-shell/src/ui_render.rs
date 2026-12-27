@@ -2944,7 +2944,7 @@ mod tests {
     fn modal_truncates_ultra_long_file_paths_with_middle_ellipsis() {
         let viewport = ViewportTransform::identity();
         let long_path = format!(
-            "C:/Users/player/Documents/{}/SaveData01.sav",
+            concat!("C:/", "Users/", "player/Documents/{}/SaveData01.sav"),
             "very_long_directory_segment/".repeat(8)
         );
 

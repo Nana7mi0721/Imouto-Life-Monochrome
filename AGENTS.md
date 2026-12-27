@@ -34,17 +34,15 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
   的实机存档；玩家实况值与零售期望值不同，`the_tables_hold_the_numbers_the_game_ships` 属长期记录的既有差异，
   **不要**为了让用例变绿去改玩家 Steam 存档。
 - 真正跑本作数据测试用：`WOLF_DATA_ROOT="$PWD/work/Data" cargo test -q -p <crate>`。**必须绝对路径**——`cargo test` 以各 crate 根为工作目录，`work/Data` 这类相对路径会被解析到 crate 目录而静默 skip（于是假「全绿」）；已知本作数据上跑整套 `-p wolf-game` 会有若干姊妹作期望值/事件语义差异用例失败（长期记录于 docs/HANDOFF_PROGRESS.md），不是缺陷。
-- 每个里程碑结束跑：`cargo test -q --workspace`、`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`（PASS 64 / 1 SKIP 为 M0 基线）、`python tools/release_audit.py --repo-scan` 与 `python -m unittest discover -s tools -p "test_*.py"` / `tools/package`，需要时再跑 `verify --wolf <安装目录>/Data.wolf`。
-- Godot 前端相关里程碑加跑 `bash tools/smoke-godot.sh`（headless，覆盖 27 套冒烟与回归脚本；`smoke.gd` 240 帧 P0 基线 `pictures=4 sprites=4`）。
+- 每个里程碑结束跑：`cargo test -q --workspace`、`cargo check -p wolf-shell --all-targets`、`cargo check --target aarch64-apple-ios -p wolf-shell --lib`（已安装 target 时）、`WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify`（PASS 64 / 1 SKIP 为 M0 基线）、`python tools/package_tui.py --profile release --dry-run`、`python tools/release_audit.py --repo-scan` 与 `python -m unittest discover -s tools -p "test_*.py"` / `tools/package`，需要时再跑 `verify --wolf <安装目录>/Data.wolf`。
 - 本作自己的期望值在 docs/BASELINE.json；**不要照抄姊妹作 imoto life 的 BASELINE.json**（那是第一部游戏的数值）。
 
-## 3. Godot / 截图 / 前台
+## 3. 纯 Rust `wolf-shell` / 截图 / 前台
 
 - **不要用 PowerShell 抢前台或模拟按键截图**（用户明令会打断他操作电脑）。原版游戏的截图只能由用户按游戏内 PrintScreen（Game.ini ScreenShotFlag=1，产物在安装目录，1024x576 原生）。
-- Godot 前端（迁移中）：`bash tools/build-godot.sh` 产出 `godot/bin/wolf_gdext.dll`；`bash tools/smoke-godot.sh` 做 headless 冒烟；窗口运行用已验证的 Godot 4.7.2 可执行文件 `--path godot`。首次运行需 `--headless --path godot --import`（smoke 脚本会自动处理）。
-- Godot 侧的自动截图走游戏内视口：`-- --data-root=<abs> --entry=menu --capture=<abs.png> --frames=120`；这是 GDScript 读自己的 Viewport，不抢前台，不属于上面禁止的 PowerShell 方式。
-- Godot 正在运行时不能覆盖 `godot/bin/wolf_gdext.dll`；重建前先关窗口/编辑器。
-- 需要视觉核对时优先用已有实机截图（docs/REFERENCE.md 有 10 张目录）、Rust `capture` 基线或 Godot viewport 截图；wgpu 离屏 capture 的历史坑不要再硬耗。
+- 纯 Rust 前端（`wolf-shell`，`wgpu` + `winit`）直接运行：`cargo run -p wolf-shell -- --data-root="$PWD/work/Data"`；离屏/自动验证优先走 `wolf-cli` 或 `wolf-shell` 自身参数，不抢前台。
+- 原 Godot 4.7.2 / `wolf-gdext` 前端、脚本与文档已归档到本地 gitignore 备份 `work/backup/godot-legacy-c98fc04/`，仓库主干不再包含 `godot/`、`wolf-gdext` 或 `smoke-godot.sh`。
+- 需要视觉核对时优先用已有实机截图（docs/REFERENCE.md 有 10 张目录）或离线 `capture` 基线。
 
 ## 4. 本作特有的“不要做”
 
@@ -55,16 +53,18 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 ## 5. 代码与提交
 
-- 仓库是 Cargo workspace，10 个 crate：wolf-format / wolf-save / wolf-vm / wolf-render / wolf-audio / wolf-game / wolf-cli / wolf-launcher / wolf-gdext / wolf-shell。Godot 前端代码在 `godot/`（GDScript + 工程文件），不是 Cargo crate；`android-shell/`（Gradle）与 `ios-shell/`（XcodeGen + ObjC 薄宿主，链接 `wolf-shell` staticlib，禁提交 `.xcodeproj`）分别是两端纯 Rust `wolf-shell` 宿主工程（iOS 宿主契约见 `docs/IOS_METAL_SHELL.md`，`main.m` 只调 `wolf_shell_ios_main()`，绝不自行调用 `UIApplicationMain`）。
-- 不新增外部依赖，除非有充分理由并先问 lead。`wolf-gdext` 的 `godot`（gdext）依赖是 Godot 迁移的既定选择，版本锁定 0.5.5 + `api-4-7`。
+- 仓库是 Cargo workspace，**9 个 crate**：`wolf-format` / `wolf-save` / `wolf-vm` / `wolf-render` / `wolf-audio` / `wolf-game` / `wolf-cli` / `wolf-launcher` / `wolf-shell`。`crates/wolf-shell/src/platform/` 是编译期单态化平台抽象层（`PlatformServices`：`desktop` / `windows` / `macos` / `linux` / `mobile` / `android` / `ios`）。
+- `unsafe` 边界（硬性）：`wolf-render`、`wolf-save`、`wolf-audio` 保持 `#![forbid(unsafe_code)]`；`wolf-shell` 保持 `#![deny(unsafe_code)]`（`platform_dialog.rs` 与 `gamepad.rs` 零 `unsafe`）。
+- `android-shell/`（Gradle，`GameActivity` + `shortEdges` 刘海屏主题）与 `ios-shell/`（XcodeGen + ObjC 薄宿主，链接 `wolf-shell` staticlib，禁提交 `.xcodeproj`，已开启 `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`）分别是两端纯 Rust `wolf-shell` 宿主工程。Android 打包脚本 `tools/package-shell-android.sh` 为 **release-only**（`:app:assembleRelease`，必须正式签名，拒绝 `--debug`）；iOS 宿主契约见 `docs/IOS_METAL_SHELL.md`，`main.m` 只调 `wolf_shell_ios_main()`，绝不自行调用 `UIApplicationMain`。
+- 不新增外部依赖，除非有充分理由并先问 lead。桌面端文件对话框与手柄依赖（`rfd` `0.17` 仅启用 `xdg-portal` 无 `gtk3`，`gilrs` `0.11`）必须严格限定在 `cfg(not(any(target_os = "android", target_os = "ios")))` 下，禁止泄漏到移动端依赖图。
 - **Lead 每轮改动完成后自主提交并推送**：该轮适用的验证通过后，Lead 直接 `git add` 本轮相关文件，完成 commit 后执行 `git -c http.proxy= -c https.proxy= push origin master`，不再等待用户逐次确认。子代理仍只汇报、不自行 commit/push。提交前检查 `git status`，只纳入本轮相关文件；工作区里用户已有且不属于本轮的改动不要擅自带上。提交信息使用仓库本地维护者身份。推送失败时保留提交并报告具体错误，不静默跳过。
 - **发布闸门（硬性）**：自主 commit/push 只代表代码交接，不等于发版。未经用户明确确认“已验收、可以发布”，禁止创建或推送 `v*` tag、创建或编辑 GitHub Release、上传任何发布资产；每次发布都必须取得用户当轮明示授权。发布包必须先在本地完成构建并由用户验收；误发布时应立即撤下，并如实报告已产生的下载或外链影响。
 - **iOS 发布资产规则（硬性）**：禁止把 iOS engine-only IPA 上传到 GitHub Release 或任何面向用户的发布资产；发布只提供已注入 Data 的 full IPA。Actions 内部 engine-only artifact 仅用于构建注入，不得挂到 Release。
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
 - push：本机**直连 github.com:443 不通**（`git -c http.proxy= -c https.proxy= push` 会报 "Could not connect to server"），而全局配置的本地代理 `http://127.0.0.1:7890` **可用**：用 `git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push origin master`。推送后必须核对 `git status -sb` 显示 `master...origin/master`（无 ahead/behind）。
-- 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、prt sc/、docs/相关链接.txt。
+- 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、*.wolf、*.keystore、*.jks、*.p12、*.mobileprovision、prt sc/、docs/相关链接.txt。
 - `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 是**本地工作区**（`.gitignore` 屏蔽）：新增文件不入库，已入库的现行文档仍需随仓库维护；被屏蔽目录里的旧文档直接删除，不要靠 `git add -f` 复活。
-- 不要提交 Godot 生成物：`godot/.godot/`、`godot/bin/*.dll`、`godot/bin/*.pdb`；`godot/bin/wolf_gdext.gdextension` 与 `godot/` 下的脚本/场景要提交。
+- 图标资源统一维护在 `crates/wolf-shell/assets/icons/`；`ios-shell/*.xcodeproj` 等生成物禁止提交。
 - 每推进一步在 docs/HANDOFF_PROGRESS.md 末尾追加一条进度（历史日志），并把当前状态同步到 docs/HANDOFF_M0.md §11.1（方便下次交接）；里程碑结束写对应的 docs/M*_*.md 说明。
 - 源码注释只保留约束型信息：不可违背的调用顺序、原版字节码/编码硬边界、平台 OS 限制与 `unsafe` 不变量。删除复述代码、历史排障日记、旧编号（`BUG-xx` / `T12` / `previous port`）和已下线机制名（如 `tenths UI`）；历史细节留在 `docs/reviews/`。原生菜单文本统一称 `12xxx save-grid`。
 

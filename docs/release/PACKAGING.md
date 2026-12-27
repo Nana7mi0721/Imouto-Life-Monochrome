@@ -4,33 +4,31 @@
 用户 README、Windows 启动器与校验和。**不打包、不提交游戏数据**（`work/Data`、`.exe`
 都在 `.gitignore` 中）。
 
-> **出货口径（截至 2026-12-23）**：对外发布的只有 **Godot 导出线**——Windows NSIS
-> 安装包 + 便携 ZIP、Android 正式签名 APK、iOS **完整注入 Data 的 full IPA**。
-> 本文 §1–§7 的 `wolf-cli.exe` / `tools/package.sh` / `tools/package-playable.sh`
-> 属 **legacy playable 与诊断线**，只用于开发验证，不是出货产物。
-> iOS **只发 full IPA**：engine-only IPA 是 CI 构建中间产物，仅供本地注入 Data，
-> **禁止**上传 GitHub Release 或任何面向用户的发布资产。
-> 发布闸门：未经用户当轮明示授权，不得创建/推送 `v*` tag、创建或编辑 GitHub Release、
-> 上传任何发布资产。
+> **出货口径（截至 2026-12-27）**：对外发布的现行流水线已切换为 **纯 Rust `wolf-shell` 三端打包线**——
+> - Windows：`tools/package-shell.sh`（单文件便携流式 ZIP，`media.pak` `ZIP_STORED`，可选 `--nsis` 安装包，PE AMD64 校验）
+> - Android：`tools/package-shell-android.sh`（**纯 release** `:app:assembleRelease`，强制正式签名并经 `apksigner` SHA-256 校验，ELF64 AArch64 校验）
+> - iOS：`.github/workflows/ios-shell-unsigned.yml`（engine-only 内部 artifact，**禁止**上传 Release）+ `tools/package/ios_inject_data.py` / `tools/inject-ios-data.sh`（流式注入，`media.pak` `ZIP_STORED`，对外仅发可重签 full IPA）
+>
+> 原 Godot 4.7.2 / `wolf-gdext` 脚本与模板（`build-godot*.sh`、`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`smoke-godot.sh`、`GODOT_TEMPLATE.md`、`ios-unsigned.yml` 等）已于 Wave 1（`b8a6592`）从 git 移除并归档至本地备份 `work/backup/godot-legacy-c98fc04/`。本文 §8.7–§8.20 保留为历史 0.1.0–0.1.5 Godot 时期出货记录。
+> 本文 §1–§7 的 `wolf-cli.exe` / `tools/package.sh` / `tools/package-playable.sh` 属 **legacy playable 与诊断线**，只用于开发验证，不是出货产物。
+> 发布闸门：未经用户当轮明示授权，不得创建/推送 `v*` tag、创建或编辑 GitHub Release、上传任何发布资产。
 
 ## 1. 一键打包
 
 需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
 
 ```bash
-py -3 tools/package_tui.py            # 交互菜单（Windows / macOS / Linux）
-py -3 tools/package_tui.py --list     # 查看 profile
-py -3 tools/package_tui.py --profile godot --dry-run
+py -3 tools/package_tui.py                  # 交互菜单（Windows / macOS / Linux）
+py -3 tools/package_tui.py --list           # 查看 profile 与宏
+py -3 tools/package_tui.py --profile release --dry-run   # 三端（windows / android / ios）
+py -3 tools/package_tui.py --profile windows --dry-run
+py -3 tools/package_tui.py --profile android --dry-run
 py -3 tools/package_tui.py --profile ios --dry-run
 ```
 
-它只是现有脚本的统一入口，说明见 `docs/release/PACKAGE_TUI.md`。
+它只是现有脚本的统一入口，说明见 [PACKAGE_TUI.md](PACKAGE_TUI.md)。
 非 Windows 环境把 `py -3` 换成 `python3`。
-iOS 默认由 TUI 触发 GitHub Actions 的 `ios-unsigned.yml`（在 `macos-latest`
-上使用 aggressive 定制模板构建 engine-only IPA），下载后在本地注入 Data；
-不需要本机 macOS/Xcode。`tools/package-ios.sh` 仅作为 Actions runner 或
-维护者本机诊断的底层脚本。注入结果必须经 `tools/release_audit.py --platform ios`
-审计，且**只允许把 full IPA 作为发布资产**。
+iOS 默认由 TUI 触发 GitHub Actions 的 `.github/workflows/ios-shell-unsigned.yml`（在 `macos-15` 上构建纯 Rust `wolf-shell` engine-only IPA），下载后在本地经 `tools/package/ios_inject_data.py` 注入 Data；不需要本机 macOS/Xcode。`tools/package-shell-ios.sh` 仅作为 Actions runner 或维护者本机 macOS 诊断的底层脚本。注入结果必须经 `tools/release_audit.py` 审计，且**只允许把 full IPA 作为发布资产**。
 下面的命令仍可直接单独使用。
 
 msys / git-bash（推荐）：
@@ -94,12 +92,7 @@ work/out/dist/<version>/
 其它 `*.ttf/otf/ttc`。Windows 通常自带 `msyhbd.ttc`；缺失时回退到数据目录/安装目录内
 附带字体。发布包不额外内嵌字体。
 
-Android 不读取上述 Windows 或原版日文字体，而是使用设备系统的
-`Noto Sans CJK SC` / `Source Han Sans SC` / `sans-serif`，并保持
-Bold/Regular 两套字重。`tools/package-android.sh` 的 APK 数据暂存会排除
-原版 `◆GenJyuuGothicX-P-Bold.ttf` 与 `07やさしさゴシックボールド.ttf`；
-`android_data.py verify-apk` 也会拒绝 `.ttf`、`.ttf.blob` 或旧 manifest
-中残留的这两个文件。公共 release manifest 与 Windows 发行包不受影响。
+Android 不读取上述 Windows 或原版日文字体，而是在打包时保留子集 `Lolita.ttf` 并使用设备系统 CJK 回退字体。`tools/package-shell-android.sh` 的 APK 数据暂存会排除原版 `◆GenJyuuGothicX-P-Bold.ttf` 与 `07やさしさゴシックボールド.ttf`；`tools/release_audit.py` 也会拒绝 APK 中残留这两个字体。公共 release manifest 与 Windows 发行包不受影响。
 
 ## 5. 验收（本任务执行记录）
 
@@ -115,8 +108,7 @@ ls -l work/out/dist/<version>/   # 期望：wolf-cli.exe README.txt Play-ImoutoL
 
 ## 6. 常见坑
 
-- `*.exe` 与 `work/` 都被 git 忽略，dist 产物不会误提交；提交前 `git status` 确认只含
-  `tools/package*`、`godot/export_presets.cfg` 与 `docs/release/PACKAGING.md`。
+- `*.exe` 与 `work/` 都被 git 忽略，dist 产物不会误提交；提交前 `git status` 确认只含预期脚本与文档。
 - 用 PowerShell 5.1 读 UTF-8 模板时务必显式按 UTF-8 读取（脚本已用
   `[System.IO.File]::ReadAllText(..., UTF8)`），否则中文 README 会乱码。
 - 启动器 `.cmd` 以无 BOM 写回（BOM 会破坏 `@echo off` 首行）；模板本身为 CRLF。
@@ -167,36 +159,29 @@ work/out/playable/Imouto Life\
 可用 `--system-save FILE` 显式指定模板，或用 `--dry-run` 只检查数据源并打印过滤计划，
 不会构建、复制约 178 MB 数据或创建输出目录；它不是完整发布预检。
 
-## 8. Godot 正式发布包
+## 8. 纯 Rust `wolf-shell` 三端正式发布包
 
-Godot 前端使用独立的 Windows Desktop release 导出路径，不把 `wolf-cli` 诊断包当作
-Godot 发行版：
+自纯 Rust 9-crate 架构（`wolf-shell`）落地后，三端正式打包入口统一如下（`tools/package_tui.py --profile release` 串联三端并复用本地无损 `media.pak` 缓存）：
 
-```bash
-cd "$(git rev-parse --show-toplevel)"
-bash tools/package-godot.sh
+1. **Windows**（`tools/package-shell.sh`）：
+   - 单文件 `Imouto Life.exe`（`target/release-dist/wolf-shell.exe`，含内嵌图标、简体中文版本资源与 `PerMonitorV2` 清单），流式打包 `ImoutoLife-<version>-shell-windows-amd64.zip`（`media.pak` 使用 `ZIP_STORED`），可选 `--nsis` 生成安装器，并校验 PE AMD64 头与 `SHA256SUMS.txt`。
+   - 示例：`bash tools/package-shell.sh --pack-media --nsis`（`--dry-run` 仅打印计划）。
+2. **Android**（`tools/package-shell-android.sh`）：
+   - **纯 release 模式**（`:app:assembleRelease`）；传入 `--debug` 直接以非 0 退出码拒绝。
+   - 强制要求正式签名凭据：`--keystore` / `IMOUTO_KEYSTORE_FILE`、`--ks-user` / `IMOUTO_KEY_ALIAS`、`IMOUTO_KEYSTORE_PASSWORD` 或 `--ks-pass-file <file>`（已移除明文 `--ks-pass` CLI 参数）。
+   - 产出 `work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk`，经 `apksigner` 校验签名证书 SHA-256（默认 `568b54bb…d36f`）、校验 `libwolf_shell.so` 为 ELF64 AArch64、`media.pak` 通过 `noCompress += listOf("pak")` 零拷贝直读，并包含 API 28+ `values-v28/themes.xml` 刘海屏 `shortEdges` 适配。
+3. **iOS**（`.github/workflows/ios-shell-unsigned.yml` + `tools/package/ios_inject_data.py`）：
+   - CI 在 `macos-15` 上通过 XcodeGen + `tools/build-shell-ios.sh --profile release-dist` + `tools/package-shell-ios.sh` 产出不含 Data 的 engine-only IPA（**仅内部 CI artifact，禁止上传 Release**）。
+   - 本地经 `tools/package/ios_inject_data.py`（或 Bash 封装 `tools/inject-ios-data.sh`）流式注入 Data 与可选字体，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，输出可重签 full IPA。
+4. **发布审计**（`tools/release_audit.py`）：
+   - 拦截 `*.wolf`、`*.keystore`、`*.jks`、`*.p12`、`*.mobileprovision`、`SaveData*.sav`、`*.sav.*`、`_bg_resume.sav`、slim/debug/engine-only IPA；
+   - 校验 PE AMD64 / ELF64 AArch64 / Mach-O arm64 二进制头；
+   - iOS full IPA 命名通配覆盖 `ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa`；
+   - `--repo-scan` 检查仓库文本卫生。
 
-# 数据计划/过滤逻辑检查：不构建、不导出、不复制 Data
-bash tools/package-godot.sh --dry-run
-```
+> **历史 Godot 导出说明（已归档）**：以下 §8.1 保留共享的 `release-data.manifest` / `media.pak` / `delta_media.py` / `clean-data` 数据契约；§8.2–§8.3 与 §8.7–§8.20 为 Godot 时期（0.1.0–0.1.5）历史出货记录，对应脚本与模板（`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`smoke-godot.sh`、`GODOT_TEMPLATE.md`）已归档至本地 `work/backup/godot-legacy-c98fc04/`。
 
-默认产物：
-
-```text
-work/out/dist/godot/<version>/
-  Imouto Life.exe        # Godot release 导出（PCK 内嵌）
-  bin\wolf_gdext.dll     # release GDExtension；GDExtension 清单按 res://bin/ 解析
-  Data\                  # 15 个明文清单文件 + Save\System.sav + media.pak
-  README.txt
-  按键功能指引.txt        # F4/F11/F8/F5 等显示快捷键与游戏操作
-  checksums.txt          # 包内所有文件的 SHA-256
-work/out/dist/godot/ImoutoLife-<version>-windows-amd64.zip
-work/out/dist/godot/ImoutoLife-<version>-windows-amd64-setup.exe
-work/out/dist/godot/SHA256SUMS.txt
-```
-
-便携 ZIP 的顶层目录固定为
-`妹！生活 ～单色～ Godot/`；解压后直接进入该文件夹运行。
+## 8.0（历史参考）Godot 时期导出结构
 
 ### 8.1 发行 Data 结构与 media.pak
 
@@ -366,20 +351,14 @@ Windows 模板均存在。
    `ImoutoLife-<version>-windows-amd64-setup.exe`，并汇总到同目录
    `SHA256SUMS.txt`。
 
-媒体打包器由 `tools/package-godot.sh` 构建：
+媒体打包器由 `tools/package-shell.sh`（以及 `tools/package-shell-android.sh`）按需构建：
 `cargo build -q --profile release-dist -p wolf-format --bin media-pack`，产物固定为
-`target/release-dist/media-pack.exe`。`--skip-build` 只表示复用现有
-`godot/bin/wolf_gdext.dll`；如果 packer 尚不存在，脚本仍会单独构建它。
+`target/release-dist/media-pack.exe`。
 调用接口为
 `media-pack --root DIR --manifest FILE --include-prefix PREFIX ... --output FILE`，
 其中 `--include-prefix` 固定重复 7 次，`--output` 为 `Data/media.pak`。
 
-Godot headless import/export 统一经 `tools/run_godot_headless.py` 调用。包装器
-使用隔离的 EditorSettings，关闭网络/更新与 Android ADB shutdown，链接或复制
-用户的 `export_templates/` 与 `keystores/`，等待目标文件出现并稳定；超时或
-Godot 在导出完成后的 teardown 挂起时只回收该进程树。`package-godot.sh`、
-`package-android.sh`、`package-ios.sh` 与 `smoke-godot.sh` 均复用此路径，不再
-直连用户编辑器配置。
+（历史备注：Godot 时期的 `run_godot_headless.py` 包装器已随 Godot 脚本一并归档至 `work/backup/godot-legacy-c98fc04/`，现行纯 Rust shell 流水线不再需要。）
 
 统一媒体 stage 还会构建 `target/debug/media-raw.exe`，用运行时同款
 `image::load_from_memory(...).to_rgba8()` 批量导出 `WOLFRAW1` RGBA。Python
@@ -462,24 +441,11 @@ bash tools/package/normalize_windows_integrity.sh \
 其它选项：`--no-zip`、`--no-setup`、`--makensis PATH`、`--skip-build`、
 `--force`、`--out-dir`、`--zip-dir`、`--manifest`、`--system-save`、`--preset`。
 
-GDExtension 与 media packer 默认使用 `[profile.release-dist]`：fat LTO、
+纯 Rust `wolf-shell` 与 `media-pack` 默认使用 `[profile.release-dist]`：fat LTO、
 `codegen-units=1`、`strip="symbols"`、`panic="abort"`。测试仍使用默认 unwind
-档，不受影响；`tools/build-godot.sh --dist` 与
-`tools/build-android.sh --dist` 是发布专用入口。
+档，不受影响。
 
-定制 2D/GLES3 导出模板见
-[GODOT_TEMPLATE.md](GODOT_TEMPLATE.md)。Windows、Android、iOS 底层脚本默认自动发现
-`work/out/godot-template/out/*-aggressive/{windows,android,ios}/` 下最新且非空的
-定制模板；显式 `--template PATH` 或 `GODOT_TEMPLATE_WINDOWS` /
-`GODOT_TEMPLATE_ANDROID` / `GODOT_TEMPLATE_IOS` 优先，官方模板只作最后回退。
-Android debug/release 导出分别写入 `custom_template/debug` /
-`custom_template/release`。同时 `tools/package/export_preset_template.py`
-会按 `--version` 临时写入版本字段：Windows `application/file_version` /
-`product_version`，Android `version/name` / `version/code`，iOS
-`application/short_version` / `application/version`。Android versionCode 与
-iOS build 统一按 `major*10000 + minor*100 + patch` 计算（如 `0.1.5` → `105`）。
-所有改动在脚本退出（含失败）时由 trap 自动恢复 `export_presets.cfg`，因此
-`--version` 可以直接打包新版本，不需要先手工提交预设版本号。
+定制 2D/GLES3 导出模板文档（原 `GODOT_TEMPLATE.md`）及 Godot 打包脚本（`build-godot*.sh`、`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`export_preset_template.py`）已于 Wave 1（`b8a6592`）归档至本地备份 `work/backup/godot-legacy-c98fc04/`。以下记录保留供历史 0.1.0–0.1.5 产物核验参考。
 
 ### 8.5 media.pak 的格式边界与图标格式
 
@@ -533,11 +499,11 @@ staging 完成后会递归还原全部 671 张图像并与源图逐像素比较�
 `media-src` 并重新执行严格 T=0 校验，输出文件名与发布契约不变。
 
 ```bash
-bash tools/package-godot.sh
-bash tools/package-android.sh --release --keystore ... --ks-user ... --ks-pass ...
+bash tools/package-shell.sh --pack-media --nsis
+bash tools/package-shell-android.sh --release --keystore ... --ks-user ... --ks-pass-file ...
 ```
 
-GameView 对直接读缓冲的图片/音频按文件头识别 WebP/OGG，不依赖原文件扩展名。
+（上述 `--ks-pass-file` 也可替换为 `IMOUTO_KEYSTORE_PASSWORD` 环境变量；已移除明文 `--ks-pass` 参数。）
 
 ### 8.7 0.1.0 最终发布与清理记录（2026-11-19）
 
