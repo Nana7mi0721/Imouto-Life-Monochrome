@@ -38,6 +38,8 @@ targets:
           - -force_load
           - "$(WOLF_LIB_DIR)/libwolf_shell.a"
           - -lc++
+          - -lobjc
+          - -liconv
           - -framework
           - Metal
           - -framework
@@ -47,11 +49,15 @@ targets:
           - -framework
           - Foundation
           - -framework
+          - CoreFoundation
+          - -framework
           - CoreGraphics
           - -framework
           - CoreText
           - -framework
           - AVFoundation
+          - -framework
+          - AVFAudio
           - -framework
           - AudioToolbox
           - -framework
@@ -68,9 +74,11 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: UIKit.framework
       - sdk: Foundation.framework
+      - sdk: CoreFoundation.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreText.framework
       - sdk: AVFoundation.framework
+      - sdk: AVFAudio.framework
       - sdk: AudioToolbox.framework
       - sdk: CoreAudio.framework
       - sdk: UniformTypeIdentifiers.framework

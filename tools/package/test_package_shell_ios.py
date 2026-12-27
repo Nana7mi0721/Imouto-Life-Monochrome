@@ -142,6 +142,26 @@ class PackageShellIosTests(unittest.TestCase):
         self.assertIn("cargo clippy -p wolf-shell --lib --target aarch64-apple-ios", dev_clippy.stdout)
         self.assertIn("-D warnings", dev_clippy.stdout)
 
+        # ubuntu-latest tooling CI has rustup but lacks aarch64-apple-ios: --dry-run
+        # must still succeed without side effects and report the planned target add.
+        stub_dir = self.root / "missing-target-bin"
+        stub_dir.mkdir()
+        rustup_stub = stub_dir / "rustup"
+        rustup_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"${1:-}\" = \"target\" ] && [ \"${2:-}\" = \"list\" ]; then exit 0; fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rustup_stub.chmod(0o755)
+        env = self._env()
+        env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+        missing_target = self._run_bash(BUILD_SCRIPT, ["--dry-run"], env=env)
+        self.assertEqual(missing_target.returncode, 0, msg=missing_target.stderr)
+        self.assertIn("rustup target add aarch64-apple-ios", missing_target.stdout)
+        self.assertIn("dry-run: exiting without executing cargo", missing_target.stdout)
+
         for bad_args in (
             ["--profile", "bogus"],
             ["--profile"],

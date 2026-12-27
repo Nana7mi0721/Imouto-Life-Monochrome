@@ -195,27 +195,11 @@ static void WolfSweepStalePickerTempFiles(void) {
 
 @end
 
-@interface UIViewController (WolfHostBridgeAppearance)
-- (BOOL)wolf_prefersStatusBarHidden;
-- (BOOL)wolf_prefersHomeIndicatorAutoHidden;
-- (UIRectEdge)wolf_preferredScreenEdgesDeferringSystemGestures;
-@end
-
-@implementation UIViewController (WolfHostBridgeAppearance)
-
-- (BOOL)wolf_prefersStatusBarHidden {
-    return YES;
+// Only the game view controller's chrome is overridden; swizzling UIViewController
+// itself would leak hidden status bar and deferred edges into UIDocumentPickerViewController.
+static BOOL WolfHostPolicyReady(void) {
+    return g_winitClassSwizzled && WolfGameWindow() != nil;
 }
-
-- (BOOL)wolf_prefersHomeIndicatorAutoHidden {
-    return YES;
-}
-
-- (UIRectEdge)wolf_preferredScreenEdgesDeferringSystemGestures {
-    return UIRectEdgeAll;
-}
-
-@end
 
 @interface WolfIosHostBridge ()
 @property(nonatomic, strong) NSTimer *policyTimer;
@@ -277,44 +261,30 @@ static void WolfSweepStalePickerTempFiles(void) {
         if (safeAreaMethod != NULL && bridgeSafeAreaMethod != NULL) {
             method_exchangeImplementations(safeAreaMethod, bridgeSafeAreaMethod);
         }
-
-        Method hiddenMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(prefersStatusBarHidden));
-        Method bridgeHiddenMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(wolf_prefersStatusBarHidden));
-        if (hiddenMethod != NULL && bridgeHiddenMethod != NULL) {
-            method_exchangeImplementations(hiddenMethod, bridgeHiddenMethod);
-        }
-
-        Method homeMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(prefersHomeIndicatorAutoHidden));
-        Method bridgeHomeMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(wolf_prefersHomeIndicatorAutoHidden));
-        if (homeMethod != NULL && bridgeHomeMethod != NULL) {
-            method_exchangeImplementations(homeMethod, bridgeHomeMethod);
-        }
-
-        Method edgesMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(preferredScreenEdgesDeferringSystemGestures));
-        Method bridgeEdgesMethod = class_getInstanceMethod(
-            [UIViewController class], @selector(wolf_preferredScreenEdgesDeferringSystemGestures));
-        if (edgesMethod != NULL && bridgeEdgesMethod != NULL) {
-            method_exchangeImplementations(edgesMethod, bridgeEdgesMethod);
-        }
     });
 }
 
+- (void)stopPolicyTimer {
+    [self.policyTimer invalidate];
+    self.policyTimer = nil;
+}
+
 - (void)ensurePolicyTimer {
-    if (self.policyTimer != nil) {
+    if (self.policyTimer != nil || WolfHostPolicyReady()) {
         return;
     }
+    __weak typeof(self) weakSelf = self;
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.5
                                             repeats:YES
-                                              block:^(NSTimer *_) {
-        UIApplication *app = UIApplication.sharedApplication;
-        app.idleTimerDisabled = YES;
+                                              block:^(NSTimer *unusedTimer) {
+        (void)unusedTimer;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
         WolfEnsureWinitControllerSwizzle();
         WolfReportSafeAreaInsets(NO);
+        if (WolfHostPolicyReady()) {
+            [strongSelf stopPolicyTimer];
+        }
     }];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
     self.policyTimer = timer;
@@ -356,6 +326,7 @@ static void WolfSweepStalePickerTempFiles(void) {
 
 - (void)wolf_didEnterBackground:(NSNotification *)note {
     (void)note;
+    [self stopPolicyTimer];
     wolf_ios_notify_lifecycle(1);
 }
 

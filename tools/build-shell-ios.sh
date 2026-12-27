@@ -126,15 +126,21 @@ if [ -n "$OUT_DIR" ]; then
     DEST_A="$ABS_OUT_DIR/libwolf_shell.a"
 fi
 
-command -v rustup >/dev/null 2>&1 || die "rustup was not found on PATH"
-if ! rustup target list --installed | grep -Fxq "$TARGET"; then
-    if [ "$DRY_RUN" -eq 1 ]; then
-        die "Rust target '$TARGET' is not installed. Run: rustup target add $TARGET"
+TARGET_INSTALLED=0
+if command -v rustup >/dev/null 2>&1; then
+    if rustup target list --installed | grep -Fxq "$TARGET"; then
+        TARGET_INSTALLED=1
     fi
-    echo "==> installing Rust target: $TARGET"
-    rustup target add "$TARGET" || die "failed to install Rust target '$TARGET' via rustup target add"
-    rustup target list --installed | grep -Fxq "$TARGET" || \
-        die "Rust target '$TARGET' still not listed after rustup target add"
+fi
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    command -v rustup >/dev/null 2>&1 || die "rustup was not found on PATH"
+    if [ "$TARGET_INSTALLED" -eq 0 ]; then
+        echo "==> installing Rust target: $TARGET"
+        rustup target add "$TARGET" || die "failed to install Rust target '$TARGET' via rustup target add"
+        rustup target list --installed | grep -Fxq "$TARGET" || \
+            die "Rust target '$TARGET' still not listed after rustup target add"
+    fi
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
@@ -155,6 +161,11 @@ if [ -n "$ABS_OUT_DIR" ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$TARGET_INSTALLED" -eq 1 ]; then
+        echo "    rust target : $TARGET installed"
+    else
+        echo "    rust target : $TARGET not installed (would run: rustup target add $TARGET)"
+    fi
     if command -v xcodebuild >/dev/null 2>&1; then
         echo "    xcodebuild  : $(command -v xcodebuild)"
     else

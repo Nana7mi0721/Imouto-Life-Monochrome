@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           rustup target add aarch64-apple-ios
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           fi
           xcodegen --version
           chmod +x tools/build-shell-ios.sh tools/package-shell-ios.sh

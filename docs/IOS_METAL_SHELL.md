@@ -74,14 +74,14 @@ query_ios_max_refresh_hz() -> f32
 宿主位于仓库根目录 `ios-shell/`（XcodeGen 声明 `project.yml`；**禁止提交 `.xcodeproj` / `project.pbxproj`**，`tools/package-shell-ios.sh` 每次构建前执行 `xcodegen generate`）：
 
 - **形态**：薄 ObjC/ObjC++ 宿主可执行文件 + 静态库 `libwolf_shell.a`（`crate-type = ["rlib", "cdylib", "staticlib"]`），`wgpu 30.0.1` `Metal` 后端；部署目标 **iOS 15.0+**、`arm64`、`PRODUCT_BUNDLE_IDENTIFIER = com.inusuku.imoutolife`、Bundle 可执行名 `ImoutoLife`（IPA 内路径 `Payload/ImoutoLife.app/ImoutoLife`）。
-- **Rust `staticlib` 链接**：`project.yml` 用 `LIBRARY_SEARCH_PATHS` 指向 `$(SRCROOT)/../target/aarch64-apple-ios/release-dist`（可用 `WOLF_LIB_DIR` 覆盖），并通过 `-force_load $(WOLF_LIB_DIR)/libwolf_shell.a` 保证 Rust `#[no_mangle]` FFI 符号不被静态归档裁剪；链接系统框架 `Metal`、`QuartzCore`、`UIKit`、`Foundation`、`CoreGraphics`、`CoreText`、`AVFoundation`、`AudioToolbox`、`CoreAudio`、`UniformTypeIdentifiers`、`GameController`。
+- **Rust `staticlib` 链接**：`project.yml` 用 `LIBRARY_SEARCH_PATHS` 指向 `$(SRCROOT)/../target/aarch64-apple-ios/release-dist`（可用 `WOLF_LIB_DIR` 覆盖），并通过 `-force_load $(WOLF_LIB_DIR)/libwolf_shell.a` 保证 Rust `#[no_mangle]` FFI 符号不被静态归档裁剪；`.a` 归档不携带 `#[link]` 的框架/库参数，链接行按 `rustc --print native-static-libs` 完整列出系统框架 `Metal`、`QuartzCore`、`UIKit`、`Foundation`、`CoreFoundation`、`CoreGraphics`、`CoreText`、`AVFoundation`、`AVFAudio`、`AudioToolbox`、`CoreAudio`、`UniformTypeIdentifiers`、`GameController` 及 `-lc++`、`-lobjc`、`-liconv`（缺 `AVFAudio` 或 `-liconv` 会报未定义符号）。
 - **Bundle 标识与安全区/方向**：`Info.plist` 声明 `LSRequiresIPhoneOS=true`、`MinimumOSVersion=15.0`、`UIFileSharingEnabled=true`、`LSSupportsOpeningDocumentsInPlace=true`（「文件」App 可直接管理 `Documents/Save/`）、`UIStatusBarHidden=true`、`UIViewControllerBasedStatusBarAppearance=true`。屏幕方向同时由 `Info.plist` 与 Rust `WindowExtIOS::set_valid_orientations(ValidOrientations::Landscape)` 锁定为横屏，禁止 Portrait。
 
 ### 7.1 启动入口与 `UIApplicationMain` 归属（硬约束）
 
 - `winit 0.30.13` iOS 后端的 `EventLoop::run_app` 内部自行调用 `UIApplicationMain(argc, argv, nil, nil)`，并在调用前断言 `UIApplication.sharedApplication` 尚不存在。
 - 因此 `ios-shell/Sources/main.m` **只调用 `wolf_shell_ios_main()` 并返回其 `i32` 退出码**，绝不自行调用 `UIApplicationMain`，也不安装自建窗口的 `AppDelegate`。
-- `WolfIosHostBridge` 的 `+load` **只做** `NSNotificationCenter` 监听注册与 `UIView`/`UIViewController` 方法 swizzle，**禁止在 `+load` 中访问 `UIApplication.sharedApplication`**（否则 winit 启动断言直接 panic）。`UIApplication` 访问只发生在 `DidFinishLaunching` / `DidBecomeActive` 等通知回调或之后创建的定时器里。
+- `WolfIosHostBridge` 的 `+load` **只做** `NSNotificationCenter` 监听注册与 `UIView.safeAreaInsetsDidChange` 方法交换，**禁止在 `+load` 中访问 `UIApplication.sharedApplication`**（否则 winit 启动断言直接 panic）。**禁止全局 swizzle `UIViewController` 基类**的 `prefersStatusBarHidden`/`prefersHomeIndicatorAutoHidden`/`preferredScreenEdgesDeferringSystemGestures`（会波及 `UIDocumentPickerViewController` 等系统弹窗），只对 `WinitUIViewController` 定点 `class_replaceMethod`。`UIApplication` 访问只发生在 `DidFinishLaunching` / `DidBecomeActive` 等通知回调或之后创建的定时器里；0.5s 保底定时器在 `WinitUIViewController` 挂钩完成且窗口就绪后自动停止，并在 `DidEnterBackground` 主动 invalidate 置空。
 - `wolf_shell_ios_main()`（`crates/wolf-shell/src/ios_entry.rs`）在 UI 主线程运行：
   1. 解析 `<NSBundle.mainBundle.resourcePath>/Data` 作为 `data_root`（直接只读访问 / `mmap` `Data/media.pak`，**零首次解压拷贝**；回退 `current_exe().parent()/Data`）。
   2. 解析 `home`（`$HOME` 或 `NSHomeDirectory()`）：
