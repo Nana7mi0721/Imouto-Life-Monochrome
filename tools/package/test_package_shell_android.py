@@ -1124,7 +1124,14 @@ if [ "$task" != ":app:assembleRelease" ]; then
 fi
 out_apk="app/build/outputs/apk/release/app-release.apk"
 mkdir -p "$(dirname "$out_apk")"
-python_bin="${{PYTHON_BIN:-python}}"
+python_bin="${{PYTHON_BIN:-}}"
+if [ -z "$python_bin" ]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+        python_bin="python3"
+    else
+        python_bin="python"
+    fi
+fi
 "$python_bin" - "$out_apk" <<'PY'
 import os
 import sys
@@ -1819,7 +1826,14 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ -n "$OUT" ] || {{ echo "missing --output" >&2; exit 2; }}
-python_bin="${{PYTHON_BIN:-python}}"
+python_bin="${{PYTHON_BIN:-}}"
+if [ -z "$python_bin" ]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+        python_bin="python3"
+    else
+        python_bin="python"
+    fi
+fi
 "$python_bin" - {str(call_log)!r} "$ROOT" "$MANIFEST" "$OUT" "${{PREFIXES[@]}}" <<'PY'
 import json
 import sys
