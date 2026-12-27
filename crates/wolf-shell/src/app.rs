@@ -15,7 +15,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, Wind
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
-use wolf_render::{Renderer, LOGICAL_H, LOGICAL_W};
+use wolf_render::{window_surface_size, Renderer, LOGICAL_H, LOGICAL_W};
 
 use crate::cli::LaunchOptions;
 use crate::config::WindowRect;
@@ -37,9 +37,10 @@ use crate::ui_state::{
     ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
     SAVE_RETURN_RECT,
 };
-use crate::window_polish::load_embedded_platform_window_icon;
 #[cfg(not(target_os = "ios"))]
-use crate::window_polish::{clamp_window_rect_to_monitors, MonitorBounds};
+use crate::window_polish::{
+    clamp_window_rect_to_monitors, load_embedded_platform_window_icon, MonitorBounds,
+};
 
 /// Base window title matching the retail game.
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
@@ -184,6 +185,47 @@ fn should_record_resize(last: &mut Option<(u32, u32)>, width: u32, height: u32) 
     }
     *last = Some(next);
     true
+}
+
+/// Gate for iOS `RedrawRequested` / `Resized` to block Metal surface mutations
+/// and command-buffer submissions whenever the host bridge already signalled
+/// suspension or activity pause ahead of `about_to_wait`.
+#[cfg(any(target_os = "ios", test))]
+#[must_use]
+const fn should_block_ios_gpu_work(
+    rendering_suspended: bool,
+    bridge_app_suspended: bool,
+    bridge_activity_paused: bool,
+) -> bool {
+    rendering_suspended || bridge_app_suspended || bridge_activity_paused
+}
+
+/// Gate for `resume_ios_existing_surface` so `resumed` never clears suspension
+/// prematurely while `UIApplication` still reports `activity_paused == true`.
+#[cfg(any(target_os = "ios", test))]
+#[must_use]
+const fn should_defer_ios_resume(bridge_activity_paused: bool) -> bool {
+    bridge_activity_paused
+}
+
+/// Context check for mobile context-aware single-finger double-tap back.
+#[must_use]
+const fn allow_double_tap_back_in_context(
+    touch_mode: bool,
+    message_active: bool,
+    transition_active: bool,
+    choices_active: bool,
+    on_root_title_menu: bool,
+    overlay_open: bool,
+    hold_skip_active: bool,
+) -> bool {
+    touch_mode
+        && !message_active
+        && !transition_active
+        && !choices_active
+        && !on_root_title_menu
+        && !overlay_open
+        && !hold_skip_active
 }
 
 /// Structured desktop event-loop failure carrying its [`ExitReason`] classification.
@@ -764,6 +806,14 @@ impl DesktopApp {
     /// surface: reconfigure surface, replay ProMotion target fps, restore audio.
     #[cfg(target_os = "ios")]
     fn resume_ios_existing_surface(&mut self, event_loop: &ActiveEventLoop) {
+        let activity_paused = crate::mobile_host::lock_host_bridge().is_activity_paused();
+        if should_defer_ios_resume(activity_paused) {
+            self.session
+                .flight
+                .record("ios resume_deferred activity_paused");
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         crate::mobile_host::lock_host_bridge().set_app_suspended(false);
         self.app_suspended = false;
         self.rendering_suspended = false;
@@ -774,13 +824,14 @@ impl DesktopApp {
         let now = Instant::now();
         if let Some(window) = self.window.as_ref() {
             if let Some(renderer) = self.renderer.as_mut() {
-                renderer.resize(window.inner_size());
+                renderer.resize(window_surface_size(window));
             }
         }
         let _ = self.try_recover_device_lost(event_loop, now);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reconfigure_surface();
         }
+        crate::ios_display::set_ios_display_link_paused(false);
         self.update_ios_refresh_modes();
         let replay_fps = crate::ios_display::last_ios_target_fps();
         crate::ios_display::apply_ios_target_fps(replay_fps);
@@ -812,14 +863,21 @@ impl DesktopApp {
             return;
         }
         self.rendering_suspended = true;
+        crate::ios_display::set_ios_display_link_paused(true);
         self.session.persist_dirty_settings();
         self.session.audio_bridge.pause();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.wait_idle();
+        match self.renderer.as_ref().map(Renderer::wait_idle) {
+            Some(Err(err)) => {
+                self.session
+                    .flight
+                    .record(&format!("ios wait_idle_err {err}"));
+            }
+            _ => {
+                self.session
+                    .flight
+                    .record("ios rendering_suspended wait_idle");
+            }
         }
-        self.session
-            .flight
-            .record("ios rendering_suspended wait_idle");
     }
 
     /// iOS host-signal and picker queue pump. Returns `true` when suspended and the
@@ -1169,7 +1227,7 @@ impl DesktopApp {
     }
 
     fn record_current_window_rect(&mut self) {
-        if self.session.opts.window_size.is_some() {
+        if IS_MOBILE || self.session.opts.window_size.is_some() {
             return;
         }
         let Some(window) = self.window.as_ref() else {
@@ -1568,6 +1626,21 @@ impl DesktopApp {
             }
         }
         self.session.input.on_touch_cancel(touch_id);
+        self.session.input.clear_double_tap_history();
+    }
+
+    fn allow_touch_double_tap_back(&self) -> bool {
+        let overlay_open =
+            self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
+        allow_double_tap_back_in_context(
+            self.session.opts.touch_mode,
+            self.session.game.message_active(),
+            self.session.game.transition_active(),
+            self.session.game.choices_active(),
+            self.session.game.is_on_root_title_menu(),
+            overlay_open,
+            self.session.input.is_hold_skip_active(),
+        )
     }
 
     fn handle_overlay_left_click(&mut self, event_loop: &ActiveEventLoop, x: f32, y: f32) -> bool {
@@ -1732,7 +1805,7 @@ impl ApplicationHandler for DesktopApp {
             window.set_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL);
         }
 
-        let win_size = window.inner_size();
+        let win_size = window_surface_size(&window);
         let win_scale = window.scale_factor();
         self.last_recorded_resize = Some((win_size.width, win_size.height));
         crate::lifecycle::set_stage("window_created");
@@ -1750,7 +1823,7 @@ impl ApplicationHandler for DesktopApp {
                 self.renderer = None;
                 false
             } else {
-                renderer.resize(window.inner_size());
+                renderer.resize(window_surface_size(&window));
                 true
             }
         } else {
@@ -1832,6 +1905,8 @@ impl ApplicationHandler for DesktopApp {
         self.next_frame = next;
         self.next_wake = next;
         self.next_render = next;
+        #[cfg(target_os = "ios")]
+        crate::ios_display::set_ios_display_link_paused(false);
         self.sync_target_fps_application(true);
     }
 
@@ -1868,8 +1943,11 @@ impl ApplicationHandler for DesktopApp {
         #[cfg(target_os = "ios")]
         {
             crate::mobile_host::lock_host_bridge().set_app_suspended(true);
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.wait_idle();
+            crate::ios_display::set_ios_display_link_paused(true);
+            if let Some(Err(err)) = self.renderer.as_ref().map(Renderer::wait_idle) {
+                self.session
+                    .flight
+                    .record(&format!("ios wait_idle_err {err}"));
             }
             self.session.audio_bridge.pause();
             self.window_focused = false;
@@ -1896,22 +1974,72 @@ impl ApplicationHandler for DesktopApp {
                 event_loop.exit();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                #[cfg(not(target_os = "ios"))]
                 if let Some(window) = self.window.as_ref() {
                     if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
                         window.set_window_icon(Some(icon));
                     }
                 }
+                #[cfg(target_os = "ios")]
+                let _ = scale_factor;
+
+                #[cfg(target_os = "ios")]
+                let suspended = {
+                    let bridge = crate::mobile_host::lock_host_bridge();
+                    should_block_ios_gpu_work(
+                        self.rendering_suspended,
+                        bridge.is_app_suspended(),
+                        bridge.is_activity_paused(),
+                    )
+                };
+                #[cfg(not(target_os = "ios"))]
+                let suspended = self.rendering_suspended;
+
+                if !suspended {
+                    if let (Some(window), Some(renderer)) =
+                        (self.window.as_ref(), self.renderer.as_mut())
+                    {
+                        renderer.resize(window_surface_size(window));
+                    }
+                    self.sync_safe_area_to_touch_controllers();
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 self.update_desktop_monitor_modes();
             }
             WindowEvent::Resized(size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize(size);
+                #[cfg(target_os = "ios")]
+                let (host_suspended, effective_size) = {
+                    let bridge = crate::mobile_host::lock_host_bridge();
+                    let suspended = should_block_ios_gpu_work(
+                        self.rendering_suspended,
+                        bridge.is_app_suspended(),
+                        bridge.is_activity_paused(),
+                    );
+                    let target_size = self
+                        .window
+                        .as_ref()
+                        .map(|w| window_surface_size(w))
+                        .unwrap_or(size);
+                    (suspended, target_size)
+                };
+                #[cfg(not(target_os = "ios"))]
+                let (host_suspended, effective_size) = (self.rendering_suspended, size);
+
+                if host_suspended {
+                    return;
                 }
-                if should_record_resize(&mut self.last_recorded_resize, size.width, size.height) {
-                    self.session
-                        .flight
-                        .record(&format!("resize {}x{}", size.width, size.height));
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(effective_size);
+                }
+                if should_record_resize(
+                    &mut self.last_recorded_resize,
+                    effective_size.width,
+                    effective_size.height,
+                ) {
+                    self.session.flight.record(&format!(
+                        "resize {}x{}",
+                        effective_size.width, effective_size.height
+                    ));
                 }
                 self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
@@ -2019,6 +2147,7 @@ impl ApplicationHandler for DesktopApp {
                     self.had_input_since_step = true;
                 }
                 self.session.input.set_mouse_pos(logical);
+                self.session.input.on_mouse_move([lx, ly]);
                 if self.update_pointer_hover(lx, ly) {
                     self.had_input_since_step = true;
                 }
@@ -2026,6 +2155,7 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::CursorLeft { .. } => {
                 self.last_cursor = [-1, -1];
                 self.session.input.set_mouse_pos([-1, -1]);
+                self.session.input.on_mouse_move([-1.0, -1.0]);
                 self.session.overlay.quick_settings.clear_hover();
                 let rt_changed = self.session.set_save_return_hovered(false);
                 let st_changed = self.session.set_save_transfer_hover(false, false);
@@ -2059,10 +2189,19 @@ impl ApplicationHandler for DesktopApp {
                         }
                         let mask = mouse_button_mask(button);
                         self.session.input.latch_mouse_click(mask, self.last_cursor);
+                        if button == MouseButton::Left
+                            && !self.session.overlay.any_blocking_overlay()
+                        {
+                            self.session.input.on_mouse_left_down(
+                                [self.last_cursor[0] as f32, self.last_cursor[1] as f32],
+                                Instant::now(),
+                            );
+                        }
                     }
                     ElementState::Released => {
                         if button == MouseButton::Left {
                             self.left_mouse_held = false;
+                            self.session.input.on_mouse_left_up();
                         }
                         let mask = mouse_button_mask(button);
                         self.session.input.release_mouse_button(mask);
@@ -2094,6 +2233,18 @@ impl ApplicationHandler for DesktopApp {
                 self.had_input_since_step = true;
                 self.gamepad_router.cursor_mut().on_touch_event();
                 self.session.set_gamepad_cursor_overlay(None);
+                #[cfg(target_os = "ios")]
+                if !self.rendering_suspended {
+                    if let (Some(window), Some(renderer)) =
+                        (self.window.as_ref(), self.renderer.as_mut())
+                    {
+                        let actual = window_surface_size(window);
+                        if actual.width > 0 && actual.height > 0 && actual != renderer.size() {
+                            renderer.resize(actual);
+                            self.sync_safe_area_to_touch_controllers();
+                        }
+                    }
+                }
                 let Some(renderer) = self.renderer.as_ref() else {
                     return;
                 };
@@ -2115,7 +2266,11 @@ impl ApplicationHandler for DesktopApp {
                         }
                         if dock_outcome.is_consumed() {
                             self.session.input.stop_hold_skip();
+                            self.session.input.clear_double_tap_history();
                             return;
+                        }
+                        if !self.allow_touch_double_tap_back() {
+                            self.session.input.clear_double_tap_history();
                         }
                         if allow_edge_swipe {
                             self.edge_swipe.on_touch_down(
@@ -2164,6 +2319,7 @@ impl ApplicationHandler for DesktopApp {
                             .on_touch_up(touch.id, pos[0], pos[1], now);
                         if dock_outcome.is_consumed() {
                             self.session.input.stop_hold_skip();
+                            self.session.input.clear_double_tap_history();
                             if !self.session.overlay.any_blocking_overlay()
                                 && !self.session.has_pending_saf_action()
                             {
@@ -2193,7 +2349,13 @@ impl ApplicationHandler for DesktopApp {
                         } else {
                             self.edge_swipe.reset();
                         }
-                        match self.session.input.on_touch_end(touch.id, pos, now) {
+                        let allow_double_tap = self.allow_touch_double_tap_back();
+                        match self.session.input.on_touch_end_with_context(
+                            touch.id,
+                            pos,
+                            now,
+                            allow_double_tap,
+                        ) {
                             TouchGesture::SingleTap(tap)
                                 if self.session.overlay.any_blocking_overlay() =>
                             {
@@ -2205,7 +2367,7 @@ impl ApplicationHandler for DesktopApp {
                                     tap[1] as f32,
                                 );
                             }
-                            TouchGesture::TwoFingerCancel
+                            TouchGesture::TwoFingerCancel | TouchGesture::DoubleTapCancel
                                 if self.session.overlay.any_blocking_overlay() =>
                             {
                                 self.session.input.clear_on_focus_loss();
@@ -2231,7 +2393,9 @@ impl ApplicationHandler for DesktopApp {
                                     let _ = self.session.try_intercept_save_click(tap);
                                 }
                             }
-                            _ => {}
+                            TouchGesture::TwoFingerCancel
+                            | TouchGesture::DoubleTapCancel
+                            | TouchGesture::None => {}
                         }
                         if !self.session.overlay.any_blocking_overlay()
                             && !self.session.has_pending_saf_action()
@@ -2257,6 +2421,21 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             WindowEvent::RedrawRequested if self.surface_attached && !self.rendering_suspended => {
+                #[cfg(target_os = "ios")]
+                {
+                    let (bridge_app_suspended, bridge_activity_paused) = {
+                        let bridge = crate::mobile_host::lock_host_bridge();
+                        (bridge.is_app_suspended(), bridge.is_activity_paused())
+                    };
+                    if should_block_ios_gpu_work(
+                        self.rendering_suspended,
+                        bridge_app_suspended,
+                        bridge_activity_paused,
+                    ) {
+                        self.enter_ios_rendering_suspension();
+                        return;
+                    }
+                }
                 if let Some(renderer) = self.renderer.as_mut() {
                     if !renderer.is_device_lost() {
                         renderer.present();
@@ -2278,12 +2457,22 @@ impl ApplicationHandler for DesktopApp {
         self.edge_swipe.prune_orphan(now);
         let touch_overlay_open =
             self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
+        let dialogue_or_transition = self.session.game.dialogue_or_transition_active();
         self.session.input.update_touch_hold(
             now,
             self.session.game.choices_active(),
-            self.session.game.message_active(),
+            dialogue_or_transition,
             touch_overlay_open,
         );
+        self.session.input.update_mouse_hold(
+            now,
+            self.session.game.choices_active(),
+            dialogue_or_transition,
+            self.session.overlay.any_blocking_overlay(),
+        );
+        if !self.allow_touch_double_tap_back() {
+            self.session.input.clear_double_tap_history();
+        }
 
         #[cfg(target_os = "android")]
         let android_activity_paused = {
@@ -2817,5 +3006,47 @@ mod tests {
             &mut last,
             t0 + Duration::from_millis(80)
         ));
+    }
+
+    #[test]
+    fn ios_suspension_and_resume_guards_prevent_background_gpu_work_and_bounce() {
+        assert!(!should_block_ios_gpu_work(false, false, false));
+        assert!(should_block_ios_gpu_work(true, false, false));
+        assert!(should_block_ios_gpu_work(false, true, false));
+        assert!(should_block_ios_gpu_work(false, false, true));
+
+        assert!(should_defer_ios_resume(true));
+        assert!(!should_defer_ios_resume(false));
+    }
+
+    #[test]
+    fn allow_double_tap_back_context_isolates_menus_from_dialogue_and_desktop() {
+        // Desktop (touch_mode=false) never enables single-finger double-tap back.
+        assert!(!allow_double_tap_back_in_context(
+            false, false, false, false, false, false, false
+        ));
+        // Mobile non-dialogue/non-transition secondary screen allows double-tap back.
+        assert!(allow_double_tap_back_in_context(
+            true, false, false, false, false, false, false
+        ));
+        // Dialogue, transition, choices, root title, overlay, and active hold-skip all forbid it.
+        for forbidden in [
+            (true, false, false, false, false, false),
+            (false, true, false, false, false, false),
+            (false, false, true, false, false, false),
+            (false, false, false, true, false, false),
+            (false, false, false, false, true, false),
+            (false, false, false, false, false, true),
+        ] {
+            assert!(!allow_double_tap_back_in_context(
+                true,
+                forbidden.0,
+                forbidden.1,
+                forbidden.2,
+                forbidden.3,
+                forbidden.4,
+                forbidden.5,
+            ));
+        }
     }
 }

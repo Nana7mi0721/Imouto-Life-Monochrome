@@ -244,6 +244,8 @@ if [ -n "$LIB_OPT" ]; then
     LIB_RAW="$(abs_path "$LIB_OPT")"
     case "$LIB_RAW" in
         *.a)
+            [ "$(basename "$LIB_RAW")" = "libwolf_shell.a" ] \
+                || die "--lib static library filename must be libwolf_shell.a (got: $(basename "$LIB_RAW"))"
             LIB_FILE="$LIB_RAW"
             LIB_DIR="$(dirname "$LIB_FILE")"
             ;;
@@ -340,7 +342,6 @@ if [ -z "$APP_DIR" ]; then
             MARKETING_VERSION="$MARKETING_VERSION"
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
             "WOLF_LIB_DIR=$LIB_DIR"
-            "LIBRARY_SEARCH_PATHS="'$(inherited)'" $LIB_DIR"
             build
         )
         "$XCODEBUILD_CMD" "${XCODE_ARGS[@]}"
@@ -374,6 +375,7 @@ import hashlib
 import os
 import plistlib
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -521,8 +523,11 @@ try:
                 info.compress_type = zipfile.ZIP_STORED
             else:
                 info.compress_type = zipfile.ZIP_DEFLATED
-            data = source if isinstance(source, bytes) else source.read_bytes()
-            archive.writestr(info, data)
+            if isinstance(source, bytes):
+                archive.writestr(info, source)
+            else:
+                with archive.open(info, "w") as dst, source.open("rb") as src:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
 
     with zipfile.ZipFile(tmp_zip, "r") as archive:
         bad = archive.testzip()

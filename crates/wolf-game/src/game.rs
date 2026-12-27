@@ -285,6 +285,12 @@ const HUD_TOP_BAND_HEIGHT: f32 = 36.0;
 /// geometrically, never by "is the slot alive".
 const HUD_COVER_SLOTS: &[i32] = &[-1, 9000];
 
+fn picture_alpha_fading(picture: &crate::picture::Picture) -> bool {
+    picture.fade > 0
+        && picture.opacity != picture.fade_from
+        && picture.age.saturating_sub(picture.fade_start) < picture.fade
+}
+
 /// Split CE242's `行动力60/65` into a label run and a value run.
 ///
 /// The raw picture text may start with style tags such as `\f[14]`; those are
@@ -1840,6 +1846,32 @@ impl Game {
         !self.messages.is_empty()
     }
 
+    /// True while the screen is in a transition, tint/flash fade, or cover fade.
+    #[must_use]
+    pub fn transition_active(&self) -> bool {
+        self.screen_transition.is_active()
+            || self.screen_tint_animating
+            || self
+                .screen_overlays()
+                .into_iter()
+                .any(|overlay| overlay.alpha > 0.0)
+            || HUD_COVER_SLOTS.iter().any(|slot| {
+                self.screen
+                    .get(*slot)
+                    .is_some_and(|picture| !picture.hidden && picture_alpha_fading(picture))
+            })
+    }
+
+    /// True while in-game dialogue or a screen transition should keep touch HUD
+    /// controls quiet (suppressed during choice prompts, title screen, or blocking menus).
+    #[must_use]
+    pub fn dialogue_or_transition_active(&self) -> bool {
+        (self.message_active() || self.transition_active())
+            && !self.choices_active()
+            && !self.on_title_screen()
+            && !self.blocking_system_menu_active()
+    }
+
     /// Touch layout latched when the current choice prompt opened.
     #[must_use]
     pub fn choice_touch_layout(&self) -> bool {
@@ -1923,9 +1955,7 @@ impl Game {
             if picture.hidden {
                 return false;
             }
-            let alpha_fading = picture.fade > 0
-                && picture.opacity != picture.fade_from
-                && picture.age.saturating_sub(picture.fade_start) < picture.fade;
+            let alpha_fading = picture_alpha_fading(picture);
             if !alpha_fading && picture.opacity <= 0 {
                 return false;
             }
@@ -12502,6 +12532,124 @@ mod tests {
             game.vm.stop_instance(inst);
             assert!(!game.blocking_system_menu_active());
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transition_active_tracks_transitions_overlays_and_cover_fades() {
+        let (root, mut game) = synthetic_game("transition-active", Vec::new());
+        assert!(!game.transition_active());
+
+        // Active screen transition (`160`/`161`/`162`).
+        game.screen_transition.install(-1, 10);
+        game.screen_transition.execute();
+        assert!(game.transition_active());
+        game.screen_transition.cancel();
+        assert!(!game.transition_active());
+
+        // Active screen tint animation.
+        game.screen_tint_animating = true;
+        assert!(game.transition_active());
+        game.screen_tint_animating = false;
+        assert!(!game.transition_active());
+
+        // Non-transparent flash ScreenOverlay (`alpha > 0.0`).
+        game.screen_tint.set(0x01FF_FFFF, 10);
+        assert!(game.transition_active());
+        game.screen_tint = ScreenTint::default();
+        assert!(!game.transition_active());
+
+        // Active fade on a HUD cover slot (`-1` or `9000`) when visible, ignored when hidden or done.
+        let mut cover = crate::picture::Picture::new(HUD_COVER_SLOTS[0]);
+        cover.opacity = 255;
+        cover.fade_from = 0;
+        cover.fade = 10;
+        cover.fade_start = 0;
+        cover.age = 4;
+        cover.hidden = true;
+        game.screen.insert(cover);
+        assert!(!game.transition_active());
+
+        game.screen.get_mut(HUD_COVER_SLOTS[0]).unwrap().hidden = false;
+        assert!(game.transition_active());
+
+        game.screen.get_mut(HUD_COVER_SLOTS[0]).unwrap().age = 10;
+        assert!(!game.transition_active());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dialogue_or_transition_active_respects_suppression_rules() {
+        let settings_event = common_event(132, "settings", vec![cmd(180, &[1000], &[])]);
+        let (root, mut game) = synthetic_game("dialogue-or-transition", vec![settings_event]);
+
+        // Title screen suppresses even when message or transition is active.
+        assert!(game.on_title_screen());
+        game.messages.push(Message {
+            text: "title notice".to_owned(),
+            face: None,
+            frames: 0,
+        });
+        assert!(!game.dialogue_or_transition_active());
+        game.messages.clear();
+
+        // Switch onto a playable map so `!on_title_screen()`.
+        std::fs::create_dir_all(root.join("MapData")).expect("MapData dir");
+        std::fs::write(
+            root.join("MapData").join("play.mps"),
+            synthetic_mps(32, 32, &[]),
+        )
+        .expect("write play map");
+        game.switch_map("MapData/play.mps")
+            .expect("switch to play map");
+        assert!(!game.on_title_screen());
+        assert!(!game.dialogue_or_transition_active());
+
+        // Dialogue only -> true.
+        game.messages.push(Message {
+            text: "hello".to_owned(),
+            face: None,
+            frames: 0,
+        });
+        assert!(game.dialogue_or_transition_active());
+
+        // Suppressed by active choices.
+        game.choices = Some(Choices {
+            options: vec!["yes".to_owned(), "no".to_owned()],
+            sources: vec![0, 1],
+            frames: 0,
+        });
+        assert!(!game.dialogue_or_transition_active());
+        game.choices = None;
+        assert!(game.dialogue_or_transition_active());
+
+        // Suppressed during blocking system menu.
+        let inst = game.vm.start_event(132).expect("start CE132");
+        assert!(!game.dialogue_or_transition_active());
+        game.vm.stop_instance(inst);
+        assert!(game.dialogue_or_transition_active());
+
+        // Transition only -> true, and also suppressed by choices/menu.
+        game.messages.clear();
+        assert!(!game.dialogue_or_transition_active());
+        game.screen_transition.install(-1, 10);
+        game.screen_transition.execute();
+        assert!(game.dialogue_or_transition_active());
+
+        game.choices = Some(Choices {
+            options: vec!["a".to_owned()],
+            sources: vec![0],
+            frames: 0,
+        });
+        assert!(!game.dialogue_or_transition_active());
+        game.choices = None;
+
+        let inst = game.vm.start_event(132).expect("start CE132");
+        assert!(!game.dialogue_or_transition_active());
+        game.vm.stop_instance(inst);
+        assert!(game.dialogue_or_transition_active());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

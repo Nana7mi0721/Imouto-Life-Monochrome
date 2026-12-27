@@ -1,11 +1,12 @@
 #import <UIKit/UIKit.h>
 
-extern int wolf_shell_ios_main(void);
+#import "WolfIosHostBridge.h"
 
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
     @autoreleasepool {
+        [WolfIosHostBridge prepareHostIntegration];
         return wolf_shell_ios_main();
     }
 }

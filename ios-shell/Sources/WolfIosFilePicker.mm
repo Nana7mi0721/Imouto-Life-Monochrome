@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, WolfFilePickerMode) {
 @property(nonatomic, assign) uint64_t requestId;
 @property(nonatomic, copy) NSString *exportTempDir;
 @property(nonatomic, weak) UIViewController *presentedPicker;
+@property(nonatomic, assign) BOOL presentationCompleted;
 - (void)finishWithStatus:(int)status path:(NSString *)path;
 @end
 
@@ -59,17 +60,24 @@ static void WolfInvalidateIssuedRequests(void) {
 }
 
 static UIWindow *WolfKeyWindowFallback(void) {
+    UIWindow *firstVisible = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) {
             continue;
         }
         for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
-            if (candidate.isKeyWindow && !candidate.isHidden) {
+            if (candidate.isHidden || candidate.rootViewController == nil) {
+                continue;
+            }
+            if (firstVisible == nil) {
+                firstVisible = candidate;
+            }
+            if (candidate.isKeyWindow) {
                 return candidate;
             }
         }
     }
-    return nil;
+    return firstVisible;
 }
 
 static UIViewController *WolfRootViewController(void) {
@@ -214,13 +222,9 @@ static BOOL WolfStreamCopyFile(NSURL *source, NSString *destination, NSError **e
 }
 
 static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
-    BOOL scoped = [source startAccessingSecurityScopedResource];
     NSNumber *isDirectory = nil;
     [source getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:NULL];
     if (isDirectory.boolValue) {
-        if (scoped) {
-            [source stopAccessingSecurityScopedResource];
-        }
         if (error) {
             *error = WolfPickerError(@"请选择存档文件，而不是文件夹。");
         }
@@ -229,36 +233,25 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
     NSNumber *fileSize = nil;
     [source getResourceValue:&fileSize forKey:NSURLFileSizeKey error:NULL];
     if (fileSize && fileSize.unsignedLongLongValue > kWolfMaxImportFileBytes) {
-        if (scoped) {
-            [source stopAccessingSecurityScopedResource];
-        }
         if (error) {
             *error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
         }
         return nil;
     }
-    NSString *name = source.lastPathComponent.length ? source.lastPathComponent : @"import.sav";
+    NSString *ext = source.pathExtension.lowercaseString;
+    NSString *suffix = ([ext isEqualToString:@"zip"] || [ext isEqualToString:@"sav"])
+        ? [NSString stringWithFormat:@".%@", ext]
+        : @"";
     NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"ImoutoLife-import-%@-%@", NSUUID.UUID.UUIDString, name]];
+            [NSString stringWithFormat:@"ImoutoLife-import-%@%@", NSUUID.UUID.UUIDString, suffix]];
 
-    __block NSError *copyError = nil;
-    __block BOOL copied = NO;
-    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-    NSError *coordinationError = nil;
-    [coordinator coordinateReadingItemAtURL:source
-            options:NSFileCoordinatorReadingWithoutChanges
-            error:&coordinationError
-            byAccessor:^(NSURL *coordinatedURL) {
-        copied = WolfStreamCopyFile(coordinatedURL, destination, &copyError);
-    }];
+    NSError *copyError = nil;
+    BOOL copied = WolfStreamCopyFile(source, destination, &copyError);
     if (!copied) {
         [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
         if (error) {
-            *error = copyError ?: coordinationError ?: WolfPickerError(@"无法读取所选文件。");
+            *error = copyError ?: WolfPickerError(@"无法读取所选文件。");
         }
-    }
-    if (scoped) {
-        [source stopAccessingSecurityScopedResource];
     }
     return copied ? destination : nil;
 }
@@ -289,11 +282,17 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
         UIDocumentPickerViewController *picker) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
-        if (g_activePicker == delegate
-                && picker.presentingViewController == nil
-                && root.presentedViewController != picker) {
-            [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
+        if (g_activePicker != delegate || delegate.presentationCompleted) {
+            return;
         }
+        if (picker.presentingViewController != nil || root.presentedViewController == picker) {
+            UIViewController *dismissTarget = picker.presentingViewController != nil ? picker : root;
+            [dismissTarget dismissViewControllerAnimated:NO completion:^{
+                [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
+            }];
+            return;
+        }
+        [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
     });
 }
 
@@ -361,16 +360,6 @@ static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
     });
 }
 
-- (void)documentPicker:(UIDocumentPickerViewController *)controller
-        didPickDocumentAtURL:(NSURL *)url {
-    (void)controller;
-    if (url == nil) {
-        [self finishWithStatus:2 path:@"没有选择存档文件。"];
-        return;
-    }
-    [self documentPicker:controller didPickDocumentsAtURLs:@[url]];
-}
-
 @end
 
 extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
@@ -394,7 +383,7 @@ extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
         delegate.requestId = request_id;
 
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-            initForOpeningContentTypes:@[ UTTypeData ] asCopy:NO];
+            initForOpeningContentTypes:@[ UTTypeData ] asCopy:YES];
         picker.delegate = delegate;
         picker.allowsMultipleSelection = NO;
         picker.modalPresentationStyle = UIModalPresentationFormSheet;
@@ -403,6 +392,7 @@ extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
 
         g_activePicker = delegate;
         [root presentViewController:picker animated:YES completion:^{
+            delegate.presentationCompleted = YES;
             picker.presentationController.delegate = delegate;
         }];
         WolfSchedulePresentationWatchdog(delegate, root, picker);
@@ -527,6 +517,7 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
 
             g_activePicker = delegate;
             [root presentViewController:picker animated:YES completion:^{
+                delegate.presentationCompleted = YES;
                 picker.presentationController.delegate = delegate;
             }];
             WolfSchedulePresentationWatchdog(delegate, root, picker);

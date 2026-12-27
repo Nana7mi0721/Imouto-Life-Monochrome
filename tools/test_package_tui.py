@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import plistlib
+import struct
 import sys
 import tempfile
 import unittest
@@ -1277,11 +1279,43 @@ class PackageTuiTests(unittest.TestCase):
 
     def test_ios_shell_specs_and_verify_wrappers(self) -> None:
         full_ipa = self.root / "ImoutoLife-0.1.4-shell-ios-arm64-full.ipa"
+        plist_bytes = plistlib.dumps(
+            {
+                "CFBundleExecutable": "ImoutoLife",
+                "CFBundleIdentifier": "com.inusuku.imoutolife",
+                "CFBundleShortVersionString": "0.1.4",
+                "CFBundleVersion": "1",
+                "CFBundleIconName": "AppIcon",
+                "CADisableMinimumFrameDurationOnPhone": True,
+                "UISupportedInterfaceOrientations": [
+                    "UIInterfaceOrientationLandscapeLeft",
+                    "UIInterfaceOrientationLandscapeRight",
+                ],
+                "UISupportedInterfaceOrientations~ipad": [
+                    "UIInterfaceOrientationLandscapeLeft",
+                    "UIInterfaceOrientationLandscapeRight",
+                ],
+                "UIFileSharingEnabled": True,
+                "LSSupportsOpeningDocumentsInPlace": True,
+            }
+        )
+        arm64_macho = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0)
         with zipfile.ZipFile(full_ipa, "w") as archive:
-            archive.writestr("Payload/ImoutoLife.app/Info.plist", b"<plist/>")
+            archive.writestr("Payload/ImoutoLife.app/Info.plist", plist_bytes)
+            archive.writestr("Payload/ImoutoLife.app/Assets.car", b"CAR")
+            exe_info = zipfile.ZipInfo("Payload/ImoutoLife.app/ImoutoLife")
+            exe_info.create_system = 3
+            exe_info.external_attr = (0o100755 & 0xFFFF) << 16
+            archive.writestr(exe_info, arm64_macho)
             archive.writestr(
                 "Payload/ImoutoLife.app/Data/BasicData/Game.dat", b"game-data"
             )
+            archive.writestr(
+                "Payload/ImoutoLife.app/Data/Save/System.sav", b"system-sav"
+            )
+            media_info = zipfile.ZipInfo("Payload/ImoutoLife.app/Data/media.pak")
+            media_info.compress_type = zipfile.ZIP_STORED
+            archive.writestr(media_info, b"media-pak")
         opts = package_tui.Options(
             version="0.1.4", ios_out=str(full_ipa), verify=True
         )

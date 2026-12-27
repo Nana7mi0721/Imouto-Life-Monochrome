@@ -29,6 +29,7 @@ targets:
         CLANG_ENABLE_OBJC_ARC: YES
         CLANG_CXX_LANGUAGE_STANDARD: c++17
         ARCHS: arm64
+        TARGETED_DEVICE_FAMILY: "1,2"
         WOLF_LIB_DIR: "$(SRCROOT)/../target/aarch64-apple-ios/release-dist"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
@@ -40,36 +41,13 @@ targets:
           - -lc++
           - -lobjc
           - -liconv
-          - -framework
-          - Metal
-          - -framework
-          - QuartzCore
-          - -framework
-          - UIKit
-          - -framework
-          - Foundation
-          - -framework
-          - CoreFoundation
-          - -framework
-          - CoreGraphics
-          - -framework
-          - CoreText
-          - -framework
-          - AVFoundation
-          - -framework
-          - AVFAudio
-          - -framework
-          - AudioToolbox
-          - -framework
-          - CoreAudio
-          - -framework
-          - UniformTypeIdentifiers
-          - -framework
-          - GameController
       configs:
-        Release:
+        Debug:
           ONLY_ACTIVE_ARCH: YES
+        Release:
+          ONLY_ACTIVE_ARCH: NO
     dependencies:
+      - sdk: IOSurface.framework
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
       - sdk: UIKit.framework

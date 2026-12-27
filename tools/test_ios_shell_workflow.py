@@ -37,7 +37,8 @@ class IosShellProjectTests(unittest.TestCase):
         self.assertEqual(plist["CFBundleVersion"], "$(CURRENT_PROJECT_VERSION)")
         self.assertEqual(plist["CFBundleIconName"], "AppIcon")
         self.assertTrue(plist["LSRequiresIPhoneOS"])
-        self.assertEqual(plist["MinimumOSVersion"], "15.0")
+        self.assertEqual(plist["MinimumOSVersion"], "$(IPHONEOS_DEPLOYMENT_TARGET)")
+        self.assertEqual(plist["UIRequiredDeviceCapabilities"], ["arm64", "metal"])
         self.assertIs(plist["CADisableMinimumFrameDurationOnPhone"], True)
         self.assertEqual(plist["UISupportedInterfaceOrientations"], expected_landscape)
         self.assertEqual(
@@ -58,6 +59,22 @@ class IosShellProjectTests(unittest.TestCase):
     def test_project_yml_xcodegen_contract(self) -> None:
         raw_text = (IOS_SHELL_DIR / "project.yml").read_text(encoding="utf-8")
         self.assertNotIn("DEVELOPMENT_TEAM", raw_text)
+        frameworks = (
+            "IOSurface",
+            "Metal",
+            "QuartzCore",
+            "UIKit",
+            "Foundation",
+            "CoreFoundation",
+            "CoreGraphics",
+            "CoreText",
+            "AVFoundation",
+            "AVFAudio",
+            "AudioToolbox",
+            "CoreAudio",
+            "UniformTypeIdentifiers",
+            "GameController",
+        )
         if yaml is None:
             for token in (
                 "name: ImoutoLife",
@@ -71,27 +88,16 @@ class IosShellProjectTests(unittest.TestCase):
                 "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
                 "CLANG_CXX_LANGUAGE_STANDARD: c++17",
                 "ARCHS: arm64",
-                "ONLY_ACTIVE_ARCH: YES",
+                'TARGETED_DEVICE_FAMILY: "1,2"',
+                "ONLY_ACTIVE_ARCH: NO",
                 "-force_load",
                 "$(WOLF_LIB_DIR)/libwolf_shell.a",
                 "libwolf_shell.a",
             ):
                 self.assertIn(token, raw_text)
-            for framework in (
-                "Metal",
-                "QuartzCore",
-                "UIKit",
-                "Foundation",
-                "CoreGraphics",
-                "CoreText",
-                "AVFoundation",
-                "AudioToolbox",
-                "CoreAudio",
-                "UniformTypeIdentifiers",
-                "GameController",
-            ):
+            self.assertNotIn("-framework", raw_text)
+            for framework in frameworks:
                 self.assertIn(f"sdk: {framework}.framework", raw_text)
-                self.assertIn(f"- {framework}", raw_text)
             return
         spec = yaml.safe_load(raw_text)
         self.assertEqual(spec["name"], "ImoutoLife")
@@ -114,6 +120,7 @@ class IosShellProjectTests(unittest.TestCase):
         self.assertIn(base["CLANG_ENABLE_OBJC_ARC"], (True, "YES"))
         self.assertEqual(base["CLANG_CXX_LANGUAGE_STANDARD"], "c++17")
         self.assertEqual(base["ARCHS"], "arm64")
+        self.assertEqual(str(base["TARGETED_DEVICE_FAMILY"]), "1,2")
         self.assertNotIn("DEVELOPMENT_TEAM", base)
         self.assertNotIn("DEVELOPMENT_TEAM", raw_text)
 
@@ -125,26 +132,16 @@ class IosShellProjectTests(unittest.TestCase):
         self.assertIn("$(WOLF_LIB_DIR)/libwolf_shell.a", ldflags)
         self.assertIn("-lc++", ldflags)
         self.assertIn("$(inherited)", ldflags)
-        for framework in (
-            "Metal",
-            "QuartzCore",
-            "UIKit",
-            "Foundation",
-            "CoreGraphics",
-            "CoreText",
-            "AVFoundation",
-            "AudioToolbox",
-            "CoreAudio",
-            "UniformTypeIdentifiers",
-            "GameController",
-        ):
-            self.assertIn(f"-framework {framework}", ldflags)
+        self.assertNotIn("-framework", ldflags)
+        for framework in frameworks:
             self.assertIn(
                 {"sdk": f"{framework}.framework"}, target["dependencies"]
             )
 
+        debug_cfg = target["settings"]["configs"]["Debug"]
+        self.assertIn(debug_cfg["ONLY_ACTIVE_ARCH"], (True, "YES"))
         release_cfg = target["settings"]["configs"]["Release"]
-        self.assertIn(release_cfg["ONLY_ACTIVE_ARCH"], (True, "YES"))
+        self.assertIn(release_cfg["ONLY_ACTIVE_ARCH"], (False, "NO"))
         self.assertIn("ImoutoLife", spec["schemes"])
         self.assertIn("MARKETING_VERSION", spec["settings"]["base"])
         self.assertIn("CURRENT_PROJECT_VERSION", spec["settings"]["base"])
@@ -163,9 +160,9 @@ class IosShellProjectTests(unittest.TestCase):
         self.assertEqual(icon_meta["info"]["version"], 1)
         images = icon_meta["images"]
         self.assertEqual(len(images), 1)
-        self.assertEqual(images[0]["idiom"], "ios-marketing")
+        self.assertEqual(images[0]["idiom"], "universal")
+        self.assertEqual(images[0]["platform"], "ios")
         self.assertEqual(images[0]["size"], "1024x1024")
-        self.assertEqual(images[0]["scale"], "1x")
         self.assertEqual(images[0]["filename"], "AppIcon-1024.png")
 
         root_meta = json.loads(
@@ -180,6 +177,7 @@ class IosShellProjectTests(unittest.TestCase):
 
     def test_objc_bridge_and_picker_contracts(self) -> None:
         main_m = (IOS_SHELL_DIR / "Sources" / "main.m").read_text(encoding="utf-8")
+        self.assertIn("prepareHostIntegration", main_m)
         self.assertIn("wolf_shell_ios_main()", main_m)
         self.assertNotIn("UIApplicationMain", main_m)
         self.assertIn("@autoreleasepool", main_m)
@@ -207,11 +205,7 @@ class IosShellProjectTests(unittest.TestCase):
         bridge = (IOS_SHELL_DIR / "Sources" / "WolfIosHostBridge.m").read_text(
             encoding="utf-8"
         )
-        load_match = re.search(
-            r"\+ \(void\)load \{(?P<body>.*?)\n\}", bridge, re.DOTALL
-        )
-        self.assertIsNotNone(load_match)
-        self.assertNotIn("UIApplication.sharedApplication", load_match.group("body"))  # type: ignore[union-attr]
+        self.assertNotIn("+ (void)load", bridge)
         prep_match = re.search(
             r"\+ \(void\)prepareHostIntegration \{(?P<body>.*?)\n\}",
             bridge,
@@ -268,13 +262,15 @@ class IosShellProjectTests(unittest.TestCase):
         self.assertIn("wolf_ios_picker_result(self.requestId", picker)
         self.assertIn("initForOpeningContentTypes", picker)
         self.assertIn("UTTypeData", picker)
-        self.assertIn("asCopy:NO", picker)
+        self.assertIn("asCopy:YES", picker)
+        self.assertNotIn("asCopy:NO", picker)
+        self.assertNotIn("didPickDocumentAtURL:", picker)
         self.assertIn("initForExportingURLs", picker)
         self.assertIn("ImoutoLife-import-", picker)
         self.assertIn("ImoutoLife-export-", picker)
         self.assertIn("O_RDONLY | O_NOFOLLOW | O_CLOEXEC", picker)
         self.assertIn("64ULL * 1024ULL * 1024ULL", picker)
-        self.assertIn("NSFileCoordinator", picker)
+        self.assertIn("WolfStreamCopyFile", picker)
         self.assertIn("presentationControllerDidDismiss", picker)
         self.assertIn("documentPickerWasCancelled", picker)
         self.assertIsNone(
@@ -317,6 +313,10 @@ class IosShellWorkflowTests(unittest.TestCase):
             self.assertNotIn("gh release", text)
             self.assertNotIn("softprops/action-gh-release", text)
             self.assertNotIn("continue-on-error: true", text)
+            self.assertNotIn("components: clippy, rustfmt", text)
+            self.assertIn("target/debug/", text)
+            self.assertIn("target/aarch64-apple-ios/", text)
+            self.assertNotRegex(text, r"(?m)^\s*target/\s*$")
 
             bash = shutil.which("bash")
             if bash and not re.search(r"system32|sysnative|windowsapps", bash, re.I):
@@ -382,6 +382,21 @@ class IosShellWorkflowTests(unittest.TestCase):
         self.assertNotIn("gh release", text)
         self.assertNotIn("softprops/action-gh-release", text)
         self.assertNotIn("refs/tags", text)
+        self.assertNotIn("components: clippy, rustfmt", text)
+
+        cache_steps = [
+            s
+            for s in steps
+            if str(s.get("uses", "")).startswith("actions/cache@")
+        ]
+        self.assertEqual(len(cache_steps), 3)
+        cache_paths = [str(s["with"]["path"]).strip() for s in cache_steps]
+        cache_keys = [str(s["with"]["key"]) for s in cache_steps]
+        self.assertEqual(len(set(cache_keys)), 3)
+        self.assertTrue(any("~/.cargo/registry/" in p and "target/" not in p for p in cache_paths))
+        self.assertIn("target/debug/", cache_paths)
+        self.assertIn("target/aarch64-apple-ios/", cache_paths)
+        self.assertFalse(any(p == "target/" for p in cache_paths))
 
         other_ios = (
             REPO_ROOT / ".github" / "workflows" / "ios-unsigned.yml"

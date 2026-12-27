@@ -31,6 +31,7 @@ REPO_ROOT = PACKAGE_DIR.parents[1]
 if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
+import android_data  # noqa: E402
 import release_data  # noqa: E402
 
 
@@ -172,7 +173,7 @@ def collect_data_entries(
             rel = (rel_root / name).as_posix()
             if SAVEDATA_RE.match(name):
                 fail(f"Data contains a local numbered save; refusing to inject it: {rel}")
-            if rel not in allowed_files:
+            if rel not in allowed_files or android_data.is_android_excluded_font(rel):
                 continue
             arcname = f"{data_prefix}/{rel}"
             files[arcname] = path

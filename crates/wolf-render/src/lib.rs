@@ -46,7 +46,7 @@ pub use overlay::{
     overlay_instances, OverlayKind, ScreenOverlay, INITIAL_OVERLAY_CAPACITY, OVERLAY_RECT,
     OVERLAY_UV,
 };
-pub use renderer::{EyeCareMode, Renderer, FRAME_FORMAT, MAX_ATLAS_PAGES};
+pub use renderer::{window_surface_size, EyeCareMode, Renderer, FRAME_FORMAT, MAX_ATLAS_PAGES};
 pub use scaler::{fit_scale, integer_scale, FitScaler, ScaleMode, Scaler, LOGICAL_H, LOGICAL_W};
 pub use sdf::{clamp_scissor, SdfBatch, SdfPrimitive};
 pub use sprite::{BlendMode, PagedSprite, SpriteInstance};

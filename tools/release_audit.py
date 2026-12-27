@@ -14,6 +14,7 @@ import hashlib
 import os
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 import zipfile
@@ -139,6 +140,9 @@ ANDROID_SHELL_EXCLUDED_FONTS = frozenset(
     )
 )
 FORBIDDEN_SAVE_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+IOS_SHELL_ENGINE_ONLY_NAME_RE = re.compile(
+    r"ImoutoLife-.*-shell-ios-arm64-unsigned.*\.ipa$", re.IGNORECASE
+)
 IOS_SHELL_IPA_GLOB = "ImoutoLife-*-shell-ios-arm64-unsigned*.ipa"
 IOS_SHELL_LANDSCAPE_ORIENTATIONS = frozenset(
     {
@@ -146,6 +150,10 @@ IOS_SHELL_LANDSCAPE_ORIENTATIONS = frozenset(
         "UIInterfaceOrientationLandscapeRight",
     }
 )
+MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
+FAT_MAGIC_BE = b"\xca\xfe\xba\xbe"
+FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
 
 
 def _posix(path: Path, root: Path) -> str:
@@ -161,10 +169,20 @@ def _is_forbidden_save_name(name: str) -> bool:
     return FORBIDDEN_SAVE_RE.match(base) is not None
 
 
-def _scan_name(relative: str, errors: list[str], label: str) -> None:
+def _scan_name(
+    relative: str,
+    errors: list[str],
+    label: str,
+    *,
+    platform: str = "generic",
+) -> None:
     if _is_forbidden_save_name(relative):
         errors.append(f"{label}: forbidden save artifact (SaveData*.sav): {relative}")
     normalized = relative.replace("\\", "/")
+    if platform != "ios-shell" and IOS_SHELL_ENGINE_ONLY_NAME_RE.search(normalized):
+        errors.append(
+            f"{label}: forbidden engine-only iOS shell IPA on platform {platform}: {relative}"
+        )
     for pattern_label, pattern in FORBIDDEN_PATTERNS:
         if pattern.search(normalized):
             errors.append(f"{label}: forbidden {pattern_label}: {relative}")
@@ -416,30 +434,67 @@ def _verify_windows_archive_directory(path: Path, errors: list[str]) -> None:
             )
 
 
-def _verify_ios_ipa_has_data(
-    names: list[str], relative: str, errors: list[str]
-) -> None:
-    all_apps: set[str] = set()
-    basic_data_apps: set[str] = set()
-    for raw_name in names:
-        name = raw_name.replace("\\", "/")
-        app_match = re.match(r"^Payload/([^/]+\.app)(?:/|$)", name)
-        if app_match:
-            all_apps.add(app_match.group(1))
-        data_match = re.match(r"^Payload/([^/]+\.app)/Data/BasicData(?:/|$)", name)
-        if data_match:
-            basic_data_apps.add(data_match.group(1))
-    if len(all_apps) != 1:
-        errors.append(
-            f"{relative}: iOS IPA must contain exactly one Payload/*.app bundle "
-            f"(found {len(all_apps)})"
-        )
+def _verify_macho_arm64(data: bytes, label: str, errors: list[str]) -> None:
+    if len(data) < 4:
+        errors.append(f"{label}: executable is too small to be a Mach-O binary")
         return
-    if len(basic_data_apps) != 1 or basic_data_apps != all_apps:
-        errors.append(
-            f"{relative}: iOS IPA missing unique Payload/*.app/Data/BasicData "
-            "(engine-only IPA rejected)"
-        )
+    magic = data[:4]
+    if magic == MACHO_MAGIC_64_LE:
+        if len(data) < 32:
+            errors.append(f"{label}: truncated 64-bit Mach-O header")
+            return
+        cputype = struct.unpack_from("<I", data, 4)[0]
+        if cputype != MACHO_CPU_TYPE_ARM64:
+            errors.append(
+                f"{label}: Mach-O executable is not arm64 (cputype=0x{cputype:08x})"
+            )
+        return
+
+    if magic in (FAT_MAGIC_BE, FAT_MAGIC_64_BE):
+        if len(data) < 8:
+            errors.append(f"{label}: truncated Fat Mach-O header")
+            return
+        nfat_arch = struct.unpack_from(">I", data, 4)[0]
+        is_fat64 = magic == FAT_MAGIC_64_BE
+        entry_size = 32 if is_fat64 else 20
+        header_end = 8 + nfat_arch * entry_size
+        if nfat_arch == 0 or header_end > len(data):
+            errors.append(
+                f"{label}: invalid or truncated Fat Mach-O header (nfat_arch={nfat_arch})"
+            )
+            return
+        for index in range(nfat_arch):
+            entry_offset = 8 + index * entry_size
+            if is_fat64:
+                cputype, _cpusubtype, slice_offset, slice_size, _align, _reserved = (
+                    struct.unpack_from(">IIQQII", data, entry_offset)
+                )
+            else:
+                cputype, _cpusubtype, slice_offset, slice_size, _align = (
+                    struct.unpack_from(">IIIII", data, entry_offset)
+                )
+            if cputype != MACHO_CPU_TYPE_ARM64:
+                continue
+            if (
+                slice_offset < header_end
+                or slice_size < 4
+                or slice_offset + slice_size > len(data)
+            ):
+                errors.append(
+                    f"{label}: Fat Mach-O arm64 slice out of bounds "
+                    f"(offset={slice_offset}, size={slice_size}, len={len(data)})"
+                )
+                return
+            if data[slice_offset : slice_offset + 4] != MACHO_MAGIC_64_LE:
+                errors.append(
+                    f"{label}: Fat Mach-O arm64 slice does not start with 64-bit Mach-O magic"
+                )
+                return
+            return
+        errors.append(f"{label}: Fat Mach-O does not contain an arm64 slice")
+        return
+
+    errors.append(f"{label}: executable is not a 64-bit arm64 Mach-O binary")
 
 
 def _validate_staging_rel_path(rel_path: str) -> str | None:
@@ -657,12 +712,13 @@ def _verify_android_shell_apk(
                         )
 
 
-def _verify_ios_shell_ipa(
-    archive: zipfile.ZipFile,
+def _collect_ios_ipa_members(
     infos: list[zipfile.ZipInfo],
     relative: str,
     errors: list[str],
-) -> None:
+    *,
+    engine_only: bool,
+) -> tuple[set[str], dict[str, zipfile.ZipInfo]]:
     app_names: set[str] = set()
     file_infos: dict[str, zipfile.ZipInfo] = {}
     flagged_data: set[str] = set()
@@ -689,6 +745,12 @@ def _verify_ios_shell_ipa(
                 errors.append(f"{relative}: IPA entry outside Payload/: {normalized}")
             elif len(parts) >= 2 and parts[1].endswith(".app"):
                 app_names.add(parts[1])
+                if engine_only and len(parts) >= 3 and parts[2].casefold() == "data":
+                    if normalized not in flagged_data:
+                        flagged_data.add(normalized)
+                        errors.append(
+                            f"{relative}: engine-only IPA must not contain Data/ payload: {normalized}"
+                        )
             continue
 
         if normalized in file_infos:
@@ -699,32 +761,46 @@ def _verify_ios_shell_ipa(
             errors.append(f"{relative}: IPA file member outside Payload/*.app/: {normalized}")
         else:
             app_names.add(parts[1])
-            if parts[2] == "Data" and normalized not in flagged_data:
+            if engine_only and parts[2].casefold() == "data" and normalized not in flagged_data:
                 flagged_data.add(normalized)
                 errors.append(
                     f"{relative}: engine-only IPA must not contain Data/ payload: {normalized}"
                 )
-        if "BasicData" in parts or parts[-1].lower() == "media.pak":
-            if normalized not in flagged_data:
-                flagged_data.add(normalized)
-                errors.append(
-                    f"{relative}: engine-only IPA contains game data asset (media.pak/BasicData): {normalized}"
-                )
-        if parts[-1].lower().endswith(".sav") and not _is_forbidden_save_name(normalized):
-            errors.append(f"{relative}: engine-only IPA contains .sav file: {normalized}")
 
-    if len(app_names) != 1:
-        errors.append(
-            f"{relative}: iOS shell IPA must contain exactly one Payload/*.app bundle "
-            f"(found {len(app_names)})"
-        )
-        return
+        base_cf = parts[-1].casefold() if parts else ""
+        if engine_only:
+            if any(part.casefold() == "basicdata" for part in parts) or base_cf == "media.pak":
+                if normalized not in flagged_data:
+                    flagged_data.add(normalized)
+                    errors.append(
+                        f"{relative}: engine-only IPA contains game data asset (media.pak/BasicData): {normalized}"
+                    )
+            if (
+                base_cf.endswith(".sav.prev")
+                or base_cf == "_bg_resume.sav"
+                or (base_cf.endswith(".sav") and not _is_forbidden_save_name(normalized))
+            ):
+                errors.append(f"{relative}: engine-only IPA contains forbidden .sav file: {normalized}")
+        else:
+            # SaveData*.sav is reported once by _scan_name.
+            if base_cf.endswith(".sav.prev") or base_cf == "_bg_resume.sav":
+                errors.append(f"{relative}: iOS IPA contains forbidden save artifact: {normalized}")
 
-    app_name = next(iter(app_names))
-    prefix = f"Payload/{app_name}"
+    return app_names, file_infos
+
+
+def _verify_ios_plist_and_executable(
+    archive: zipfile.ZipFile,
+    file_infos: dict[str, zipfile.ZipInfo],
+    prefix: str,
+    relative: str,
+    errors: list[str],
+    *,
+    kind_label: str,
+) -> None:
     plist_info = file_infos.get(f"{prefix}/Info.plist")
     if plist_info is None or plist_info.file_size <= 0:
-        errors.append(f"{relative}: iOS shell IPA missing non-empty {prefix}/Info.plist")
+        errors.append(f"{relative}: {kind_label} missing non-empty {prefix}/Info.plist")
         return
 
     try:
@@ -760,6 +836,18 @@ def _verify_ios_shell_ipa(
         if plist.get(sharing_key) is not True:
             errors.append(f"{relative}: Info.plist {sharing_key} must be true")
 
+    icons = plist.get("CFBundleIcons")
+    has_bundle_icons = isinstance(icons, dict) and len(icons) > 0
+    icon_name = plist.get("CFBundleIconName")
+    has_icon_name = isinstance(icon_name, str) and bool(icon_name.strip())
+    assets_car = file_infos.get(f"{prefix}/Assets.car")
+    has_assets_car = assets_car is not None and assets_car.file_size > 0
+    if not (has_bundle_icons or (has_icon_name and has_assets_car)):
+        errors.append(
+            f"{relative}: {kind_label} missing home screen icon metadata "
+            "(requires non-empty CFBundleIcons dict or CFBundleIconName with non-empty Assets.car)"
+        )
+
     exec_name = plist.get("CFBundleExecutable")
     if (
         not isinstance(exec_name, str)
@@ -773,12 +861,90 @@ def _verify_ios_shell_ipa(
     bin_info = file_infos.get(f"{prefix}/{exec_name}")
     if bin_info is None or bin_info.file_size <= 0:
         errors.append(
-            f"{relative}: iOS shell IPA missing non-empty executable {prefix}/{exec_name}"
+            f"{relative}: {kind_label} missing non-empty executable {prefix}/{exec_name}"
         )
         return
     if ((bin_info.external_attr >> 16) & 0o111) == 0:
         errors.append(
             f"{relative}: executable {prefix}/{exec_name} lacks Unix executable mode in IPA"
+        )
+    try:
+        bin_bytes = archive.read(bin_info)
+    except (KeyError, OSError, RuntimeError) as error:
+        errors.append(f"{relative}: cannot read executable {prefix}/{exec_name}: {error}")
+        return
+    _verify_macho_arm64(bin_bytes, f"{relative}!{prefix}/{exec_name}", errors)
+
+
+def _verify_ios_shell_ipa(
+    archive: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    relative: str,
+    errors: list[str],
+) -> None:
+    app_names, file_infos = _collect_ios_ipa_members(
+        infos, relative, errors, engine_only=True
+    )
+    if len(app_names) != 1:
+        errors.append(
+            f"{relative}: iOS shell IPA must contain exactly one Payload/*.app bundle "
+            f"(found {len(app_names)})"
+        )
+        return
+
+    app_name = next(iter(app_names))
+    prefix = f"Payload/{app_name}"
+    _verify_ios_plist_and_executable(
+        archive, file_infos, prefix, relative, errors, kind_label="iOS shell IPA"
+    )
+
+
+def _verify_ios_ipa(
+    archive: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    relative: str,
+    errors: list[str],
+) -> None:
+    app_names, file_infos = _collect_ios_ipa_members(
+        infos, relative, errors, engine_only=False
+    )
+    if len(app_names) != 1:
+        errors.append(
+            f"{relative}: iOS IPA must contain exactly one Payload/*.app bundle "
+            f"(found {len(app_names)})"
+        )
+        return
+
+    app_name = next(iter(app_names))
+    prefix = f"Payload/{app_name}"
+    _verify_ios_plist_and_executable(
+        archive, file_infos, prefix, relative, errors, kind_label="iOS IPA"
+    )
+
+    basic_prefix = f"{prefix}/Data/BasicData/"
+    if not any(
+        name == f"{prefix}/Data/BasicData" or name.startswith(basic_prefix)
+        for name in file_infos
+    ):
+        errors.append(
+            f"{relative}: iOS IPA missing {prefix}/Data/BasicData (engine-only IPA rejected)"
+        )
+
+    media_info = file_infos.get(f"{prefix}/Data/media.pak")
+    if media_info is None or media_info.file_size <= 0:
+        errors.append(
+            f"{relative}: iOS IPA missing non-empty {prefix}/Data/media.pak"
+        )
+    elif media_info.compress_type != zipfile.ZIP_STORED:
+        errors.append(
+            f"{relative}: {prefix}/Data/media.pak must be uncompressed (STORE), "
+            f"got compress_type={media_info.compress_type}"
+        )
+
+    system_save_info = file_infos.get(f"{prefix}/Data/Save/System.sav")
+    if system_save_info is None or system_save_info.file_size <= 0:
+        errors.append(
+            f"{relative}: iOS IPA missing non-empty {prefix}/Data/Save/System.sav"
         )
 
 
@@ -797,9 +963,7 @@ def _audit_archive(
                 errors.append(f"{relative}: corrupt ZIP entry: {bad}")
             infos = archive.infolist()
             if platform == "ios" and path.suffix.lower() == ".ipa":
-                _verify_ios_ipa_has_data(
-                    [info.filename for info in infos], relative, errors
-                )
+                _verify_ios_ipa(archive, infos, relative, errors)
             elif platform == "ios-shell" and path.suffix.lower() == ".ipa":
                 _verify_ios_shell_ipa(archive, infos, relative, errors)
             elif platform == "android-shell" and path.suffix.lower() == ".apk":
@@ -812,7 +976,7 @@ def _audit_archive(
                     and name in ANDROID_ALLOWED_STOCK_RESOURCES
                 ):
                     continue
-                _scan_name(name, errors, f"{relative}!")
+                _scan_name(name, errors, f"{relative}!", platform=platform)
                 suffix = PurePosixPath(name).suffix.lower()
                 if suffix in EXPORT_PACK_SUFFIXES:
                     try:
@@ -863,7 +1027,7 @@ def _audit_path(
         relative = path.name
         stats["files"] += 1
         stats["bytes"] += path.stat().st_size
-        _scan_name(relative, errors, "payload")
+        _scan_name(relative, errors, "payload", platform=platform)
         suffix = path.suffix.lower()
         if suffix in ARCHIVE_SUFFIXES:
             _audit_archive(path, relative, errors, stats, platform=platform)
@@ -950,7 +1114,7 @@ def _audit_path(
         relative = _posix(item, root)
         stats["files"] += 1
         stats["bytes"] += item.stat().st_size
-        _scan_name(relative, errors, "payload")
+        _scan_name(relative, errors, "payload", platform=platform)
         suffix = item.suffix.lower()
         if suffix in ARCHIVE_SUFFIXES:
             _audit_archive(item, relative, errors, stats, platform=platform)

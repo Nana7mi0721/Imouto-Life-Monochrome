@@ -49,6 +49,14 @@ pub fn last_ios_target_fps() -> u32 {
     IOS_LAST_TARGET_FPS.load(Ordering::Relaxed)
 }
 
+/// Pauses or resumes the shared `CADisplayLink` on iOS (no-op on other targets).
+pub fn set_ios_display_link_paused(paused: bool) {
+    #[cfg(target_os = "ios")]
+    imp::set_display_link_paused(paused);
+    #[cfg(not(target_os = "ios"))]
+    let _ = paused;
+}
+
 /// Reads `UIScreen.mainScreen.maximumFramesPerSecond` on iOS (falling back to `60.0`
 /// when non-positive or non-finite); returns `60.0` on non-iOS hosts.
 #[must_use]
@@ -118,6 +126,27 @@ mod imp {
         unsafe { f(recv, op) }
     }
 
+    fn send_bool(recv: Id, op: Sel) -> bool {
+        let f: unsafe extern "C" fn(Id, Sel) -> bool =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `recv` implements `op` returning Objective-C `BOOL` (`bool` on arm64 iOS).
+        unsafe { f(recv, op) }
+    }
+
+    fn send_void(recv: Id, op: Sel) {
+        let f: unsafe extern "C" fn(Id, Sel) =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `recv` is a live ObjC object implementing void selector `op`.
+        unsafe { f(recv, op) }
+    }
+
+    fn send_void_bool(recv: Id, op: Sel, flag: bool) {
+        let f: unsafe extern "C" fn(Id, Sel, bool) =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // SAFETY: `setPaused:` takes `BOOL` (`bool` on arm64 iOS) and returns void.
+        unsafe { f(recv, op, flag) }
+    }
+
     fn send_isize(recv: Id, op: Sel) -> isize {
         let f: unsafe extern "C" fn(Id, Sel) -> isize =
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
@@ -144,6 +173,14 @@ mod imp {
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
         // SAFETY: `setPreferredFrameRateRange:` takes one by-value `CAFrameRateRange` (3 x f32 HFA).
         unsafe { f(recv, op, range) }
+    }
+
+    fn is_main_thread() -> bool {
+        let cls = unsafe { objc_getClass(c"NSThread".as_ptr()) };
+        if cls.is_null() {
+            return false;
+        }
+        send_bool(cls, sel(b"isMainThread\0"))
     }
 
     extern "C" fn tick(_: Id, _: Sel, _: Id) {}
@@ -189,6 +226,7 @@ mod imp {
         let display_link_cls = unsafe { objc_getClass(c"CADisplayLink".as_ptr()) };
         let run_loop_cls = unsafe { objc_getClass(c"NSRunLoop".as_ptr()) };
         if display_link_cls.is_null() || run_loop_cls.is_null() {
+            send_void(instance, sel(b"release\0"));
             return std::ptr::null_mut();
         }
         let link = send_id_target_sel(
@@ -197,6 +235,8 @@ mod imp {
             instance,
             sel(b"tick:\0"),
         );
+        // `displayLinkWithTarget:selector:` retains `instance`; drop the +1 alloc reference.
+        send_void(instance, sel(b"release\0"));
         if link.is_null() {
             return std::ptr::null_mut();
         }
@@ -225,6 +265,9 @@ mod imp {
     }
 
     pub(super) fn apply_preferred_frame_rate(fps: u32) {
+        if !is_main_thread() {
+            return;
+        }
         let link = shared_display_link();
         if link.is_null() {
             return;
@@ -238,7 +281,28 @@ mod imp {
         send_void_range(link, sel(b"setPreferredFrameRateRange:\0"), range);
     }
 
+    pub(super) fn set_display_link_paused(paused: bool) {
+        if !is_main_thread() {
+            return;
+        }
+        let link = if paused {
+            match DISPLAY_LINK.get() {
+                Some(&raw) => raw as Id,
+                None => return,
+            }
+        } else {
+            shared_display_link()
+        };
+        if link.is_null() {
+            return;
+        }
+        send_void_bool(link, sel(b"setPaused:\0"), paused);
+    }
+
     pub(super) fn query_max_refresh_hz() -> f32 {
+        if !is_main_thread() {
+            return 0.0;
+        }
         let screen_cls = unsafe { objc_getClass(c"UIScreen".as_ptr()) };
         if screen_cls.is_null() {
             return 0.0;
@@ -304,5 +368,12 @@ mod tests {
         let hz = query_ios_max_refresh_hz();
         assert!(hz.is_finite() && hz > 0.0);
         assert_eq!(hz, 60.0);
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn set_ios_display_link_paused_non_ios_stub_is_noop() {
+        set_ios_display_link_paused(true);
+        set_ios_display_link_paused(false);
     }
 }

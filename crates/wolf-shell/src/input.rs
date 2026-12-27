@@ -57,6 +57,12 @@ pub const TOUCH_TAP_MAX_MOVE: f32 = 24.0;
 /// Maximum travel in logical pixels for a two-finger cancel tap.
 pub const TOUCH_TWO_FINGER_MAX_MOVE: f32 = 36.0;
 
+/// Maximum time between two single-finger taps to register a double-tap back gesture.
+pub const TOUCH_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(300);
+
+/// Maximum distance in logical pixels between two taps to register a double-tap back gesture.
+pub const TOUCH_DOUBLE_TAP_MAX_DIST: f32 = 48.0;
+
 /// Context evaluated by the 6-branch Escape key router.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EscapeContext {
@@ -472,6 +478,8 @@ pub enum TouchGesture {
     SingleTap([i32; 2]),
     /// Two-finger tap mapped to a right-click cancel.
     TwoFingerCancel,
+    /// Rapid double-tap in an allowed menu/map context mapped to a right-click cancel.
+    DoubleTapCancel,
 }
 
 /// Input snapshot consumed once per 60 Hz logic frame.
@@ -522,9 +530,17 @@ pub struct InputRouter {
     touches: Vec<TouchContact>,
     touch_max_fingers: usize,
     touch_max_move: f32,
+    touch_hold_skip_active: bool,
+    touch_hold_fired: bool,
+    touch_hold_no_msg_since: Option<Instant>,
+    last_single_tap: Option<(Instant, [f32; 2])>,
+    mouse_left_pressed_at: Option<Instant>,
+    mouse_left_press_pos: [f32; 2],
+    mouse_left_max_move: f32,
+    mouse_hold_skip_active: bool,
+    mouse_hold_fired: bool,
+    mouse_hold_no_msg_since: Option<Instant>,
     hold_skip_active: bool,
-    hold_skip_fired: bool,
-    hold_skip_no_msg_since: Option<Instant>,
 }
 
 impl Default for InputRouter {
@@ -549,9 +565,17 @@ impl InputRouter {
             touches: Vec::new(),
             touch_max_fingers: 0,
             touch_max_move: 0.0,
+            touch_hold_skip_active: false,
+            touch_hold_fired: false,
+            touch_hold_no_msg_since: None,
+            last_single_tap: None,
+            mouse_left_pressed_at: None,
+            mouse_left_press_pos: [0.0, 0.0],
+            mouse_left_max_move: 0.0,
+            mouse_hold_skip_active: false,
+            mouse_hold_fired: false,
+            mouse_hold_no_msg_since: None,
             hold_skip_active: false,
-            hold_skip_fired: false,
-            hold_skip_no_msg_since: None,
         }
     }
 
@@ -650,6 +674,13 @@ impl InputRouter {
         self.mouse_latched_pos = None;
         self.wheel_delta = 0;
         self.reset_touch_state();
+        self.reset_mouse_hold_state();
+        self.clear_double_tap_history();
+    }
+
+    /// Clears recorded single-tap history so the next tap cannot complete a double-tap.
+    pub fn clear_double_tap_history(&mut self) {
+        self.last_single_tap = None;
     }
 
     /// Records a new touch contact at `pos` (in logical pixels).
@@ -669,7 +700,8 @@ impl InputRouter {
         }
         self.touch_max_fingers = self.touch_max_fingers.max(self.touches.len());
         if self.touch_max_fingers >= 2 {
-            self.stop_hold_skip();
+            self.stop_touch_hold_skip();
+            self.clear_double_tap_history();
         }
     }
 
@@ -681,15 +713,30 @@ impl InputRouter {
             if dist > self.touch_max_move {
                 self.touch_max_move = dist;
             }
-            if self.touch_max_move >= TOUCH_TAP_MAX_MOVE && self.hold_skip_active {
-                self.stop_hold_skip();
+            if self.touch_max_move >= TOUCH_TAP_MAX_MOVE {
+                self.clear_double_tap_history();
+                if self.touch_hold_skip_active {
+                    self.stop_touch_hold_skip();
+                }
             }
         }
     }
 
     /// Ends a touch contact and evaluates single-tap / two-finger cancel gestures when
     /// the last finger lifts.
-    pub fn on_touch_end(&mut self, id: u64, pos: [f32; 2], _now: Instant) -> TouchGesture {
+    pub fn on_touch_end(&mut self, id: u64, pos: [f32; 2], now: Instant) -> TouchGesture {
+        self.on_touch_end_with_context(id, pos, now, false)
+    }
+
+    /// Ends a touch contact and evaluates single-tap, double-tap cancel (when
+    /// `allow_double_tap_back` is true), or two-finger cancel when the last finger lifts.
+    pub fn on_touch_end_with_context(
+        &mut self,
+        id: u64,
+        pos: [f32; 2],
+        now: Instant,
+        allow_double_tap_back: bool,
+    ) -> TouchGesture {
         let Some(idx) = self.touches.iter().position(|c| c.id == id) else {
             return TouchGesture::None;
         };
@@ -698,23 +745,43 @@ impl InputRouter {
         if dist > self.touch_max_move {
             self.touch_max_move = dist;
         }
+        if self.touch_max_move >= TOUCH_TAP_MAX_MOVE {
+            self.clear_double_tap_history();
+        }
         if !self.touches.is_empty() {
             return TouchGesture::None;
         }
 
         let max_fingers = self.touch_max_fingers;
         let max_move = self.touch_max_move;
-        let hold_consumed = self.hold_skip_active || self.hold_skip_fired;
+        let hold_consumed = self.touch_hold_skip_active || self.touch_hold_fired;
         self.reset_touch_state();
 
         if hold_consumed {
+            self.clear_double_tap_history();
             return TouchGesture::None;
         }
         if max_fingers >= 2 && max_move < TOUCH_TWO_FINGER_MAX_MOVE {
+            self.clear_double_tap_history();
             self.mouse_latched |= MOUSE_RIGHT;
             return TouchGesture::TwoFingerCancel;
         }
         if max_fingers == 1 && max_move < TOUCH_TAP_MAX_MOVE {
+            if allow_double_tap_back {
+                if let Some((prev_t, prev_pos)) = self.last_single_tap {
+                    if now.saturating_duration_since(prev_t) <= TOUCH_DOUBLE_TAP_WINDOW
+                        && hypot(pos[0] - prev_pos[0], pos[1] - prev_pos[1])
+                            <= TOUCH_DOUBLE_TAP_MAX_DIST
+                    {
+                        self.clear_double_tap_history();
+                        self.mouse_latched |= MOUSE_RIGHT;
+                        return TouchGesture::DoubleTapCancel;
+                    }
+                }
+                self.last_single_tap = Some((now, pos));
+            } else {
+                self.clear_double_tap_history();
+            }
             let tap = [
                 (pos[0].round() as i32).clamp(0, 1023),
                 (pos[1].round() as i32).clamp(0, 575),
@@ -724,6 +791,7 @@ impl InputRouter {
             self.mouse_latched_pos = Some(tap);
             return TouchGesture::SingleTap(tap);
         }
+        self.clear_double_tap_history();
         TouchGesture::None
     }
 
@@ -732,6 +800,7 @@ impl InputRouter {
         self.touches.retain(|c| c.id != id);
         if self.touches.is_empty() {
             self.reset_touch_state();
+            self.clear_double_tap_history();
         }
     }
 
@@ -749,6 +818,7 @@ impl InputRouter {
         let pruned = before - self.touches.len();
         if pruned > 0 && self.touches.is_empty() {
             self.reset_touch_state();
+            self.clear_double_tap_history();
         }
         pruned
     }
@@ -756,35 +826,35 @@ impl InputRouter {
     /// Advances touch long-press fast-forward detection and orphan pruning.
     ///
     /// Engages hold-to-skip after [`LONG_PRESS_THRESHOLD`] (380 ms) of a stationary
-    /// single finger while dialogue is active, refreshes `last_seen` on active ticks so
-    /// stationary holds longer than 15 s are not misclassified as orphan contacts, and
-    /// stops hold-to-skip when `choices_active` or `overlay_open` is true or after
-    /// [`HOLD_SKIP_NO_MSG_GRACE`] without an active dialogue message.
+    /// single finger while dialogue or a transition is active, refreshes `last_seen` on
+    /// active ticks so stationary holds longer than 15 s are not misclassified as orphan
+    /// contacts, and stops hold-to-skip when `choices_active` or `overlay_open` is true
+    /// or after [`HOLD_SKIP_NO_MSG_GRACE`] without active dialogue/transition.
     pub fn update_touch_hold(
         &mut self,
         now: Instant,
         choices_active: bool,
-        message_active: bool,
+        dialogue_or_transition_active: bool,
         overlay_open: bool,
     ) -> bool {
         if choices_active || overlay_open {
-            self.stop_hold_skip();
+            self.stop_touch_hold_skip();
             self.prune_orphan_touches(now);
             return false;
         }
 
-        if self.hold_skip_active {
+        if self.touch_hold_skip_active {
             if self.touches.len() != 1 || self.touch_max_move >= TOUCH_TAP_MAX_MOVE {
-                self.stop_hold_skip();
+                self.stop_touch_hold_skip();
                 self.prune_orphan_touches(now);
                 return false;
             }
-            if message_active {
-                self.hold_skip_no_msg_since = None;
+            if dialogue_or_transition_active {
+                self.touch_hold_no_msg_since = None;
             } else {
-                let since = *self.hold_skip_no_msg_since.get_or_insert(now);
+                let since = *self.touch_hold_no_msg_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= HOLD_SKIP_NO_MSG_GRACE {
-                    self.stop_hold_skip();
+                    self.stop_touch_hold_skip();
                     self.prune_orphan_touches(now);
                     return false;
                 }
@@ -800,23 +870,112 @@ impl InputRouter {
         if self.touches.len() == 1
             && self.touch_max_fingers == 1
             && self.touch_max_move < TOUCH_TAP_MAX_MOVE
-            && message_active
-            && !self.hold_skip_fired
+            && dialogue_or_transition_active
+            && !self.touch_hold_fired
         {
             let contact = self.touches[0];
             if now.saturating_duration_since(contact.started_at) >= LONG_PRESS_THRESHOLD {
-                self.hold_skip_active = true;
-                self.hold_skip_fired = true;
-                self.hold_skip_no_msg_since = None;
+                self.touch_hold_skip_active = true;
+                self.touch_hold_fired = true;
+                self.touch_hold_no_msg_since = None;
+                self.clear_double_tap_history();
+                self.sync_hold_skip_active();
             }
         }
-        self.hold_skip_active
+        self.touch_hold_skip_active
     }
 
-    /// Stops touch long-press fast-forward without discarding active touch tracking.
+    /// Records a left mouse button press at `pos` (in logical pixels) for long-press detection.
+    pub fn on_mouse_left_down(&mut self, pos: [f32; 2], now: Instant) {
+        self.mouse_left_pressed_at = Some(now);
+        self.mouse_left_press_pos = pos;
+        self.mouse_left_max_move = 0.0;
+        self.mouse_hold_skip_active = false;
+        self.mouse_hold_fired = false;
+        self.mouse_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
+    }
+
+    /// Updates cursor travel while left mouse button is held and stops mouse hold-skip on drag.
+    pub fn on_mouse_move(&mut self, pos: [f32; 2]) {
+        if self.mouse_left_pressed_at.is_some() {
+            let dist = hypot(
+                pos[0] - self.mouse_left_press_pos[0],
+                pos[1] - self.mouse_left_press_pos[1],
+            );
+            if dist > self.mouse_left_max_move {
+                self.mouse_left_max_move = dist;
+            }
+            if self.mouse_left_max_move >= TOUCH_TAP_MAX_MOVE && self.mouse_hold_skip_active {
+                self.stop_mouse_hold_skip();
+            }
+        }
+    }
+
+    /// Clears left mouse button hold tracking on button release.
+    pub fn on_mouse_left_up(&mut self) {
+        self.reset_mouse_hold_state();
+    }
+
+    /// Advances mouse left-button long-press fast-forward detection.
+    ///
+    /// Engages hold-to-skip after [`LONG_PRESS_THRESHOLD`] (380 ms) of a stationary left
+    /// press while dialogue or a transition is active, and stops on release, movement
+    /// `>= TOUCH_TAP_MAX_MOVE`, `choices_active || overlay_open`, or after
+    /// [`HOLD_SKIP_NO_MSG_GRACE`] once `dialogue_or_transition_active` turns false.
+    pub fn update_mouse_hold(
+        &mut self,
+        now: Instant,
+        choices_active: bool,
+        dialogue_or_transition_active: bool,
+        overlay_open: bool,
+    ) -> bool {
+        if choices_active || overlay_open {
+            self.stop_mouse_hold_skip();
+            return false;
+        }
+
+        if self.mouse_hold_skip_active {
+            if self.mouse_left_pressed_at.is_none()
+                || self.mouse_left_max_move >= TOUCH_TAP_MAX_MOVE
+            {
+                self.stop_mouse_hold_skip();
+                return false;
+            }
+            if dialogue_or_transition_active {
+                self.mouse_hold_no_msg_since = None;
+            } else {
+                let since = *self.mouse_hold_no_msg_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HOLD_SKIP_NO_MSG_GRACE {
+                    self.stop_mouse_hold_skip();
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if let Some(pressed_at) = self.mouse_left_pressed_at {
+            if self.mouse_left_max_move < TOUCH_TAP_MAX_MOVE
+                && dialogue_or_transition_active
+                && !self.mouse_hold_fired
+                && now.saturating_duration_since(pressed_at) >= LONG_PRESS_THRESHOLD
+            {
+                self.mouse_hold_skip_active = true;
+                self.mouse_hold_fired = true;
+                self.mouse_hold_no_msg_since = None;
+                self.sync_hold_skip_active();
+            }
+        }
+        self.mouse_hold_skip_active
+    }
+
+    /// Stops touch and mouse long-press fast-forward without discarding active contact tracking.
     pub fn stop_hold_skip(&mut self) {
-        self.hold_skip_active = false;
-        self.hold_skip_no_msg_since = None;
+        self.touch_hold_skip_active = false;
+        self.touch_hold_no_msg_since = None;
+        self.mouse_hold_skip_active = false;
+        self.mouse_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
     }
 
     /// Number of currently tracked touch contacts.
@@ -825,19 +984,46 @@ impl InputRouter {
         self.touches.len()
     }
 
-    /// Whether touch long-press fast-forward is currently active.
+    /// Whether touch or mouse long-press fast-forward is currently active.
     #[must_use]
     pub const fn is_hold_skip_active(&self) -> bool {
         self.hold_skip_active
+    }
+
+    fn sync_hold_skip_active(&mut self) {
+        self.hold_skip_active = self.touch_hold_skip_active || self.mouse_hold_skip_active;
+    }
+
+    fn stop_touch_hold_skip(&mut self) {
+        self.touch_hold_skip_active = false;
+        self.touch_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
+    }
+
+    fn stop_mouse_hold_skip(&mut self) {
+        self.mouse_hold_skip_active = false;
+        self.mouse_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
     }
 
     fn reset_touch_state(&mut self) {
         self.touches.clear();
         self.touch_max_fingers = 0;
         self.touch_max_move = 0.0;
-        self.hold_skip_active = false;
-        self.hold_skip_fired = false;
-        self.hold_skip_no_msg_since = None;
+        self.touch_hold_skip_active = false;
+        self.touch_hold_fired = false;
+        self.touch_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
+    }
+
+    fn reset_mouse_hold_state(&mut self) {
+        self.mouse_left_pressed_at = None;
+        self.mouse_left_press_pos = [0.0, 0.0];
+        self.mouse_left_max_move = 0.0;
+        self.mouse_hold_skip_active = false;
+        self.mouse_hold_fired = false;
+        self.mouse_hold_no_msg_since = None;
+        self.sync_hold_skip_active();
     }
 }
 
@@ -1322,6 +1508,291 @@ mod tests {
             1
         );
         assert_eq!(router.active_touch_count(), 0);
+        assert!(!router.is_hold_skip_active());
+    }
+
+    #[test]
+    fn double_tap_back_fires_in_allowed_context_and_never_retriggers_on_triple_tap() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+
+        // Tap 1 emits SingleTap and latches MOUSE_LEFT.
+        router.on_touch_start(1, [400.0, 300.0], t0);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                1,
+                [400.0, 300.0],
+                t0 + Duration::from_millis(30),
+                true
+            ),
+            TouchGesture::SingleTap([400, 300])
+        );
+        let snap1 = router.consume_logic_frame_input();
+        assert_eq!(snap1.mouse_buttons, MOUSE_LEFT);
+
+        // Tap 2 within 300ms and 48px emits DoubleTapCancel and latches ONLY MOUSE_RIGHT.
+        let t2 = t0 + Duration::from_millis(200);
+        router.on_touch_start(2, [430.0, 320.0], t2);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                2,
+                [430.0, 320.0],
+                t2 + Duration::from_millis(20),
+                true
+            ),
+            TouchGesture::DoubleTapCancel
+        );
+        let snap2 = router.consume_logic_frame_input();
+        assert_eq!(snap2.mouse_buttons, MOUSE_RIGHT);
+        assert_eq!(snap2.mouse_buttons & MOUSE_LEFT, 0);
+
+        // Tap 3 immediately after does NOT re-trigger DoubleTapCancel.
+        let t3 = t2 + Duration::from_millis(100);
+        router.on_touch_start(3, [430.0, 320.0], t3);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                3,
+                [430.0, 320.0],
+                t3 + Duration::from_millis(20),
+                true
+            ),
+            TouchGesture::SingleTap([430, 320])
+        );
+        let snap3 = router.consume_logic_frame_input();
+        assert_eq!(snap3.mouse_buttons, MOUSE_LEFT);
+
+        // Exceeding 300ms window or 48px distance does not emit DoubleTapCancel.
+        let t4 = t3 + TOUCH_DOUBLE_TAP_WINDOW + Duration::from_millis(30);
+        router.on_touch_start(4, [430.0, 320.0], t4);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                4,
+                [430.0, 320.0],
+                t4 + Duration::from_millis(10),
+                true
+            ),
+            TouchGesture::SingleTap([430, 320])
+        );
+        let _ = router.consume_logic_frame_input();
+
+        let t5 = t4 + Duration::from_millis(100);
+        router.on_touch_start(5, [500.0, 320.0], t5);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                5,
+                [500.0, 320.0],
+                t5 + Duration::from_millis(10),
+                true
+            ),
+            TouchGesture::SingleTap([500, 320])
+        );
+        let _ = router.consume_logic_frame_input();
+
+        // Exact boundary (300ms, 48.0px) still counts as DoubleTapCancel.
+        let t6_end = t5 + Duration::from_millis(10) + TOUCH_DOUBLE_TAP_WINDOW;
+        router.on_touch_start(6, [548.0, 320.0], t6_end - Duration::from_millis(5));
+        assert_eq!(
+            router.on_touch_end_with_context(6, [548.0, 320.0], t6_end, true),
+            TouchGesture::DoubleTapCancel
+        );
+    }
+
+    #[test]
+    fn double_tap_back_suppressed_in_forbidden_contexts_and_cleared_by_drags_or_focus_loss() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+
+        // Tap 1 in forbidden context (dialogue/transition/choices/root-title/overlay).
+        router.on_touch_start(1, [200.0, 200.0], t0);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                1,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(20),
+                false
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+        // Tap 2 in allowed context right after does not pair with the forbidden tap.
+        router.on_touch_start(2, [200.0, 200.0], t0 + Duration::from_millis(80));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                2,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(100),
+                true
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+        // Tap 3 in forbidden context never fires DoubleTapCancel and clears history.
+        router.on_touch_start(3, [200.0, 200.0], t0 + Duration::from_millis(150));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                3,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(170),
+                false
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+        router.on_touch_start(4, [200.0, 200.0], t0 + Duration::from_millis(220));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                4,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(240),
+                true
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+
+        // Drag >= TOUCH_TAP_MAX_MOVE clears prior single-tap history.
+        router.on_touch_start(5, [200.0, 200.0], t0 + Duration::from_millis(300));
+        router.on_touch_move(5, [230.0, 200.0], t0 + Duration::from_millis(310));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                5,
+                [230.0, 200.0],
+                t0 + Duration::from_millis(320),
+                true
+            ),
+            TouchGesture::None
+        );
+        router.on_touch_start(6, [200.0, 200.0], t0 + Duration::from_millis(350));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                6,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(360),
+                true
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+
+        // Focus loss and explicit clear_double_tap_history wipe history.
+        router.clear_on_focus_loss();
+        router.on_touch_start(7, [200.0, 200.0], t0 + Duration::from_millis(400));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                7,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(410),
+                true
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+        router.clear_double_tap_history();
+        router.on_touch_start(8, [200.0, 200.0], t0 + Duration::from_millis(450));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                8,
+                [200.0, 200.0],
+                t0 + Duration::from_millis(460),
+                true
+            ),
+            TouchGesture::SingleTap([200, 200])
+        );
+
+        // TwoFingerCancel still works in both allowed and forbidden contexts and clears history.
+        let t_two = t0 + Duration::from_millis(500);
+        router.on_touch_start(9, [300.0, 200.0], t_two);
+        router.on_touch_start(10, [400.0, 200.0], t_two + Duration::from_millis(10));
+        assert_eq!(
+            router.on_touch_end_with_context(
+                9,
+                [300.0, 200.0],
+                t_two + Duration::from_millis(40),
+                false
+            ),
+            TouchGesture::None
+        );
+        assert_eq!(
+            router.on_touch_end_with_context(
+                10,
+                [400.0, 200.0],
+                t_two + Duration::from_millis(50),
+                false
+            ),
+            TouchGesture::TwoFingerCancel
+        );
+    }
+
+    #[test]
+    fn touch_and_mouse_hold_skip_lifecycle_and_independence() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+
+        // Never engages when dialogue_or_transition_active is false (title / save grid / map).
+        router.on_mouse_left_down([400.0, 300.0], t0);
+        assert!(!router.update_mouse_hold(t0 + LONG_PRESS_THRESHOLD, false, false, false));
+        assert!(!router.is_hold_skip_active());
+        router.on_mouse_left_up();
+
+        // Engages at 380ms during dialogue or transition.
+        router.on_mouse_left_down([400.0, 300.0], t0);
+        assert!(!router.update_mouse_hold(t0 + Duration::from_millis(379), false, true, false));
+        assert!(router.update_mouse_hold(t0 + LONG_PRESS_THRESHOLD, false, true, false));
+        assert!(router.is_hold_skip_active());
+        assert!(router.consume_logic_frame_input().hold_skip_active);
+
+        // update_touch_hold on desktop must NOT clobber active mouse hold-skip.
+        assert!(!router.update_touch_hold(t0 + Duration::from_millis(400), false, false, false));
+        assert!(router.is_hold_skip_active());
+
+        // Grace window keeps mouse hold-skip alive until 750ms after dialogue/transition ends.
+        let t_no_msg = t0 + Duration::from_millis(420);
+        assert!(router.update_mouse_hold(t_no_msg, false, false, false));
+        assert!(router.update_mouse_hold(
+            t_no_msg + Duration::from_millis(700),
+            false,
+            false,
+            false
+        ));
+        assert!(!router.update_mouse_hold(t_no_msg + HOLD_SKIP_NO_MSG_GRACE, false, false, false));
+        assert!(!router.is_hold_skip_active());
+        router.on_mouse_left_up();
+
+        // Movement >= TOUCH_TAP_MAX_MOVE stops active mouse hold-skip immediately.
+        let t1 = t0 + Duration::from_secs(2);
+        router.on_mouse_left_down([100.0, 100.0], t1);
+        assert!(router.update_mouse_hold(t1 + LONG_PRESS_THRESHOLD, false, true, false));
+        router.on_mouse_move([100.0 + TOUCH_TAP_MAX_MOVE, 100.0]);
+        assert!(!router.is_hold_skip_active());
+        assert!(!router.update_mouse_hold(t1 + Duration::from_millis(450), false, true, false));
+        router.on_mouse_left_up();
+
+        // Choices or overlay stops mouse hold-skip immediately; release stops it immediately.
+        let t2 = t0 + Duration::from_secs(4);
+        router.on_mouse_left_down([100.0, 100.0], t2);
+        assert!(router.update_mouse_hold(t2 + LONG_PRESS_THRESHOLD, false, true, false));
+        assert!(!router.update_mouse_hold(t2 + Duration::from_millis(400), false, true, true));
+        assert!(!router.is_hold_skip_active());
+        router.on_mouse_left_up();
+
+        let t3 = t0 + Duration::from_secs(6);
+        router.on_mouse_left_down([100.0, 100.0], t3);
+        assert!(router.update_mouse_hold(t3 + LONG_PRESS_THRESHOLD, false, true, false));
+        router.on_mouse_left_up();
+        assert!(!router.is_hold_skip_active());
+
+        // Touch hold does not engage when dialogue_or_transition_active is false,
+        // and update_mouse_hold must NOT clobber active touch hold-skip.
+        let t4 = t0 + Duration::from_secs(8);
+        router.on_touch_start(1, [300.0, 300.0], t4);
+        assert!(!router.update_touch_hold(t4 + LONG_PRESS_THRESHOLD, false, false, false));
+        assert!(router.update_touch_hold(t4 + LONG_PRESS_THRESHOLD, false, true, false));
+        assert!(router.is_hold_skip_active());
+        assert!(!router.update_mouse_hold(t4 + Duration::from_millis(400), true, false, true));
+        assert!(router.is_hold_skip_active());
+        assert_eq!(
+            router.on_touch_end_with_context(
+                1,
+                [300.0, 300.0],
+                t4 + Duration::from_millis(420),
+                true
+            ),
+            TouchGesture::None
+        );
         assert!(!router.is_hold_skip_active());
     }
 }

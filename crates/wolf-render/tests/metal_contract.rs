@@ -128,7 +128,7 @@ fn wait_idle_and_reconfigure_surface_are_safe_offscreen_and_repeated() {
     assert!(!r.has_surface());
 
     for _ in 0..3 {
-        r.wait_idle();
+        r.wait_idle().expect("wait_idle");
         r.reconfigure_surface();
     }
     assert!(!r.has_surface());
@@ -142,32 +142,32 @@ fn wait_idle_and_reconfigure_surface_are_safe_offscreen_and_repeated() {
     )]);
     r.present();
     for _ in 0..3 {
-        r.wait_idle();
+        r.wait_idle().expect("wait_idle");
     }
 
     let pixels = r.capture_swapchain_rgba().expect("swapchain capture");
     assert_eq!(pixel_at(&pixels, LOGICAL_W, 10, 10), [255, 255, 255, 255]);
     assert_eq!(pixel_at(&pixels, LOGICAL_W, 700, 100), [0, 0, 0, 255]);
 
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     r.reconfigure_surface();
     r.reconfigure_surface();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     assert!(!r.has_surface());
     assert!(!r.is_device_lost());
 
     r.resize(winit::dpi::PhysicalSize::new(0, 0));
     r.reconfigure_surface();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     r.resize(winit::dpi::PhysicalSize::new(640, 360));
     r.reconfigure_surface();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     let resized = r.capture_swapchain_rgba().expect("capture after resize");
     assert_eq!(resized.len(), 640 * 360 * 4);
 
     r.detach_surface();
     r.reconfigure_surface();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     assert!(!r.has_surface());
     assert_eq!(r.validation_error_count(), 0);
 }
@@ -308,7 +308,7 @@ fn pass2_5_glyphon_hidpi_text_renders_and_survives_idle_lifecycle_calls() {
             .with_colour([255, 255, 255]),
     };
     r.draw_paged_scene(&[], std::slice::from_ref(&text));
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     let first = r.capture_swapchain_rgba().expect("Pass 2.5 capture");
     assert!(
         r.game_hidpi_text_active(),
@@ -328,9 +328,9 @@ fn pass2_5_glyphon_hidpi_text_renders_and_survives_idle_lifecycle_calls() {
     assert!(r.game_hidpi_text_error().is_none());
 
     r.present();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     r.reconfigure_surface();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
 
     r.draw_paged_scene(&[], std::slice::from_ref(&text));
     let after = r
@@ -375,7 +375,7 @@ fn sprite_and_text_blend_modes_still_work_with_wait_idle() {
     ];
     r.draw_paged_scene(&sprites, &[]);
     r.present();
-    r.wait_idle();
+    r.wait_idle().expect("wait_idle");
     let pixels = r.capture_rgba().expect("logical capture");
     assert_eq!(pixel_at(&pixels, LOGICAL_W, 200, 200), [200, 0, 0, 255]);
     assert_eq!(pixel_at(&pixels, LOGICAL_W, 50, 50), [0, 200, 0, 255]);

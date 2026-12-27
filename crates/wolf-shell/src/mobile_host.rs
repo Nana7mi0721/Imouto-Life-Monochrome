@@ -345,7 +345,7 @@ impl MobileHostBridge {
             IOS_LIFECYCLE_DID_BECOME_ACTIVE => {
                 self.app_suspended = false;
                 self.set_activity_paused(false);
-                self.audio_interruption_paused = false;
+                // Preserve ShouldResume == NO until interruption ends or foreground tap resumes.
             }
             IOS_LIFECYCLE_MEMORY_WARNING => {
                 self.notify_memory_warning();
@@ -361,6 +361,7 @@ impl MobileHostBridge {
             self.audio_focus_ducked = false;
         } else if should_resume {
             self.audio_interruption_paused = false;
+            self.audio_route_needs_restart = true;
         }
     }
 
@@ -370,6 +371,7 @@ impl MobileHostBridge {
             return false;
         }
         self.audio_interruption_paused = false;
+        self.audio_route_needs_restart = true;
         !self.should_pause_audio()
     }
 
@@ -801,20 +803,45 @@ mod tests {
         bridge.notify_audio_interruption(true, false);
         assert!(bridge.audio_paused());
         assert!(bridge.is_audio_interruption_paused());
+        assert!(!bridge.audio_route_needs_restart());
 
-        // should_resume=false keeps pause until foreground interaction or DidBecomeActive.
+        // should_resume=false keeps pause across DidBecomeActive until foreground tap or resume.
         bridge.notify_audio_interruption(false, false);
+        assert!(bridge.audio_paused());
+        assert!(!bridge.audio_route_needs_restart());
+        bridge.apply_ios_lifecycle(IOS_LIFECYCLE_DID_BECOME_ACTIVE);
+        assert!(!bridge.is_app_suspended());
+        assert!(bridge.is_audio_interruption_paused());
         assert!(bridge.audio_paused());
         assert!(!bridge.request_resume_after_noisy());
         assert!(bridge.request_resume_after_interruption());
+        assert!(!bridge.is_audio_interruption_paused());
         assert!(!bridge.audio_paused());
+        assert!(bridge.audio_route_needs_restart());
+        assert!(bridge.take_audio_route_needs_restart());
+        assert!(!bridge.take_audio_route_needs_restart());
         assert!(!bridge.request_resume_after_interruption());
 
-        // should_resume=true resumes immediately when not backgrounded.
+        // should_resume=true clears pause and flags route restart so CoreAudio stream rebuilds.
         bridge.notify_audio_interruption(true, false);
         bridge.notify_audio_interruption(false, true);
         assert!(!bridge.is_audio_interruption_paused());
         assert!(!bridge.audio_paused());
+        assert!(bridge.audio_route_needs_restart());
+        assert!(bridge.take_audio_route_needs_restart());
+        assert!(!bridge.take_audio_route_needs_restart());
+
+        // DidBecomeActive also preserves active interruption pause prior to end notification.
+        bridge.notify_audio_interruption(true, false);
+        bridge.apply_ios_lifecycle(IOS_LIFECYCLE_WILL_RESIGN_ACTIVE);
+        assert!(bridge.is_app_suspended());
+        bridge.apply_ios_lifecycle(IOS_LIFECYCLE_DID_BECOME_ACTIVE);
+        assert!(!bridge.is_app_suspended());
+        assert!(bridge.is_audio_interruption_paused());
+        assert!(bridge.audio_paused());
+        bridge.notify_audio_interruption(false, true);
+        assert!(!bridge.is_audio_interruption_paused());
+        assert!(bridge.take_audio_route_needs_restart());
 
         // Audio route loss pauses immediately, flags restart, and emits noisy notice.
         bridge.notify_audio_route_lost();

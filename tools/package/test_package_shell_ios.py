@@ -8,6 +8,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,7 @@ class PackageShellIosTests(unittest.TestCase):
             "$(PRODUCT_NAME)": "ImoutoLife",
             "$(MARKETING_VERSION)": version,
             "$(CURRENT_PROJECT_VERSION)": "105",
+            "$(IPHONEOS_DEPLOYMENT_TARGET)": "15.0",
         }
 
         def render(value: object) -> object:
@@ -111,7 +113,10 @@ class PackageShellIosTests(unittest.TestCase):
 
         with (app / "Info.plist").open("wb") as handle:
             plistlib.dump(render(plist), handle)
-        (app / "ImoutoLife").write_bytes(b"#!/bin/sh\necho synthetic-wolf-shell\n")
+        (app / "ImoutoLife").write_bytes(
+            struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0)
+            + b"\x00" * 64
+        )
         os.chmod(app / "ImoutoLife", 0o755)
         (app / "Assets.car").write_bytes(b"SYNTHETIC-ASSET-CATALOG")
         (app / ".DS_Store").write_bytes(b"SHOULD-BE-EXCLUDED")
@@ -447,9 +452,41 @@ class PackageShellIosTests(unittest.TestCase):
         self.assertEqual(len(wolf_entries), 1)
         self.assertTrue(wolf_entries[0].replace("\\", "/").endswith("/custom-lib-dir"))
         ls_entries = [line for line in xcode_args if line.startswith("LIBRARY_SEARCH_PATHS=")]
-        self.assertEqual(len(ls_entries), 1)
-        self.assertIn("/custom-lib-dir", ls_entries[0].replace("\\", "/"))
-        self.assertIn("$(inherited)", ls_entries[0])
+        self.assertEqual(ls_entries, [])
+
+        # --lib with wrong .a basename must fail explicitly; libwolf_shell.a path succeeds.
+        wrong_a = self.root / "libwrong_name.a"
+        wrong_a.write_bytes(b"!<arch>\nFAKE-A\n")
+        bad_lib = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--lib",
+                str(wrong_a),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(self.root / "bad-lib-out"),
+                "--dry-run",
+            ],
+        )
+        self.assertNotEqual(bad_lib.returncode, 0)
+        self.assertIn("libwolf_shell.a", bad_lib.stderr)
+
+        exact_a = custom_lib_dir / "libwolf_shell.a"
+        good_lib = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--lib",
+                str(exact_a),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(self.root / "good-lib-out"),
+                "--dry-run",
+            ],
+        )
+        self.assertEqual(good_lib.returncode, 0, msg=good_lib.stderr)
+        self.assertIn("custom-lib-dir", good_lib.stdout.replace("\\", "/"))
 
         # DerivedData reuse path with --skip-xcodebuild and no --app-dir.
         derived2 = self.root / "reuse-derived"

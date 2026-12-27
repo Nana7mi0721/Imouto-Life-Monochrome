@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import plistlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,10 @@ REPO_ROOT = PACKAGE_DIR.parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
 import ios_inject_data  # noqa: E402
+
+
+def _make_macho_arm64() -> bytes:
+    return struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0)
 
 
 class IosInjectDataTests(unittest.TestCase):
@@ -31,11 +37,30 @@ class IosInjectDataTests(unittest.TestCase):
 
     def make_engine_ipa(self, name: str = "engine.ipa") -> Path:
         ipa = self.root / name
+        landscape = [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+        plist = {
+            "CFBundleExecutable": "ImoutoLife",
+            "CFBundleIdentifier": "com.inusuku.imoutolife",
+            "CFBundleShortVersionString": "0.1.5",
+            "CFBundleVersion": "1",
+            "CFBundleIconName": "AppIcon",
+            "CADisableMinimumFrameDurationOnPhone": True,
+            "UISupportedInterfaceOrientations": landscape,
+            "UISupportedInterfaceOrientations~ipad": landscape,
+            "UIFileSharingEnabled": True,
+            "LSSupportsOpeningDocumentsInPlace": True,
+        }
         with zipfile.ZipFile(ipa, "w") as archive:
-            archive.writestr(
-                "Payload/Test.app/Info.plist",
-                "<?xml version='1.0'?><plist><dict/></plist>\n",
-            )
+            archive.writestr("Payload/Test.app/Info.plist", plistlib.dumps(plist))
+            archive.writestr("Payload/Test.app/Assets.car", b"ASSETS")
+            exe_info = zipfile.ZipInfo("Payload/Test.app/ImoutoLife", (2026, 1, 1, 0, 0, 0))
+            exe_info.create_system = 3
+            exe_info.external_attr = (0o100755 & 0xFFFF) << 16
+            exe_info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(exe_info, _make_macho_arm64())
         return ipa
 
     def make_data_dir(self) -> Path:
@@ -105,6 +130,30 @@ class IosInjectDataTests(unittest.TestCase):
         self.assertIn("Payload/Test.app/Data/Save/System.sav", names)
         self.assertNotIn("Payload/Test.app/Data/unlisted.txt", names)
         self.assertNotIn("Payload/Test.app/Data/Save/SaveData01.sav", names)
+
+    def test_desktop_fonts_excluded_while_lolita_kept(self) -> None:
+        ipa = self.make_engine_ipa()
+        data = self.make_data_dir()
+        (data / "Lolita.ttf").write_bytes(b"lolita-font")
+        (data / "◆GenJyuuGothicX-P-Bold.ttf").write_bytes(b"large-jp-font")
+        (data / "07やさしさゴシックボールド.ttf").write_bytes(b"large-jp-font-2")
+
+        files, _directories = ios_inject_data.collect_data_entries(
+            data, "Payload/Test.app", None
+        )
+        self.assertIn("Payload/Test.app/Data/Lolita.ttf", files)
+        self.assertNotIn("Payload/Test.app/Data/◆GenJyuuGothicX-P-Bold.ttf", files)
+        self.assertNotIn("Payload/Test.app/Data/07やさしさゴシックボールド.ttf", files)
+
+        output = self.root / "full-fonts.ipa"
+        result = self.run_cli(str(ipa), str(data), "--out", str(output))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("RELEASE_AUDIT_OK", result.stdout)
+        with zipfile.ZipFile(output) as archive:
+            names = set(archive.namelist())
+        self.assertIn("Payload/Test.app/Data/Lolita.ttf", names)
+        self.assertNotIn("Payload/Test.app/Data/◆GenJyuuGothicX-P-Bold.ttf", names)
+        self.assertNotIn("Payload/Test.app/Data/07やさしさゴシックボールド.ttf", names)
 
 
 if __name__ == "__main__":

@@ -206,7 +206,10 @@ pub fn resolve_config_dir(opts: &LaunchOptions, save_dir: &Path) -> PathBuf {
     platform_config_dir().unwrap_or_else(|| save_dir.to_path_buf())
 }
 
-fn platform_config_dir() -> Option<PathBuf> {
+fn platform_config_dir_for(is_ios: bool) -> Option<PathBuf> {
+    if is_ios {
+        return None;
+    }
     if cfg!(target_os = "windows") {
         let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
         return Some(PathBuf::from(appdata).join("ImoutoLifeMonochrome"));
@@ -229,6 +232,10 @@ fn platform_config_dir() -> Option<PathBuf> {
             .join(".config")
             .join("ImoutoLifeMonochrome"),
     )
+}
+
+fn platform_config_dir() -> Option<PathBuf> {
+    platform_config_dir_for(cfg!(target_os = "ios"))
 }
 
 /// Pure state machine for CE131 save-slot overwrite interception, 1-frame click replay,
@@ -5092,5 +5099,10 @@ mod frame_rate_session_tests {
         assert_eq!(session.frame_index, idx + 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn platform_config_dir_returns_none_on_ios() {
+        assert_eq!(platform_config_dir_for(true), None);
     }
 }

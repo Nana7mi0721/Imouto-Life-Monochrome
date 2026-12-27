@@ -12,6 +12,8 @@ static int g_lastSafeTop = -1;
 static int g_lastSafeRight = -1;
 static int g_lastSafeBottom = -1;
 static BOOL g_winitClassSwizzled = NO;
+static BOOL g_audioSessionNeedsRetry = NO;
+static const NSUInteger kWolfPolicyTimerMaxRetries = 20;
 
 static int WolfClampedInsetPx(CGFloat points, CGFloat scale) {
     CGFloat physical = points * scale;
@@ -70,9 +72,9 @@ static void WolfReportSafeAreaInsets(BOOL force) {
         return;
     }
     UIEdgeInsets insets = window.safeAreaInsets;
-    CGFloat scale = window.contentScaleFactor > 0
-        ? window.contentScaleFactor
-        : window.screen.scale;
+    CGFloat scale = window.screen.scale > 0
+        ? window.screen.scale
+        : window.contentScaleFactor;
     if (scale <= 0) {
         scale = 1.0;
     }
@@ -121,8 +123,13 @@ static void WolfEnsureWinitControllerSwizzle(void) {
     if (g_winitClassSwizzled) {
         return;
     }
-    Class cls = NSClassFromString(@"WinitUIViewController");
+    UIWindow *window = WolfGameWindow();
+    Class cls = window.rootViewController.class;
     if (cls == Nil) {
+        cls = NSClassFromString(@"WinitUIViewController");
+    }
+    // Never swizzle the base UIViewController class; that would leak into system pickers.
+    if (cls == Nil || cls == [UIViewController class]) {
         return;
     }
     SEL selectors[3] = {
@@ -148,12 +155,21 @@ static void WolfEnsureWinitControllerSwizzle(void) {
 static void WolfConfigureAudioSession(void) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *categoryError = nil;
-    [session setCategory:AVAudioSessionCategoryAmbient
-                    mode:AVAudioSessionModeDefault
-                 options:0
-                   error:&categoryError];
+    BOOL categoryOk = [session setCategory:AVAudioSessionCategoryAmbient
+                                      mode:AVAudioSessionModeDefault
+                                   options:0
+                                     error:&categoryError];
+    if (!categoryOk) {
+        NSLog(@"[WolfIosHostBridge] Failed to set AVAudioSessionCategoryAmbient: %@",
+              categoryError ?: @"unknown error");
+    }
     NSError *activeError = nil;
-    [session setActive:YES error:&activeError];
+    BOOL activeOk = [session setActive:YES error:&activeError];
+    if (!activeOk) {
+        NSLog(@"[WolfIosHostBridge] Failed to activate AVAudioSession: %@",
+              activeError ?: @"unknown error");
+    }
+    g_audioSessionNeedsRetry = !(categoryOk && activeOk);
 }
 
 static void WolfSweepStalePickerTempFiles(void) {
@@ -186,7 +202,7 @@ static void WolfSweepStalePickerTempFiles(void) {
 
 - (void)wolf_safeAreaInsetsDidChange {
     [self wolf_safeAreaInsetsDidChange];
-    if ([NSThread isMainThread] && self.window != nil) {
+    if ([NSThread isMainThread] && self.window != nil && self == self.window) {
         dispatch_async(dispatch_get_main_queue(), ^{
             WolfReportSafeAreaInsets(NO);
         });
@@ -203,6 +219,7 @@ static BOOL WolfHostPolicyReady(void) {
 
 @interface WolfIosHostBridge ()
 @property(nonatomic, strong) NSTimer *policyTimer;
+@property(nonatomic, assign) NSUInteger policyTimerRetries;
 @end
 
 @implementation WolfIosHostBridge
@@ -216,10 +233,8 @@ static BOOL WolfHostPolicyReady(void) {
     return instance;
 }
 
-+ (void)load {
-    [self prepareHostIntegration];
-}
-
+// Invoked explicitly from main() before wolf_shell_ios_main(); must not touch
+// UIApplication.sharedApplication or AVAudioSession before UIApplicationMain runs.
 + (void)prepareHostIntegration {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -267,22 +282,34 @@ static BOOL WolfHostPolicyReady(void) {
 - (void)stopPolicyTimer {
     [self.policyTimer invalidate];
     self.policyTimer = nil;
+    self.policyTimerRetries = 0;
 }
 
 - (void)ensurePolicyTimer {
     if (self.policyTimer != nil || WolfHostPolicyReady()) {
         return;
     }
+    self.policyTimerRetries = 0;
     __weak typeof(self) weakSelf = self;
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.5
                                             repeats:YES
                                               block:^(NSTimer *unusedTimer) {
         (void)unusedTimer;
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
         UIApplication.sharedApplication.idleTimerDisabled = YES;
         WolfEnsureWinitControllerSwizzle();
         WolfReportSafeAreaInsets(NO);
         if (WolfHostPolicyReady()) {
+            [strongSelf stopPolicyTimer];
+            return;
+        }
+        strongSelf.policyTimerRetries += 1;
+        if (strongSelf.policyTimerRetries >= kWolfPolicyTimerMaxRetries) {
+            NSLog(@"[WolfIosHostBridge] Policy timer exceeded %lu retries; stopping.",
+                  (unsigned long)kWolfPolicyTimerMaxRetries);
             [strongSelf stopPolicyTimer];
         }
     }];
@@ -339,6 +366,9 @@ static BOOL WolfHostPolicyReady(void) {
     (void)note;
     wolf_ios_notify_lifecycle(3);
     UIApplication.sharedApplication.idleTimerDisabled = YES;
+    if (g_audioSessionNeedsRetry) {
+        NSLog(@"[WolfIosHostBridge] Retrying AVAudioSession configuration on activation.");
+    }
     WolfConfigureAudioSession();
     WolfEnsureWinitControllerSwizzle();
     WolfApplyRootControllerAppearanceUpdates();
@@ -379,7 +409,15 @@ static BOOL WolfHostPolicyReady(void) {
     AVAudioSessionInterruptionOptions options =
         (AVAudioSessionInterruptionOptions)optionValue.unsignedIntegerValue;
     BOOL shouldResume = (options & AVAudioSessionInterruptionOptionShouldResume) != 0;
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    if (shouldResume) {
+        NSError *activeError = nil;
+        BOOL activeOk = [[AVAudioSession sharedInstance] setActive:YES error:&activeError];
+        if (!activeOk) {
+            g_audioSessionNeedsRetry = YES;
+            NSLog(@"[WolfIosHostBridge] Failed to reactivate AVAudioSession after interruption: %@",
+                  activeError ?: @"unknown error");
+        }
+    }
     wolf_ios_notify_audio_interruption(false, shouldResume ? true : false);
 }
 
@@ -394,6 +432,13 @@ static BOOL WolfHostPolicyReady(void) {
 
 - (void)wolf_audioMediaServicesReset:(NSNotification *)note {
     (void)note;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WolfConfigureAudioSession();
+            wolf_ios_notify_audio_route_lost();
+        });
+        return;
+    }
     WolfConfigureAudioSession();
     wolf_ios_notify_audio_route_lost();
 }

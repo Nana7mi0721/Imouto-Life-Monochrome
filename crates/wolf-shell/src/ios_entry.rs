@@ -326,9 +326,6 @@ mod imp {
             }
         }
 
-        // Apply ProMotion 60 FPS default hint before first frame on main thread.
-        let _ = crate::ios_display::apply_ios_target_fps(60);
-
         match crate::app::run_ios(opts) {
             Ok(()) => 0,
             Err(err) => {

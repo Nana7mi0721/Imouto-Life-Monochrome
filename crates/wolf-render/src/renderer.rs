@@ -435,13 +435,29 @@ pub struct Renderer {
     instance_overflow_count: u64,
 }
 
+/// Return the surface size in physical pixels for `window`.
+///
+/// On iOS, `outer_size()` reflects the full Metal layer backing dimensions while
+/// `inner_size()` can lag or report safe-area/zero metrics during lifecycle transitions;
+/// falls back to `inner_size()` if either dimension is zero.
+pub fn window_surface_size(window: &Window) -> PhysicalSize<u32> {
+    #[cfg(target_os = "ios")]
+    {
+        let outer = window.outer_size();
+        if outer.width > 0 && outer.height > 0 {
+            return outer;
+        }
+    }
+    window.inner_size()
+}
+
 impl Renderer {
     /// Build a renderer that presents to `window`.
     ///
     /// The `Arc<Window>` is moved into the surface; callers that need to keep
     /// touching the window should clone the `Arc` first.
     pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
-        let size = window.inner_size();
+        let size = window_surface_size(&window);
         let candidates = candidate_backends()?;
         let renderer = probe_backends_with_deadline(
             &candidates,
@@ -1487,7 +1503,7 @@ impl Renderer {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let size = window.inner_size();
+        let size = window_surface_size(&window);
         let surface: wgpu::Surface<'static> = self
             .instance
             .create_surface(window)
@@ -1503,11 +1519,20 @@ impl Renderer {
 
         if format != self.swapchain_format {
             self.sync_swapchain_format(format);
-        } else if let Some(ui_text) = self.ui_text.as_mut() {
-            ui_text.set_screen_size(&self.queue, clamped_target);
+        } else {
+            self.update_text_screen_size(clamped_target);
         }
 
         Ok(())
+    }
+
+    fn update_text_screen_size(&mut self, target: [u32; 2]) {
+        if let Some(ui_text) = self.ui_text.as_mut() {
+            ui_text.set_screen_size(&self.queue, target);
+        }
+        if let Some(game_text) = self.game_hidpi_text.as_mut() {
+            game_text.set_screen_size(&self.queue, target);
+        }
     }
 
     fn sync_swapchain_format(&mut self, format: wgpu::TextureFormat) {
@@ -1570,9 +1595,7 @@ impl Renderer {
         self.reconfigure();
         if !self.is_device_lost() && size.width > 0 && size.height > 0 {
             let (clamped_w, clamped_h) = clamp_surface_dimensions(size, max_dim);
-            if let Some(ui_text) = self.ui_text.as_mut() {
-                ui_text.set_screen_size(&self.queue, [clamped_w, clamped_h]);
-            }
+            self.update_text_screen_size([clamped_w, clamped_h]);
         }
     }
 
@@ -1591,14 +1614,23 @@ impl Renderer {
         }
     }
 
-    /// Drain in-flight Metal command buffers before iOS background suspension;
+    /// Drain in-flight GPU command buffers before iOS background suspension;
     /// never render while backgrounded. Safe to call repeatedly when idle, offscreen,
-    /// or suspended (waits up to 2 s and ignores poll errors).
-    pub fn wait_idle(&self) {
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(2)),
-        });
+    /// or suspended (waits up to 2 s).
+    pub fn wait_idle(&self) -> Result<(), RenderError> {
+        if self.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(2)),
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                eprintln!("[wolf-render] wait_idle failed: {e}");
+                RenderError::WaitIdle(e.to_string())
+            })
     }
 
     /// Re-query surface capabilities and reconfigure the swapchain on foreground
@@ -1641,8 +1673,8 @@ impl Renderer {
 
         if format != self.swapchain_format {
             self.sync_swapchain_format(format);
-        } else if let Some(ui_text) = self.ui_text.as_mut() {
-            ui_text.set_screen_size(&self.queue, clamped_target);
+        } else {
+            self.update_text_screen_size(clamped_target);
         }
     }
 
@@ -2603,6 +2635,7 @@ impl Renderer {
         // `surface.configure` (which needs `&self.device`) in the Outdated arm.
         let surface = self.surface.take()?;
         let mut updated_format: Option<wgpu::TextureFormat> = None;
+        let mut updated_target: Option<[u32; 2]> = None;
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             // Suboptimal still hands us a usable image; showing one slightly
@@ -2616,6 +2649,8 @@ impl Renderer {
                         surface.configure(&self.device, config);
                         if config.format != self.swapchain_format {
                             updated_format = Some(config.format);
+                        } else {
+                            updated_target = Some([config.width, config.height]);
                         }
                     } else {
                         let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2641,6 +2676,8 @@ impl Renderer {
         self.surface = Some(surface);
         if let Some(format) = updated_format {
             self.sync_swapchain_format(format);
+        } else if let Some(target) = updated_target {
+            self.update_text_screen_size(target);
         }
         frame
     }

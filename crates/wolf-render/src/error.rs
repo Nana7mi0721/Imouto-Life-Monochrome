@@ -85,6 +85,8 @@ pub enum RenderError {
     ZeroSizedSurface,
     /// The underlying GPU device has been lost; caller must recreate the renderer.
     DeviceLost,
+    /// Waiting for the GPU device to drain in-flight work failed.
+    WaitIdle(String),
     /// Copying the offscreen frame back to CPU memory failed.
     ReadbackFailed(String),
     /// The text pass failed (font loading, glyph layout or the glyph draw).
@@ -131,6 +133,7 @@ impl fmt::Display for RenderError {
             }
             Self::ZeroSizedSurface => write!(f, "surface size must be at least 1x1"),
             Self::DeviceLost => write!(f, "GPU device was lost; renderer must be recreated"),
+            Self::WaitIdle(e) => write!(f, "failed to wait for GPU device idle: {e}"),
             Self::ReadbackFailed(e) => write!(f, "failed to read the frame back: {e}"),
             Self::Text(e) => write!(f, "text pass: {e}"),
         }
