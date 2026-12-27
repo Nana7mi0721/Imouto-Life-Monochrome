@@ -796,14 +796,22 @@ impl SaveFile {
             }
         };
 
-        let body_len = part1.len()
-            + part2.len()
-            + part3.len()
-            + part4.len()
-            + part5.len()
-            + vardb.len()
-            + part7.len();
-        let mut out = Vec::with_capacity(CRYPT_START + 1 + 2 + name_bytes.len() + 2 + body_len + 1);
+        let total_len = checked_rebuild_len(&[
+            CRYPT_START,
+            1,
+            2,
+            name_bytes.len(),
+            2,
+            part1.len(),
+            part2.len(),
+            part3.len(),
+            part4.len(),
+            part5.len(),
+            vardb.len(),
+            part7.len(),
+            1,
+        ])?;
+        let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&self.header.raw);
         out.push(self.header.start_byte);
         out.extend_from_slice(&name_len.to_le_bytes());
@@ -1025,6 +1033,25 @@ pub(crate) fn signed_count(value: u32) -> usize {
     }
 }
 
+/// Sum segment lengths with overflow checking for [`SaveFile::rebuild`].
+fn checked_rebuild_len(parts: &[usize]) -> Result<usize> {
+    parts
+        .iter()
+        .copied()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| {
+            Error::field(
+                "SaveFile",
+                0,
+                "rebuilt save size overflows usize".to_string(),
+            )
+        })
+}
+
+/// Cap on upfront `Vec::with_capacity` allocations during parsing so a corrupt
+/// or underestimated record size cannot pre-allocate unbounded memory.
+pub(crate) const INITIAL_CAP: usize = 4_096;
+
 /// Fail unless `count` items of `item` bytes fit in what is left.
 ///
 /// The reference implementation happily trusts these counters; a corrupt save
@@ -1195,5 +1222,11 @@ mod tests {
         save.chunks[last_idx].offset = 0;
         let first_id = save.chunks[0].id;
         assert!(save.replace_part(first_id, b"").is_err());
+    }
+
+    #[test]
+    fn checked_rebuild_len_detects_overflow() {
+        assert_eq!(checked_rebuild_len(&[10, 20, 30]).unwrap(), 60);
+        assert!(checked_rebuild_len(&[usize::MAX - 1, 2]).is_err());
     }
 }

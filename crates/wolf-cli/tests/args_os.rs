@@ -63,3 +63,75 @@ fn unknown_non_utf8_option_is_reported_not_a_panic() {
     assert!(stderr.contains("unknown flag"), "stderr: {stderr}");
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
 }
+
+#[test]
+fn missing_or_invalid_flag_values_exit_with_code_2() {
+    let cases: &[&[&str]] = &[
+        &["--root"],
+        &["--event"],
+        &["--event", "notanumber"],
+        &["--frames"],
+        &["--frames", "abc"],
+        &["--until"],
+        &["--out"],
+        &["--answer"],
+        &["--answer-delay", "bad"],
+        &["--pointer", "10,bad"],
+        &["--press-frame"],
+        &["--key-frame", "10"],
+        &["--press-every", "0:10"],
+        &["--watch"],
+        &["--watch-var", "bad"],
+        &["--watch-start"],
+        &["--format", "yaml"],
+        &["--map"],
+        &["--map-run"],
+        &["--auto-events", "maybe"],
+        &["--page", "-1"],
+        &["--engine-events", "48,bad"],
+        &["--load-save"],
+        &["--scale"],
+        &["--clock", "2026-06-15-99"],
+        &["--hotkeys"],
+        &["--translation"],
+        &["--template"],
+        &["--check"],
+        &["--mod"],
+        &["--debug-var"],
+        &["--filter"],
+        &["--wolf"],
+        &["--var", "bad"],
+        &["--self", "bad"],
+        &["--db", "bad"],
+        &["--print-var"],
+        &["--print-self", "bad"],
+        &["verify", "extra"],
+    ];
+
+    for case in cases {
+        let output = run(case.iter().map(OsString::from));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {case:?}, got {:?}, stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.trim().is_empty(),
+            "expected non-empty stderr for {case:?}"
+        );
+    }
+}
+
+#[test]
+fn help_documents_allow_bad_checksum_flag() {
+    let output = run([OsString::from("--help")]);
+    assert!(output.status.success(), "status: {:?}", output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--allow-bad-checksum"),
+        "help must document --allow-bad-checksum:\n{stdout}"
+    );
+}

@@ -10,6 +10,7 @@ use wolf_format::error::{Error, Result};
 
 use crate::{
     ensure_fits, mem_data, push_count, push_mem_data, push_u16, push_u32, push_u8, signed_count,
+    INITIAL_CAP,
 };
 
 /// The runtime state of one common event.
@@ -90,12 +91,55 @@ fn fixed_u32<const N: usize>(r: &mut Reader<'_>, what: &'static str) -> Result<[
     Ok(out)
 }
 
+/// Exact minimum encoded byte length of one [`SavePart5_1`] event record.
+const fn min_event_bytes(file_version: u16) -> usize {
+    // var1(4) + var2(1) + var3(1) + var4(2) + var5(1) + var6(1) + md1 len(2) +
+    // vars7_18(48) + vals1(24).
+    let mut min = 84;
+    if file_version >= 0x69 {
+        min += 18 * 4;
+    }
+    if file_version >= 0x6B {
+        min += 1;
+    }
+    if file_version >= 0x72 {
+        min += 2 + 4 * 4 + 4 * 4;
+    }
+    if file_version >= 0x73 {
+        min += 4 * 4 + 6 * 4;
+        if file_version >= 0x74 {
+            min += 5 * 4;
+        }
+        if file_version >= 0x75 {
+            min += 6 * 4;
+        }
+    }
+    if file_version >= 0x76 {
+        min += 3 * 4;
+    }
+    if file_version >= 0x81 {
+        min += 21 * 4;
+        if file_version >= 0x87 {
+            min += 5 * 4;
+        }
+        if file_version >= 0x89 {
+            min += 4 + 7 * 4;
+        }
+    }
+    min
+}
+
 pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart5> {
     let var1 = r.u16()?;
     let mut events = Vec::new();
     if var1 & 0x8000 == 0 {
-        ensure_fits(r, usize::from(var1), 8, "SavePart5 events")?;
-        events = Vec::with_capacity(usize::from(var1));
+        ensure_fits(
+            r,
+            usize::from(var1),
+            min_event_bytes(file_version),
+            "SavePart5 events",
+        )?;
+        events = Vec::with_capacity(usize::from(var1).min(INITIAL_CAP));
         for _ in 0..var1 {
             events.push(SavePart5_1::parse(r, file_version)?);
         }
@@ -155,11 +199,11 @@ impl SavePart5_1 {
             item.var90 = r.u32()?;
             let count = signed_count(item.var90);
             ensure_fits(r, count, 4, "SavePart5_1 sub tables")?;
-            item.sub_tables = Vec::with_capacity(count);
+            item.sub_tables = Vec::with_capacity(count.min(INITIAL_CAP));
             for _ in 0..count {
                 let len = signed_count(r.u32()?);
                 ensure_fits(r, len, 4, "SavePart5_1 sub table")?;
-                let mut words = Vec::with_capacity(len);
+                let mut words = Vec::with_capacity(len.min(INITIAL_CAP));
                 for _ in 0..len {
                     words.push(r.u32()?);
                 }
@@ -311,5 +355,28 @@ impl SavePart5_1 {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_ensure_fits_uses_version_aware_minimum_size() {
+        assert_eq!(min_event_bytes(0), 84);
+        assert_eq!(min_event_bytes(0x89), 423);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // 1 event
+        bytes.extend_from_slice(&[0u8; 8]); // matches old bogus minimum, far below 84
+        let mut reader = Reader::new(&bytes);
+        let err = parse(&mut reader, 0).expect_err("short event must fail");
+        assert!(matches!(
+            err,
+            Error::Field {
+                what: "SavePart5 events",
+                ..
+            }
+        ));
     }
 }

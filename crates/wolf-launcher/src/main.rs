@@ -10,13 +10,14 @@
 //!
 //! Keeping the launcher separate from wolf-cli lets the release keep a normal
 //! console-free GUI executable while the engine remains a regular CLI binary.
-//! Additional play flags are forwarded, so a shortcut may use e.g.
-//!   Imouto Life.exe --load-save "Data\Save\SaveData01.sav"
+//! Only explicit display/window flags (`--fullscreen`, `--scale <mode>`) are
+//! forwarded; unknown flags and internal override flags are rejected.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,10 +25,60 @@ const GAME_LOG: &str = "game-log.txt";
 const ERROR_LOG: &str = "launcher-error.log";
 const TEMP_GAME_LOG_PREFIX: &str = "imouto-life-game-log-";
 const TEMP_ERROR_LOG_PREFIX: &str = "imouto-life-launcher-error-";
+const ALLOWED_SCALE_MODES: &[&str] = &["integer", "fit-nearest", "fit-linear"];
 static FALLBACK_LOG_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-fn main() {
-    let dir = executable_dir();
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o0010_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o0040_0000
+    }
+};
+
+fn main() -> ExitCode {
+    let dir = match executable_dir() {
+        Ok(dir) => dir,
+        Err(msg) => {
+            message_box("妹！生活 - 启动失败", &msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let extra_args = match filter_launch_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(msg) => {
+            fail(&dir, &msg);
+            return ExitCode::from(2);
+        }
+    };
+
     let game = locate_engine(&dir);
     let data = dir.join("Data");
 
@@ -36,14 +87,14 @@ fn main() {
             &dir,
             "找不到游戏引擎 runtime\\wolf-cli.exe。\n请确认发布包完整，不要只复制启动器。",
         );
-        return;
+        return ExitCode::FAILURE;
     };
     if !data.join("BasicData").is_dir() {
         fail(
             &dir,
             "找不到游戏数据目录 Data\\BasicData。\n请确认发布包完整（Data 文件夹需与启动器放在同一目录）。",
         );
-        return;
+        return ExitCode::FAILURE;
     }
 
     let (log, log_path) = open_game_log(&dir, &std::env::temp_dir());
@@ -53,10 +104,8 @@ fn main() {
         .arg("play")
         .arg("--root")
         .arg(&data)
-        .arg("--audio");
-    for arg in std::env::args_os().skip(1) {
-        cmd.arg(arg);
-    }
+        .arg("--audio")
+        .args(extra_args);
 
     if let Some(file) = log {
         match file.try_clone() {
@@ -83,7 +132,7 @@ fn main() {
     }
 
     match cmd.status() {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => ExitCode::SUCCESS,
         Ok(status) => {
             let code = status
                 .code()
@@ -97,11 +146,87 @@ fn main() {
                 &dir,
                 &format!("游戏进程异常退出（代码 {code}）。\n{detail}"),
             );
+            ExitCode::FAILURE
         }
-        Err(err) => fail(
-            &dir,
-            &format!("无法启动游戏引擎：{err}\n引擎路径：{}", game.display()),
-        ),
+        Err(err) => {
+            fail(
+                &dir,
+                &format!("无法启动游戏引擎：{err}\n引擎路径：{}", game.display()),
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whitelists permitted display/window flags and rejects everything else,
+/// including internal overrides such as `--root`, `--mod`, `--load-save`,
+/// and `--event`.
+fn filter_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsString>, String> {
+    let mut iter = args.into_iter();
+    let mut allowed = Vec::new();
+    while let Some(arg) = iter.next() {
+        let token = arg
+            .to_str()
+            .ok_or_else(|| format!("不允许的启动参数：{}", arg.to_string_lossy()))?;
+        match token {
+            "--fullscreen" => {
+                allowed.push(OsString::from("--fullscreen"));
+            }
+            "--scale" => {
+                let Some(value_os) = iter.next() else {
+                    return Err(
+                        "启动参数 --scale 缺少值（可选：integer、fit-nearest、fit-linear）。"
+                            .to_owned(),
+                    );
+                };
+                let value = value_os.to_str().ok_or_else(|| {
+                    format!(
+                        "启动参数 --scale 的值无效：{}（可选：integer、fit-nearest、fit-linear）。",
+                        value_os.to_string_lossy()
+                    )
+                })?;
+                if !ALLOWED_SCALE_MODES.contains(&value) {
+                    return Err(format!(
+                        "启动参数 --scale 的值无效：{value}（可选：integer、fit-nearest、fit-linear）。"
+                    ));
+                }
+                allowed.push(OsString::from("--scale"));
+                allowed.push(OsString::from(value));
+            }
+            other => {
+                return Err(format!(
+                    "不允许的启动参数：{other}。\n启动器仅允许显示参数：--fullscreen、--scale <integer|fit-nearest|fit-linear>。"
+                ));
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_no_follow_flags(options: &mut OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
     }
 }
 
@@ -121,13 +246,31 @@ fn open_game_log(dir: &Path, fallback_dir: &Path) -> (Option<File>, Option<PathB
     }
 }
 
+/// Opens a regular log file for writing without following symlinks or Windows
+/// reparse points. Truncation happens only after `file.metadata()` confirms
+/// the opened handle points to a regular non-reparse file.
 fn open_log(path: &Path) -> Option<File> {
-    OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
-        .ok()
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    apply_no_follow_flags(&mut options);
+    let file = options.open(path).ok()?;
+
+    let meta = file.metadata().ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    file.set_len(0).ok()?;
+    Some(file)
 }
 
 /// Creates a uniquely named file in `fallback_dir` without truncating or
@@ -146,7 +289,10 @@ fn open_unique_fallback_log(
     for _ in 0..64 {
         let serial = FALLBACK_LOG_SERIAL.fetch_add(1, Ordering::Relaxed);
         let path = fallback_dir.join(format!("{prefix}{pid}-{nanos}-{serial}{extension}"));
-        match OpenOptions::new().create_new(true).write(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        apply_no_follow_flags(&mut options);
+        match options.open(&path) {
             Ok(file) => return Some((file, path)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -167,8 +313,10 @@ fn write_launcher_error_with_fallback(
     message: &str,
 ) -> Option<PathBuf> {
     let primary = dir.join(ERROR_LOG);
-    if fs::write(&primary, message).is_ok() {
-        return Some(primary);
+    if let Some(mut file) = open_log(&primary) {
+        if file.write_all(message.as_bytes()).is_ok() {
+            return Some(primary);
+        }
     }
     let (mut file, fallback) =
         open_unique_fallback_log(fallback_dir, TEMP_ERROR_LOG_PREFIX, ".log")?;
@@ -181,12 +329,17 @@ fn write_launcher_error_with_fallback(
     }
 }
 
-fn executable_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+fn executable_dir() -> Result<PathBuf, String> {
+    resolve_executable_dir(std::env::current_exe())
+}
+
+fn resolve_executable_dir(exe: std::io::Result<PathBuf>) -> Result<PathBuf, String> {
+    let path = exe.map_err(|err| format!("无法确定启动器所在路径：{err}"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("启动器路径没有父目录：{}", path.display()))?;
+    Ok(parent.to_path_buf())
 }
 
 fn locate_engine(dir: &Path) -> Option<PathBuf> {
@@ -374,5 +527,189 @@ mod tests {
             String::from_utf16(&cjk[..cjk.len() - 1]).expect("valid utf-16"),
             "妹！生活提示"
         );
+    }
+
+    #[test]
+    fn filter_launch_args_allows_display_flags_only() {
+        let parsed = filter_launch_args(vec![
+            OsString::from("--fullscreen"),
+            OsString::from("--scale"),
+            OsString::from("fit-linear"),
+        ])
+        .expect("display flags must be accepted");
+        assert_eq!(
+            parsed,
+            vec![
+                OsString::from("--fullscreen"),
+                OsString::from("--scale"),
+                OsString::from("fit-linear"),
+            ]
+        );
+
+        for mode in ALLOWED_SCALE_MODES {
+            let parsed = filter_launch_args(vec![OsString::from("--scale"), OsString::from(mode)])
+                .expect("valid scale mode must be accepted");
+            assert_eq!(
+                parsed,
+                vec![OsString::from("--scale"), OsString::from(mode)]
+            );
+        }
+
+        assert!(filter_launch_args(Vec::new())
+            .expect("empty args")
+            .is_empty());
+    }
+
+    #[test]
+    fn filter_launch_args_rejects_internal_overrides_and_bad_values() {
+        let rejected_cases: Vec<Vec<&str>> = vec![
+            vec!["--root", "C:\\evil"],
+            vec!["-r", "C:\\evil"],
+            vec!["--mod", "C:\\evil"],
+            vec!["--load-save", "Data\\Save\\SaveData01.sav"],
+            vec!["--event", "42"],
+            vec!["-e", "42"],
+            vec!["--map", "SampleMapA"],
+            vec!["--map-run", "SampleMapA"],
+            vec!["--hotkeys", "keys.cfg"],
+            vec!["--translation", "tr.tsv"],
+            vec!["--clock", "2026-01-01"],
+            vec!["--until", "10"],
+            vec!["--debug"],
+            vec!["--stats"],
+            vec!["--unknown"],
+            vec!["positional"],
+            vec!["--scale"],
+            vec!["--scale", "stretch"],
+            vec!["--scale=integer"],
+        ];
+        for case in rejected_cases {
+            let args: Vec<OsString> = case.iter().map(OsString::from).collect();
+            assert!(
+                filter_launch_args(args).is_err(),
+                "expected rejection for {case:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        let bad_utf8 = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800, 0x4E2D])
+        };
+        #[cfg(unix)]
+        let bad_utf8 = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xFF, 0xFE])
+        };
+        assert!(filter_launch_args(vec![bad_utf8]).is_err());
+    }
+
+    #[test]
+    fn resolve_executable_dir_never_falls_back_to_current_dir() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no exe");
+        assert!(
+            resolve_executable_dir(Err(err)).is_err(),
+            "current_exe error must fail instead of falling back to current_dir"
+        );
+        assert!(
+            resolve_executable_dir(Ok(PathBuf::from("imouto-life.exe"))).is_err(),
+            "relative exe without parent must fail"
+        );
+
+        let dir = resolve_executable_dir(Ok(PathBuf::from("pkg").join("imouto-life.exe")))
+            .expect("valid exe path must return its parent");
+        assert_eq!(dir, PathBuf::from("pkg"));
+    }
+
+    #[test]
+    fn open_log_truncates_regular_file_and_rejects_directories() {
+        let scratch = scratch("open-log-regular");
+        let log_path = scratch.join(GAME_LOG);
+        fs::write(&log_path, b"old-content").expect("seed log");
+
+        let mut file = open_log(&log_path).expect("regular file must open");
+        file.write_all(b"new").expect("write log");
+        drop(file);
+        assert_eq!(fs::read_to_string(&log_path).expect("read log"), "new");
+
+        let dir_path = scratch.join("dir-as-log");
+        fs::create_dir_all(&dir_path).expect("create dir");
+        assert!(open_log(&dir_path).is_none(), "directory must be rejected");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn open_log_and_error_log_reject_symlinks_and_reparse_points() {
+        let scratch = scratch("reject-symlink");
+        let game_dir = scratch.join("game");
+        let fallback_dir = scratch.join("temp");
+        let victim = scratch.join("victim.txt");
+        fs::create_dir_all(&game_dir).expect("create game dir");
+        fs::create_dir_all(&fallback_dir).expect("create fallback dir");
+        fs::write(&victim, b"do-not-touch").expect("seed victim");
+
+        let game_log_link = game_dir.join(GAME_LOG);
+        let error_log_link = game_dir.join(ERROR_LOG);
+
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&victim, &game_log_link).is_ok()
+                && std::os::unix::fs::symlink(&victim, &error_log_link).is_ok()
+        };
+        #[cfg(windows)]
+        let linked = {
+            std::os::windows::fs::symlink_file(&victim, &game_log_link).is_ok()
+                && std::os::windows::fs::symlink_file(&victim, &error_log_link).is_ok()
+        };
+
+        if linked {
+            assert!(
+                open_log(&game_log_link).is_none(),
+                "symlink game log must be rejected"
+            );
+            let (_, chosen_game_log) = open_game_log(&game_dir, &fallback_dir);
+            let chosen_game_log = chosen_game_log.expect("fallback game log must be used");
+            assert!(chosen_game_log.starts_with(&fallback_dir));
+
+            let chosen_error_log =
+                write_launcher_error_with_fallback(&game_dir, &fallback_dir, "boom")
+                    .expect("fallback error log must be used");
+            assert!(chosen_error_log.starts_with(&fallback_dir));
+            assert_eq!(
+                fs::read_to_string(&victim).expect("read victim"),
+                "do-not-touch"
+            );
+        } else {
+            // Unprivileged Windows environments disallow file symlinks; still verify
+            // a directory junction (reparse point) is rejected without touching its target.
+            #[cfg(windows)]
+            {
+                let target_dir = scratch.join("junction-target");
+                fs::create_dir_all(&target_dir).expect("create junction target");
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&game_log_link)
+                    .arg(&target_dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("invoke mklink /J");
+                assert!(status.success(), "mklink /J must succeed");
+                let meta = fs::symlink_metadata(&game_log_link).expect("junction metadata");
+                assert!(
+                    is_symlink_or_reparse(&meta),
+                    "junction must be classified as reparse point"
+                );
+                assert!(
+                    open_log(&game_log_link).is_none(),
+                    "reparse point game log must be rejected"
+                );
+                let (_, chosen_game_log) = open_game_log(&game_dir, &fallback_dir);
+                assert!(chosen_game_log
+                    .expect("fallback game log must open")
+                    .starts_with(&fallback_dir));
+            }
+        }
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

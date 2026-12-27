@@ -70,7 +70,7 @@ pub const MAX_SIZE_PX: f32 = 512.0;
 pub const AUTO_BOX_THRESHOLD: f32 = 2.0;
 
 /// Maximum number of distinct glyph hashes tracked to skip no-op periodic atlas trims.
-const MAX_TRACKED_GLYPH_HASHES: usize = 4_096;
+const MAX_TRACKED_GLYPH_HASHES: usize = 16_384;
 
 /// Locale handed to cosmic-text.
 ///
@@ -139,7 +139,8 @@ impl TextAlign {
 /// WOLF draws an outline by stamping the glyphs in a solid colour at a ring of
 /// offsets *before* the body. `TextRenderer::prepare` does exactly that: one
 /// extra shaped buffer (which shares the glyph-atlas entries with the body, so
-/// nothing is rasterised twice) plus four offset copies of the same layout.
+/// nothing is rasterised twice) plus eight offset copies (cardinal + diagonal)
+/// of the same layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outline {
     /// Ring radius in logical pixels. Zero is normalised to "no outline" by
@@ -446,7 +447,7 @@ pub struct TextStats {
     pub missing: Vec<char>,
     /// Total characters substituted with U+FFFD.
     pub substituted: usize,
-    /// Outline copies submitted this frame (four per outlined item). The body
+    /// Outline copies submitted this frame (eight per outlined item). The body
     /// counters above stay body-only, so a log line does not change merely
     /// because one picture gained an outline.
     pub outlines: usize,
@@ -493,9 +494,16 @@ fn build_font_system_with(
 
 /// Compute the horizontal double-stamp offset for synthetic bold when the loaded
 /// font family has no true bold face (static weight >= 600 or variable `wght` axis).
+///
+/// Scales proportionally with `size_px` (which already includes HiDPI scale in
+/// Pass 2.5) instead of capping at `1.0px`, so high-DPI bold strokes keep their
+/// intended relative weight.
 #[must_use]
 fn synthetic_bold_offset(size_px: f32) -> f32 {
-    (size_px * 0.03).clamp(0.5, 1.0)
+    if !size_px.is_finite() {
+        return 0.5;
+    }
+    (size_px * 0.03).max(0.5)
 }
 
 /// Adjust per-stamp opacity for two-pass synthetic bold so overlapping strokes
@@ -701,7 +709,7 @@ pub fn missing_glyphs(font: &[u8], text: &str, size_px: f32) -> Vec<char> {
 /// One shaped buffer placed on the canvas for this frame.
 ///
 /// WHY a struct instead of the previous `(buffer index, layout box, alpha)`
-/// tuple: an outlined item contributes five areas (four outline copies plus the
+/// tuple: an outlined item contributes nine areas (eight outline copies plus the
 /// body) that share one layout box but differ in origin and scissor, so the
 /// offset has to travel with the entry.
 #[derive(Clone, Copy, Debug)]
@@ -1427,7 +1435,17 @@ fn shape_items_into(
             let pad = i32::from(outline.width_px);
             let clip = expand_clip(bx.clip, pad, screen);
             let w = f32::from(outline.width_px);
-            for (dx, dy) in [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w)] {
+            let d = w * std::f32::consts::FRAC_1_SQRT_2;
+            for (dx, dy) in [
+                (w, 0.0),
+                (-w, 0.0),
+                (0.0, w),
+                (0.0, -w),
+                (d, d),
+                (d, -d),
+                (-d, d),
+                (-d, -d),
+            ] {
                 frame.placed.push(Placed {
                     buffer: index,
                     left: bx.left + dx,
@@ -1436,7 +1454,7 @@ fn shape_items_into(
                     alpha,
                 });
             }
-            frame.stats.outlines += 4;
+            frame.stats.outlines += 8;
         }
         frame.placed.push(Placed {
             buffer: body,
@@ -1947,7 +1965,10 @@ mod tests {
         let bare_green = count_pixels(&bare, |p| p[0] == 0 && p[2] == 0 && p[1] > 0);
 
         assert_eq!(bare_stats.outlines, 0);
-        assert_eq!(ringed_stats.outlines, 4, "four ring offsets per item");
+        assert_eq!(
+            ringed_stats.outlines, 8,
+            "eight ring offsets (cardinal + diagonal) per item"
+        );
         assert_eq!(ringed_stats.items, bare_stats.items);
         assert_eq!(
             ringed_stats.glyphs, bare_stats.glyphs,
@@ -2061,20 +2082,28 @@ mod tests {
             half_peak >= 120,
             "ring faded more than the body did: peak {half_peak}"
         );
-        // The ceiling is the four-fold overlap case, not 128: 1 - (1 - 0.5)^4 =
-        // 0.9375 -> 239. Anything at 255 means at least one copy kept the
-        // picture's opacity.
-        assert!(
-            half_peak < 255,
-            "some ring copy stayed fully opaque: peak {half_peak}"
-        );
-        assert!(
-            half_peak <= 240,
-            "ring composited brighter than four half-alpha copies allow: {half_peak}"
-        );
+        // The ceiling is the eight-fold overlap case, not 128: 1 - (1 - 0.5)^8 =
+        // 0.996 -> 254 (8-bit unorm rounding may hit 255). Verify the ring fades
+        // appreciably relative to the opaque ring rather than pinning to 240.
         assert!(
             half_ring > 100,
             "the ring vanished instead of fading: {half_ring} px"
+        );
+        let opaque_mean: f64 = opaque
+            .chunks_exact(4)
+            .filter(|c| c[0] == 0 && c[2] == 0 && c[1] > 0)
+            .map(|c| f64::from(c[1]))
+            .sum::<f64>()
+            / opaque_ring as f64;
+        let half_mean: f64 = half
+            .chunks_exact(4)
+            .filter(|c| c[0] == 0 && c[2] == 0 && c[1] > 0)
+            .map(|c| f64::from(c[1]))
+            .sum::<f64>()
+            / half_ring as f64;
+        assert!(
+            half_mean < opaque_mean,
+            "half-alpha ring mean ({half_mean:.1}) did not fade below opaque mean ({opaque_mean:.1})"
         );
     }
 
@@ -2114,7 +2143,7 @@ mod tests {
         let frame = renderer.capture_rgba().expect("offscreen capture");
         let stats = renderer.text_stats().clone();
         assert_eq!(stats.items, 1);
-        assert_eq!(stats.outlines, 4);
+        assert_eq!(stats.outlines, 8);
         assert!(
             count_pixels(&frame, |p| p[0] > 0 && p[1] == 0 && p[2] == 0) > 10,
             "red outline missing from the alpha path"
@@ -2125,7 +2154,11 @@ mod tests {
     fn synthetic_bold_offset_and_alpha_helpers_behave_conservatively() {
         assert_eq!(synthetic_bold_offset(10.0), 0.5);
         assert!((synthetic_bold_offset(20.0) - 0.6).abs() < 1e-5);
-        assert_eq!(synthetic_bold_offset(64.0), 1.0);
+        // Scales proportionally at HiDPI sizes instead of capping at 1.0px.
+        assert!((synthetic_bold_offset(64.0) - 1.92).abs() < 1e-5);
+        assert!((synthetic_bold_offset(120.0) - 3.6).abs() < 1e-5);
+        assert_eq!(synthetic_bold_offset(f32::NAN), 0.5);
+        const { assert!(MAX_TRACKED_GLYPH_HASHES >= 16_384) };
 
         assert_eq!(synthetic_bold_stamp_alpha(0), 0);
         assert_eq!(synthetic_bold_stamp_alpha(255), 255);
@@ -2420,5 +2453,45 @@ mod tests {
         assert!(
             logical_item_bounds(&TextItem::new("x", [5000.0, 0.0, 10.0, 10.0], 12.0)).is_none()
         );
+    }
+
+    #[test]
+    fn outline_emits_eight_cardinal_and_diagonal_placements() {
+        let Some(font) = any_test_font() else {
+            eprintln!("skipping diagonal outline test: no system or game font found");
+            return;
+        };
+        let (mut system, font_id, family, fallback_ids) =
+            build_font_system(&font).expect("build font system");
+        let mut frame = PreparedFrame::default();
+        let item = TextItem::new("M", [40.0, 40.0, 100.0, 60.0], 24.0).with_outline(4, [0, 0, 0]);
+        shape_items_into(
+            &mut system,
+            font_id,
+            &fallback_ids,
+            &family,
+            true,
+            [1024, 576],
+            &[item],
+            &mut frame,
+        );
+        // 8 outline stamps + 1 body stamp.
+        assert_eq!(frame.stats.outlines, 8);
+        assert_eq!(frame.placed.len(), 9);
+        let d = 4.0 * std::f32::consts::FRAC_1_SQRT_2;
+        let expected_offsets = [
+            (4.0, 0.0),
+            (-4.0, 0.0),
+            (0.0, 4.0),
+            (0.0, -4.0),
+            (d, d),
+            (d, -d),
+            (-d, d),
+            (-d, -d),
+        ];
+        for (i, (dx, dy)) in expected_offsets.iter().enumerate() {
+            assert!((frame.placed[i].left - (40.0 + dx)).abs() < 1e-4);
+            assert!((frame.placed[i].top - (40.0 + dy)).abs() < 1e-4);
+        }
     }
 }

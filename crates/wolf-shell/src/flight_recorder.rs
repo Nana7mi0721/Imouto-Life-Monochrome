@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,9 @@ pub const MAX_ENTRIES: usize = 32;
 
 /// Maximum serialized UTF-8 payload size in bytes (8 KiB).
 pub const MAX_BYTES: usize = 8192;
+
+/// Maximum bytes read from the tail of an existing flight or crash log on startup (64 KiB).
+pub const MAX_STARTUP_LOG_READ_BYTES: usize = 64 * 1024;
 
 /// Minimum interval between disk flushes for non-critical high-frequency events.
 pub const FLUSH_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -120,7 +123,7 @@ impl CrashFlightRecorder {
         let mut last_crash_log = None;
 
         if flight_path.is_file() {
-            if let Ok(prev_raw) = fs::read_to_string(&flight_path) {
+            if let Ok(prev_raw) = read_log_tail_lossy(&flight_path, MAX_STARTUP_LOG_READ_BYTES) {
                 let last_line = last_non_empty_line(&prev_raw);
                 if let Some(line) = last_line {
                     if !has_clean_exit_marker(line) {
@@ -145,7 +148,7 @@ impl CrashFlightRecorder {
         }
 
         if last_crash_log.is_none() && crash_path.is_file() {
-            if let Ok(saved_raw) = fs::read_to_string(&crash_path) {
+            if let Ok(saved_raw) = read_log_tail_lossy(&crash_path, MAX_STARTUP_LOG_READ_BYTES) {
                 let sanitized =
                     sanitize_multiline_with_env(&saved_raw, username.as_deref(), &env_paths);
                 if !sanitized.is_empty() {
@@ -378,7 +381,7 @@ fn detect_os_username() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn detect_sensitive_env_paths() -> Vec<(String, &'static str)> {
+pub(crate) fn detect_sensitive_env_paths() -> Vec<(String, &'static str)> {
     const VARS: [(&str, &str); 6] = [
         ("APPDATA", "<APPDATA>"),
         ("LOCALAPPDATA", "<APPDATA>"),
@@ -781,15 +784,90 @@ fn non_file_url_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(end)
 }
 
+fn read_log_tail_lossy(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let max_u64 = max_bytes as u64;
+    let truncated = len > max_u64;
+    if truncated {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_u64) as usize);
+    file.take(max_u64).read_to_end(&mut buf)?;
+
+    let mut slice = buf.as_slice();
+    if truncated {
+        // Advance past any partial UTF-8 lead/continuation bytes and discard the
+        // truncated opening line when a newline boundary exists inside the tail.
+        if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[nl_pos + 1..];
+        } else {
+            while let Some(&b) = slice.first() {
+                if (b & 0b1100_0000) == 0b1000_0000 {
+                    slice = &slice[1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
 /// Redacts Android sandbox prefixes (`/data/user/<n>/<pkg>`, `/data/data/<pkg>`,
-/// `/storage/emulated/<n>`).
+/// `/storage/emulated/<n>`) and iOS / CoreSimulator container UUID prefixes.
 fn redact_sandbox_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
 
+    const IOS_CONTAINER_PREFIXES: &[&[u8]] = &[
+        b"/private/var/mobile/Containers/Data/Application/",
+        b"/private/var/mobile/Containers/Bundle/Application/",
+        b"/var/mobile/Containers/Data/Application/",
+        b"/var/mobile/Containers/Bundle/Application/",
+        b"/private/var/containers/Bundle/Application/",
+        b"/var/containers/Bundle/Application/",
+    ];
+
     while i < len {
+        if let Some(prefix) = IOS_CONTAINER_PREFIXES
+            .iter()
+            .copied()
+            .find(|p| starts_with_ignore_ascii_case(&bytes[i..], p))
+        {
+            if let Some(end) = consume_segment_after_sep(bytes, i + prefix.len()) {
+                out.push_str("<SANDBOX>");
+                i = end;
+                continue;
+            }
+        }
+        // iOS Simulator paths: `.../CoreSimulator/Devices/<device-uuid>/data/Containers/{Data,Bundle}/Application/<app-uuid>`
+        // or `.../CoreSimulator/Devices/<device-uuid>`.
+        if starts_with_ignore_ascii_case(&bytes[i..], b"/CoreSimulator/Devices/") {
+            if let Some(after_dev) =
+                consume_segment_after_sep(bytes, i + "/CoreSimulator/Devices/".len())
+            {
+                let mut end = after_dev;
+                for container_mid in [
+                    b"/data/Containers/Data/Application/".as_slice(),
+                    b"/data/Containers/Bundle/Application/".as_slice(),
+                ] {
+                    if starts_with_ignore_ascii_case(&bytes[after_dev..], container_mid) {
+                        if let Some(after_app) =
+                            consume_segment_after_sep(bytes, after_dev + container_mid.len())
+                        {
+                            end = after_app;
+                        }
+                        break;
+                    }
+                }
+                out.push_str("<SANDBOX>");
+                i = end;
+                continue;
+            }
+        }
         if starts_with_ignore_ascii_case(&bytes[i..], b"/storage/emulated/") {
             if let Some(end) = consume_segment_after_sep(bytes, i + "/storage/emulated/".len()) {
                 out.push_str("<SANDBOX>");
@@ -1754,6 +1832,76 @@ mod tests {
         let final_disk = fs::read_to_string(rec.flight_log_path()).expect("read final log");
         assert!(final_disk.contains("resize 1920x1080"));
         assert!(final_disk.contains(CLEAN_EXIT_MARKER));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_redacts_ios_device_and_simulator_container_uuid_paths() {
+        let ios_data = "/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-123456789ABC/Documents/Save/System.sav";
+        assert_eq!(
+            sanitize_line(ios_data, None),
+            "<SANDBOX>/Documents/Save/System.sav"
+        );
+
+        let ios_private_data = "/private/var/mobile/Containers/Data/Application/ABCDEF01-2345-6789-ABCD-EF0123456789/Library/Caches/a.bin";
+        assert_eq!(
+            sanitize_line(ios_private_data, None),
+            "<SANDBOX>/Library/Caches/a.bin"
+        );
+
+        let ios_bundle = "/var/mobile/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/ImoutoLife.app/Data";
+        assert_eq!(
+            sanitize_line(ios_bundle, None),
+            "<SANDBOX>/ImoutoLife.app/Data"
+        );
+
+        let ios_modern_bundle = "/private/var/containers/Bundle/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/ImoutoLife.app";
+        assert_eq!(
+            sanitize_line(ios_modern_bundle, None),
+            "<SANDBOX>/ImoutoLife.app"
+        );
+
+        let sim_container = "/Users/Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/Containers/Data/Application/99998888-7777-6666-5555-444433332222/Documents/Save/SaveData01.sav";
+        let cleaned_sim = sanitize_line(sim_container, Some("Alice"));
+        assert!(!cleaned_sim.contains("Alice"));
+        assert!(!cleaned_sim.contains("00001111-2222-3333-4444-555566667777"));
+        assert!(!cleaned_sim.contains("99998888-7777-6666-5555-444433332222"));
+        assert!(cleaned_sim.ends_with("<SANDBOX>/Documents/Save/SaveData01.sav"));
+
+        let sim_device = "/Users/Alice/Library/Developer/CoreSimulator/Devices/00001111-2222-3333-4444-555566667777/data/tmp/log.txt";
+        let cleaned_sim_dev = sanitize_line(sim_device, Some("Alice"));
+        assert!(!cleaned_sim_dev.contains("00001111-2222-3333-4444-555566667777"));
+        assert!(cleaned_sim_dev.ends_with("<SANDBOX>/data/tmp/log.txt"));
+    }
+
+    #[test]
+    fn startup_old_log_read_is_capped_to_tail_64_kib() {
+        let dir = unique_temp_dir("tail_64k");
+        let log_path = dir.join(FLIGHT_LOG_FILENAME);
+
+        let mut huge = String::new();
+        // Prefix far beyond 64 KiB that must be skipped during startup tail read.
+        for i in 0..2000 {
+            huge.push_str(&format!(
+                "2026-01-01T00:00:00Z +0.0s old-line-{i:04} {}\n",
+                "x".repeat(48)
+            ));
+        }
+        assert!(huge.len() > MAX_STARTUP_LOG_READ_BYTES * 2);
+        huge.push_str("2026-01-01T00:05:00Z +300.0s crash tail-marker-unique\n");
+        fs::write(&log_path, &huge).expect("write oversized log");
+
+        let tail = read_log_tail_lossy(&log_path, MAX_STARTUP_LOG_READ_BYTES).expect("read tail");
+        assert!(tail.len() <= MAX_STARTUP_LOG_READ_BYTES);
+        assert!(!tail.contains("old-line-0000"));
+        assert!(tail.contains("tail-marker-unique"));
+
+        let rec = CrashFlightRecorder::begin_session_with_username(&dir, None).unwrap();
+        assert!(rec.had_unclean_exit());
+        let archived = rec.last_crash_log().expect("archived crash tail");
+        assert!(archived.contains("tail-marker-unique"));
+        assert!(!archived.contains("old-line-0000"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -30,12 +30,16 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use wolf_format::database::{CellValue, ColumnRef, Database, PatchError as RecordPatchError};
 
 /// The subdirectory of a mod overlay that holds *.patch files.
 pub const PATCH_DIR: &str = "patches";
+
+/// Hard upper bound for a single `*.patch` file read from disk.
+pub const MAX_PATCH_BYTES: u64 = 1024 * 1024;
 
 /// How a record patch names the column it edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,24 +132,84 @@ impl PatchSet {
     pub fn load_from_overlays(overlays: &[PathBuf]) -> Result<Self, PatchError> {
         let mut ops = Vec::new();
         for overlay in overlays {
+            let canonical_overlay = match fs::canonicalize(overlay) {
+                Ok(path) => path,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(PatchError::Io {
+                        path: overlay.clone(),
+                        source,
+                    });
+                }
+            };
             let dir = overlay.join(PATCH_DIR);
-            if !dir.is_dir() {
+            let dir_meta = match fs::symlink_metadata(&dir) {
+                Ok(meta) => meta,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(PatchError::Io { path: dir, source });
+                }
+            };
+            if !dir_meta.is_dir() && !dir_meta.file_type().is_symlink() {
                 continue;
             }
-            let mut files = Vec::new();
-            let entries = fs::read_dir(&dir).map_err(|source| PatchError::Io {
+            let canonical_dir = fs::canonicalize(&dir).map_err(|source| PatchError::Io {
                 path: dir.clone(),
+                source,
+            })?;
+            if !canonical_dir.starts_with(&canonical_overlay) || !canonical_dir.is_dir() {
+                return Err(PatchError::Io {
+                    path: dir,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "patches directory escapes overlay root",
+                    ),
+                });
+            }
+            let mut files = Vec::new();
+            let entries = fs::read_dir(&canonical_dir).map_err(|source| PatchError::Io {
+                path: canonical_dir.clone(),
                 source,
             })?;
             for entry in entries {
                 let entry = entry.map_err(|source| PatchError::Io {
-                    path: dir.clone(),
+                    path: canonical_dir.clone(),
                     source,
                 })?;
                 let path = entry.path();
-                if path.is_file() && is_patch_file(&path) {
-                    files.push(path);
+                if !is_patch_file(&path) {
+                    continue;
                 }
+                let meta = fs::symlink_metadata(&path).map_err(|source| PatchError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(PatchError::Io {
+                        path,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "patch file must not be a symlink",
+                        ),
+                    });
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let canonical_patch = fs::canonicalize(&path).map_err(|source| PatchError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if !canonical_patch.starts_with(&canonical_overlay) || !canonical_patch.is_file() {
+                    return Err(PatchError::Io {
+                        path,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "patch file escapes overlay root",
+                        ),
+                    });
+                }
+                files.push(canonical_patch);
             }
             files.sort();
             for path in files {
@@ -372,9 +436,29 @@ fn is_patch_file(path: &Path) -> bool {
 }
 
 fn parse_file(path: &Path) -> Result<Vec<PatchOp>, PatchError> {
-    let text = fs::read_to_string(path).map_err(|source| PatchError::Io {
+    let file = fs::File::open(path).map_err(|source| PatchError::Io {
         path: path.to_path_buf(),
         source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PATCH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| PatchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_PATCH_BYTES {
+        return Err(PatchError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("patch file exceeds {MAX_PATCH_BYTES} byte limit"),
+            ),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|err| PatchError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
     })?;
     let mut entries: Vec<(String, String, usize)> = Vec::new();
     for (index, raw) in text.lines().enumerate() {
@@ -850,5 +934,78 @@ mod tests {
     fn parse_hex_accepts_prefix_and_commas() {
         assert_eq!(parse_hex("0x00, 0x01 FF").unwrap(), vec![0, 1, 255]);
         assert!(parse_hex("00 001").is_err());
+    }
+
+    #[test]
+    fn load_from_overlays_rejects_oversized_patch_file() {
+        let dir = scratch_dir("oversized");
+        let patch_dir = dir.join(PATCH_DIR);
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        let oversized = vec![b'#'; (MAX_PATCH_BYTES + 1) as usize];
+        std::fs::write(patch_dir.join("huge.patch"), oversized).unwrap();
+        let err = PatchSet::load_from_overlays(std::slice::from_ref(&dir)).unwrap_err();
+        assert!(matches!(err, PatchError::Io { .. }), "got {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_from_overlays_blocks_symlink_escape() {
+        let dir = scratch_dir("symlink-overlay");
+        let outside = scratch_dir("symlink-outside");
+        let patch_dir = dir.join(PATCH_DIR);
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        let secret = outside.join("secret.patch");
+        std::fs::write(
+            &secret,
+            "file = foo.bin\noffset = 0\nexpect = 00\nreplace = FF\n",
+        )
+        .unwrap();
+        let link = patch_dir.join("escape.patch");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &link);
+        if linked.is_ok() {
+            let err = PatchSet::load_from_overlays(std::slice::from_ref(&dir)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PatchError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "expected PermissionDenied for symlink escape, got {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn load_from_overlays_blocks_symlink_patches_dir_escape() {
+        let dir = scratch_dir("symlink-dir-overlay");
+        let outside = scratch_dir("symlink-dir-outside");
+        std::fs::write(
+            outside.join("leak.patch"),
+            "file = foo.bin\noffset = 0\nexpect = 00\nreplace = FF\n",
+        )
+        .unwrap();
+        let link = dir.join(PATCH_DIR);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link);
+        if linked.is_ok() {
+            let err = PatchSet::load_from_overlays(std::slice::from_ref(&dir)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PatchError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "expected PermissionDenied for symlinked patches dir, got {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

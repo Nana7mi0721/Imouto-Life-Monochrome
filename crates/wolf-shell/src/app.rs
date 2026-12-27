@@ -208,6 +208,20 @@ const fn should_defer_ios_resume(bridge_activity_paused: bool) -> bool {
     bridge_activity_paused
 }
 
+/// Only rebuild the iOS audio output stream on resume when audio was interrupted,
+/// route changed, became noisy, or the underlying engine reported a stream error /
+/// pending rebuild.
+#[cfg(any(target_os = "ios", test))]
+#[must_use]
+const fn should_rebuild_ios_audio_on_resume(
+    interruption_paused: bool,
+    noisy_paused: bool,
+    route_changed: bool,
+    engine_needs_recovery: bool,
+) -> bool {
+    interruption_paused || noisy_paused || route_changed || engine_needs_recovery
+}
+
 /// Context check for mobile context-aware single-finger double-tap back.
 #[must_use]
 const fn allow_double_tap_back_in_context(
@@ -837,8 +851,22 @@ impl DesktopApp {
         crate::ios_display::apply_ios_target_fps(replay_fps);
         self.applied_frame_rate_generation = self.session.target_fps_generation();
 
-        if let Some(engine) = self.session.audio_bridge.engine_mut() {
-            engine.request_stream_rebuild();
+        let should_rebuild_audio = {
+            let bridge = crate::mobile_host::lock_host_bridge();
+            let engine_needs_recovery = self
+                .session
+                .audio_bridge
+                .engine()
+                .is_some_and(|e| e.needs_recovery());
+            should_rebuild_ios_audio_on_resume(
+                bridge.is_audio_interruption_paused(),
+                bridge.is_audio_noisy_paused(),
+                bridge.audio_route_needs_restart(),
+                engine_needs_recovery,
+            )
+        };
+        if should_rebuild_audio {
+            self.session.audio_bridge.request_stream_rebuild();
         }
         self.session.on_focus_gained_deferred_audio();
         self.sync_audio_lifecycle();
@@ -2043,6 +2071,8 @@ impl ApplicationHandler for DesktopApp {
                 }
                 self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
+                #[cfg(target_os = "ios")]
+                self.update_ios_refresh_modes();
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 self.sync_target_fps_application(true);
             }
@@ -2405,10 +2435,7 @@ impl ApplicationHandler for DesktopApp {
                         }
                     }
                     TouchPhase::Cancelled => {
-                        let _ = self
-                            .session
-                            .quick_dock
-                            .on_touch_up(touch.id, pos[0], pos[1], now);
+                        self.session.quick_dock.on_touch_cancel(touch.id);
                         self.edge_swipe.reset();
                         self.session.input.on_touch_cancel(touch.id);
                         if !self.session.overlay.any_blocking_overlay()
@@ -2589,11 +2616,7 @@ impl ApplicationHandler for DesktopApp {
             || self.rendering_suspended
         {
             self.sync_audio_lifecycle();
-            if android_activity_paused {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_THROTTLE_WAIT));
-            } else {
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
 
@@ -2605,8 +2628,6 @@ impl ApplicationHandler for DesktopApp {
         self.sync_target_fps_application(false);
         #[cfg(target_os = "android")]
         self.sync_android_refresh_modes();
-        #[cfg(target_os = "ios")]
-        self.update_ios_refresh_modes();
 
         let platform = host_refresh_platform();
         let render_interval = self.render_interval();
@@ -3048,5 +3069,24 @@ mod tests {
                 forbidden.5,
             ));
         }
+    }
+
+    #[test]
+    fn should_rebuild_ios_audio_on_resume_only_when_needed() {
+        assert!(!should_rebuild_ios_audio_on_resume(
+            false, false, false, false
+        ));
+        assert!(should_rebuild_ios_audio_on_resume(
+            true, false, false, false
+        ));
+        assert!(should_rebuild_ios_audio_on_resume(
+            false, true, false, false
+        ));
+        assert!(should_rebuild_ios_audio_on_resume(
+            false, false, true, false
+        ));
+        assert!(should_rebuild_ios_audio_on_resume(
+            false, false, false, true
+        ));
     }
 }

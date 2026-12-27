@@ -397,8 +397,26 @@ impl AudioBridge {
             engine.apply_sound_cmd(&cmd);
         }
         engine.drain_retired_voices();
-        if engine.needs_recovery() {
-            let _ = engine.poll_recovery();
+        if engine.needs_recovery() && engine.poll_recovery() {
+            self.invalidate_stream_cache();
+        }
+    }
+
+    /// Clears cached volume, pause, and ducking state so subsequent sync calls replay
+    /// current values cleanly onto a newly rebuilt output stream.
+    pub fn invalidate_stream_cache(&mut self) {
+        self.last_bgm_vol = -1;
+        self.last_se_vol = -1;
+        self.last_paused = false;
+        self.last_ducked = false;
+    }
+
+    /// Requests an output stream rebuild on the underlying engine and clears cached
+    /// volume, pause, and ducking state so current values replay cleanly afterward.
+    pub fn request_stream_rebuild(&mut self) {
+        self.invalidate_stream_cache();
+        if let Some(engine) = self.engine.as_mut() {
+            engine.request_stream_rebuild();
         }
     }
 
@@ -1125,5 +1143,31 @@ mod tests {
         );
         drop(loader);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_stream_rebuild_and_invalidate_clear_cached_state() {
+        let wav = constant_pcm_wav(16_384, 256);
+        let mut bridge = AudioBridge::null_with_loader(memory_wav_loader(wav));
+        bridge.sync_volumes(75, 40);
+        bridge.pause();
+        bridge.set_ducked(true);
+        assert_eq!(bridge.last_volumes(), (75, 40));
+        assert!(bridge.is_paused());
+        assert!(bridge.is_ducked());
+
+        bridge.request_stream_rebuild();
+        assert_eq!(bridge.last_volumes(), (-1, -1));
+        assert!(!bridge.last_paused);
+        assert!(!bridge.is_ducked());
+        assert!(bridge.engine().expect("engine").needs_recovery());
+
+        // Subsequent sync calls must replay the values onto the engine even when unchanged.
+        bridge.sync_volumes(75, 40);
+        assert_eq!(bridge.last_volumes(), (75, 40));
+        bridge.set_ducked(true);
+        assert!(bridge.is_ducked());
+        bridge.resume();
+        assert!(!bridge.last_paused);
     }
 }

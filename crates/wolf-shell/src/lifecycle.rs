@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::write_text_atomic;
-use crate::flight_recorder::sanitize_line;
+use crate::flight_recorder::{detect_sensitive_env_paths, sanitize_line_with_env_paths};
 
 const INITIAL_STAGE: &str = "startup";
 
@@ -128,6 +128,7 @@ struct ProcessLifecycle {
     last_stage: String,
     panic_recorded: bool,
     username: Option<String>,
+    env_paths: Vec<(String, &'static str)>,
 }
 
 impl ProcessLifecycle {
@@ -139,6 +140,7 @@ impl ProcessLifecycle {
             last_stage: INITIAL_STAGE.to_owned(),
             panic_recorded: false,
             username: detect_os_username(),
+            env_paths: detect_sensitive_env_paths(),
         }
     }
 }
@@ -228,11 +230,12 @@ pub fn record_exit_reason(reason: ExitReason, exit_code: i32, detail: &str) {
         let elapsed_ms = u64::try_from(guard.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let last_stage = guard.last_stage.clone();
         let username = guard.username.clone();
-        (path, elapsed_ms, last_stage, username)
+        let env_paths = guard.env_paths.clone();
+        (path, elapsed_ms, last_stage, username, env_paths)
     };
 
-    let (path, elapsed_ms, last_stage, username) = snapshot;
-    let sanitized_detail = sanitize_line(detail, username.as_deref());
+    let (path, elapsed_ms, last_stage, username, env_paths) = snapshot;
+    let sanitized_detail = sanitize_line_with_env_paths(detail, username.as_deref(), &env_paths);
     let report = ExitReasonReport {
         reason,
         exit_code,
@@ -257,20 +260,34 @@ fn record_panic_from_hook(raw_detail: &str) -> bool {
             guard.last_stage.clone(),
             elapsed_ms,
             guard.username.clone(),
+            guard.env_paths.clone(),
             was_recorded,
         )
     };
 
-    let (flight_log_path, exit_reason_path, last_stage, elapsed_ms, username, was_recorded) =
-        snapshot;
+    let (
+        flight_log_path,
+        exit_reason_path,
+        last_stage,
+        elapsed_ms,
+        username,
+        env_paths,
+        was_recorded,
+    ) = snapshot;
 
     if let Some(flight_path) = flight_log_path {
-        let _ = append_panic_to_flight_log(&flight_path, raw_detail, username.as_deref());
+        let _ = append_panic_to_flight_log_with_env(
+            &flight_path,
+            raw_detail,
+            username.as_deref(),
+            &env_paths,
+        );
     }
 
     if !was_recorded {
         if let Some(exit_path) = exit_reason_path {
-            let sanitized_detail = sanitize_line(raw_detail, username.as_deref());
+            let sanitized_detail =
+                sanitize_line_with_env_paths(raw_detail, username.as_deref(), &env_paths);
             let report = ExitReasonReport {
                 reason: ExitReason::Panic,
                 exit_code: ExitReason::Panic.default_exit_code(),
@@ -334,6 +351,18 @@ pub fn append_panic_to_flight_log(
     detail: &str,
     username: Option<&str>,
 ) -> io::Result<()> {
+    let env_paths = detect_sensitive_env_paths();
+    append_panic_to_flight_log_with_env(path, detail, username, &env_paths)
+}
+
+/// Variant of [`append_panic_to_flight_log`] accepting precomputed environment path
+/// redactions (safe to call from panic hooks without reading process environment).
+pub fn append_panic_to_flight_log_with_env(
+    path: &Path,
+    detail: &str,
+    username: Option<&str>,
+    env_paths: &[(String, &'static str)],
+) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -349,7 +378,7 @@ pub fn append_panic_to_flight_log(
         Err(_) => false,
     };
 
-    let sanitized = sanitize_line(detail, username);
+    let sanitized = sanitize_line_with_env_paths(detail, username, env_paths);
     let utc = format_utc_now();
     let uptime_secs = elapsed_ms() as f64 / 1_000.0;
     let mut line = String::with_capacity(sanitized.len() + 48);
@@ -710,6 +739,32 @@ mod tests {
         assert!(log.contains("panic panic after lock release at src/app.rs:12:3"));
 
         init_process(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_panic_to_flight_log_with_env_redacts_explicit_env_paths() {
+        let dir = unique_temp_dir("flight_env_redact");
+        let log_path = dir.join("flight_recorder.log");
+        let env_paths = vec![
+            (r"D:\CustomRoot\PrivateUser".to_owned(), "<HOME>"),
+            ("/opt/custom/sandbox/app".to_owned(), "<SANDBOX>"),
+        ];
+        append_panic_to_flight_log_with_env(
+            &log_path,
+            r"boom at D:\CustomRoot\PrivateUser\cfg and /opt/custom/sandbox/app/save",
+            None,
+            &env_paths,
+        )
+        .expect("append panic with env paths");
+        let log = fs::read_to_string(&log_path).expect("read flight log");
+        assert!(log.contains(r"<HOME>\cfg"), "missing HOME token: {log}");
+        assert!(
+            log.contains("<SANDBOX>/save"),
+            "missing SANDBOX token: {log}"
+        );
+        assert!(!log.contains("PrivateUser"));
+        assert!(!log.contains("/opt/custom/sandbox/app"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

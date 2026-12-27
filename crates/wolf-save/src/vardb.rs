@@ -343,12 +343,35 @@ impl VariableRow {
     /// in-memory order is field order while the on-disk order is kind order.
     /// This function therefore walks `config`, not `fields`.
     pub fn to_bytes(&self, out: &mut Vec<u8>, config: &[u32]) -> Result<()> {
+        let sorted_refs: Option<Vec<&VariableField>> =
+            if self.fields.windows(2).all(|pair| pair[0].id <= pair[1].id) {
+                None
+            } else {
+                let mut refs: Vec<&VariableField> = self.fields.iter().collect();
+                refs.sort_by_key(|field| field.id);
+                Some(refs)
+            };
+        let field_at = |idx: usize| -> &VariableField {
+            match &sorted_refs {
+                None => &self.fields[idx],
+                Some(refs) => refs[idx],
+            }
+        };
+        let field_len = self.fields.len();
+
         let mut seen = vec![false; config.len()];
+        let mut cursor = 0usize;
         for (id, def) in config.iter().enumerate() {
             if *def < 2000 {
-                match self.number(id as u32) {
-                    Some(value) => push_i32(out, value),
-                    None => {
+                let target = id as u32;
+                while cursor < field_len && field_at(cursor).id < target {
+                    cursor += 1;
+                }
+                match (cursor < field_len && field_at(cursor).id == target)
+                    .then(|| &field_at(cursor).value)
+                {
+                    Some(VariableValue::Number(value)) => push_i32(out, *value),
+                    _ => {
                         return Err(Error::field(
                             "VariableRow number",
                             out.len(),
@@ -359,11 +382,18 @@ impl VariableRow {
                 seen[id] = true;
             }
         }
+        let mut cursor = 0usize;
         for (id, def) in config.iter().enumerate() {
             if *def >= 2000 {
-                match self.string(id as u32) {
-                    Some(body) => push_mem_data(out, body, 4)?,
-                    None => {
+                let target = id as u32;
+                while cursor < field_len && field_at(cursor).id < target {
+                    cursor += 1;
+                }
+                match (cursor < field_len && field_at(cursor).id == target)
+                    .then(|| &field_at(cursor).value)
+                {
+                    Some(VariableValue::String(body)) => push_mem_data(out, body, 4)?,
+                    _ => {
                         return Err(Error::field(
                             "VariableRow string",
                             out.len(),
@@ -714,5 +744,72 @@ mod tests {
         // read back as m_typeDataCount.
         let mismatch = bare_type(0, 0, vec![2000]);
         assert!(mismatch.to_bytes().is_err());
+    }
+
+    #[test]
+    fn row_to_bytes_matches_sorted_and_unsorted_fields_deterministically() {
+        let config = vec![0, 2000, 1, 2001];
+        let sorted = VariableRow {
+            index: 0,
+            fields: vec![
+                VariableField {
+                    id: 0,
+                    value: VariableValue::Number(11),
+                },
+                VariableField {
+                    id: 1,
+                    value: VariableValue::String(b"hi\0".to_vec()),
+                },
+                VariableField {
+                    id: 2,
+                    value: VariableValue::Number(-5),
+                },
+                VariableField {
+                    id: 3,
+                    value: VariableValue::String(b"ok\0".to_vec()),
+                },
+            ],
+        };
+        let unsorted = VariableRow {
+            index: 0,
+            fields: vec![
+                sorted.fields[3].clone(),
+                sorted.fields[1].clone(),
+                sorted.fields[2].clone(),
+                sorted.fields[0].clone(),
+            ],
+        };
+
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        sorted.to_bytes(&mut a, &config).expect("sorted encode");
+        unsorted.to_bytes(&mut b, &config).expect("unsorted encode");
+        assert_eq!(a, b);
+
+        // Round-trip through parse to prove numbers-then-strings order.
+        let mut r = Reader::new(&a);
+        let parsed = VariableRow::parse(&mut r, &config, 0).expect("parse");
+        assert_eq!(parsed, sorted);
+
+        // Duplicate id preserves first-occurrence semantics.
+        let mut dup = sorted.clone();
+        dup.fields.insert(
+            0,
+            VariableField {
+                id: 0,
+                value: VariableValue::Number(99),
+            },
+        );
+        let mut c = Vec::new();
+        dup.to_bytes(&mut c, &config).expect("dup encode");
+        assert_eq!(&c[0..4], &99i32.to_le_bytes());
+
+        // Missing or wrong-kind field still errors.
+        let mut wrong = sorted.clone();
+        wrong.fields[1].value = VariableValue::Number(7);
+        assert!(wrong.to_bytes(&mut Vec::new(), &config).is_err());
+        let mut missing = sorted;
+        missing.fields.pop();
+        assert!(missing.to_bytes(&mut Vec::new(), &config).is_err());
     }
 }

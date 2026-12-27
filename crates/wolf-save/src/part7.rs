@@ -8,7 +8,7 @@
 use wolf_format::bytes::Reader;
 use wolf_format::error::Result;
 
-use crate::ensure_fits;
+use crate::{ensure_fits, INITIAL_CAP};
 
 /// One tagged entry: a `u8` tag, then either a `u8` or a `u32` depending on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub(crate) fn parse(r: &mut Reader<'_>) -> Result<SavePart7> {
     }
     let count = r.u32()? as usize;
     ensure_fits(r, count, 2, "SavePart7 entries")?;
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count.min(INITIAL_CAP));
     for _ in 0..count {
         let tag = r.u8()?;
         if tag < 0xFA {
@@ -58,4 +58,30 @@ pub(crate) fn parse(r: &mut Reader<'_>) -> Result<SavePart7> {
         }
     }
     Ok(SavePart7 { var1, entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_short_entry_table_and_parses_valid_entries() {
+        let mut bad = vec![1u8];
+        bad.extend_from_slice(&2u32.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 3]); // < 2 * 2 bytes
+        let mut reader = Reader::new(&bad);
+        assert!(parse(&mut reader).is_err());
+
+        let mut good = vec![1u8];
+        good.extend_from_slice(&2u32.to_le_bytes());
+        good.push(0x10);
+        good.push(0x42);
+        good.push(0xFA);
+        good.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        let mut reader = Reader::new(&good);
+        let parsed = parse(&mut reader).expect("valid part7");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].byte, 0x42);
+        assert_eq!(parsed.entries[1].word, 0x1234_5678);
+    }
 }

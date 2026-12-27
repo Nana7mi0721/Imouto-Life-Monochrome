@@ -161,6 +161,7 @@ pub fn run(
     translation: Option<&std::path::Path>,
     mods: &[std::path::PathBuf],
     hotkeys: HotkeyConfig,
+    allow_bad_checksum: bool,
 ) -> std::process::ExitCode {
     let mut game = match Game::with_overlays(root, mods.to_vec()) {
         Ok(game) => game,
@@ -232,17 +233,12 @@ pub fn run(
             // entry has no equivalent of, so resume it explicitly from the snapshot.
             let started = game
                 .load_save(path)
-                .inspect(|loaded| {
-                    if !loaded.checksum_valid {
-                        eprintln!(
-                            "warning: save checksum mismatch in {}; loaded anyway",
-                            path.display()
-                        );
-                    }
+                .map_err(|err| err.to_string())
+                .and_then(|loaded| {
+                    crate::check_save_checksum(path, loaded.checksum_valid, allow_bad_checksum)?;
+                    game.resume_loaded_map()
                 })
-                .and_then(|_| game.resume_loaded_map())
-                .map(|_| ())
-                .map_err(|err| err.to_string());
+                .map(|_| ());
             (started, label)
         }
     };

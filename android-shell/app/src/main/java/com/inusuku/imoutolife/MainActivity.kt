@@ -154,6 +154,11 @@ class MainActivity : GameActivity() {
             handleExportDocumentResult(uri)
         }
 
+    private val createSavDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
+            handleExportDocumentResult(uri)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         if (savedInstanceState != null) {
             instanceStagingToken = savedInstanceState
@@ -343,26 +348,17 @@ class MainActivity : GameActivity() {
             notifySafExportResult(false, "missing_export_file")
             return
         }
-        val alreadyInFlight = synchronized(exportLock) { exportInFlight }
-        if (alreadyInFlight) {
-            Log.w(TAG, "SAF export already in progress; ignoring duplicate request")
-            val keep = synchronized(exportLock) { pendingExportFilePath == stagedFilePath }
-            if (!keep) {
-                deleteFileAsync(stagedFilePath)
-            }
-            return
-        }
-
-        val effectivePath = claimInstanceUniqueExportPath(stagedFilePath)
+        val effectivePath: String
         var supersededPath: String? = null
         synchronized(exportLock) {
             if (exportInFlight) {
                 Log.w(TAG, "SAF export already in progress; ignoring duplicate request")
-                if (pendingExportFilePath != effectivePath) {
-                    deleteFileAsync(effectivePath)
+                if (pendingExportFilePath != stagedFilePath) {
+                    deleteFileAsync(stagedFilePath)
                 }
                 return
             }
+            effectivePath = claimInstanceUniqueExportPath(stagedFilePath)
             if (pendingExportFilePath != null && pendingExportFilePath != effectivePath) {
                 supersededPath = pendingExportFilePath
             }
@@ -375,13 +371,18 @@ class MainActivity : GameActivity() {
             deleteFileAsync(it)
         }
 
+        val isSavExport = name.lowercase().endsWith(".sav")
         runOnUiThread {
             if (isFinishing || isDestroyed) {
                 finishPendingExportWithError("activity_destroyed")
                 return@runOnUiThread
             }
             try {
-                createSaveDocumentLauncher.launch(name)
+                if (isSavExport) {
+                    createSavDocumentLauncher.launch(name)
+                } else {
+                    createSaveDocumentLauncher.launch(name)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to launch SAF export picker", e)
                 finishPendingExportWithError("picker_launch_failed: ${e.message}")
@@ -685,8 +686,12 @@ class MainActivity : GameActivity() {
                         notifySafExportResult(false, "file_too_large")
                         return@execute
                     }
-                    val outStream = contentResolver.openOutputStream(uri, "wt")
-                        ?: throw IllegalStateException("content resolver returned null output stream")
+                    val outStream = try {
+                        contentResolver.openOutputStream(uri, "wt")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "openOutputStream(\"wt\") failed; falling back to \"w\"", e)
+                        contentResolver.openOutputStream(uri, "w")
+                    } ?: throw IllegalStateException("content resolver returned null output stream")
                     FileInputStream(stagedFile).use { input ->
                         outStream.use { out ->
                             val buf = ByteArray(SAF_IO_BUFFER_BYTES)

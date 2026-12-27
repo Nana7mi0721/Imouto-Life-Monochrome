@@ -7,7 +7,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use winit::keyboard::KeyCode;
@@ -334,6 +335,12 @@ impl OverwriteGuard {
 /// event loop to dispatch via Android SAF or iOS `UIDocumentPickerViewController`.
 pub use crate::mobile_host::MobilePickerAction as PendingSafAction;
 
+/// Background ZIP save import worker handle polled from `advance_logic_tick`.
+struct PendingSaveImport {
+    rx: mpsc::Receiver<Result<save_transfer::TransferReport, String>>,
+    handle: Option<JoinHandle<()>>,
+}
+
 /// Complete host runtime session shared by windowed and headless drivers.
 pub struct ShellSession {
     /// Parsed command-line launch options.
@@ -397,6 +404,7 @@ pub struct ShellSession {
     safe_area_insets: SafeAreaInsets,
     pending_saf_action: PickerRequestQueue,
     active_saf_import_path: Option<PathBuf>,
+    pending_save_import: Option<PendingSaveImport>,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
     save_return_hovered: bool,
@@ -617,7 +625,8 @@ impl ShellSession {
             && config.dock_visible
             && !overlay.any_blocking_overlay()
             && !game.on_title_screen()
-            && !game.blocking_system_menu_active();
+            && !game.blocking_system_menu_active()
+            && !game.save_grid_open();
         quick_dock.auto_active = game.auto_advance;
 
         let startup_us = open_started.elapsed().as_micros() as u64;
@@ -659,6 +668,7 @@ impl ShellSession {
             safe_area_insets: SafeAreaInsets::default(),
             pending_saf_action: PickerRequestQueue::default(),
             active_saf_import_path: None,
+            pending_save_import: None,
             last_auto_saved_banner: false,
             shutdown_done: false,
             save_return_hovered: false,
@@ -818,7 +828,8 @@ impl ShellSession {
             && self.config.dock_visible
             && !self.overlay.any_blocking_overlay()
             && !self.game.on_title_screen()
-            && !self.game.blocking_system_menu_active();
+            && !self.game.blocking_system_menu_active()
+            && !self.game.save_grid_open();
         self.quick_dock.visible = visible;
         if !visible {
             self.quick_dock.collapse();
@@ -1391,8 +1402,10 @@ impl ShellSession {
             };
         }
 
+        let logical_insets = quick_dock::safe_area_insets_logical(self.safe_area_insets, viewport);
+        self.quick_dock.set_safe_area_insets_logical(logical_insets);
         let chrome = self.chrome_context();
-        let mut ui = ui_render::build_ui_overlay_with_chrome(
+        let mut ui = ui_render::build_ui_overlay_with_insets(
             &self.overlay,
             &self.config,
             self.game.message_history(),
@@ -1400,9 +1413,8 @@ impl ShellSession {
             viewport,
             touch_ripple,
             chrome,
+            logical_insets,
         );
-        let logical_insets = quick_dock::safe_area_insets_logical(self.safe_area_insets, viewport);
-        self.quick_dock.set_safe_area_insets_logical(logical_insets);
         self.sync_quick_dock_state();
         if self.quick_dock.visible {
             quick_dock::append_quick_dock_sdf(&mut ui, &self.quick_dock, viewport);
@@ -1554,6 +1566,7 @@ impl ShellSession {
     }
 
     fn advance_logic_tick(&mut self, had_input: bool) -> (u64, bool) {
+        self.poll_pending_save_import();
         self.input
             .set_key_config(self.game.live_settings().key_config);
         let snap = self.input.consume_logic_frame_input();
@@ -1643,7 +1656,9 @@ impl ShellSession {
 
         self.frame_index = self.frame_index.saturating_add(1);
 
+        let mut load_failed_this_frame = false;
         if let Some(failed_path) = self.game.take_load_failure() {
+            load_failed_this_frame = true;
             let file_name = failed_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1667,7 +1682,9 @@ impl ShellSession {
 
         if !blocking_overlay && self.overlay.bg_resume.pending_delete {
             self.overlay.bg_resume.pending_delete = false;
-            self.delete_bg_resume_snapshot();
+            if !load_failed_this_frame {
+                self.delete_bg_resume_snapshot();
+            }
         }
 
         self.audio_bridge.pump_game_sounds(&mut self.game);
@@ -1885,12 +1902,11 @@ impl ShellSession {
                     self.overlay.show_toast("恢复上次进度失败：存档已损坏", 3.5);
                     return false;
                 }
-                // Keep `_bg_resume.sav` on disk until the queued `request_load` executes in `Game::frame()`.
+                // Keep `_bg_resume.sav` on disk until the queued `request_load` commits cleanly in `Game::frame()`.
                 self.overlay.bg_resume.pending_delete = true;
                 self.flight.record("load bg_resume");
                 if self.game.request_load(&path).is_err() {
                     self.overlay.bg_resume.pending_delete = false;
-                    self.delete_bg_resume_snapshot();
                     self.overlay.show_toast("恢复上次进度失败", 2.5);
                 }
                 false
@@ -1914,7 +1930,7 @@ impl ShellSession {
             }
             (ModalKind::OverwriteSave { slot, .. }, ModalDecision::Confirm) => {
                 if self.overwrite_guard.confirm() {
-                    self.delete_bg_resume_snapshot();
+                    // Defer `_bg_resume.sav` cleanup until `self.game.manual_saved()` confirms the replayed click saved cleanly.
                     self.flight
                         .record(&format!("save overwrite_confirm slot={slot:02}"));
                     self.overlay
@@ -1954,10 +1970,12 @@ impl ShellSession {
                 self.overwrite_guard.cancel();
                 self.input.clear_on_focus_loss();
                 self.touch_skip_active = false;
-                self.delete_bg_resume_snapshot();
                 let path = self.save_dir.join(format!("SaveData{slot:02}.sav"));
                 self.flight.record(&format!("load save_slot={slot:02}"));
+                // Defer `_bg_resume.sav` deletion until the queued load succeeds in `Game::frame()`.
+                self.overlay.bg_resume.pending_delete = true;
                 if self.game.request_load(&path).is_err() {
+                    self.overlay.bg_resume.pending_delete = false;
                     self.overlay.show_toast("读取存档失败", 2.5);
                 }
                 false
@@ -2005,45 +2023,41 @@ impl ShellSession {
                 false
             }
             (ModalKind::ConfirmSaveImport { source_path, .. }, ModalDecision::Confirm) => {
+                if self.pending_save_import.is_some() {
+                    self.overlay.show_toast("存档导入正在进行中，请稍候", 2.0);
+                    return false;
+                }
                 self.overwrite_guard.release_guard = true;
                 self.input.clear_on_focus_loss();
-                let res = save_transfer::import_save_zip(&self.save_dir, &source_path);
-                self.cleanup_active_saf_import_file();
-                cleanup_saf_import_staged_files_in(&self.config_dir);
-                match res {
-                    Ok(report) => {
-                        self.game.invalidate_save_summaries();
-                        self.flight.record(&format!(
-                            "save import_zip written={} removed={}",
-                            report.written_files.len(),
-                            report.removed_files.len()
-                        ));
-                        let mut detail =
-                            format!("已导入 {} 个存档文件。", report.written_files.len());
-                        if !report.removed_files.is_empty() {
-                            detail.push_str(&format!(
-                                " 已清理 {} 个旧槽位。",
-                                report.removed_files.len()
-                            ));
+                let save_dir = self.save_dir.clone();
+                let config_dir = self.config_dir.clone();
+                let active_saf_path = self.active_saf_import_path.take();
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new()
+                    .name("wolf-save-import".to_owned())
+                    .spawn(move || {
+                        let res = save_transfer::import_save_zip(&save_dir, &source_path);
+                        if let Some(saf_path) = active_saf_path {
+                            if saf_path.is_file() {
+                                let _ = fs::remove_file(&saf_path);
+                            }
                         }
-                        if let Some(name) = report
-                            .backup_dir
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                        {
-                            detail.push_str(&format!("\n原存档已备份至 {name}。"));
-                        }
-                        detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
-                        self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
-                            title: "导入完成".to_owned(),
-                            detail,
-                            can_restart: true,
-                        }));
+                        cleanup_saf_import_staged_files_in(&config_dir);
+                        let _ = tx.send(res);
+                    }) {
+                    Ok(handle) => {
+                        self.pending_save_import = Some(PendingSaveImport {
+                            rx,
+                            handle: Some(handle),
+                        });
+                        self.overlay.show_toast("正在导入存档…", 30.0);
                     }
                     Err(err) => {
+                        self.active_saf_import_path = None;
+                        cleanup_saf_import_staged_files_in(&self.config_dir);
                         self.overwrite_guard.release_guard = false;
-                        self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                        self.overlay
+                            .show_toast(format!("导入失败：无法启动后台线程 ({err})"), 3.5);
                     }
                 }
                 false
@@ -2325,6 +2339,82 @@ impl ShellSession {
         self.save_config_best_effort();
     }
 
+    /// Returns `true` while a background ZIP save import worker is running.
+    #[must_use]
+    pub const fn has_pending_save_import(&self) -> bool {
+        self.pending_save_import.is_some()
+    }
+
+    /// Polls the background ZIP save import worker, updating modal/toast state when done.
+    ///
+    /// Returns `true` when an in-flight import completed on this poll.
+    pub fn poll_pending_save_import(&mut self) -> bool {
+        let Some(mut pending) = self.pending_save_import.take() else {
+            return false;
+        };
+        match pending.rx.try_recv() {
+            Ok(res) => {
+                if let Some(handle) = pending.handle.take() {
+                    let _ = handle.join();
+                }
+                self.apply_zip_import_result(res);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_save_import = Some(pending);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(handle) = pending.handle.take() {
+                    let _ = handle.join();
+                }
+                self.overwrite_guard.release_guard = false;
+                self.overlay
+                    .show_toast("导入失败：后台导入线程意外终止", 3.5);
+                true
+            }
+        }
+    }
+
+    fn apply_zip_import_result(&mut self, res: Result<save_transfer::TransferReport, String>) {
+        self.overlay.toast = None;
+        match res {
+            Ok(report) => {
+                self.game.invalidate_save_summaries();
+                self.flight.record(&format!(
+                    "save import_zip written={} removed={}",
+                    report.written_files.len(),
+                    report.removed_files.len()
+                ));
+                let mut detail = format!("已导入 {} 个存档文件。", report.written_files.len());
+                if !report.removed_files.is_empty() {
+                    detail.push_str(&format!(
+                        " 已清理 {} 个旧槽位。",
+                        report.removed_files.len()
+                    ));
+                }
+                if let Some(name) = report
+                    .backup_dir
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    detail.push_str(&format!("\n原存档已备份至 {name}。"));
+                }
+                detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
+                self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+                    title: "导入完成".to_owned(),
+                    detail,
+                    can_restart: true,
+                }));
+            }
+            Err(err) => {
+                self.overwrite_guard.release_guard = false;
+                self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+            }
+        }
+    }
+
     /// Persists settings, cleans temporary/background-resume files, and records a clean
     /// shutdown marker in `flight_recorder.log` with an explicit reason tag. Idempotent.
     pub fn shutdown_clean_with_reason(&mut self, reason: &str) {
@@ -2333,6 +2423,11 @@ impl ShellSession {
         }
         self.shutdown_done = true;
 
+        if let Some(mut pending) = self.pending_save_import.take() {
+            if let Some(handle) = pending.handle.take() {
+                let _ = handle.join();
+            }
+        }
         self.delete_bg_resume_snapshot();
         self.cleanup_active_saf_import_file();
         if let Some(PendingSafAction::Export { staged_path, .. }) = self.pending_saf_action.pop() {
@@ -3325,6 +3420,17 @@ mod tests {
             "staged file kept while awaiting confirmation"
         );
         assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(session.has_pending_save_import());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while session.has_pending_save_import() && Instant::now() < deadline {
+            if !session.poll_pending_save_import() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            !session.has_pending_save_import(),
+            "background zip import must finish within timeout"
+        );
         assert!(
             !staged_zip.exists(),
             "staged zip must be deleted after import"
@@ -4706,11 +4812,9 @@ mod tests {
         assert!(session.game.on_title_screen());
         assert!(!session.save_return_button_visible());
         assert!(!session.set_save_return_hovered(true));
-        let ce131 = Arc::new(wolf_vm::program::Program::from_slots(
-            131,
-            "save_grid",
-            Vec::new(),
-        ));
+        let mut ce131_prog = wolf_vm::program::Program::from_slots(131, "save_grid", Vec::new());
+        ce131_prog.self_base = wolf_vm::program::COMMON_SELF_BASE;
+        let ce131 = Arc::new(ce131_prog);
         let title_ce131_id = session
             .game
             .vm
@@ -4837,11 +4941,9 @@ mod tests {
             (301, "CE301"),
             (303, "CE303"),
         ] {
-            let program = Arc::new(wolf_vm::program::Program::from_slots(
-                ce_id,
-                name,
-                Vec::new(),
-            ));
+            let mut prog = wolf_vm::program::Program::from_slots(ce_id, name, Vec::new());
+            prog.self_base = wolf_vm::program::COMMON_SELF_BASE;
+            let program = Arc::new(prog);
             let inst = session
                 .game
                 .vm
@@ -4875,11 +4977,9 @@ mod tests {
         session.sync_quick_dock_state();
         assert!(session.game.on_title_screen());
         assert!(!session.quick_dock.visible);
-        let program = Arc::new(wolf_vm::program::Program::from_slots(
-            131,
-            "save_grid",
-            Vec::new(),
-        ));
+        let mut prog = wolf_vm::program::Program::from_slots(131, "save_grid", Vec::new());
+        prog.self_base = wolf_vm::program::COMMON_SELF_BASE;
+        let program = Arc::new(prog);
         let inst = session
             .game
             .vm
@@ -5104,5 +5204,49 @@ mod frame_rate_session_tests {
     #[test]
     fn platform_config_dir_returns_none_on_ios() {
         assert_eq!(platform_config_dir_for(true), None);
+    }
+
+    #[test]
+    fn deferred_bg_resume_kept_when_request_load_fails_or_frame_reports_failure() {
+        let root = create_synthetic_bootable_data_root("bg_resume_deferred");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).expect("create save dir");
+        let bg_path = save_dir.join(BG_RESUME_FILENAME);
+        fs::write(&bg_path, b"bg_placeholder").expect("write _bg_resume.sav");
+
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir),
+            config_dir: Some(cfg_dir),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open session");
+
+        // TitleLoadSlot pointing to a missing slot must NOT delete `_bg_resume.sav`.
+        session.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 9 }));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(!session.overlay.bg_resume.pending_delete);
+        assert!(
+            bg_path.is_file(),
+            "_bg_resume.sav must stay when load fails"
+        );
+
+        // OverwriteSave confirm path defers `_bg_resume.sav` deletion until manual_saved commits.
+        session.overwrite_guard.pending_overwrite_center = Some([100, 100]);
+        session.overlay.modal = Some(ModalState::new(ModalKind::OverwriteSave {
+            slot: 1,
+            label: "存档槽 01".to_owned(),
+        }));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(
+            bg_path.is_file(),
+            "_bg_resume.sav must stay until manual save commits"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

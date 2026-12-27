@@ -28,6 +28,20 @@ pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
 pub const BACKLOG_CLOSE_RECT: Rect = Rect::new(856.0, 50.0, 68.0, 28.0);
 /// Backlog vertical scrollbar track rectangle in `1024x576` logical coordinates.
 pub const BACKLOG_SCROLL_TRACK_RECT: Rect = Rect::new(922.0, 96.0, 6.0, 396.0);
+/// Minimum horizontal gap between clipped backlog text/content and the scrollbar track.
+const BACKLOG_SCROLLBAR_GAP: f32 = 6.0;
+/// Default Toast pill Y coordinate in `1024x576` logical coordinates (when bottom inset is 0).
+const TOAST_BASE_Y: f32 = 524.0;
+/// Minimum top margin when a huge bottom safe-area inset pushes Toast upward.
+const TOAST_MIN_Y: f32 = 16.0;
+/// Minimum gap retained below Toast above the bottom edge.
+const TOAST_BOTTOM_SAFE_GAP: f32 = 16.0;
+/// Toast pill height in logical pixels.
+const TOAST_PILL_H: f32 = 36.0;
+/// Minimum Toast pill width in logical pixels.
+const TOAST_MIN_W: f32 = 220.0;
+/// Maximum Toast pill width in logical pixels.
+const TOAST_MAX_W: f32 = 760.0;
 
 /// Subtle full-surface backdrop scrim for blocking overlays.
 const INK_SCRIM: [f32; 4] = [0.00, 0.00, 0.00, 0.62];
@@ -516,6 +530,33 @@ pub fn build_ui_overlay_with_chrome(
     touch_ripple: Option<([f32; 2], f32)>,
     chrome: ChromeContext,
 ) -> UiOverlayFrame {
+    build_ui_overlay_with_insets(
+        overlay,
+        config,
+        history,
+        idle_throttle_effective,
+        viewport,
+        touch_ripple,
+        chrome,
+        [0.0; 4],
+    )
+}
+
+/// Builds Pass 4 native-HiDPI shell overlay SDF batches and text items including
+/// non-blocking `12xxx` save-grid chrome and logical safe-area insets
+/// (`[left, top, right, bottom]`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_ui_overlay_with_insets(
+    overlay: &OverlayState,
+    config: &FrontendConfig,
+    history: &[Message],
+    idle_throttle_effective: bool,
+    viewport: ViewportTransform,
+    touch_ripple: Option<([f32; 2], f32)>,
+    chrome: ChromeContext,
+    safe_area_insets_logical: [f32; 4],
+) -> UiOverlayFrame {
     let mut frame = UiOverlayFrame::default();
 
     // Non-blocking save-grid chrome renders in `chrome_layer` behind modal scrims;
@@ -554,7 +595,7 @@ pub fn build_ui_overlay_with_chrome(
     // Non-blocking transient overlays.
     if let Some(toast) = overlay.toast.as_ref() {
         if toast.alpha() > 0.0 && !toast.message.is_empty() {
-            build_toast(toast, viewport, &mut frame);
+            build_toast(toast, viewport, safe_area_insets_logical, &mut frame);
         }
     }
 
@@ -1225,16 +1266,23 @@ fn build_backlog(
         viewport,
     ));
 
-    // Scissor-clipped message list area.
-    let clip = viewport.map_clip_u32(content);
+    // Scissor-clipped message list area guaranteed not to overlap the scrollbar track.
+    let content_right = (content.x + content.w).min(track.x - BACKLOG_SCROLLBAR_GAP);
+    let safe_content = Rect::new(
+        content.x,
+        content.y,
+        (content_right - content.x).max(0.0),
+        content.h,
+    );
+    let clip = viewport.map_clip_u32(safe_content);
     let mut clipped_prims = Vec::with_capacity(visible.len() * 2 + 1);
     if visible.is_empty() {
         clipped_prims.push(SdfPrimitive::rounded_rect(
             viewport.map_rect(Rect::new(
-                content.x + 8.0,
-                content.y + 8.0,
-                content.w - 16.0,
-                content.h - 16.0,
+                safe_content.x + 8.0,
+                safe_content.y + 8.0,
+                (safe_content.w - 16.0).max(0.0),
+                safe_content.h - 16.0,
             )),
             viewport.map_len(6.0),
             INK_ENTRY_TINT,
@@ -1243,7 +1291,7 @@ fn build_backlog(
         ));
         frame.push_base_text(centered_text(
             "暂无消息记录",
-            content,
+            safe_content,
             17.0,
             TextAlign::Center,
             TEXT_MUTED,
@@ -1253,15 +1301,20 @@ fn build_backlog(
         ));
     } else {
         let rows_per_page = backlog.visible_rows.max(1);
-        let row_stride = content.h / rows_per_page as f32;
+        let row_stride = safe_content.h / rows_per_page as f32;
+        let text_x = safe_content.x + 18.0;
+        let text_w = (content_right - text_x - 6.0).max(20.0);
+        let max_line_units = (text_w / 16.0).max(4.0);
+        let content_bottom = safe_content.y + safe_content.h;
+
         for (idx, entry) in visible.iter().enumerate() {
-            let row_y = content.y + idx as f32 * row_stride;
+            let row_y = safe_content.y + idx as f32 * row_stride;
             if idx % 2 == 1 {
                 clipped_prims.push(SdfPrimitive::rounded_rect(
                     viewport.map_rect(Rect::new(
-                        content.x + 2.0,
+                        safe_content.x + 2.0,
                         row_y + 1.0,
-                        content.w - 4.0,
+                        (safe_content.w - 4.0).max(0.0),
                         (row_stride - 2.0).max(4.0),
                     )),
                     viewport.map_len(4.0),
@@ -1272,7 +1325,7 @@ fn build_backlog(
             }
             clipped_prims.push(SdfPrimitive::rounded_rect(
                 viewport.map_rect(Rect::new(
-                    content.x + 6.0,
+                    safe_content.x + 6.0,
                     row_y + 5.0,
                     3.0,
                     (row_stride - 10.0).max(4.0),
@@ -1283,13 +1336,10 @@ fn build_backlog(
                 [0.0; 4],
             ));
 
-            let compact = entry.replace('\n', " ");
-            let text_rect = Rect::new(
-                content.x + 18.0,
-                row_y + 2.0,
-                (content.w - 24.0).max(20.0),
-                (row_stride - 4.0).max(16.0),
-            );
+            let compact = truncate_tail_ellipsis(entry, max_line_units);
+            let row_top = (row_y + 2.0).clamp(safe_content.y, content_bottom);
+            let row_bottom = (row_y + row_stride - 2.0).clamp(row_top, content_bottom);
+            let text_rect = Rect::new(text_x, row_top, text_w, (row_bottom - row_top).max(1.0));
             frame.push_base_text(centered_text(
                 compact,
                 text_rect,
@@ -1346,10 +1396,28 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
 
     let body = modal.body();
     if let ModalKind::SelectSavImportTarget { target_index, .. } = &modal.kind {
+        let body_w = card.w - 64.0;
+        let line_units = ((body_w - 16.0) / 15.5).max(6.0);
+        let mut lines = body.lines();
+        let first_line = lines.next().unwrap_or("");
+        let rest: Vec<&str> = lines.collect();
+        let display_first = if let Some(name) = first_line.strip_prefix("文件：") {
+            let prefix = "文件：";
+            let avail = (line_units - string_visual_units(prefix)).max(4.0);
+            format!("{prefix}{}", truncate_middle_ellipsis(name, avail))
+        } else {
+            truncate_middle_ellipsis(first_line, line_units)
+        };
+        let display_body = if rest.is_empty() {
+            display_first
+        } else {
+            format!("{display_first}\n{}", rest.join("\n"))
+        };
+
         frame.push_base_text(
             TextItem::new(
-                body,
-                viewport.map_rect(Rect::new(card.x + 32.0, card.y + 72.0, card.w - 64.0, 50.0)),
+                display_body,
+                viewport.map_rect(Rect::new(card.x + 32.0, card.y + 72.0, body_w, 50.0)),
                 viewport.font_px(15.5),
             )
             .with_align(TextAlign::Center)
@@ -1380,10 +1448,12 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
             .with_outline(outline_px, TEXT_OUTLINE_BLACK),
         );
     } else if body.contains('\n') {
+        let body_w = card.w - 48.0;
+        let display_body = truncate_modal_multiline(&body, body_w, 18.0, 3);
         frame.push_base_text(
             TextItem::new(
-                body,
-                viewport.map_rect(Rect::new(card.x + 24.0, card.y + 78.0, card.w - 48.0, 72.0)),
+                display_body,
+                viewport.map_rect(Rect::new(card.x + 24.0, card.y + 78.0, body_w, 72.0)),
                 viewport.font_px(18.0),
             )
             .with_align(TextAlign::Center)
@@ -1392,10 +1462,13 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
             .with_outline(outline_px, TEXT_OUTLINE_BLACK),
         );
     } else if !body.is_empty() {
+        let body_w = card.w - 48.0;
+        let max_units = ((body_w - 16.0) / 19.0).max(6.0);
+        let display_body = truncate_middle_ellipsis(&body, max_units);
         frame.push_base_text(
             centered_text(
-                body,
-                Rect::new(card.x + 24.0, card.y + 84.0, card.w - 48.0, 26.0),
+                display_body,
+                Rect::new(card.x + 24.0, card.y + 84.0, body_w, 26.0),
                 19.0,
                 TextAlign::Center,
                 TEXT_MODAL_BODY_SINGLE,
@@ -1612,16 +1685,41 @@ pub fn append_gamepad_cursor(
     ]));
 }
 
-fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
+fn build_toast(
+    toast: &ToastState,
+    viewport: ViewportTransform,
+    safe_area_insets_logical: [f32; 4],
+    frame: &mut UiOverlayFrame,
+) {
     let alpha = toast.alpha().clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
 
-    let char_count = toast.message.chars().count() as f32;
-    let pill_w = (char_count * 16.0 + 48.0).clamp(220.0, 760.0);
-    let pill_h = 36.0;
-    let pill_rect = Rect::new((LOGICAL_W as f32 - pill_w) * 0.5, 524.0, pill_w, pill_h);
+    let sanitize = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let left_inset = sanitize(safe_area_insets_logical[0]);
+    let right_inset = sanitize(safe_area_insets_logical[2]);
+    let bottom_inset = sanitize(safe_area_insets_logical[3]);
+
+    let avail_w = (LOGICAL_W as f32 - left_inset - right_inset - 32.0).max(TOAST_MIN_W);
+    let max_w = avail_w.min(TOAST_MAX_W);
+    let max_units = ((max_w - 48.0) / 16.0).max(4.0);
+    let display_text = truncate_tail_ellipsis(&toast.message, max_units);
+    let visual_units = string_visual_units(&display_text);
+    let pill_w = (visual_units * 16.0 + 48.0).clamp(TOAST_MIN_W.min(max_w), max_w);
+    let pill_h = TOAST_PILL_H;
+
+    let max_y = (LOGICAL_H as f32 - pill_h - TOAST_BOTTOM_SAFE_GAP).max(TOAST_MIN_Y);
+    let pill_y = (TOAST_BASE_Y - bottom_inset).clamp(TOAST_MIN_Y, max_y);
+    let center_x = left_inset + (LOGICAL_W as f32 - left_inset - right_inset - pill_w) * 0.5;
+    let pill_x = center_x.clamp(0.0, (LOGICAL_W as f32 - pill_w).max(0.0));
+    let pill_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+    let text_rect = Rect::new(
+        pill_rect.x + 20.0,
+        pill_rect.y,
+        (pill_rect.w - 40.0).max(20.0),
+        pill_rect.h,
+    );
 
     let fill = [
         INK_TOAST_BG[0],
@@ -1645,8 +1743,8 @@ fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOv
     )]));
 
     frame.push_floating_text(centered_text(
-        toast.message.clone(),
-        pill_rect,
+        display_text,
+        text_rect,
         15.0,
         TextAlign::Center,
         TEXT_PRIMARY,
@@ -1654,6 +1752,140 @@ fn build_toast(toast: &ToastState, viewport: ViewportTransform, frame: &mut UiOv
         alpha,
         viewport,
     ));
+}
+
+/// Estimates display width in units of `font_px` (ASCII ≈ 0.58, CJK/fullwidth ≈ 1.0).
+fn char_visual_units(ch: char) -> f32 {
+    if ch.is_ascii() {
+        0.58
+    } else {
+        1.0
+    }
+}
+
+fn string_visual_units(s: &str) -> f32 {
+    s.chars().map(char_visual_units).sum()
+}
+
+fn truncate_tail_ellipsis(text: &str, max_units: f32) -> String {
+    let sanitized = text.replace(['\r', '\n'], " ");
+    if string_visual_units(&sanitized) <= max_units {
+        return sanitized;
+    }
+    let ellipsis = '…';
+    let budget = (max_units - char_visual_units(ellipsis)).max(0.0);
+    let mut out = String::new();
+    let mut used = 0.0;
+    for ch in sanitized.chars() {
+        let w = char_visual_units(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push(ellipsis);
+    out
+}
+
+fn truncate_middle_ellipsis(text: &str, max_units: f32) -> String {
+    if string_visual_units(text) <= max_units {
+        return text.to_owned();
+    }
+    let ellipsis = '…';
+    let avail = (max_units - char_visual_units(ellipsis)).max(0.0);
+    let chars: Vec<char> = text.chars().collect();
+    if avail <= 0.0 || chars.is_empty() {
+        return ellipsis.to_string();
+    }
+    // Keep slightly more of the tail so filenames and extensions remain legible.
+    let head_budget = avail * 0.42;
+    let tail_budget = avail - head_budget;
+
+    let mut head_end = 0usize;
+    let mut head_used = 0.0;
+    for &ch in &chars {
+        let w = char_visual_units(ch);
+        if head_used + w > head_budget {
+            break;
+        }
+        head_used += w;
+        head_end += 1;
+    }
+
+    let mut tail_start = chars.len();
+    let mut tail_used = 0.0;
+    for &ch in chars[head_end..].iter().rev() {
+        let w = char_visual_units(ch);
+        if tail_used + w > tail_budget {
+            break;
+        }
+        tail_used += w;
+        tail_start -= 1;
+    }
+
+    if head_end == 0 && tail_start == chars.len() {
+        return ellipsis.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    for &ch in &chars[..head_end] {
+        out.push(ch);
+    }
+    out.push(ellipsis);
+    for &ch in &chars[tail_start..] {
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_modal_multiline(
+    body: &str,
+    max_width_px: f32,
+    font_px: f32,
+    max_lines: usize,
+) -> String {
+    let line_units = ((max_width_px - 16.0) / font_px).max(6.0);
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let total_wrapped: usize = lines
+        .iter()
+        .map(|l| (string_visual_units(l) / line_units).ceil().max(1.0) as usize)
+        .sum();
+    if total_wrapped <= max_lines {
+        return body.to_owned();
+    }
+
+    let kept = lines.len().min(max_lines);
+    let mut out = Vec::with_capacity(kept);
+    let mut remaining_lines = max_lines;
+    for (idx, line) in lines.iter().take(kept).enumerate() {
+        let remaining_entries = kept - idx;
+        let line_budget = if remaining_entries == 1 {
+            remaining_lines.max(1)
+        } else {
+            1
+        };
+        let budget_units = line_units * line_budget as f32;
+        let truncated = if string_visual_units(line) > budget_units {
+            truncate_middle_ellipsis(line, budget_units)
+        } else {
+            (*line).to_owned()
+        };
+        let used = (string_visual_units(&truncated) / line_units)
+            .ceil()
+            .max(1.0) as usize;
+        remaining_lines = remaining_lines.saturating_sub(used.min(remaining_lines));
+        out.push(truncated);
+    }
+    if lines.len() > kept {
+        if let Some(last) = out.last_mut() {
+            *last = truncate_tail_ellipsis(last, (line_units - 1.0).max(4.0));
+        }
+    }
+    out.join("\n")
 }
 
 fn build_touch_ripple(
@@ -2607,5 +2839,181 @@ mod tests {
         assert!(layers[2].text_items.iter().any(|t| t.text == "工具"));
         assert!(layers[3].text_items.is_empty());
         assert_eq!(layers[3].sdf_batches.len(), 2); // touch ripple + gamepad cursor
+    }
+
+    #[test]
+    fn toast_shifts_above_bottom_inset_and_truncates_overlong_text() {
+        let mut overlay = OverlayState::new();
+        let long_msg = format!("导出失败：{}SaveData01.sav", "超长路径目录/".repeat(20));
+        overlay.show_toast(long_msg, 2.0);
+        let viewport = ViewportTransform::identity();
+
+        let frame = build_ui_overlay_with_insets(
+            &overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext::default(),
+            [24.0, 0.0, 24.0, 48.0],
+        );
+
+        let pill = frame.floating_layer.sdf_batches[0].primitives[0];
+        // Shifted upward by bottom_inset (48 px): 524 - 48 = 476.
+        assert!((pill.rect[1] - (TOAST_BASE_Y - 48.0)).abs() < 1e-3);
+        // Width stays safely within horizontal safe-area margins.
+        assert!(pill.rect[2] <= TOAST_MAX_W + 1e-3);
+        assert!(pill.rect[0] >= 0.0 && pill.rect[0] + pill.rect[2] <= LOGICAL_W as f32);
+
+        let text = &frame.floating_layer.text_items[0];
+        assert!(
+            text.text.ends_with('…'),
+            "expected trailing ellipsis for overlong toast, got: {}",
+            text.text
+        );
+        assert!(text.rect[0] >= pill.rect[0]);
+        assert!(text.rect[0] + text.rect[2] <= pill.rect[0] + pill.rect[2]);
+
+        // Huge or non-finite bottom inset clamps cleanly inside viewport.
+        let clamped = build_ui_overlay_with_insets(
+            &overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+            ChromeContext::default(),
+            [0.0, 0.0, 0.0, 10_000.0],
+        );
+        assert!(
+            (clamped.floating_layer.sdf_batches[0].primitives[0].rect[1] - TOAST_MIN_Y).abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn backlog_clips_text_and_scissor_clear_of_scrollbar_track() {
+        let long_line =
+            "这是一段非常长的对话内容用于测试消息回顾在超过显示宽度时不会覆盖右侧滚动条轨道。"
+                .repeat(3);
+        let history = vec![Message {
+            text: long_line,
+            face: None,
+            frames: 1,
+        }];
+        let mut overlay = OverlayState::new();
+        overlay.backlog.open = true;
+        overlay.backlog.visible_rows = 12;
+
+        let viewport = ViewportTransform::new([2048, 1152], [0.0, 0.0], 2.0);
+        let frame = build_ui_overlay(
+            &overlay,
+            &FrontendConfig::default(),
+            &history,
+            false,
+            viewport,
+            None,
+        );
+
+        let track_left_px = viewport.map_pt(BACKLOG_SCROLL_TRACK_RECT.x, 0.0)[0];
+        let clip = frame.sdf_batches[1]
+            .clip
+            .expect("backlog clipped batch must have scissor");
+        assert!(
+            (clip[0] + clip[2]) as f32 <= track_left_px,
+            "backlog scissor clip must stay left of scrollbar track"
+        );
+
+        let entry_item = frame
+            .text_items
+            .iter()
+            .find(|t| t.text.starts_with("这是一段"))
+            .expect("expected backlog entry text item");
+        assert!(
+            entry_item.rect[0] + entry_item.rect[2] < track_left_px,
+            "backlog text rect must not overlap scrollbar track"
+        );
+        assert!(
+            entry_item.text.ends_with('…'),
+            "expected overlong backlog line to truncate cleanly"
+        );
+    }
+
+    #[test]
+    fn modal_truncates_ultra_long_file_paths_with_middle_ellipsis() {
+        let viewport = ViewportTransform::identity();
+        let long_path = format!(
+            "C:/Users/player/Documents/{}/SaveData01.sav",
+            "very_long_directory_segment/".repeat(8)
+        );
+
+        // 1. SelectSavImportTarget keeps "文件：" prefix and filename tail.
+        let mut select_overlay = OverlayState::new();
+        select_overlay.modal = Some(ModalState::new(ModalKind::SelectSavImportTarget {
+            source_path: PathBuf::from(format!("{}_SaveData01.sav", "cloud_backup_".repeat(12))),
+            target_index: 1,
+        }));
+        let select_frame = build_ui_overlay(
+            &select_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let select_body = select_frame
+            .text_items
+            .iter()
+            .find(|t| t.text.starts_with("文件："))
+            .expect("select modal body");
+        assert!(select_body.text.contains('…'));
+        assert!(select_body.text.contains("SaveData01.sav"));
+
+        // 2. Single-line SaveTransferDone truncates ultra-long path with middle ellipsis.
+        let mut single_overlay = OverlayState::new();
+        single_overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+            title: "导出完成".to_owned(),
+            detail: format!("已导出到 {long_path}"),
+            can_restart: false,
+        }));
+        let single_frame = build_ui_overlay(
+            &single_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let single_body = single_frame
+            .text_items
+            .iter()
+            .find(|t| t.text.starts_with("已导出到 "))
+            .expect("single-line modal body");
+        assert!(single_body.text.contains('…'));
+        assert!(single_body.text.ends_with("SaveData01.sav"));
+
+        // 3. Multi-line SaveTransferDone truncates ultra-long path line while preserving header line.
+        let mut multi_overlay = OverlayState::new();
+        multi_overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
+            title: "导入完成".to_owned(),
+            detail: format!("已导入 2 个存档。\n源路径：{long_path}"),
+            can_restart: true,
+        }));
+        let multi_frame = build_ui_overlay(
+            &multi_overlay,
+            &FrontendConfig::default(),
+            &[],
+            false,
+            viewport,
+            None,
+        );
+        let multi_body = multi_frame
+            .text_items
+            .iter()
+            .find(|t| t.text.starts_with("已导入 2 个存档。"))
+            .expect("multi-line modal body");
+        assert!(multi_body.text.contains('…'));
+        assert!(multi_body.text.ends_with("SaveData01.sav"));
     }
 }

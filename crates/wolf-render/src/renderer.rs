@@ -1440,12 +1440,15 @@ impl Renderer {
         if let Some(game_text) = self.game_hidpi_text.as_mut() {
             game_text.trim();
         }
+        if let Some(logical_text) = self.logical_composite_text.as_mut() {
+            logical_text.trim();
+        }
     }
 
     /// Drop unused glyph atlas entries only when new glyphs were rasterized or
     /// trailing layer renderers grew since the last trim.
     ///
-    /// Returns `true` if either text pass performed a trim.
+    /// Returns `true` if any text pass performed a trim.
     pub fn trim_text_atlas_if_dirty(&mut self) -> bool {
         let mut trimmed = false;
         if let Some(text) = self.text.as_mut() {
@@ -1456,6 +1459,9 @@ impl Renderer {
         }
         if let Some(game_text) = self.game_hidpi_text.as_mut() {
             trimmed |= game_text.trim_if_dirty();
+        }
+        if let Some(logical_text) = self.logical_composite_text.as_mut() {
+            trimmed |= logical_text.trim_if_dirty();
         }
         trimmed
     }
@@ -3356,7 +3362,14 @@ fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 fn sprite_bounds_xyxy(rect: [f32; 4]) -> [f32; 4] {
-    [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]
+    let x1 = rect[0] + rect[2];
+    let y1 = rect[1] + rect[3];
+    [
+        rect[0].min(x1),
+        rect[1].min(y1),
+        rect[0].max(x1),
+        rect[1].max(y1),
+    ]
 }
 
 fn compute_pass1_mask(
@@ -3376,7 +3389,8 @@ fn compute_pass1_mask(
         texts.iter().map(|t| logical_item_bounds(&t.item)).collect();
     let mut pass1: Vec<bool> = vec![true; texts.len()];
     for (i, text) in texts.iter().enumerate() {
-        if !text.item.alpha.is_finite() || text.item.alpha <= 0.0 || text.item.text.is_empty() {
+        // Non-finite alpha is treated as opaque, matching `TextRenderer` rasterization.
+        if (text.item.alpha.is_finite() && text.item.alpha <= 0.0) || text.item.text.is_empty() {
             continue;
         }
         let Some(tb) = bounds[i] else {
@@ -3384,9 +3398,11 @@ fn compute_pass1_mask(
         };
         let higher_sprite_hit = sprites.iter().any(|s| {
             s.z > text.z
-                && (s.instance.tint[3] > 0.0 || s.blend == BlendMode::Mul)
-                && s.instance.rect[2] > 0.0
-                && s.instance.rect[3] > 0.0
+                && (!s.instance.tint[3].is_finite()
+                    || s.instance.tint[3] > 0.0
+                    || s.blend == BlendMode::Mul)
+                && s.instance.rect[2].abs() > 0.0
+                && s.instance.rect[3].abs() > 0.0
                 && rects_overlap(sprite_bounds_xyxy(s.instance.rect), tb)
         });
         if higher_sprite_hit {
@@ -3398,23 +3414,30 @@ fn compute_pass1_mask(
             pass1[i] = false;
         }
     }
-    // Avoid cross-pass Z inversion when a Pass 2.5 candidate overlaps a Pass 1 text.
-    for i in 0..texts.len() {
-        if pass1[i] {
-            continue;
+    // Fixed-point loop avoids transitive cross-pass Z inversion when A overlaps B and B overlaps Pass 1 text C.
+    loop {
+        let mut changed = false;
+        for i in 0..texts.len() {
+            if pass1[i] {
+                continue;
+            }
+            let Some(bi) = bounds[i] else {
+                continue;
+            };
+            let overlaps_pass1_text = (0..texts.len()).any(|j| {
+                i != j
+                    && pass1[j]
+                    && (!texts[j].item.alpha.is_finite() || texts[j].item.alpha > 0.0)
+                    && !texts[j].item.text.is_empty()
+                    && bounds[j].is_some_and(|bj| rects_overlap(bi, bj))
+            });
+            if overlaps_pass1_text {
+                pass1[i] = true;
+                changed = true;
+            }
         }
-        let Some(bi) = bounds[i] else {
-            continue;
-        };
-        let overlaps_pass1_text = (0..texts.len()).any(|j| {
-            i != j
-                && pass1[j]
-                && texts[j].item.alpha > 0.0
-                && !texts[j].item.text.is_empty()
-                && bounds[j].is_some_and(|bj| rects_overlap(bi, bj))
-        });
-        if overlaps_pass1_text {
-            pass1[i] = true;
+        if !changed {
+            break;
         }
     }
     pass1
@@ -4609,6 +4632,101 @@ mod tests {
         };
         let mask = compute_pass1_mask(&two_texts, &[partial], None, &[], true);
         assert_eq!(mask, vec![true, true]);
+    }
+
+    #[test]
+    fn compute_pass1_mask_fixed_point_prevents_transitive_z_inversion() {
+        // A overlaps B, B overlaps C, only C is covered by a high-Z sprite.
+        // Fixed-point propagation must promote B and then A into Pass 1.
+        let text_a = LayeredText {
+            z: 100,
+            item: TextItem::new("A", [10.0, 20.0, 60.0, 24.0], 18.0),
+        };
+        let text_b = LayeredText {
+            z: 110,
+            item: TextItem::new("B", [50.0, 20.0, 60.0, 24.0], 18.0),
+        };
+        let text_c = LayeredText {
+            z: 120,
+            item: TextItem::new("C", [90.0, 20.0, 60.0, 24.0], 18.0),
+        };
+        let far_d = LayeredText {
+            z: 130,
+            item: TextItem::new("D", [600.0, 20.0, 60.0, 24.0], 18.0),
+        };
+        let occluder = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 200,
+            instance: SpriteInstance::new([120.0, 20.0, 40.0, 24.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        let mask = compute_pass1_mask(
+            &[text_a, text_b, text_c, far_d],
+            &[occluder],
+            None,
+            &[],
+            true,
+        );
+        assert_eq!(mask, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn compute_pass1_mask_normalizes_flipped_sprites_and_handles_non_finite_alpha() {
+        assert_eq!(
+            sprite_bounds_xyxy([100.0, 80.0, -40.0, -20.0]),
+            [60.0, 60.0, 100.0, 80.0]
+        );
+        let text = LayeredText {
+            z: 100,
+            item: TextItem::new("flip", [50.0, 50.0, 40.0, 24.0], 18.0),
+        };
+        // Flipped sprite spanning [60..100, 50..80] overlaps text [50..90, 50..74].
+        let flipped = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 150,
+            instance: SpriteInstance::new([100.0, 80.0, -40.0, -30.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        assert_eq!(
+            compute_pass1_mask(std::slice::from_ref(&text), &[flipped], None, &[], true),
+            vec![true]
+        );
+
+        // Non-finite text alpha is treated as opaque rather than skipped.
+        let nan_text = LayeredText {
+            z: 100,
+            item: TextItem::new("nan", [200.0, 50.0, 60.0, 24.0], 18.0).with_alpha(f32::NAN),
+        };
+        assert_eq!(
+            compute_pass1_mask(std::slice::from_ref(&nan_text), &[], None, &[], true),
+            vec![false]
+        );
+        let nan_occluded = LayeredText {
+            z: 120,
+            item: TextItem::new("occ", [220.0, 50.0, 60.0, 24.0], 18.0).with_alpha(f32::NAN),
+        };
+        let high_sprite = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 200,
+            instance: SpriteInstance::new([250.0, 50.0, 40.0, 24.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        assert_eq!(
+            compute_pass1_mask(&[nan_text, nan_occluded], &[high_sprite], None, &[], true),
+            vec![true, true]
+        );
+        // Non-finite sprite alpha is also treated as opaque.
+        let mut nan_sprite = PagedSprite {
+            page: 0,
+            blend: BlendMode::Normal,
+            z: 200,
+            instance: SpriteInstance::new([40.0, 40.0, 60.0, 40.0], [0.0, 0.0, 1.0, 1.0]),
+        };
+        nan_sprite.instance.tint[3] = f32::NAN;
+        assert_eq!(
+            compute_pass1_mask(&[text], &[nan_sprite], None, &[], true),
+            vec![true]
+        );
     }
 
     #[test]

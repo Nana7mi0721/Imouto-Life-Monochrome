@@ -91,8 +91,9 @@ impl Check {
 /// Windows path containing non-Unicode code units survives the parse unchanged.
 trait OsArgs {
     fn next_os(&mut self) -> Option<OsString>;
-    fn next_utf8(&mut self) -> Option<String>;
-    fn next_parsed<T: FromStr>(&mut self) -> Option<T>;
+    fn require_os(&mut self, flag: &str) -> Result<OsString, String>;
+    fn require_utf8(&mut self, flag: &str) -> Result<String, String>;
+    fn require_parsed<T: FromStr>(&mut self, flag: &str) -> Result<T, String>;
 }
 
 impl<I: Iterator<Item = OsString>> OsArgs for I {
@@ -100,13 +101,95 @@ impl<I: Iterator<Item = OsString>> OsArgs for I {
         self.next()
     }
 
-    fn next_utf8(&mut self) -> Option<String> {
-        self.next()?.into_string().ok()
+    fn require_os(&mut self, flag: &str) -> Result<OsString, String> {
+        self.next()
+            .ok_or_else(|| format!("option {flag} requires a value"))
     }
 
-    fn next_parsed<T: FromStr>(&mut self) -> Option<T> {
-        self.next()?.to_str()?.parse().ok()
+    fn require_utf8(&mut self, flag: &str) -> Result<String, String> {
+        let value = self.require_os(flag)?;
+        value.into_string().map_err(|bad| {
+            format!(
+                "option {flag} must be valid UTF-8: {}",
+                bad.to_string_lossy()
+            )
+        })
     }
+
+    fn require_parsed<T: FromStr>(&mut self, flag: &str) -> Result<T, String> {
+        let value = self.require_utf8(flag)?;
+        value
+            .parse::<T>()
+            .map_err(|_| format!("invalid value '{value}' for {flag}"))
+    }
+}
+
+/// Validates a save file's checksum result against `--allow-bad-checksum`.
+pub(crate) fn check_save_checksum(
+    path: &Path,
+    checksum_valid: bool,
+    allow_bad_checksum: bool,
+) -> Result<(), String> {
+    if checksum_valid {
+        return Ok(());
+    }
+    if allow_bad_checksum {
+        eprintln!(
+            "warning: save checksum mismatch in {}; loaded anyway (--allow-bad-checksum)",
+            path.display()
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "save checksum mismatch in {}; refusing to load (pass --allow-bad-checksum to override)",
+        path.display()
+    ))
+}
+
+fn parse_auto_events(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" => Ok(true),
+        "off" | "0" | "false" => Ok(false),
+        other => Err(format!(
+            "invalid value '{other}' for --auto-events (expected on|off|1|0|true|false)"
+        )),
+    }
+}
+
+fn parse_engine_events(value: &str) -> Result<Vec<u32>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        let id = part
+            .parse::<u32>()
+            .map_err(|_| format!("invalid event id '{part}' for --engine-events"))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn parse_assets_format(value: &str) -> Result<String, String> {
+    let format = value.to_ascii_lowercase();
+    if format == "tsv" || format == "json" {
+        Ok(format)
+    } else {
+        Err(format!("unknown --format '{value}' (use tsv or json)"))
+    }
+}
+
+fn parse_press_every(value: &str) -> Result<(usize, u32), String> {
+    let (every, code) = parse_key_frame(value)
+        .ok_or_else(|| format!("invalid value '{value}' for --press-every (expected N:CODE)"))?;
+    if every == 0 {
+        return Err(format!(
+            "invalid value '{value}' for --press-every (interval N must be > 0)"
+        ));
+    }
+    Ok((every, code))
 }
 
 fn main() -> ExitCode {
@@ -143,6 +226,7 @@ fn main() -> ExitCode {
     let mut auto_events = true;
     let mut engine_events: Option<Vec<u32>> = None;
     let mut load_save: Option<PathBuf> = None;
+    let mut allow_bad_checksum = false;
     // `verify --wolf <FILE>`: re-extract a shipped `.wolf` archive with our own reader
     // and compare every entry against the unpacked data root, byte for byte.
     let mut wolf_path: Option<PathBuf> = None;
@@ -219,227 +303,218 @@ fn main() -> ExitCode {
             print_help();
             return ExitCode::from(2);
         };
-        match token {
-            "--root" | "-r" => {
-                root = args.next_os().map(PathBuf::from);
+        let parsed: Result<(), String> = match token {
+            "--root" | "-r" => args
+                .require_os(token)
+                .map(|v| root = Some(PathBuf::from(v))),
+            "--event" | "-e" => args.require_parsed(token).map(|v| event = Some(v)),
+            "--frames" | "-f" => args.require_parsed(token).map(|v| frames = v),
+            "--trace" | "-t" => {
+                trace = true;
+                Ok(())
             }
-            "--event" | "-e" => {
-                event = args.next_parsed();
+            "--hot" => {
+                hot = true;
+                Ok(())
             }
-            "--frames" | "-f" => {
-                frames = args.next_parsed().unwrap_or(600);
-            }
-            "--trace" | "-t" => trace = true,
-            "--hot" => hot = true,
-            "--until" => {
-                frame_limit = args.next_parsed();
-            }
-            "--out" | "-o" => {
-                out = args.next_os().map(PathBuf::from);
-            }
-            "--answer" | "-a" => {
-                answer = args.next_parsed();
-            }
+            "--until" => args.require_parsed(token).map(|v| frame_limit = Some(v)),
+            "--out" | "-o" => args.require_os(token).map(|v| out = Some(PathBuf::from(v))),
+            "--answer" | "-a" => args.require_parsed(token).map(|v| answer = Some(v)),
             // Frames a prompt must stay on screen before --answer's automatic click
             // lands. 0 clicks the instant the script asks, which lets a menu loop burn a
             // whole frame budget in one frame; 1 emulates a player confirming once a
             // frame, so a capture marches through character creation instead of spinning.
-            "--answer-delay" => {
-                answer_delay = args.next_parsed().unwrap_or(0);
-            }
+            "--answer-delay" => args.require_parsed(token).map(|v| answer_delay = v),
             // A pointer for headless captures. The game is mouse-driven - its own title
             // hint line reads 通过鼠标进行选择，点击进行确定和取消 - so a capture that never
             // moves the mouse cannot reach any menu that hit-tests it.
-            "--pointer" => {
-                pointer = args.next_utf8().as_deref().and_then(parse_point);
-            }
+            "--pointer" => args.require_utf8(token).and_then(|value| {
+                let pt = parse_point(&value)
+                    .ok_or_else(|| format!("invalid value '{value}' for {token} (expected X,Y)"))?;
+                pointer = Some(pt);
+                Ok(())
+            }),
             // Frame (0-based) at which that pointer presses the left button once.
-            "--press-frame" => {
-                press_frame = args.next_parsed();
-            }
+            "--press-frame" => args.require_parsed(token).map(|v| press_frame = Some(v)),
             // Frame (0-based) at which a WOLF key code is held for exactly one frame.
             // Repeat the flag to inject more than one press; H-scene polls wait on
             // opcode 123, which the mouse path cannot satisfy.
-            "--key-frame" => {
-                if let Some((frame, code)) = args.next_utf8().as_deref().and_then(parse_key_frame) {
-                    key_frames.push((frame, code));
-                }
-            }
+            "--key-frame" => args.require_utf8(token).and_then(|value| {
+                let pair = parse_key_frame(&value).ok_or_else(|| {
+                    format!("invalid value '{value}' for {token} (expected FRAME:CODE)")
+                })?;
+                key_frames.push(pair);
+                Ok(())
+            }),
             // `--press-every N:CODE` repeats a WOLF key code every Nth frame (N=1 →
             // every frame). Repeat the flag to layer several cadences. This is how a
             // headless probe satisfies an opcode-123 poll loop it cannot pre-compute.
-            "--press-every" => {
-                if let Some((every, code)) = args.next_utf8().as_deref().and_then(parse_key_frame) {
-                    press_every.push((every, code));
-                }
-            }
+            "--press-every" => args
+                .require_utf8(token)
+                .and_then(|value| parse_press_every(&value))
+                .map(|pair| press_every.push(pair)),
             // `--auto-input` holds the decide key (WOLF code 10) on every frame, the
             // common case of confirming whatever a menu asks without scripting frames.
-            "--auto-input" => auto_input = true,
+            "--auto-input" => {
+                auto_input = true;
+                Ok(())
+            }
             // `dump --watch EVENT` prints the program counter of every coroutine for
             // that common event whenever it moves, so a headless probe can see which
             // poll a menu loop is blocked on.
-            "--watch" => {
-                watch = args.next_parsed();
-            }
-            "--watch-var" => {
-                if let Some(addr) = args.next_parsed::<u32>() {
-                    watch_vars.push(addr);
-                }
-            }
+            "--watch" => args.require_parsed(token).map(|v| watch = Some(v)),
+            "--watch-var" => args.require_parsed(token).map(|v| watch_vars.push(v)),
             // `dump --watch-start EVENT` prints when an instance of that event is
             // created and when it stops (repeatable). It exposes the scheduler: a
             // short-lived runner such as CE240 can start and end between `--watch`
             // program-counter prints, so this reports its lifetime directly.
-            "--watch-start" => {
-                if let Some(id) = args.next_parsed::<u32>() {
-                    watch_start.push(id);
-                }
-            }
+            "--watch-start" => args.require_parsed(token).map(|v| watch_start.push(v)),
             // `assets --include-maps`: also walk every MapData/*.mps event page, not
             // just CommonEvent.dat. `--coords`: one row per draw site instead of the
             // per-file summary. `--format tsv|json`: output encoding.
-            "--include-maps" => assets_include_maps = true,
-            "--db-defaults" => assets_db = true,
-            "--coords" => assets_coords = true,
-            "--format" => {
-                assets_format = args.next_utf8().unwrap_or_else(|| "tsv".to_owned());
+            "--include-maps" => {
+                assets_include_maps = true;
+                Ok(())
             }
-            "--map" | "-m" => {
-                map = args.next_utf8();
+            "--db-defaults" => {
+                assets_db = true;
+                Ok(())
             }
+            "--coords" => {
+                assets_coords = true;
+                Ok(())
+            }
+            "--format" => args
+                .require_utf8(token)
+                .and_then(|value| parse_assets_format(&value))
+                .map(|v| assets_format = v),
+            "--map" | "-m" => args.require_utf8(token).map(|v| map = Some(v)),
             // Render a map EVENT (a story script) rather than the tile layer.
-            "--map-run" => {
-                map_run = args.next_utf8();
+            "--map-run" => args.require_utf8(token).map(|v| map_run = Some(v)),
+            "--hold-message" => {
+                hold_message = true;
+                Ok(())
             }
-            "--hold-message" => hold_message = true,
             // Turn on real audio output. Every runner honours it; the engine degrades
             // to a silent null backend when the machine has no device, so it is safe on CI.
-            "--audio" => AUDIO.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--audio" => {
+                AUDIO.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // A/B switch for the run_condition == 2 scheduler (docs/ENGINE_EVENTS.md
             // section 2.2). `off` reproduces the pre-scheduler behaviour byte for byte;
             // the default is on.
-            "--auto-events" => {
-                let value = args.next_utf8().unwrap_or_default();
-                auto_events = !matches!(value.trim(), "off" | "0" | "false");
-            }
-            "--page" => {
-                page = args.next_parsed().unwrap_or(0);
-            }
+            "--auto-events" => args
+                .require_utf8(token)
+                .and_then(|value| parse_auto_events(&value))
+                .map(|v| auto_events = v),
+            "--page" => args.require_parsed(token).map(|v| page = v),
             // Which parallel-process-always events the engine starts, replacing
             // ENGINE_ALWAYS. An empty value starts none of them, which is the A/B
             // baseline (docs/ENGINE_EVENTS.md section 8.3).
-            "--engine-events" => {
-                let value = args.next_utf8().unwrap_or_default();
-                let ids: Vec<u32> = value
-                    .split(',')
-                    .filter_map(|part| part.trim().parse().ok())
-                    .collect();
-                engine_events = Some(ids);
-            }
+            "--engine-events" => args
+                .require_utf8(token)
+                .and_then(|value| parse_engine_events(&value))
+                .map(|ids| engine_events = Some(ids)),
             // Photograph a retail save instead of a script entry: the picture layer and
             // the normal variables come out of the file (docs/SAVE_SPEC.md §10).
-            "--load-save" => {
-                load_save = args.next_os().map(PathBuf::from);
+            "--load-save" => args
+                .require_os(token)
+                .map(|v| load_save = Some(PathBuf::from(v))),
+            "--allow-bad-checksum" => {
+                allow_bad_checksum = true;
+                Ok(())
             }
             "--boot" => {
                 boot_explicit = true;
+                Ok(())
             }
             "--menu-only" => {
                 menu_only = true;
+                Ok(())
             }
             "--prime" => {
                 prime_engine = true;
+                Ok(())
             }
             "--scale" => {
-                let value = args.next_utf8().unwrap_or_default();
-                match ScaleMode::parse(&value) {
-                    Some(mode) => scale_mode = mode,
-                    None => {
-                        eprintln!(
+                args.require_utf8(token)
+                    .and_then(|value| match ScaleMode::parse(&value) {
+                        Some(mode) => {
+                            scale_mode = mode;
+                            Ok(())
+                        }
+                        None => Err(format!(
                             "unknown scale mode '{value}' (integer, fit-nearest, fit-linear)"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                        )),
+                    })
             }
-            "--fullscreen" => fullscreen = true,
-            "--clock" => {
-                let value = args.next_utf8().unwrap_or_default();
-                match parse_clock(&value) {
-                    Ok(stamp) => {
-                        let _ = CLOCK.set(stamp);
-                    }
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::from(2);
-                    }
-                }
+            "--fullscreen" => {
+                fullscreen = true;
+                Ok(())
             }
-            "--debug" => debug_overlay = true,
-            "--stats" => stats_overlay = true,
-            "--hotkeys" => {
-                hotkeys_path = args.next_os().map(PathBuf::from);
+            "--clock" => args.require_utf8(token).and_then(|value| {
+                let stamp = parse_clock(&value)?;
+                let _ = CLOCK.set(stamp);
+                Ok(())
+            }),
+            "--debug" => {
+                debug_overlay = true;
+                Ok(())
             }
-            "--translation" => {
-                translation = args.next_os().map(PathBuf::from);
+            "--stats" => {
+                stats_overlay = true;
+                Ok(())
             }
-            "--template" => {
-                translations_template = args.next_os().map(PathBuf::from);
+            "--hotkeys" => args
+                .require_os(token)
+                .map(|v| hotkeys_path = Some(PathBuf::from(v))),
+            "--translation" => args
+                .require_os(token)
+                .map(|v| translation = Some(PathBuf::from(v))),
+            "--template" => args
+                .require_os(token)
+                .map(|v| translations_template = Some(PathBuf::from(v))),
+            "--check" => args
+                .require_os(token)
+                .map(|v| translations_check = Some(PathBuf::from(v))),
+            "--strict" => {
+                translations_strict = true;
+                Ok(())
             }
-            "--check" => {
-                translations_check = args.next_os().map(PathBuf::from);
-            }
-            "--strict" => translations_strict = true,
-            "--mod" => {
-                if let Some(path) = args.next_os() {
-                    mods.push(PathBuf::from(path));
-                }
-            }
-            "--debug-var" => {
-                let value = args.next_utf8().unwrap_or_default();
-                match play::parse_debug_vars(&value) {
-                    Ok(mut vars) => debug_vars.append(&mut vars),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--filter" | "-F" => {
-                filter = args.next_utf8();
-            }
-            "--wolf" => {
-                wolf_path = args.next_os().map(PathBuf::from);
-            }
+            "--mod" => args.require_os(token).map(|v| mods.push(PathBuf::from(v))),
+            "--debug-var" => args
+                .require_utf8(token)
+                .and_then(|value| play::parse_debug_vars(&value))
+                .map(|mut vars| debug_vars.append(&mut vars)),
+            "--filter" | "-F" => args.require_utf8(token).map(|v| filter = Some(v)),
+            "--wolf" => args
+                .require_os(token)
+                .map(|v| wolf_path = Some(PathBuf::from(v))),
             // dump inputs / probes (see run_dump).
-            "--var" => {
-                if let Some((addr, value)) = args.next_utf8().as_deref().and_then(parse_addr_val) {
-                    seed_vars.push((addr, value));
-                }
-            }
-            "--self" => {
-                if let Some((slot, value)) = args.next_utf8().as_deref().and_then(parse_slot_val) {
-                    seed_selfs.push((slot, value));
-                }
-            }
-            "--db" => {
-                if let Some((container, db_type)) =
-                    args.next_utf8().as_deref().and_then(parse_container_type)
-                {
-                    show_dbs.push((container, db_type));
-                }
-            }
-            "--print-var" => {
-                if let Some(addr) = args.next_parsed() {
-                    print_vars.push(addr);
-                }
-            }
-            "--print-self" => {
-                if let Some(slot) = args.next_parsed() {
-                    print_selfs.push(slot);
-                }
-            }
+            "--var" => args.require_utf8(token).and_then(|value| {
+                let pair = parse_addr_val(&value).ok_or_else(|| {
+                    format!("invalid value '{value}' for {token} (expected ADDR=VALUE)")
+                })?;
+                seed_vars.push(pair);
+                Ok(())
+            }),
+            "--self" => args.require_utf8(token).and_then(|value| {
+                let pair = parse_slot_val(&value).ok_or_else(|| {
+                    format!("invalid value '{value}' for {token} (expected SLOT=VALUE)")
+                })?;
+                seed_selfs.push(pair);
+                Ok(())
+            }),
+            "--db" => args.require_utf8(token).and_then(|value| {
+                let pair = parse_container_type(&value).ok_or_else(|| {
+                    format!("invalid value '{value}' for {token} (expected CONTAINER:TYPE)")
+                })?;
+                show_dbs.push(pair);
+                Ok(())
+            }),
+            "--print-var" => args.require_parsed(token).map(|v| print_vars.push(v)),
+            "--print-self" => args.require_parsed(token).map(|v| print_selfs.push(v)),
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -449,7 +524,18 @@ fn main() -> ExitCode {
                 print_help();
                 return ExitCode::from(2);
             }
-            other => command = Some(other.to_owned()),
+            other => {
+                if command.is_some() {
+                    Err(format!("unexpected extra positional argument: {other}"))
+                } else {
+                    command = Some(other.to_owned());
+                    Ok(())
+                }
+            }
+        };
+        if let Err(err) = parsed {
+            eprintln!("{err}");
+            return ExitCode::from(2);
         }
     }
 
@@ -479,6 +565,7 @@ fn main() -> ExitCode {
                     name,
                     &answers,
                     load_save.as_deref(),
+                    allow_bad_checksum,
                     event,
                     translation.as_deref(),
                     &mods,
@@ -529,6 +616,7 @@ fn main() -> ExitCode {
                     event,
                     translation.as_deref(),
                     &mods,
+                    allow_bad_checksum,
                 )
             }
         },
@@ -607,6 +695,7 @@ fn main() -> ExitCode {
                 translation.as_deref(),
                 &mods,
                 hotkeys,
+                allow_bad_checksum,
             )
         }
         Some("run") => match (map.as_deref(), event) {
@@ -806,6 +895,7 @@ fn print_help() {
     println!("    --watch-start <EVENT> Print the frame an event instance starts/stops");
     println!("                     (dump only, repeatable). Makes short runners observable.");
     println!("    --load-save <FILE>  Photograph a retail .sav instead of a script entry.");
+    println!("    --allow-bad-checksum  Allow loading a save file whose checksum does not match.");
     println!("    --engine-events <ids>  Comma separated ids that replace ENGINE_ALWAYS");
     println!("    --auto-events <on|off> Run the run_condition == 2 scheduler (default on)");
     println!("                      (the parallel-process-always events the engine owns).");
@@ -900,6 +990,9 @@ fn parse_clock(value: &str) -> Result<LocalDateTime, String> {
     let year = next()?;
     let month = next()?;
     let day = next()?;
+    if date_parts.next().is_some() {
+        return Err(bad());
+    }
 
     let (mut hour, mut minute, mut second) = (0, 0, 0);
     if !time.is_empty() {
@@ -913,6 +1006,9 @@ fn parse_clock(value: &str) -> Result<LocalDateTime, String> {
         hour = next()?;
         minute = next()?;
         second = next()?;
+        if time_parts.next().is_some() {
+            return Err(bad());
+        }
     }
     Ok(LocalDateTime::fixed(year, month, day, hour, minute, second))
 }
@@ -4174,6 +4270,7 @@ fn run_capture(
     save_event: Option<u32>,
     translation: Option<&Path>,
     mods: &[PathBuf],
+    allow_bad_checksum: bool,
 ) -> ExitCode {
     let out = out.unwrap_or_else(|| PathBuf::from("work/out/title.png"));
     let mut game = match Game::with_overlays(root, mods.to_vec()) {
@@ -4271,35 +4368,35 @@ fn run_capture(
                         "  loaded    : {} picture(s), {} normal variable(s), playtime {} frame(s), choice anchor {:?}",
                         loaded.pictures, loaded.normal_vars, loaded.playtime_frames, loaded.choice_anchor
                     );
-                    if !loaded.checksum_valid {
-                        eprintln!(
-                            "  warning   : save checksum mismatch in {}; loaded anyway",
-                            path.display()
-                        );
-                    }
-                    // A bare load leaves the map runtime empty. The retail 220 path
-                    // restarts the map from the save-menu coroutine; the CLI has no
-                    // such coroutine, so rebuild it from the SavePart1 snapshot.
-                    let resumed = game
-                        .resume_loaded_map()
-                        .map(|name| println!("  resumed   : map {name}"));
-                    // An optional --event lets a loaded save drive a menu/UI event
-                    // (e.g. CE245 night command) on top of the restored bedroom.
-                    let started = match resumed {
-                        Err(err) => Err(err),
-                        Ok(()) => match save_event {
-                            Some(id) => {
-                                if game.start_event(id) {
-                                    println!("  script    : common event {id}");
-                                    Ok(())
-                                } else {
-                                    Err(format!("no common event with id {id}"))
+                    if let Err(err) =
+                        check_save_checksum(path, loaded.checksum_valid, allow_bad_checksum)
+                    {
+                        (Err(err), label)
+                    } else {
+                        // A bare load leaves the map runtime empty. The retail 220 path
+                        // restarts the map from the save-menu coroutine; the CLI has no
+                        // such coroutine, so rebuild it from the SavePart1 snapshot.
+                        let resumed = game
+                            .resume_loaded_map()
+                            .map(|name| println!("  resumed   : map {name}"));
+                        // An optional --event lets a loaded save drive a menu/UI event
+                        // (e.g. CE245 night command) on top of the restored bedroom.
+                        let started = match resumed {
+                            Err(err) => Err(err),
+                            Ok(()) => match save_event {
+                                Some(id) => {
+                                    if game.start_event(id) {
+                                        println!("  script    : common event {id}");
+                                        Ok(())
+                                    } else {
+                                        Err(format!("no common event with id {id}"))
+                                    }
                                 }
-                            }
-                            None => Ok(()),
-                        },
-                    };
-                    (started, label)
+                                None => Ok(()),
+                            },
+                        };
+                        (started, label)
+                    }
                 }
                 Err(err) => (Err(err), label),
             }
@@ -4497,6 +4594,7 @@ fn run_capture_map(
     name: &str,
     answers: &Answers,
     load_save: Option<&Path>,
+    allow_bad_checksum: bool,
     script_event: Option<u32>,
     translation: Option<&Path>,
     mods: &[PathBuf],
@@ -4620,11 +4718,11 @@ fn run_capture_map(
                     "  loaded    : {} picture(s), {} normal variable(s), playtime {} frame(s), choice anchor {:?}",
                     loaded.pictures, loaded.normal_vars, loaded.playtime_frames, loaded.choice_anchor
                 );
-                if !loaded.checksum_valid {
-                    eprintln!(
-                        "  warning   : save checksum mismatch in {}; loaded anyway",
-                        path.display()
-                    );
+                if let Err(err) =
+                    check_save_checksum(path, loaded.checksum_valid, allow_bad_checksum)
+                {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
                 }
             }
             Err(err) => {
@@ -5138,8 +5236,9 @@ fn run_map_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        accumulate_checked, archive_entry_relative_path, count_titles_indexed, font_paths_in,
-        key_bits_for_frame, layered_basic_file, layered_file, parse_key_frame,
+        accumulate_checked, archive_entry_relative_path, check_save_checksum, count_titles_indexed,
+        font_paths_in, key_bits_for_frame, layered_basic_file, layered_file, parse_assets_format,
+        parse_auto_events, parse_clock, parse_engine_events, parse_key_frame, parse_press_every,
         renderer_accepts_font, resolve_capture_entry, system_font_files, CaptureEntry,
     };
     use std::path::{Path, PathBuf};
@@ -5473,6 +5572,53 @@ mod tests {
         };
         let programs = ProgramSet::from_common_events(&events);
         assert_eq!(count_titles_indexed(&programs, &events), 3);
+    }
+
+    #[test]
+    fn check_save_checksum_rejects_mismatch_by_default() {
+        let path = Path::new("SaveData01.sav");
+        assert!(check_save_checksum(path, true, false).is_ok());
+        assert!(check_save_checksum(path, true, true).is_ok());
+        let err = check_save_checksum(path, false, false)
+            .expect_err("checksum mismatch must fail without --allow-bad-checksum");
+        assert!(
+            err.contains("--allow-bad-checksum"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            check_save_checksum(path, false, true).is_ok(),
+            "explicit --allow-bad-checksum must override mismatch"
+        );
+    }
+
+    #[test]
+    fn strict_cli_value_parsers_reject_invalid_inputs() {
+        assert_eq!(parse_auto_events("on"), Ok(true));
+        assert_eq!(parse_auto_events("1"), Ok(true));
+        assert_eq!(parse_auto_events("true"), Ok(true));
+        assert_eq!(parse_auto_events("off"), Ok(false));
+        assert_eq!(parse_auto_events("0"), Ok(false));
+        assert_eq!(parse_auto_events("false"), Ok(false));
+        assert!(parse_auto_events("").is_err());
+        assert!(parse_auto_events("maybe").is_err());
+
+        assert_eq!(parse_engine_events(""), Ok(Vec::new()));
+        assert_eq!(parse_engine_events("48, 270"), Ok(vec![48, 270]));
+        assert!(parse_engine_events("48,abc").is_err());
+        assert!(parse_engine_events("48,").is_err());
+
+        assert_eq!(parse_assets_format("tsv"), Ok("tsv".to_owned()));
+        assert_eq!(parse_assets_format("JSON"), Ok("json".to_owned()));
+        assert!(parse_assets_format("yaml").is_err());
+
+        assert_eq!(parse_press_every("2:10"), Ok((2, 10)));
+        assert!(parse_press_every("0:10").is_err());
+        assert!(parse_press_every("bad").is_err());
+
+        assert!(parse_clock("2026-06-15").is_ok());
+        assert!(parse_clock("2026-06-15T12:34:56").is_ok());
+        assert!(parse_clock("2026-06-15-99").is_err());
+        assert!(parse_clock("2026-06-15T12:34:56:99").is_err());
     }
 }
 #[cfg(test)]

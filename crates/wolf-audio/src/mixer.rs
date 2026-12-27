@@ -424,14 +424,24 @@ impl Mixer {
 
     /// Move a finished voice into `retired_voices` without reallocating, blocking, or
     /// invoking `Condvar` wakeups on the real-time callback thread.
-    fn retire_voice(&mut self, voice: Voice) {
+    ///
+    /// Returns `Err(voice)` when the pre-allocated queue is full so the caller never
+    /// drops a `Voice` on the real-time audio thread.
+    // Returned unboxed because boxing on overflow would allocate on the RT audio thread.
+    #[allow(clippy::result_large_err)]
+    fn retire_voice(&mut self, mut voice: Voice) -> Result<(), Voice> {
         voice.source.cancel_stream_rt();
         if self.retired_voices.len() < self.retired_voices.capacity() {
             self.retired_voices.push(voice);
             self.has_retired.store(true, Ordering::Release);
+            Ok(())
         } else {
-            self.retired_overflow_count.fetch_add(1, Ordering::Relaxed);
+            if !voice.retirement_deferred {
+                voice.retirement_deferred = true;
+                self.retired_overflow_count.fetch_add(1, Ordering::Relaxed);
+            }
             self.has_retired.store(true, Ordering::Release);
+            Err(voice)
         }
     }
 
@@ -1098,7 +1108,9 @@ impl Mixer {
         if self.bgm.as_ref().is_some_and(|voice| voice.done) {
             if self.has_retirement_slot() {
                 if let Some(voice) = self.bgm.take() {
-                    self.retire_voice(voice);
+                    if let Err(voice) = self.retire_voice(voice) {
+                        self.bgm = Some(voice);
+                    }
                 }
             } else if let Some(voice) = self.bgm.as_mut() {
                 Self::defer_parked_voice(voice, &self.has_retired, &self.retired_overflow_count);
@@ -1107,7 +1119,9 @@ impl Mixer {
         if self.bgs.as_ref().is_some_and(|voice| voice.done) {
             if self.has_retirement_slot() {
                 if let Some(voice) = self.bgs.take() {
-                    self.retire_voice(voice);
+                    if let Err(voice) = self.retire_voice(voice) {
+                        self.bgs = Some(voice);
+                    }
                 }
             } else if let Some(voice) = self.bgs.as_mut() {
                 Self::defer_parked_voice(voice, &self.has_retired, &self.retired_overflow_count);
@@ -1118,7 +1132,10 @@ impl Mixer {
             if self.ses[idx].done {
                 if self.has_retirement_slot() {
                     let voice = self.ses.remove(idx);
-                    self.retire_voice(voice);
+                    if let Err(voice) = self.retire_voice(voice) {
+                        self.ses.insert(idx, voice);
+                        idx += 1;
+                    }
                 } else {
                     Self::defer_parked_voice(
                         &mut self.ses[idx],
@@ -1359,6 +1376,37 @@ mod tests {
         assert!(mixer.ses.is_empty());
         drop(taken);
         assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn retire_voice_returns_err_voice_when_full_without_dropping() {
+        let mut mixer = Mixer::new(48_000, 1);
+        let filled = mixer.fill_retired_for_test();
+        let shared = Arc::new(constant_audio(0.2, 2, 48_000));
+        let mut voice = Voice::from_shared_audio(Arc::clone(&shared), false, 1.0, 1.0);
+        voice.done = true;
+
+        assert_eq!(Arc::strong_count(&shared), 2);
+        let returned = mixer
+            .retire_voice(voice)
+            .expect_err("full retired queue must return Err(voice)");
+        assert!(returned.retirement_deferred);
+        assert_eq!(mixer.retired_overflow_count(), 1);
+        assert_eq!(mixer.retired_voices.len(), filled);
+        assert_eq!(
+            Arc::strong_count(&shared),
+            2,
+            "voice must still be alive inside Err(voice)"
+        );
+
+        // Calling again with the already-deferred voice must not double-count overflow.
+        let returned = mixer
+            .retire_voice(returned)
+            .expect_err("queue is still full");
+        assert_eq!(mixer.retired_overflow_count(), 1);
+        drop(returned);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        let _ = mixer.drain_retired();
     }
 
     #[test]

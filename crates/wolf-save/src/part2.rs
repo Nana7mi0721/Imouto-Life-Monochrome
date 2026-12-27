@@ -12,6 +12,7 @@ use wolf_format::error::Result;
 
 use crate::{
     ensure_fits, mem_data, push_count, push_mem_data, push_u16, push_u32, push_u8, signed_count,
+    INITIAL_CAP,
 };
 
 /// The `file_version >= 100` block.
@@ -160,7 +161,7 @@ pub struct SavePart2 {
 
 fn array_u32(r: &mut Reader<'_>, len: usize, what: &'static str) -> Result<Vec<u32>> {
     ensure_fits(r, len, 4, what)?;
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(len.min(INITIAL_CAP));
     for _ in 0..len {
         out.push(r.u32()?);
     }
@@ -169,7 +170,7 @@ fn array_u32(r: &mut Reader<'_>, len: usize, what: &'static str) -> Result<Vec<u
 
 fn array_u16(r: &mut Reader<'_>, len: usize, what: &'static str) -> Result<Vec<u16>> {
     ensure_fits(r, len, 2, what)?;
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(len.min(INITIAL_CAP));
     for _ in 0..len {
         out.push(r.u16()?);
     }
@@ -223,8 +224,9 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
         let var55 = r.u32()?;
         let var56 = r.u8()?;
         let count = signed_count(r.u32()?);
-        ensure_fits(r, count, 2, "SavePart2 vars1")?;
-        let mut vars1 = Vec::with_capacity(count);
+        // Each entry is MemData<DWORD>, so at least 4 bytes for the length word.
+        ensure_fits(r, count, 4, "SavePart2 vars1")?;
+        let mut vars1 = Vec::with_capacity(count.min(INITIAL_CAP));
         for _ in 0..count {
             vars1.push(mem_data(r, 4)?);
         }
@@ -359,8 +361,9 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
         let vars102_105 = fixed_u32::<4>(r, "SavePart2 vars102_105")?;
         let md10 = mem_data(r, 4)?;
         let count = signed_count(r.u32()?);
-        ensure_fits(r, count, 2, "SavePart2 mds2")?;
-        let mut mds2 = Vec::with_capacity(count);
+        // Each entry is MemData<DWORD>, so at least 4 bytes for the length word.
+        ensure_fits(r, count, 4, "SavePart2 mds2")?;
+        let mut mds2 = Vec::with_capacity(count.min(INITIAL_CAP));
         for _ in 0..count {
             mds2.push(mem_data(r, 4)?);
         }
@@ -641,5 +644,30 @@ impl SavePart2 {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vars1_and_mds2_require_four_bytes_per_mem_data_entry() {
+        // v100 prefix up to block100.vars1 count:
+        // var1(1)+var2(1)+vars3_21(76)+vars22_24(6)+var25(4)+vars26_28(6)+
+        // vars29_37(36)+var38(1)+var39(2)+vars40_41(8)+vars42_45(8)+vars46_48(12)+
+        // var49(1)+var51(4)+vars52_53(8)+var54(4)+var55(4)+var56(1) = 183 bytes.
+        let mut bytes = vec![0u8; 183];
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // vars1 count = 2
+        bytes.extend_from_slice(&[0u8; 7]); // < 2 * 4 bytes (would pass old *2 check)
+        let mut reader = Reader::new(&bytes);
+        let err = parse(&mut reader, 100).expect_err("short vars1 must fail");
+        assert!(matches!(
+            err,
+            wolf_format::error::Error::Field {
+                what: "SavePart2 vars1",
+                ..
+            }
+        ));
     }
 }

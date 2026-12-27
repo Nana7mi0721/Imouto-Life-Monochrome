@@ -73,6 +73,14 @@ pub const MAX_WAIT_FRAMES: u32 = 60 * 60 * 10;
 pub const HOT_SPOTS: usize = 5;
 /// Hard cap on concurrently running coroutines; a runaway `210` chain stops here.
 pub const MAX_INSTANCES: usize = 4_096;
+/// Maximum event ID allowed to allocate a durable `common_self` bank when the
+/// event is not present in the loaded [`ProgramSet`].
+///
+/// Matches the `15_000_000..15_100_000` cross-event bank (`1,000` events x `100`
+/// slots) so an out-of-range write returns [`Signal::Error`] instead of growing
+/// `Variables::common_self` without bound.
+pub const MAX_COMMON_SELF_EVENTS: u32 =
+    ((crate::magic::COMMON_SELF_ADDR_END - crate::magic::COMMON_SELF_ADDR_BASE) / 100) as u32;
 
 /// First self variable a called event sees its string arguments in (CSelf5).
 ///
@@ -165,6 +173,9 @@ pub struct Instance {
     /// In-progress `121` batch when the frame budget ran out mid-range:
     /// `(pc, next offset, v1, v2)`. Cleared once the batch completes.
     batch_resume: Option<(usize, usize, i32, i32)>,
+    /// In-progress `213` dynamic-label scan when the frame budget ran out:
+    /// `(pc, next label_defs index)`. Cleared once the scan completes or jumps.
+    label_scan_resume: Option<(usize, usize)>,
 }
 
 impl Instance {
@@ -185,6 +196,7 @@ impl Instance {
             retain_after_finish: false,
             is_parallel: false,
             batch_resume: None,
+            label_scan_resume: None,
         }
     }
 
@@ -1359,38 +1371,33 @@ impl Vm {
         if !self.instances.iter().any(|instance| instance.id == id) {
             return false;
         }
-        // Descendants die with their ancestor: a child coroutine without its
-        // caller has nobody left to return to.
-        let mut doomed = vec![id];
-        loop {
-            let mut grew = false;
-            for instance in &self.instances {
-                if doomed.contains(&instance.id) {
-                    continue;
-                }
-                let mut parent = instance.parent;
-                while let Some(pid) = parent {
-                    if doomed.contains(&pid) {
-                        doomed.push(instance.id);
-                        grew = true;
-                        break;
-                    }
-                    parent = self
-                        .instances
-                        .iter()
-                        .find(|other| other.id == pid)
-                        .and_then(|other| other.parent);
-                }
+        // Build parent -> children adjacency once so descendant discovery is O(N)
+        // and immune to parent-child cycles.
+        let mut children: std::collections::HashMap<InstanceId, Vec<InstanceId>> =
+            std::collections::HashMap::new();
+        for instance in &self.instances {
+            if let Some(pid) = instance.parent {
+                children.entry(pid).or_default().push(instance.id);
             }
-            if !grew {
-                break;
+        }
+        let mut doomed = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        doomed.insert(id);
+        queue.push_back(id);
+        while let Some(current) = queue.pop_front() {
+            if let Some(kids) = children.get(&current) {
+                for &kid in kids {
+                    if doomed.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
             }
         }
         // Wake anyone waiting on a doomed coroutine before it disappears.
-        for index in 0..self.instances.len() {
-            if let WaitState::Child(child) = self.instances[index].wait {
+        for instance in &mut self.instances {
+            if let WaitState::Child(child) = instance.wait {
                 if doomed.contains(&child) {
-                    self.instances[index].wait = WaitState::None;
+                    instance.wait = WaitState::None;
                 }
             }
         }
@@ -1775,13 +1782,16 @@ impl Vm {
                         if let Some(slot) = return_slot(&inst.program) {
                             let value = inst.self_vars.get(slot);
                             let mut cross_writes = Vec::new();
-                            store_num(
+                            if let Err(msg) = store_num(
                                 &mut self.instances[idx],
+                                &self.programs,
                                 &mut self.vars,
                                 target,
                                 value,
                                 &mut cross_writes,
-                            );
+                            ) {
+                                host.log(LogLevel::Error, &msg);
+                            }
                             Self::apply_cross_writes(&mut self.instances, &cross_writes);
                         }
                     }
@@ -1963,14 +1973,25 @@ fn eval_str(raw: i32, inst: &Instance, vars: &Variables) -> String {
     }
 }
 
+fn validate_common_self_event(ev: u32, programs: &ProgramSet) -> Result<(), String> {
+    if programs.event(ev).is_some() || ev < MAX_COMMON_SELF_EVENTS {
+        Ok(())
+    } else {
+        Err(format!(
+            "common-self write targets unloaded event {ev} (limit {MAX_COMMON_SELF_EVENTS})"
+        ))
+    }
+}
+
 /// Write one magic operand.
 fn store_num(
     inst: &mut Instance,
+    programs: &ProgramSet,
     vars: &mut Variables,
     raw: i32,
     value: i32,
     cross_writes: &mut Vec<CrossWrite>,
-) {
+) -> Result<(), String> {
     let magic = Magic::decode(raw);
     match magic.kind() {
         MagicKind::SelfVar => {
@@ -1989,6 +2010,7 @@ fn store_num(
         MagicKind::SysVar => vars.set_sys(magic.index() as usize, value),
         MagicKind::CommonSelf => {
             let ev = magic.common_event();
+            validate_common_self_event(ev, programs)?;
             let slot = magic.common_slot();
             vars.common_self.entry(ev).or_default().set(slot, value);
             if inst.program.self_base == crate::program::COMMON_SELF_BASE && inst.event == ev {
@@ -2004,6 +2026,7 @@ fn store_num(
         // Writing to a literal or a sentinel is a no-op in every WOLF build.
         MagicKind::Literal | MagicKind::StrVar | MagicKind::DbCell | MagicKind::Opaque => {}
     }
+    Ok(())
 }
 
 /// Resolve a `122` destination that is itself a variable holding a string address.
@@ -2031,11 +2054,12 @@ fn resolve_string_target(raw: i32, inst: &Instance) -> i32 {
 /// Write one magic operand as a string.
 fn store_str(
     inst: &mut Instance,
+    programs: &ProgramSet,
     vars: &mut Variables,
     raw: i32,
     value: &str,
     cross_writes: &mut Vec<CrossWrite>,
-) {
+) -> Result<(), String> {
     let value = clamp_string(value);
     let magic = Magic::decode(raw);
     match magic.kind() {
@@ -2057,6 +2081,7 @@ fn store_str(
             let slot = magic.common_slot();
             if (5..=9).contains(&slot) {
                 let ev = magic.common_event();
+                validate_common_self_event(ev, programs)?;
                 vars.common_self
                     .entry(ev)
                     .or_default()
@@ -2074,6 +2099,7 @@ fn store_str(
         }
         MagicKind::Literal | MagicKind::Var | MagicKind::DbCell | MagicKind::Opaque => {}
     }
+    Ok(())
 }
 
 /// Splits the first line off `text`, dropping the newline that ended it.
@@ -2489,21 +2515,46 @@ fn execute(
                 );
                 match program.labels.get(name.as_ref()) {
                     Some(target) => {
+                        inst.label_scan_resume = None;
                         sync_loops_for_jump(&program, inst, *target);
                         inst.pc = *target;
                     }
                     None => {
                         // A 212 label may itself carry an escape (`戻り先\cself[n]`):
                         // comparing the expanded jump against the raw label map would
-                        // miss it. The shipped data happens to use static labels with
-                        // dynamic jumps, but the reverse is legal WOLF and would have
-                        // killed the whole coroutine. Expand the candidates only on a
-                        // miss, so the normal path pays nothing.
-                        let dynamic = program.label_defs.iter().find_map(|(label, target)| {
-                            (label.contains('\\')
-                                && expand_cow(label, inst, vars, host).as_ref() == name.as_ref())
-                            .then_some(*target)
-                        });
+                        // miss it. Expand the candidates only on a miss, charging one
+                        // budget unit per scanned label so a tight missing-label loop
+                        // cannot stall a frame.
+                        let start = match inst.label_scan_resume {
+                            Some((resume_pc, idx))
+                                if resume_pc == pc && idx <= program.label_defs.len() =>
+                            {
+                                idx
+                            }
+                            _ => 0,
+                        };
+                        let mut dynamic = None;
+                        let mut idx = start;
+                        while idx < program.label_defs.len() {
+                            if *budget == 0 {
+                                inst.label_scan_resume = Some((pc, idx));
+                                return BlockResult {
+                                    signal: Signal::Continue,
+                                    steps,
+                                };
+                            }
+                            *budget -= 1;
+                            steps += 1;
+                            let (label, target) = &program.label_defs[idx];
+                            if label.contains('\\')
+                                && expand_cow(label, inst, vars, host).as_ref() == name.as_ref()
+                            {
+                                dynamic = Some(*target);
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        inst.label_scan_resume = None;
                         if let Some(target) = dynamic {
                             sync_loops_for_jump(&program, inst, target);
                             inst.pc = target;
@@ -2747,8 +2798,14 @@ fn execute(
                                 magic.db_column(),
                                 value,
                             );
-                        } else {
-                            store_num(inst, vars, target, value, cross_writes);
+                        } else if let Err(msg) =
+                            store_num(inst, _programs, vars, target, value, cross_writes)
+                        {
+                            inst.batch_resume = None;
+                            return BlockResult {
+                                signal: Signal::Error(msg),
+                                steps,
+                            };
                         }
                         offset += 1;
                     }
@@ -2805,41 +2862,42 @@ fn execute(
                 // Writes the shortened text back into the source variable, which is
                 // what makes the "cut" half of an operation work. A literal or
                 // keyboard source has nowhere to go and is simply ignored.
-                let write_back =
-                    |inst: &mut Instance,
-                     vars: &mut Variables,
-                     text: &str,
-                     cross_writes: &mut Vec<CrossWrite>| {
-                        if let Some(address) = string_source {
-                            store_str(inst, vars, address, text, cross_writes);
-                        }
-                    };
-                match operation {
+                let write_back = |inst: &mut Instance,
+                                  vars: &mut Variables,
+                                  text: &str,
+                                  cross_writes: &mut Vec<CrossWrite>|
+                 -> Result<(), String> {
+                    if let Some(address) = string_source {
+                        store_str(inst, _programs, vars, address, text, cross_writes)?;
+                    }
+                    Ok(())
+                };
+                let store_res = match operation {
                     // Assignment: `=`, `= string var`, `= number`.
                     0x0000 => {
                         let value = read_source(inst, vars, host);
-                        store_str(inst, vars, target, &value, cross_writes);
+                        store_str(inst, _programs, vars, target, &value, cross_writes)
                     }
                     // Append (`+=`): the existing destination is kept.
                     0x0100 => {
                         let value = read_source(inst, vars, host);
                         let current = eval_str(target, inst, vars);
                         let combined = append_bounded(&current, &value);
-                        store_str(inst, vars, target, &combined, cross_writes);
+                        store_str(inst, _programs, vars, target, &combined, cross_writes)
                     }
                     // `上1行切り取り`: move the first line to the destination and
                     // remove it (plus its newline) from the source.
                     0x0200 => {
                         let text = read_source(inst, vars, host);
                         let (line, rest) = split_first_line(&text);
-                        store_str(inst, vars, target, line, cross_writes);
-                        write_back(inst, vars, rest, cross_writes);
+                        store_str(inst, _programs, vars, target, line, cross_writes)
+                            .and_then(|()| write_back(inst, vars, rest, cross_writes))
                     }
                     // `上1行コピー`: same split, source untouched.
                     0x0300 => {
                         let text = read_source(inst, vars, host);
                         let (line, _) = split_first_line(&text);
-                        store_str(inst, vars, target, line, cross_writes);
+                        store_str(inst, _programs, vars, target, line, cross_writes)
                     }
                     // `に↓から1文字切り出し`: move one character (a whole escape
                     // unit) from the front of the source into the destination. The
@@ -2849,8 +2907,8 @@ fn execute(
                         let text = read_source(inst, vars, host);
                         let count = first_unit_len(&text);
                         let (cut, rest) = text.split_at(count);
-                        store_str(inst, vars, target, cut, cross_writes);
-                        write_back(inst, vars, rest, cross_writes);
+                        store_str(inst, _programs, vars, target, cut, cross_writes)
+                            .and_then(|()| write_back(inst, vars, rest, cross_writes))
                     }
                     // `に↓から最後1文字切り出し`: move the last character (or escape
                     // unit) into the destination and remove it from the source.
@@ -2858,8 +2916,8 @@ fn execute(
                         let text = read_source(inst, vars, host);
                         let at = last_unit_start(&text);
                         let (rest, cut) = text.split_at(at);
-                        store_str(inst, vars, target, cut, cross_writes);
-                        write_back(inst, vars, rest, cross_writes);
+                        store_str(inst, _programs, vars, target, cut, cross_writes)
+                            .and_then(|()| write_back(inst, vars, rest, cross_writes))
                     }
                     // `から↓の文字列を全消去`: delete every occurrence.
                     0x0800 => {
@@ -2868,7 +2926,7 @@ fn execute(
                         if !needle.is_empty() {
                             text = text.replace(needle.as_ref(), "");
                         }
-                        store_str(inst, vars, target, &text, cross_writes);
+                        store_str(inst, _programs, vars, target, &text, cross_writes)
                     }
                     // `から以下の文字列を置換`: two string operands.
                     0x0900 => {
@@ -2890,7 +2948,7 @@ fn execute(
                         } else {
                             replace_bounded(&text, &from, &to)
                         };
-                        store_str(inst, vars, target, &replaced, cross_writes);
+                        store_str(inst, _programs, vars, target, &replaced, cross_writes)
                     }
                     // `から指定文字まで切り出し`: keep the text before the first
                     // marker. The manual specifies `<<NotFound>>` for a miss.
@@ -2901,7 +2959,7 @@ fn execute(
                             Some(at) if !marker.is_empty() => text[..at].to_owned(),
                             _ => "<<NotFound>>".to_owned(),
                         };
-                        store_str(inst, vars, target, &value, cross_writes);
+                        store_str(inst, _programs, vars, target, &value, cross_writes)
                     }
                     // `の指定文字以降を切り出し`: keep the text after the first marker.
                     0x0B00 => {
@@ -2911,17 +2969,21 @@ fn execute(
                             Some(at) if !marker.is_empty() => text[at + marker.len()..].to_owned(),
                             _ => "<<NotFound>>".to_owned(),
                         };
-                        store_str(inst, vars, target, &value, cross_writes);
+                        store_str(inst, _programs, vars, target, &value, cross_writes)
                     }
                     // Unknown operation: keep plain-assignment behaviour rather than
                     // silently blanking the destination.
                     _ => {
                         let value = read_source(inst, vars, host);
-                        store_str(inst, vars, target, &value, cross_writes);
+                        store_str(inst, _programs, vars, target, &value, cross_writes)
                     }
+                };
+                if let Err(msg) = store_res {
+                    Some(Signal::Error(msg))
+                } else {
+                    inst.pc += 1;
+                    None
                 }
-                inst.pc += 1;
-                None
             }
             123 => {
                 // Key-input poll (docs/OPCODE_SPEC.md 5.13). The destination receives
@@ -2942,7 +3004,12 @@ fn execute(
                 if auto_consumed {
                     input.auto_keys_delivered.push(inst.id);
                 }
-                store_num(inst, vars, target, code, cross_writes);
+                if let Err(msg) = store_num(inst, _programs, vars, target, code, cross_writes) {
+                    return BlockResult {
+                        signal: Signal::Error(msg),
+                        steps,
+                    };
+                }
                 // A wait poll (`入力を待つ`) blocks the coroutine until a key it accepts
                 // arrives. Event 249's pause overlay polls 0x91 and never reads the
                 // result: it exists purely to hold the scene until the player presses a
@@ -3032,7 +3099,13 @@ fn execute(
                 if let Some(value) = value {
                     let current = eval_num(target, inst, vars);
                     let value = compound(sub, current, value);
-                    store_num(inst, vars, target, value, cross_writes);
+                    if let Err(msg) = store_num(inst, _programs, vars, target, value, cross_writes)
+                    {
+                        return BlockResult {
+                            signal: Signal::Error(msg),
+                            steps,
+                        };
+                    }
                 }
                 inst.pc += 1;
                 None
@@ -3421,13 +3494,19 @@ fn execute(
                 };
                 let answer = host.save_load(&op);
                 if let Some(answer) = answer {
-                    match answer {
+                    let store_res = match answer {
                         DbValue::Num(value) => {
-                            store_num(inst, vars, op.destination, value, cross_writes)
+                            store_num(inst, _programs, vars, op.destination, value, cross_writes)
                         }
                         DbValue::Str(text) => {
-                            store_str(inst, vars, op.destination, &text, cross_writes)
+                            store_str(inst, _programs, vars, op.destination, &text, cross_writes)
                         }
+                    };
+                    if let Err(msg) = store_res {
+                        return BlockResult {
+                            signal: Signal::Error(msg),
+                            steps,
+                        };
                     }
                 }
                 inst.pc += 1;
@@ -3509,9 +3588,19 @@ fn execute(
                 if let (DbDirection::Read, Some(answer), Some(target)) =
                     (direction, answer, destination)
                 {
-                    match answer {
-                        DbValue::Num(value) => store_num(inst, vars, target, value, cross_writes),
-                        DbValue::Str(text) => store_str(inst, vars, target, &text, cross_writes),
+                    let store_res = match answer {
+                        DbValue::Num(value) => {
+                            store_num(inst, _programs, vars, target, value, cross_writes)
+                        }
+                        DbValue::Str(text) => {
+                            store_str(inst, _programs, vars, target, &text, cross_writes)
+                        }
+                    };
+                    if let Err(msg) = store_res {
+                        return BlockResult {
+                            signal: Signal::Error(msg),
+                            steps,
+                        };
                     }
                 }
                 inst.pc += 1;
@@ -6843,5 +6932,96 @@ two"],
             "clamping 1000(5) must emit one warning, got {:?}",
             host.logs
         );
+    }
+
+    #[test]
+    fn common_self_event_validation_bounds_unloaded_ids() {
+        let loaded_high = event(MAX_COMMON_SELF_EVENTS + 25, "loaded_high", vec![]);
+        let vm = vm_with(vec![loaded_high]);
+        assert!(validate_common_self_event(0, &vm.programs).is_ok());
+        assert!(validate_common_self_event(MAX_COMMON_SELF_EVENTS - 1, &vm.programs).is_ok());
+        assert!(validate_common_self_event(MAX_COMMON_SELF_EVENTS + 25, &vm.programs).is_ok());
+        assert!(validate_common_self_event(MAX_COMMON_SELF_EVENTS, &vm.programs).is_err());
+        assert!(validate_common_self_event(u32::MAX, &vm.programs).is_err());
+        assert_eq!(
+            MAX_COMMON_SELF_EVENTS,
+            ((crate::magic::COMMON_SELF_ADDR_END - crate::magic::COMMON_SELF_ADDR_BASE) / 100)
+                as u32
+        );
+    }
+
+    #[test]
+    fn stop_instance_handles_deep_chain_and_parent_child_cycle() {
+        let ev = event(1, "node", vec![cmd(180, &[100], &[])]);
+        let mut vm = vm_with(vec![ev]);
+        let root = vm.start_event(1).expect("root");
+        let child = vm.start_event(1).expect("child");
+        let grandchild = vm.start_event(1).expect("grandchild");
+        let survivor = vm.start_event(1).expect("survivor");
+
+        vm.instance_mut(child).unwrap().parent = Some(root);
+        vm.instance_mut(grandchild).unwrap().parent = Some(child);
+        // Close the cycle back to root so BFS must rely on its visited set.
+        vm.instance_mut(root).unwrap().parent = Some(grandchild);
+        vm.instance_mut(survivor).unwrap().wait = WaitState::Child(child);
+
+        assert!(vm.stop_instance(root));
+        assert!(!vm.stop_instance(root));
+        assert!(vm.instance(root).is_none());
+        assert!(vm.instance(child).is_none());
+        assert!(vm.instance(grandchild).is_none());
+        let kept = vm.instance(survivor).expect("unrelated instance survives");
+        assert_eq!(kept.wait, WaitState::None, "waiter must be woken");
+    }
+
+    #[test]
+    fn label_jump_miss_scan_charges_budget_and_resumes() {
+        let ev = event(
+            1,
+            "missing_label",
+            vec![
+                cmd(212, &[], &["L0"]),
+                cmd(212, &[], &["L1"]),
+                cmd(212, &[], &["L2"]),
+                cmd(212, &[], &["L3"]),
+                cmd(212, &[], &["L4"]),
+                cmd(213, &[], &["NO_SUCH_LABEL"]),
+                cmd(121, &[2_000_000, 99, 0, 0x0004], &[]),
+            ],
+        );
+        let mut vm = Vm::with_budget(
+            ProgramSet::from_common_events(&wolf_format::commonevent::CommonEventData {
+                version_header: 0x55,
+                version: 0xC9,
+                events: vec![ev],
+                footer: 0x90,
+            }),
+            3,
+        );
+        let mut host = Recorder::default();
+        let id = vm.start_event(1).expect("event");
+        vm.instance_mut(id).unwrap().pc = 5;
+
+        // Frame 1: budget 3 = 1 (for 213) + 2 (label_defs[0..2]). Must pause.
+        let r1 = vm.step_frame(&mut host);
+        assert_eq!(r1.steps, 3);
+        assert_eq!(vm.instance(id).unwrap().pc, 5);
+        assert_eq!(vm.instance(id).unwrap().label_scan_resume, Some((5, 2)));
+        assert_eq!(vm.vars.get(0), 0);
+
+        // Frame 2: budget 3 = 1 (for 213) + 2 (label_defs[2..4]). Must pause again.
+        let r2 = vm.step_frame(&mut host);
+        assert_eq!(r2.steps, 3);
+        assert_eq!(vm.instance(id).unwrap().pc, 5);
+        assert_eq!(vm.instance(id).unwrap().label_scan_resume, Some((5, 4)));
+
+        // Frame 3: budget 3 = 1 (for 213) + 1 (label_defs[4]) + 1 (for 121 at pc 6). Completes!
+        let r3 = vm.step_frame(&mut host);
+        assert_eq!(r3.steps, 3);
+        assert_eq!(vm.vars.get(0), 99);
+        assert!(host
+            .logs
+            .iter()
+            .any(|(level, msg)| *level == LogLevel::Warn && msg.contains("NO_SUCH_LABEL")));
     }
 }

@@ -530,6 +530,7 @@ pub struct InputRouter {
     touches: Vec<TouchContact>,
     touch_max_fingers: usize,
     touch_max_move: f32,
+    gesture_cancelled: bool,
     touch_hold_skip_active: bool,
     touch_hold_fired: bool,
     touch_hold_no_msg_since: Option<Instant>,
@@ -565,6 +566,7 @@ impl InputRouter {
             touches: Vec::new(),
             touch_max_fingers: 0,
             touch_max_move: 0.0,
+            gesture_cancelled: false,
             touch_hold_skip_active: false,
             touch_hold_fired: false,
             touch_hold_no_msg_since: None,
@@ -685,6 +687,9 @@ impl InputRouter {
 
     /// Records a new touch contact at `pos` (in logical pixels).
     pub fn on_touch_start(&mut self, id: u64, pos: [f32; 2], now: Instant) {
+        if !is_finite_pos(pos) {
+            return;
+        }
         if self.touches.is_empty() {
             self.reset_touch_state();
         }
@@ -707,6 +712,9 @@ impl InputRouter {
 
     /// Updates an active touch contact position and travel distance.
     pub fn on_touch_move(&mut self, id: u64, pos: [f32; 2], now: Instant) {
+        if !is_finite_pos(pos) {
+            return;
+        }
         if let Some(contact) = self.touches.iter_mut().find(|c| c.id == id) {
             contact.last_seen = now;
             let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
@@ -737,10 +745,20 @@ impl InputRouter {
         now: Instant,
         allow_double_tap_back: bool,
     ) -> TouchGesture {
+        self.prune_orphan_touches(now);
         let Some(idx) = self.touches.iter().position(|c| c.id == id) else {
             return TouchGesture::None;
         };
         let contact = self.touches.remove(idx);
+        if !is_finite_pos(pos) {
+            self.gesture_cancelled = true;
+            self.stop_touch_hold_skip();
+            self.clear_double_tap_history();
+            if self.touches.is_empty() {
+                self.reset_touch_state();
+            }
+            return TouchGesture::None;
+        }
         let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
         if dist > self.touch_max_move {
             self.touch_max_move = dist;
@@ -755,9 +773,10 @@ impl InputRouter {
         let max_fingers = self.touch_max_fingers;
         let max_move = self.touch_max_move;
         let hold_consumed = self.touch_hold_skip_active || self.touch_hold_fired;
+        let cancelled = self.gesture_cancelled;
         self.reset_touch_state();
 
-        if hold_consumed {
+        if cancelled || hold_consumed {
             self.clear_double_tap_history();
             return TouchGesture::None;
         }
@@ -796,8 +815,18 @@ impl InputRouter {
     }
 
     /// Cancels a touch contact (e.g. OS gesture interruption).
+    ///
+    /// Keeps `gesture_cancelled` active until every remaining finger lifts so
+    /// a partially cancelled gesture can never emit a click, right-click cancel,
+    /// or double-tap cancel.
     pub fn on_touch_cancel(&mut self, id: u64) {
-        self.touches.retain(|c| c.id != id);
+        let removed = self.touches.iter().any(|c| c.id == id);
+        if removed {
+            self.touches.retain(|c| c.id != id);
+            self.gesture_cancelled = true;
+            self.stop_touch_hold_skip();
+            self.clear_double_tap_history();
+        }
         if self.touches.is_empty() {
             self.reset_touch_state();
             self.clear_double_tap_history();
@@ -1010,6 +1039,7 @@ impl InputRouter {
         self.touches.clear();
         self.touch_max_fingers = 0;
         self.touch_max_move = 0.0;
+        self.gesture_cancelled = false;
         self.touch_hold_skip_active = false;
         self.touch_hold_fired = false;
         self.touch_hold_no_msg_since = None;
@@ -1025,6 +1055,10 @@ impl InputRouter {
         self.mouse_hold_no_msg_since = None;
         self.sync_hold_skip_active();
     }
+}
+
+fn is_finite_pos(pos: [f32; 2]) -> bool {
+    pos[0].is_finite() && pos[1].is_finite()
 }
 
 fn hypot(dx: f32, dy: f32) -> f32 {
@@ -1794,5 +1828,118 @@ mod tests {
             TouchGesture::None
         );
         assert!(!router.is_hold_skip_active());
+    }
+
+    #[test]
+    fn touch_cancel_blocks_remaining_fingers_until_all_lifted() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+
+        // Prime a previous tap so double-tap would fire if cancel failed to suppress it.
+        router.on_touch_start(1, [400.0, 300.0], t0);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                1,
+                [400.0, 300.0],
+                t0 + Duration::from_millis(20),
+                true
+            ),
+            TouchGesture::SingleTap([400, 300])
+        );
+        let _ = router.consume_logic_frame_input();
+
+        // Multi-touch gesture where finger 2 is cancelled while finger 3 remains down.
+        let t1 = t0 + Duration::from_millis(80);
+        router.on_touch_start(2, [402.0, 300.0], t1);
+        router.on_touch_start(3, [460.0, 300.0], t1 + Duration::from_millis(10));
+        router.on_touch_cancel(2);
+        assert_eq!(router.active_touch_count(), 1);
+
+        // Lifting the remaining finger must emit None and latch no mouse buttons.
+        assert_eq!(
+            router.on_touch_end_with_context(
+                3,
+                [460.0, 300.0],
+                t1 + Duration::from_millis(40),
+                true
+            ),
+            TouchGesture::None
+        );
+        let snap = router.consume_logic_frame_input();
+        assert_eq!(snap.mouse_buttons, 0);
+
+        // Once all fingers are lifted, the next gesture works normally.
+        let t2 = t1 + Duration::from_millis(100);
+        router.on_touch_start(4, [200.0, 150.0], t2);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                4,
+                [200.0, 150.0],
+                t2 + Duration::from_millis(20),
+                true
+            ),
+            TouchGesture::SingleTap([200, 150])
+        );
+        assert_eq!(router.consume_logic_frame_input().mouse_buttons, MOUSE_LEFT);
+    }
+
+    #[test]
+    fn touch_end_prunes_orphans_and_ignores_non_finite_coordinates() {
+        let mut router = InputRouter::new();
+        let t0 = Instant::now();
+
+        // Orphan contact idle > 15s is pruned inside on_touch_end_with_context.
+        router.on_touch_start(1, [300.0, 200.0], t0);
+        assert_eq!(
+            router.on_touch_end_with_context(
+                1,
+                [300.0, 200.0],
+                t0 + ORPHAN_TOUCH_TIMEOUT + Duration::from_millis(1),
+                true
+            ),
+            TouchGesture::None
+        );
+        assert_eq!(router.active_touch_count(), 0);
+        assert_eq!(router.consume_logic_frame_input().mouse_buttons, 0);
+
+        // Non-finite start/move coordinates are ignored without poisoning state.
+        let t1 = t0 + Duration::from_secs(20);
+        router.on_touch_start(2, [f32::NAN, 100.0], t1);
+        assert_eq!(router.active_touch_count(), 0);
+        router.on_touch_start(3, [320.0, 240.0], t1);
+        router.on_touch_move(3, [f32::INFINITY, 240.0], t1 + Duration::from_millis(10));
+        assert_eq!(
+            router.on_touch_end(3, [320.0, 240.0], t1 + Duration::from_millis(20)),
+            TouchGesture::SingleTap([320, 240])
+        );
+        let _ = router.consume_logic_frame_input();
+
+        // Non-finite end coordinates return None and latch no click.
+        let t2 = t1 + Duration::from_millis(100);
+        router.on_touch_start(4, [320.0, 240.0], t2);
+        assert_eq!(
+            router.on_touch_end(4, [f32::NAN, 240.0], t2 + Duration::from_millis(20)),
+            TouchGesture::None
+        );
+        assert_eq!(router.active_touch_count(), 0);
+        assert_eq!(router.consume_logic_frame_input().mouse_buttons, 0);
+
+        // Non-finite end on one finger in a two-finger touch cancels the whole gesture.
+        let t3 = t2 + Duration::from_millis(100);
+        router.on_touch_start(5, [300.0, 200.0], t3);
+        router.on_touch_start(6, [380.0, 200.0], t3 + Duration::from_millis(5));
+        assert_eq!(
+            router.on_touch_end(
+                5,
+                [f32::NEG_INFINITY, 200.0],
+                t3 + Duration::from_millis(20)
+            ),
+            TouchGesture::None
+        );
+        assert_eq!(
+            router.on_touch_end(6, [380.0, 200.0], t3 + Duration::from_millis(30)),
+            TouchGesture::None
+        );
+        assert_eq!(router.consume_logic_frame_input().mouse_buttons, 0);
     }
 }

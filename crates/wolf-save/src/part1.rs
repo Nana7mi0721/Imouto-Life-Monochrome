@@ -9,6 +9,7 @@ use wolf_format::error::{Error, Result};
 
 use crate::{
     ensure_fits, mem_data, push_count, push_mem_data, push_u16, push_u32, push_u8, signed_count,
+    INITIAL_CAP,
 };
 
 /// The map snapshot: tile layers, the chip image, the automatic tile names and
@@ -162,6 +163,36 @@ pub struct SavePart1_1_1_1 {
     pub vars2: Vec<u8>,
 }
 
+/// Exact minimum encoded byte length of one [`SavePart1_1`] object.
+const fn min_object_bytes(file_version: u16) -> usize {
+    // var1..var4(16) + var5(1) + var6(4) + md1 len(2) + var7..var10(8) +
+    // var11..var12(2) + sp1 head/count(10) + sp2 head/count(10) +
+    // var13..var18(12) + var19..var21(3) + vars1 count(4).
+    let mut min = 72;
+    if file_version >= 0x70 {
+        min += 2;
+    }
+    if file_version >= 0x73 {
+        min += 16;
+    }
+    if file_version >= 0x78 {
+        min += 4;
+    }
+    if file_version >= 0x85 {
+        min += 12;
+    }
+    if file_version >= 0x8A {
+        min += 2 + 4 + 1 + 4 + 4;
+    }
+    if file_version >= 0x8B {
+        min += 4;
+    }
+    if file_version >= 0x8C {
+        min += 4;
+    }
+    min
+}
+
 pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> {
     let var1 = r.u32()?;
     let var2 = r.u32()?;
@@ -190,7 +221,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> 
                     )
                 })?;
             ensure_fits(r, cells, 4, "SavePart1 map tiles")?;
-            map_tiles = Vec::with_capacity(cells);
+            map_tiles = Vec::with_capacity(cells.min(INITIAL_CAP));
             for _ in 0..cells {
                 map_tiles.push(r.u32()?);
             }
@@ -207,7 +238,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> 
         7
     };
     ensure_fits(r, auto_count, 4, "SavePart1 automatic tiles")?;
-    let mut auto_tiles = Vec::with_capacity(auto_count);
+    let mut auto_tiles = Vec::with_capacity(auto_count.min(INITIAL_CAP));
     for _ in 0..auto_count {
         auto_tiles.push(mem_data(r, 4)?);
     }
@@ -217,7 +248,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> 
     let mut vars2_old = Vec::new();
     if file_version >= 0x64 {
         ensure_fits(r, count, 4, "SavePart1 vars2")?;
-        vars2_new = Vec::with_capacity(count);
+        vars2_new = Vec::with_capacity(count.min(INITIAL_CAP));
         for _ in 0..count {
             vars2_new.push(r.u32()?);
         }
@@ -227,9 +258,13 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> 
     }
 
     let count = signed_count(r.u32()?);
-    // Every object costs at least 40 bytes at any version this crate accepts.
-    ensure_fits(r, count, 40, "SavePart1 objects")?;
-    let mut objects = Vec::with_capacity(count);
+    ensure_fits(
+        r,
+        count,
+        min_object_bytes(file_version),
+        "SavePart1 objects",
+    )?;
+    let mut objects = Vec::with_capacity(count.min(INITIAL_CAP));
     for _ in 0..count {
         objects.push(SavePart1_1::parse(r, file_version)?);
     }
@@ -245,7 +280,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart1> 
 
     let count = signed_count(r.u32()?);
     ensure_fits(r, count, 4, "SavePart1 vars3")?;
-    let mut vars3 = Vec::with_capacity(count);
+    let mut vars3 = Vec::with_capacity(count.min(INITIAL_CAP));
     for _ in 0..count {
         vars3.push(r.u32()?);
     }
@@ -296,7 +331,7 @@ impl SavePart1_1 {
 
         let count = signed_count(r.u32()?);
         ensure_fits(r, count, 4, "SavePart1_1 vars1")?;
-        let mut vars1 = Vec::with_capacity(count);
+        let mut vars1 = Vec::with_capacity(count.min(INITIAL_CAP));
         for _ in 0..count {
             vars1.push(r.u32()?);
         }
@@ -347,7 +382,7 @@ impl SavePart1_1 {
                 0
             };
             ensure_fits(r, count, 2, "SavePart1_1 mds1")?;
-            mds1 = Vec::with_capacity(count);
+            mds1 = Vec::with_capacity(count.min(INITIAL_CAP));
             for _ in 0..count {
                 mds1.push(mem_data(r, 2)?);
             }
@@ -431,8 +466,9 @@ impl SavePart1_1_1 {
                 ),
             ));
         }
-        ensure_fits(r, count as usize, 2, "SavePart1_1_1 items")?;
-        let mut items = Vec::with_capacity(count as usize);
+        // Each SavePart1_1_1_1 reads var1 (1) + vars1 count (1) + vars2 count (1).
+        ensure_fits(r, count as usize, 3, "SavePart1_1_1 items")?;
+        let mut items = Vec::with_capacity((count as usize).min(INITIAL_CAP));
         for _ in 0..count {
             items.push(SavePart1_1_1_1::parse(r)?);
         }
@@ -445,7 +481,7 @@ impl SavePart1_1_1_1 {
         let var1 = r.u8()?;
         let count = usize::from(r.u8()?);
         ensure_fits(r, count, 4, "SavePart1_1_1_1 vars1")?;
-        let mut vars1 = Vec::with_capacity(count);
+        let mut vars1 = Vec::with_capacity(count.min(INITIAL_CAP));
         for _ in 0..count {
             vars1.push(r.u32()?);
         }
@@ -803,5 +839,44 @@ mod tests {
         let mut part = sample();
         part.auto_tiles.pop();
         assert!(part.to_bytes(VERSION).is_err(), "auto tile count mismatch");
+    }
+
+    #[test]
+    fn ensure_fits_enforces_exact_minimum_record_sizes() {
+        // SavePart1_1_1 requires 3 bytes per item (var1 + two u8 counts), not 2.
+        let mut bytes = vec![0u8; 6]; // head
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // count = 2
+        bytes.extend_from_slice(&[0u8; 5]); // only 5 bytes (< 2 * 3)
+        let mut reader = Reader::new(&bytes);
+        let err = SavePart1_1_1::parse(&mut reader).expect_err("short items must fail");
+        assert!(matches!(
+            err,
+            Error::Field {
+                what: "SavePart1_1_1 items",
+                ..
+            }
+        ));
+
+        // SavePart1 objects require min_object_bytes(file_version) bytes each.
+        assert_eq!(min_object_bytes(0), 72);
+        assert_eq!(min_object_bytes(0x8C), 129);
+        let mut part = sample();
+        part.objects.clear();
+        let mut raw = part.to_bytes(0).unwrap();
+        // Inject count=1 object followed by only 40 trailing bytes (was accepted before fix).
+        // Rebuild minimal v0 SavePart1: var1..3(12) + chip(4) + 7*auto(28) + vars2_old(4) + objects(4) + body(40).
+        raw.clear();
+        raw.extend_from_slice(&[0u8; 12 + 4 + 28 + 4]);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 40]);
+        let mut reader = Reader::new(&raw);
+        let err = parse(&mut reader, 0).expect_err("under-sized object must fail");
+        assert!(matches!(
+            err,
+            Error::Field {
+                what: "SavePart1 objects",
+                ..
+            }
+        ));
     }
 }

@@ -103,6 +103,19 @@ static ANDROID_TARGET_FPS_REQUEST: AtomicU32 = AtomicU32::new(0);
 /// and 60.0 Hz reports (0.06 Hz apart) collapse to their bucket average.
 const REFRESH_RATE_MERGE_TOLERANCE_HZ: f32 = 0.1;
 
+/// Maximum number of refresh rate entries accepted from JNI per report.
+pub const MAX_SUPPORTED_REFRESH_RATES: usize = 64;
+
+/// Caps an incoming refresh rate slice length to [`MAX_SUPPORTED_REFRESH_RATES`].
+#[must_use]
+pub const fn cap_supported_refresh_rates_len(len: usize) -> usize {
+    if len > MAX_SUPPORTED_REFRESH_RATES {
+        MAX_SUPPORTED_REFRESH_RATES
+    } else {
+        len
+    }
+}
+
 fn android_refresh_rates_cell() -> &'static Mutex<Vec<f32>> {
     ANDROID_REFRESH_RATES_HZ.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -801,7 +814,7 @@ pub mod platform {
                     super::store_supported_refresh_rates_hz(Vec::new());
                     return Ok(());
                 }
-                let len = rates.len(env)?;
+                let len = super::cap_supported_refresh_rates_len(rates.len(env)?);
                 let mut buf = vec![0.0f32; len];
                 if len > 0 {
                     rates.get_region(env, 0, &mut buf)?;
@@ -1329,5 +1342,15 @@ mod tests {
         record_android_target_fps_request(60);
         assert_eq!(last_android_target_fps_request(), 60);
         record_android_target_fps_request(previous_fps);
+    }
+
+    #[test]
+    fn cap_supported_refresh_rates_len_caps_at_64() {
+        assert_eq!(MAX_SUPPORTED_REFRESH_RATES, 64);
+        assert_eq!(cap_supported_refresh_rates_len(0), 0);
+        assert_eq!(cap_supported_refresh_rates_len(3), 3);
+        assert_eq!(cap_supported_refresh_rates_len(64), 64);
+        assert_eq!(cap_supported_refresh_rates_len(65), 64);
+        assert_eq!(cap_supported_refresh_rates_len(100_000), 64);
     }
 }

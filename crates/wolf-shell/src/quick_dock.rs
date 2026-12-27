@@ -330,16 +330,47 @@ impl QuickDockState {
         self.bottom_inset_logical
     }
 
-    /// Applies both the right-edge leftward shift and the top-edge downward clamp.
+    /// Clamps a base logical rectangle against all four safe-area edges
+    /// (`left`, `top`, `right`, `bottom`) while preserving its dimensions.
     fn place_rect(&self, base: Rect) -> Rect {
-        let x = (base.x - self.right_inset_logical).max(0.0);
-        let y = if self.top_inset_logical > 0.0 {
-            base.y
-                .max(self.top_inset_logical + 8.0)
-                .min(LOGICAL_H as f32 - base.h - 8.0)
+        let left_inset = if self.left_inset_logical.is_finite() {
+            self.left_inset_logical.max(0.0)
         } else {
-            base.y
+            0.0
         };
+        let right_inset = if self.right_inset_logical.is_finite() {
+            self.right_inset_logical.max(0.0)
+        } else {
+            0.0
+        };
+        let top_inset = if self.top_inset_logical.is_finite() {
+            self.top_inset_logical.max(0.0)
+        } else {
+            0.0
+        };
+        let bottom_inset = if self.bottom_inset_logical.is_finite() {
+            self.bottom_inset_logical.max(0.0)
+        } else {
+            0.0
+        };
+
+        let min_x = left_inset;
+        let max_x = (LOGICAL_W as f32 - right_inset - base.w).max(min_x);
+        let x = (base.x - right_inset).clamp(min_x, max_x);
+
+        let min_y = if top_inset > 0.0 {
+            top_inset + 8.0
+        } else {
+            0.0
+        };
+        let bottom_margin = if bottom_inset > 0.0 {
+            bottom_inset + 8.0
+        } else {
+            8.0
+        };
+        let max_y = (LOGICAL_H as f32 - bottom_margin - base.h).max(0.0);
+        let y = base.y.max(min_y).min(max_y);
+
         Rect::new(x, y, base.w, base.h)
     }
 
@@ -535,6 +566,14 @@ impl QuickDockState {
             return DockTouchOutcome::SwallowedPendingLift;
         }
         DockTouchOutcome::Ignored
+    }
+
+    /// Releases QuickDock touch capture cleanly if `id` is the currently tracked contact.
+    pub fn on_touch_cancel(&mut self, id: u64) {
+        if self.tracked_touch_id == Some(id) {
+            self.tracked_touch_id = None;
+            self.tracked_touch_last = None;
+        }
     }
 }
 
@@ -2031,5 +2070,72 @@ mod tests {
         tracker.reset();
         tracker.on_touch_down(8, 129.0, 150.0, false, t0 + Duration::from_millis(60));
         assert!(!tracker.is_tracking());
+    }
+
+    #[test]
+    fn quick_dock_place_rect_clamps_all_four_safe_area_edges() {
+        let mut dock = QuickDockState::new();
+        dock.left_inset_logical = 120.0;
+        dock.right_inset_logical = 80.0;
+        dock.top_inset_logical = 60.0;
+        dock.bottom_inset_logical = 90.0;
+
+        // Left edge clamp prevents pushing a low-x rect into the left cutout.
+        let left_base = Rect::new(20.0, 150.0, 64.0, 36.0);
+        let left_placed = dock.place_rect(left_base);
+        assert_eq!(left_placed.x, 120.0);
+        assert_eq!(left_placed.y, 150.0);
+
+        // Right edge clamp shifts right-hugging rect inward past right cutout.
+        let right_base = Rect::new(980.0, 150.0, 64.0, 36.0);
+        let right_placed = dock.place_rect(right_base);
+        assert!(right_placed.x + right_placed.w <= LOGICAL_W as f32 - 80.0);
+
+        // Top edge clamp pushes rect below top cutout + 8px margin.
+        let top_base = Rect::new(400.0, 10.0, 64.0, 36.0);
+        let top_placed = dock.place_rect(top_base);
+        assert_eq!(top_placed.y, 68.0);
+
+        // Bottom edge clamp pushes rect above bottom cutout + 8px margin.
+        let bottom_base = Rect::new(400.0, 520.0, 64.0, 36.0);
+        let bottom_placed = dock.place_rect(bottom_base);
+        assert_eq!(bottom_placed.y, LOGICAL_H as f32 - 90.0 - 36.0 - 8.0);
+        assert!(bottom_placed.y + bottom_placed.h <= LOGICAL_H as f32 - 90.0 - 8.0);
+
+        // Non-finite insets are safely ignored and extreme bottom/top insets never panic.
+        dock.left_inset_logical = f32::NAN;
+        dock.right_inset_logical = f32::INFINITY;
+        dock.top_inset_logical = f32::NEG_INFINITY;
+        dock.bottom_inset_logical = 10_000.0;
+        let extreme = dock.place_rect(QuickDockState::COLLAPSED_RECT);
+        assert!(extreme.x.is_finite() && extreme.y.is_finite());
+        assert_eq!(extreme.y, 0.0);
+    }
+
+    #[test]
+    fn quick_dock_on_touch_cancel_releases_only_matching_capture() {
+        let mut dock = QuickDockState::new();
+        let t0 = Instant::now();
+        let (cx, cy) = rect_center(QuickDockState::COLLAPSED_RECT);
+
+        assert_eq!(
+            dock.on_touch_down(11, cx, cy, t0),
+            DockTouchOutcome::SwallowedToggleExpand
+        );
+        assert!(dock.owns_touch(11));
+
+        // Cancelling a different touch ID must keep touch 11 captured.
+        dock.on_touch_cancel(99);
+        assert!(dock.owns_touch(11));
+
+        // Cancelling touch 11 releases capture cleanly.
+        dock.on_touch_cancel(11);
+        assert!(!dock.owns_touch(11));
+
+        // Subsequent lift for touch 11 is no longer swallowed by the dock.
+        assert_eq!(
+            dock.on_touch_up(11, cx, cy, t0 + Duration::from_millis(50)),
+            DockTouchOutcome::Ignored
+        );
     }
 }

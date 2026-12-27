@@ -8,8 +8,9 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::DeflateDecoder;
@@ -17,7 +18,27 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use wolf_save::SaveFile;
 
+use crate::config::sync_parent_dir_best_effort;
 use crate::ui_state::BG_RESUME_FILENAME;
+
+/// Process-local monotonic counter for collision-free atomic temp files.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum compression ratio permitted for deflated entries larger than
+/// [`ZIP_RATIO_CHECK_MIN_BYTES`] (anti-zip-bomb guard).
+const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
+
+/// Minimum uncompressed byte threshold before enforcing [`MAX_ZIP_COMPRESSION_RATIO`]
+/// so tiny synthetic fixtures (e.g. 4 KiB uniform runs) still round-trip cleanly.
+const ZIP_RATIO_CHECK_MIN_BYTES: u64 = 64 * 1024;
+
+/// Unix creator OS identifier in ZIP `version_made_by` upper byte (APPNOTE 4.4.2.2).
+const ZIP_MADE_BY_UNIX: u8 = 3;
+
+/// POSIX `S_IFMT` mask and `S_IFLNK` symlink mode stored in upper 16 bits of
+/// ZIP `external_file_attributes` for Unix-created archives.
+const UNIX_S_IFMT: u32 = 0o170000;
+const UNIX_S_IFLNK: u32 = 0o120000;
 
 /// Maximum permitted size in bytes for any single `.sav` payload (4 MiB).
 pub const MAX_SAV_BYTES: usize = 4 * 1024 * 1024;
@@ -279,22 +300,62 @@ fn compress_zip_payload(data: &[u8], name: &str) -> Result<(u16, Vec<u8>), Strin
     }
 }
 
-/// Parses a standard ZIP archive from memory, enforcing entry count, bounded
+/// Parses a standard ZIP archive from memory, enforcing entry count, non-overlapping
+/// local payload ranges, compression ratio, Unix symlink rejection, bounded
 /// decompression (`MAX_SAV_BYTES`), local header integrity, and CRC-32 verification.
 pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if zip_bytes.len() < ZIP_EOCD_MIN_LEN {
+    let mut cursor = Cursor::new(zip_bytes);
+    read_zip_entries_from_reader(&mut cursor, zip_bytes.len() as u64, false)
+}
+
+/// Validated Central Directory metadata parsed before any payload is extracted.
+struct ParsedZipEntry {
+    name: String,
+    canonical_name: Option<String>,
+    method: u16,
+    crc32: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    lfh_start: u64,
+    data_start: u64,
+    data_end: u64,
+}
+
+fn read_zip_entries_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    validate_save_names: bool,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if file_len < ZIP_EOCD_MIN_LEN as u64 {
         return Err("invalid zip archive: file is smaller than EOCD header".to_owned());
     }
+    if file_len > MAX_ARCHIVE_BYTES as u64 {
+        return Err(format!(
+            "zip archive exceeds maximum allowed size of {MAX_ARCHIVE_BYTES} bytes ({file_len} bytes)"
+        ));
+    }
 
-    let eocd_pos = find_eocd(zip_bytes)
+    // Read only the trailing EOCD search window (<= 64 KiB + 22 bytes).
+    let tail_len = file_len.min((ZIP_EOCD_MIN_LEN + usize::from(u16::MAX)) as u64) as usize;
+    let tail_offset = file_len - tail_len as u64;
+    reader
+        .seek(SeekFrom::Start(tail_offset))
+        .map_err(|err| format!("failed to seek to zip EOCD window: {err}"))?;
+    let mut tail = vec![0u8; tail_len];
+    reader
+        .read_exact(&mut tail)
+        .map_err(|err| format!("failed to read zip EOCD window: {err}"))?;
+
+    let eocd_rel = find_eocd(&tail)
         .ok_or_else(|| "invalid zip archive: End of Central Directory not found".to_owned())?;
+    let eocd_pos = tail_offset + eocd_rel as u64;
 
-    let disk_num = read_u16_le(zip_bytes, eocd_pos + 4).unwrap_or(0);
-    let cd_disk = read_u16_le(zip_bytes, eocd_pos + 6).unwrap_or(0);
-    let disk_entries = read_u16_le(zip_bytes, eocd_pos + 8).unwrap_or(0);
-    let total_entries = read_u16_le(zip_bytes, eocd_pos + 10).unwrap_or(0);
-    let cd_size = read_u32_le(zip_bytes, eocd_pos + 12).unwrap_or(0);
-    let cd_offset = read_u32_le(zip_bytes, eocd_pos + 16).unwrap_or(0);
+    let disk_num = read_u16_le(&tail, eocd_rel + 4).unwrap_or(0);
+    let cd_disk = read_u16_le(&tail, eocd_rel + 6).unwrap_or(0);
+    let disk_entries = read_u16_le(&tail, eocd_rel + 8).unwrap_or(0);
+    let total_entries = read_u16_le(&tail, eocd_rel + 10).unwrap_or(0);
+    let cd_size = read_u32_le(&tail, eocd_rel + 12).unwrap_or(0);
+    let cd_offset = read_u32_le(&tail, eocd_rel + 16).unwrap_or(0);
 
     if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
         return Err("unsupported multi-disk zip archive".to_owned());
@@ -308,40 +369,55 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
         ));
     }
 
-    let cd_start = cd_offset as usize;
+    let cd_start = u64::from(cd_offset);
     let cd_end = cd_start
-        .checked_add(cd_size as usize)
+        .checked_add(u64::from(cd_size))
         .ok_or_else(|| "zip central directory range overflow".to_owned())?;
     if cd_end > eocd_pos {
         return Err("zip central directory extends past EOCD".to_owned());
     }
+    if cd_size as usize > MAX_ARCHIVE_BYTES {
+        return Err("zip central directory exceeds archive size limit".to_owned());
+    }
 
-    let mut entries = Vec::with_capacity(usize::from(total_entries));
-    let mut cursor = cd_start;
-    let mut total_uncompressed: usize = 0;
+    // Stream only the Central Directory region.
+    reader
+        .seek(SeekFrom::Start(cd_start))
+        .map_err(|err| format!("failed to seek to zip central directory: {err}"))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    reader
+        .read_exact(&mut cd_buf)
+        .map_err(|err| format!("failed to read zip central directory: {err}"))?;
+
+    // Phase 1: parse, validate names/dedup/symlinks/headers/ratio/ranges BEFORE extracting payloads.
+    let mut parsed_entries = Vec::with_capacity(usize::from(total_entries));
+    let mut seen_canonical: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
 
     for idx in 0..usize::from(total_entries) {
         let header_end = cursor
             .checked_add(ZIP_CDH_FIXED_LEN)
             .ok_or_else(|| format!("zip central directory overflow at entry {idx}"))?;
-        if header_end > cd_end {
+        if header_end > cd_buf.len() {
             return Err(format!("truncated zip central directory at entry {idx}"));
         }
-        if read_u32_le(zip_bytes, cursor) != Some(ZIP_CENTRAL_SIGNATURE) {
+        if read_u32_le(&cd_buf, cursor) != Some(ZIP_CENTRAL_SIGNATURE) {
             return Err(format!(
                 "invalid zip central directory signature at entry {idx}"
             ));
         }
 
-        let flags = read_u16_le(zip_bytes, cursor + 8).unwrap_or(0);
-        let method = read_u16_le(zip_bytes, cursor + 10).unwrap_or(0);
-        let crc32 = read_u32_le(zip_bytes, cursor + 16).unwrap_or(0);
-        let comp_size = read_u32_le(zip_bytes, cursor + 20).unwrap_or(0);
-        let uncomp_size = read_u32_le(zip_bytes, cursor + 24).unwrap_or(0);
-        let name_len = usize::from(read_u16_le(zip_bytes, cursor + 28).unwrap_or(0));
-        let extra_len = usize::from(read_u16_le(zip_bytes, cursor + 30).unwrap_or(0));
-        let comment_len = usize::from(read_u16_le(zip_bytes, cursor + 32).unwrap_or(0));
-        let local_offset = read_u32_le(zip_bytes, cursor + 42).unwrap_or(0);
+        let version_made_by = read_u16_le(&cd_buf, cursor + 4).unwrap_or(0);
+        let flags = read_u16_le(&cd_buf, cursor + 8).unwrap_or(0);
+        let method = read_u16_le(&cd_buf, cursor + 10).unwrap_or(0);
+        let crc32 = read_u32_le(&cd_buf, cursor + 16).unwrap_or(0);
+        let comp_size = read_u32_le(&cd_buf, cursor + 20).unwrap_or(0);
+        let uncomp_size = read_u32_le(&cd_buf, cursor + 24).unwrap_or(0);
+        let name_len = usize::from(read_u16_le(&cd_buf, cursor + 28).unwrap_or(0));
+        let extra_len = usize::from(read_u16_le(&cd_buf, cursor + 30).unwrap_or(0));
+        let comment_len = usize::from(read_u16_le(&cd_buf, cursor + 32).unwrap_or(0));
+        let external_attrs = read_u32_le(&cd_buf, cursor + 38).unwrap_or(0);
+        let local_offset = read_u32_le(&cd_buf, cursor + 42).unwrap_or(0);
 
         let name_end = header_end
             .checked_add(name_len)
@@ -350,16 +426,22 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
             .ok_or_else(|| format!("zip central directory entry overflow at entry {idx}"))?;
-        if next_cursor > cd_end {
+        if next_cursor > cd_buf.len() {
             return Err(format!(
                 "truncated zip central directory metadata at entry {idx}"
             ));
         }
 
-        let name_bytes = &zip_bytes[header_end..name_end];
+        let name_bytes = &cd_buf[header_end..name_end];
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| format!("zip entry {idx} filename is not valid UTF-8"))?;
 
+        // Reject Unix symlinks (`S_IFLNK`) encoded in external_file_attributes.
+        let made_by_os = (version_made_by >> 8) as u8;
+        if made_by_os == ZIP_MADE_BY_UNIX && ((external_attrs >> 16) & UNIX_S_IFMT) == UNIX_S_IFLNK
+        {
+            return Err(format!("symlink zip entry is not supported: {name:?}"));
+        }
         if (flags & ZIP_FLAG_ENCRYPTED) != 0 {
             return Err(format!("encrypted zip entry is not supported: {name:?}"));
         }
@@ -376,26 +458,49 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
                 "zip entry {name:?} declares {uncomp_size} bytes, exceeding maximum {MAX_SAV_BYTES} bytes"
             ));
         }
+        check_compression_ratio(method, u64::from(comp_size), u64::from(uncomp_size), name)?;
 
-        // Validate matching Local File Header before touching compressed data.
-        let lfh_start = local_offset as usize;
+        // Normalize and deduplicate transferable save filenames BEFORE extraction.
+        let canonical_name = if validate_save_names {
+            let normalized = normalize_zip_entry_name(name, uncomp_size == 0)?;
+            if let Some(ref canon) = normalized {
+                if !seen_canonical.insert(canon.clone()) {
+                    return Err(format!(
+                        "zip archive contains duplicate save entry: {canon}"
+                    ));
+                }
+            }
+            normalized
+        } else {
+            None
+        };
+
+        // Read and validate matching Local File Header via seek.
+        let lfh_start = u64::from(local_offset);
         let lfh_fixed_end = lfh_start
-            .checked_add(ZIP_LFH_FIXED_LEN)
+            .checked_add(ZIP_LFH_FIXED_LEN as u64)
             .ok_or_else(|| format!("local header offset overflow for {name:?}"))?;
         if lfh_fixed_end > cd_start {
             return Err(format!("local header out of bounds for {name:?}"));
         }
-        if read_u32_le(zip_bytes, lfh_start) != Some(ZIP_LOCAL_SIGNATURE) {
+        reader
+            .seek(SeekFrom::Start(lfh_start))
+            .map_err(|err| format!("failed to seek to local header for {name:?}: {err}"))?;
+        let mut lfh_fixed = [0u8; ZIP_LFH_FIXED_LEN];
+        reader
+            .read_exact(&mut lfh_fixed)
+            .map_err(|err| format!("failed to read local header for {name:?}: {err}"))?;
+        if read_u32_le(&lfh_fixed, 0) != Some(ZIP_LOCAL_SIGNATURE) {
             return Err(format!("invalid local file header signature for {name:?}"));
         }
 
-        let lfh_flags = read_u16_le(zip_bytes, lfh_start + 6).unwrap_or(0);
-        let lfh_method = read_u16_le(zip_bytes, lfh_start + 8).unwrap_or(0);
-        let lfh_crc32 = read_u32_le(zip_bytes, lfh_start + 14).unwrap_or(0);
-        let lfh_comp_size = read_u32_le(zip_bytes, lfh_start + 18).unwrap_or(0);
-        let lfh_uncomp_size = read_u32_le(zip_bytes, lfh_start + 22).unwrap_or(0);
-        let lfh_name_len = usize::from(read_u16_le(zip_bytes, lfh_start + 26).unwrap_or(0));
-        let lfh_extra_len = usize::from(read_u16_le(zip_bytes, lfh_start + 28).unwrap_or(0));
+        let lfh_flags = read_u16_le(&lfh_fixed, 6).unwrap_or(0);
+        let lfh_method = read_u16_le(&lfh_fixed, 8).unwrap_or(0);
+        let lfh_crc32 = read_u32_le(&lfh_fixed, 14).unwrap_or(0);
+        let lfh_comp_size = read_u32_le(&lfh_fixed, 18).unwrap_or(0);
+        let lfh_uncomp_size = read_u32_le(&lfh_fixed, 22).unwrap_or(0);
+        let lfh_name_len = usize::from(read_u16_le(&lfh_fixed, 26).unwrap_or(0));
+        let lfh_extra_len = usize::from(read_u16_le(&lfh_fixed, 28).unwrap_or(0));
 
         if (lfh_flags & ZIP_FLAG_ENCRYPTED) != 0 {
             return Err(format!("encrypted local header is not supported: {name:?}"));
@@ -414,32 +519,96 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
         }
 
         let lfh_name_end = lfh_fixed_end
-            .checked_add(lfh_name_len)
+            .checked_add(lfh_name_len as u64)
             .ok_or_else(|| format!("local header filename overflow for {name:?}"))?;
         let data_start = lfh_name_end
-            .checked_add(lfh_extra_len)
+            .checked_add(lfh_extra_len as u64)
             .ok_or_else(|| format!("local header extra field overflow for {name:?}"))?;
         let data_end = data_start
-            .checked_add(comp_size as usize)
+            .checked_add(u64::from(comp_size))
             .ok_or_else(|| format!("compressed payload range overflow for {name:?}"))?;
         if data_end > cd_start {
             return Err(format!(
                 "compressed payload extends into central directory for {name:?}"
             ));
         }
-        if &zip_bytes[lfh_fixed_end..lfh_name_end] != name_bytes {
+
+        let mut lfh_name_bytes = vec![0u8; lfh_name_len];
+        reader
+            .read_exact(&mut lfh_name_bytes)
+            .map_err(|err| format!("failed to read local header filename for {name:?}: {err}"))?;
+        if lfh_name_bytes != name_bytes {
             return Err(format!(
                 "filename mismatch between central and local header for {name:?}"
             ));
         }
 
-        let compressed_slice = &zip_bytes[data_start..data_end];
-        let payload = decompress_zip_entry(compressed_slice, method, uncomp_size as usize, name)?;
+        parsed_entries.push(ParsedZipEntry {
+            name: name.to_owned(),
+            canonical_name,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+            lfh_start,
+            data_start,
+            data_end,
+        });
+        cursor = next_cursor;
+    }
+
+    if cursor != cd_buf.len() {
+        return Err("zip central directory contains unexpected trailing bytes".to_owned());
+    }
+
+    // Verify `[local_offset, data_end)` ranges never overlap (anti-zip-bomb).
+    let mut ranges: Vec<(u64, u64)> = parsed_entries
+        .iter()
+        .map(|e| (e.lfh_start, e.data_end))
+        .collect();
+    ranges.sort_by_key(|&(start, end)| (start, end));
+    for pair in ranges.windows(2) {
+        let (_, prev_end) = pair[0];
+        let (next_start, _) = pair[1];
+        if prev_end > next_start {
+            return Err("invalid zip archive: overlapping entry payload ranges".to_owned());
+        }
+    }
+
+    // Phase 2: stream and decompress each validated entry.
+    let mut entries = Vec::with_capacity(parsed_entries.len());
+    let mut total_uncompressed: usize = 0;
+
+    for meta in parsed_entries {
+        if validate_save_names && meta.canonical_name.is_none() {
+            continue;
+        }
+        if (meta.comp_size as usize) > MAX_ARCHIVE_BYTES {
+            return Err(format!(
+                "compressed payload exceeds maximum archive size for {:?}",
+                meta.name
+            ));
+        }
+        reader
+            .seek(SeekFrom::Start(meta.data_start))
+            .map_err(|err| format!("failed to seek to payload for {:?}: {err}", meta.name))?;
+        let mut compressed = vec![0u8; meta.comp_size as usize];
+        reader
+            .read_exact(&mut compressed)
+            .map_err(|err| format!("failed to read payload for {:?}: {err}", meta.name))?;
+
+        let payload = decompress_zip_entry(
+            &compressed,
+            meta.method,
+            meta.uncomp_size as usize,
+            &meta.name,
+        )?;
 
         let actual_crc = crc32fast::hash(&payload);
-        if actual_crc != crc32 {
+        if actual_crc != meta.crc32 {
             return Err(format!(
-                "CRC-32 mismatch for zip entry {name:?}: expected {crc32:#010x}, got {actual_crc:#010x}"
+                "CRC-32 mismatch for zip entry {:?}: expected {:#010x}, got {actual_crc:#010x}",
+                meta.name, meta.crc32
             ));
         }
 
@@ -450,15 +619,34 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
                 format!("zip archive uncompressed total exceeds {MAX_ARCHIVE_BYTES} bytes")
             })?;
 
-        entries.push((name.to_owned(), payload));
-        cursor = next_cursor;
-    }
-
-    if cursor != cd_end {
-        return Err("zip central directory contains unexpected trailing bytes".to_owned());
+        let out_name = meta.canonical_name.unwrap_or(meta.name);
+        entries.push((out_name, payload));
     }
 
     Ok(entries)
+}
+
+fn check_compression_ratio(
+    method: u16,
+    comp_size: u64,
+    uncomp_size: u64,
+    name: &str,
+) -> Result<(), String> {
+    if method != ZIP_METHOD_DEFLATE || uncomp_size == 0 {
+        return Ok(());
+    }
+    if comp_size == 0 {
+        return Err(format!(
+            "zip entry {name:?} has zero compressed bytes for non-empty deflate payload"
+        ));
+    }
+    let ratio_cap = comp_size.saturating_mul(MAX_ZIP_COMPRESSION_RATIO);
+    if uncomp_size > ZIP_RATIO_CHECK_MIN_BYTES && uncomp_size > ratio_cap {
+        return Err(format!(
+            "zip entry {name:?} compression ratio exceeds maximum {MAX_ZIP_COMPRESSION_RATIO}:1"
+        ));
+    }
+    Ok(())
 }
 
 fn find_eocd(zip_bytes: &[u8]) -> Option<usize> {
@@ -499,15 +687,29 @@ fn decompress_zip_entry(
             Ok(compressed.to_vec())
         }
         ZIP_METHOD_DEFLATE => {
-            // Hard-bound reads to `MAX_SAV_BYTES + 1` so forged headers cannot trigger zip bombs.
-            let mut decoder = DeflateDecoder::new(compressed).take((MAX_SAV_BYTES as u64) + 1);
-            let mut out = Vec::with_capacity(expected_len.min(MAX_SAV_BYTES));
+            if compressed.is_empty() && expected_len > 0 {
+                return Err(format!(
+                    "zip entry {name:?} has zero compressed bytes for non-empty deflate payload"
+                ));
+            }
+            let ratio_cap = (compressed.len() as u64)
+                .saturating_mul(MAX_ZIP_COMPRESSION_RATIO)
+                .max(ZIP_RATIO_CHECK_MIN_BYTES);
+            let hard_cap = (MAX_SAV_BYTES as u64).min(ratio_cap);
+            // Hard-bound reads so forged headers cannot trigger zip bombs or excessive ratios.
+            let mut decoder = DeflateDecoder::new(compressed).take(hard_cap + 1);
+            let mut out = Vec::with_capacity(expected_len.min(hard_cap as usize));
             decoder
                 .read_to_end(&mut out)
                 .map_err(|err| format!("failed to deflate-decode zip entry {name:?}: {err}"))?;
             if out.len() > MAX_SAV_BYTES {
                 return Err(format!(
                     "zip entry {name:?} exceeded maximum allowed uncompressed size of {MAX_SAV_BYTES} bytes"
+                ));
+            }
+            if (out.len() as u64) > hard_cap {
+                return Err(format!(
+                    "zip entry {name:?} compression ratio exceeds maximum {MAX_ZIP_COMPRESSION_RATIO}:1"
                 ));
             }
             if out.len() != expected_len {
@@ -674,21 +876,27 @@ pub fn inspect_single_sav(src_path: &Path) -> Result<(), String> {
 
 fn load_and_validate_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let src_label = src_zip.display().to_string();
-    let zip_bytes = read_file_bounded(src_zip, MAX_ARCHIVE_BYTES, &src_label)?;
-    let raw_entries = read_zip_entries(&zip_bytes)?;
+    let meta = fs::symlink_metadata(src_zip)
+        .map_err(|err| format!("failed to inspect {src_label}: {err}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{src_label}: symlinks are not supported"));
+    }
+    let mut file =
+        fs::File::open(src_zip).map_err(|err| format!("failed to open {src_label}: {err}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("failed to stat {src_label}: {err}"))?
+        .len();
+    if file_len > MAX_ARCHIVE_BYTES as u64 {
+        return Err(format!(
+            "{src_label}: file exceeds maximum allowed size of {MAX_ARCHIVE_BYTES} bytes ({file_len} bytes)"
+        ));
+    }
+
+    let raw_entries = read_zip_entries_from_reader(&mut file, file_len, true)?;
 
     let mut validated_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
-
-    for (raw_name, payload) in raw_entries {
-        let Some(canonical_name) = normalize_zip_entry_name(&raw_name, payload.is_empty())? else {
-            continue;
-        };
-        if !seen_names.insert(canonical_name.clone()) {
-            return Err(format!(
-                "zip archive contains duplicate save entry: {canonical_name}"
-            ));
-        }
+    for (canonical_name, payload) in raw_entries {
         validate_save_bytes(&payload, &canonical_name)?;
         validated_entries.push((canonical_name, payload));
     }
@@ -836,6 +1044,13 @@ fn rollback_and_format_error(
             continue;
         }
         let target_path = save_dir.join(written_name);
+        if is_symlink_path(&target_path) {
+            rollback_errors.push(format!(
+                "refusing to remove symlink during rollback: {}",
+                target_path.display()
+            ));
+            continue;
+        }
         match fs::remove_file(&target_path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1100,8 +1315,12 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Atomically writes raw bytes to `target` via a sibling `.tmp` file and rename,
-/// mirroring `config::write_text_atomic` for crash-safe replacement across platforms.
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Atomically writes raw bytes to `target` via a unique `create_new` sibling `.tmp`
+/// file, `sync_all`, rename, and best-effort parent directory fsync. Rejects symlinks.
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
@@ -1112,6 +1331,13 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         })?;
     }
 
+    if is_symlink_path(target) {
+        return Err(format!(
+            "destination path {} is a symlink, refusing to overwrite",
+            target.display()
+        ));
+    }
+
     if target.is_dir() {
         return Err(format!(
             "destination path {} is a directory, cannot overwrite with file",
@@ -1119,14 +1345,20 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         ));
     }
 
-    let tmp_path = sibling_with_suffix(target, ".tmp");
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.tmp"));
     {
-        let mut file = fs::File::create(&tmp_path).map_err(|err| {
-            format!(
-                "failed to create temporary file {}: {err}",
-                tmp_path.display()
-            )
-        })?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|err| {
+                format!(
+                    "failed to create temporary file {}: {err}",
+                    tmp_path.display()
+                )
+            })?;
         if let Err(err) = file
             .write_all(bytes)
             .and_then(|()| file.flush())
@@ -1141,10 +1373,10 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
 
-    match fs::rename(&tmp_path, target) {
+    let rename_res = match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
-        Err(_) if target.is_file() => {
-            let swap_path = sibling_with_suffix(target, ".swap.tmp");
+        Err(_) if !is_symlink_path(target) && target.is_file() => {
+            let swap_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
                 let _ = fs::remove_file(&tmp_path);
@@ -1176,7 +1408,11 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
                 target.display()
             ))
         }
+    };
+    if rename_res.is_ok() {
+        sync_parent_dir_best_effort(target);
     }
+    rename_res
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1509,7 +1745,11 @@ mod tests {
             bomb_crc,
         );
         let err2 = read_zip_entries(&forged_bomb).expect_err("forged zip bomb must fail");
-        assert!(err2.contains("exceeded maximum allowed uncompressed size"));
+        assert!(
+            err2.contains("compression ratio")
+                || err2.contains("exceeded maximum allowed uncompressed size"),
+            "unexpected forged bomb error: {err2}"
+        );
     }
 
     #[test]
@@ -1935,6 +2175,98 @@ mod tests {
         assert!(inspect_single_sav(&good_path).is_ok());
         assert!(inspect_single_sav(&bad_path).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_rejects_overlapping_ranges_symlinks_ratio_bombs_and_duplicates() {
+        // 1. Overlapping `[local_offset, data_end)` ranges (matching names so overlap check runs).
+        let payload = b"abcdef".to_vec();
+        let mut overlap = write_zip_entries(&[
+            ("SaveData01.sav".to_owned(), payload.clone()),
+            ("SaveData01.sav".to_owned(), payload),
+        ])
+        .unwrap();
+        let eocd_pos = find_eocd(&overlap).unwrap();
+        let cd_offset = read_u32_le(&overlap, eocd_pos + 16).unwrap() as usize;
+        let first_entry_len = ZIP_CDH_FIXED_LEN + "SaveData01.sav".len();
+        let second_local_off_pos = cd_offset + first_entry_len + 42;
+        overlap[second_local_off_pos..second_local_off_pos + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        let err_overlap = read_zip_entries(&overlap).expect_err("overlapping entries must fail");
+        assert!(
+            err_overlap.contains("overlapping"),
+            "unexpected overlap error: {err_overlap}"
+        );
+
+        // 2. Unix S_IFLNK symlink entry.
+        let mut sym =
+            write_zip_entries(&[("SaveData01.sav".to_owned(), b"target".to_vec())]).unwrap();
+        let sym_eocd = find_eocd(&sym).unwrap();
+        let sym_cd = read_u32_le(&sym, sym_eocd + 16).unwrap() as usize;
+        // version_made_by upper byte = 3 (Unix)
+        sym[sym_cd + 4..sym_cd + 6]
+            .copy_from_slice(&((u16::from(ZIP_MADE_BY_UNIX) << 8) | 20).to_le_bytes());
+        // external_file_attributes upper 16 bits = S_IFLNK | 0o777
+        let symlink_attrs: u32 = (UNIX_S_IFLNK | 0o777) << 16;
+        sym[sym_cd + 38..sym_cd + 42].copy_from_slice(&symlink_attrs.to_le_bytes());
+        let err_sym = read_zip_entries(&sym).expect_err("Unix symlink entry must fail");
+        assert!(
+            err_sym.contains("symlink"),
+            "unexpected symlink error: {err_sym}"
+        );
+
+        // 3. High compression ratio bomb under MAX_SAV_BYTES (256 KiB of zeroes -> ~300 bytes).
+        let ratio_raw = vec![0u8; 256 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&ratio_raw).unwrap();
+        let ratio_deflated = enc.finish().unwrap();
+        let ratio_crc = crc32fast::hash(&ratio_raw);
+        let ratio_zip = craft_raw_single_entry_zip(
+            "SaveData01.sav",
+            ZIP_METHOD_DEFLATE,
+            &ratio_deflated,
+            ratio_raw.len() as u32,
+            ratio_crc,
+        );
+        let err_ratio = read_zip_entries(&ratio_zip).expect_err("high-ratio zip must fail");
+        assert!(
+            err_ratio.contains("ratio"),
+            "unexpected ratio error: {err_ratio}"
+        );
+
+        // 4. Duplicate normalized filenames rejected before extraction.
+        let root = unique_temp_dir("dup_zip");
+        let dup_zip_path = root.join("dup.zip");
+        let valid = synthetic_valid_save("dup");
+        let dup_zip = write_zip_entries(&[
+            ("SaveData01.sav".to_owned(), valid.clone()),
+            ("Save/savedata01.sav".to_owned(), valid),
+        ])
+        .unwrap();
+        fs::write(&dup_zip_path, dup_zip).unwrap();
+        let err_dup = inspect_save_zip(&dup_zip_path).expect_err("duplicate entries must fail");
+        assert!(
+            err_dup.contains("duplicate"),
+            "unexpected duplicate error: {err_dup}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_bytes_atomic_creates_unique_temp_and_cleans_up() {
+        let root = unique_temp_dir("atomic_bytes");
+        let target = root.join("Save").join("System.sav");
+        write_bytes_atomic(&target, b"first").expect("write first");
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_bytes_atomic(&target, b"second").expect("overwrite second");
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let leftovers: Vec<_> = fs::read_dir(root.join("Save"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }

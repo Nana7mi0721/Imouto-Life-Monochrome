@@ -7,6 +7,8 @@
 //! * [`engine`] — output engine backed by cpal with null fallback, byte-source loader, SE LRU cache,
 //!   pause/resume, and stream recovery.
 
+#![forbid(unsafe_code)]
+
 pub mod decode;
 pub mod engine;
 pub mod mixer;

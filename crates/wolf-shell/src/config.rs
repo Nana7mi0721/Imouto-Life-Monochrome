@@ -503,9 +503,13 @@ pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> 
     let tmp_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.tmp"));
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.flush()?;
+        file.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -513,7 +517,7 @@ pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> 
         return Err(err);
     }
 
-    match fs::rename(&tmp_path, target) {
+    let rename_res = match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
         Err(_) if target.exists() => {
             // Fallback swap when the target cannot be overwritten directly by rename.
@@ -539,6 +543,23 @@ pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> 
             let _ = fs::remove_file(&tmp_path);
             Err(err)
         }
+    };
+    if rename_res.is_ok() {
+        sync_parent_dir_best_effort(target);
+    }
+    rename_res
+}
+
+/// Best-effort parent directory fsync after an atomic rename so directory entries
+/// survive power loss on POSIX filesystems. Ignored where directory handles cannot
+/// be opened or synced (e.g. Windows).
+pub(crate) fn sync_parent_dir_best_effort(target: &Path) {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
 }
 

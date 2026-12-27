@@ -2846,11 +2846,10 @@ impl Game {
     #[must_use]
     pub fn blocking_system_menu_active(&self) -> bool {
         self.save_grid_active()
-            || self
-                .vm
-                .instances()
-                .iter()
-                .any(|instance| matches!(instance.event, 14 | 95 | 132 | 301 | 303))
+            || self.vm.instances().iter().any(|instance| {
+                instance.program.self_base == wolf_vm::program::COMMON_SELF_BASE
+                    && matches!(instance.event, 14 | 95 | 132 | 301 | 303)
+            })
     }
 
     /// True while a dialog, menu or other secondary screen owns the input.
@@ -5481,10 +5480,10 @@ impl Game {
 
     /// True while the save/load grid (CE131) owns the screen.
     fn save_grid_active(&self) -> bool {
-        self.vm
-            .instances()
-            .iter()
-            .any(|instance| instance.event == 131)
+        self.vm.instances().iter().any(|instance| {
+            instance.program.self_base == wolf_vm::program::COMMON_SELF_BASE
+                && instance.event == 131
+        })
     }
 
     /// True while CE303's album grid is the visible, browsing surface.
@@ -12531,6 +12530,26 @@ mod tests {
             assert!(game.in_submenu(), "CE{ce_id} must remain in_submenu");
             game.vm.stop_instance(inst);
             assert!(!game.blocking_system_menu_active());
+        }
+
+        // Map events sharing those numeric IDs (MAP_SELF_BASE) must NOT trip the
+        // common-event save-grid or blocking system-menu guards.
+        for map_ev_id in [14u32, 95, 131, 132, 301, 303] {
+            let program = std::sync::Arc::new(wolf_vm::program::Program::from_slots(
+                map_ev_id,
+                &format!("map_{map_ev_id}"),
+                vec![cmd(180, &[1000], &[])],
+            ));
+            let inst = game.vm.start_program(program).expect("start map event");
+            assert!(
+                !game.save_grid_active(),
+                "map event {map_ev_id} must not activate save_grid_active"
+            );
+            assert!(
+                !game.blocking_system_menu_active(),
+                "map event {map_ev_id} must not activate blocking_system_menu_active"
+            );
+            game.vm.stop_instance(inst);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
