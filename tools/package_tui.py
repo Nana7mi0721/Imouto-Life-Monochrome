@@ -1052,7 +1052,8 @@ def write_ios_checksums(output: Path) -> Path:
     temp = sums.with_name(f".{sums.name}.tmp-{os.getpid()}-{time.time_ns()}")
     sums.parent.mkdir(parents=True, exist_ok=True)
     try:
-        temp.write_text(f"{hash_file(output)}  {output.name}\n", encoding="utf-8")
+        with temp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"{hash_file(output)}  {output.name}\n")
         os.replace(temp, sums)
     finally:
         if temp.exists():

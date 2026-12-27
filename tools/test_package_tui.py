@@ -1286,6 +1286,9 @@ class PackageTuiTests(unittest.TestCase):
             version="0.1.4", ios_out=str(full_ipa), verify=True
         )
         package_tui.write_ios_checksums(full_ipa)
+        self.assertNotIn(
+            b"\r", (full_ipa.parent / "SHA256SUMS.txt").read_bytes()
+        )
 
         specs = package_tui.specs_for_profiles(["ios-shell"], opts)
         kinds = {spec.kind for spec in specs}
