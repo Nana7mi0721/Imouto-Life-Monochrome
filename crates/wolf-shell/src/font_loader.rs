@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped font loading and desktop CJK font discovery.
+//! Zero-copy memory-mapped font loading and desktop / mobile (Android, iOS) CJK font discovery.
 //!
 //! Large system font collections (such as Windows `msyhbd.ttc` at ~17 MB or Android
 //! `NotoSansCJK*.ttc` at 18–35 MB) are mapped read-only via `memmap2` and exposed as
@@ -74,6 +74,7 @@ const CJK_FALLBACK_NAME_HINTS: &[&str] = &[
 /// Known bundled font filenames checked under `data_root` and `data_root/Font(s)`.
 pub const BUNDLED_FONT_CANDIDATES: &[&str] = &[
     "Lolita.ttf",
+    "NotoSansCJKsc-Bold.otf",
     "07やさしさゴシックボールド.ttf",
     "07yasashi.ttf",
     "◆GenJyuuGothicX-P-Bold.ttf",
@@ -86,6 +87,13 @@ const MACOS_CJK_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/STHeiti Medium.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/Library/Fonts/Arial Unicode.ttf",
+];
+
+/// Fixed iOS system PingFang font paths in descending priority (iOS keeps PingFang
+/// under `LanguageSupport` or `Core`, not directly in `/System/Library/Fonts/`).
+pub const IOS_CJK_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+    "/System/Library/Fonts/Core/PingFang.ttc",
 ];
 
 const LINUX_CJK_CANDIDATES: &[&str] = &[
@@ -288,8 +296,8 @@ pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
 /// `data_root`, `data_root/Font`, and `data_root/Fonts` (`Lolita.ttf`, etc.) first so
 /// startup avoids eagerly parsing 18–35 MB system `.ttc` collections and typography stays
 /// unified across desktop and mobile. Only when no bundled font is present does discovery
-/// fall back to system CJK fonts (Android `/system/fonts`, Windows `%WINDIR%\Fonts`, or
-/// macOS / Linux POSIX CJK paths).
+/// fall back to system CJK fonts (Android `/system/fonts`, Windows `%WINDIR%\Fonts`,
+/// iOS PingFang fixed paths / CoreText, or macOS / Linux POSIX CJK paths).
 #[must_use]
 pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathBuf> {
     let _ = touch_mode;
@@ -298,6 +306,13 @@ pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathB
         .or_else(|| {
             if cfg!(target_os = "android") {
                 discover_android_cjk_fallback()
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if cfg!(target_os = "ios") {
+                discover_ios_cjk_fallback()
             } else {
                 None
             }
@@ -334,6 +349,34 @@ pub fn discover_android_cjk_fallback() -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = ANDROID_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
     discover_cjk_fallback_in(&candidates)
         .or_else(|| discover_cjk_fallback_in_dir(Path::new("/system/fonts")))
+}
+
+/// Deterministic iOS CJK fallback selection over explicit candidate paths: returns
+/// the first path that exists as a regular file, in slice order.
+#[must_use]
+pub fn discover_ios_cjk_fallback_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    discover_cjk_fallback_in(candidates)
+}
+
+/// Discovers the iOS system CJK fallback font (PingFang).
+///
+/// Checks [`IOS_CJK_CANDIDATES`] fixed paths first (`LanguageSupport` then `Core`),
+/// then on iOS resolves a PingFang font file URL through CoreText `CTFontCopyAttribute`
+/// (`kCTFontURLAttribute`). Compiled on all platforms; on non-iOS hosts only the fixed
+/// paths are probed (no CoreText linkage).
+#[must_use]
+pub fn discover_ios_cjk_fallback() -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = IOS_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
+    if let Some(path) = discover_ios_cjk_fallback_in(&candidates) {
+        return Some(path);
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(path) = imp::discover_pingfang_font_path() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Scans `dir` for a CJK/OEM fallback font: checks known Android/OEM filenames first,
@@ -497,9 +540,16 @@ fn discover_bundled_font(data_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Discovers the first available macOS / Linux system CJK font for lazy `mmap` fallback.
+/// Discovers the first available macOS / iOS / Linux system CJK font for lazy `mmap` fallback.
+/// On iOS, probes [`IOS_CJK_CANDIDATES`] and CoreText PingFang resolution first.
 #[must_use]
 pub fn discover_posix_cjk_font() -> Option<PathBuf> {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(path) = discover_ios_cjk_fallback() {
+            return Some(path);
+        }
+    }
     for candidate in MACOS_CJK_CANDIDATES
         .iter()
         .chain(LINUX_CJK_CANDIDATES.iter())
@@ -545,6 +595,114 @@ fn is_font_extension(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("ttc")
                 || ext.eq_ignore_ascii_case("otf")
         })
+}
+
+#[cfg(target_os = "ios")]
+mod imp {
+    #![allow(unsafe_code)]
+
+    use std::ffi::{c_char, c_void, CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_URL_POSIX_PATH_STYLE: isize = 0;
+    const FONT_PATH_BUF_BYTES: usize = 1024;
+
+    const PINGFANG_POSTSCRIPT_NAMES: [&[u8]; 2] =
+        [b"PingFangSC-Semibold\0", b"PingFangSC-Regular\0"];
+
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        static kCTFontURLAttribute: *mut c_void;
+        fn CTFontCreateWithName(name: *mut c_void, size: f64, matrix: *const c_void)
+            -> *mut c_void;
+        fn CTFontCopyAttribute(font: *mut c_void, attribute: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *mut c_void;
+        fn CFURLCopyFileSystemPath(url: *mut c_void, style: isize) -> *mut c_void;
+        fn CFStringGetCString(
+            string: *mut c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    pub(super) fn discover_pingfang_font_path() -> Option<PathBuf> {
+        for name in PINGFANG_POSTSCRIPT_NAMES {
+            if let Some(path) = font_path_for_postscript_name(name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn font_path_for_postscript_name(name: &[u8]) -> Option<PathBuf> {
+        // SAFETY: `name` is a static NUL-terminated UTF-8 C string. Every Create/Copy
+        // result below is a +1 retained CF object released via `CFRelease` exactly once
+        // before any subsequent branch/return, so no early return can leak a CF ref.
+        unsafe {
+            let cf_name = CFStringCreateWithCString(
+                ptr::null(),
+                name.as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if cf_name.is_null() {
+                return None;
+            }
+            let font = CTFontCreateWithName(cf_name, 12.0, ptr::null());
+            CFRelease(cf_name);
+            if font.is_null() {
+                return None;
+            }
+
+            let url = CTFontCopyAttribute(font, kCTFontURLAttribute);
+            CFRelease(font);
+            if url.is_null() {
+                return None;
+            }
+
+            let path_str = CFURLCopyFileSystemPath(url, K_CF_URL_POSIX_PATH_STYLE);
+            CFRelease(url);
+            if path_str.is_null() {
+                return None;
+            }
+
+            let mut buf = [0 as c_char; FONT_PATH_BUF_BYTES];
+            let ok = CFStringGetCString(
+                path_str,
+                buf.as_mut_ptr(),
+                FONT_PATH_BUF_BYTES as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            CFRelease(path_str);
+            if !ok {
+                return None;
+            }
+
+            let bytes = CStr::from_ptr(buf.as_ptr()).to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(OsStr::from_bytes(bytes));
+            let under_system_fonts = path.starts_with(Path::new("/System/Library/Fonts"));
+            if under_system_fonts && super::is_font_extension(&path) && path.is_file() {
+                Some(path)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -891,5 +1049,80 @@ mod tests {
         assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(noto_sc));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_font_candidates_prioritize_lolita_then_noto_sc() {
+        assert_eq!(BUNDLED_FONT_CANDIDATES[0], "Lolita.ttf");
+        assert_eq!(BUNDLED_FONT_CANDIDATES[1], "NotoSansCJKsc-Bold.otf");
+
+        let dir = unique_temp_dir("bundled_noto_priority");
+        let font_sub = dir.join("Font");
+        fs::create_dir_all(&font_sub).unwrap();
+
+        let jp_bundled = font_sub.join("07やさしさゴシックボールド.ttf");
+        fs::write(&jp_bundled, b"jp-bundled").unwrap();
+
+        // NotoSansCJKsc-Bold.otf injected at data_root root outranks data_root/Font/*.ttf.
+        let noto = dir.join("NotoSansCJKsc-Bold.otf");
+        fs::write(&noto, b"noto-sc").unwrap();
+        assert_eq!(discover_bundled_font(&dir), Some(noto.clone()));
+
+        // Lolita.ttf stays highest priority over NotoSansCJKsc-Bold.otf.
+        let lolita = dir.join("Lolita.ttf");
+        fs::write(&lolita, b"lolita").unwrap();
+        assert_eq!(discover_bundled_font(&dir), Some(lolita));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_cjk_fallback_in_respects_priority_and_regular_files() {
+        assert_eq!(
+            IOS_CJK_CANDIDATES,
+            &[
+                "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+                "/System/Library/Fonts/Core/PingFang.ttc",
+            ]
+        );
+
+        let dir = unique_temp_dir("ios_cjk_fallback");
+        let language_support_dir = dir.join("LanguageSupport");
+        fs::create_dir_all(&language_support_dir).unwrap();
+
+        let language_support = language_support_dir.join("PingFang.ttc");
+        let core = dir.join("Core").join("PingFang.ttc");
+        let core_parent = core.parent().unwrap();
+        fs::create_dir_all(core_parent).unwrap();
+
+        let ordered = vec![language_support.clone(), core.clone()];
+        assert_eq!(discover_ios_cjk_fallback_in(&ordered), None);
+
+        fs::write(&core, b"core-pingfang").unwrap();
+        assert_eq!(discover_ios_cjk_fallback_in(&ordered), Some(core.clone()));
+
+        // Higher-priority candidate wins once both exist; directories are skipped.
+        fs::write(&language_support, b"ls-pingfang").unwrap();
+        assert_eq!(
+            discover_ios_cjk_fallback_in(&ordered),
+            Some(language_support.clone())
+        );
+        assert_eq!(
+            discover_ios_cjk_fallback_in(&[
+                language_support_dir,
+                core.clone(),
+                language_support.clone(),
+            ]),
+            Some(core)
+        );
+        assert_eq!(discover_ios_cjk_fallback_in(&[]), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    fn discover_ios_cjk_fallback_returns_none_on_non_apple_hosts() {
+        assert_eq!(discover_ios_cjk_fallback(), None);
     }
 }

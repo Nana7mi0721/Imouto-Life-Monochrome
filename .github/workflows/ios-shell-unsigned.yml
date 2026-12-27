@@ -1,0 +1,123 @@
+name: ios-shell-unsigned
+run-name: ios-shell-unsigned ${{ inputs.request_id || github.run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (default: workspace Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+      request_id:
+        description: "Unique caller request id shown in the run title"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build unsigned Rust shell arm64 IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-ios-shell-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Read workspace version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION}"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          fi
+          test -n "$VERSION"
+          case "$VERSION" in
+            ''|*..*|*[!0-9A-Za-z._+-]*)
+              echo "error: invalid version: $VERSION" >&2
+              exit 1 ;;
+          esac
+          case "$VERSION" in
+            [0-9A-Za-z]*) ;;
+            *) echo "error: invalid version: $VERSION" >&2; exit 1 ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust iOS target and XcodeGen
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          chmod +x tools/build-shell-ios.sh tools/package-shell-ios.sh
+
+      - name: Verify Metal rendering tests
+        run: |
+          set -euo pipefail
+          WOLF_RENDER_BACKEND=metal cargo test -p wolf-render
+
+      - name: Build Rust wolf-shell iOS static library
+        run: bash tools/build-shell-ios.sh --profile release-dist
+
+      - name: Package engine-only unsigned IPA
+        run: |
+          set -euo pipefail
+          bash tools/package-shell-ios.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --out-dir "work/out/dist/shell-ios/${{ steps.version.outputs.version }}" \
+            --skip-build
+
+      - name: Audit iOS shell engine-only payload
+        run: |
+          set -euo pipefail
+          python3 tools/release_audit.py \
+            --platform ios-shell \
+            --dist "work/out/dist/shell-ios/${{ steps.version.outputs.version }}"
+
+      - name: Upload unsigned shell IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned
+          path: |
+            work/out/dist/shell-ios/${{ steps.version.outputs.version }}/ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned.ipa
+            work/out/dist/shell-ios/${{ steps.version.outputs.version }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

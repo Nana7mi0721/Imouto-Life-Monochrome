@@ -9,8 +9,10 @@ the text files users can open. It never extracts an archive or starts a game.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -137,6 +139,13 @@ ANDROID_SHELL_EXCLUDED_FONTS = frozenset(
     )
 )
 FORBIDDEN_SAVE_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+IOS_SHELL_IPA_GLOB = "ImoutoLife-*-shell-ios-arm64-unsigned*.ipa"
+IOS_SHELL_LANDSCAPE_ORIENTATIONS = frozenset(
+    {
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight",
+    }
+)
 
 
 def _posix(path: Path, root: Path) -> str:
@@ -648,6 +657,131 @@ def _verify_android_shell_apk(
                         )
 
 
+def _verify_ios_shell_ipa(
+    archive: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    relative: str,
+    errors: list[str],
+) -> None:
+    app_names: set[str] = set()
+    file_infos: dict[str, zipfile.ZipInfo] = {}
+    flagged_data: set[str] = set()
+
+    for info in infos:
+        raw = getattr(info, "orig_filename", info.filename)
+        normalized = info.filename
+        pure = PurePosixPath(normalized.rstrip("/")) if normalized else PurePosixPath("")
+        raw_segments = PurePosixPath(str(raw).replace("\\", "/")).parts
+        if (
+            not raw
+            or not normalized
+            or "\x00" in str(raw)
+            or "\\" in str(raw)
+            or str(raw).startswith("/")
+            or re.match(r"^[A-Za-z]:", str(raw))
+            or ".." in raw_segments
+        ):
+            errors.append(f"{relative}: unsafe IPA member path: {raw!r}")
+            continue
+        parts = pure.parts
+        if info.is_dir() or normalized.endswith("/"):
+            if parts and parts[0] != "Payload":
+                errors.append(f"{relative}: IPA entry outside Payload/: {normalized}")
+            elif len(parts) >= 2 and parts[1].endswith(".app"):
+                app_names.add(parts[1])
+            continue
+
+        if normalized in file_infos:
+            errors.append(f"{relative}: duplicate IPA member: {normalized}")
+        file_infos[normalized] = info
+
+        if len(parts) < 3 or parts[0] != "Payload" or not parts[1].endswith(".app"):
+            errors.append(f"{relative}: IPA file member outside Payload/*.app/: {normalized}")
+        else:
+            app_names.add(parts[1])
+            if parts[2] == "Data" and normalized not in flagged_data:
+                flagged_data.add(normalized)
+                errors.append(
+                    f"{relative}: engine-only IPA must not contain Data/ payload: {normalized}"
+                )
+        if "BasicData" in parts or parts[-1].lower() == "media.pak":
+            if normalized not in flagged_data:
+                flagged_data.add(normalized)
+                errors.append(
+                    f"{relative}: engine-only IPA contains game data asset (media.pak/BasicData): {normalized}"
+                )
+        if parts[-1].lower().endswith(".sav") and not _is_forbidden_save_name(normalized):
+            errors.append(f"{relative}: engine-only IPA contains .sav file: {normalized}")
+
+    if len(app_names) != 1:
+        errors.append(
+            f"{relative}: iOS shell IPA must contain exactly one Payload/*.app bundle "
+            f"(found {len(app_names)})"
+        )
+        return
+
+    app_name = next(iter(app_names))
+    prefix = f"Payload/{app_name}"
+    plist_info = file_infos.get(f"{prefix}/Info.plist")
+    if plist_info is None or plist_info.file_size <= 0:
+        errors.append(f"{relative}: iOS shell IPA missing non-empty {prefix}/Info.plist")
+        return
+
+    try:
+        plist = plistlib.loads(archive.read(plist_info))
+    except Exception as error:
+        errors.append(f"{relative}: invalid Info.plist in IPA: {error}")
+        return
+    if not isinstance(plist, dict):
+        errors.append(f"{relative}: Info.plist root is not a dictionary")
+        return
+
+    for key in (
+        "UISupportedInterfaceOrientations",
+        "UISupportedInterfaceOrientations~ipad",
+    ):
+        value = plist.get(key)
+        if (
+            not isinstance(value, list)
+            or not value
+            or not all(isinstance(item, str) for item in value)
+            or not set(value).issubset(IOS_SHELL_LANDSCAPE_ORIENTATIONS)
+        ):
+            errors.append(
+                f"{relative}: Info.plist {key} must be non-empty and contain only "
+                f"landscape orientations (got {value!r})"
+            )
+
+    if plist.get("CADisableMinimumFrameDurationOnPhone") is not True:
+        errors.append(
+            f"{relative}: Info.plist CADisableMinimumFrameDurationOnPhone must be true"
+        )
+    for sharing_key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"):
+        if plist.get(sharing_key) is not True:
+            errors.append(f"{relative}: Info.plist {sharing_key} must be true")
+
+    exec_name = plist.get("CFBundleExecutable")
+    if (
+        not isinstance(exec_name, str)
+        or not exec_name
+        or "/" in exec_name
+        or "\\" in exec_name
+        or exec_name in (".", "..")
+    ):
+        errors.append(f"{relative}: Info.plist CFBundleExecutable invalid: {exec_name!r}")
+        return
+    bin_info = file_infos.get(f"{prefix}/{exec_name}")
+    if bin_info is None or bin_info.file_size <= 0:
+        errors.append(
+            f"{relative}: iOS shell IPA missing non-empty executable {prefix}/{exec_name}"
+        )
+        return
+    if ((bin_info.external_attr >> 16) & 0o111) == 0:
+        errors.append(
+            f"{relative}: executable {prefix}/{exec_name} lacks Unix executable mode in IPA"
+        )
+
+
 def _audit_archive(
     path: Path,
     relative: str,
@@ -666,6 +800,8 @@ def _audit_archive(
                 _verify_ios_ipa_has_data(
                     [info.filename for info in infos], relative, errors
                 )
+            elif platform == "ios-shell" and path.suffix.lower() == ".ipa":
+                _verify_ios_shell_ipa(archive, infos, relative, errors)
             elif platform == "android-shell" and path.suffix.lower() == ".apk":
                 _verify_android_shell_apk(archive, infos, relative, errors)
             for info in infos:
@@ -741,6 +877,18 @@ def _audit_path(
             _scan_text_file(path, relative, errors, repo=False)
             if path.name in ("checksums.txt", "SHA256SUMS.txt"):
                 _verify_checksums(path, errors, stats)
+        if platform == "ios-shell" and suffix == ".ipa":
+            if not fnmatch.fnmatchcase(path.name, IOS_SHELL_IPA_GLOB):
+                errors.append(f"iOS shell IPA has unexpected filename: {path.name}")
+            manifest = path.parent / "SHA256SUMS.txt"
+            if not manifest.is_file():
+                errors.append("iOS shell release missing: SHA256SUMS.txt")
+            else:
+                if path.name not in _checksum_listed_relpaths(manifest):
+                    errors.append(
+                        f"SHA256SUMS.txt does not cover iOS shell IPA: {path.name}"
+                    )
+                _verify_checksums(manifest, errors, stats)
         return
     if not path.is_dir():
         errors.append(f"payload path missing: {path}")
@@ -773,6 +921,26 @@ def _audit_path(
             errors.append("iOS release has no unsigned IPA")
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("iOS release missing: SHA256SUMS.txt")
+    elif platform == "ios-shell":
+        ipas = sorted(
+            item
+            for item in path.glob(IOS_SHELL_IPA_GLOB)
+            if item.is_file()
+        )
+        if not ipas:
+            errors.append(
+                f"iOS shell release has no matching IPA ({IOS_SHELL_IPA_GLOB})"
+            )
+        manifest = path / "SHA256SUMS.txt"
+        if not manifest.is_file():
+            errors.append("iOS shell release missing: SHA256SUMS.txt")
+        else:
+            listed = _checksum_listed_relpaths(manifest)
+            for ipa in ipas:
+                if ipa.name not in listed:
+                    errors.append(
+                        f"SHA256SUMS.txt does not cover iOS shell IPA: {ipa.name}"
+                    )
     elif platform == "windows-archive":
         _verify_windows_archive_directory(path, errors)
 
@@ -858,7 +1026,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--platform",
-        choices=("windows", "windows-archive", "android", "android-shell", "ios", "generic"),
+        choices=(
+            "windows",
+            "windows-archive",
+            "android",
+            "android-shell",
+            "ios",
+            "ios-shell",
+            "generic",
+        ),
         default="generic",
     )
     parser.add_argument("--repo-scan", action="store_true")

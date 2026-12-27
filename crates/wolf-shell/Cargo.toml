@@ -9,7 +9,7 @@ description = "Standalone Rust host shell for Imouto Life Monochrome"
 [lib]
 name = "wolf_shell"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [[bin]]
 name = "wolf-shell"

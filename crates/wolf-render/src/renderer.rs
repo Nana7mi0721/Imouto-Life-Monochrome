@@ -1591,6 +1591,61 @@ impl Renderer {
         }
     }
 
+    /// Drain in-flight Metal command buffers before iOS background suspension;
+    /// never render while backgrounded. Safe to call repeatedly when idle, offscreen,
+    /// or suspended (waits up to 2 s and ignores poll errors).
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(2)),
+        });
+    }
+
+    /// Re-query surface capabilities and reconfigure the swapchain on foreground
+    /// return after `Resumed` (or to recover `Lost`/`Outdated`).
+    ///
+    /// Reconciles format, alpha mode, present mode, and clamped size against fresh
+    /// `surface.get_capabilities` before calling `surface.configure`, updates
+    /// `ui_text` screen size, and rebuilds swapchain-dependent pipelines if the
+    /// surface format changed. No-op when device is lost, size is zero, or no
+    /// surface is attached (e.g. headless offscreen).
+    pub fn reconfigure_surface(&mut self) {
+        if self.is_device_lost() || self.size.width == 0 || self.size.height == 0 {
+            return;
+        }
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let caps = surface.get_capabilities(&self.adapter);
+        let config = match self.config.take() {
+            Some(mut config) => {
+                if reconcile_surface_config(&mut config, &caps, self.size, max_dim) {
+                    config
+                } else if let Ok(fresh) = build_surface_configuration(&caps, self.size, max_dim) {
+                    fresh
+                } else {
+                    self.config = Some(config);
+                    return;
+                }
+            }
+            None => match build_surface_configuration(&caps, self.size, max_dim) {
+                Ok(fresh) => fresh,
+                Err(_) => return,
+            },
+        };
+        surface.configure(&self.device, &config);
+        let format = config.format;
+        let clamped_target = [config.width, config.height];
+        self.config = Some(config);
+
+        if format != self.swapchain_format {
+            self.sync_swapchain_format(format);
+        } else if let Some(ui_text) = self.ui_text.as_mut() {
+            ui_text.set_screen_size(&self.queue, clamped_target);
+        }
+    }
+
     /// Upload atlas page 0 (backwards-compatible single-atlas entry point).
     ///
     /// `rgba` must be `width * height * 4` bytes of straight-alpha RGBA8. Reuses
@@ -4860,7 +4915,7 @@ mod tests {
             candidate_backends_from(None),
             default_backend_order().to_vec()
         );
-        for raw in ["all", "vulkan", "dx12", "gl", "vulkan+dx12"] {
+        for raw in ["all", "vulkan", "dx12", "gl", "metal", "vulkan+dx12"] {
             let parsed = parse_backends(raw).expect("valid override");
             let candidates = candidate_backends_from(Some(parsed));
             assert_eq!(candidates, vec![parsed]);
@@ -4868,6 +4923,72 @@ mod tests {
                 assert!(candidates[0] != wgpu::Backends::all());
             }
         }
+    }
+
+    #[test]
+    fn metal_backend_and_surface_format_pure_contracts() {
+        assert_eq!(parse_backends("metal"), Some(wgpu::Backends::METAL));
+        assert_eq!(parse_backends("METAL"), Some(wgpu::Backends::METAL));
+        assert_eq!(
+            candidate_backends_from(Some(wgpu::Backends::METAL)),
+            vec![wgpu::Backends::METAL]
+        );
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert_eq!(default_backend_order(), &[wgpu::Backends::METAL]);
+
+        assert_eq!(
+            select_surface_format(&[
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ]),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            select_surface_format(&[
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ]),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+
+        assert_eq!(resolve_frame_latency(None), 2);
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        };
+        let mut cfg = build_surface_configuration(&caps, PhysicalSize::new(1170, 2532), 4096)
+            .expect("non-empty Metal formats build a config");
+        assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(cfg.present_mode, wgpu::PresentMode::AutoVsync);
+        assert_eq!((cfg.width, cfg.height), (1170, 2532));
+        let latency_env = std::env::var("WOLF_FRAME_LATENCY").ok();
+        assert_eq!(
+            cfg.desired_maximum_frame_latency,
+            resolve_frame_latency(latency_env.as_deref())
+        );
+        if latency_env.is_none() {
+            assert_eq!(cfg.desired_maximum_frame_latency, 2);
+        }
+
+        cfg.format = wgpu::TextureFormat::Rgba16Float;
+        cfg.present_mode = wgpu::PresentMode::Immediate;
+        cfg.alpha_mode = wgpu::CompositeAlphaMode::PostMultiplied;
+        assert!(reconcile_surface_config(
+            &mut cfg,
+            &caps,
+            PhysicalSize::new(1170, 2532),
+            4096
+        ));
+        assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(cfg.present_mode, wgpu::PresentMode::AutoVsync);
+        assert_eq!(cfg.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!((cfg.width, cfg.height), (1170, 2532));
     }
 
     #[test]

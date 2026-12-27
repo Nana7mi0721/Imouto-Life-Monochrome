@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Offline unit and synthetic E2E tests for iOS shell build/package scripts."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PACKAGE_DIR.parents[1]
+TOOLS_DIR = REPO_ROOT / "tools"
+BUILD_SCRIPT = TOOLS_DIR / "build-shell-ios.sh"
+PACKAGE_SCRIPT = TOOLS_DIR / "package-shell-ios.sh"
+AUDIT_SCRIPT = TOOLS_DIR / "release_audit.py"
+INJECT_SCRIPT = PACKAGE_DIR / "ios_inject_data.py"
+INFO_PLIST_SRC = REPO_ROOT / "ios-shell" / "Info.plist"
+
+for entry in (str(TOOLS_DIR), str(PACKAGE_DIR)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import ios_actions  # noqa: E402
+import package_tui  # noqa: E402
+
+
+def find_git_bash() -> str:
+    found = package_tui.find_bash()
+    if not found:
+        raise unittest.SkipTest("Git Bash is required for shell script tests")
+    return found
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class PackageShellIosTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch_root = REPO_ROOT / "work" / "out"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        self._temporary = tempfile.TemporaryDirectory(
+            prefix="pkg-shell-ios-", dir=scratch_root
+        )
+        self.root = Path(self._temporary.name).resolve()
+        self.bash = find_git_bash()
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
+    def _env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHON_BIN"] = sys.executable
+        env.pop("WOLF_LIB_DIR", None)
+        return env
+
+    def _run_bash(
+        self, script: Path, args: list[str], *, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [self.bash, str(script), *args],
+            cwd=REPO_ROOT,
+            env=env or self._env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def _make_synthetic_app(
+        self, name: str = "Synthetic.app", version: str = "0.1.5"
+    ) -> Path:
+        app = self.root / f"{name}-{len(list(self.root.iterdir()))}" / "ImoutoLife.app"
+        app.mkdir(parents=True)
+        with INFO_PLIST_SRC.open("rb") as handle:
+            plist = plistlib.load(handle)
+
+        replacements = {
+            "$(EXECUTABLE_NAME)": "ImoutoLife",
+            "$(PRODUCT_BUNDLE_IDENTIFIER)": "com.inusuku.imoutolife",
+            "$(PRODUCT_NAME)": "ImoutoLife",
+            "$(MARKETING_VERSION)": version,
+            "$(CURRENT_PROJECT_VERSION)": "105",
+        }
+
+        def render(value: object) -> object:
+            if isinstance(value, str):
+                for key, replacement in replacements.items():
+                    value = value.replace(key, replacement)
+                return value
+            if isinstance(value, list):
+                return [render(item) for item in value]
+            if isinstance(value, dict):
+                return {k: render(v) for k, v in value.items()}
+            return value
+
+        with (app / "Info.plist").open("wb") as handle:
+            plistlib.dump(render(plist), handle)
+        (app / "ImoutoLife").write_bytes(b"#!/bin/sh\necho synthetic-wolf-shell\n")
+        os.chmod(app / "ImoutoLife", 0o755)
+        (app / "Assets.car").write_bytes(b"SYNTHETIC-ASSET-CATALOG")
+        (app / ".DS_Store").write_bytes(b"SHOULD-BE-EXCLUDED")
+        (app / "._Info.plist").write_bytes(b"APPLEDOUBLE-SHOULD-BE-EXCLUDED")
+        return app
+
+    def test_build_script_help_dry_run_and_argument_validation(self) -> None:
+        for flag in ("--help", "-h"):
+            res = self._run_bash(BUILD_SCRIPT, [flag])
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            for opt in ("--profile", "--out-dir", "--check-only", "--dry-run", "--help"):
+                self.assertIn(opt, res.stdout)
+
+        dry = self._run_bash(BUILD_SCRIPT, ["--dry-run"])
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn("cargo build --profile release-dist --target aarch64-apple-ios -p wolf-shell --lib", dry.stdout)
+        self.assertIn("libwolf_shell.a", dry.stdout)
+
+        rel = self._run_bash(BUILD_SCRIPT, ["--profile", "release", "--dry-run"])
+        self.assertEqual(rel.returncode, 0, msg=rel.stderr)
+        self.assertIn("--profile release", rel.stdout)
+        self.assertIn("/release/libwolf_shell.a", rel.stdout.replace("\\", "/"))
+
+        dev_clippy = self._run_bash(
+            BUILD_SCRIPT, ["--profile", "dev", "--check-only", "--dry-run"]
+        )
+        self.assertEqual(dev_clippy.returncode, 0, msg=dev_clippy.stderr)
+        self.assertIn("cargo clippy -p wolf-shell --lib --target aarch64-apple-ios", dev_clippy.stdout)
+        self.assertIn("-D warnings", dev_clippy.stdout)
+
+        for bad_args in (
+            ["--profile", "bogus"],
+            ["--profile"],
+            ["--profile="],
+            ["--unknown-option"],
+        ):
+            bad = self._run_bash(BUILD_SCRIPT, bad_args)
+            self.assertNotEqual(bad.returncode, 0, msg=f"{bad_args} unexpectedly succeeded")
+
+    def test_package_script_help_dry_run_and_version_validation(self) -> None:
+        for flag in ("--help", "-h"):
+            res = self._run_bash(PACKAGE_SCRIPT, [flag])
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            for opt in (
+                "--version",
+                "--out-dir",
+                "--lib",
+                "--app-dir",
+                "--from-app",
+                "--derived-data",
+                "--project",
+                "--skip-build",
+                "--skip-xcodegen",
+                "--skip-xcodebuild",
+                "--dry-run",
+                "--help",
+            ):
+                self.assertIn(opt, res.stdout)
+
+        dry_out = self.root / "dry-run-dist"
+        dry = self._run_bash(
+            PACKAGE_SCRIPT, ["--version", "0.1.5", "--out-dir", str(dry_out), "--dry-run"]
+        )
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn("xcodegen generate", dry.stdout)
+        self.assertIn("xcodebuild", dry.stdout)
+        self.assertIn("ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa", dry.stdout)
+        self.assertFalse(dry_out.exists(), "dry-run must not create output directory")
+
+        for bad_version in ("../0.1.5", "0.1..5", "-1.0", "1.0/2", "1 2"):
+            bad = self._run_bash(
+                PACKAGE_SCRIPT,
+                ["--version", bad_version, "--out-dir", str(self.root / "v"), "--dry-run"],
+            )
+            self.assertNotEqual(bad.returncode, 0, msg=f"accepted bad version {bad_version!r}")
+        for bad_args in (["--version="], ["--version"], ["--bogus"]):
+            bad = self._run_bash(PACKAGE_SCRIPT, bad_args)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_synthetic_app_e2e_packaging_audit_and_real_injection(self) -> None:
+        app = self._make_synthetic_app(version="0.1.5")
+        out_dir = self.root / "dist-out"
+
+        res = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--app-dir",
+                str(app),
+                "--skip-build",
+                "--skip-xcodegen",
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(out_dir),
+            ],
+        )
+        self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
+        self.assertIn("RELEASE_AUDIT_OK", res.stdout)
+
+        ipa = out_dir / "ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa"
+        sums = out_dir / "SHA256SUMS.txt"
+        self.assertTrue(ipa.is_file())
+        self.assertTrue(sums.is_file())
+        raw_sums = sums.read_bytes()
+        self.assertNotIn(b"\r", raw_sums)
+        expected_line = f"{sha256_file(ipa)}  {ipa.name}\n".encode("utf-8")
+        self.assertEqual(raw_sums, expected_line)
+
+        with zipfile.ZipFile(ipa) as archive:
+            self.assertIsNone(archive.testzip())
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            self.assertIn("Payload/", names)
+            self.assertIn("Payload/ImoutoLife.app/", names)
+            self.assertIn("Payload/ImoutoLife.app/ImoutoLife", names)
+            self.assertIn("Payload/ImoutoLife.app/Info.plist", names)
+            self.assertFalse(any("Data/" in n or n.endswith("/Data") for n in names))
+            self.assertFalse(any("__MACOSX" in n or ".DS_Store" in n or "._" in n for n in names))
+            for info in infos:
+                self.assertEqual(info.create_system, 3)
+                self.assertFalse(info.filename.startswith("/"))
+                self.assertNotIn("\\", info.filename)
+                self.assertNotIn("..", info.filename.split("/"))
+            exe_info = archive.getinfo("Payload/ImoutoLife.app/ImoutoLife")
+            self.assertEqual((exe_info.external_attr >> 16) & 0o777, 0o755)
+            self.assertNotEqual((exe_info.external_attr >> 16) & 0o111, 0)
+            plist_info = archive.getinfo("Payload/ImoutoLife.app/Info.plist")
+            self.assertEqual((plist_info.external_attr >> 16) & 0o777, 0o644)
+            packaged_plist = plistlib.loads(archive.read(plist_info))
+            self.assertEqual(packaged_plist["CFBundleExecutable"], "ImoutoLife")
+            self.assertEqual(packaged_plist["CFBundleIdentifier"], "com.inusuku.imoutolife")
+
+        audit = subprocess.run(
+            [sys.executable, str(AUDIT_SCRIPT), "--platform", "ios-shell", "--dist", str(out_dir)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(audit.returncode, 0, msg=audit.stdout + audit.stderr)
+        self.assertIn("RELEASE_AUDIT_OK", audit.stdout)
+
+        data_dir = self.root / "clean-data"
+        (data_dir / "BasicData").mkdir(parents=True)
+        (data_dir / "Save").mkdir()
+        (data_dir / "BasicData" / "Game.dat").write_bytes(b"SYNTHETIC-GAME-DAT")
+        (data_dir / "Save" / "System.sav").write_bytes(b"CLEAN-SYSTEM-SAV")
+        (data_dir / "Lolita.ttf").write_bytes(b"SYNTHETIC-FONT")
+        (data_dir / "media.pak").write_bytes(b"SYNTHETIC-MEDIA-PAK")
+
+        full_ipa = self.root / "injected" / "ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
+        inject = subprocess.run(
+            [
+                sys.executable,
+                str(INJECT_SCRIPT),
+                str(ipa),
+                str(data_dir),
+                "--out",
+                str(full_ipa),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(inject.returncode, 0, msg=inject.stdout + inject.stderr)
+        self.assertIn("RELEASE_AUDIT_OK", inject.stdout)
+
+        with zipfile.ZipFile(full_ipa) as archive:
+            names = archive.namelist()
+            self.assertIn("Payload/ImoutoLife.app/Data/media.pak", names)
+            self.assertIn("Payload/ImoutoLife.app/Data/BasicData/Game.dat", names)
+            self.assertIn("Payload/ImoutoLife.app/Data/Save/System.sav", names)
+            self.assertFalse(any(re.search(r"savedata.*\.sav", n, re.I) for n in names))
+            exe_info = archive.getinfo("Payload/ImoutoLife.app/ImoutoLife")
+            self.assertEqual(exe_info.create_system, 3)
+            self.assertEqual((exe_info.external_attr >> 16) & 0o777, 0o755)
+
+        # Also exercise the ios_actions Python helper delegating to ios_inject_data.py.
+        helper_out = self.root / "injected-via-helper" / "full.ipa"
+        returned = ios_actions.inject_into_ipa(
+            ipa, data_dir, helper_out, font=None, force=True
+        )
+        self.assertEqual(returned, helper_out)
+        self.assertTrue(helper_out.is_file())
+        with zipfile.ZipFile(helper_out) as archive:
+            self.assertIn("Payload/ImoutoLife.app/Data/media.pak", archive.namelist())
+            exe_info = archive.getinfo("Payload/ImoutoLife.app/ImoutoLife")
+            self.assertEqual((exe_info.external_attr >> 16) & 0o111, 0o111)
+
+    def test_packager_rejects_game_data_and_sav_files_in_app(self) -> None:
+        app_with_data = self._make_synthetic_app(name="WithData")
+        (app_with_data / "Data" / "BasicData").mkdir(parents=True)
+        (app_with_data / "Data" / "BasicData" / "Game.dat").write_bytes(b"COPYRIGHT")
+        res = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--app-dir",
+                str(app_with_data),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(self.root / "out-data"),
+            ],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Data", res.stderr)
+
+        app_with_sav = self._make_synthetic_app(name="WithSav")
+        (app_with_sav / "SaveData01.sav").write_bytes(b"LOCAL-SAVE")
+        res2 = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--app-dir",
+                str(app_with_sav),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(self.root / "out-sav"),
+            ],
+        )
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("save", res2.stderr.lower())
+
+    def test_stubbed_xcodegen_xcodebuild_and_lib_override(self) -> None:
+        template_app = self._make_synthetic_app(name="TemplateApp")
+        stub_bin = self.root / "stub-bin"
+        stub_bin.mkdir()
+        log_dir = self.root / "stub-logs"
+        log_dir.mkdir()
+
+        xcodeproj_dest = self.root / "StubBuild" / "ImoutoLife.xcodeproj"
+        xcodegen_stub = stub_bin / "xcodegen"
+        xcodegen_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf "%s\\n" "$@" > "$LOG_DIR/xcodegen.args"\n'
+            'mkdir -p "$XCODEPROJ_DEST"\n'
+            'touch "$LOG_DIR/xcodegen.ran"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        xcodebuild_stub = stub_bin / "xcodebuild"
+        xcodebuild_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf "%s\\n" "$@" > "$LOG_DIR/xcodebuild.args"\n'
+            'touch "$LOG_DIR/xcodebuild.ran"\n'
+            'derived=""\n'
+            'prev=""\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$prev" = "-derivedDataPath" ]; then derived="$arg"; fi\n'
+            '  prev="$arg"\n'
+            "done\n"
+            '[ -n "$derived" ]\n'
+            'dest="$derived/Build/Products/Release-iphoneos/ImoutoLife.app"\n'
+            'mkdir -p "$(dirname "$dest")"\n'
+            'cp -R "$SYNTHETIC_APP_SRC" "$dest"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        xcodegen_stub.chmod(0o755)
+        xcodebuild_stub.chmod(0o755)
+
+        custom_lib_dir = self.root / "custom-lib-dir"
+        custom_lib_dir.mkdir()
+        (custom_lib_dir / "libwolf_shell.a").write_bytes(b"!<arch>\nFAKE-A\n")
+
+        env = self._env()
+        env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
+        env["LOG_DIR"] = str(log_dir)
+        env["SYNTHETIC_APP_SRC"] = str(template_app)
+        env["XCODEPROJ_DEST"] = str(xcodeproj_dest)
+
+        out_dir = self.root / "stub-dist"
+        derived = self.root / "stub-derived"
+        res = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--project",
+                str(xcodeproj_dest),
+                "--lib",
+                str(custom_lib_dir),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(out_dir),
+                "--derived-data",
+                str(derived),
+                "--xcodegen",
+                str(xcodegen_stub),
+                "--xcodebuild",
+                str(xcodebuild_stub),
+            ],
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
+        self.assertTrue((log_dir / "xcodegen.ran").is_file())
+        self.assertTrue((log_dir / "xcodebuild.ran").is_file())
+        self.assertIn("RELEASE_AUDIT_OK", res.stdout)
+
+        xcode_args = (log_dir / "xcodebuild.args").read_text(encoding="utf-8").splitlines()
+        self.assertIn("-scheme", xcode_args)
+        self.assertIn("ImoutoLife", xcode_args)
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", xcode_args)
+        self.assertIn("CODE_SIGNING_REQUIRED=NO", xcode_args)
+        self.assertIn("build", xcode_args)
+        wolf_entries = [line for line in xcode_args if line.startswith("WOLF_LIB_DIR=")]
+        self.assertEqual(len(wolf_entries), 1)
+        self.assertTrue(wolf_entries[0].replace("\\", "/").endswith("/custom-lib-dir"))
+        ls_entries = [line for line in xcode_args if line.startswith("LIBRARY_SEARCH_PATHS=")]
+        self.assertEqual(len(ls_entries), 1)
+        self.assertIn("/custom-lib-dir", ls_entries[0].replace("\\", "/"))
+        self.assertIn("$(inherited)", ls_entries[0])
+
+        # DerivedData reuse path with --skip-xcodebuild and no --app-dir.
+        derived2 = self.root / "reuse-derived"
+        reuse_app = derived2 / "Build" / "Products" / "Release-iphoneos" / "ImoutoLife.app"
+        shutil.copytree(template_app, reuse_app)
+        reuse_out = self.root / "reuse-out"
+        reuse = self._run_bash(
+            PACKAGE_SCRIPT,
+            [
+                "--skip-build",
+                "--skip-xcodegen",
+                "--skip-xcodebuild",
+                "--derived-data",
+                str(derived2),
+                "--version",
+                "0.1.5",
+                "--out-dir",
+                str(reuse_out),
+            ],
+        )
+        self.assertEqual(reuse.returncode, 0, msg=reuse.stdout + reuse.stderr)
+        self.assertTrue(
+            (reuse_out / "ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa").is_file()
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

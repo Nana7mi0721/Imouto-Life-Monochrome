@@ -46,3 +46,6 @@
 ### M10：0.1.5 性能与加固线
 - [M10_PERF_0.1.5.md](M10_PERF_0.1.5.md) — 0.1.5 预发布（**未发版**）：图集分页与内存回收、静止降帧、桌面资产/音频缓存上限、图集固定纹理档与同步优化、Android 中文字体与 Lolita 子集、计分 v2 与 Batch A/B/C 加固
 - [M10_QUICKDOCK_HIDPI_HFR.md](M10_QUICKDOCK_HIDPI_HFR.md) — QuickDock 门控与安全区、Pass 2.5 游戏文本物理分辨率渲染、全平台逻辑 60 Hz 与渲染高刷解耦与发行审计加固（未发版）
+
+### M11：纯 Rust iOS Metal 启壳线
+- [M11_IOS_RUST_METAL_SHELL.md](M11_IOS_RUST_METAL_SHELL.md) — 纯 Rust `wolf-shell` staticlib + Metal 生命周期防杀 + `ios-shell/` XcodeGen 薄宿主（`.ambient` 音频、DocumentPicker、安全区/ProMotion、零解压 Data、无签名 IPA CI 与本地注入闭环，未发版）

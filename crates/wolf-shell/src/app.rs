@@ -37,12 +37,15 @@ use crate::ui_state::{
     ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
     SAVE_RETURN_RECT,
 };
-use crate::window_polish::{
-    clamp_window_rect_to_monitors, load_embedded_platform_window_icon, MonitorBounds,
-};
+use crate::window_polish::load_embedded_platform_window_icon;
+#[cfg(not(target_os = "ios"))]
+use crate::window_polish::{clamp_window_rect_to_monitors, MonitorBounds};
 
 /// Base window title matching the retail game.
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
+
+/// Whether this build targets a mobile host (`Android` or `iOS`).
+pub const IS_MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// Fixed 60 Hz logic frame period (`1 / 60 s`).
 const LOGIC_FRAME_TIME: Duration = Duration::from_micros(16_667);
@@ -152,19 +155,20 @@ fn classify_shell_hotkey(
 /// Determines whether audio playback should be paused based on platform and
 /// host lifecycle state.
 ///
-/// On Android, focus loss, surface detachment, or host audio-focus / Activity
-/// pause pauses audio immediately. On desktop, Alt+Tab focus loss keeps audio
-/// playing and only OS suspension or surface detachment pauses playback.
+/// On mobile (`IS_MOBILE`: Android and iOS), focus loss, surface detachment, or host
+/// audio-focus / interruption / Activity pause pauses audio immediately. On desktop,
+/// Alt+Tab focus loss keeps audio playing and only OS suspension or surface
+/// detachment pauses playback.
 #[must_use]
 const fn should_pause_audio(
-    is_android: bool,
+    is_mobile: bool,
     window_focused: bool,
     surface_attached: bool,
     app_suspended: bool,
     host_pause: bool,
 ) -> bool {
-    if is_android {
-        !window_focused || !surface_attached || host_pause
+    if is_mobile {
+        !window_focused || !surface_attached || app_suspended || host_pause
     } else {
         app_suspended || !surface_attached
     }
@@ -235,6 +239,29 @@ pub fn run_windowed_detailed(opts: LaunchOptions) -> Result<(), AppExitError> {
 /// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
 pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
     run_windowed_detailed(opts).map_err(|err| err.message)
+}
+
+/// Runs the interactive `winit` event loop on iOS on the main thread.
+///
+/// `winit` owns `UIApplicationMain` inside `EventLoop::run_app`; neither
+/// `wolf_shell_ios_main` nor `main.m` may call `UIApplicationMain` beforehand.
+#[cfg(target_os = "ios")]
+pub fn run_ios(opts: LaunchOptions) -> Result<(), String> {
+    let session = ShellSession::open(&opts, false)
+        .map_err(|err| format!("cannot open iOS session: {err}"))?;
+    let event_loop =
+        EventLoop::new().map_err(|err| format!("cannot create iOS winit event loop: {err}"))?;
+    let mut app = DesktopApp::new(session);
+    if let Err(err) = event_loop.run_app(&mut app) {
+        app.session.shutdown_clean_with_reason("event_loop_error");
+        return Err(format!("iOS event loop failed: {err}"));
+    }
+    if let Some(err) = app.exit_error {
+        app.session.shutdown_clean_with_reason(err.reason.as_str());
+        return Err(err.message);
+    }
+    app.session.shutdown_clean_with_reason("clean_exit");
+    Ok(())
 }
 
 /// Runs the interactive `winit` event loop driven by Android `GameActivity`.
@@ -560,6 +587,7 @@ struct DesktopApp {
     window_focused: bool,
     surface_attached: bool,
     app_suspended: bool,
+    rendering_suspended: bool,
     modifiers: ModifiersState,
     exit_error: Option<AppExitError>,
     first_frame_recorded: bool,
@@ -604,6 +632,7 @@ impl DesktopApp {
             window_focused: false,
             surface_attached: false,
             app_suspended: false,
+            rendering_suspended: false,
             modifiers: ModifiersState::empty(),
             exit_error: None,
             first_frame_recorded: false,
@@ -685,21 +714,19 @@ impl DesktopApp {
     /// Unified audio lifecycle state machine combining window focus, surface attachment,
     /// and (on Android) Activity lifecycle, audio focus, and becoming-noisy state.
     fn sync_audio_lifecycle(&mut self) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let (host_pause, host_ducked) = {
-            let bridge = crate::android_entry::host_bridge()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bridge = crate::mobile_host::lock_host_bridge();
             (bridge.should_pause_audio(), bridge.is_audio_focus_ducked())
         };
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (host_pause, host_ducked) = (false, false);
 
         let should_pause = should_pause_audio(
-            cfg!(target_os = "android"),
+            IS_MOBILE,
             self.window_focused,
             self.surface_attached,
-            self.app_suspended,
+            self.app_suspended || self.rendering_suspended,
             host_pause,
         );
         if should_pause {
@@ -712,24 +739,185 @@ impl DesktopApp {
             .set_ducked(!should_pause && host_ducked);
     }
 
-    /// On Android, clears a becoming-noisy pause when the user taps or interacts in the
-    /// foreground, then re-evaluates unified audio lifecycle to resume if focus permits.
+    /// On mobile, clears a becoming-noisy / non-resume interruption pause when the
+    /// user taps or interacts in the foreground, then re-syncs unified audio state.
     fn maybe_resume_audio_after_noisy_input(&mut self) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            if !self.window_focused || !self.surface_attached {
+            if !self.window_focused || !self.surface_attached || self.app_suspended {
                 return;
             }
             let resumed = {
-                let mut bridge = crate::android_entry::host_bridge()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bridge.is_audio_noisy_paused() && bridge.request_resume_after_noisy()
+                let mut bridge = crate::mobile_host::lock_host_bridge();
+                let noisy_cleared =
+                    bridge.is_audio_noisy_paused() && bridge.request_resume_after_noisy();
+                let interruption_cleared = bridge.request_resume_after_interruption();
+                noisy_cleared || interruption_cleared
             };
             if resumed {
                 self.sync_audio_lifecycle();
             }
         }
+    }
+
+    /// iOS foreground resume path reusing the existing window and `CAMetalLayer`
+    /// surface: reconfigure surface, replay ProMotion target fps, restore audio.
+    #[cfg(target_os = "ios")]
+    fn resume_ios_existing_surface(&mut self, event_loop: &ActiveEventLoop) {
+        crate::mobile_host::lock_host_bridge().set_app_suspended(false);
+        self.app_suspended = false;
+        self.rendering_suspended = false;
+        self.surface_attached = true;
+        self.window_focused = true;
+        self.modifiers = ModifiersState::empty();
+
+        let now = Instant::now();
+        if let Some(window) = self.window.as_ref() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(window.inner_size());
+            }
+        }
+        let _ = self.try_recover_device_lost(event_loop, now);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reconfigure_surface();
+        }
+        self.update_ios_refresh_modes();
+        let replay_fps = crate::ios_display::last_ios_target_fps();
+        crate::ios_display::apply_ios_target_fps(replay_fps);
+        self.applied_frame_rate_generation = self.session.target_fps_generation();
+
+        if let Some(engine) = self.session.audio_bridge.engine_mut() {
+            engine.request_stream_rebuild();
+        }
+        self.session.on_focus_gained_deferred_audio();
+        self.sync_audio_lifecycle();
+        self.sync_safe_area_to_touch_controllers();
+        self.refresh_window_title();
+
+        self.next_frame = now;
+        self.next_wake = now;
+        self.next_render = now;
+        self.session
+            .flight
+            .record("ios resumed surface_reconfigured");
+        event_loop.set_control_flow(ControlFlow::WaitUntil(now + LOGIC_FRAME_TIME));
+    }
+
+    /// Enters iOS background/inactive GPU suspension: pauses audio, persists dirty
+    /// settings and `frontend.cfg`, drains Metal command buffers via `wait_idle`,
+    /// and blocks all command submission while keeping the surface attached.
+    #[cfg(target_os = "ios")]
+    fn enter_ios_rendering_suspension(&mut self) {
+        if self.rendering_suspended {
+            return;
+        }
+        self.rendering_suspended = true;
+        self.session.persist_dirty_settings();
+        self.session.audio_bridge.pause();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.wait_idle();
+        }
+        self.session
+            .flight
+            .record("ios rendering_suspended wait_idle");
+    }
+
+    /// iOS host-signal and picker queue pump. Returns `true` when suspended and the
+    /// caller must skip all rendering and logic ticks for this wake.
+    #[cfg(target_os = "ios")]
+    fn poll_ios_host_bridge(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if let Some(action) = self.session.take_pending_saf_action() {
+            let res = match &action {
+                crate::session::PendingSafAction::Import => {
+                    crate::ios_entry::present_import_picker()
+                }
+                crate::session::PendingSafAction::Export {
+                    suggested_name,
+                    staged_path,
+                } => crate::ios_entry::present_export_picker(staged_path, suggested_name),
+            };
+            if let Err(err) = res {
+                if let crate::session::PendingSafAction::Export { staged_path, .. } = &action {
+                    let _ = std::fs::remove_file(staged_path);
+                }
+                self.session
+                    .update_release_guard(self.any_confirm_or_left_held());
+                self.session
+                    .overlay
+                    .show_toast(format!("无法打开系统文件管理器：{err}"), 3.5);
+            }
+        }
+
+        let (
+            bridge_app_suspended,
+            bridge_activity_paused,
+            safe_insets,
+            trim_level,
+            memory_warning,
+            route_restart,
+            noisy_notice,
+            picker_outcomes,
+        ) = {
+            let mut bridge = crate::mobile_host::lock_host_bridge();
+            (
+                bridge.is_app_suspended(),
+                bridge.is_activity_paused(),
+                bridge.safe_area_insets(),
+                bridge.take_trim_memory_level(),
+                bridge.take_memory_warning(),
+                bridge.take_audio_route_needs_restart(),
+                bridge.take_noisy_pause_notice(),
+                bridge.take_mobile_picker_outcomes(),
+            )
+        };
+
+        self.session.set_safe_area_insets(safe_insets);
+        self.sync_safe_area_to_touch_controllers();
+
+        if trim_level.is_some() || memory_warning {
+            self.session.trim_memory_caches();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.trim_text_atlas();
+            }
+            self.session.flight.record("ios memory_warning_trim");
+        }
+        if route_restart {
+            if let Some(engine) = self.session.audio_bridge.engine_mut() {
+                engine.on_route_changed();
+            }
+        }
+        if noisy_notice {
+            self.session
+                .overlay
+                .show_toast("音频输出已断开，已暂停声音；点击屏幕恢复播放", 4.0);
+            self.had_input_since_step = true;
+        }
+        for outcome in picker_outcomes {
+            match outcome {
+                crate::mobile_host::MobilePickerOutcome::Import(res) => {
+                    self.session.handle_saf_import_result(res);
+                }
+                crate::mobile_host::MobilePickerOutcome::Export(res) => {
+                    self.session.handle_saf_export_result(res);
+                }
+            }
+            self.had_input_since_step = true;
+        }
+
+        self.sync_audio_lifecycle();
+
+        let host_bg = self.app_suspended || bridge_app_suspended || bridge_activity_paused;
+        if host_bg {
+            self.app_suspended = true;
+            self.enter_ios_rendering_suspension();
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return true;
+        }
+
+        if self.rendering_suspended {
+            self.resume_ios_existing_surface(event_loop);
+        }
+        false
     }
 
     /// Synchronizes display-cutout safe-area insets to both left-edge swipe recognition
@@ -752,6 +940,9 @@ impl DesktopApp {
     ///
     /// Returns `true` when `self.renderer` is healthy and ready to render.
     fn try_recover_device_lost(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+        if self.rendering_suspended {
+            return false;
+        }
         let lost = self.renderer.as_ref().is_some_and(Renderer::is_device_lost)
             || self.session.render_bridge.needs_renderer_rebuild()
             || (self.renderer.is_none() && self.surface_attached);
@@ -914,6 +1105,9 @@ impl DesktopApp {
         had_input: bool,
         ripple: Option<([f32; 2], f32)>,
     ) -> StepSummary {
+        if self.rendering_suspended {
+            return self.session.step_logic_only(had_input);
+        }
         let renderer_ready = self.try_recover_device_lost(event_loop, now);
         if event_loop.exiting() || self.session.is_shutdown() {
             return self.session.step_logic_only(had_input);
@@ -943,6 +1137,9 @@ impl DesktopApp {
         now: Instant,
         ripple: Option<([f32; 2], f32)>,
     ) -> Option<StepSummary> {
+        if self.rendering_suspended {
+            return None;
+        }
         let renderer_ready = self.try_recover_device_lost(event_loop, now);
         if !renderer_ready || event_loop.exiting() || self.session.is_shutdown() {
             return None;
@@ -1450,13 +1647,16 @@ impl DesktopApp {
 
 impl ApplicationHandler for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let primary_monitor = event_loop.primary_monitor();
-        let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
-
-        let mut attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
-        if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
-            attributes = attributes.with_window_icon(Some(icon));
+        #[cfg(target_os = "ios")]
+        if self.window.is_some() {
+            self.resume_ios_existing_surface(event_loop);
+            return;
         }
+
+        #[cfg(not(target_os = "ios"))]
+        let mut attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
+        #[cfg(target_os = "ios")]
+        let attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -1465,43 +1665,51 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        if let Some((w, h)) = self.session.opts.window_size {
-            attributes = attributes.with_inner_size(PhysicalSize::new(w, h));
-        } else if self.session.config.fullscreen {
-            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
-        } else if self.session.config.remember_window {
-            let restored = self
-                .session
-                .config
-                .window_rect
-                .filter(|r| r.is_valid())
-                .and_then(|saved| {
-                    let monitors: Vec<MonitorBounds> = event_loop
-                        .available_monitors()
-                        .map(|m| {
-                            let pos = m.position();
-                            let size = m.size();
-                            MonitorBounds {
-                                x: pos.x,
-                                y: pos.y,
-                                width: size.width,
-                                height: size.height,
-                            }
-                        })
-                        .collect();
-                    clamp_window_rect_to_monitors(saved, &monitors)
-                });
-            if let Some(rect) = restored {
-                attributes = attributes
-                    .with_inner_size(PhysicalSize::new(rect.width, rect.height))
-                    .with_position(PhysicalPosition::new(rect.x, rect.y));
+        #[cfg(not(target_os = "ios"))]
+        {
+            let primary_monitor = event_loop.primary_monitor();
+            let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
+            if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
+            if let Some((w, h)) = self.session.opts.window_size {
+                attributes = attributes.with_inner_size(PhysicalSize::new(w, h));
+            } else if self.session.config.fullscreen {
+                attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if self.session.config.remember_window {
+                let restored = self
+                    .session
+                    .config
+                    .window_rect
+                    .filter(|r| r.is_valid())
+                    .and_then(|saved| {
+                        let monitors: Vec<MonitorBounds> = event_loop
+                            .available_monitors()
+                            .map(|m| {
+                                let pos = m.position();
+                                let size = m.size();
+                                MonitorBounds {
+                                    x: pos.x,
+                                    y: pos.y,
+                                    width: size.width,
+                                    height: size.height,
+                                }
+                            })
+                            .collect();
+                        clamp_window_rect_to_monitors(saved, &monitors)
+                    });
+                if let Some(rect) = restored {
+                    attributes = attributes
+                        .with_inner_size(PhysicalSize::new(rect.width, rect.height))
+                        .with_position(PhysicalPosition::new(rect.x, rect.y));
+                } else {
+                    attributes = attributes
+                        .with_inner_size(window_size_for(primary_monitor.map(|m| m.size())));
+                }
             } else {
                 attributes =
                     attributes.with_inner_size(window_size_for(primary_monitor.map(|m| m.size())));
             }
-        } else {
-            attributes =
-                attributes.with_inner_size(window_size_for(primary_monitor.map(|m| m.size())));
         }
 
         let window = match event_loop.create_window(attributes) {
@@ -1514,6 +1722,15 @@ impl ApplicationHandler for DesktopApp {
                 return;
             }
         };
+
+        #[cfg(target_os = "ios")]
+        {
+            use winit::platform::ios::{ScreenEdge, ValidOrientations, WindowExtIOS};
+            window.set_valid_orientations(ValidOrientations::Landscape);
+            window.set_prefers_status_bar_hidden(true);
+            window.set_prefers_home_indicator_hidden(true);
+            window.set_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL);
+        }
 
         let win_size = window.inner_size();
         let win_scale = window.scale_factor();
@@ -1546,6 +1763,9 @@ impl ApplicationHandler for DesktopApp {
         #[cfg(target_os = "ios")]
         self.update_ios_refresh_modes();
         self.app_suspended = false;
+        self.rendering_suspended = false;
+        #[cfg(target_os = "ios")]
+        crate::mobile_host::lock_host_bridge().set_app_suspended(false);
         self.surface_attached = true;
         self.window_focused = true;
         self.session.on_focus_gained_deferred_audio();
@@ -1617,6 +1837,7 @@ impl ApplicationHandler for DesktopApp {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.app_suspended = true;
+        self.rendering_suspended = true;
         self.modifiers = ModifiersState::empty();
         if self.session.is_shutdown() {
             if let Some(renderer) = self.renderer.as_mut() {
@@ -1643,12 +1864,27 @@ impl ApplicationHandler for DesktopApp {
         self.session.render_bridge.shrink_scratch_pixels();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.trim_text_atlas();
-            renderer.detach_surface();
         }
-        self.window = None;
-        self.surface_attached = false;
-        self.window_focused = false;
-        self.sync_audio_lifecycle();
+        #[cfg(target_os = "ios")]
+        {
+            crate::mobile_host::lock_host_bridge().set_app_suspended(true);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.wait_idle();
+            }
+            self.session.audio_bridge.pause();
+            self.window_focused = false;
+            self.sync_audio_lifecycle();
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.detach_surface();
+            }
+            self.window = None;
+            self.surface_attached = false;
+            self.window_focused = false;
+            self.sync_audio_lifecycle();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1679,7 +1915,7 @@ impl ApplicationHandler for DesktopApp {
                 }
                 self.sync_safe_area_to_touch_controllers();
                 self.record_current_window_rect();
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
                 self.sync_target_fps_application(true);
             }
             WindowEvent::Moved(_) => {
@@ -2020,7 +2256,7 @@ impl ApplicationHandler for DesktopApp {
                     }
                 }
             }
-            WindowEvent::RedrawRequested if self.surface_attached => {
+            WindowEvent::RedrawRequested if self.surface_attached && !self.rendering_suspended => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     if !renderer.is_device_lost() {
                         renderer.present();
@@ -2032,6 +2268,10 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        if self.poll_ios_host_bridge(event_loop) {
+            return;
+        }
         let now = Instant::now();
         self.session.input.prune_orphan_touches(now);
         self.session.quick_dock.prune_orphan_touch(now);
@@ -2154,7 +2394,11 @@ impl ApplicationHandler for DesktopApp {
         #[cfg(not(target_os = "android"))]
         let android_activity_paused = false;
 
-        if !self.surface_attached || self.window.is_none() || android_activity_paused {
+        if !self.surface_attached
+            || self.window.is_none()
+            || android_activity_paused
+            || self.rendering_suspended
+        {
             self.sync_audio_lifecycle();
             if android_activity_paused {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_THROTTLE_WAIT));
@@ -2339,6 +2583,19 @@ impl ApplicationHandler for DesktopApp {
             WakePlan::SpinThenRun { target } => target,
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        self.session.trim_memory_caches();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.trim_text_atlas();
+        }
+        self.session.flight.record("memory_warning");
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        crate::ios_entry::cancel_picker();
     }
 }
 

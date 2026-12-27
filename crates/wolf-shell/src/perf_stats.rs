@@ -2,8 +2,8 @@
 //! benchmark reporting for `wolf-shell`.
 //!
 //! Process resident set size (RSS) is queried natively without extra crates:
-//! * Windows: `K32GetProcessMemoryInfo` via `kernel32.dll` (sole localized
-//!   `#[allow(unsafe_code)]` FFI call in this module).
+//! * Windows: `K32GetProcessMemoryInfo` via `kernel32.dll` (working set).
+//! * macOS / iOS: `task_info(TASK_VM_INFO)` physical footprint (`phys_footprint`).
 //! * Linux / Android: safe text parsing of `VmRSS:` in `/proc/self/status`,
 //!   which is independent of 4 KiB vs 16 KiB Android page sizes.
 //! * Other platforms: returns `None`.
@@ -98,6 +98,119 @@ mod win32_rss {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_rss {
+    #![allow(unsafe_code)]
+
+    use core::mem::{offset_of, size_of};
+
+    // XNU osfmk/mach/task_info.h: https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/task_info.h
+    const TASK_VM_INFO: i32 = 22;
+
+    // Only `phys_footprint` is read back; all other fields pin the exact C ABI layout
+    // of `struct task_vm_info` (`task_vm_info_data_t`) in XNU `osfmk/mach/task_info.h`
+    // (LP64: `mach_vm_size_t`/`mach_vm_address_t` = u64, `integer_t` = i32,
+    // `natural_t`/`mach_msg_type_number_t` = u32, `int64_t` = i64).
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct TaskVmInfoData {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+        ledger_phys_footprint_peak: i64,
+        ledger_purgeable_nonvolatile: i64,
+        ledger_purgeable_novolatile_compressed: i64,
+        ledger_purgeable_volatile: i64,
+        ledger_purgeable_volatile_compressed: i64,
+        ledger_tag_network_nonvolatile: i64,
+        ledger_tag_network_nonvolatile_compressed: i64,
+        ledger_tag_network_volatile: i64,
+        ledger_tag_network_volatile_compressed: i64,
+        ledger_tag_media_footprint: i64,
+        ledger_tag_media_footprint_compressed: i64,
+        ledger_tag_media_nofootprint: i64,
+        ledger_tag_media_nofootprint_compressed: i64,
+        ledger_tag_graphics_footprint: i64,
+        ledger_tag_graphics_footprint_compressed: i64,
+        ledger_tag_graphics_nofootprint: i64,
+        ledger_tag_graphics_nofootprint_compressed: i64,
+        ledger_tag_neural_footprint: i64,
+        ledger_tag_neural_footprint_compressed: i64,
+        ledger_tag_neural_nofootprint: i64,
+        ledger_tag_neural_nofootprint_compressed: i64,
+        limit_bytes_remaining: u64,
+        decompressions: i32,
+        ledger_swapins: i64,
+        ledger_tag_neural_nofootprint_total: i64,
+        ledger_tag_neural_nofootprint_peak: i64,
+    }
+
+    const _: () = assert!(size_of::<TaskVmInfoData>().is_multiple_of(size_of::<u32>()));
+    const _: () = assert!(size_of::<TaskVmInfoData>() == 376);
+    const _: () = assert!(offset_of!(TaskVmInfoData, phys_footprint) == 144);
+
+    const TASK_VM_INFO_COUNT: u32 = (size_of::<TaskVmInfoData>() / size_of::<u32>()) as u32;
+    // Minimum `natural_t` words covering all 8 bytes of `phys_footprint`
+    // (matches XNU `TASK_VM_INFO_REV1_COUNT` = 38).
+    const PHYS_FOOTPRINT_MIN_COUNT: u32 =
+        ((offset_of!(TaskVmInfoData, phys_footprint) + size_of::<u64>()) / size_of::<u32>()) as u32;
+
+    const KERN_SUCCESS: i32 = 0;
+
+    #[link(name = "System")]
+    extern "C" {
+        // `<mach/mach.h>` `mach_task_self()` macro expands to global `mach_task_self_`.
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: i32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    pub(super) fn phys_footprint_bytes() -> Option<u64> {
+        // SAFETY: `mach_task_self_` is a valid Mach task name port for this process
+        // initialized by libSystem. `info` is a valid writable `#[repr(C)]` buffer of
+        // `size_of::<TaskVmInfoData>()` bytes and `TASK_VM_INFO_COUNT` `natural_t` words
+        // (matching XNU's `task_info_t` capacity of 94), with `count` initialized to its
+        // word capacity as `task_info` requires for `CountInOut` parameters.
+        let mut info: TaskVmInfoData = unsafe { core::mem::zeroed() };
+        let mut count: u32 = TASK_VM_INFO_COUNT;
+        let kr = unsafe {
+            task_info(
+                mach_task_self_,
+                TASK_VM_INFO,
+                (&mut info as *mut TaskVmInfoData).cast::<i32>(),
+                &mut count,
+            )
+        };
+        if kr != KERN_SUCCESS || count < PHYS_FOOTPRINT_MIN_COUNT {
+            return None;
+        }
+        Some(info.phys_footprint)
+    }
+}
+
 /// Parses `VmRSS:` from Linux/Android `/proc/self/status` contents and returns the
 /// resident memory size in bytes.
 ///
@@ -126,8 +239,8 @@ pub fn parse_proc_status_vm_rss_bytes(contents: &str) -> Option<u64> {
     None
 }
 
-/// Reads the current process resident set size (working set on Windows, `VmRSS` on
-/// Linux/Android) in bytes.
+/// Reads the current process resident memory size (working set on Windows, `VmRSS` on
+/// Linux/Android, `phys_footprint` from `task_info(TASK_VM_INFO)` on macOS/iOS) in bytes.
 ///
 /// Returns `None` on unsupported platforms or if the OS query fails.
 #[must_use]
@@ -143,7 +256,18 @@ pub fn current_process_rss_bytes() -> Option<u64> {
         parse_proc_status_vm_rss_bytes(&contents)
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        apple_rss::phys_footprint_bytes()
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     {
         None
     }
@@ -751,12 +875,24 @@ mod tests {
     #[test]
     fn current_process_rss_reports_nonzero_on_supported_platforms() {
         let rss = current_process_rss_bytes();
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         {
-            let bytes = rss.expect("RSS should be readable on Windows/Linux/Android");
+            let bytes = rss.expect("RSS/phys_footprint should be readable on supported platforms");
             assert!(bytes > 0, "expected positive RSS, got {bytes}");
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
         {
             assert!(rss.is_none());
         }

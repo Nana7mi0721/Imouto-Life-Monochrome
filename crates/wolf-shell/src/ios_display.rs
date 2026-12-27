@@ -151,7 +151,7 @@ mod imp {
     // Constraint: UIKit and CADisplayLink calls must run on the main thread.
     fn create_display_link() -> Id {
         // SAFETY: `NSObject` is a process-lifetime Foundation class.
-        let superclass = unsafe { objc_getClass(b"NSObject\0".as_ptr().cast()) };
+        let superclass = unsafe { objc_getClass(c"NSObject".as_ptr()) };
         if superclass.is_null() {
             return std::ptr::null_mut();
         }
@@ -171,7 +171,7 @@ mod imp {
                     allocated,
                     sel(b"tick:\0"),
                     tick as extern "C" fn(Id, Sel, Id) as *const c_void,
-                    b"v@:@\0".as_ptr().cast(),
+                    c"v@:@".as_ptr(),
                 );
                 objc_registerClassPair(allocated);
             }
@@ -186,8 +186,8 @@ mod imp {
             return std::ptr::null_mut();
         }
 
-        let display_link_cls = unsafe { objc_getClass(b"CADisplayLink\0".as_ptr().cast()) };
-        let run_loop_cls = unsafe { objc_getClass(b"NSRunLoop\0".as_ptr().cast()) };
+        let display_link_cls = unsafe { objc_getClass(c"CADisplayLink".as_ptr()) };
+        let run_loop_cls = unsafe { objc_getClass(c"NSRunLoop".as_ptr()) };
         if display_link_cls.is_null() || run_loop_cls.is_null() {
             return std::ptr::null_mut();
         }
@@ -239,7 +239,7 @@ mod imp {
     }
 
     pub(super) fn query_max_refresh_hz() -> f32 {
-        let screen_cls = unsafe { objc_getClass(b"UIScreen\0".as_ptr().cast()) };
+        let screen_cls = unsafe { objc_getClass(c"UIScreen".as_ptr()) };
         if screen_cls.is_null() {
             return 0.0;
         }

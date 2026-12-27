@@ -16,8 +16,8 @@ use wolf_game::{key, Game, SaveSlotHit};
 use wolf_render::{EyeCareMode, Renderer, SharedFontBytes, LOGICAL_H, LOGICAL_W};
 
 use crate::android_entry::{
-    sweep_saf_staging_files, SafExportResult, SafImportResult, SafeAreaInsets,
-    MAX_SAF_TRANSFER_BYTES, SAF_EXPORT_STAGING_FILENAME, SAF_IMPORT_STAGING_FILENAME,
+    sweep_saf_staging_files, MAX_SAF_TRANSFER_BYTES, SAF_EXPORT_STAGING_FILENAME,
+    SAF_IMPORT_STAGING_FILENAME,
 };
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
@@ -35,8 +35,9 @@ use crate::input::{
     route_escape_with_root_title, EscapeAction, FastForwardContext, FrameInputSnapshot,
     InputRouter, WheelContext, MOUSE_LEFT, WOLF_ENTER,
 };
+use crate::mobile_host::{PickerRequestQueue, SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{
     self, AndroidBackContext, AndroidBackOutcome, QuickDockButton, QuickDockState,
@@ -322,20 +323,9 @@ impl OverwriteGuard {
     }
 }
 
-/// Pending Android Storage Access Framework (SAF) picker request queued by
-/// [`ShellSession`] for the Android event loop to dispatch via JNI.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PendingSafAction {
-    /// Launch `MainActivity.launchImportSavePicker(null)`.
-    Import,
-    /// Launch `MainActivity.launchExportSavePicker(suggested_name, staged_path)`.
-    Export {
-        /// Suggested document filename presented in Android's SAF save sheet.
-        suggested_name: String,
-        /// App-private staging file path holding the `.zip` archive to stream out.
-        staged_path: PathBuf,
-    },
-}
+/// Pending mobile save-picker request queued by [`ShellSession`] for the host
+/// event loop to dispatch via Android SAF or iOS `UIDocumentPickerViewController`.
+pub use crate::mobile_host::MobilePickerAction as PendingSafAction;
 
 /// Complete host runtime session shared by windowed and headless drivers.
 pub struct ShellSession {
@@ -398,7 +388,7 @@ pub struct ShellSession {
     cjk_fallback_attempted: bool,
     symbol_fallback_attempted: bool,
     safe_area_insets: SafeAreaInsets,
-    pending_saf_action: Option<PendingSafAction>,
+    pending_saf_action: PickerRequestQueue,
     active_saf_import_path: Option<PathBuf>,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
@@ -532,6 +522,7 @@ impl ShellSession {
         if opts.touch_mode {
             game.set_touch_mode(true);
         }
+        game.set_title_quit_enabled(!cfg!(target_os = "ios"));
 
         // Only live interactive sessions enable daily auto-save and fresh RNG entropy so
         // headless captures and automated runs stay deterministic and never mutate saves.
@@ -659,7 +650,7 @@ impl ShellSession {
             cjk_fallback_attempted: false,
             symbol_fallback_attempted: false,
             safe_area_insets: SafeAreaInsets::default(),
-            pending_saf_action: None,
+            pending_saf_action: PickerRequestQueue::default(),
             active_saf_import_path: None,
             last_auto_saved_banner: false,
             shutdown_done: false,
@@ -740,7 +731,7 @@ impl ShellSession {
     /// Consumes any pending Android SAF picker request queued by the session.
     #[must_use]
     pub fn take_pending_saf_action(&mut self) -> Option<PendingSafAction> {
-        self.pending_saf_action.take()
+        self.pending_saf_action.pop()
     }
 
     /// Returns `true` while an Android SAF picker launch request is queued.
@@ -908,14 +899,14 @@ impl ShellSession {
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = owner_hwnd;
             match self.stage_export_save_zip() {
                 Ok((staged_path, file_count)) => {
                     if let Some(PendingSafAction::Export {
                         staged_path: prev, ..
-                    }) = self.pending_saf_action.take()
+                    }) = self.pending_saf_action.pop()
                     {
                         if prev != staged_path {
                             let _ = fs::remove_file(&prev);
@@ -924,7 +915,7 @@ impl ShellSession {
                     self.overwrite_guard.release_guard = true;
                     self.flight
                         .record(&format!("save saf_export_queue files={file_count}"));
-                    self.pending_saf_action = Some(PendingSafAction::Export {
+                    self.pending_saf_action.push(PendingSafAction::Export {
                         suggested_name: "ImoutoLife-saves.zip".to_owned(),
                         staged_path,
                     });
@@ -936,7 +927,7 @@ impl ShellSession {
             }
         }
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let dialog = FileDialogKind::SaveZip {
                 default_name: "ImoutoLife-saves.zip".to_owned(),
@@ -992,15 +983,15 @@ impl ShellSession {
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = owner_hwnd;
             self.overwrite_guard.release_guard = true;
             self.flight.record("save saf_import_queue");
-            self.pending_saf_action = Some(PendingSafAction::Import);
+            self.pending_saf_action.push(PendingSafAction::Import);
         }
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             match platform_dialog::pick_file_with_owner(
                 FileDialogKind::OpenSaveOrZip,
@@ -1139,6 +1130,7 @@ impl ShellSession {
             if self.opts.touch_mode {
                 fresh_game.set_touch_mode(true);
             }
+            fresh_game.set_title_quit_enabled(!cfg!(target_os = "ios"));
             let interactive_play =
                 !self.headless && self.opts.capture.is_none() && !self.opts.auto_new_game;
             if interactive_play {
@@ -2336,7 +2328,7 @@ impl ShellSession {
 
         self.delete_bg_resume_snapshot();
         self.cleanup_active_saf_import_file();
-        if let Some(PendingSafAction::Export { staged_path, .. }) = self.pending_saf_action.take() {
+        if let Some(PendingSafAction::Export { staged_path, .. }) = self.pending_saf_action.pop() {
             if staged_path.is_file() {
                 let _ = fs::remove_file(&staged_path);
             }
@@ -2823,12 +2815,22 @@ fn dispatch_android_back_core(
 /// Resolves the platform-appropriate lazy system CJK fallback font path.
 ///
 /// Android checks `/system/fonts` via [`font_loader::discover_android_cjk_fallback`];
-/// desktop checks Windows `%WINDIR%\Fonts` (`msyhbd.ttc`, `msyh.ttc`, ...) and then
-/// macOS / Linux POSIX CJK font paths.
+/// iOS checks PingFang via [`font_loader::discover_ios_cjk_fallback`]; desktop checks
+/// Windows `%WINDIR%\Fonts` (`msyhbd.ttc`, `msyh.ttc`, ...) and then macOS / Linux
+/// POSIX CJK font paths.
 fn discover_lazy_cjk_fallback(touch_mode: bool) -> Option<PathBuf> {
-    if cfg!(target_os = "android") {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = touch_mode;
+        font_loader::discover_ios_cjk_fallback()
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = touch_mode;
         font_loader::discover_android_cjk_fallback()
-    } else {
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
         let android = if touch_mode {
             font_loader::discover_android_cjk_fallback()
         } else {

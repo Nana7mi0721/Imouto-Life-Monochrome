@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import plistlib
 import sys
 import tempfile
 import time
@@ -867,6 +868,281 @@ class ReleaseAuditTests(unittest.TestCase):
         release_audit._audit_path(apk, "generic", errors, stats)
         self.assertEqual(len(errors), 1, msg=errors)
         self.assertIn("SaveData09.sav", errors[0])
+
+    @staticmethod
+    def _ios_shell_plist(**overrides: object) -> dict[str, object]:
+        plist: dict[str, object] = {
+            "CFBundleExecutable": "ImoutoLife",
+            "CFBundleIdentifier": "com.inusuku.imoutolife",
+            "CFBundleShortVersionString": "0.1.5",
+            "CFBundleVersion": "1",
+            "MinimumOSVersion": "15.0",
+            "CADisableMinimumFrameDurationOnPhone": True,
+            "UISupportedInterfaceOrientations": [
+                "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight",
+            ],
+            "UISupportedInterfaceOrientations~ipad": [
+                "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight",
+            ],
+            "UIFileSharingEnabled": True,
+            "LSSupportsOpeningDocumentsInPlace": True,
+        }
+        plist.update(overrides)
+        return plist
+
+    def _write_ios_shell_release(
+        self,
+        directory: Path,
+        *,
+        plist_overrides: dict[str, object] | None = None,
+        omit_plist_keys: set[str] | None = None,
+        extra_members: dict[str, bytes] | None = None,
+        omit_members: set[str] | None = None,
+        exec_mode: int = 0o100755,
+        name: str = "ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa",
+        write_sums: bool = True,
+    ) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        plist = self._ios_shell_plist(**(plist_overrides or {}))
+        for key in omit_plist_keys or set():
+            plist.pop(key, None)
+        ipa = directory / name
+        entries: list[tuple[str, bytes, int]] = [
+            ("Payload/ImoutoLife.app/Info.plist", plistlib.dumps(plist), 0o100644),
+            ("Payload/ImoutoLife.app/ImoutoLife", b"\xcf\xfa\xed\xfe-mach-o", exec_mode),
+        ]
+        for arcname, body in (extra_members or {}).items():
+            entries.append((arcname, body, 0o100644))
+        omit = omit_members or set()
+        with zipfile.ZipFile(ipa, "w") as archive:
+            for arcname, body, mode in entries:
+                if arcname in omit:
+                    continue
+                info = zipfile.ZipInfo("placeholder", date_time=(2026, 1, 1, 0, 0, 0))
+                info.filename = arcname
+                info.create_system = 3
+                info.external_attr = (mode & 0xFFFF) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, body)
+        if write_sums:
+            (directory / "SHA256SUMS.txt").write_text(
+                f"{sha256(ipa)}  {ipa.name}\n", encoding="utf-8"
+            )
+        return ipa
+
+    def test_ios_shell_platform_passes_valid_engine_only_ipa(self) -> None:
+        out = self.root / "ios-shell-ok"
+        ipa = self._write_ios_shell_release(out)
+
+        errors, stats = self.audit(out, "ios-shell")
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["archives"], 1)
+        self.assertEqual(stats["hashed"], 1)
+        self.assertEqual(
+            release_audit.main(["--dist", str(out), "--platform", "ios-shell"]),
+            0,
+        )
+
+        single_errors, single_stats = self.audit(ipa, "ios-shell")
+        self.assertEqual(single_errors, [])
+        self.assertEqual(single_stats["hashed"], 1)
+
+    def test_ios_shell_platform_requires_matching_ipa_and_sums_coverage(self) -> None:
+        empty = self.root / "ios-shell-empty"
+        empty.mkdir()
+        errors, _ = self.audit(empty, "ios-shell")
+        self.assertTrue(any("no matching IPA" in e for e in errors), msg=errors)
+        self.assertTrue(any("SHA256SUMS.txt" in e for e in errors), msg=errors)
+
+        wrong_name = self.root / "ios-shell-wrong-name"
+        self._write_ios_shell_release(
+            wrong_name, name="ImoutoLife-0.1.5-ios-arm64-unsigned.ipa"
+        )
+        errors, _ = self.audit(wrong_name, "ios-shell")
+        self.assertTrue(any("no matching IPA" in e for e in errors), msg=errors)
+
+        no_sums = self.root / "ios-shell-no-sums"
+        self._write_ios_shell_release(no_sums, write_sums=False)
+        errors, _ = self.audit(no_sums, "ios-shell")
+        self.assertTrue(any("missing: SHA256SUMS.txt" in e for e in errors), msg=errors)
+
+        uncovered = self.root / "ios-shell-uncovered"
+        ipa = self._write_ios_shell_release(uncovered)
+        (uncovered / "SHA256SUMS.txt").write_text("", encoding="utf-8")
+        errors, _ = self.audit(uncovered, "ios-shell")
+        self.assertTrue(
+            any("does not cover iOS shell IPA" in e and ipa.name in e for e in errors),
+            msg=errors,
+        )
+
+        single_no_sums_dir = self.root / "ios-shell-single-no-sums"
+        single_ipa = self._write_ios_shell_release(
+            single_no_sums_dir, write_sums=False
+        )
+        errors, _ = self.audit(single_ipa, "ios-shell")
+        self.assertTrue(any("missing: SHA256SUMS.txt" in e for e in errors), msg=errors)
+
+    def test_ios_shell_platform_rejects_tampered_sums_and_loose_savedata(self) -> None:
+        out = self.root / "ios-shell-tampered"
+        ipa = self._write_ios_shell_release(out)
+        (out / "SHA256SUMS.txt").write_text(
+            f"{'0' * 64}  {ipa.name}\n", encoding="utf-8"
+        )
+        errors, _ = self.audit(out, "ios-shell")
+        self.assertTrue(any("checksum mismatch" in e for e in errors), msg=errors)
+
+        clean = self.root / "ios-shell-loose-savedata"
+        self._write_ios_shell_release(clean)
+        (clean / "SaveData02.sav").write_bytes(b"dirty")
+        errors, _ = self.audit(clean, "ios-shell")
+        self.assertTrue(
+            any("forbidden save artifact" in e for e in errors), msg=errors
+        )
+
+    def test_ios_shell_platform_rejects_plist_violations(self) -> None:
+        landscape = [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+        cases: list[tuple[str, dict[str, object], set[str], str]] = [
+            (
+                "missing-promotion-key",
+                {},
+                {"CADisableMinimumFrameDurationOnPhone"},
+                "CADisableMinimumFrameDurationOnPhone",
+            ),
+            (
+                "false-promotion-key",
+                {"CADisableMinimumFrameDurationOnPhone": False},
+                set(),
+                "CADisableMinimumFrameDurationOnPhone",
+            ),
+            (
+                "int-promotion-key",
+                {"CADisableMinimumFrameDurationOnPhone": 1},
+                set(),
+                "CADisableMinimumFrameDurationOnPhone",
+            ),
+            (
+                "portrait-iphone",
+                {
+                    "UISupportedInterfaceOrientations": [
+                        "UIInterfaceOrientationPortrait",
+                        *landscape,
+                    ]
+                },
+                set(),
+                "UISupportedInterfaceOrientations",
+            ),
+            (
+                "portrait-only-ipad",
+                {"UISupportedInterfaceOrientations~ipad": ["UIInterfaceOrientationPortrait"]},
+                set(),
+                "UISupportedInterfaceOrientations~ipad",
+            ),
+            (
+                "missing-ipad-orientations",
+                {},
+                {"UISupportedInterfaceOrientations~ipad"},
+                "UISupportedInterfaceOrientations~ipad",
+            ),
+            (
+                "empty-orientations",
+                {"UISupportedInterfaceOrientations": []},
+                set(),
+                "UISupportedInterfaceOrientations",
+            ),
+            (
+                "file-sharing-disabled",
+                {"UIFileSharingEnabled": False},
+                set(),
+                "UIFileSharingEnabled",
+            ),
+            (
+                "open-in-place-disabled",
+                {"LSSupportsOpeningDocumentsInPlace": False},
+                set(),
+                "LSSupportsOpeningDocumentsInPlace",
+            ),
+        ]
+        for name, overrides, omit_keys, expected in cases:
+            with self.subTest(case=name):
+                out = self.root / f"ios-shell-plist-{name}"
+                self._write_ios_shell_release(
+                    out,
+                    plist_overrides=overrides,
+                    omit_plist_keys=omit_keys,
+                )
+                errors, _ = self.audit(out, "ios-shell")
+                self.assertTrue(
+                    any(expected in e for e in errors),
+                    msg=f"expected {expected!r} in {errors}",
+                )
+
+    def test_ios_shell_platform_rejects_archive_rule_violations(self) -> None:
+        cases: list[tuple[str, dict[str, object], str]] = [
+            (
+                "savedata-member",
+                {"extra_members": {"Payload/ImoutoLife.app/Data/Save/SaveData01.sav": b"x"}},
+                "forbidden save artifact",
+            ),
+            (
+                "lowercase-savedata-member",
+                {"extra_members": {"Payload/ImoutoLife.app/savedata9.sav": b"x"}},
+                "forbidden save artifact",
+            ),
+            (
+                "data-basicdata-payload",
+                {"extra_members": {"Payload/ImoutoLife.app/Data/BasicData/Game.dat": b"x"}},
+                "Data/ payload",
+            ),
+            (
+                "media-pak-outside-data",
+                {"extra_members": {"Payload/ImoutoLife.app/media.pak": b"x"}},
+                "media.pak",
+            ),
+            (
+                "system-sav",
+                {"extra_members": {"Payload/ImoutoLife.app/System.sav": b"x"}},
+                ".sav",
+            ),
+            (
+                "multiple-apps",
+                {"extra_members": {"Payload/Second.app/Info.plist": b"<plist/>"}},
+                "exactly one Payload/*.app",
+            ),
+            (
+                "backslash-member",
+                {"extra_members": {"Payload\\ImoutoLife.app\\evil.txt": b"x"}},
+                "unsafe IPA member path",
+            ),
+            (
+                "traversal-member",
+                {"extra_members": {"Payload/ImoutoLife.app/../../evil.txt": b"x"}},
+                "unsafe IPA member path",
+            ),
+            (
+                "stripped-exec-bit",
+                {"exec_mode": 0o100644},
+                "lacks Unix executable mode",
+            ),
+            (
+                "missing-executable",
+                {"omit_members": {"Payload/ImoutoLife.app/ImoutoLife"}},
+                "missing non-empty executable",
+            ),
+        ]
+        for name, kwargs, expected in cases:
+            with self.subTest(case=name):
+                out = self.root / f"ios-shell-arc-{name}"
+                self._write_ios_shell_release(out, **kwargs)  # type: ignore[arg-type]
+                errors, _ = self.audit(out, "ios-shell")
+                self.assertTrue(
+                    any(expected in e for e in errors),
+                    msg=f"expected {expected!r} in {errors}",
+                )
 
 
 if __name__ == "__main__":

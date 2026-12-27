@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import io
@@ -1601,6 +1602,343 @@ class IosActionsTests(unittest.TestCase):
         )
         self.assertIn('--version "${{ steps.version.outputs.version }}"', workflow)
         self.assertIn("bash tools/package-ios.sh", workflow)
+
+    def make_shell_engine_ipa(
+        self, version: str = "0.1.4", name: str | None = None
+    ) -> Path:
+        name = name or f"ImoutoLife-{version}-shell-ios-arm64-unsigned.ipa"
+        path = self.root / "shell-source" / name
+        make_zip(
+            path,
+            {
+                "Payload/ImoutoLife.app/Info.plist": b"<plist/>",
+                "Payload/ImoutoLife.app/ImoutoLife": b"\xcf\xfa\xed\xfe-shell",
+            },
+        )
+        return path
+
+    def build_shell_artifact_fixtures(
+        self, version: str = "0.1.4"
+    ) -> tuple[dict[str, object], dict[str, bytes], bytes]:
+        inner_ipa = self.make_shell_engine_ipa(version)
+        inner_bytes = inner_ipa.read_bytes()
+        sums = f"{sha256_bytes(inner_bytes)}  {inner_ipa.name}\n".encode()
+        artifact_name = f"ImoutoLife-{version}-shell-ios-arm64-unsigned"
+        art_zip = self.root / "downloads" / f"{artifact_name}.zip"
+        make_zip(
+            art_zip,
+            {
+                inner_ipa.name: inner_bytes,
+                "SHA256SUMS.txt": sums,
+            },
+        )
+        url = "https://example.invalid/shell-artifact.zip"
+        artifacts: dict[str, object] = {
+            "artifacts": [
+                {
+                    "id": 11,
+                    "name": artifact_name,
+                    "expired": False,
+                    "archive_download_url": url,
+                    "digest": f"sha256:{sha256_file(art_zip)}",
+                    "created_at": "2026-12-27T00:00:00Z",
+                }
+            ]
+        }
+        downloads = {url: art_zip.read_bytes()}
+        return artifacts, downloads, inner_bytes
+
+    def test_flavor_helpers_and_cli_flags(self) -> None:
+        self.assertEqual(ios_actions.normalize_flavor(None), "godot")
+        self.assertEqual(ios_actions.normalize_flavor(" ios-shell "), "ios-shell")
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.normalize_flavor("rust")
+
+        self.assertEqual(ios_actions.workflow_file_for_flavor(), "ios-unsigned.yml")
+        self.assertEqual(
+            ios_actions.workflow_file_for_flavor("godot"), "ios-unsigned.yml"
+        )
+        self.assertEqual(
+            ios_actions.workflow_file_for_flavor("ios-shell"),
+            "ios-shell-unsigned.yml",
+        )
+        self.assertEqual(
+            ios_actions.IOS_SHELL_WORKFLOW_FILE, "ios-shell-unsigned.yml"
+        )
+        self.assertEqual(
+            ios_actions.engine_artifact_name("0.1.4", "ios-shell"),
+            "ImoutoLife-0.1.4-shell-ios-arm64-unsigned",
+        )
+        self.assertEqual(
+            ios_actions.engine_artifact_name("0.1.4"),
+            "ImoutoLife-0.1.4-ios-arm64-unsigned",
+        )
+
+        self.assertEqual(ios_actions.parse_args([]).flavor, "godot")
+        self.assertEqual(
+            ios_actions.parse_args(["--flavor", "ios-shell"]).flavor, "ios-shell"
+        )
+        with self.assertRaises(SystemExit):
+            ios_actions.parse_args(["--flavor", "invalid"])
+
+    def test_fetch_shell_artifacts_extracts_inner_ipa_and_skips_template(self) -> None:
+        version = "0.1.4"
+        artifacts, downloads, inner_bytes = self.build_shell_artifact_fixtures(version)
+        client = FakeGitHubClient([artifacts], downloads)
+        engine_out = self.root / "ios-actions" / "shell-engine.ipa"
+
+        result = ios_actions.fetch_artifacts(
+            client,
+            "org/repo",
+            777,
+            version,
+            engine_out,
+            None,
+            flavor="ios-shell",
+        )
+
+        self.assertTrue(engine_out.is_file())
+        self.assertEqual(engine_out.read_bytes(), inner_bytes)
+        self.assertEqual(result["engine_ipa"], str(engine_out))
+        self.assertEqual(result["engine_sha256"], sha256_bytes(inner_bytes))
+        self.assertEqual(result["flavor"], "ios-shell")
+        self.assertIsNone(result["template"])
+        self.assertEqual(len(client.download_urls), 1)
+        leftovers = sorted(p.name for p in engine_out.parent.iterdir())
+        self.assertEqual(leftovers, [engine_out.name])
+
+    def test_fetch_shell_artifacts_rejects_bad_sums_full_ipa_and_traversal(self) -> None:
+        version = "0.1.4"
+        artifacts, _, inner_bytes = self.build_shell_artifact_fixtures(version)
+        engine_name = f"ImoutoLife-{version}-shell-ios-arm64-unsigned"
+
+        def run_case(entries: dict[str, bytes], *, bad_digest: bool = False) -> str:
+            zpath = self.root / f"case-{len(list(self.root.iterdir()))}.zip"
+            make_zip(zpath, entries)
+            zbytes = zpath.read_bytes()
+            digest = f"sha256:{'0' * 64}" if bad_digest else f"sha256:{sha256_bytes(zbytes)}"
+            local_artifacts = {
+                "artifacts": [
+                    {
+                        "id": 12,
+                        "name": engine_name,
+                        "expired": False,
+                        "archive_download_url": "https://example.invalid/a.zip",
+                        "digest": digest,
+                    }
+                ]
+            }
+            client = FakeGitHubClient(
+                [local_artifacts], {"https://example.invalid/a.zip": zbytes}
+            )
+            out = self.root / f"out-{len(list(self.root.iterdir()))}" / "engine.ipa"
+            with self.assertRaises(ios_actions.IosActionsError) as ctx:
+                ios_actions.fetch_artifacts(
+                    client,
+                    "org/repo",
+                    778,
+                    version,
+                    out,
+                    None,
+                    flavor="ios-shell",
+                )
+            self.assertFalse(out.exists())
+            return str(ctx.exception)
+
+        ipa_name = f"ImoutoLife-{version}-shell-ios-arm64-unsigned.ipa"
+        msg_bad_sum = run_case(
+            {
+                ipa_name: inner_bytes,
+                "SHA256SUMS.txt": f"{'0' * 64}  {ipa_name}\n".encode(),
+            }
+        )
+        self.assertIn("SHA-256", msg_bad_sum)
+
+        msg_no_sum = run_case({ipa_name: inner_bytes})
+        self.assertIn("SHA256SUMS", msg_no_sum)
+
+        msg_traversal = run_case({"../evil.ipa": inner_bytes})
+        self.assertTrue("ZIP" in msg_traversal or "路径" in msg_traversal)
+
+        msg_digest = run_case(
+            {ipa_name: inner_bytes}, bad_digest=True
+        )
+        self.assertIn("SHA-256", msg_digest)
+
+        full_ipa = self.root / "full-inner.ipa"
+        make_zip(
+            full_ipa,
+            {
+                "Payload/ImoutoLife.app/Info.plist": b"<plist/>",
+                "Payload/ImoutoLife.app/Data/BasicData/x": b"data",
+            },
+        )
+        full_bytes = full_ipa.read_bytes()
+        msg_full = run_case(
+            {
+                ipa_name: full_bytes,
+                "SHA256SUMS.txt": f"{sha256_bytes(full_bytes)}  {ipa_name}\n".encode(),
+            }
+        )
+        self.assertIn("engine-only", msg_full)
+
+    def test_fetch_ios_shell_dry_run_dispatch_and_workflow_guards(self) -> None:
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                ios_actions,
+                "resolve_client",
+                side_effect=AssertionError("network used in dry-run"),
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = ios_actions.main(
+                [
+                    "--flavor",
+                    "ios-shell",
+                    "--version",
+                    "0.1.4",
+                    "--repo",
+                    "org/repo",
+                    "--ref",
+                    "master",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        rendered = out.getvalue()
+        self.assertIn("ios-shell-unsigned.yml", rendered)
+        self.assertIn("ImoutoLife-0.1.4-shell-ios-arm64-unsigned", rendered)
+
+        shell_run = {
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/ios-shell-unsigned.yml",
+            "run_number": 5,
+            "html_url": "https://example.invalid/run/900",
+        }
+        client = FakeGitHubClient([shell_run])
+        got = ios_actions.get_run(
+            client, "org/repo", 900, ios_actions.IOS_SHELL_WORKFLOW_FILE
+        )
+        self.assertEqual(got["run_number"], 5)
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.get_run(FakeGitHubClient([shell_run]), "org/repo", 900)
+
+        wrong_client = FakeGitHubClient(
+            [
+                {
+                    "status": "completed",
+                    "conclusion": "success",
+                    "path": ".github/workflows/ios-unsigned.yml",
+                }
+            ]
+        )
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.wait_for_run(
+                wrong_client,
+                "org/repo",
+                901,
+                timeout=10,
+                poll_seconds=0.01,
+                workflow_file=ios_actions.IOS_SHELL_WORKFLOW_FILE,
+            )
+
+        dispatch_client = FakeGitHubClient(
+            [
+                {"workflow_runs": []},
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 902,
+                            "display_title": "ios-shell-unsigned req-shell",
+                            "head_branch": "master",
+                            "event": "workflow_dispatch",
+                        }
+                    ]
+                },
+            ]
+        )
+        run = ios_actions.dispatch_and_find_run(
+            dispatch_client,
+            "org/repo",
+            "master",
+            "0.1.4",
+            "req-shell",
+            poll_seconds=0.01,
+            workflow_file=ios_actions.IOS_SHELL_WORKFLOW_FILE,
+        )
+        self.assertEqual(run["id"], 902)
+        self.assertEqual(
+            [c[1] for c in dispatch_client.calls if c[0] == "POST"],
+            ["/repos/org/repo/actions/workflows/ios-shell-unsigned.yml/dispatches"],
+        )
+
+        version = "0.1.4"
+        artifacts, downloads, _ = self.build_shell_artifact_fixtures(version)
+        fetch_client = FakeGitHubClient([shell_run, artifacts], downloads)
+        engine_out = self.root / "ios-actions" / "shell-fetch.ipa"
+        result = ios_actions.fetch(
+            version=version,
+            ref="master",
+            repo="org/repo",
+            engine_out=engine_out,
+            template_dir=None,
+            run_id=900,
+            timeout=60,
+            poll_seconds=0.01,
+            request_id="",
+            dry_run=False,
+            client=fetch_client,
+            flavor="ios-shell",
+        )
+        self.assertEqual(result["run_id"], 900)
+        self.assertTrue(engine_out.is_file())
+        self.assertIsNone(result["template"])
+
+    def test_inject_into_ipa_delegates_to_ios_inject_data(self) -> None:
+        ipa = self.root / "engine.ipa"
+        ipa.write_bytes(b"PKfake-ipa")
+        data_dir = self.root / "Data"
+        (data_dir / "BasicData").mkdir(parents=True)
+        (data_dir / "media.pak").write_bytes(b"PAK")
+        out = self.root / "full-out.ipa"
+        font = self.root / "font.otf"
+        font.write_bytes(b"FONT")
+
+        def fake_run_ok(cmd: list[str], **_: object) -> object:
+            target = Path(cmd[cmd.index("--out") + 1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"injected")
+            return mock.Mock(returncode=0, stdout="RELEASE_AUDIT_OK\n", stderr="")
+
+        with mock.patch.object(
+            ios_actions.subprocess, "run", side_effect=fake_run_ok
+        ) as run_mock:
+            returned = ios_actions.inject_into_ipa(
+                ipa, data_dir, out, font=font, force=True
+            )
+        self.assertEqual(returned, out)
+        cmd = run_mock.call_args.args[0]
+        self.assertTrue(any("ios_inject_data.py" in part for part in cmd))
+        self.assertIn(str(ipa), cmd)
+        self.assertIn(str(data_dir), cmd)
+        self.assertIn("--out", cmd)
+        self.assertIn(str(out), cmd)
+        self.assertIn("--font", cmd)
+        self.assertIn(str(font), cmd)
+        self.assertIn("--force", cmd)
+
+        with mock.patch.object(
+            ios_actions.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=1, stdout="", stderr="boom-audit"),
+        ):
+            with self.assertRaises(ios_actions.IosActionsError) as ctx:
+                ios_actions.inject_into_ipa(
+                    ipa, data_dir, self.root / "fail.ipa", force=True
+                )
+        self.assertIn("boom-audit", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -36,6 +36,10 @@ fn find_test_font() -> Option<Vec<u8>> {
         windir.join("Fonts/msyhbd.ttc"),
         windir.join("Fonts/arial.ttf"),
         windir.join("Fonts/segoeui.ttf"),
+        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+        PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
     ];
     for path in candidates {

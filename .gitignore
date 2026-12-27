@@ -33,6 +33,9 @@
 /android-shell/build/
 /android-shell/app/build/
 /android-shell/app/src/main/jniLibs/
+/ios-shell/ImoutoLife.xcodeproj/
+/ios-shell/build/
+/ios-shell/DerivedData/
 /android-shell/app/src/main/assets/
 __pycache__/
 *.pyc

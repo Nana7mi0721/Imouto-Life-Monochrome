@@ -210,6 +210,14 @@ PROFILES: dict[str, Profile] = {
         needs_data=True,
         native_dry_run=True,
     ),
+    "ios-shell": Profile(
+        "ios-shell",
+        "iOS Rust Metal 壳：Actions + 本地注入",
+        "拉取 ios-shell-unsigned.yml 构建的纯 Rust wolf-shell engine-only IPA，"
+        "本地通过 tools/inject-ios-data.sh 注入 Data/ 与 media.pak",
+        "tools/package/ios_actions.py --flavor ios-shell + tools/inject-ios-data.sh",
+        needs_data=True,
+    ),
 }
 
 MACROS: dict[str, tuple[str, ...]] = {
@@ -1005,6 +1013,13 @@ def append_option(args: list[str], flag: str, value: str | None = None) -> None:
 def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path:
     if opts.ios_out:
         return user_path(opts.ios_out)
+    if profile_name == "ios-shell":
+        return (
+            REPO_ROOT
+            / "work/out/dist/ios-shell-full"
+            / opts.version
+            / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
+        )
     if profile_name == "ios":
         return (
             REPO_ROOT
@@ -1018,7 +1033,13 @@ def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path
     return path.with_name(path.stem + "-full.ipa")
 
 
-def expected_ios_engine_ipa(opts: Options) -> Path:
+def expected_ios_engine_ipa(opts: Options, profile_name: str = "ios") -> Path:
+    if profile_name == "ios-shell":
+        return (
+            WORK_OUT
+            / "ios-actions"
+            / f"ImoutoLife-{opts.version}-shell-ios-arm64-unsigned.ipa"
+        )
     return (
         WORK_OUT
         / "ios-actions"
@@ -1181,6 +1202,64 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
         return commands
 
+    if profile_name == "ios-shell":
+        engine_out = expected_ios_engine_ipa(opts, "ios-shell")
+        actions_args = [
+            sys.executable,
+            str(REPO_ROOT / "tools/package/ios_actions.py"),
+            "--flavor",
+            "ios-shell",
+            "--version",
+            version,
+            "--engine-out",
+            str(engine_out),
+        ]
+        if opts.ios_ref:
+            actions_args.extend(["--ref", opts.ios_ref])
+        if opts.ios_run_id:
+            actions_args.extend(["--run-id", opts.ios_run_id])
+        if opts.dry_run:
+            actions_args.append("--dry-run")
+        if opts.no_rayburst:
+            actions_args.append("--no-rayburst")
+        commands.append(
+            Command(
+                "ios-shell-actions",
+                "GitHub Actions 构建 iOS Rust shell engine-only IPA",
+                actions_args,
+                native_dry_run=bool(opts.dry_run),
+            )
+        )
+
+        inject_script = to_posix_path(REPO_ROOT / "tools/inject-ios-data.sh")
+        output = expected_ios_output(opts, "ios-shell")
+        inject_args = [
+            bash,
+            inject_script,
+            shell_path(engine_out),
+            shell_path(injection_data_root(opts)),
+            "--out",
+            shell_path(output),
+        ]
+        font = find_ios_font(opts)
+        if font is not None:
+            inject_args.extend(["--font", shell_path(font)])
+        if opts.no_clean_text:
+            inject_args.append("--no-clean-text")
+        if opts.skip_build:
+            inject_args.append("--skip-build")
+        if opts.force:
+            inject_args.append("--force")
+        commands.append(
+            Command(
+                "ios-shell-inject",
+                "本地注入 Data 与 media.pak 生成完整 iOS shell IPA",
+                inject_args,
+                native_dry_run=False,
+            )
+        )
+        return commands
+
     script = {
         "cli": "tools/package.sh",
         "playable": "tools/package-playable.sh",
@@ -1321,7 +1400,8 @@ def preflight(
     needs_data_profiles = [profile for profile in profiles if profile.needs_data]
     if needs_data_profiles:
         only_injection = all(
-            profile.name in {"ios", "ios-inject"} for profile in needs_data_profiles
+            profile.name in {"ios", "ios-inject", "ios-shell"}
+            for profile in needs_data_profiles
         )
         data = (
             injection_data_root(opts)
@@ -1333,7 +1413,8 @@ def preflight(
         else:
             print(f"数据根: {data} [OK]")
         if not opts.no_clean_text and any(
-            p in {"godot", "android", "ios", "ios-inject"} for p in profile_names
+            p in {"godot", "android", "ios", "ios-inject", "ios-shell"}
+            for p in profile_names
         ):
             text_map = REPO_ROOT / "tools/package/text_cleanup_map.toml"
             if not text_map.is_file():
@@ -1545,6 +1626,62 @@ def preflight(
         if output.exists() and not opts.force:
             errors.append(f"iOS 输出已存在且未加 --force: {output}")
 
+    if "ios-shell" in profile_names:
+        github = inspect_github_env()
+        workflow_path = REPO_ROOT / ".github/workflows/ios-shell-unsigned.yml"
+        if not workflow_path.is_file():
+            errors.append(f"缺少 iOS shell Actions workflow: {workflow_path}")
+        if not github.get("repo"):
+            message = (
+                "未解析到 GitHub 仓库，无法触发 iOS shell Actions: "
+                f"{github.get('error') or '未知错误'}"
+            )
+            if for_dry_run:
+                warnings.append(message)
+            else:
+                errors.append(message)
+        elif not github.get("auth"):
+            message = (
+                "未找到 GitHub 凭据；请设置有 Actions 写权限的 GITHUB_TOKEN/GH_TOKEN、"
+                "配置 gh / Git Credential Manager，或写入 work/out/github_token.txt"
+            )
+            if for_dry_run:
+                warnings.append(message)
+            else:
+                errors.append(message)
+        else:
+            print(
+                f"GitHub Actions: {github['repo']} | "
+                f"凭据候选={','.join(github['auth'])} | ios-shell workflow=OK"
+            )
+        if opts.ios_ref:
+            try:
+                print(f"iOS Actions ref: {ios_actions.resolve_ref(opts.ios_ref)}")
+            except ios_actions.IosActionsError as exc:
+                errors.append(f"--ios-ref 无效: {exc}")
+        if opts.ios_run_id:
+            raw_run_id = str(opts.ios_run_id).strip()
+            if not raw_run_id.isdigit() or int(raw_run_id) <= 0:
+                errors.append(f"--ios-run-id 必须是正整数: {opts.ios_run_id!r}")
+            else:
+                print(f"iOS Actions 复用 run: #{int(raw_run_id)}")
+                if opts.ios_ref:
+                    warnings.append("已指定 --ios-run-id，--ios-ref 不参与本次下载。")
+        check_injection_data(
+            injection_data_root(opts),
+            "ios-shell",
+            godot_will_build="godot" in profile_names,
+        )
+        if opts.ios_font and not user_path(opts.ios_font).is_file():
+            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
+        elif not find_ios_font(opts):
+            warnings.append(
+                "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
+            )
+        output = expected_ios_output(opts, "ios-shell")
+        if output.exists() and not opts.force:
+            errors.append(f"iOS shell 输出已存在且未加 --force: {output}")
+
     if "ios-inject" in profile_names:
         if not opts.ios_ipa:
             errors.append("ios-inject 需要 --ios-ipa 指定 engine-only IPA。")
@@ -1579,7 +1716,7 @@ def preflight(
                 errors.append(
                     "--skip-build 但 godot/bin/android/arm64-v8a/libwolf_gdext.so 不存在。"
                 )
-        if any(name in profile_names for name in ("ios", "ios-inject")):
+        if any(name in profile_names for name in ("ios", "ios-inject", "ios-shell")):
             if not opts.no_clean_text and not (
                 REPO_ROOT / f"target/release/wolf-cli{exe_ext}"
             ).is_file():
@@ -1904,6 +2041,11 @@ def run_profile(name: str, opts: Options) -> int:
             if output.is_file():
                 sums = write_ios_checksums(output)
                 print(f"==> [ios] 校验和已更新: {rel(sums)}")
+        elif profile_name == "ios-shell":
+            output = expected_ios_output(run_opts, "ios-shell")
+            if output.is_file():
+                sums = write_ios_checksums(output)
+                print(f"==> [ios-shell] 校验和已更新: {rel(sums)}")
 
     verify_failures = 0
     if run_opts.verify and succeeded_profiles:
@@ -1923,19 +2065,47 @@ check_low_integrity = artifact_verify.check_low_integrity
 
 
 def archive_specs(profile_name: str, version: str) -> list[Artifact]:
+    if profile_name == "ios-shell":
+        base = REPO_ROOT / "work/out/dist/ios-shell-full" / version
+        return [
+            Artifact(
+                base / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa",
+                "zip",
+            ),
+            Artifact(base / "SHA256SUMS.txt", "checksums"),
+        ]
     return artifact_verify.archive_specs(profile_name, version, repo_root=REPO_ROOT)
 
 
 def specs_for_profiles(
     profile_names: Iterable[str], opts: Options, ios_output: Path | None = None
 ) -> list[Artifact]:
-    return artifact_verify.specs_for_profiles(
-        profile_names,
-        opts,
-        ios_output=ios_output,
-        repo_root=REPO_ROOT,
-        expected_ios_output_fn=expected_ios_output,
+    names = list(profile_names)
+    extra: list[Artifact] = []
+    if "ios-shell" in names:
+        names.remove("ios-shell")
+        target = (
+            expected_ios_output(opts, "ios-shell")
+            if opts.ios_out
+            else archive_specs("ios-shell", opts.version)[0].path
+        )
+        extra.extend(
+            [Artifact(target, "zip"), Artifact(target.parent / "SHA256SUMS.txt", "checksums")]
+        )
+    specs = list(
+        artifact_verify.specs_for_profiles(
+            names,
+            opts,
+            ios_output=ios_output,
+            repo_root=REPO_ROOT,
+            expected_ios_output_fn=expected_ios_output,
+        )
     )
+    specs.extend(extra)
+    deduped: dict[Path, Artifact] = {}
+    for spec in specs:
+        deduped.setdefault(spec.path, spec)
+    return list(deduped.values())
 
 
 def verify_checksums(path: Path, summary: CheckSummary) -> bool:
@@ -1953,7 +2123,7 @@ def verify_specs(specs: Sequence[Artifact], strict: bool) -> CheckSummary:
 def run_release_audit_for_profiles(
     profile_names: Sequence[str], opts: Options, *, strict: bool
 ) -> int:
-    return artifact_verify.run_release_audit_for_profiles(
+    failures = artifact_verify.run_release_audit_for_profiles(
         profile_names,
         opts,
         strict=strict,
@@ -1961,29 +2131,87 @@ def run_release_audit_for_profiles(
         rel_fn=rel,
         expected_ios_output_fn=expected_ios_output,
     )
+    if "ios-shell" in profile_names:
+        out_file = expected_ios_output(opts, "ios-shell")
+        if out_file.is_file():
+            audit_tool = REPO_ROOT / "tools/release_audit.py"
+            args = [
+                sys.executable,
+                str(audit_tool),
+                "--dist",
+                str(out_file),
+                "--platform",
+                "ios",
+            ]
+            sums = out_file.parent / "SHA256SUMS.txt"
+            if sums.is_file():
+                args.extend(["--dist", str(sums)])
+            proc = subprocess.run(
+                args,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            lines = [
+                line.strip()
+                for line in (proc.stdout or "").splitlines()
+                if line.strip()
+            ]
+            head = lines[0] if lines else f"exit={proc.returncode}"
+            label = f"ios-shell ({rel(out_file)})"
+            print(f"  {'OK' if proc.returncode == 0 else 'FAIL'}   {label}: {head}")
+            if proc.returncode != 0:
+                for extra in lines[1:]:
+                    print(f"       {extra}")
+                failures += 1
+    return failures
 
 
 def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> int:
-    return artifact_verify.verify_many(
-        profile_names,
-        opts,
-        strict,
-        repo_root=REPO_ROOT,
-        rel_fn=rel,
-        expected_ios_output_fn=expected_ios_output,
-        print_environment_fn=print_environment,
+    print()
+    print("==> 产物校验")
+    print_environment(opts)
+    specs = specs_for_profiles(profile_names, opts)
+    summary = verify_specs(specs, strict=strict)
+    audit_failures = run_release_audit_for_profiles(
+        profile_names, opts, strict=strict
     )
+    print()
+    print(
+        f"校验汇总: checked={summary.checked} missing={summary.missing} "
+        f"failed={summary.failed} hashed={summary.hashed} audit_failed={audit_failures}"
+    )
+    return 1 if (summary.failed or audit_failures) else 0
 
 
 def run_verify_all(opts: Options) -> int:
-    return artifact_verify.run_verify_all(
-        opts,
-        profile_names=tuple(PROFILES),
-        repo_root=REPO_ROOT,
-        rel_fn=rel,
-        expected_ios_output_fn=expected_ios_output,
-        print_environment_fn=print_environment,
+    names = [
+        name
+        for name in PROFILES
+        if name not in {"ios-inject", "media-stage"}
+    ]
+    if opts.ios_ipa or opts.ios_out:
+        names.append("ios-inject")
+    specs = specs_for_profiles(names, opts)
+    print("==> 检查所有已知产物的结构、大小、SHA-256 与 release_audit")
+    print_environment(opts)
+    existing = [spec for spec in specs if spec.path.exists()]
+    if not existing:
+        print("当前没有任何已构建产物；请先运行 --profile <name>。")
+        return 0
+    summary = verify_specs(specs, strict=False)
+    audit_failures = run_release_audit_for_profiles(
+        names, opts, strict=False
     )
+    print()
+    print(
+        f"校验汇总: checked={summary.checked} missing={summary.missing} "
+        f"failed={summary.failed} hashed={summary.hashed} audit_failed={audit_failures}"
+    )
+    return 1 if (summary.failed or audit_failures) else 0
 
 
 def run_deep_diagnostics(opts: Options) -> int:
@@ -2181,7 +2409,7 @@ def interactive_options(
         opts.skip_build = prompt_yes(
             "复用已有 release 产物（--skip-build）？", bool(config.get("skip_build", False))
         )
-    if profile_name == "ios":
+    if profile_name in ("ios", "ios-shell"):
         opts.ios_ref = prompt(
             "iOS Actions 触发分支/标签（留空=当前分支）", opts.ios_ref
         )
@@ -2206,7 +2434,7 @@ def interactive_options(
         opts.force = prompt_yes("覆盖已存在的输出 IPA（--force）？", False)
     elif profile_name not in ("verify",):
         opts.force = prompt_yes("覆盖已存在的输出目录/缓存（--force）？", False)
-    if profile_name in {"godot", "android", "ios", "ios-inject"}:
+    if profile_name in {"godot", "android", "ios", "ios-inject", "ios-shell"}:
         opts.no_clean_text = prompt_yes(
             "跳过显示文本清洗（--no-clean-text）？", False
         )
@@ -2265,6 +2493,7 @@ def _print_advanced_menu(ui: UI) -> None:
         ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入", "green"),
         ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data", "cyan"),
         ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),
+        ("8", "ios-shell      Rust + Metal iOS：Actions 壳 IPA + 本地注入", "green"),
         ("a", "all           五项全打（cli + playable + godot + android + ios）", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
@@ -2294,6 +2523,7 @@ def _advanced_menu_loop(ui: UI, base: Options, opts: Options, config: dict[str, 
         "5": "ios",
         "6": "ios-inject",
         "7": "windows-all",
+        "8": "ios-shell",
         "a": "all",
         "m": "media-stage",
     }
@@ -2329,7 +2559,7 @@ def _advanced_menu_loop(ui: UI, base: Options, opts: Options, config: dict[str, 
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-7、a、m、d、n、r、c、l 或 0。")
+            print("无效选择，请输入 1-8、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:

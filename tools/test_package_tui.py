@@ -1114,6 +1114,190 @@ class PackageTuiTests(unittest.TestCase):
         self.assertNotIn("ios-actions", executed)
         self.assertEqual(verified, [])
 
+    def test_ios_shell_profile_registered_without_changing_macros(self) -> None:
+        self.assertIn("ios-shell", package_tui.PROFILES)
+        self.assertIn("ios-shell", package_tui.ALL_PROFILE_CHOICES)
+        self.assertTrue(package_tui.PROFILES["ios-shell"].needs_data)
+        self.assertFalse(package_tui.PROFILES["ios-shell"].macos_only)
+        self.assertEqual(
+            package_tui.expand_profile("all"),
+            ["cli", "playable", "godot", "android", "ios"],
+        )
+        self.assertEqual(
+            package_tui.expand_profile("release"),
+            ["godot", "android", "ios"],
+        )
+        args = package_tui.parse_args(["--profile", "ios-shell", "--dry-run"])
+        self.assertEqual(args.profile, "ios-shell")
+
+    def test_ios_shell_build_commands_fetch_then_inject(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"PAK")
+        (data / "Save").mkdir()
+        (data / "Save" / "System.sav").write_bytes(b"System")
+        font = self.root / "font.otf"
+        font.write_bytes(b"FONT")
+
+        opts = package_tui.Options(
+            version="0.1.4",
+            data_root=str(data),
+            dry_run=True,
+            skip_build=True,
+            force=True,
+            no_clean_text=True,
+            no_rayburst=True,
+            ios_ref="release",
+            ios_font=str(font),
+        )
+        with mock.patch.object(package_tui, "find_ios_font", return_value=font):
+            commands = package_tui.build_commands("ios-shell", opts, "bash")
+        self.assertIsNotNone(commands)
+        assert commands is not None
+        self.assertEqual(
+            [cmd.profile for cmd in commands],
+            ["ios-shell-actions", "ios-shell-inject"],
+        )
+        actions, inject = commands
+        self.assertTrue(actions.native_dry_run)
+        self.assertTrue(any("ios_actions.py" in a for a in actions.argv))
+        self.assertIn("--flavor", actions.argv)
+        self.assertIn("ios-shell", actions.argv)
+        self.assertIn("--dry-run", actions.argv)
+        self.assertIn("--no-rayburst", actions.argv)
+        self.assertIn("--ref", actions.argv)
+        self.assertNotIn("--template-dir", actions.argv)
+        engine_arg = actions.argv[actions.argv.index("--engine-out") + 1]
+        self.assertTrue(
+            engine_arg.endswith("ImoutoLife-0.1.4-shell-ios-arm64-unsigned.ipa")
+        )
+
+        self.assertFalse(inject.native_dry_run)
+        self.assertTrue(any("inject-ios-data.sh" in a for a in inject.argv))
+        self.assertIn(package_tui.shell_path(engine_arg), inject.argv)
+        self.assertIn("--out", inject.argv)
+        out_arg = inject.argv[inject.argv.index("--out") + 1]
+        self.assertTrue(
+            out_arg.endswith(
+                "work/out/dist/ios-shell-full/0.1.4/ImoutoLife-0.1.4-shell-ios-arm64-full.ipa"
+            )
+            or "ios-shell-full" in out_arg.replace("\\", "/")
+        )
+        for flag in ("--font", "--no-clean-text", "--skip-build", "--force"):
+            self.assertIn(flag, inject.argv)
+
+        reuse = package_tui.Options(version="0.1.4", ios_run_id="12345")
+        cmds2 = package_tui.build_commands("ios-shell", reuse, "bash")
+        assert cmds2 is not None
+        self.assertIn("--run-id", cmds2[0].argv)
+        self.assertIn("12345", cmds2[0].argv)
+        self.assertNotIn("--dry-run", cmds2[0].argv)
+
+    def test_preflight_ios_shell_checks_workflow_and_staged_data(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"PAK")
+        (data / "Save").mkdir()
+        (data / "Save" / "System.sav").write_bytes(b"System")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        workflow = self.root / ".github/workflows/ios-shell-unsigned.yml"
+        workflow.write_text("name: test\n", encoding="utf-8")
+        (self.root / "tools/package").mkdir(parents=True)
+        (self.root / "tools/package/text_cleanup_map.toml").write_text(
+            "", encoding="utf-8"
+        )
+        opts = package_tui.Options(version="0.1.4", data_root=str(data))
+        healthy = {
+            "repo": "org/repo",
+            "error": "",
+            "auth": ["GITHUB_TOKEN"],
+            "workflow": True,
+        }
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui.platform, "system", return_value="Windows"),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "inspect_github_env", return_value=healthy),
+            mock.patch.object(package_tui, "find_ios_font", return_value=Path("font.otf")),
+        ):
+            errors, warnings = package_tui.preflight(
+                ["ios-shell"], opts, for_dry_run=False
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+
+            workflow.unlink()
+            errors_missing_wf, _ = package_tui.preflight(
+                ["ios-shell"], opts, for_dry_run=False
+            )
+            self.assertTrue(
+                any("ios-shell-unsigned.yml" in e for e in errors_missing_wf),
+                msg=errors_missing_wf,
+            )
+
+            workflow.write_text("name: test\n", encoding="utf-8")
+            (data / "media.pak").unlink()
+            errors_no_pak, _ = package_tui.preflight(
+                ["ios-shell"], opts, for_dry_run=False
+            )
+            self.assertTrue(
+                any("media.pak" in e for e in errors_no_pak), msg=errors_no_pak
+            )
+
+    def test_advanced_menu_key_8_routes_ios_shell_and_keeps_existing_keys(self) -> None:
+        out = io.StringIO()
+        seen_profiles: list[str] = []
+
+        def fake_interactive(
+            profile_name: str, base: package_tui.Options, cfg: dict[str, object]
+        ) -> None:
+            seen_profiles.append(profile_name)
+            return None
+
+        ui = package_tui.UI()
+        ui.console = None
+        with (
+            mock.patch("builtins.input", side_effect=["8", "0"]),
+            mock.patch.object(
+                package_tui, "interactive_options", side_effect=fake_interactive
+            ),
+            redirect_stdout(out),
+        ):
+            package_tui._advanced_menu_loop(
+                ui,
+                package_tui.Options(version="0.1.5"),
+                package_tui.Options(version="0.1.5"),
+                {},
+            )
+        self.assertEqual(seen_profiles, ["ios-shell"])
+        rendered = out.getvalue()
+        self.assertIn("ios-shell", rendered)
+        for key in ("1", "2", "3", "4", "5", "6", "7"):
+            self.assertIn(f"{key})", rendered)
+
+    def test_ios_shell_specs_and_verify_wrappers(self) -> None:
+        full_ipa = self.root / "ImoutoLife-0.1.4-shell-ios-arm64-full.ipa"
+        with zipfile.ZipFile(full_ipa, "w") as archive:
+            archive.writestr("Payload/ImoutoLife.app/Info.plist", b"<plist/>")
+            archive.writestr(
+                "Payload/ImoutoLife.app/Data/BasicData/Game.dat", b"game-data"
+            )
+        opts = package_tui.Options(
+            version="0.1.4", ios_out=str(full_ipa), verify=True
+        )
+        package_tui.write_ios_checksums(full_ipa)
+
+        specs = package_tui.specs_for_profiles(["ios-shell"], opts)
+        kinds = {spec.kind for spec in specs}
+        self.assertEqual(kinds, {"zip", "checksums"})
+        summary = package_tui.verify_specs(specs, strict=True)
+        self.assertEqual(summary.failed, 0)
+        self.assertGreaterEqual(summary.hashed, 1)
+
+        with mock.patch.object(package_tui, "print_environment"):
+            rc = package_tui.verify_many(["ios-shell"], opts, strict=True)
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
