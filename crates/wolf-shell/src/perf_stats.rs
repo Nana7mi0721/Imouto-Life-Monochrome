@@ -36,7 +36,7 @@ pub const LOGIC_FRAME_FLOOR_US: f64 = 16_667.0;
 static BENCH_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "windows")]
-mod win32_rss {
+pub(crate) mod win32_rss {
     use std::ffi::c_void;
     use std::mem::size_of;
 
@@ -65,7 +65,7 @@ mod win32_rss {
         ) -> i32;
     }
 
-    pub(super) fn working_set_bytes() -> Option<u64> {
+    pub(crate) fn working_set_bytes() -> Option<u64> {
         let cb = u32::try_from(size_of::<ProcessMemoryCounters>()).ok()?;
         let mut counters = ProcessMemoryCounters {
             cb,
@@ -99,7 +99,7 @@ mod win32_rss {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-mod apple_rss {
+pub(crate) mod apple_rss {
     #![allow(unsafe_code)]
 
     use core::mem::{offset_of, size_of};
@@ -188,7 +188,7 @@ mod apple_rss {
         ) -> i32;
     }
 
-    pub(super) fn phys_footprint_bytes() -> Option<u64> {
+    pub(crate) fn phys_footprint_bytes() -> Option<u64> {
         // SAFETY: `mach_task_self_` is a valid Mach task name port for this process
         // initialized by libSystem. `info` is a valid writable `#[repr(C)]` buffer of
         // `size_of::<TaskVmInfoData>()` bytes and `TASK_VM_INFO_COUNT` `natural_t` words
@@ -245,32 +245,9 @@ pub fn parse_proc_status_vm_rss_bytes(contents: &str) -> Option<u64> {
 /// Returns `None` on unsupported platforms or if the OS query fails.
 #[must_use]
 pub fn current_process_rss_bytes() -> Option<u64> {
-    #[cfg(target_os = "windows")]
-    {
-        win32_rss::working_set_bytes()
-    }
+    use crate::platform::{CurrentPlatform, PlatformServices};
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let contents = fs::read_to_string("/proc/self/status").ok()?;
-        parse_proc_status_vm_rss_bytes(&contents)
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        apple_rss::phys_footprint_bytes()
-    }
-
-    #[cfg(not(any(
-        target_os = "windows",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    {
-        None
-    }
+    CurrentPlatform::process_rss_bytes()
 }
 
 /// Accumulates startup latency, per-frame timings, atlas upload counts, and periodic

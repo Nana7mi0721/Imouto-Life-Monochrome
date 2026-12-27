@@ -1,0 +1,112 @@
+//! macOS desktop platform specialization.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use crate::config::legacy_godot_config_in_appdata;
+use crate::frame_pacing::RefreshPlatform;
+use crate::platform::{desktop, PlatformServices, APP_CONFIG_DIR_NAME};
+
+/// Ordered macOS system CJK font paths in descending priority.
+pub const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+];
+
+/// Read-only macOS system font directory prefixes eligible for read-only `mmap`.
+pub const READONLY_FONT_PREFIXES: &[&str] = &["/System/Library/Fonts/", "/Library/Fonts/"];
+
+/// Resolves `~/Library/Application Support/ImoutoLifeMonochrome` from `HOME`.
+#[must_use]
+pub fn config_dir_from_home(home: Option<&OsStr>) -> Option<PathBuf> {
+    let base = home.filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(base)
+            .join("Library")
+            .join("Application Support")
+            .join(APP_CONFIG_DIR_NAME),
+    )
+}
+
+/// Resolves the legacy Godot `frontend.cfg` path under `~/Library/Application Support`.
+#[must_use]
+pub fn legacy_godot_config_from_home(home: Option<&OsStr>) -> Option<PathBuf> {
+    let base = home.filter(|v| !v.is_empty())?;
+    Some(legacy_godot_config_in_appdata(
+        &Path::new(base).join("Library").join("Application Support"),
+    ))
+}
+
+/// Returns the first existing macOS CJK font from [`CJK_FONT_CANDIDATES`].
+#[must_use]
+pub fn discover_system_font() -> Option<PathBuf> {
+    CJK_FONT_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// macOS implementation of [`PlatformServices`].
+pub struct MacosPlatform;
+
+impl PlatformServices for MacosPlatform {
+    const NAME: &'static str = "macos";
+    const IS_MOBILE: bool = desktop::IS_MOBILE;
+    const REFRESH_PLATFORM: RefreshPlatform = desktop::REFRESH_PLATFORM;
+
+    fn supports_window_icon() -> bool {
+        desktop::SUPPORTS_WINDOW_ICON
+    }
+
+    fn persists_window_rect() -> bool {
+        desktop::PERSISTS_WINDOW_RECT
+    }
+
+    fn uses_native_desktop_dialog() -> bool {
+        desktop::USES_NATIVE_DESKTOP_DIALOG
+    }
+
+    fn config_dir() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME");
+        config_dir_from_home(home.as_deref())
+    }
+
+    fn legacy_godot_config() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME");
+        let candidate = legacy_godot_config_from_home(home.as_deref())?;
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn cjk_font_candidates() -> &'static [&'static str] {
+        CJK_FONT_CANDIDATES
+    }
+
+    fn readonly_font_prefixes() -> &'static [&'static str] {
+        READONLY_FONT_PREFIXES
+    }
+
+    fn discover_system_font() -> Option<PathBuf> {
+        discover_system_font()
+    }
+
+    fn process_rss_bytes() -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::perf_stats::apple_rss::phys_footprint_bytes()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    fn should_block_gpu_work(
+        lifecycle_paused: bool,
+        bridge_suspended: bool,
+        bridge_activity_paused: bool,
+    ) -> bool {
+        desktop::should_block_gpu_work(lifecycle_paused, bridge_suspended, bridge_activity_paused)
+    }
+}

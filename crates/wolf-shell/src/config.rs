@@ -457,35 +457,9 @@ pub fn legacy_godot_config_in_appdata(appdata: &Path) -> PathBuf {
 /// `$XDG_DATA_HOME` / `~/.local/share`).
 #[must_use]
 pub fn discover_legacy_godot_config() -> Option<PathBuf> {
-    if cfg!(target_os = "windows") {
-        let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
-        let candidate = legacy_godot_config_in_appdata(Path::new(&appdata));
-        return candidate.is_file().then_some(candidate);
-    }
-    if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-        let candidate = legacy_godot_config_in_appdata(
-            &Path::new(&home).join("Library").join("Application Support"),
-        );
-        return candidate.is_file().then_some(candidate);
-    }
-    if cfg!(target_os = "linux") {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| Path::new(&h).join(".local").join("share"))
-            })?;
-        let candidate = base
-            .join("godot")
-            .join("app_userdata")
-            .join("妹！生活 ～单色～")
-            .join(CONFIG_FILENAME);
-        return candidate.is_file().then_some(candidate);
-    }
-    None
+    use crate::platform::{CurrentPlatform, PlatformServices};
+
+    CurrentPlatform::legacy_godot_config()
 }
 
 /// Writes UTF-8 text atomically using a unique PID/sequence sibling `.tmp` file followed

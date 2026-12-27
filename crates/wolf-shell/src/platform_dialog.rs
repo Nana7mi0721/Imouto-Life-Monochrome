@@ -1,8 +1,12 @@
-//! Zero-dependency native file open/save dialog wrapper for `wolf-shell`.
+//! Cross-platform native file open/save dialog wrapper for `wolf-shell`.
 //!
-//! Uses `comdlg32`'s `GetOpenFileNameW` / `GetSaveFileNameW` directly on Windows
-//! without external crates, and provides pure UTF-16 filter encoding and filename
-//! sanitization helpers testable on every platform.
+//! Uses `rfd::FileDialog` on desktop platforms (Windows `IFileDialog`, macOS
+//! `NSOpenPanel`/`NSSavePanel`, Linux `xdg-portal` without `gtk3`). Mobile
+//! targets (Android/iOS) return an error because they use platform document
+//! pickers (SAF / `UIDocumentPickerViewController`).
+//!
+//! Pure Win32 filter encoding, cross-platform extension extraction, and
+//! filename sanitization helpers remain available and testable on every target.
 
 use std::path::{Path, PathBuf};
 
@@ -84,6 +88,35 @@ pub fn encode_win32_filter(pairs: &[(&str, &str)]) -> Vec<u16> {
     out
 }
 
+/// Extracts bare file extensions (without `*.` prefix) from a Win32-style
+/// semicolon-delimited filter pattern (e.g. `"*.zip;*.sav"` -> `["zip", "sav"]`).
+///
+/// Wildcard-all entries (`"*.*"`, `"*"`) and empty segments are skipped so the
+/// result can be passed directly to `rfd::FileDialog::add_filter` without
+/// producing invalid extensions on macOS `setAllowedFileTypes` or XDG portals.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+fn extract_filter_extensions(pattern: &str) -> Vec<&str> {
+    pattern
+        .split(';')
+        .map(str::trim)
+        .filter_map(|token| {
+            if token.is_empty() || token == "*" || token == "*.*" {
+                return None;
+            }
+            let ext = token
+                .strip_prefix("*.")
+                .or_else(|| token.strip_prefix('.'))
+                .unwrap_or(token)
+                .trim();
+            if ext.is_empty() || ext == "*" {
+                None
+            } else {
+                Some(ext)
+            }
+        })
+        .collect()
+}
+
 /// Sanitizes a suggested default filename for pre-filling a save dialog buffer.
 ///
 /// Discards any leading directory components (`/` or `\`), strips control
@@ -111,14 +144,10 @@ pub fn sanitize_default_filename(raw: &str, fallback: &str) -> String {
 
 /// Opens a native OS file picker for `kind`, optionally starting inside `initial_dir`.
 ///
-/// Defaults to no explicit owner window handle (`owner_hwnd = None`). Callers with an
-/// active host window should prefer [`pick_file_with_owner`] on Windows so the common
-/// dialog is truly modal to the main window.
-///
 /// Returns:
 /// - `Ok(Some(path))` when the user confirmed a file path.
 /// - `Ok(None)` when the user dismissed or cancelled the dialog.
-/// - `Err(message)` when the platform dialog is unavailable or returned an OS error.
+/// - `Err(message)` when the platform dialog is unavailable (for example on mobile).
 pub fn pick_file(
     kind: FileDialogKind,
     initial_dir: Option<&Path>,
@@ -126,14 +155,14 @@ pub fn pick_file(
     pick_file_with_owner(kind, initial_dir, None)
 }
 
-/// Opens a native OS file picker for `kind`, optionally starting inside `initial_dir`
-/// and parented to `owner_hwnd` (a Win32 `HWND` cast to `isize`).
+/// Opens a native OS file picker for `kind`, optionally starting inside `initial_dir`.
 ///
-/// On Windows, passing `Some(hwnd)` populates `OPENFILENAMEW.hwndOwner` so the modal
-/// dialog stays above fullscreen windows and prevents main-window re-entrancy while the
-/// dialog pumps Win32 messages. The process working directory is always captured before
-/// invoking the dialog and restored unconditionally on return because `OFN_NOCHANGEDIR`
-/// has no effect on `GetOpenFileNameW`.
+/// `owner_hwnd` is retained for API compatibility with host callers; this crate
+/// enforces `#![deny(unsafe_code)]`, so the cross-platform `rfd::FileDialog`
+/// backend runs modally without borrowing a raw `HWND` via `unsafe`.
+///
+/// On Windows, the process working directory is captured before invoking the
+/// dialog and restored unconditionally on return so relative paths never drift.
 pub fn pick_file_with_owner(
     kind: FileDialogKind,
     initial_dir: Option<&Path>,
@@ -174,243 +203,50 @@ fn capture_cwd_guard() -> RestoreGuard<impl FnOnce()> {
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod platform_impl {
-    use std::ffi::{c_void, OsString};
-    use std::mem;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
-    use std::ptr;
 
     use super::{
-        default_extension_for, dialog_title_for, encode_win32_filter, filter_pairs_for,
-        sanitize_default_filename, FileDialogKind,
+        dialog_title_for, extract_filter_extensions, filter_pairs_for, sanitize_default_filename,
+        FileDialogKind,
     };
 
-    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
-    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
-    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-    const OFN_EXPLORER: u32 = 0x0008_0000;
-
-    /// UTF-16 file path buffer capacity (32 Ki code units, covering Win32 extended paths).
-    const FILE_BUFFER_LEN: usize = 32_768;
-
-    #[repr(C)]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: isize,
-        h_instance: isize,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: *const c_void,
-        lp_template_name: *const u16,
-        pv_reserved: *mut c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
-
-    #[allow(unsafe_code)]
-    #[link(name = "comdlg32")]
-    extern "system" {
-        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-        fn CommDlgExtendedError() -> u32;
-    }
-
-    fn encode_wide_nul(text: &str) -> Vec<u16> {
-        text.encode_utf16()
-            .filter(|&u| u != 0)
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn encode_path_nul(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .filter(|&u| u != 0)
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn build_open_file_name_w(
-        owner_hwnd: Option<isize>,
-        filter_w: &[u16],
-        title_w: &[u16],
-        def_ext_w: Option<&[u16]>,
-        initial_dir_w: Option<&[u16]>,
-        file_buf: &mut [u16],
-        flags: u32,
-    ) -> OpenFileNameW {
-        OpenFileNameW {
-            l_struct_size: mem::size_of::<OpenFileNameW>() as u32,
-            hwnd_owner: owner_hwnd.unwrap_or(0),
-            h_instance: 0,
-            lpstr_filter: filter_w.as_ptr(),
-            lpstr_custom_filter: ptr::null_mut(),
-            n_max_cust_filter: 0,
-            n_filter_index: 1,
-            lpstr_file: file_buf.as_mut_ptr(),
-            n_max_file: file_buf.len() as u32,
-            lpstr_file_title: ptr::null_mut(),
-            n_max_file_title: 0,
-            lpstr_initial_dir: initial_dir_w.map_or(ptr::null(), |v| v.as_ptr()),
-            lpstr_title: title_w.as_ptr(),
-            flags,
-            n_file_offset: 0,
-            n_file_extension: 0,
-            lpstr_def_ext: def_ext_w.map_or(ptr::null(), |v| v.as_ptr()),
-            l_cust_data: 0,
-            lpfn_hook: ptr::null(),
-            lp_template_name: ptr::null(),
-            pv_reserved: ptr::null_mut(),
-            dw_reserved: 0,
-            flags_ex: 0,
-        }
-    }
-
-    #[allow(unsafe_code)]
     pub(super) fn pick_file(
         kind: FileDialogKind,
         initial_dir: Option<&Path>,
-        owner_hwnd: Option<isize>,
+        _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
-        // Save CWD before entering `GetOpenFileNameW` / `GetSaveFileNameW` and restore
-        // it unconditionally on exit: Microsoft docs note `OFN_NOCHANGEDIR` has no
-        // effect for `GetOpenFileNameW`, which would otherwise drift relative save paths.
+        #[cfg(target_os = "windows")]
         let _cwd_guard = super::capture_cwd_guard();
 
-        let filter_w = encode_win32_filter(filter_pairs_for(&kind));
-        let title_w = encode_wide_nul(dialog_title_for(&kind));
-        let def_ext_w = default_extension_for(&kind).map(encode_wide_nul);
-        let initial_dir_w = initial_dir.filter(|dir| dir.is_dir()).map(encode_path_nul);
+        let mut dialog = rfd::FileDialog::new().set_title(dialog_title_for(&kind));
+        if let Some(dir) = initial_dir.filter(|dir| dir.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
 
-        let mut file_buf = vec![0u16; FILE_BUFFER_LEN];
-        let is_open = match &kind {
-            FileDialogKind::OpenSaveOrZip => true,
-            FileDialogKind::SaveZip { default_name } => {
-                prefill_filename(&mut file_buf, default_name, "saves.zip");
-                false
+        for &(label, pattern) in filter_pairs_for(&kind) {
+            let exts = extract_filter_extensions(pattern);
+            if !exts.is_empty() {
+                dialog = dialog.add_filter(label, &exts);
             }
-            FileDialogKind::SaveSingleSav { default_name } => {
-                prefill_filename(&mut file_buf, default_name, "SaveData01.sav");
-                false
-            }
+        }
+
+        let selected = match &kind {
+            FileDialogKind::OpenSaveOrZip => dialog.pick_file(),
+            FileDialogKind::SaveZip { default_name } => dialog
+                .set_file_name(sanitize_default_filename(default_name, "saves.zip"))
+                .save_file(),
+            FileDialogKind::SaveSingleSav { default_name } => dialog
+                .set_file_name(sanitize_default_filename(default_name, "SaveData01.sav"))
+                .save_file(),
         };
 
-        let flags = if is_open {
-            OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST
-        } else {
-            OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT
-        };
-
-        let mut ofn = build_open_file_name_w(
-            owner_hwnd,
-            &filter_w,
-            &title_w,
-            def_ext_w.as_deref(),
-            initial_dir_w.as_deref(),
-            &mut file_buf,
-            flags,
-        );
-
-        // SAFETY: `ofn` matches the exact Win32 `OPENFILENAMEW` layout; all referenced
-        // UTF-16 buffers (`filter_w`, `title_w`, `def_ext_w`, `initial_dir_w`, `file_buf`)
-        // remain alive and properly NUL-terminated for the entire synchronous Win32 call.
-        let ok = unsafe {
-            if is_open {
-                GetOpenFileNameW(&mut ofn)
-            } else {
-                GetSaveFileNameW(&mut ofn)
-            }
-        };
-
-        if ok != 0 {
-            let nul_pos = file_buf.iter().position(|&u| u == 0).unwrap_or(0);
-            if nul_pos == 0 {
-                return Ok(None);
-            }
-            let selected = OsString::from_wide(&file_buf[..nul_pos]);
-            return Ok(Some(PathBuf::from(selected)));
-        }
-
-        // SAFETY: `CommDlgExtendedError` reads thread-local common-dialog status with no
-        // pointer arguments or aliasing requirements.
-        let code = unsafe { CommDlgExtendedError() };
-        if code == 0 {
-            Ok(None)
-        } else {
-            Err(format!(
-                "系统文件对话框失败 (CommDlgExtendedError = 0x{code:04X})"
-            ))
-        }
-    }
-
-    fn prefill_filename(buf: &mut [u16], raw: &str, fallback: &str) {
-        let safe = sanitize_default_filename(raw, fallback);
-        let wide: Vec<u16> = safe.encode_utf16().collect();
-        let copy_len = wide.len().min(buf.len().saturating_sub(1));
-        buf[..copy_len].copy_from_slice(&wide[..copy_len]);
-        buf[copy_len] = 0;
-    }
-
-    #[cfg(test)]
-    mod layout_tests {
-        use super::*;
-
-        #[test]
-        fn open_file_name_w_matches_win32_abi_size() {
-            #[cfg(target_pointer_width = "64")]
-            assert_eq!(mem::size_of::<OpenFileNameW>(), 152);
-            #[cfg(target_pointer_width = "32")]
-            assert_eq!(mem::size_of::<OpenFileNameW>(), 88);
-        }
-
-        #[test]
-        fn open_file_name_w_populates_owner_hwnd() {
-            let filter_w = encode_win32_filter(&[("ZIP", "*.zip")]);
-            let title_w = encode_wide_nul("title");
-            let mut file_buf = vec![0u16; 64];
-
-            let unowned = build_open_file_name_w(
-                None,
-                &filter_w,
-                &title_w,
-                None,
-                None,
-                &mut file_buf,
-                OFN_EXPLORER,
-            );
-            assert_eq!(unowned.hwnd_owner, 0);
-
-            let owned = build_open_file_name_w(
-                Some(0x0012_3456),
-                &filter_w,
-                &title_w,
-                None,
-                None,
-                &mut file_buf,
-                OFN_EXPLORER,
-            );
-            assert_eq!(owned.hwnd_owner, 0x0012_3456);
-        }
+        Ok(selected)
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 mod platform_impl {
     use std::path::{Path, PathBuf};
 
@@ -421,7 +257,7 @@ mod platform_impl {
         _initial_dir: Option<&Path>,
         _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
-        Err("当前平台暂未接入系统文件选择器".to_owned())
+        Err("native desktop file dialog is not used on mobile platforms".to_string())
     }
 }
 
@@ -508,6 +344,30 @@ mod tests {
             assert!(encoded.len() >= 4);
             assert_eq!(&encoded[encoded.len() - 2..], &[0, 0]);
         }
+    }
+
+    #[test]
+    fn extract_filter_extensions_parses_patterns_and_skips_wildcards() {
+        assert_eq!(extract_filter_extensions("*.zip;*.sav"), vec!["zip", "sav"]);
+        assert_eq!(extract_filter_extensions("*.zip"), vec!["zip"]);
+        assert_eq!(
+            extract_filter_extensions(" *.sav ; *.* ; * ; "),
+            vec!["sav"]
+        );
+        assert_eq!(extract_filter_extensions(".sav;zip"), vec!["sav", "zip"]);
+        assert!(extract_filter_extensions("*.*").is_empty());
+        assert!(extract_filter_extensions("*").is_empty());
+        assert!(extract_filter_extensions("").is_empty());
+
+        let open_exts: Vec<Vec<&str>> = filter_pairs_for(&FileDialogKind::OpenSaveOrZip)
+            .iter()
+            .map(|&(_, pat)| extract_filter_extensions(pat))
+            .filter(|v| !v.is_empty())
+            .collect();
+        assert_eq!(
+            open_exts,
+            vec![vec!["zip", "sav"], vec!["zip"], vec!["sav"]]
+        );
     }
 
     #[test]

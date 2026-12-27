@@ -1,5 +1,5 @@
 //! Gamepad input routing, virtual right-stick cursor, trigger hysteresis, and
-//! zero-dependency Windows XInput polling for `wolf-shell`.
+//! cross-platform `gilrs` gamepad polling (no-op stub on mobile) for `wolf-shell`.
 //!
 //! Matches `GamepadCursorOverlay.gd` pixel-for-pixel for the 1024x576 virtual
 //! reticle curve, idle hide/fade timing, and real-mouse takeover, while keeping
@@ -806,70 +806,101 @@ pub fn normalize_xinput_trigger(raw: u8) -> f32 {
     (f32::from(raw) / 255.0).clamp(0.0, 1.0)
 }
 
-#[cfg(target_os = "windows")]
-mod native_xinput {
-    use std::ffi::c_void;
-    use std::mem;
+/// Normalizes `gilrs` right-stick axes (`+Y` up across platforms) into `[-1.0..=1.0]`
+/// with `+Y` pointing down in screen coordinates.
+#[must_use]
+pub fn normalize_gilrs_right_stick(rx: f32, ry: f32) -> [f32; 2] {
+    let x = if rx.is_finite() {
+        rx.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    // `gilrs` reports +Y as stick up on all desktop backends; negate so +Y moves screen-down.
+    let y = if ry.is_finite() {
+        let negated = -ry;
+        if negated == 0.0 {
+            0.0
+        } else {
+            negated.clamp(-1.0, 1.0)
+        }
+    } else {
+        0.0
+    };
+    [x, y]
+}
 
-    use super::{normalize_xinput_right_stick, normalize_xinput_trigger, GamepadSnapshot};
+/// Normalizes a `gilrs` analog trigger reading into `0.0..=1.0`, falling back to `1.0`
+/// when only a digital press is reported.
+#[must_use]
+pub fn normalize_gilrs_trigger(analog: Option<f32>, is_pressed: bool) -> f32 {
+    let raw = match analog {
+        Some(value) if value.is_finite() => {
+            if is_pressed && value <= 0.0 {
+                1.0
+            } else {
+                value
+            }
+        }
+        _ if is_pressed => 1.0,
+        _ => 0.0,
+    };
+    raw.clamp(0.0, 1.0)
+}
 
-    const ERROR_SUCCESS: u32 = 0;
-    const XUSER_MAX_COUNT: u32 = 4;
+/// Host-side gamepad polling interface implemented by [`NativeGamepadPoller`].
+pub trait GamepadPoller {
+    /// Returns `true` when the underlying gamepad backend initialized successfully.
+    fn is_available(&self) -> bool;
+    /// Drains pending controller events and returns the active controller snapshot.
+    fn poll(&mut self) -> GamepadSnapshot;
+}
 
-    const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
-    const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
-    const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004;
-    const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008;
-    const XINPUT_GAMEPAD_START: u16 = 0x0010;
-    const XINPUT_GAMEPAD_BACK: u16 = 0x0020;
-    const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100;
-    const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200;
-    const XINPUT_GAMEPAD_A: u16 = 0x1000;
-    const XINPUT_GAMEPAD_B: u16 = 0x2000;
-    const XINPUT_GAMEPAD_X: u16 = 0x4000;
-    const XINPUT_GAMEPAD_Y: u16 = 0x8000;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod native_gamepad {
+    use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs};
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct XInputGamepad {
-        w_buttons: u16,
-        b_left_trigger: u8,
-        b_right_trigger: u8,
-        s_thumb_lx: i16,
-        s_thumb_ly: i16,
-        s_thumb_rx: i16,
-        s_thumb_ry: i16,
+    use super::{
+        normalize_gilrs_right_stick, normalize_gilrs_trigger, GamepadPoller, GamepadSnapshot,
+        INNER_DEADZONE,
+    };
+
+    const TRIGGER_ACTIVE_THRESHOLD: f32 = 0.05;
+
+    fn snapshot_from_gamepad(gamepad: Gamepad<'_>) -> GamepadSnapshot {
+        let lt_analog = gamepad.button_data(Button::LeftTrigger2).map(|d| d.value());
+        let rt_analog = gamepad
+            .button_data(Button::RightTrigger2)
+            .map(|d| d.value());
+        GamepadSnapshot {
+            connected: true,
+            dpad_up: gamepad.is_pressed(Button::DPadUp),
+            dpad_down: gamepad.is_pressed(Button::DPadDown),
+            dpad_left: gamepad.is_pressed(Button::DPadLeft),
+            dpad_right: gamepad.is_pressed(Button::DPadRight),
+            a: gamepad.is_pressed(Button::South),
+            b: gamepad.is_pressed(Button::East),
+            x: gamepad.is_pressed(Button::West),
+            y: gamepad.is_pressed(Button::North),
+            // In `gilrs`, `LeftTrigger`/`RightTrigger` are digital bumpers (LB/RB),
+            // while `LeftTrigger2`/`RightTrigger2` are analog triggers (LT/RT).
+            lb: gamepad.is_pressed(Button::LeftTrigger),
+            rb: gamepad.is_pressed(Button::RightTrigger),
+            back: gamepad.is_pressed(Button::Select),
+            start: gamepad.is_pressed(Button::Start),
+            lt: normalize_gilrs_trigger(lt_analog, gamepad.is_pressed(Button::LeftTrigger2)),
+            rt: normalize_gilrs_trigger(rt_analog, gamepad.is_pressed(Button::RightTrigger2)),
+            right_stick: normalize_gilrs_right_stick(
+                gamepad.value(Axis::RightStickX),
+                gamepad.value(Axis::RightStickY),
+            ),
+        }
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct XInputState {
-        dw_packet_number: u32,
-        gamepad: XInputGamepad,
-    }
-
-    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-
-    /// Confines DLL lookup strictly to `%SystemRoot%\System32` so an untrusted DLL
-    /// planted in the application directory or CWD cannot hijack XInput loading.
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-
-    #[allow(unsafe_code)]
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryExA(
-            lp_lib_file_name: *const u8,
-            h_file: *mut c_void,
-            dw_flags: u32,
-        ) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
-        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
-    }
-
-    /// Dynamically loaded Windows XInput poller (`xinput1_4.dll` with `xinput9_1_0.dll` fallback).
+    /// Cross-platform desktop gamepad poller backed by `gilrs`
+    /// (Windows, macOS, Linux, and Steam Deck).
     pub struct NativeGamepadPoller {
-        module: *mut c_void,
-        get_state: Option<XInputGetStateFn>,
+        gilrs: Option<Gilrs>,
+        active_id: Option<GamepadId>,
     }
 
     impl Default for NativeGamepadPoller {
@@ -881,134 +912,100 @@ mod native_xinput {
     impl std::fmt::Debug for NativeGamepadPoller {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("NativeGamepadPoller")
-                .field("available", &self.get_state.is_some())
+                .field("available", &self.gilrs.is_some())
+                .field("active_id", &self.active_id)
                 .finish()
         }
     }
 
     impl NativeGamepadPoller {
-        /// Attempts to load `xinput1_4.dll`, falling back to `xinput9_1_0.dll`, strictly
-        /// from `%SystemRoot%\System32`.
+        /// Initializes `gilrs`, degrading gracefully to unavailable on headless environments
+        /// or when device permissions prevent enumeration.
         #[must_use]
-        #[allow(unsafe_code)]
         pub fn new() -> Self {
-            const CANDIDATES: [&std::ffi::CStr; 2] = [c"xinput1_4.dll", c"xinput9_1_0.dll"];
-            for dll in CANDIDATES {
-                // SAFETY: `dll` is a static NUL-terminated ASCII DLL name, `h_file` is
-                // reserved and must be null, and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
-                // lookup to `%SystemRoot%\System32` to block DLL search-order hijacking.
-                let module = unsafe {
-                    LoadLibraryExA(
-                        dll.as_ptr().cast::<u8>(),
-                        std::ptr::null_mut(),
-                        LOAD_LIBRARY_SEARCH_SYSTEM32,
-                    )
-                };
-                if module.is_null() {
-                    continue;
-                }
-                // SAFETY: `module` is a valid HMODULE returned by `LoadLibraryExA` and the
-                // symbol name is a static NUL-terminated ASCII string.
-                let proc =
-                    unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
-                if !proc.is_null() {
-                    // SAFETY: `XInputGetState` has the exact Win32 ABI
-                    // `DWORD WINAPI XInputGetState(DWORD, XINPUT_STATE*)`.
-                    let get_state: XInputGetStateFn =
-                        unsafe { mem::transmute::<*const c_void, XInputGetStateFn>(proc) };
-                    return Self {
-                        module,
-                        get_state: Some(get_state),
-                    };
-                }
-                // SAFETY: `module` was returned non-null by `LoadLibraryExA` and is not retained.
-                unsafe {
-                    FreeLibrary(module);
-                }
-            }
-            Self {
-                module: std::ptr::null_mut(),
-                get_state: None,
-            }
+            let gilrs = Gilrs::new().ok();
+            let active_id = gilrs
+                .as_ref()
+                .and_then(|ctx| ctx.gamepads().next().map(|(id, _)| id));
+            Self { gilrs, active_id }
         }
 
-        /// Returns `true` if an XInput DLL was loaded and `XInputGetState` was resolved.
+        /// Returns `true` if `gilrs` initialized successfully.
         #[must_use]
         pub const fn is_available(&self) -> bool {
-            self.get_state.is_some()
+            self.gilrs.is_some()
         }
 
-        /// Polls XInput slots `0..4` and returns the first connected controller snapshot.
+        /// Drains pending `gilrs` events and returns the active connected controller snapshot.
         #[must_use]
-        #[allow(unsafe_code)]
-        pub fn poll(&self) -> GamepadSnapshot {
-            let Some(get_state) = self.get_state else {
+        pub fn poll(&mut self) -> GamepadSnapshot {
+            let Some(gilrs) = self.gilrs.as_mut() else {
                 return GamepadSnapshot::default();
             };
-            for user_index in 0..XUSER_MAX_COUNT {
-                let mut state = XInputState::default();
-                // SAFETY: `state` is a properly aligned, writable `XInputState` matching
-                // the Win32 `XINPUT_STATE` layout, and `self.module` stays loaded for `&self`.
-                let rc = unsafe { get_state(user_index, &mut state) };
-                if rc == ERROR_SUCCESS {
-                    let gp = state.gamepad;
-                    let btns = gp.w_buttons;
-                    return GamepadSnapshot {
-                        connected: true,
-                        dpad_up: (btns & XINPUT_GAMEPAD_DPAD_UP) != 0,
-                        dpad_down: (btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0,
-                        dpad_left: (btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0,
-                        dpad_right: (btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0,
-                        a: (btns & XINPUT_GAMEPAD_A) != 0,
-                        b: (btns & XINPUT_GAMEPAD_B) != 0,
-                        x: (btns & XINPUT_GAMEPAD_X) != 0,
-                        y: (btns & XINPUT_GAMEPAD_Y) != 0,
-                        lb: (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0,
-                        rb: (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0,
-                        back: (btns & XINPUT_GAMEPAD_BACK) != 0,
-                        start: (btns & XINPUT_GAMEPAD_START) != 0,
-                        lt: normalize_xinput_trigger(gp.b_left_trigger),
-                        rt: normalize_xinput_trigger(gp.b_right_trigger),
-                        right_stick: normalize_xinput_right_stick(gp.s_thumb_rx, gp.s_thumb_ry),
-                    };
+
+            while let Some(ev) = gilrs.next_event() {
+                match ev.event {
+                    EventType::Connected => {
+                        if self
+                            .active_id
+                            .and_then(|id| gilrs.connected_gamepad(id))
+                            .is_none()
+                        {
+                            self.active_id = Some(ev.id);
+                        }
+                    }
+                    EventType::Disconnected => {
+                        if self.active_id == Some(ev.id) {
+                            self.active_id = None;
+                        }
+                    }
+                    EventType::ButtonPressed(_, _) => {
+                        self.active_id = Some(ev.id);
+                    }
+                    EventType::ButtonChanged(_, value, _)
+                        if value.is_finite() && value >= TRIGGER_ACTIVE_THRESHOLD =>
+                    {
+                        self.active_id = Some(ev.id);
+                    }
+                    EventType::AxisChanged(_, value, _)
+                        if value.is_finite() && value.abs() > INNER_DEADZONE =>
+                    {
+                        self.active_id = Some(ev.id);
+                    }
+                    _ => {}
                 }
             }
-            GamepadSnapshot::default()
+
+            let active_connected = self
+                .active_id
+                .is_some_and(|id| gilrs.connected_gamepad(id).is_some());
+            if !active_connected {
+                self.active_id = gilrs.gamepads().next().map(|(id, _)| id);
+            }
+
+            self.active_id
+                .and_then(|id| gilrs.connected_gamepad(id))
+                .map(snapshot_from_gamepad)
+                .unwrap_or_default()
         }
     }
 
-    impl Drop for NativeGamepadPoller {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            if !self.module.is_null() {
-                // SAFETY: `self.module` was returned non-null by `LoadLibraryExA` and is freed
-                // exactly once here while no `XInputGetState` call can observe it afterward.
-                unsafe {
-                    FreeLibrary(self.module);
-                }
-                self.module = std::ptr::null_mut();
-                self.get_state = None;
-            }
+    impl GamepadPoller for NativeGamepadPoller {
+        fn is_available(&self) -> bool {
+            NativeGamepadPoller::is_available(self)
         }
-    }
 
-    #[cfg(test)]
-    mod layout_tests {
-        use super::*;
-
-        #[test]
-        fn xinput_struct_sizes_match_win32_abi() {
-            assert_eq!(mem::size_of::<XInputGamepad>(), 12);
-            assert_eq!(mem::size_of::<XInputState>(), 16);
+        fn poll(&mut self) -> GamepadSnapshot {
+            NativeGamepadPoller::poll(self)
         }
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-mod native_xinput {
-    use super::GamepadSnapshot;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod native_gamepad {
+    use super::{GamepadPoller, GamepadSnapshot};
 
-    /// No-op native gamepad poller on non-Windows targets.
+    /// No-op native gamepad poller on mobile targets.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct NativeGamepadPoller;
 
@@ -1019,7 +1016,7 @@ mod native_xinput {
             Self
         }
 
-        /// Always returns `false` on non-Windows targets.
+        /// Always returns `false` on mobile targets.
         #[must_use]
         pub const fn is_available(&self) -> bool {
             false
@@ -1027,13 +1024,23 @@ mod native_xinput {
 
         /// Always returns a disconnected [`GamepadSnapshot`].
         #[must_use]
-        pub fn poll(&self) -> GamepadSnapshot {
+        pub fn poll(&mut self) -> GamepadSnapshot {
             GamepadSnapshot::default()
+        }
+    }
+
+    impl GamepadPoller for NativeGamepadPoller {
+        fn is_available(&self) -> bool {
+            NativeGamepadPoller::is_available(self)
+        }
+
+        fn poll(&mut self) -> GamepadSnapshot {
+            NativeGamepadPoller::poll(self)
         }
     }
 }
 
-pub use native_xinput::NativeGamepadPoller;
+pub use native_gamepad::NativeGamepadPoller;
 
 #[cfg(test)]
 mod tests {
@@ -1355,8 +1362,83 @@ mod tests {
     }
 
     #[test]
+    fn gilrs_axis_and_trigger_normalization_matches_screen_down_and_handles_nan() {
+        // Center stays exact +0.0 on both axes.
+        let center = normalize_gilrs_right_stick(0.0, 0.0);
+        assert_eq!(center, [0.0, 0.0]);
+        assert!(center[1].is_sign_positive());
+
+        // `gilrs` +Y is stick up -> screen space -1.0, matching `normalize_xinput_right_stick`.
+        assert_eq!(
+            normalize_gilrs_right_stick(1.0, 1.0),
+            normalize_xinput_right_stick(32_767, 32_767)
+        );
+        assert_eq!(
+            normalize_gilrs_right_stick(-1.0, -1.0),
+            normalize_xinput_right_stick(-32_768, -32_768)
+        );
+
+        // Out-of-range and non-finite axes clamp or degrade to 0.0.
+        assert_eq!(normalize_gilrs_right_stick(2.5, -3.0), [1.0, 1.0]);
+        assert_eq!(
+            normalize_gilrs_right_stick(f32::NAN, f32::INFINITY),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            normalize_gilrs_right_stick(f32::NEG_INFINITY, 0.5),
+            [0.0, -0.5]
+        );
+
+        // Analog triggers clamp into [0.0, 1.0] and fall back to digital press.
+        assert_eq!(normalize_gilrs_trigger(None, false), 0.0);
+        assert_eq!(normalize_gilrs_trigger(None, true), 1.0);
+        assert_eq!(normalize_gilrs_trigger(Some(0.0), true), 1.0);
+        assert_eq!(normalize_gilrs_trigger(Some(0.65), true), 0.65);
+        assert_eq!(normalize_gilrs_trigger(Some(0.4), false), 0.4);
+        assert_eq!(normalize_gilrs_trigger(Some(1.8), true), 1.0);
+        assert_eq!(normalize_gilrs_trigger(Some(-0.2), false), 0.0);
+        assert_eq!(normalize_gilrs_trigger(Some(f32::NAN), false), 0.0);
+        assert_eq!(normalize_gilrs_trigger(Some(f32::NAN), true), 1.0);
+    }
+
+    #[test]
+    fn gamepad_poller_trait_object_smoke() {
+        struct StubPoller {
+            snap: GamepadSnapshot,
+        }
+        impl GamepadPoller for StubPoller {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn poll(&mut self) -> GamepadSnapshot {
+                self.snap
+            }
+        }
+
+        fn poll_once(poller: &mut dyn GamepadPoller) -> (bool, GamepadSnapshot) {
+            (poller.is_available(), poller.poll())
+        }
+
+        let expected = GamepadSnapshot {
+            connected: true,
+            a: true,
+            lt: 0.75,
+            right_stick: normalize_gilrs_right_stick(0.5, 0.5),
+            ..GamepadSnapshot::default()
+        };
+        let mut stub = StubPoller { snap: expected };
+        assert_eq!(poll_once(&mut stub), (true, expected));
+
+        let mut native = NativeGamepadPoller::new();
+        let (avail, snap) = poll_once(&mut native);
+        assert_eq!(avail, native.is_available());
+        assert!((0.0..=1.0).contains(&snap.lt));
+        assert!((0.0..=1.0).contains(&snap.rt));
+    }
+
+    #[test]
     fn native_poller_initializes_polls_and_drops_cleanly() {
-        let poller = NativeGamepadPoller::new();
+        let mut poller = NativeGamepadPoller::new();
         let snap = poller.poll();
         assert!((0.0..=1.0).contains(&snap.lt));
         assert!((0.0..=1.0).contains(&snap.rt));

@@ -38,6 +38,7 @@ use crate::input::{
 };
 use crate::mobile_host::{PickerRequestQueue, SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
+use crate::platform::{CurrentPlatform, PlatformServices};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{
@@ -207,36 +208,16 @@ pub fn resolve_config_dir(opts: &LaunchOptions, save_dir: &Path) -> PathBuf {
     platform_config_dir().unwrap_or_else(|| save_dir.to_path_buf())
 }
 
+#[cfg(test)]
 fn platform_config_dir_for(is_ios: bool) -> Option<PathBuf> {
     if is_ios {
         return None;
     }
-    if cfg!(target_os = "windows") {
-        let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
-        return Some(PathBuf::from(appdata).join("ImoutoLifeMonochrome"));
-    }
-    if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-        return Some(
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("ImoutoLifeMonochrome"),
-        );
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("ImoutoLifeMonochrome"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("ImoutoLifeMonochrome"),
-    )
+    CurrentPlatform::config_dir()
 }
 
 fn platform_config_dir() -> Option<PathBuf> {
-    platform_config_dir_for(cfg!(target_os = "ios"))
+    CurrentPlatform::config_dir()
 }
 
 /// Pure state machine for CE131 save-slot overwrite interception, 1-frame click replay,
@@ -537,7 +518,7 @@ impl ShellSession {
         if opts.touch_mode {
             game.set_touch_mode(true);
         }
-        game.set_title_quit_enabled(!cfg!(target_os = "ios"));
+        game.set_title_quit_enabled(CurrentPlatform::supports_title_quit());
 
         // Only live interactive sessions enable daily auto-save and fresh RNG entropy so
         // headless captures and automated runs stay deterministic and never mutate saves.
@@ -1148,7 +1129,7 @@ impl ShellSession {
             if self.opts.touch_mode {
                 fresh_game.set_touch_mode(true);
             }
-            fresh_game.set_title_quit_enabled(!cfg!(target_os = "ios"));
+            fresh_game.set_title_quit_enabled(CurrentPlatform::supports_title_quit());
             let interactive_play =
                 !self.headless && self.opts.capture.is_none() && !self.opts.auto_new_game;
             if interactive_play {
@@ -2921,29 +2902,21 @@ fn dispatch_android_back_core(
 /// Windows `%WINDIR%\Fonts` (`msyhbd.ttc`, `msyh.ttc`, ...) and then macOS / Linux
 /// POSIX CJK font paths.
 fn discover_lazy_cjk_fallback(touch_mode: bool) -> Option<PathBuf> {
-    #[cfg(target_os = "ios")]
-    {
-        let _ = touch_mode;
-        font_loader::discover_ios_cjk_fallback()
+    if CurrentPlatform::IS_MOBILE {
+        return CurrentPlatform::discover_system_font();
     }
-    #[cfg(target_os = "android")]
-    {
-        let _ = touch_mode;
+    let android = if touch_mode {
         font_loader::discover_android_cjk_fallback()
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let android = if touch_mode {
-            font_loader::discover_android_cjk_fallback()
-        } else {
-            None
-        };
-        android.or_else(|| {
+    } else {
+        None
+    };
+    android
+        .or_else(CurrentPlatform::discover_system_font)
+        .or_else(|| {
             let dirs = font_loader::windows_system_font_dirs();
             font_loader::discover_windows_font_in(&dirs)
                 .or_else(font_loader::discover_posix_cjk_font)
         })
-    }
 }
 
 /// Returns true when `a` and `b` refer to the same font file path.
@@ -2956,7 +2929,7 @@ fn same_font_path(a: &Path, b: &Path) -> bool {
             return true;
         }
     }
-    if cfg!(target_os = "windows") {
+    if CurrentPlatform::uses_case_insensitive_paths() {
         let na = a.to_string_lossy().replace('\\', "/");
         let nb = b.to_string_lossy().replace('\\', "/");
         na.eq_ignore_ascii_case(&nb)

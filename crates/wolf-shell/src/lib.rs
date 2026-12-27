@@ -10,12 +10,10 @@
 //! - [`android_entry`] (Android-only `GameActivity` / JNI / `__android_log_write` bridge),
 //! - [`font_loader`] (read-only `memmap2::Mmap::map` and iOS CoreText `CTFontCopyAttribute` lookup),
 //! - [`frame_pacing`] (Windows-only `winmm` `timeBeginPeriod` / `timeEndPeriod`),
-//! - [`gamepad`] (Windows-only `LoadLibraryW` / `GetProcAddress` / `XInputGetState`),
 //! - [`ios_display`] (iOS-only `UIScreen` / `CADisplayLink` `objc_msgSend` FFI bridge),
 //! - [`ios_entry`] (iOS-only bundle/home path lookup, `wolf_shell_ios_main` and `wolf_ios_*` FFI),
 //! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
-//! - [`perf_stats`] (Windows `K32GetProcessMemoryInfo` / macOS/iOS `task_info(TASK_VM_INFO)` queries),
-//! - [`platform_dialog`] (Windows-only `comdlg32` `GetOpenFileNameW` / `GetSaveFileNameW`).
+//! - [`perf_stats`] (Windows `K32GetProcessMemoryInfo` / macOS/iOS `task_info(TASK_VM_INFO)` queries).
 
 #![deny(unsafe_code)]
 
@@ -36,6 +34,7 @@ pub mod lifecycle;
 pub mod localclock;
 pub mod mobile_host;
 pub mod perf_stats;
+pub mod platform;
 pub mod platform_dialog;
 pub mod quick_dock;
 pub mod render_bridge;

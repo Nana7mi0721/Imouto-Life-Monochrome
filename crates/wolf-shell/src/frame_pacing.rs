@@ -33,16 +33,12 @@ pub enum RefreshPlatform {
     Ios,
 }
 
-/// Compiles to the current host's [`RefreshPlatform`].
+/// Returns the current host's [`RefreshPlatform`].
 #[must_use]
-pub const fn host_refresh_platform() -> RefreshPlatform {
-    if cfg!(target_os = "android") {
-        RefreshPlatform::Android
-    } else if cfg!(target_os = "ios") {
-        RefreshPlatform::Ios
-    } else {
-        RefreshPlatform::Desktop
-    }
+pub fn host_refresh_platform() -> RefreshPlatform {
+    use crate::platform::{CurrentPlatform, PlatformServices};
+
+    CurrentPlatform::refresh_platform()
 }
 
 /// User-selected FPS cap (`target_fps` in `frontend.cfg`).

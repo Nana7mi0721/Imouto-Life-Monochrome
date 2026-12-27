@@ -82,12 +82,8 @@ pub const BUNDLED_FONT_CANDIDATES: &[&str] = &[
     "MSGOTHIC.TTF",
 ];
 
-const MACOS_CJK_CANDIDATES: &[&str] = &[
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/Library/Fonts/Arial Unicode.ttf",
-];
+/// Ordered macOS system CJK font paths (re-exported from `platform::macos`).
+pub use crate::platform::macos::CJK_FONT_CANDIDATES as MACOS_CJK_CANDIDATES;
 
 /// Fixed iOS system PingFang font paths in descending priority (iOS keeps PingFang
 /// under `LanguageSupport` or `Core`, not directly in `/System/Library/Fonts/`).
@@ -96,14 +92,8 @@ pub const IOS_CJK_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Core/PingFang.ttc",
 ];
 
-const LINUX_CJK_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-];
+/// Ordered Linux system CJK font paths (re-exported from `platform::linux`).
+pub use crate::platform::linux::CJK_FONT_CANDIDATES as LINUX_CJK_CANDIDATES;
 
 /// Read-only memory-mapped font backing buffer.
 #[derive(Debug)]
@@ -157,8 +147,10 @@ pub fn is_system_readonly_font_path(path: &Path) -> bool {
 
     let raw = path.to_string_lossy();
     let normalized = raw.replace('\\', "/");
-    if POSIX_READONLY_FONT_PREFIXES
+    use crate::platform::{CurrentPlatform, PlatformServices};
+    if CurrentPlatform::readonly_font_prefixes()
         .iter()
+        .chain(POSIX_READONLY_FONT_PREFIXES.iter())
         .any(|prefix| normalized.starts_with(prefix))
     {
         return true;
@@ -300,23 +292,12 @@ pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
 /// iOS PingFang fixed paths / CoreText, or macOS / Linux POSIX CJK paths).
 #[must_use]
 pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathBuf> {
+    use crate::platform::{CurrentPlatform, PlatformServices};
+
     let _ = touch_mode;
     let system_dirs = windows_system_font_dirs();
     discover_bundled_font(data_root)
-        .or_else(|| {
-            if cfg!(target_os = "android") {
-                discover_android_cjk_fallback()
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if cfg!(target_os = "ios") {
-                discover_ios_cjk_fallback()
-            } else {
-                None
-            }
-        })
+        .or_else(CurrentPlatform::discover_system_font)
         .or_else(|| discover_windows_font_in(&system_dirs))
         .or_else(discover_posix_cjk_font)
 }

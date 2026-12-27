@@ -30,6 +30,7 @@ use crate::input::{
     TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
 use crate::lifecycle::ExitReason;
+use crate::platform::{CurrentPlatform, PlatformServices};
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
 use crate::session::{ShellSession, StepSummary};
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
@@ -46,7 +47,7 @@ use crate::window_polish::{
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
 
 /// Whether this build targets a mobile host (`Android` or `iOS`).
-pub const IS_MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+pub const IS_MOBILE: bool = CurrentPlatform::IS_MOBILE;
 
 /// Fixed 60 Hz logic frame period (`1 / 60 s`).
 const LOGIC_FRAME_TIME: Duration = Duration::from_micros(16_667);
@@ -190,14 +191,18 @@ fn should_record_resize(last: &mut Option<(u32, u32)>, width: u32, height: u32) 
 /// Gate for iOS `RedrawRequested` / `Resized` to block Metal surface mutations
 /// and command-buffer submissions whenever the host bridge already signalled
 /// suspension or activity pause ahead of `about_to_wait`.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 #[must_use]
-const fn should_block_ios_gpu_work(
+fn should_block_ios_gpu_work(
     rendering_suspended: bool,
     bridge_app_suspended: bool,
     bridge_activity_paused: bool,
 ) -> bool {
-    rendering_suspended || bridge_app_suspended || bridge_activity_paused
+    crate::platform::ios::IosPlatform::should_block_gpu_work(
+        rendering_suspended,
+        bridge_app_suspended,
+        bridge_activity_paused,
+    )
 }
 
 /// Gate for `resume_ios_existing_surface` so `resumed` never clears suspension
@@ -1134,12 +1139,12 @@ impl DesktopApp {
                     eprintln!("[wolf-shell] applyTargetFrameRate failed: {err}");
                 }
             } else {
-                crate::android_entry::record_android_target_fps_request(fps);
+                CurrentPlatform::on_target_fps_changed(fps);
             }
         }
         #[cfg(target_os = "ios")]
         {
-            crate::ios_display::apply_ios_target_fps(self.session.effective_target_fps);
+            CurrentPlatform::on_target_fps_changed(self.session.effective_target_fps);
         }
     }
 
@@ -1255,7 +1260,7 @@ impl DesktopApp {
     }
 
     fn record_current_window_rect(&mut self) {
-        if IS_MOBILE || self.session.opts.window_size.is_some() {
+        if !CurrentPlatform::persists_window_rect() || self.session.opts.window_size.is_some() {
             return;
         }
         let Some(window) = self.window.as_ref() else {
@@ -1770,8 +1775,10 @@ impl ApplicationHandler for DesktopApp {
         {
             let primary_monitor = event_loop.primary_monitor();
             let scale_factor = primary_monitor.as_ref().map_or(1.0, |m| m.scale_factor());
-            if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
-                attributes = attributes.with_window_icon(Some(icon));
+            if CurrentPlatform::supports_window_icon() {
+                if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
+                    attributes = attributes.with_window_icon(Some(icon));
+                }
             }
             if let Some((w, h)) = self.session.opts.window_size {
                 attributes = attributes.with_inner_size(PhysicalSize::new(w, h));
@@ -2003,9 +2010,11 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 #[cfg(not(target_os = "ios"))]
-                if let Some(window) = self.window.as_ref() {
-                    if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
-                        window.set_window_icon(Some(icon));
+                if CurrentPlatform::supports_window_icon() {
+                    if let Some(window) = self.window.as_ref() {
+                        if let Some(icon) = load_embedded_platform_window_icon(scale_factor) {
+                            window.set_window_icon(Some(icon));
+                        }
                     }
                 }
                 #[cfg(target_os = "ios")]
@@ -2014,7 +2023,7 @@ impl ApplicationHandler for DesktopApp {
                 #[cfg(target_os = "ios")]
                 let suspended = {
                     let bridge = crate::mobile_host::lock_host_bridge();
-                    should_block_ios_gpu_work(
+                    CurrentPlatform::should_block_gpu_work(
                         self.rendering_suspended,
                         bridge.is_app_suspended(),
                         bridge.is_activity_paused(),
@@ -2038,7 +2047,7 @@ impl ApplicationHandler for DesktopApp {
                 #[cfg(target_os = "ios")]
                 let (host_suspended, effective_size) = {
                     let bridge = crate::mobile_host::lock_host_bridge();
-                    let suspended = should_block_ios_gpu_work(
+                    let suspended = CurrentPlatform::should_block_gpu_work(
                         self.rendering_suspended,
                         bridge.is_app_suspended(),
                         bridge.is_activity_paused(),
@@ -2454,7 +2463,7 @@ impl ApplicationHandler for DesktopApp {
                         let bridge = crate::mobile_host::lock_host_bridge();
                         (bridge.is_app_suspended(), bridge.is_activity_paused())
                     };
-                    if should_block_ios_gpu_work(
+                    if CurrentPlatform::should_block_gpu_work(
                         self.rendering_suspended,
                         bridge_app_suspended,
                         bridge_activity_paused,
