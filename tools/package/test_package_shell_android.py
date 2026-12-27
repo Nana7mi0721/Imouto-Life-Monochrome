@@ -110,6 +110,15 @@ class PackageShellAndroidTests(unittest.TestCase):
             env.pop(key, None)
         return env
 
+    def _add_fake_signing_env(self, env: dict[str, str], *, name: str = "fake-release.jks") -> Path:
+        ks_file = self.root / name
+        if not ks_file.exists():
+            ks_file.write_bytes(b"fake-release-keystore-bytes")
+        env["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env["IMOUTO_KEY_ALIAS"] = "imoutolife"
+        env["IMOUTO_KEYSTORE_PASSWORD"] = "fake-release-pass"
+        return ks_file
+
     def _create_synthetic_inputs(
         self,
         *,
@@ -155,7 +164,13 @@ class PackageShellAndroidTests(unittest.TestCase):
         media_pak.write_bytes(media_payload)
 
         dummy_so = self.root / "libwolf_shell.so"
-        dummy_so.write_bytes(b"\x7fELF-dummy-arm64-wolf-shell-so")
+        # Minimal ELF64 LE AArch64 (EM_AARCH64 = 0x00B7) header required by release_audit.py.
+        dummy_so.write_bytes(
+            b"\x7fELF\x02\x01\x01\x00"
+            + b"\x00" * 8
+            + b"\x03\x00\xb7\x00"
+            + b"-dummy-arm64-wolf-shell-so"
+        )
 
         return mock_data, clean_sys, media_pak, dummy_so
 
@@ -203,11 +218,59 @@ class PackageShellAndroidTests(unittest.TestCase):
                 "--help",
             ):
                 self.assertIn(opt, result.stdout)
+            self.assertIn("no longer supported (release-only)", result.stdout)
+            self.assertIn("Compatibility alias", result.stdout)
+            self.assertNotIn(":app:assembleDebug", result.stdout)
             self.assertIsNone(
                 re.search(r"--ks-pass(?:\s|=|<)", result.stdout),
                 msg=f"--help still advertises plaintext --ks-pass usage:\n{result.stdout}",
             )
             self.assertNotIn("--ks-pass <pass>", result.stdout)
+
+    def test_debug_flag_rejected_with_release_only_error(self) -> None:
+        mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        env = self._clean_env()
+        self._add_fake_signing_env(env)
+        result = self._run_script(
+            [
+                "--version",
+                "0.2.0-dbg",
+                "--debug",
+                "--data-root",
+                str(mock_data),
+                "--system-save",
+                str(clean_sys),
+                "--media-pak",
+                str(media_pak),
+                "--so",
+                str(dummy_so),
+                "--skip-build",
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        stderr_lower = result.stderr.lower()
+        self.assertIn("--debug", stderr_lower)
+        self.assertIn("release-only", stderr_lower)
+        self.assertIn(":app:assemblerelease", stderr_lower)
+        self.assertFalse(ASSETS_DATA_DIR.exists())
+
+    def test_no_predictable_temp_filenames_in_script(self) -> None:
+        script_text = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn("mktemp -d", script_text)
+        self.assertIn("tempfile.mkstemp", script_text)
+        for forbidden in (
+            "shell-android-stage.$$",
+            "staging_manifest.txt.new",
+            ".staging_stamp.new",
+            'with_suffix(".txt.tmp")',
+        ):
+            self.assertNotIn(
+                forbidden,
+                script_text,
+                msg=f"predictable temp filename found in script: {forbidden}",
+            )
 
     def test_dry_run_exits_zero_without_modifying_files(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
@@ -215,6 +278,8 @@ class PackageShellAndroidTests(unittest.TestCase):
         stage_out = self.root / "dry_stage"
         assets_existed_before = ASSETS_DIR.exists()
         self.assertFalse(ASSETS_DATA_DIR.exists())
+        env = self._clean_env()
+        self._add_fake_signing_env(env)
 
         result = self._run_script(
             [
@@ -234,7 +299,8 @@ class PackageShellAndroidTests(unittest.TestCase):
                 str(stage_out),
                 "--skip-build",
                 "--dry-run",
-            ]
+            ],
+            env=env,
         )
         self.assertEqual(
             result.returncode,
@@ -242,10 +308,14 @@ class PackageShellAndroidTests(unittest.TestCase):
             msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
         self.assertIn("[dry-run]", result.stdout)
+        self.assertIn("release-only", result.stdout)
+        self.assertIn(":app:assembleRelease", result.stdout)
+        self.assertIn("apksigner", result.stdout)
         self.assertIn("staging_manifest.txt", result.stdout)
         self.assertIn(".staging_stamp", result.stdout)
         self.assertIn("ImoutoLife-0.2.0-dry-shell-android-arm64.apk", result.stdout)
         self.assertIn("--platform android-shell", result.stdout)
+        self.assertNotIn("fake-release-pass", result.stdout)
         self.assertFalse(ASSETS_DATA_DIR.exists())
         self.assertEqual(ASSETS_DIR.exists(), assets_existed_before)
         self.assertFalse(out_dir.exists())
@@ -447,28 +517,30 @@ class PackageShellAndroidTests(unittest.TestCase):
 
     def test_release_without_keystore_fails_with_helpful_error(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
-        result = self._run_script(
-            [
-                "--version",
-                "0.2.0",
-                "--release",
-                "--data-root",
-                str(mock_data),
-                "--system-save",
-                str(clean_sys),
-                "--media-pak",
-                str(media_pak),
-                "--so",
-                str(dummy_so),
-                "--skip-build",
-                "--dry-run",
-            ]
-        )
-        self.assertNotEqual(result.returncode, 0)
-        stderr_lower = result.stderr.lower()
-        self.assertIn("--release", stderr_lower)
-        self.assertIn("--keystore", stderr_lower)
-        self.assertIn("imouto_keystore_file", stderr_lower)
+        for extra in ([], ["--release"]):
+            with self.subTest(extra=extra):
+                result = self._run_script(
+                    [
+                        "--version",
+                        "0.2.0",
+                        *extra,
+                        "--data-root",
+                        str(mock_data),
+                        "--system-save",
+                        str(clean_sys),
+                        "--media-pak",
+                        str(media_pak),
+                        "--so",
+                        str(dummy_so),
+                        "--skip-build",
+                        "--dry-run",
+                    ]
+                )
+                self.assertNotEqual(result.returncode, 0)
+                stderr_lower = result.stderr.lower()
+                self.assertIn("release-only", stderr_lower)
+                self.assertIn("--keystore", stderr_lower)
+                self.assertIn("imouto_keystore_file", stderr_lower)
 
     def test_release_with_missing_keystore_file_fails(self) -> None:
         mock_data, clean_sys, media_pak, _ = self._create_synthetic_inputs()
@@ -563,6 +635,8 @@ class PackageShellAndroidTests(unittest.TestCase):
 
     def test_version_code_validation_and_dry_run_output(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
+        env = self._clean_env()
+        self._add_fake_signing_env(env)
         base_args = [
             "--version",
             "0.2.0-vc",
@@ -579,7 +653,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         ]
 
         for bad_code in ("105", "0", "abc"):
-            rejected = self._run_script([*base_args, "--version-code", bad_code])
+            rejected = self._run_script([*base_args, "--version-code", bad_code], env=env)
             self.assertNotEqual(
                 rejected.returncode,
                 0,
@@ -587,7 +661,7 @@ class PackageShellAndroidTests(unittest.TestCase):
             )
             self.assertIn("version-code", rejected.stderr.lower())
 
-        accepted = self._run_script([*base_args, "--version-code", "107"])
+        accepted = self._run_script([*base_args, "--version-code", "107"], env=env)
         self.assertEqual(
             accepted.returncode,
             0,
@@ -660,7 +734,6 @@ class PackageShellAndroidTests(unittest.TestCase):
         base_args = [
             "--version",
             "0.2.0-rel",
-            "--release",
             "--data-root",
             str(mock_data),
             "--system-save",
@@ -673,35 +746,37 @@ class PackageShellAndroidTests(unittest.TestCase):
             "--dry-run",
         ]
 
-        # Keystore present, missing alias -> fail fast.
-        env_no_alias = self._clean_env()
-        env_no_alias["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
-        env_no_alias["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
-        res_no_alias = self._run_script(base_args, env=env_no_alias)
-        self.assertNotEqual(res_no_alias.returncode, 0)
-        self.assertIn("imouto_key_alias", res_no_alias.stderr.lower())
+        for mode_args in ([], ["--release"]):
+            with self.subTest(mode_args=mode_args):
+                # Keystore present, missing alias -> fail fast.
+                env_no_alias = self._clean_env()
+                env_no_alias["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+                env_no_alias["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
+                res_no_alias = self._run_script([*mode_args, *base_args], env=env_no_alias)
+                self.assertNotEqual(res_no_alias.returncode, 0)
+                self.assertIn("imouto_key_alias", res_no_alias.stderr.lower())
 
-        # Keystore + alias present, missing password -> fail fast.
-        env_no_pass = self._clean_env()
-        env_no_pass["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
-        env_no_pass["IMOUTO_KEY_ALIAS"] = "release-key"
-        res_no_pass = self._run_script(base_args, env=env_no_pass)
-        self.assertNotEqual(res_no_pass.returncode, 0)
-        self.assertIn("imouto_keystore_password", res_no_pass.stderr.lower())
+                # Keystore + alias present, missing password -> fail fast.
+                env_no_pass = self._clean_env()
+                env_no_pass["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+                env_no_pass["IMOUTO_KEY_ALIAS"] = "release-key"
+                res_no_pass = self._run_script([*mode_args, *base_args], env=env_no_pass)
+                self.assertNotEqual(res_no_pass.returncode, 0)
+                self.assertIn("imouto_keystore_password", res_no_pass.stderr.lower())
 
-        # All release credentials provided purely via env vars (no plaintext --ks-pass) -> succeeds.
-        env_ok = self._clean_env()
-        env_ok["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
-        env_ok["IMOUTO_KEY_ALIAS"] = "release-key"
-        env_ok["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
-        res_ok = self._run_script(base_args, env=env_ok)
-        self.assertEqual(
-            res_ok.returncode,
-            0,
-            msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
-        )
-        self.assertNotIn("secret-pass", res_ok.stdout)
-        self.assertNotIn("secret-pass", res_ok.stderr)
+                # All release credentials provided purely via env vars (no plaintext --ks-pass) -> succeeds.
+                env_ok = self._clean_env()
+                env_ok["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+                env_ok["IMOUTO_KEY_ALIAS"] = "release-key"
+                env_ok["IMOUTO_KEYSTORE_PASSWORD"] = "secret-pass"
+                res_ok = self._run_script([*mode_args, *base_args], env=env_ok)
+                self.assertEqual(
+                    res_ok.returncode,
+                    0,
+                    msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}",
+                )
+                self.assertNotIn("secret-pass", res_ok.stdout)
+                self.assertNotIn("secret-pass", res_ok.stderr)
 
     def test_ks_pass_rejected_and_ks_pass_file_reads_password(self) -> None:
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
@@ -809,17 +884,25 @@ class PackageShellAndroidTests(unittest.TestCase):
         )
         recorder_gradle.chmod(0o755)
 
+        default_cert = (
+            "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
+        )
+        apksigner_ok = self._make_mock_apksigner(
+            self.root / "apksigner-ks-ok",
+            f"Signer #1 certificate SHA-256 digest: {default_cert}\n",
+        )
         base_env = self._clean_env()
         base_env["ANDROID_HOME"] = str(sdk_dir)
         base_env["ANDROID_SDK_ROOT"] = str(sdk_dir)
         base_env["JAVA_HOME"] = str(jdk21)
+        base_env["APKSIGNER"] = str(apksigner_ok)
         base_env["RECORD_STORE_OUT"] = str(store_out)
         base_env["RECORD_KEY_OUT"] = str(key_out)
         base_env["IMOUTO_KEYSTORE_PASSWORD"] = "env-store-should-not-override-file"
 
-        debug_args = [
+        release_args = [
             "--version",
-            "0.2.0-ksdbg",
+            "0.2.0-ksrel",
             "--data-root",
             str(mock_data),
             "--system-save",
@@ -840,7 +923,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         ]
 
         with self._preserve_android_shell_outputs():
-            res_a = self._run_script(debug_args, env=base_env)
+            res_a = self._run_script(release_args, env=base_env)
             self.assertEqual(
                 res_a.returncode,
                 0,
@@ -851,7 +934,7 @@ class PackageShellAndroidTests(unittest.TestCase):
 
             env_with_key = dict(base_env)
             env_with_key["IMOUTO_KEY_PASSWORD"] = "key-pass-env-wins"
-            res_b = self._run_script(debug_args, env=env_with_key)
+            res_b = self._run_script(release_args, env=env_with_key)
             self.assertEqual(
                 res_b.returncode,
                 0,
@@ -887,6 +970,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         env["ANDROID_SDK_ROOT"] = str(sdk36)
         env["JAVA_HOME"] = str(jdk27)
         env["JAVA21_HOME"] = str(jdk21)
+        self._add_fake_signing_env(env)
 
         res36 = self._run_script(
             [
@@ -1033,12 +1117,12 @@ cp -- "$(dirname "$0")/{payload_file.name}" "$OUT"
         script_path.write_text(
             f"""#!/usr/bin/env bash
 set -euo pipefail
-task="${{1:-:app:assembleDebug}}"
-if [ "$task" = ":app:assembleRelease" ]; then
-    out_apk="app/build/outputs/apk/release/app-release.apk"
-else
-    out_apk="app/build/outputs/apk/debug/app-debug.apk"
+task="${{1:-}}"
+if [ "$task" != ":app:assembleRelease" ]; then
+    echo "error: mock gradle expected :app:assembleRelease, got '$task'" >&2
+    exit 2
 fi
+out_apk="app/build/outputs/apk/release/app-release.apk"
 mkdir -p "$(dirname "$out_apk")"
 python_bin="${{PYTHON_BIN:-python}}"
 "$python_bin" - "$out_apk" <<'PY'
@@ -1094,7 +1178,7 @@ exit {exit_code}
         (sdk_dir / "platforms" / "android-35").mkdir(parents=True, exist_ok=True)
         return sdk_dir
 
-    def test_release_apksigner_cert_fingerprint_match_mismatch_and_debug_skip(self) -> None:
+    def test_default_and_release_alias_enforce_apksigner_cert_verification(self) -> None:
         default_cert = (
             "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
         )
@@ -1139,6 +1223,15 @@ exit {exit_code}
                 env["APKSIGNER"] = str(apksigner_path)
             return env
 
+    def _add_fake_signing_env(self, env: dict[str, str], *, name: str = "fake-release.jks") -> Path:
+        ks_file = self.root / name
+        if not ks_file.exists():
+            ks_file.write_bytes(b"fake-release-keystore-bytes")
+        env["IMOUTO_KEYSTORE_FILE"] = str(ks_file)
+        env["IMOUTO_KEY_ALIAS"] = "imoutolife"
+        env["IMOUTO_KEYSTORE_PASSWORD"] = "fake-release-pass"
+        return ks_file
+
         def run_pack(out_dir: Path, extra_args: list[str], env: dict[str, str]):
             return self._run_script(
                 [
@@ -1163,7 +1256,21 @@ exit {exit_code}
             )
 
         with self._preserve_android_shell_outputs():
-            # 1) Matching default v0.1.5 fingerprint -> succeeds and audits with android-shell.
+            # 1) Default mode (no --release flag) uses :app:assembleRelease and verifies default v0.1.5 cert.
+            out_default = self.root / "dist-cert-default"
+            res_default = run_pack(out_default, [], make_env(apksigner_ok))
+            self.assertEqual(
+                res_default.returncode,
+                0,
+                msg=f"stdout:\n{res_default.stdout}\nstderr:\n{res_default.stderr}",
+            )
+            self.assertIn(":app:assembleRelease", res_default.stdout)
+            self.assertIn(f"verified APK signing cert SHA-256: {default_cert}", res_default.stdout)
+            self.assertIn("RELEASE_AUDIT_OK", res_default.stdout)
+            self.assertTrue((out_default / "ImoutoLife-0.2.0-cert-shell-android-arm64.apk").is_file())
+            self.assertTrue((out_default / "SHA256SUMS.txt").is_file())
+
+            # 2) --release compatibility alias behaves identically and passes.
             out_ok = self.root / "dist-cert-ok"
             res_ok = run_pack(out_ok, ["--release"], make_env(apksigner_ok))
             self.assertEqual(
@@ -1176,46 +1283,39 @@ exit {exit_code}
             self.assertTrue((out_ok / "ImoutoLife-0.2.0-cert-shell-android-arm64.apk").is_file())
             self.assertTrue((out_ok / "SHA256SUMS.txt").is_file())
 
-            # 2) Mismatched fingerprint -> fails before writing SHA256SUMS.txt.
+            # 3) Mismatched fingerprint -> fails before writing SHA256SUMS.txt.
             out_bad = self.root / "dist-cert-bad"
-            res_bad = run_pack(out_bad, ["--release"], make_env(apksigner_bad))
+            res_bad = run_pack(out_bad, [], make_env(apksigner_bad))
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn(wrong_cert, res_bad.stderr)
             self.assertIn(default_cert, res_bad.stderr)
             self.assertIn("v0.1.5", res_bad.stderr)
             self.assertFalse((out_bad / "SHA256SUMS.txt").exists())
 
-            # 3) apksigner verify exits non-zero -> fails before writing SHA256SUMS.txt.
+            # 4) apksigner verify exits non-zero -> fails before writing SHA256SUMS.txt.
             out_err = self.root / "dist-cert-err"
-            res_err = run_pack(out_err, ["--release"], make_env(apksigner_err))
+            res_err = run_pack(out_err, [], make_env(apksigner_err))
             self.assertNotEqual(res_err.returncode, 0)
             self.assertIn("apksigner verify failed", res_err.stderr)
             self.assertFalse((out_err / "SHA256SUMS.txt").exists())
 
-            # 4) Missing apksigner -> fails with clear error.
+            # 5) Missing apksigner -> fails with clear error.
             out_missing = self.root / "dist-cert-missing"
             res_missing = run_pack(
                 out_missing,
-                ["--release"],
+                [],
                 make_env(self.root / "does-not-exist-apksigner"),
             )
             self.assertNotEqual(res_missing.returncode, 0)
             self.assertIn("apksigner not found", res_missing.stderr)
             self.assertFalse((out_missing / "SHA256SUMS.txt").exists())
 
-            # 5) --debug skips production fingerprint gate even if APKSIGNER is invalid.
+            # 6) --debug is rejected even with valid signing creds and apksigner.
             out_debug = self.root / "dist-cert-debug"
-            res_debug = run_pack(
-                out_debug,
-                ["--debug"],
-                make_env(self.root / "does-not-exist-apksigner"),
-            )
-            self.assertEqual(
-                res_debug.returncode,
-                0,
-                msg=f"stdout:\n{res_debug.stdout}\nstderr:\n{res_debug.stderr}",
-            )
-            self.assertTrue((out_debug / "SHA256SUMS.txt").is_file())
+            res_debug = run_pack(out_debug, ["--debug"], make_env(apksigner_ok))
+            self.assertNotEqual(res_debug.returncode, 0)
+            self.assertIn("release-only", res_debug.stderr.lower())
+            self.assertFalse((out_debug / "SHA256SUMS.txt").exists())
 
     def test_release_expected_cert_override_and_validation(self) -> None:
         custom_cert = "ab" * 32
@@ -1418,6 +1518,7 @@ exit {exit_code}
         env["ANDROID_SDK_ROOT"] = str(sdk_dir)
         env["JAVA_HOME"] = str(jdk27)
         env["IMOUTO_JDK_SEARCH_ROOT"] = str(space_root)
+        self._add_fake_signing_env(env)
 
         res = self._run_script(
             [
@@ -1467,17 +1568,25 @@ exit {exit_code}
             extra_apk_entries={"assets/Data/Save/SaveData01.sav": b"STRAY-SLOT"},
         )
 
+        default_cert = (
+            "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f"
+        )
+        apksigner_ok = self._make_mock_apksigner(
+            self.root / "apksigner-save-ok",
+            f"Signer #1 certificate SHA-256 digest: {default_cert}\n",
+        )
         env = self._clean_env()
         env["ANDROID_HOME"] = str(sdk_dir)
         env["ANDROID_SDK_ROOT"] = str(sdk_dir)
         env["JAVA_HOME"] = str(jdk21)
+        env["APKSIGNER"] = str(apksigner_ok)
+        self._add_fake_signing_env(env)
 
         def run_with(gradle_bin: Path, out_dir: Path):
             return self._run_script(
                 [
                     "--version",
                     "0.2.0-save",
-                    "--debug",
                     "--data-root",
                     str(mock_data),
                     "--system-save",
@@ -1906,6 +2015,7 @@ else:
                 str(clean_sys),
                 "--delta-src",
                 str(self.root / "missing" / "media-src"),
+                "--skip-gradle",
                 "--dry-run",
             ]
         )
@@ -1925,6 +2035,7 @@ else:
                 str(clean_sys),
                 "--delta-src",
                 str(wrong_name_dir),
+                "--skip-gradle",
                 "--dry-run",
             ]
         )

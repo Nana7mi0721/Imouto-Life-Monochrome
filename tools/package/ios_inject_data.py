@@ -18,9 +18,11 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -208,10 +210,9 @@ def write_data(
         path = files[arcname]
         info = path.stat()
         mode = stat.S_IFREG | (info.st_mode & 0o777)
-        archive.writestr(
-            data_zipinfo(arcname, False, info.st_mtime, mode),
-            path.read_bytes(),
-        )
+        entry_info = data_zipinfo(arcname, False, info.st_mtime, mode)
+        with path.open("rb") as rf, archive.open(entry_info, "w") as wf:
+            shutil.copyfileobj(rf, wf, 1024 * 1024)
 
 
 def verify_output(
@@ -274,9 +275,11 @@ def inject(
         files, directories = collect_data_entries(data_dir, app_prefix, font)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination.with_name(destination.name + ".new")
-        if temp.exists():
-            temp.unlink()
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+        )
+        os.close(fd)
+        temp = Path(temp_name)
 
         seen: set[str] = set()
         try:
@@ -294,7 +297,13 @@ def inject(
                     if name in seen:
                         fail(f"input IPA contains duplicate archive member: {name}")
                     seen.add(name)
-                    output_zip.writestr(clone_zipinfo(info), archive.read(info))
+                    if info.is_dir() or name.endswith("/"):
+                        output_zip.writestr(clone_zipinfo(info), b"")
+                    else:
+                        with archive.open(info, "r") as rf, output_zip.open(
+                            clone_zipinfo(info), "w"
+                        ) as wf:
+                            shutil.copyfileobj(rf, wf, 1024 * 1024)
 
                 write_data(output_zip, files, directories)
 

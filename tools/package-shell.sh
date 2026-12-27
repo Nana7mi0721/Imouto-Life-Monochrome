@@ -942,14 +942,20 @@ done
 echo "==> Step 3/$TOTAL_STEPS: creating $ZIP_PATH"
 "$PYTHON_BIN" - "$(py_path "$STAGE_DIR")" "$(py_path "$ZIP_PATH")" <<'PY'
 import os
+import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 stage_dir = Path(sys.argv[1]).resolve()
 zip_path = Path(sys.argv[2]).resolve()
 parent_dir = stage_dir.parent
-tmp_zip = zip_path.with_suffix(".zip.tmp")
+fd, tmp_name = tempfile.mkstemp(
+    prefix=f".{zip_path.name}.", suffix=".tmp", dir=zip_path.parent
+)
+os.close(fd)
+tmp_zip = Path(tmp_name)
 
 files = []
 for root, dirnames, filenames in os.walk(stage_dir):
@@ -960,15 +966,28 @@ for root, dirnames, filenames in os.walk(stage_dir):
         files.append((rel, full))
 files.sort(key=lambda item: item[0])
 
-with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-    for rel, full in files:
-        info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_DEFLATED
-        mode = 0o755 if rel.lower().endswith(".exe") else 0o644
-        info.external_attr = mode << 16
-        zf.writestr(info, full.read_bytes())
+try:
+    with zipfile.ZipFile(
+        tmp_zip,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=6,
+        allowZip64=True,
+    ) as zf:
+        for rel, full in files:
+            info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
+            is_media_pak = Path(rel).name.lower() == "media.pak"
+            info.compress_type = zipfile.ZIP_STORED if is_media_pak else zipfile.ZIP_DEFLATED
+            mode = 0o755 if rel.lower().endswith(".exe") else 0o644
+            info.external_attr = mode << 16
+            with full.open("rb") as rf, zf.open(info, "w") as wf:
+                shutil.copyfileobj(rf, wf, 1024 * 1024)
 
-os.replace(tmp_zip, zip_path)
+    os.replace(tmp_zip, zip_path)
+except BaseException:
+    if tmp_zip.exists():
+        tmp_zip.unlink()
+    raise
 print(f"zipped {len(files)} file(s) -> {zip_path} ({zip_path.stat().st_size} bytes)")
 PY
 
@@ -978,9 +997,9 @@ if [ "$MAKE_NSIS" -eq 1 ]; then
     echo "==> Step 4/$TOTAL_STEPS: building NSIS installer $SETUP_PATH"
     NSIS_BUILD_DIR="$REPO/work/out/nsis"
     NSI_FILE="$NSIS_BUILD_DIR/ImoutoLife-$VERSION-shell.nsi"
-    TMP_NSI_TEMPLATE="$NSIS_BUILD_DIR/ImoutoLife-$VERSION-shell.nsi.in.$$"
     NSIS_TEMP_DIR="$NSIS_BUILD_DIR/temp"
     mkdir -p "$NSIS_BUILD_DIR" "$NSIS_TEMP_DIR"
+    TMP_NSI_TEMPLATE="$(mktemp "$NSIS_BUILD_DIR/ImoutoLife-$VERSION-shell.nsi.in.XXXXXX")"
     write_shell_nsis_template "$TMP_NSI_TEMPLATE"
     "$PYTHON_BIN" "$(py_path "$NSIS_RENDERER")" \
         --template "$(py_path "$TMP_NSI_TEMPLATE")" \
@@ -1010,6 +1029,7 @@ echo "==> Step $TOTAL_STEPS/$TOTAL_STEPS: writing $SUMS_PATH and auditing payloa
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 sums_path = Path(sys.argv[1]).resolve()
@@ -1023,10 +1043,18 @@ for artifact in artifacts:
             digest.update(chunk)
     lines.append(f"{digest.hexdigest()}  {artifact.name}\n")
 
-tmp_sums = sums_path.with_suffix(".txt.tmp")
-with tmp_sums.open("w", encoding="utf-8", newline="\n") as handle:
-    handle.writelines(lines)
-os.replace(tmp_sums, sums_path)
+fd, tmp_name = tempfile.mkstemp(
+    prefix=f".{sums_path.name}.", suffix=".tmp", dir=sums_path.parent
+)
+tmp_sums = Path(tmp_name)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.writelines(lines)
+    os.replace(tmp_sums, sums_path)
+except BaseException:
+    if tmp_sums.exists():
+        tmp_sums.unlink()
+    raise
 for line in lines:
     print(f"sha256: {line.strip()}")
 PY

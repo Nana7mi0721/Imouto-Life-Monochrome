@@ -129,7 +129,7 @@ INJECT_DATA="${POSITIONALS[1]}"
     die "data directory has no unified media.pak: $INJECT_DATA"
 for media in Picture cg BGM SE CharaChip SystemFile BalloonBase_CafeLatte; do
     [ ! -e "$INJECT_DATA/$media" ] || \
-        die "data directory contains loose media (build with package-godot.sh or package-android.sh): $INJECT_DATA/$media"
+        die "data directory contains loose media (pack media.pak with package-shell.sh or package-shell-android.sh): $INJECT_DATA/$media"
 done
 [ -f "$IPA" ] || die "iOS input IPA does not exist: $IPA"
 

@@ -59,64 +59,32 @@ def archive_specs(
                 Artifact(base / "checksums.txt", "checksums"),
             ]
         )
-    elif profile_name == "playable":
-        base = dist / f"{version}-playable"
+    elif profile_name == "windows":
+        base = dist / "shell" / version
+        stem = f"ImoutoLife-{version}-shell-windows-amd64"
         specs.extend(
             [
-                Artifact(base / "Imouto Life.exe", "pe"),
-                Artifact(base / "runtime/wolf-cli.exe", "pe"),
-                Artifact(base / "README.txt", "text"),
-                Artifact(base / "checksums.txt", "checksums"),
-                Artifact(
-                    dist / f"Imouto Life-{version}-playable.zip",
-                    "zip",
-                    required=False,
-                ),
-            ]
-        )
-    elif profile_name == "godot":
-        base = dist / "godot" / version
-        stem = f"ImoutoLife-{version}-windows-amd64"
-        specs.extend(
-            [
-                Artifact(base / "Imouto Life.exe", "pe"),
-                Artifact(base / "bin/wolf_gdext.dll", "pe"),
-                Artifact(base / "Data/media.pak", "any"),
-                Artifact(base / "README.txt", "text"),
-                Artifact(base / "按键功能指引.txt", "text"),
-                Artifact(base / "checksums.txt", "checksums"),
-                Artifact(dist / "godot" / "SHA256SUMS.txt", "checksums"),
-                Artifact(dist / "godot" / f"{stem}.zip", "zip", required=False),
-                Artifact(
-                    dist / "godot" / f"{stem}-setup.exe",
-                    "pe",
-                    required=False,
-                ),
+                Artifact(base / stem / "Imouto Life.exe", "pe"),
+                Artifact(base / stem / "Data/Save/System.sav", "any"),
+                Artifact(base / f"{stem}.zip", "zip"),
+                Artifact(base / f"{stem}-setup.exe", "pe", required=False),
+                Artifact(base / "SHA256SUMS.txt", "checksums"),
             ]
         )
     elif profile_name == "android":
-        folders = ["android", "android-debug"]
-        apk_name = f"ImoutoLife-{version}-android-arm64.apk"
-        present = [
-            folder
-            for folder in folders
-            if (dist / folder / version / apk_name).is_file()
-        ]
-        for folder in present or [folders[0]]:
-            base = dist / folder / version
-            specs.extend(
-                [
-                    Artifact(base / apk_name, "zip"),
-                    Artifact(base / "checksums.txt", "checksums"),
-                    Artifact(base / "SHA256SUMS.txt", "checksums"),
-                ]
-            )
+        base = dist / "shell-android" / version
+        specs.extend(
+            [
+                Artifact(base / f"ImoutoLife-{version}-shell-android-arm64.apk", "zip"),
+                Artifact(base / "SHA256SUMS.txt", "checksums"),
+            ]
+        )
     elif profile_name == "ios":
-        base = dist / "ios" / version
+        base = dist / "shell-ios" / version
         specs.extend(
             [
                 Artifact(
-                    base / f"ImoutoLife-{version}-ios-arm64-unsigned.ipa",
+                    base / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa",
                     "zip",
                 ),
                 Artifact(base / "SHA256SUMS.txt", "checksums"),
@@ -140,11 +108,11 @@ def specs_for_profiles(
             if ios_output is not None:
                 target = ios_output
             elif expected_ios_output_fn is not None:
-                target = expected_ios_output_fn(opts)
+                target = expected_ios_output_fn(opts, "ios-inject")
             else:
                 raise ValueError("expected_ios_output_fn is required for ios-inject")
             specs.append(Artifact(target, "zip"))
-        elif name == "ios" and opts.ios_out:
+        elif name == "ios" and getattr(opts, "ios_out", ""):
             if expected_ios_output_fn is None:
                 raise ValueError("expected_ios_output_fn is required for custom ios_out")
             output = expected_ios_output_fn(opts, "ios")
@@ -339,45 +307,40 @@ def run_release_audit_for_profiles(
     version = opts.version
     audit_jobs: list[tuple[str, list[str]]] = []
 
-    if "godot" in profile_names:
-        win_dir = dist / "godot" / version
+    if "windows" in profile_names:
+        win_dir = dist / "shell" / version
         if win_dir.is_dir():
             audit_jobs.append(
-                (f"windows ({fmt_rel(win_dir)})", ["--dist", str(win_dir), "--platform", "windows"])
+                (
+                    f"windows ({fmt_rel(win_dir)})",
+                    ["--dist", str(win_dir), "--platform", "windows-archive"],
+                )
             )
-        stem = f"ImoutoLife-{version}-windows-amd64"
-        win_archives = [
-            dist / "godot" / f"{stem}.zip",
-            dist / "godot" / f"{stem}-setup.exe",
-            dist / "godot" / "SHA256SUMS.txt",
-        ]
-        existing_archives = [str(p) for p in win_archives if p.exists()]
-        if existing_archives:
-            args = ["--platform", "windows-archive"]
-            for item in existing_archives:
-                args.extend(["--dist", item])
-            audit_jobs.append(("windows-archive", args))
 
     if "android" in profile_names:
-        for folder in ("android", "android-debug"):
-            and_dir = dist / folder / version
-            if and_dir.is_dir():
-                audit_jobs.append(
-                    (f"android ({fmt_rel(and_dir)})", ["--dist", str(and_dir), "--platform", "android"])
-                )
-
-    if "ios" in profile_names:
-        if opts.ios_out and expected_ios_output_fn is not None:
-            ios_dir = expected_ios_output_fn(opts, "ios").parent
-        else:
-            ios_dir = dist / "ios" / version
-        if ios_dir.is_dir():
+        and_dir = dist / "shell-android" / version
+        if and_dir.is_dir():
             audit_jobs.append(
-                (f"ios ({fmt_rel(ios_dir)})", ["--dist", str(ios_dir), "--platform", "ios"])
+                (
+                    f"android ({fmt_rel(and_dir)})",
+                    ["--dist", str(and_dir), "--platform", "android-shell"],
+                )
             )
 
+    if "ios" in profile_names:
+        if getattr(opts, "ios_out", "") and expected_ios_output_fn is not None:
+            ios_ipa = expected_ios_output_fn(opts, "ios")
+        else:
+            ios_ipa = dist / "shell-ios" / version / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa"
+        if ios_ipa.is_file():
+            args = ["--dist", str(ios_ipa), "--platform", "ios"]
+            sums = ios_ipa.parent / "SHA256SUMS.txt"
+            if sums.is_file():
+                args.extend(["--dist", str(sums)])
+            audit_jobs.append((f"ios ({fmt_rel(ios_ipa)})", args))
+
     if "ios-inject" in profile_names and expected_ios_output_fn is not None:
-        out_ipa = expected_ios_output_fn(opts)
+        out_ipa = expected_ios_output_fn(opts, "ios-inject")
         if out_ipa.is_file():
             audit_jobs.append(
                 (f"ios-inject ({fmt_rel(out_ipa)})", ["--dist", str(out_ipa), "--platform", "ios"])
@@ -461,7 +424,7 @@ def run_verify_all(
 ) -> int:
     root = repo_root if repo_root is not None else REPO_ROOT
     names = [name for name in profile_names if name not in {"ios-inject", "media-stage"}]
-    if opts.ios_ipa or opts.ios_out:
+    if getattr(opts, "ios_ipa", "") or getattr(opts, "ios_out", ""):
         names.append("ios-inject")
     specs = specs_for_profiles(
         names,

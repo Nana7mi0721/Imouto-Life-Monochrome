@@ -13,12 +13,6 @@ export PATH="$T/bin:$T/cmake/bin:$T/ffmpeg/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$
 export RUSTUP_DIST_SERVER="https://mirrors.ustc.edu.cn/rust-static"
 export RUSTUP_UPDATE_ROOT="https://mirrors.ustc.edu.cn/rust-static/rustup"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
-if [ -z "${GODOT_BIN:-}" ]; then
-    GODOT_BIN="$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)"
-    if [ -n "$GODOT_BIN" ] && [ -x "$GODOT_BIN" ]; then
-        export GODOT_BIN
-    fi
-fi
 # Optional static RE toolchain for the original Game.exe. Override GHIDRA_HOME and
 # GHIDRA_JAVA_HOME when the tools are installed outside the default locations.
 # Always drive Ghidra through tools/re/ghidra/run_ghidra.sh (it calls analyzeHeadless.bat via

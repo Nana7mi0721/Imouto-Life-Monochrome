@@ -131,106 +131,6 @@ def find_android_ndk(*, repo_root: Path | None = None) -> tuple[Path | None, str
     return best, _ndk_revision(best)
 
 
-def find_godot(*, repo_root: Path | None = None) -> str | None:
-    root = repo_root if repo_root is not None else REPO_ROOT
-    for var in ("GODOT_BIN", "GODOT"):
-        raw = os.environ.get(var, "").strip()
-        if raw:
-            native = _msys_to_native(raw)
-            if Path(native).is_file():
-                return native
-    found = shutil.which("godot") or shutil.which("Godot")
-    if found:
-        return found
-    guesses = [
-        root.parent
-        / "Godot_v4.7.2-stable"
-        / "Godot_v4.7.2-stable_win64.exe",
-        root.parent.parent
-        / "tools"
-        / "Godot_v4.7.2-stable"
-        / "Godot_v4.7.2-stable_win64.exe",
-    ]
-    for guess in guesses:
-        if guess.is_file():
-            return str(guess)
-    for parent in (root.parent, Path.home() / "Downloads"):
-        try:
-            for candidate in sorted(parent.glob("Godot_v4.*"), reverse=True):
-                for exe in candidate.glob("Godot*_win64.exe"):
-                    return str(exe)
-        except OSError:
-            continue
-    return None
-
-
-def inspect_export_templates(godot: str | None) -> dict[str, Any]:
-    key = ""
-    if godot:
-        try:
-            proc = subprocess.run(
-                [godot, "--version"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                first = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
-                line = first[0].strip() if first else ""
-                match = re.match(
-                    r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.(stable|beta[0-9]+|rc[0-9]+)",
-                    line,
-                )
-                if match:
-                    key = f"{match.group(1)}.{match.group(2)}"
-        except (OSError, subprocess.TimeoutExpired):
-            key = ""
-    roots: list[Path] = []
-    raw_root = os.environ.get("GODOT_EXPORT_TEMPLATES", "").strip()
-    if raw_root:
-        roots.append(Path(raw_root))
-    if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData/Roaming")
-        roots.append(Path(appdata) / "Godot" / "export_templates")
-    elif platform.system() == "Darwin":
-        roots.append(
-            Path.home() / "Library" / "Application Support" / "Godot" / "export_templates"
-        )
-    else:
-        roots.append(Path.home() / ".local" / "share" / "godot" / "export_templates")
-    for root in roots:
-        if not key:
-            continue
-        directory = root / key
-        if directory.is_dir():
-            return {
-                "dir": str(directory),
-                "key": key,
-                "windows": all(
-                    (directory / name).is_file()
-                    for name in (
-                        "windows_release_x86_64.exe",
-                        "windows_debug_x86_64.exe",
-                    )
-                ),
-                "android": all(
-                    (directory / name).is_file()
-                    for name in ("android_debug.apk", "android_release.apk")
-                ),
-                "ios": (directory / "ios.zip").is_file(),
-            }
-    return {
-        "dir": None,
-        "key": key,
-        "windows": False,
-        "android": False,
-        "ios": False,
-    }
-
-
 def rust_target_installed(target: str) -> bool | None:
     rustc = shutil.which("rustc")
     if not rustc:
@@ -251,18 +151,20 @@ def rust_target_installed(target: str) -> bool | None:
 def find_media_raw(*, repo_root: Path | None = None) -> Path | None:
     root = repo_root if repo_root is not None else REPO_ROOT
     for name in ("media-raw.exe", "media-raw"):
-        cand = root / "target/debug" / name
-        if cand.is_file():
-            return cand
+        for folder in ("target/debug", "target/release", "target/release-dist"):
+            cand = root / folder / name
+            if cand.is_file():
+                return cand
     return None
 
 
 def find_media_pack(*, repo_root: Path | None = None) -> Path | None:
     root = repo_root if repo_root is not None else REPO_ROOT
     for name in ("media-pack.exe", "media-pack"):
-        cand = root / "target/release-dist" / name
-        if cand.is_file():
-            return cand
+        for folder in ("target/release-dist", "target/debug"):
+            cand = root / folder / name
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -273,7 +175,7 @@ def inspect_delta_status(
     schema_name: str = DELTA_REPORT_SCHEMA,
 ) -> dict[str, Any]:
     root_dir = repo_root if repo_root is not None else REPO_ROOT
-    root = root_dir / "work/out/delta" / version
+    root = root_dir / "work/out/delta" / f"shell-{version}"
     media_src = root / "media-src"
     report = root / "delta-report.json"
     info: dict[str, Any] = {
@@ -326,25 +228,35 @@ def inspect_media_pak_status(
 ) -> dict[str, Any]:
     root = repo_root if repo_root is not None else REPO_ROOT
     delta = delta_info or inspect_delta_status(version, repo_root=root)
-    godot_pak = root / "work/out/dist/godot" / version / "Data/media.pak"
+    windows_pak = (
+        root
+        / "work/out/dist/shell"
+        / version
+        / f"ImoutoLife-{version}-shell-windows-amd64"
+        / "Data/media.pak"
+    )
     android_pak = root / "work/out/android/media.pak"
-    res: dict[str, Any] = {
-        "godot_pak": godot_pak,
-        "godot_exists": godot_pak.is_file(),
-        "godot_bytes": godot_pak.stat().st_size if godot_pak.is_file() else 0,
-        "godot_mtime": godot_pak.stat().st_mtime if godot_pak.is_file() else 0.0,
+    delta_mtime = float(delta.get("mtime") or 0.0)
+    windows_exists = windows_pak.is_file()
+    windows_mtime = windows_pak.stat().st_mtime if windows_exists else 0.0
+    android_exists = android_pak.is_file()
+    android_mtime = android_pak.stat().st_mtime if android_exists else 0.0
+    return {
+        "windows_pak": windows_pak,
+        "windows_exists": windows_exists,
+        "windows_bytes": windows_pak.stat().st_size if windows_exists else 0,
+        "windows_mtime": windows_mtime,
+        "windows_stale_vs_v2": bool(
+            windows_exists and delta.get("state") == "v2" and windows_mtime < delta_mtime
+        ),
         "android_pak": android_pak,
-        "android_exists": android_pak.is_file(),
-        "android_bytes": android_pak.stat().st_size if android_pak.is_file() else 0,
-        "godot_stale_vs_v2": False,
+        "android_exists": android_exists,
+        "android_bytes": android_pak.stat().st_size if android_exists else 0,
+        "android_mtime": android_mtime,
+        "android_stale_vs_v2": bool(
+            android_exists and delta.get("state") == "v2" and android_mtime < delta_mtime
+        ),
     }
-    if (
-        res["godot_exists"]
-        and delta.get("state") == "v2"
-        and res["godot_mtime"] < float(delta.get("mtime") or 0.0)
-    ):
-        res["godot_stale_vs_v2"] = True
-    return res
 
 
 def find_delta_source(
@@ -367,8 +279,8 @@ def discover_ios_engine_ipas(
     candidates: list[Path] = []
     search_dirs = [
         base / "ios-actions",
-        base / "dist/ios" / version,
-        base / "dist/ios",
+        base / "dist/shell-ios" / version,
+        base / "dist/shell-ios",
     ]
     seen: set[Path] = set()
     for directory in search_dirs:
@@ -391,7 +303,7 @@ def discover_ios_engine_ipas(
             continue
     candidates.sort(
         key=lambda p: (
-            0 if "engine" in p.name.lower() else 1,
+            0 if "-shell-ios-arm64-unsigned" in p.name.lower() else 1,
             0 if version in p.name else 1,
             -p.stat().st_mtime,
         )
@@ -415,7 +327,7 @@ def inspect_github_env(*, repo_root: Path | None = None) -> dict[str, Any]:
         "repo": repo,
         "error": error,
         "auth": auth_sources,
-        "workflow": (root / ".github/workflows/ios-unsigned.yml").is_file(),
+        "workflow": (root / ".github/workflows" / ios_actions.WORKFLOW_FILE).is_file(),
     }
 
 
@@ -454,7 +366,7 @@ def find_android_release_keystore(
 ) -> Path | None:
     root = repo_root if repo_root is not None else REPO_ROOT
     base = work_out if work_out is not None else WORK_OUT
-    raw = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
+    raw = os.environ.get("IMOUTO_KEYSTORE_FILE", "").strip()
     if raw:
         candidate = _user_path(raw, root)
         if candidate.is_file():
@@ -482,9 +394,10 @@ def load_android_release_signing(
     root = repo_root if repo_root is not None else REPO_ROOT
     base = work_out if work_out is not None else WORK_OUT
     fmt_rel = rel_fn if rel_fn is not None else (lambda p: _default_rel(p, root))
-    env_path = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", "").strip()
-    env_user = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_USER", "").strip()
-    env_pass = os.environ.get("GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD", "")
+    env_path = os.environ.get("IMOUTO_KEYSTORE_FILE", "").strip()
+    env_user = os.environ.get("IMOUTO_KEY_ALIAS", "").strip()
+    env_pass = os.environ.get("IMOUTO_KEYSTORE_PASSWORD", "")
+    env_key_pass = os.environ.get("IMOUTO_KEY_PASSWORD", "")
     if env_path and env_user and env_pass:
         candidate = _user_path(env_path, root)
         if candidate.is_file():
@@ -492,6 +405,7 @@ def load_android_release_signing(
                 "path": str(candidate),
                 "user": env_user,
                 "password": env_pass,
+                "key_password": env_key_pass or env_pass,
                 "source": "env",
             }
     keystore = find_android_release_keystore(repo_root=root, work_out=base)
@@ -508,17 +422,19 @@ def load_android_release_signing(
             key, value = line.split("=", 1)
             key = key.strip()
             value = value.strip()
-            if key in {"alias", "password"} and value:
+            if key in {"alias", "password", "key_password"} and value:
                 parsed[key] = value
     except OSError:
         return None
     alias = env_user or parsed.get("alias", "")
     password = env_pass or parsed.get("password", "")
+    key_password = env_key_pass or parsed.get("key_password", "") or password
     if not alias or not password:
         return None
     return {
         "path": str(keystore),
         "user": alias,
         "password": password,
+        "key_password": key_password,
         "source": fmt_rel(meta_path),
     }

@@ -9,7 +9,6 @@ members = [
     "crates/wolf-game",
     "crates/wolf-cli",
     "crates/wolf-launcher",
-    "crates/wolf-gdext",
     "crates/wolf-shell",
 ]
 
@@ -49,12 +48,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
-
-# Godot development build: optimised like a release binary but without debug info or
-# incremental state. The gdext bindings' debug rlib is ~275 MB; this profile keeps the
-# extension build in the hundreds of megabytes instead of growing target/ by ~1 GB.
-[profile.godot]
-inherits = "dev"
-opt-level = 2
-debug = 0
-incremental = false

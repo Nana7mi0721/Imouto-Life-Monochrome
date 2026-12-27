@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Fetch the iOS engine-only IPA and custom template from GitHub Actions.
+"""Fetch the pure Rust wolf-shell iOS engine-only IPA from GitHub Actions.
 
 The TUI never compiles iOS locally. This helper dispatches
-``.github/workflows/ios-unsigned.yml`` (which builds the aggressive iOS
-export template and the engine-only IPA on a macOS runner), waits for the
-run to succeed, verifies and downloads both artifacts, and stores them under
+``.github/workflows/ios-shell-unsigned.yml`` (which builds the pure Rust
+``wolf-shell`` engine-only IPA on a macOS runner), waits for the run to
+succeed, verifies and downloads the artifact, and stores it under
 ``work/out/``. The caller then injects private Data with
-``tools/inject-ios-data.sh``.
+``tools/package/ios_inject_data.py``.
 
 Artifact downloads prefer a local RayBurst instance when one is configured
 (``work/out/rayburst.json`` or ``RAYBURST_*`` environment variables) and fall
@@ -51,14 +51,9 @@ from rayburst_downloader import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORK_OUT = REPO_ROOT / "work" / "out"
 DEFAULT_ENGINE_DIR = WORK_OUT / "ios-actions"
-DEFAULT_TEMPLATE_DIR = WORK_OUT / "godot-template" / "out" / "4.7.2-aggressive" / "ios"
-WORKFLOW_FILE = "ios-unsigned.yml"
-IOS_SHELL_WORKFLOW_FILE = "ios-shell-unsigned.yml"
-FLAVOR_GODOT = "godot"
-FLAVOR_IOS_SHELL = "ios-shell"
+WORKFLOW_FILE = "ios-shell-unsigned.yml"
 API_ROOT = "https://api.github.com"
-USER_AGENT = "ImoutoLife-PackageTUI/1.0"
-TEMPLATE_META_FILE = "ios.template.json"
+USER_AGENT = "ImoutoLife-PackageTUI/2.0"
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
@@ -145,26 +140,9 @@ def validate_version(value: str) -> str:
     return version
 
 
-def normalize_flavor(value: str | None = FLAVOR_GODOT) -> str:
-    flavor = (value or FLAVOR_GODOT).strip()
-    if flavor not in (FLAVOR_GODOT, FLAVOR_IOS_SHELL):
-        raise IosActionsError(
-            f"无效 iOS flavor: {value!r}（期望 {FLAVOR_GODOT} 或 {FLAVOR_IOS_SHELL}）"
-        )
-    return flavor
-
-
-def workflow_file_for_flavor(flavor: str = FLAVOR_GODOT) -> str:
-    normalized = normalize_flavor(flavor)
-    return IOS_SHELL_WORKFLOW_FILE if normalized == FLAVOR_IOS_SHELL else WORKFLOW_FILE
-
-
-def engine_artifact_name(version: str, flavor: str = FLAVOR_GODOT) -> str:
-    normalized = normalize_flavor(flavor)
+def engine_artifact_name(version: str) -> str:
     version = validate_version(version)
-    if normalized == FLAVOR_IOS_SHELL:
-        return f"ImoutoLife-{version}-shell-ios-arm64-unsigned"
-    return f"ImoutoLife-{version}-ios-arm64-unsigned"
+    return f"ImoutoLife-{version}-shell-ios-arm64-unsigned"
 
 
 def parse_repo_slug(value: str | None = None) -> str:
@@ -299,11 +277,34 @@ def _ensure_under_work_out(path: Path) -> Path:
 
 def _atomic_move(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temp = destination.with_name(
-        f".{destination.name}.tmp-{os.getpid()}-{time.time_ns()}"
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=str(destination.parent),
     )
+    os.close(fd)
+    temp = Path(temp_name)
     try:
         shutil.copyfile(source, temp)
+        os.replace(temp, destination)
+    finally:
+        if temp.exists():
+            temp.unlink(missing_ok=True)
+
+
+def _atomic_write_text(destination: Path, text: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=str(destination.parent),
+    )
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp, destination)
     finally:
         if temp.exists():
@@ -571,15 +572,19 @@ class GitHubClient:
         opener = urllib.request.build_opener(_AuthStrippingRedirectHandler)
         last_error: IosActionsError | None = None
         for attempt in range(3):
-            part = destination.with_name(
-                f".{destination.name}.part-{os.getpid()}-{attempt}"
+            fd, part_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                suffix=".part",
+                dir=str(destination.parent),
             )
+            part = Path(part_name)
             request = urllib.request.Request(url, headers=self._headers())
             total = 0
             try:
-                with opener.open(request, timeout=timeout) as response, part.open(
-                    "wb"
+                with opener.open(request, timeout=timeout) as response, os.fdopen(
+                    fd, "wb"
                 ) as handle:
+                    fd = -1
                     while True:
                         chunk = response.read(1024 * 1024)
                         if not chunk:
@@ -610,6 +615,11 @@ class GitHubClient:
             ) as exc:
                 last_error = IosActionsError(f"下载 artifact 传输中断: {exc}")
             finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 if part.exists():
                     part.unlink(missing_ok=True)
             if attempt < 2:
@@ -620,10 +630,7 @@ class GitHubClient:
 def resolve_client(
     repo: str,
     rayburst: RayBurstDownloader | None = None,
-    *,
-    flavor: str = FLAVOR_GODOT,
 ) -> GitHubClient:
-    workflow_file = workflow_file_for_flavor(flavor)
     candidates = candidate_auths()
     if not candidates:
         raise IosActionsError(
@@ -635,7 +642,7 @@ def resolve_client(
         try:
             client.request_json(
                 "GET",
-                f"/repos/{repo}/actions/workflows/{workflow_file}",
+                f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}",
                 timeout=20.0,
             )
             return client
@@ -810,11 +817,13 @@ def _safe_zip_parts(name: str) -> tuple[str, ...]:
 
 def extract_zip_safely(zip_path: Path, destination: Path) -> None:
     destination = _ensure_under_work_out(destination)
-    temp = destination.with_name(
-        f".{destination.name}.tmp-{os.getpid()}-{time.time_ns()}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp = Path(
+        tempfile.mkdtemp(
+            prefix=f".{destination.name}.",
+            dir=str(destination.parent),
+        )
     )
-    if temp.exists():
-        shutil.rmtree(temp)
     try:
         with zipfile.ZipFile(zip_path) as archive:
             infos = archive.infolist()
@@ -827,7 +836,6 @@ def extract_zip_safely(zip_path: Path, destination: Path) -> None:
                 raise IosActionsError(
                     f"ZIP 解压后超过上限 {MAX_EXTRACT_BYTES} 字节: {zip_path.name}"
                 )
-            temp.mkdir(parents=True, exist_ok=False)
             written = 0
             seen_files: set[tuple[str, ...]] = set()
             for info in infos:
@@ -938,81 +946,6 @@ def validate_engine_ipa(path: Path, version: str) -> None:
         )
 
 
-def validate_template_zip(path: Path) -> None:
-    if not path.is_file():
-        raise IosActionsError(f"iOS 定制模板不存在: {path}")
-    required = (
-        "godot_apple_embedded.xcodeproj/project.pbxproj",
-        "godot_apple_embedded/export_options.plist",
-        "libgodot.ios.release.xcframework/Info.plist",
-        "libgodot.ios.release.xcframework/ios-arm64/libgodot.a",
-    )
-    try:
-        with zipfile.ZipFile(path) as archive:
-            names = set(archive.namelist())
-    except (OSError, zipfile.BadZipFile) as exc:
-        raise IosActionsError(f"iOS 定制模板不是有效 ZIP: {path} ({exc})") from None
-    missing = [name for name in required if name not in names]
-    if missing:
-        raise IosActionsError(
-            f"iOS 定制模板缺少必需文件: {path.name}: {', '.join(missing)}"
-        )
-
-
-def _template_artifact_hash(artifact_name: str, version: str) -> str | None:
-    prefix = f"ImoutoLife-{version}-ios-template-"
-    if not artifact_name.startswith(prefix):
-        return None
-    suffix = artifact_name[len(prefix) :].strip()
-    if re.fullmatch(r"[0-9a-fA-F]{8,64}", suffix):
-        return suffix.lower()
-    return None
-
-
-def local_template_cache_matches(
-    template_dir: Path, template_hash: str | None
-) -> Path | None:
-    if not template_hash:
-        return None
-    meta_path = template_dir / TEMPLATE_META_FILE
-    if not meta_path.is_file():
-        return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(meta, dict) or meta.get("template_hash") != template_hash:
-        return None
-    zip_path = template_dir / "ios.zip"
-    sums_path = template_dir / "ios.zip.sha256"
-    if not zip_path.is_file() or not sums_path.is_file():
-        return None
-    expected = _checksum_file_expected(sums_path, "ios.zip")
-    if not expected or expected != _sha256_file(zip_path):
-        return None
-    try:
-        validate_template_zip(zip_path)
-    except IosActionsError:
-        return None
-    return zip_path
-
-
-def _write_template_meta(template_dir: Path, payload: dict[str, object]) -> None:
-    meta_path = template_dir / TEMPLATE_META_FILE
-    temp = meta_path.with_name(
-        f".{meta_path.name}.tmp-{os.getpid()}-{time.time_ns()}"
-    )
-    try:
-        temp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temp, meta_path)
-    finally:
-        if temp.exists():
-            temp.unlink(missing_ok=True)
-
-
 def _download_artifact(
     client: GitHubClient,
     repo: str,
@@ -1025,11 +958,14 @@ def _download_artifact(
     )
     destination = _ensure_under_work_out(destination)
     client.download(url, destination)
-    verify_file_digest(destination, artifact.get("digest") if isinstance(artifact.get("digest"), str) else None)
+    verify_file_digest(
+        destination,
+        artifact.get("digest") if isinstance(artifact.get("digest"), str) else None,
+    )
     return destination
 
 
-def _fetch_shell_artifacts(
+def fetch_artifacts(
     client: GitHubClient,
     repo: str,
     run_id: int,
@@ -1047,7 +983,7 @@ def _fetch_shell_artifacts(
         for item in (raw_artifacts if isinstance(raw_artifacts, list) else [])
         if isinstance(item, dict) and not item.get("expired")
     ]
-    engine_name = engine_artifact_name(version, FLAVOR_IOS_SHELL)
+    engine_name = engine_artifact_name(version)
     engine_artifact = next(
         (item for item in artifacts if item.get("name") == engine_name), None
     )
@@ -1069,12 +1005,10 @@ def _fetch_shell_artifacts(
         )
 
     engine_out.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = Path(
-        tempfile.mkdtemp(
-            prefix=f".run-{run_id}-shell-", dir=str(engine_out.parent)
-        )
-    )
-    try:
+    with tempfile.TemporaryDirectory(
+        prefix=f".run-{run_id}-shell-", dir=str(engine_out.parent)
+    ) as work_dir_name:
+        work_dir = Path(work_dir_name)
         artifact_label = str(engine_artifact.get("name") or engine_name)
         engine_zip = work_dir / f"{artifact_label}.zip"
         log(f"下载 iOS shell engine-only IPA artifact: {artifact_label}")
@@ -1108,7 +1042,7 @@ def _fetch_shell_artifacts(
                 )
             )
 
-        sums_candidates = []
+        sums_candidates: list[Path] = []
         local_sums = engine_ipa.parent / "SHA256SUMS.txt"
         if local_sums.is_file():
             sums_candidates.append(local_sums)
@@ -1133,196 +1067,11 @@ def _fetch_shell_artifacts(
         validate_engine_ipa(engine_ipa, version)
         _atomic_move(engine_ipa, engine_out)
         log(f"iOS shell engine-only IPA 已保存: {engine_out} ({actual_sum[:16]}…)")
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
 
     return {
         "engine_ipa": str(engine_out),
         "engine_sha256": actual_sum,
         "artifact": artifact_label,
-        "flavor": FLAVOR_IOS_SHELL,
-        "template": None,
-    }
-
-
-def fetch_artifacts(
-    client: GitHubClient,
-    repo: str,
-    run_id: int,
-    version: str,
-    engine_out: Path,
-    template_dir: Path | None = None,
-    *,
-    flavor: str = FLAVOR_GODOT,
-) -> dict[str, object]:
-    flavor = normalize_flavor(flavor)
-    if flavor == FLAVOR_IOS_SHELL:
-        return _fetch_shell_artifacts(client, repo, run_id, version, engine_out)
-    if template_dir is None:
-        raise IosActionsError("godot flavor 需要 template_dir")
-    engine_out = _ensure_under_work_out(engine_out)
-    template_dir = _ensure_under_work_out(template_dir)
-    result = client.request_json(
-        "GET", f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
-    )
-    raw_artifacts = result.get("artifacts") if isinstance(result, dict) else None
-    artifacts = [
-        item
-        for item in (raw_artifacts if isinstance(raw_artifacts, list) else [])
-        if isinstance(item, dict) and not item.get("expired")
-    ]
-    engine_name = f"ImoutoLife-{version}-ios-arm64-unsigned"
-    engine_artifact = next(
-        (item for item in artifacts if item.get("name") == engine_name), None
-    )
-    if engine_artifact is None:
-        available = ", ".join(str(item.get("name")) for item in artifacts) or "(无)"
-        raise IosActionsError(
-            f"未找到 artifact {engine_name}；本次 run 的可用 artifact: {available}"
-        )
-    template_prefix = f"ImoutoLife-{version}-ios-template-"
-    template_candidates = [
-        item
-        for item in artifacts
-        if str(item.get("name") or "").startswith(template_prefix)
-    ]
-    if not template_candidates:
-        available = ", ".join(str(item.get("name")) for item in artifacts) or "(无)"
-        raise IosActionsError(
-            f"未找到 {template_prefix}* 定制模板 artifact；本次 run 的可用 artifact: {available}"
-        )
-    template_artifact = max(
-        template_candidates, key=lambda item: str(item.get("created_at") or "")
-    )
-    template_name = str(template_artifact.get("name"))
-    template_hash = _template_artifact_hash(template_name, version)
-
-    engine_out.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = Path(
-        tempfile.mkdtemp(prefix=f".run-{run_id}-", dir=str(engine_out.parent))
-    )
-    try:
-        engine_zip = work_dir / f"{engine_name}.zip"
-        log(f"下载 engine-only IPA artifact: {engine_name}")
-        _download_artifact(client, repo, engine_artifact, engine_zip)
-        engine_extract = work_dir / "engine"
-        extract_zip_safely(engine_zip, engine_extract)
-
-        ipa_candidates = [
-            path
-            for path in sorted(engine_extract.rglob("*.ipa"))
-            if not path.name.lower().endswith("-full.ipa") and not is_full_ipa(path)
-        ]
-        expected_name = f"ImoutoLife-{version}-ios-arm64-unsigned.ipa"
-        exact = [path for path in ipa_candidates if path.name == expected_name]
-        if exact:
-            engine_ipa = exact[0]
-        elif len(ipa_candidates) == 1:
-            engine_ipa = ipa_candidates[0]
-        elif not ipa_candidates:
-            raise IosActionsError(f"artifact 内未找到 engine-only IPA: {engine_extract}")
-        else:
-            raise IosActionsError(
-                "artifact 内存在多个 engine-only IPA，无法确定使用哪一个: "
-                + ", ".join(
-                    str(path.relative_to(engine_extract)) for path in ipa_candidates
-                )
-            )
-
-        sums_candidates = list(engine_extract.rglob("SHA256SUMS.txt"))
-        expected_sum = None
-        for sums in sums_candidates:
-            expected_sum = _checksum_file_expected(sums, engine_ipa.name)
-            if expected_sum:
-                break
-        actual_sum = _sha256_file(engine_ipa)
-        if expected_sum and expected_sum != actual_sum:
-            raise IosActionsError(
-                "engine-only IPA SHA-256 与 SHA256SUMS.txt 不一致: "
-                f"expected={expected_sum} actual={actual_sum}"
-            )
-        validate_engine_ipa(engine_ipa, version)
-        _atomic_move(engine_ipa, engine_out)
-        log(f"engine-only IPA 已保存: {engine_out} ({actual_sum[:16]}…)")
-
-        cached_template = local_template_cache_matches(template_dir, template_hash)
-        if cached_template is not None:
-            template_sum = _sha256_file(cached_template)
-            log(
-                f"本地 iOS 定制模板缓存已匹配 hash={template_hash}，"
-                f"跳过 artifact 下载: {cached_template}"
-            )
-            template_info = {
-                "artifact": template_name,
-                "path": str(cached_template),
-                "sha256": template_sum,
-                "reused_local": True,
-            }
-        else:
-            template_zip_path = work_dir / f"{template_name}.zip"
-            log(f"下载 iOS 定制模板 artifact: {template_name}")
-            _download_artifact(client, repo, template_artifact, template_zip_path)
-            template_extract = work_dir / "template"
-            extract_zip_safely(template_zip_path, template_extract)
-            bundles = list(template_extract.rglob("ios.zip"))
-            if not bundles:
-                raise IosActionsError(
-                    f"模板 artifact 内未找到 ios.zip: {template_extract}"
-                )
-            bundle = bundles[0]
-            checksum_files = list(template_extract.rglob("ios.zip.sha256"))
-            if not checksum_files:
-                raise IosActionsError(
-                    f"模板 artifact 内未找到 ios.zip.sha256: {template_extract}"
-                )
-            expected_template_sum = _checksum_file_expected(
-                checksum_files[0], "ios.zip"
-            )
-            if not expected_template_sum:
-                raise IosActionsError(
-                    f"ios.zip.sha256 格式无效: {checksum_files[0]}"
-                )
-            template_sum = _sha256_file(bundle)
-            if expected_template_sum != template_sum:
-                raise IosActionsError(
-                    f"ios.zip SHA-256 与 ios.zip.sha256 不一致: expected={expected_template_sum} actual={template_sum}"
-                )
-            validate_template_zip(bundle)
-            template_dir.mkdir(parents=True, exist_ok=True)
-            template_out = template_dir / "ios.zip"
-            _atomic_move(bundle, template_out)
-            sums_out = template_dir / "ios.zip.sha256"
-            temp_sums = sums_out.with_name(
-                f".{sums_out.name}.tmp-{os.getpid()}-{time.time_ns()}"
-            )
-            try:
-                temp_sums.write_text(f"{template_sum}  ios.zip\n", encoding="utf-8")
-                os.replace(temp_sums, sums_out)
-            finally:
-                if temp_sums.exists():
-                    temp_sums.unlink(missing_ok=True)
-            _write_template_meta(
-                template_dir,
-                {
-                    "template_hash": template_hash or "",
-                    "artifact": template_name,
-                    "sha256": template_sum,
-                },
-            )
-            template_info = {
-                "artifact": template_name,
-                "path": str(template_out),
-                "sha256": template_sum,
-                "reused_local": False,
-            }
-            log(f"iOS 定制模板已保存: {template_out} ({template_sum[:16]}…)")
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-    return {
-        "engine_ipa": str(engine_out),
-        "engine_sha256": actual_sum,
-        "template": template_info,
     }
 
 
@@ -1332,7 +1081,6 @@ def fetch(
     ref: str,
     repo: str,
     engine_out: Path,
-    template_dir: Path | None = None,
     run_id: int | None = None,
     timeout: float = 7800.0,
     poll_seconds: float = 15.0,
@@ -1342,54 +1090,33 @@ def fetch(
     run_id_out: Path | None = None,
     client: GitHubClient | None = None,
     rayburst: RayBurstDownloader | None = None,
-    flavor: str = FLAVOR_GODOT,
 ) -> dict[str, object]:
-    flavor = normalize_flavor(flavor)
-    workflow_file = workflow_file_for_flavor(flavor)
-    extra_wf = (
-        {"workflow_file": workflow_file}
-        if workflow_file != WORKFLOW_FILE
-        else {}
-    )
-    extra_flavor = {"flavor": flavor} if flavor != FLAVOR_GODOT else {}
     version = validate_version(version)
     repo = parse_repo_slug(repo)
     ref = resolve_ref(ref)
     if run_id is not None and run_id <= 0:
         raise IosActionsError(f"无效的 Actions run id: {run_id}")
     engine_out = _ensure_under_work_out(engine_out)
-    if flavor == FLAVOR_GODOT:
-        if template_dir is None:
-            raise IosActionsError("godot flavor 需要 template_dir")
-        template_dir = _ensure_under_work_out(template_dir)
-    elif template_dir is not None:
-        template_dir = _ensure_under_work_out(template_dir)
     if run_id_out is not None:
         run_id_out = _ensure_under_work_out(run_id_out)
     request_id = request_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    engine_name = engine_artifact_name(version, flavor)
-    template_prefix = f"ImoutoLife-{version}-ios-template-"
+    engine_name = engine_artifact_name(version)
     if dry_run:
         log("dry-run: 不会访问网络或修改文件")
-        log(f"flavor={flavor} repo={repo} ref={ref} version={version} request_id={request_id}")
+        log(f"repo={repo} ref={ref} version={version} request_id={request_id}")
         if run_id is not None:
             log(f"复用已有 Actions run id={run_id}")
         else:
             log(
-                f"将触发 workflow={workflow_file} inputs={{version: {version}, request_id: {request_id}}}"
+                f"将触发 workflow={WORKFLOW_FILE} inputs={{version: {version}, request_id: {request_id}}}"
             )
         if dispatch_only:
             log("dispatch-only: 触发后立即返回 run id，不等待或下载产物")
             if run_id_out is not None:
                 log(f"run-id-out={run_id_out}")
             return {"dry_run": True, "dispatch_only": True}
-        if flavor == FLAVOR_IOS_SHELL:
-            log(f"将下载 artifacts: {engine_name}")
-        else:
-            log(f"将下载 artifacts: {engine_name} (+ {template_prefix}*)")
+        log(f"将下载 artifact: {engine_name}")
         log(f"engine-out={engine_out}")
-        if template_dir is not None:
-            log(f"template-dir={template_dir}")
         if rayburst is None:
             log("RayBurst: 未配置")
         elif not rayburst.cfg.enabled:
@@ -1416,11 +1143,7 @@ def fetch(
                 f"将优先通过 {rayburst.cfg.host}:{rayburst.cfg.port} 下载"
             )
     if client is None:
-        client = resolve_client(
-            repo,
-            rayburst=None if dispatch_only else rayburst,
-            **extra_flavor,
-        )
+        client = resolve_client(repo, rayburst=None if dispatch_only else rayburst)
         log(f"GitHub Actions 认证通过: {client.auth.source} ({repo})")
     elif not dispatch_only and rayburst is not None and hasattr(client, "rayburst"):
         client.rayburst = rayburst
@@ -1433,7 +1156,7 @@ def fetch(
             version,
             request_id,
             poll_seconds=min(poll_seconds, 5.0) if poll_seconds > 0 else 1.0,
-            **extra_wf,
+            workflow_file=WORKFLOW_FILE,
         )
         run_id = int(run.get("id") or 0)
         if not run_id:
@@ -1449,10 +1172,9 @@ def fetch(
             "dispatch_only": True,
         }
         if run_id_out is not None:
-            run_id_out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = run_id_out.with_name(f".{run_id_out.name}.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, run_id_out)
+            _atomic_write_text(
+                run_id_out, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            )
         return payload
     run = wait_for_run(
         client,
@@ -1460,20 +1182,10 @@ def fetch(
         run_id,
         timeout=timeout,
         poll_seconds=poll_seconds,
-        **extra_wf,
+        workflow_file=WORKFLOW_FILE,
     )
-    log(
-        f"run #{run.get('run_number', run_id)} 完成: {run.get('html_url', '')}"
-    )
-    result = fetch_artifacts(
-        client,
-        repo,
-        run_id,
-        version,
-        engine_out,
-        template_dir,
-        **extra_flavor,
-    )
+    log(f"run #{run.get('run_number', run_id)} 完成: {run.get('html_url', '')}")
+    result = fetch_artifacts(client, repo, run_id, version, engine_out)
     result["run_id"] = run_id
     result["run_url"] = run.get("html_url", "")
     return result
@@ -1537,20 +1249,13 @@ def inject_into_ipa(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="通过 GitHub Actions 构建 iOS 定制模板或 Rust shell engine-only IPA，并下载到 work/out/"
-    )
-    parser.add_argument(
-        "--flavor",
-        choices=(FLAVOR_GODOT, FLAVOR_IOS_SHELL),
-        default=FLAVOR_GODOT,
-        help="iOS 包形态：godot（默认，含定制模板）或 ios-shell（纯 Rust shell IPA）",
+        description="通过 GitHub Actions 构建纯 Rust wolf-shell iOS engine-only IPA，并下载到 work/out/"
     )
     parser.add_argument("--version", default="", help="包版本（默认 Cargo.toml workspace 版本）")
     parser.add_argument("--ref", default="", help="触发 workflow 的 Git ref（默认当前分支）")
     parser.add_argument("--repo", default="", help="GitHub 仓库 OWNER/REPO（默认 origin remote）")
     parser.add_argument("--run-id", type=int, default=None, help="复用已有 Actions run id，不触发新运行")
     parser.add_argument("--engine-out", default="", help="engine-only IPA 输出路径")
-    parser.add_argument("--template-dir", default="", help="iOS 定制模板缓存目录")
     parser.add_argument("--timeout", type=float, default=7800.0, help="等待 Actions 完成的秒数")
     parser.add_argument("--poll", type=float, default=15.0, help="轮询间隔秒数")
     parser.add_argument("--request-id", default="", help="用于识别本次 run 的唯一请求 id")
@@ -1605,26 +1310,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     injected_path: Path | None = None
     try:
-        flavor = normalize_flavor(args.flavor)
         version = validate_version(args.version or workspace_version())
-        if args.engine_out:
-            engine_out = Path(args.engine_out)
-        elif flavor == FLAVOR_IOS_SHELL:
-            engine_out = (
-                DEFAULT_ENGINE_DIR
-                / f"ImoutoLife-{version}-shell-ios-arm64-unsigned.ipa"
-            )
-        else:
-            engine_out = (
-                DEFAULT_ENGINE_DIR
-                / f"ImoutoLife-{version}-ios-arm64-unsigned-engine.ipa"
-            )
-        if args.template_dir:
-            template_dir: Path | None = Path(args.template_dir)
-        elif flavor == FLAVOR_IOS_SHELL:
-            template_dir = None
-        else:
-            template_dir = DEFAULT_TEMPLATE_DIR
+        engine_out = (
+            Path(args.engine_out)
+            if args.engine_out
+            else DEFAULT_ENGINE_DIR / f"ImoutoLife-{version}-shell-ios-arm64-unsigned.ipa"
+        )
         rayburst = RayBurstDownloader(
             resolve_rayburst_config(
                 REPO_ROOT,
@@ -1639,7 +1330,6 @@ def main(argv: list[str] | None = None) -> int:
             ref=args.ref,
             repo=args.repo,
             engine_out=engine_out,
-            template_dir=template_dir,
             run_id=args.run_id,
             timeout=args.timeout,
             poll_seconds=args.poll,
@@ -1648,7 +1338,6 @@ def main(argv: list[str] | None = None) -> int:
             dispatch_only=args.dispatch_only,
             run_id_out=Path(args.run_id_out) if args.run_id_out else None,
             rayburst=rayburst,
-            flavor=flavor,
         )
         if args.inject_data_dir and not args.dry_run and not args.dispatch_only:
             engine_ipa_path = Path(str(result["engine_ipa"]))
@@ -1682,13 +1371,10 @@ def main(argv: list[str] | None = None) -> int:
             f"url={result.get('run_url') or ''}"
         )
         return 0
-    template = result.get("template")
-    template_note = template.get("path") if isinstance(template, dict) else "(未下载)"
     print(
         "IOS_ACTIONS_OK "
         f"run_id={result.get('run_id')} "
-        f"engine={result.get('engine_ipa')} "
-        f"template={template_note}"
+        f"engine={result.get('engine_ipa')}"
     )
     if injected_path is not None:
         print(f"IOS_INJECT_OK ipa={injected_path}")

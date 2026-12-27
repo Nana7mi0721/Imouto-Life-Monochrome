@@ -1,7 +1,7 @@
 //! Embedded DPI-aware window icons and multi-monitor geometry clamping.
 //!
 //! Keeps desktop window icon loading self-contained inside the `wolf-shell` binary
-//! (no runtime dependency on loose `godot/` icon files) and guards restored
+//! (no runtime dependency on loose external icon files) and guards restored
 //! [`WindowRect`] coordinates against disconnected or rearranged monitors.
 
 use winit::window::Icon;
@@ -9,25 +9,25 @@ use winit::window::Icon;
 use crate::config::WindowRect;
 
 /// Embedded 16×16 PNG titlebar icon (100% DPI).
-const ICON_TITLEBAR_16_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_16.png");
+const ICON_TITLEBAR_16_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_16.png");
 
 /// Embedded 20×20 PNG titlebar icon (125% DPI).
-const ICON_TITLEBAR_20_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_20.png");
+const ICON_TITLEBAR_20_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_20.png");
 
 /// Embedded 24×24 PNG titlebar icon (150% DPI).
-const ICON_TITLEBAR_24_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_24.png");
+const ICON_TITLEBAR_24_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_24.png");
 
 /// Embedded 32×32 PNG titlebar icon (200% DPI).
-const ICON_TITLEBAR_32_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_32.png");
+const ICON_TITLEBAR_32_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_32.png");
 
 /// Embedded 40×40 PNG titlebar icon (250% DPI).
-const ICON_TITLEBAR_40_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_40.png");
+const ICON_TITLEBAR_40_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_40.png");
 
 /// Embedded 48×48 PNG titlebar icon (300% DPI).
-const ICON_TITLEBAR_48_PNG: &[u8] = include_bytes!("../../../godot/icon_titlebar_48.png");
+const ICON_TITLEBAR_48_PNG: &[u8] = include_bytes!("../assets/icons/icon_titlebar_48.png");
 
 /// Embedded 48×48 monochrome PNG taskbar / Alt-Tab icon matching `icon_windows.png` / `icon_windows.ico`.
-const ICON_TASKBAR_48_PNG: &[u8] = include_bytes!("../../../godot/icon_taskbar_48.png");
+const ICON_TASKBAR_48_PNG: &[u8] = include_bytes!("../assets/icons/icon_taskbar_48.png");
 
 /// Minimum restored window width accepted by [`clamp_window_rect_to_monitors`].
 pub const MIN_RESTORE_WIDTH: u32 = 320;

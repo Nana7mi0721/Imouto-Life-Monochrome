@@ -66,6 +66,9 @@ FORBIDDEN_SEGMENTS = {
 FORBIDDEN_PATTERNS = (
     ("slim package name", re.compile(r"(?:^|[-_/])slim(?:[-_/.]|$)", re.IGNORECASE)),
     ("debug symbols", re.compile(r"\.pdb$", re.IGNORECASE)),
+    ("Wolf archive", re.compile(r"\.wolf$", re.IGNORECASE)),
+    ("signing keystore", re.compile(r"\.(?:keystore|jks|p12)$", re.IGNORECASE)),
+    ("provisioning profile", re.compile(r"\.mobileprovision$", re.IGNORECASE)),
     ("development addon", re.compile(r"addons/godot_ai", re.IGNORECASE)),
     ("MCP dev helper", re.compile(r"_mcp_game_helper", re.IGNORECASE)),
     ("test payload", re.compile(r"(?:^|/)tests?/|(?:^|/)test_[^/]*$", re.IGNORECASE)),
@@ -139,9 +142,19 @@ ANDROID_SHELL_EXCLUDED_FONTS = frozenset(
         "07やさしさゴシックボールド.ttf",
     )
 )
-FORBIDDEN_SAVE_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+FORBIDDEN_SAVE_RE = re.compile(
+    r"^(?:savedata.*\.sav|.*\.sav\..*|_bg_resume\.sav)$",
+    re.IGNORECASE,
+)
 IOS_SHELL_ENGINE_ONLY_NAME_RE = re.compile(
-    r"ImoutoLife-.*-shell-ios-arm64-unsigned.*\.ipa$", re.IGNORECASE
+    r"ImoutoLife-.*-shell-ios-arm64-unsigned(?!-full).*\.ipa$", re.IGNORECASE
+)
+IOS_SHELL_FULL_NAME_RE = re.compile(
+    r"ImoutoLife-.*-shell-ios-arm64-unsigned-full[^/]*\.ipa$", re.IGNORECASE
+)
+IOS_FULL_IPA_GLOBS = (
+    "ImoutoLife-*-ios-arm64-unsigned*.ipa",
+    "ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa",
 )
 IOS_SHELL_IPA_GLOB = "ImoutoLife-*-shell-ios-arm64-unsigned*.ipa"
 IOS_SHELL_LANDSCAPE_ORIENTATIONS = frozenset(
@@ -154,6 +167,15 @@ MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
 FAT_MAGIC_BE = b"\xca\xfe\xba\xbe"
 FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
 MACHO_CPU_TYPE_ARM64 = 0x0100000C
+PE_MZ_MAGIC = b"MZ"
+PE_SIGNATURE = b"PE\x00\x00"
+PE_MACHINE_AMD64 = 0x8664
+PE_HEADER_READ_LIMIT = 1024 * 1024
+ELF_MAGIC = b"\x7fELF"
+ELF_CLASS_64 = 2
+ELF_DATA_LSB = 1
+ELF_DATA_MSB = 2
+ELF_MACHINE_AARCH64 = 183  # 0x00B7
 
 
 def _posix(path: Path, root: Path) -> str:
@@ -177,9 +199,16 @@ def _scan_name(
     platform: str = "generic",
 ) -> None:
     if _is_forbidden_save_name(relative):
-        errors.append(f"{label}: forbidden save artifact (SaveData*.sav): {relative}")
+        errors.append(
+            f"{label}: forbidden save artifact (SaveData*.sav, *.sav.*, _bg_resume.sav): {relative}"
+        )
     normalized = relative.replace("\\", "/")
-    if platform != "ios-shell" and IOS_SHELL_ENGINE_ONLY_NAME_RE.search(normalized):
+    is_ios_shell_full = IOS_SHELL_FULL_NAME_RE.search(normalized) is not None
+    if (
+        platform != "ios-shell"
+        and not (platform == "ios" and is_ios_shell_full)
+        and IOS_SHELL_ENGINE_ONLY_NAME_RE.search(normalized)
+    ):
         errors.append(
             f"{label}: forbidden engine-only iOS shell IPA on platform {platform}: {relative}"
         )
@@ -240,13 +269,25 @@ def _scan_text_stream(
     overlap_bytes: int = 4096,
 ) -> None:
     carry = b""
+    pending_cr = False
     lineno = 1
     seen: set[tuple[int, str]] = set()
     while True:
         chunk = stream.read(chunk_size)
         if not chunk:
             break
-        data = carry + chunk
+        if pending_cr:
+            pending_cr = False
+            if chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+        if chunk.endswith(b"\r"):
+            pending_cr = True
+            trailing_cr = True
+            chunk = chunk[:-1]
+        else:
+            trailing_cr = False
+        normalized = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        data = carry + normalized
         lines = data.split(b"\n")
         carry = lines.pop()
         for raw_line in lines:
@@ -259,7 +300,7 @@ def _scan_text_stream(
                 seen=seen,
             )
             lineno += 1
-        if len(carry) > chunk_size:
+        if trailing_cr:
             _scan_text_line(
                 carry.decode("utf-8", errors="ignore"),
                 lineno,
@@ -268,7 +309,18 @@ def _scan_text_stream(
                 repo=repo,
                 seen=seen,
             )
-            carry = carry[-overlap_bytes:]
+            carry = b""
+            lineno += 1
+        elif len(carry) > chunk_size:
+            _scan_text_line(
+                carry.decode("utf-8", errors="ignore"),
+                lineno,
+                relative,
+                errors,
+                repo=repo,
+                seen=seen,
+            )
+            carry = carry[-overlap_bytes:] if overlap_bytes > 0 else b""
     if carry:
         _scan_text_line(
             carry.decode("utf-8", errors="ignore"),
@@ -497,6 +549,73 @@ def _verify_macho_arm64(data: bytes, label: str, errors: list[str]) -> None:
     errors.append(f"{label}: executable is not a 64-bit arm64 Mach-O binary")
 
 
+def _read_pe_header(stream) -> bytes:
+    header = stream.read(4096)
+    if len(header) >= 0x40 and header[:2] == PE_MZ_MAGIC:
+        pe_offset = struct.unpack_from("<I", header, 0x3C)[0]
+        needed = pe_offset + 6
+        if needed > len(header) and needed <= PE_HEADER_READ_LIMIT:
+            header += stream.read(needed - len(header))
+    return header
+
+
+def _verify_pe_amd64(data: bytes, label: str, errors: list[str]) -> None:
+    if len(data) < 0x40 or data[:2] != PE_MZ_MAGIC:
+        errors.append(f"{label}: executable is not a PE binary")
+        return
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset < 0x40 or pe_offset + 6 > len(data):
+        errors.append(
+            f"{label}: invalid or truncated PE header (e_lfanew=0x{pe_offset:x})"
+        )
+        return
+    if data[pe_offset : pe_offset + 4] != PE_SIGNATURE:
+        errors.append(f"{label}: executable is missing PE signature")
+        return
+    machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+    if machine != PE_MACHINE_AMD64:
+        errors.append(
+            f"{label}: PE executable is not AMD64 (machine=0x{machine:04x})"
+        )
+
+
+def _verify_elf_aarch64(data: bytes, label: str, errors: list[str]) -> None:
+    if len(data) < 20 or data[:4] != ELF_MAGIC:
+        errors.append(f"{label}: executable is not a 64-bit AArch64 ELF binary")
+        return
+    ei_class = data[4]
+    if ei_class != ELF_CLASS_64:
+        errors.append(
+            f"{label}: ELF binary is not 64-bit (EI_CLASS={ei_class})"
+        )
+        return
+    ei_data = data[5]
+    if ei_data == ELF_DATA_LSB:
+        endian = "<"
+    elif ei_data == ELF_DATA_MSB:
+        endian = ">"
+    else:
+        errors.append(
+            f"{label}: ELF binary has invalid endianness (EI_DATA={ei_data})"
+        )
+        return
+    e_machine = struct.unpack_from(f"{endian}H", data, 18)[0]
+    if e_machine != ELF_MACHINE_AARCH64:
+        errors.append(
+            f"{label}: ELF binary is not AArch64 (e_machine=0x{e_machine:04x})"
+        )
+
+
+def _verify_pe_file_amd64(path: Path, label: str, errors: list[str]) -> None:
+    try:
+        with path.open("rb") as handle:
+            header = _read_pe_header(handle)
+    except OSError as error:
+        errors.append(f"{label}: cannot read PE executable: {error}")
+        return
+    _verify_pe_amd64(header, label, errors)
+
+
 def _validate_staging_rel_path(rel_path: str) -> str | None:
     if not rel_path:
         return "empty staging path"
@@ -537,6 +656,21 @@ def _verify_android_shell_apk(
             f"{relative}: assets/Data/media.pak must be uncompressed (STORE), "
             f"got compress_type={media_info.compress_type}"
         )
+    so_info = entries.get("lib/arm64-v8a/libwolf_shell.so")
+    if so_info is not None and so_info.file_size > 0:
+        try:
+            with archive.open(so_info) as stream:
+                so_header = stream.read(64)
+        except (KeyError, OSError, RuntimeError) as error:
+            errors.append(
+                f"{relative}: cannot read lib/arm64-v8a/libwolf_shell.so: {error}"
+            )
+        else:
+            _verify_elf_aarch64(
+                so_header,
+                f"{relative}!lib/arm64-v8a/libwolf_shell.so",
+                errors,
+            )
 
     flagged_data_entries: set[str] = set()
     for name in sorted(entries):
@@ -781,10 +915,6 @@ def _collect_ios_ipa_members(
                 or (base_cf.endswith(".sav") and not _is_forbidden_save_name(normalized))
             ):
                 errors.append(f"{relative}: engine-only IPA contains forbidden .sav file: {normalized}")
-        else:
-            # SaveData*.sav is reported once by _scan_name.
-            if base_cf.endswith(".sav.prev") or base_cf == "_bg_resume.sav":
-                errors.append(f"{relative}: iOS IPA contains forbidden save artifact: {normalized}")
 
     return app_names, file_infos
 
@@ -976,6 +1106,25 @@ def _audit_archive(
                     and name in ANDROID_ALLOWED_STOCK_RESOURCES
                 ):
                     continue
+                if (
+                    platform in ("windows", "windows-archive")
+                    and path.suffix.lower() == ".zip"
+                    and not info.is_dir()
+                ):
+                    norm_cf = name.casefold()
+                    base_cf = PurePosixPath(name).name.casefold()
+                    if base_cf == "imouto life.exe" or (
+                        platform == "windows" and norm_cf.endswith("bin/wolf_gdext.dll")
+                    ):
+                        try:
+                            with archive.open(info) as stream:
+                                pe_header = _read_pe_header(stream)
+                        except (KeyError, OSError, RuntimeError) as error:
+                            errors.append(
+                                f"{relative}: cannot read PE entry {name}: {error}"
+                            )
+                        else:
+                            _verify_pe_amd64(pe_header, f"{relative}!{name}", errors)
                 _scan_name(name, errors, f"{relative}!", platform=platform)
                 suffix = PurePosixPath(name).suffix.lower()
                 if suffix in EXPORT_PACK_SUFFIXES:
@@ -1041,6 +1190,12 @@ def _audit_path(
             _scan_text_file(path, relative, errors, repo=False)
             if path.name in ("checksums.txt", "SHA256SUMS.txt"):
                 _verify_checksums(path, errors, stats)
+        if platform in ("windows", "windows-archive"):
+            name_cf = path.name.casefold()
+            if name_cf == "imouto life.exe" or (
+                platform == "windows" and name_cf == "wolf_gdext.dll"
+            ):
+                _verify_pe_file_amd64(path, relative, errors)
         if platform == "ios-shell" and suffix == ".ipa":
             if not fnmatch.fnmatchcase(path.name, IOS_SHELL_IPA_GLOB):
                 errors.append(f"iOS shell IPA has unexpected filename: {path.name}")
@@ -1067,8 +1222,11 @@ def _audit_path(
             "按键功能指引.txt",
             "checksums.txt",
         ):
-            if not (path / required).is_file():
+            target = path / required
+            if not target.is_file():
                 errors.append(f"Windows release missing: {required}")
+            elif required in ("Imouto Life.exe", "bin/wolf_gdext.dll"):
+                _verify_pe_file_amd64(target, required, errors)
     elif platform == "android":
         if not any(path.glob("ImoutoLife-*-android-arm64*.apk")):
             errors.append("Android release has no arm64 APK")
@@ -1081,7 +1239,9 @@ def _audit_path(
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("Android shell release missing: SHA256SUMS.txt")
     elif platform == "ios":
-        if not any(path.glob("ImoutoLife-*-ios-arm64-unsigned*.ipa")):
+        if not any(
+            any(path.glob(pattern)) for pattern in IOS_FULL_IPA_GLOBS
+        ):
             errors.append("iOS release has no unsigned IPA")
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("iOS release missing: SHA256SUMS.txt")
@@ -1115,6 +1275,8 @@ def _audit_path(
         stats["files"] += 1
         stats["bytes"] += item.stat().st_size
         _scan_name(relative, errors, "payload", platform=platform)
+        if platform == "windows-archive" and item.name.casefold() == "imouto life.exe":
+            _verify_pe_file_amd64(item, relative, errors)
         suffix = item.suffix.lower()
         if suffix in ARCHIVE_SUFFIXES:
             _audit_archive(item, relative, errors, stats, platform=platform)
@@ -1169,8 +1331,6 @@ def _repo_files(repo: Path) -> list[str]:
 def _repo_scan(repo: Path) -> list[str]:
     errors: list[str] = []
     for relative in _repo_files(repo):
-        if relative.replace("\\", "/").startswith("godot/addons/"):
-            continue
         path = repo / relative
         if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
             continue

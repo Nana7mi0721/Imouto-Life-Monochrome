@@ -8,13 +8,13 @@
 - [ ] `crates/wolf-render` / `crates/wolf-audio` (音画渲染)
 - [ ] `crates/wolf-game` (游戏层业务逻辑)
 - [ ] `crates/wolf-cli` / `crates/wolf-launcher` (CLI 与启动器)
-- [ ] `crates/wolf-gdext` / `godot/` (Godot 4 前端与桥接)
+- [ ] `crates/wolf-shell` / `android-shell/` / `ios-shell/` (纯 Rust 跨平台壳与宿主)
 - [ ] `docs/` / `tools/` (文档与构建脚本)
 
 ## 验证与测试
 - [ ] `cargo check -q --workspace` 编译通过
 - [ ] `cargo test -q --workspace` 默认单元测试通过
-- [ ] 本地运行测试验证（如有涉及真实游戏数据或 Godot 前端验证请注明）
+- [ ] 本地运行测试验证（如有涉及真实游戏数据或移动端/桌面端验证请注明）
 
 ## 检查项
 - [ ] 代码风格符合 `.editorconfig` 规范

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/package-shell-android.sh - standalone Android arm64-v8a APK packager for wolf-shell (android-shell/).
+# tools/package-shell-android.sh - standalone release-only Android arm64-v8a APK packager for wolf-shell (android-shell/).
 #
 # Produces:
 #   <out-dir>/
@@ -36,7 +36,8 @@ MEDIA_RAW_OPT=""
 NO_DELTA=0
 SO_OPT=""
 STAGE_OUT_OPT=""
-BUILD_MODE="debug"
+GRADLE_TASK=":app:assembleRelease"
+SO_PROFILE="release-dist"
 KEYSTORE_OPT=""
 KS_USER_OPT=""
 KS_PASS_FILE_OPT=""
@@ -112,11 +113,11 @@ Usage: tools/package-shell-android.sh [options]
                         then stop before invoking Gradle
   --stage-out <dir>     Copy generated assets/Data tree to <dir>/Data before EXIT cleanup
                         (useful with --skip-gradle for CI and offline verification)
-  --debug               Assemble debug APK via :app:assembleDebug (default)
-  --release             Assemble release APK via :app:assembleRelease
-                        (requires --keystore/IMOUTO_KEYSTORE_FILE,
-                        IMOUTO_KEY_ALIAS, and IMOUTO_KEYSTORE_PASSWORD
-                        or --ks-pass-file)
+  --debug               Debug builds are no longer supported (release-only).
+  --release             Compatibility alias; release is the default and only build mode
+                        (always assembles :app:assembleRelease; requires signing
+                        via --keystore/IMOUTO_KEYSTORE_FILE, --ks-user/IMOUTO_KEY_ALIAS,
+                        and IMOUTO_KEYSTORE_PASSWORD or --ks-pass-file)
   --keystore <file>     Signing keystore path (mapped to IMOUTO_KEYSTORE_FILE)
   --ks-user <alias>     Keystore key alias (mapped to IMOUTO_KEY_ALIAS)
   --ks-pass-file <file> Read keystore password from the first line of <file>
@@ -125,7 +126,7 @@ Usage: tools/package-shell-android.sh [options]
                         plaintext CLI password flags are removed; use this option
                         or IMOUTO_KEYSTORE_PASSWORD / IMOUTO_KEY_PASSWORD env vars
   --expected-cert-sha256 <hex>
-                        Expected --release APK signing certificate SHA-256 fingerprint
+                        Expected release APK signing certificate SHA-256 fingerprint
                         (default: v0.1.5 release cert 568b54bb...d36f; also overridable
                         via IMOUTO_EXPECTED_CERT_SHA256; empty/invalid values rejected)
   --gradle <path>       Gradle or gradlew executable (auto-detects android-shell/gradlew,
@@ -697,6 +698,7 @@ find_apksigner() {
 verify_release_apk_cert() {
     local apk_path="$1"
     local expected_sha256="$2"
+    [ -n "$expected_sha256" ] || die "internal error: expected APK certificate SHA-256 must not be empty"
     local apk_arg="$apk_path"
     if is_windows_host; then
         case "$APKSIGNER_BIN" in
@@ -781,8 +783,8 @@ while [ "$#" -gt 0 ]; do
             shift 2 ;;
         --gradle=*)      GRADLE_OPT="${1#*=}"; [ -n "$GRADLE_OPT" ] || die "--gradle requires a value"; shift ;;
         --gradle)        need_arg "$@"; GRADLE_OPT="$2"; shift 2 ;;
-        --debug)         BUILD_MODE="debug"; shift ;;
-        --release)       BUILD_MODE="release"; shift ;;
+        --debug)         die "--debug has been removed: Android shell packaging is release-only (always :app:assembleRelease); omit --debug or pass --release with formal release signing credentials (--keystore/IMOUTO_KEYSTORE_FILE, --ks-user/IMOUTO_KEY_ALIAS, and IMOUTO_KEYSTORE_PASSWORD or --ks-pass-file)" ;;
+        --release)       shift ;;
         --skip-build)    SKIP_BUILD=1; shift ;;
         --skip-gradle)   SKIP_GRADLE=1; shift ;;
         --dry-run)       DRY_RUN=1; shift ;;
@@ -821,7 +823,7 @@ fi
 [ -f "$RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png" ] || \
     die "Android adaptive launcher foreground PNG missing: $RES_DIR/mipmap-xxxhdpi/ic_launcher_foreground.png"
 
-# 2. Validate signing options early so --release without credentials fails fast.
+# 2. Validate signing options early so missing release credentials fail fast.
 KEYSTORE_PATH=""
 if [ -n "$KEYSTORE_OPT" ]; then
     KEYSTORE_PATH="$(abs_path "$KEYSTORE_OPT")"
@@ -847,15 +849,15 @@ if [ -z "$KEYSTORE_PASS" ]; then
 fi
 KEY_PASS="${IMOUTO_KEY_PASSWORD:-$KEYSTORE_PASS}"
 
-if [ "$BUILD_MODE" = "release" ]; then
+if [ "$SKIP_GRADLE" -eq 0 ]; then
     if [ -z "$KEYSTORE_PATH" ]; then
-        die "--release requires --keystore <file> (or IMOUTO_KEYSTORE_FILE); for unsigned/local builds use --debug"
+        die "Android shell packaging is release-only and requires --keystore <file> (or IMOUTO_KEYSTORE_FILE)"
     fi
     if [ -z "$KEY_ALIAS" ]; then
-        die "--release requires IMOUTO_KEY_ALIAS (or --ks-user <alias>)"
+        die "Android shell packaging is release-only and requires --ks-user <alias> (or IMOUTO_KEY_ALIAS)"
     fi
     if [ -z "$KEYSTORE_PASS" ]; then
-        die "--release requires IMOUTO_KEYSTORE_PASSWORD env var or --ks-pass-file <file>"
+        die "Android shell packaging is release-only and requires IMOUTO_KEYSTORE_PASSWORD env var or --ks-pass-file <file>"
     fi
 fi
 
@@ -873,14 +875,6 @@ else
     ACTIVE_EXPECTED_CERT_SHA256="$(normalize_cert_sha256 "$EXPECTED_RELEASE_CERT_SHA256")" || \
         die "internal error: invalid default EXPECTED_RELEASE_CERT_SHA256"
     EXPECTED_CERT_SHA256_SOURCE="default (v0.1.5 release cert)"
-fi
-
-if [ "$BUILD_MODE" = "release" ]; then
-    GRADLE_TASK=":app:assembleRelease"
-    SO_PROFILE="release-dist"
-else
-    GRADLE_TASK=":app:assembleDebug"
-    SO_PROFILE="dev"
 fi
 
 # 3. Validate data root, System.sav, output paths, media.pak, and .so inputs.
@@ -1039,12 +1033,10 @@ APK_NAME="ImoutoLife-${VERSION}-shell-android-arm64.apk"
 APK_PATH="$OUT_DIR/$APK_NAME"
 SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
 
-echo "==> wolf-shell Android APK packager"
-echo "    version     : $VERSION ($BUILD_MODE, task=$GRADLE_TASK)"
+echo "==> wolf-shell Android APK packager (release-only)"
+echo "    version     : $VERSION (release, task=$GRADLE_TASK)"
 echo "    version-code: $VERSION_CODE"
-if [ "$BUILD_MODE" = "release" ]; then
-    echo "    cert-sha256 : $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
-fi
+echo "    cert-sha256 : $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
 echo "    data-root   : $DATA_ROOT"
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    media-pak   : $MEDIA_PAK_SRC ($MEDIA_PAK_MODE)"
@@ -1226,9 +1218,12 @@ PY
         echo "    would inspect : lib/arm64-v8a/libwolf_shell.so, uncompressed assets/Data/media.pak,"
         echo "                    assets/Data/staging_manifest.txt, assets/Data/.staging_stamp,"
         echo "                    assets/Data/Save/System.sav, zero SaveData*.sav"
-        if [ "$BUILD_MODE" = "release" ]; then
-            echo "    would verify  : apksigner certificate SHA-256 == $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
+        if find_apksigner; then
+            echo "    apksigner     : $APKSIGNER_BIN"
+        else
+            echo "    apksigner     : not detected (real run requires apksigner to verify release APK cert)"
         fi
+        echo "    would verify  : apksigner certificate SHA-256 == $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
         echo "    would write   : $SUMS_PATH (LF, double-space SHA-256)"
         echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $OUT_DIR --platform android-shell"
     fi
@@ -1264,8 +1259,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TMP_WORK_DIR="$REPO/work/out/shell-android-stage.$$"
-mkdir -p "$TMP_WORK_DIR"
+mkdir -p "$REPO/work/out"
+TMP_WORK_DIR="$(mktemp -d "$REPO/work/out/shell-android-stage.XXXXXX")"
 
 # 6. Prepare native library libwolf_shell.so (only required when Gradle will run).
 if [ "$SKIP_GRADLE" -eq 0 ]; then
@@ -1425,6 +1420,7 @@ import hashlib
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 stage_dir = Path(sys.argv[1]).resolve()
@@ -1497,10 +1493,19 @@ manifest_text = "".join(manifest_lines)
 manifest_bytes = manifest_text.encode("utf-8")
 
 manifest_path = stage_dir / "staging_manifest.txt"
-tmp_manifest = stage_dir / "staging_manifest.txt.new"
-with tmp_manifest.open("wb") as handle:
-    handle.write(manifest_bytes)
-os.replace(tmp_manifest, manifest_path)
+tmp_manifest_fd, tmp_manifest_raw = tempfile.mkstemp(
+    prefix=".staging_manifest.", suffix=".tmp", dir=stage_dir
+)
+tmp_manifest = Path(tmp_manifest_raw)
+try:
+    with os.fdopen(tmp_manifest_fd, "wb") as handle:
+        handle.write(manifest_bytes)
+    os.chmod(tmp_manifest, 0o644)
+    os.replace(tmp_manifest, manifest_path)
+except BaseException:
+    if tmp_manifest.exists():
+        tmp_manifest.unlink()
+    raise
 
 media_size = media_pak.stat().st_size
 stamp_hash = hashlib.sha256()
@@ -1511,10 +1516,19 @@ stamp_hash.update(b"\n")
 stamp_value = f"{version}-{stamp_hash.hexdigest()[:12]}"
 
 stamp_path = stage_dir / ".staging_stamp"
-tmp_stamp = stage_dir / ".staging_stamp.new"
-with tmp_stamp.open("w", encoding="utf-8", newline="\n") as handle:
-    handle.write(f"{stamp_value}\n")
-os.replace(tmp_stamp, stamp_path)
+tmp_stamp_fd, tmp_stamp_raw = tempfile.mkstemp(
+    prefix=".staging_stamp.", suffix=".tmp", dir=stage_dir
+)
+tmp_stamp = Path(tmp_stamp_raw)
+try:
+    with os.fdopen(tmp_stamp_fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"{stamp_value}\n")
+    os.chmod(tmp_stamp, 0o644)
+    os.replace(tmp_stamp, stamp_path)
+except BaseException:
+    if tmp_stamp.exists():
+        tmp_stamp.unlink()
+    raise
 
 print(
     f"generated Data/staging_manifest.txt ({len(entries)} entries) "
@@ -1611,25 +1625,14 @@ echo "    Gradle      : $GRADLE_CMD $GRADLE_TASK --no-daemon"
 )
 
 BUILT_APK=""
-if [ "$BUILD_MODE" = "release" ]; then
-    APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/release"
-    if [ -f "$APK_CANDIDATE_DIR/app-release.apk" ]; then
-        BUILT_APK="$APK_CANDIDATE_DIR/app-release.apk"
-    else
-        BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
-    fi
-    [ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
-        die "signed release APK not found in $APK_CANDIDATE_DIR (check signing credentials)"
+APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/release"
+if [ -f "$APK_CANDIDATE_DIR/app-release.apk" ]; then
+    BUILT_APK="$APK_CANDIDATE_DIR/app-release.apk"
 else
-    APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/debug"
-    if [ -f "$APK_CANDIDATE_DIR/app-debug.apk" ]; then
-        BUILT_APK="$APK_CANDIDATE_DIR/app-debug.apk"
-    else
-        BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
-    fi
-    [ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
-        die "debug APK not found in $APK_CANDIDATE_DIR"
+    BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
 fi
+[ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
+    die "signed release APK not found in $APK_CANDIDATE_DIR (check signing credentials)"
 
 mkdir -p "$OUT_DIR"
 cp -f -- "$BUILT_APK" "$APK_PATH"
@@ -1734,13 +1737,11 @@ print(
 )
 PY
 
-if [ "$BUILD_MODE" = "release" ]; then
-    if ! find_apksigner; then
-        die "apksigner not found (checked APKSIGNER, Android SDK build-tools, and PATH); required to verify --release APK certificate fingerprint"
-    fi
-    echo "    apksigner   : $APKSIGNER_BIN"
-    verify_release_apk_cert "$APK_PATH" "$ACTIVE_EXPECTED_CERT_SHA256"
+if ! find_apksigner; then
+    die "apksigner not found (checked APKSIGNER, Android SDK build-tools, and PATH); required to verify release APK certificate fingerprint"
 fi
+echo "    apksigner   : $APKSIGNER_BIN"
+verify_release_apk_cert "$APK_PATH" "$ACTIVE_EXPECTED_CERT_SHA256"
 
 "$PYTHON_BIN" - \
     "$(to_native_path "$SUMS_PATH")" \
@@ -1748,6 +1749,7 @@ fi
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 sums_path = Path(sys.argv[1]).resolve()
@@ -1759,10 +1761,19 @@ with apk_path.open("rb") as handle:
         digest.update(chunk)
 
 line = f"{digest.hexdigest()}  {apk_path.name}\n"
-tmp_sums = sums_path.with_suffix(".txt.tmp")
-with tmp_sums.open("w", encoding="utf-8", newline="\n") as handle:
-    handle.write(line)
-os.replace(tmp_sums, sums_path)
+tmp_sums_fd, tmp_sums_raw = tempfile.mkstemp(
+    prefix=".SHA256SUMS.", suffix=".tmp", dir=sums_path.parent
+)
+tmp_sums = Path(tmp_sums_raw)
+try:
+    with os.fdopen(tmp_sums_fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(line)
+    os.chmod(tmp_sums, 0o644)
+    os.replace(tmp_sums, sums_path)
+except BaseException:
+    if tmp_sums.exists():
+        tmp_sums.unlink()
+    raise
 print(f"sha256: {line.strip()}")
 PY
 

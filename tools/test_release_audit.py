@@ -39,13 +39,35 @@ class ReleaseAuditTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temporary.cleanup()
 
+    @staticmethod
+    def _make_pe(machine: int = 0x8664, pe_offset: int = 0x80) -> bytes:
+        header = bytearray(pe_offset + 24)
+        header[0:2] = b"MZ"
+        struct.pack_into("<I", header, 0x3C, pe_offset)
+        header[pe_offset : pe_offset + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", header, pe_offset + 4, machine)
+        return bytes(header)
+
+    @staticmethod
+    def _make_elf(
+        e_machine: int = 183, *, ei_class: int = 2, ei_data: int = 1
+    ) -> bytes:
+        endian = "<" if ei_data == 1 else ">"
+        header = bytearray(64)
+        header[0:4] = b"\x7fELF"
+        header[4] = ei_class
+        header[5] = ei_data
+        header[6] = 1
+        struct.pack_into(f"{endian}H", header, 18, e_machine)
+        return bytes(header)
+
     def make_windows_release(self) -> Path:
         release = self.root / "windows"
         (release / "bin").mkdir(parents=True)
         (release / "Data").mkdir()
         files = {
-            "Imouto Life.exe": b"MZgame",
-            "bin/wolf_gdext.dll": b"MZextension",
+            "Imouto Life.exe": self._make_pe(),
+            "bin/wolf_gdext.dll": self._make_pe(),
             "Data/media.pak": b"PAK",
             "README.txt": b"release readme\n",
             "按键功能指引.txt": b"hotkeys\n",
@@ -134,9 +156,9 @@ class ReleaseAuditTests(unittest.TestCase):
         with mock.patch.object(release_audit, "_repo_files", return_value=tracked):
             errors = release_audit._repo_scan(self.root)
 
-        self.assertEqual(len(errors), 1)
-        self.assertIn("docs/reviews/leak.md", errors[0])
-        self.assertIn("personal email", errors[0])
+        self.assertEqual(len(errors), 2, msg=errors)
+        self.assertTrue(any("docs/reviews/leak.md" in e and "personal email" in e for e in errors))
+        self.assertTrue(any("godot/addons/demo/ignored.md" in e and "personal email" in e for e in errors))
 
     def test_repo_scan_falls_back_to_safe_walk_without_git(self) -> None:
         repo = self.root / "nogit"
@@ -387,7 +409,7 @@ class ReleaseAuditTests(unittest.TestCase):
                 "0.2.0-dev", manifest_bytes, len(media_bytes)
             )
         required_entries: list[tuple[str, bytes, int]] = [
-            ("lib/arm64-v8a/libwolf_shell.so", b"\x7fELF-shell", zipfile.ZIP_DEFLATED),
+            ("lib/arm64-v8a/libwolf_shell.so", self._make_elf(), zipfile.ZIP_DEFLATED),
             ("assets/Data/media.pak", media_bytes, media_compress),
             ("assets/Data/staging_manifest.txt", manifest_bytes, zipfile.ZIP_DEFLATED),
             ("assets/Data/.staging_stamp", stamp_bytes, zipfile.ZIP_DEFLATED),
@@ -752,9 +774,12 @@ class ReleaseAuditTests(unittest.TestCase):
         out = self.root / name
         out.mkdir()
         with zipfile.ZipFile(out / "ImoutoLife-0.2.0-shell-windows-amd64.zip", "w") as zf:
-            zf.writestr("Imouto Life.exe", b"MZpayload")
+            zf.writestr("Imouto Life.exe", self._make_pe())
             zf.writestr("Data/Save/System.sav", b"CLEAN-SYS")
-        (out / "ImoutoLife-0.2.0-shell-windows-amd64-setup.exe").write_bytes(b"MZsetup")
+        # NSIS setup stubs are commonly x86 PE; confirm they are not rejected as non-AMD64.
+        (out / "ImoutoLife-0.2.0-shell-windows-amd64-setup.exe").write_bytes(
+            self._make_pe(machine=0x014C)
+        )
         self._write_sums(
             out,
             [
@@ -1443,6 +1468,207 @@ class ReleaseAuditTests(unittest.TestCase):
             any("forbidden engine-only iOS shell IPA" in e for e in scan_errors),
             msg=scan_errors,
         )
+
+    def test_ios_platform_accepts_shell_ios_unsigned_full_ipa(self) -> None:
+        for full_name in (
+            "ImoutoLife-0.2.0-shell-ios-arm64-unsigned-full.ipa",
+            "ImoutoLife-0.2.0-shell-ios-arm64-unsigned-full-v2.ipa",
+        ):
+            with self.subTest(name=full_name):
+                ios_dir = self.root / f"ios-full-{full_name}"
+                ios_dir.mkdir()
+                ipa = ios_dir / full_name
+                self._write_ios_ipa(ipa)
+                self._write_sums(ios_dir, [full_name])
+                errors, _stats = self.audit(ios_dir, "ios")
+                self.assertEqual(errors, [], msg=errors)
+
+                single_errors, _stats = self.audit(ipa, "ios")
+                self.assertEqual(single_errors, [], msg=single_errors)
+
+    def test_forbidden_save_and_archive_secret_patterns(self) -> None:
+        for bad_save in (
+            "Data/Save/System.sav.prev",
+            "Data/Save/System.sav.bak",
+            "Data/Save/SaveData01.sav.old",
+            "Data/Save/_bg_resume.sav",
+            "Data/Save/_BG_RESUME.SAV",
+        ):
+            with self.subTest(save=bad_save):
+                errs: list[str] = []
+                release_audit._scan_name(bad_save, errs, "payload")
+                self.assertTrue(
+                    any("forbidden save artifact" in e for e in errs),
+                    msg=errs,
+                )
+
+        ok_errs: list[str] = []
+        release_audit._scan_name("Data/Save/System.sav", ok_errs, "payload")
+        self.assertEqual(ok_errs, [])
+
+        for bad_name, expected in (
+            ("Data.wolf", "Wolf archive"),
+            ("release.KEYSTORE", "signing keystore"),
+            ("upload.jks", "signing keystore"),
+            ("dist.p12", "signing keystore"),
+            ("app.mobileprovision", "provisioning profile"),
+        ):
+            with self.subTest(pattern=bad_name):
+                errs = []
+                release_audit._scan_name(bad_name, errs, "payload")
+                self.assertTrue(
+                    any(expected in e for e in errs),
+                    msg=f"expected {expected!r} in {errs}",
+                )
+
+    def test_pe_amd64_and_elf_aarch64_validators_and_platform_checks(self) -> None:
+        import io
+
+        # Valid PE (including e_lfanew past initial 4096-byte read).
+        for label, pe_bytes in (
+            ("pe-amd64", self._make_pe(0x8664, 0x80)),
+            ("pe-amd64-far-header", self._make_pe(0x8664, 0x2000)),
+        ):
+            with self.subTest(valid=label):
+                header = release_audit._read_pe_header(io.BytesIO(pe_bytes))
+                errs: list[str] = []
+                release_audit._verify_pe_amd64(header, label, errs)
+                self.assertEqual(errs, [], msg=errs)
+
+        # Invalid PE binaries.
+        bad_sig = bytearray(self._make_pe(0x8664, 0x80))
+        bad_sig[0x80:0x84] = b"BAD!"
+        bad_lfanew = bytearray(0x40)
+        bad_lfanew[0:2] = b"MZ"
+        struct.pack_into("<I", bad_lfanew, 0x3C, 0x10)
+        for label, pe_bytes in (
+            ("pe-x86", self._make_pe(0x014C)),
+            ("pe-arm64", self._make_pe(0xAA64)),
+            ("pe-too-short", b"MZgame"),
+            ("pe-bad-sig", bytes(bad_sig)),
+            ("pe-bad-lfanew", bytes(bad_lfanew)),
+        ):
+            with self.subTest(invalid=label):
+                errs = []
+                release_audit._verify_pe_amd64(pe_bytes, label, errs)
+                self.assertTrue(errs, msg=f"{label} should have failed")
+
+        # Valid ELF AArch64 (LSB and MSB).
+        for label, elf_bytes in (
+            ("elf-aarch64-lsb", self._make_elf(183, ei_class=2, ei_data=1)),
+            ("elf-aarch64-msb", self._make_elf(183, ei_class=2, ei_data=2)),
+        ):
+            with self.subTest(valid=label):
+                errs = []
+                release_audit._verify_elf_aarch64(elf_bytes, label, errs)
+                self.assertEqual(errs, [], msg=errs)
+
+        # Invalid ELF binaries.
+        for label, elf_bytes in (
+            ("elf-x86-64", self._make_elf(0x3E)),
+            ("elf-32bit", self._make_elf(183, ei_class=1)),
+            ("elf-bad-endian", self._make_elf(183, ei_data=9)),
+            ("elf-dummy", b"\x7fELF-shell"),
+        ):
+            with self.subTest(invalid=label):
+                errs = []
+                release_audit._verify_elf_aarch64(elf_bytes, label, errs)
+                self.assertTrue(errs, msg=f"{label} should have failed")
+
+        # Integration: windows rejects x86 Imouto Life.exe; android-shell rejects x86_64 .so.
+        win_dir = self.make_windows_release()
+        (win_dir / "Imouto Life.exe").write_bytes(self._make_pe(0x014C))
+        (win_dir / "checksums.txt").write_text(
+            "\n".join(
+                f"{sha256(win_dir / rel)}  {rel}"
+                for rel in (
+                    "Imouto Life.exe",
+                    "bin/wolf_gdext.dll",
+                    "Data/media.pak",
+                    "README.txt",
+                    "按键功能指引.txt",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        errors, _ = self.audit(win_dir, "windows")
+        self.assertTrue(any("not AMD64" in e for e in errors), msg=errors)
+
+        win_arc = self.root / "win-arc-bad-pe"
+        win_arc.mkdir()
+        zpath = win_arc / "bad.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("Pkg/Imouto Life.exe", self._make_pe(0x014C))
+        self._write_sums(win_arc, [zpath.name])
+        errors, _ = self.audit(win_arc, "windows-archive")
+        self.assertTrue(any("not AMD64" in e for e in errors), msg=errors)
+
+        apk_dir = self.root / "android-bad-elf"
+        apk_dir.mkdir()
+        apk = apk_dir / "ImoutoLife-0.2.0-dev-shell-android-arm64.apk"
+        self._write_android_shell_apk(
+            apk,
+            extra_entries={},
+            omit={"lib/arm64-v8a/libwolf_shell.so"},
+        )
+        with zipfile.ZipFile(apk, "a") as zf:
+            zf.writestr("lib/arm64-v8a/libwolf_shell.so", self._make_elf(0x3E))
+        self._write_sums(apk_dir, [apk.name])
+        errors, _ = self.audit(apk_dir, "android-shell")
+        self.assertTrue(any("not AArch64" in e for e in errors), msg=errors)
+
+    def test_scan_text_stream_keeps_exact_lineno_after_truncated_long_lines(self) -> None:
+        import io
+
+        leak = "person" + "@" + "stream.test"
+        # Small chunk size forces multiple truncations of line 1, plus split CRLF and CR.
+        payload = (
+            (b"A" * 300)
+            + b"\n"
+            + (b"B" * 20)
+            + b"\r\n"
+            + (b"C" * 5)
+            + b"\r"
+            + f"contact {leak}\n".encode("utf-8")
+        )
+        errors: list[str] = []
+        release_audit._scan_text_stream(
+            io.BytesIO(payload),
+            "long.txt",
+            errors,
+            repo=False,
+            chunk_size=64,
+            overlap_bytes=16,
+        )
+        self.assertEqual(len(errors), 1, msg=errors)
+        self.assertTrue(errors[0].startswith("long.txt:4: personal email:"), msg=errors)
+
+        # Split CRLF directly across the chunk boundary.
+        split_crlf = (b"X" * 63) + b"\r\n" + f"contact {leak}\n".encode("utf-8")
+        errors_crlf: list[str] = []
+        release_audit._scan_text_stream(
+            io.BytesIO(split_crlf),
+            "crlf.txt",
+            errors_crlf,
+            repo=False,
+            chunk_size=64,
+            overlap_bytes=16,
+        )
+        self.assertEqual(len(errors_crlf), 1, msg=errors_crlf)
+        self.assertTrue(errors_crlf[0].startswith("crlf.txt:2: personal email:"), msg=errors_crlf)
+
+        # Real 1 MiB+ line followed by a leak on line 2.
+        real_long = (b"Z" * (1024 * 1024 + 500_000)) + b"\n" + f"contact {leak}\n".encode("utf-8")
+        errors_real: list[str] = []
+        release_audit._scan_text_stream(
+            io.BytesIO(real_long),
+            "megabyte.txt",
+            errors_real,
+            repo=False,
+        )
+        self.assertEqual(len(errors_real), 1, msg=errors_real)
+        self.assertTrue(errors_real[0].startswith("megabyte.txt:2: personal email:"), msg=errors_real)
 
 
 if __name__ == "__main__":

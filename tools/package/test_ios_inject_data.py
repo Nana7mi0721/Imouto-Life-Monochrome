@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parents[1]
@@ -154,6 +155,48 @@ class IosInjectDataTests(unittest.TestCase):
         self.assertIn("Payload/Test.app/Data/Lolita.ttf", names)
         self.assertNotIn("Payload/Test.app/Data/◆GenJyuuGothicX-P-Bold.ttf", names)
         self.assertNotIn("Payload/Test.app/Data/07やさしさゴシックボールド.ttf", names)
+
+    def test_shell_ios_unsigned_full_ipa_passes_audit_and_streams_without_temp_leaks(self) -> None:
+        ipa = self.make_engine_ipa("ImoutoLife-0.2.0-shell-ios-arm64-unsigned-full-src.ipa")
+        data = self.make_data_dir()
+        output = self.root / "ImoutoLife-0.2.0-shell-ios-arm64-unsigned-full.ipa"
+
+        result = self.run_cli(str(ipa), str(data), "--out", str(output))
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("RELEASE_AUDIT_OK", result.stdout)
+        leftovers = [
+            p.name
+            for p in self.root.iterdir()
+            if p.name.endswith(".new") or p.name.endswith(".tmp")
+        ]
+        self.assertEqual(leftovers, [])
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(
+                archive.getinfo("Payload/Test.app/Data/media.pak").compress_type,
+                zipfile.ZIP_STORED,
+            )
+
+    def test_write_data_streams_without_read_bytes(self) -> None:
+        data = self.make_data_dir()
+        files, directories = ios_inject_data.collect_data_entries(
+            data, "Payload/Test.app", None
+        )
+        out_zip = self.root / "streamed.ipa"
+        with mock.patch.object(
+            Path, "read_bytes", side_effect=AssertionError("read_bytes must not be used")
+        ):
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                ios_inject_data.write_data(archive, files, directories)
+        with zipfile.ZipFile(out_zip) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(
+                archive.read("Payload/Test.app/Data/media.pak"), b"media"
+            )
+            self.assertEqual(
+                archive.getinfo("Payload/Test.app/Data/media.pak").compress_type,
+                zipfile.ZIP_STORED,
+            )
 
 
 if __name__ == "__main__":

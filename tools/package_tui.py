@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Interactive TUI and command-line front-end for the release packagers.
+"""Interactive TUI and command-line front-end for the pure Rust shell packagers.
 
-The repository already has one shell script per release channel. This tool
-does not duplicate their staging logic; it provides a unified control surface:
+The repository already has one script per pure Rust shell release channel. This
+tool does not duplicate their staging logic; it provides a unified control surface:
 
 * an optional ``rich`` dashboard + numbered menu (gracefully degrades to plain text);
 * a non-interactive ``--profile`` entry point for CI and scripts;
-* dynamic per-step ``WOLFDLT1`` v2 ``--delta-src`` reuse across multi-target runs;
+* dynamic per-step ``WOLFDLT1`` v2 ``--delta-src`` / ``media.pak`` reuse across
+  multi-target runs (``windows``, ``android``, ``ios``);
 * one plain-text UTF-8 log file per executed profile under ``work/out/package-logs/``;
-* post-build ``--verify`` with PE/ZIP magic, SHA-256 checksums, ``release_audit.py``,
-  and Windows Low-IL inspection.
+* post-build ``--verify`` (automatic for ``release``) with PE/ZIP magic, SHA-256
+  checksums, ``release_audit.py``, and Windows Low-IL inspection.
 
 It never stores signing passwords and never launches a game window. The
 optional RayBurst API secret is stored only in untracked
@@ -22,7 +23,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
-import hashlib
 import json
 import os
 import platform
@@ -74,7 +74,6 @@ LOG_DIR = WORK_OUT / "package-logs"
 CONFIG_PATH = WORK_OUT / "package_tui_config.json"
 DEFAULT_DATA_ROOT = "work/Data"
 MB = 1024.0 * 1024.0
-CHECKSUM_RE = re.compile(r"^([0-9a-fA-F]{64}) (?: |\*)(.+)$")
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
 DELTA_REPORT_SCHEMA = "wolf-lossless-media-v2"
 MEDIA_PREFIXES: tuple[str, ...] = (
@@ -144,92 +143,69 @@ def is_valid_version(version: str) -> bool:
 
 @dataclass(frozen=True)
 class Profile:
-    """One release channel implemented by an existing script."""
+    """One release channel implemented by a repository script."""
 
     name: str
     title: str
     summary: str
     script: str
     needs_data: bool = False
-    macos_only: bool = False
     native_dry_run: bool = False
 
 
 PROFILES: dict[str, Profile] = {
+    "windows": Profile(
+        "windows",
+        "Windows 纯 Rust 单文件版",
+        "wolf-shell 便携包（含无损 media.pak、可选 NSIS 安装器与 SHA256SUMS.txt）",
+        "tools/package-shell.sh",
+        needs_data=True,
+        native_dry_run=True,
+    ),
+    "android": Profile(
+        "android",
+        "Android arm64 纯 Rust 正式签名版",
+        "wolf-shell Android 正式签名 release APK（自动读取 release keystore，无 debug 包）",
+        "tools/package-shell-android.sh",
+        needs_data=True,
+        native_dry_run=True,
+    ),
+    "ios": Profile(
+        "ios",
+        "iOS 纯 Rust Metal 壳：Actions + 本地注入",
+        "触发/拉取 ios-shell-unsigned.yml 构建的 engine-only IPA，并调用 "
+        "tools/package/ios_inject_data.py 注入 Data 生成可重签 full IPA",
+        "tools/package/ios_actions.py + tools/package/ios_inject_data.py",
+        needs_data=True,
+    ),
+    "ios-inject": Profile(
+        "ios-inject",
+        "手动向 iOS shell IPA 注入 Data",
+        "把已暂存的 Data/（BasicData + media.pak + 干净 System.sav）注入现有 "
+        "ImoutoLife-*-shell-ios-arm64-unsigned.ipa",
+        "tools/package/ios_inject_data.py",
+        needs_data=True,
+    ),
+    "media-stage": Profile(
+        "media-stage",
+        "预生成 WOLFDLT1 v2 无损媒体 staging",
+        "构建 media-raw 并生成/核验 work/out/delta/shell-<version>/media-src "
+        "(schema=wolf-lossless-media-v2)",
+        "tools/package/delta_media.py",
+        needs_data=True,
+        native_dry_run=True,
+    ),
     "cli": Profile(
         "cli",
         "诊断 CLI 包",
         "wolf-cli.exe + README + Play-ImoutoLife.cmd，不含游戏数据",
         "tools/package.sh",
     ),
-    "playable": Profile(
-        "playable",
-        "Windows 可双击完整包",
-        "GUI 启动器 + 引擎 + 完整 Data，可 zip",
-        "tools/package-playable.sh",
-        needs_data=True,
-        native_dry_run=True,
-    ),
-    "godot": Profile(
-        "godot",
-        "Godot Windows 统一无损媒体版",
-        "完整 VP8L + JPG 元数据剥离 + WOLFDLT1 Modes 1-3 有界差分：Godot release 导出 + GDExtension",
-        "tools/package-godot.sh",
-        needs_data=True,
-        native_dry_run=True,
-    ),
-    "android": Profile(
-        "android",
-        "Android arm64 统一无损媒体版",
-        "完整 VP8L + JPG 元数据剥离 + WOLFDLT1 Modes 1-3 有界差分：Godot Android 导出，"
-        "默认 release 签名并输出到 dist/android",
-        "tools/package-android.sh",
-        needs_data=True,
-        native_dry_run=True,
-    ),
-    "ios": Profile(
-        "ios",
-        "iOS GitHub Actions + 本地注入完整包",
-        "GitHub Actions 用 aggressive iOS 定制模板构建 engine-only IPA；"
-        "下载后在本地注入 Data 生成 full IPA（无需本机 Xcode）",
-        "tools/package/ios_actions.py + tools/inject-ios-data.sh",
-        needs_data=True,
-    ),
-    "ios-inject": Profile(
-        "ios-inject",
-        "向 iOS IPA 注入 Data",
-        "在 Windows/macOS 上把已打包 Data 写入 engine-only IPA",
-        "tools/inject-ios-data.sh",
-        needs_data=True,
-    ),
-    "media-stage": Profile(
-        "media-stage",
-        "预生成 WOLFDLT1 v2 无损媒体 staging",
-        "构建 media-raw 并生成/核验 work/out/delta/<version>/media-src (schema=wolf-lossless-media-v2)",
-        "tools/package/delta_media.py",
-        needs_data=True,
-        native_dry_run=True,
-    ),
-    "ios-shell": Profile(
-        "ios-shell",
-        "iOS Rust Metal 壳：Actions + 本地注入",
-        "拉取 ios-shell-unsigned.yml 构建的纯 Rust wolf-shell engine-only IPA，"
-        "本地通过 tools/inject-ios-data.sh 注入 Data/ 与 media.pak",
-        "tools/package/ios_actions.py --flavor ios-shell + tools/inject-ios-data.sh",
-        needs_data=True,
-    ),
 }
 
 MACROS: dict[str, tuple[str, ...]] = {
-    "release": ("godot", "android", "ios"),
-    "windows-all": ("playable", "godot"),
-    "all": (
-        "cli",
-        "playable",
-        "godot",
-        "android",
-        "ios",
-    ),
+    "release": ("windows", "android", "ios"),
+    "all": ("cli", "windows", "android", "ios"),
 }
 
 ALL_PROFILE_CHOICES = tuple(PROFILES) + tuple(MACROS) + ("verify",)
@@ -250,7 +226,6 @@ class Options:
     ios_ref: str = ""
     ios_run_id: str = ""
     no_rayburst: bool = False
-    no_clean_text: bool = False
 
 
 @dataclass
@@ -437,30 +412,6 @@ def shell_path(value: str | Path) -> str:
     return str(value).replace("\\", "/")
 
 
-def find_custom_template(kind: str) -> Path | None:
-    roots = sorted(
-        (REPO_ROOT / "work/out/godot-template/out").glob("*-aggressive"),
-        key=lambda path: _version_sort_key(path.name),
-        reverse=True,
-    )
-    relative = {
-        "windows": Path("windows/godot_windows_template_release_x86_64.exe"),
-        "android": Path("android/android_release.apk"),
-        "ios": Path("ios/ios.zip"),
-    }[kind]
-    for root in roots:
-        candidate = root / relative
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return candidate
-        except OSError:
-            continue
-    return None
-
-
-# _version_sort_key is re-exported from env_probe above.
-
-
 def find_makensis() -> str | None:
     env_bin = _msys_to_native(os.environ.get("MAKENSIS_BIN", "").strip())
     if env_bin and Path(env_bin).is_file():
@@ -501,12 +452,9 @@ def check_nsis_health(makensis: str | None) -> tuple[bool, str]:
     return True, "OK"
 
 
-# _windows_drive_roots is re-exported from env_probe above.
-
-
 def find_jdk() -> Path | None:
     candidates: list[Path] = []
-    for var in ("JAVA_HOME", "JAVA21_HOME"):
+    for var in ("JAVA_HOME", "JAVA21_HOME", "JAVA17_HOME"):
         raw = os.environ.get(var, "").strip()
         if raw:
             candidates.append(Path(_msys_to_native(raw)))
@@ -523,7 +471,12 @@ def find_jdk() -> Path | None:
             search_roots.append(Path(local_app) / "Programs/Eclipse Adoptium")
         search_roots.append(Path.home() / ".jdks")
         for root in search_roots:
-            for pattern in ("Java/jdk-*", "Eclipse Adoptium/jdk-*", "jdk-*"):
+            for pattern in (
+                "Java/latest/jdk-*",
+                "Java/jdk-*",
+                "Eclipse Adoptium/jdk-*",
+                "jdk-*",
+            ):
                 try:
                     candidates.extend(sorted(root.glob(pattern), reverse=True))
                 except OSError:
@@ -542,16 +495,11 @@ _ndk_revision = env_probe._ndk_revision
 _android_sdk_roots = env_probe._android_sdk_roots
 _is_valid_android_sdk_dir = env_probe._is_valid_android_sdk_dir
 find_android_sdk = env_probe.find_android_sdk
-inspect_export_templates = env_probe.inspect_export_templates
 rust_target_installed = env_probe.rust_target_installed
 
 
 def find_android_ndk() -> tuple[Path | None, str]:
     return env_probe.find_android_ndk(repo_root=REPO_ROOT)
-
-
-def find_godot() -> str | None:
-    return env_probe.find_godot(repo_root=REPO_ROOT)
 
 
 def find_media_raw() -> Path | None:
@@ -602,7 +550,13 @@ def resolve_data_root(raw: str) -> Path:
 
 
 def packaged_data_root(version: str) -> Path | None:
-    data = REPO_ROOT / "work/out/dist" / "godot" / version / "Data"
+    data = (
+        REPO_ROOT
+        / "work/out/dist/shell"
+        / version
+        / f"ImoutoLife-{version}-shell-windows-amd64"
+        / "Data"
+    )
     if (data / "BasicData").is_dir() and (data / "media.pak").is_file():
         return data
     return None
@@ -620,6 +574,19 @@ def injection_data_root(opts: Options) -> Path:
     if packaged is not None:
         return packaged
     return data
+
+
+def find_reusable_media_pak(version: str, opts: Options) -> Path | None:
+    """Locate a fresh local lossless media.pak to avoid re-packing across platforms."""
+    raw_pak = resolve_data_root(opts.data_root) / "media.pak"
+    if raw_pak.is_file():
+        return raw_pak
+    status = inspect_media_pak_status(version)
+    if status["windows_exists"] and not status["windows_stale_vs_v2"]:
+        return status["windows_pak"]
+    if status["android_exists"] and not status["android_stale_vs_v2"]:
+        return status["android_pak"]
+    return None
 
 
 def find_ios_font(opts: Options) -> Path | None:
@@ -665,13 +632,11 @@ def collect_environment(opts: Options) -> dict[str, Any]:
     delta = inspect_delta_status(opts.version)
     pak = inspect_media_pak_status(opts.version, delta)
     ndk_dir, ndk_rev = find_android_ndk()
-    godot = find_godot()
     makensis = find_makensis()
     nsis_ok, nsis_detail = check_nsis_health(makensis)
     return {
         "git": inspect_git_info(),
         "bash": find_bash(),
-        "godot": godot,
         "makensis": makensis,
         "nsis_ok": nsis_ok,
         "nsis_detail": nsis_detail,
@@ -679,19 +644,13 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "android_sdk": find_android_sdk(),
         "ndk_dir": ndk_dir,
         "ndk_rev": ndk_rev,
-        "export_templates": inspect_export_templates(godot),
         "rust_android_target": rust_target_installed("aarch64-linux-android"),
-        "debug_keystore": (WORK_OUT / "android/debug.keystore").is_file(),
         "android_release_keystore": find_android_release_keystore(),
+        "android_release_signing": load_android_release_signing(),
         "pillow": pillow_version(),
         "data_path": resolve_data_root(opts.data_root),
         "data_ok": data_root_ok(opts.data_root),
         "retail_save_ok": (WORK_OUT / "retail_saves/System.sav").is_file(),
-        "templates": {
-            "windows": find_custom_template("windows"),
-            "android": find_custom_template("android"),
-            "ios": find_custom_template("ios"),
-        },
         "media_raw": find_media_raw(),
         "media_pack": find_media_pack(),
         "delta": delta,
@@ -718,8 +677,8 @@ def _delta_summary_text(delta: dict[str, Any]) -> str:
     if state == "legacy":
         staged = int(delta.get("staged_bytes") or 0)
         extra = f", {fmt_mib(staged)}" if staged else ""
-        return f"旧版 Mode 1 缓存{extra}（不复用，构建时按 v2 重建）"
-    return "未生成（构建 godot/android 时生成，或执行 media-stage）"
+        return f"旧版缓存{extra}（不复用，构建时按 v2 重建）"
+    return "未生成（构建 windows/android 时生成，或执行 media-stage）"
 
 
 def _rayburst_summary_text(info: dict[str, Any]) -> str:
@@ -746,40 +705,29 @@ def _rayburst_summary_text(info: dict[str, Any]) -> str:
     return f"不可用（{info.get('detail') or 'unknown'}）→ 回退内置 HTTP"
 
 
-def _template_status(official: bool, custom: object) -> str:
-    if custom:
-        return "定制"
-    return "官方" if official else "缺失"
-
-
 def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> None:
     env = env_info or collect_environment(opts)
     delta = env["delta"]
     pak = env["pak"]
-    templates = env.get("export_templates") or {}
-    custom_templates = env.get("templates") or {}
     github = env.get("github") or {}
     auth_sources = github.get("auth") or []
     github_text = (
         f"{github.get('repo') or github.get('error') or '未解析'} | "
         f"凭据候选={','.join(auth_sources) if auth_sources else '无'} | "
-        f"workflow={'OK' if github.get('workflow') else '缺失'}"
+        f"workflow={ios_actions.WORKFLOW_FILE}:{'OK' if github.get('workflow') else '缺失'}"
     )
     print(f"仓库      : {REPO_ROOT}")
     print(f"版本      : {opts.version}")
     print(f"主机      : {platform.system()} {platform.machine()}")
     print(f"Python    : {platform.python_version()} ({sys.executable})")
-    print(f"Pillow    : {env['pillow'] or '未安装（Godot/Android 媒体打包必需）'}")
+    print(f"Pillow    : {env['pillow'] or '未安装（无损媒体打包必需）'}")
     print(f"Bash      : {env['bash'] or '未找到（Windows 需 Git Bash）'}")
-    print(f"Godot     : {env['godot'] or '未找到（Godot/Android 打包需要）'}")
-    print(f"NSIS      : {env['makensis'] or '未找到（生成安装包需要）'}")
-    print(
-        "导出模板  : "
-        f"Windows={_template_status(bool(templates.get('windows')), custom_templates.get('windows'))} | "
-        f"Android={_template_status(bool(templates.get('android')), custom_templates.get('android'))} | "
-        "iOS=Actions 构建"
-        + (f" | 官方目录={templates.get('dir')}" if templates.get("dir") else "")
+    nsis_note = (
+        f"{env['makensis']} [{env.get('nsis_detail', 'OK')}]"
+        if env["makensis"]
+        else "未找到（可选：生成 Windows 安装包需要）"
     )
+    print(f"NSIS      : {nsis_note}")
     ndk_text = (
         f"{env['ndk_dir']} ({env['ndk_rev'] or 'unknown'})"
         if env["ndk_dir"]
@@ -787,13 +735,15 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     )
     sdk_text = str(env.get("android_sdk") or "未检测到")
     print(f"Android   : SDK={sdk_text} | JDK={env['jdk'] or '未找到'} | NDK={ndk_text}")
+    signing = env.get("android_release_signing")
     release_keystore = env.get("android_release_keystore")
-    print(
-        "Android 签名: debug keystore="
-        + ("OK" if env.get("debug_keystore") else "按需生成")
-        + " | release keystore="
-        + (str(release_keystore) if release_keystore else "未发现（--release 手动指定）")
-    )
+    if signing:
+        signing_text = f"就绪 ({rel(Path(signing['path']))}, alias={signing['user']})"
+    elif release_keystore:
+        signing_text = f"发现 {release_keystore} 但缺少 alias/password"
+    else:
+        signing_text = "未发现（需要 work/out/android/private/*.keystore + release-keystore.txt 或 IMOUTO_KEYSTORE_*）"
+    print(f"Android 签名: {signing_text}")
     print(
         "Rust 目标 : aarch64-linux-android="
         + (
@@ -804,7 +754,7 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
             else "未知（rustc 未找到）"
         )
     )
-    print(f"iOS 链路  : GitHub Actions + 本地注入 | {github_text}")
+    print(f"iOS 链路  : GitHub Actions ({ios_actions.WORKFLOW_FILE}) + 本地注入 | {github_text}")
     rayburst = env.get("rayburst")
     print(
         "RayBurst  : "
@@ -819,22 +769,22 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     )
     print(f"数据根    : {env['data_path']} [{'OK' if env['data_ok'] else '缺失 BasicData'}]")
     print(f"媒体 v2   : {_delta_summary_text(delta)}")
-    if pak["godot_exists"]:
-        stale = " [警告: 早于当前 v2 staging]" if pak["godot_stale_vs_v2"] else ""
-        print(f"Godot pak : {rel(pak['godot_pak'])} ({fmt_mib(pak['godot_bytes'])}){stale}")
+    if pak.get("windows_exists"):
+        stale = " [警告: 早于当前 v2 staging]" if pak.get("windows_stale_vs_v2") else ""
+        print(f"Win pak   : {rel(pak['windows_pak'])} ({fmt_mib(pak['windows_bytes'])}){stale}")
+    if pak.get("android_exists"):
+        stale = " [警告: 早于当前 v2 staging]" if pak.get("android_stale_vs_v2") else ""
+        print(f"And pak   : {rel(pak['android_pak'])} ({fmt_mib(pak['android_bytes'])}){stale}")
     print(f"日志目录  : {rel(LOG_DIR)}")
 
 
 def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     git_info = env["git"]
-    official = env.get("export_templates") or {}
-    tpls = env.get("templates") or {"windows": None, "android": None, "ios": None}
     nsis_ok = bool(env.get("nsis_ok", bool(env.get("makensis"))))
     nsis_detail = str(env.get("nsis_detail") or ("OK" if nsis_ok else "缺失"))
     rust_target = env.get("rust_android_target")
     android_sdk = env.get("android_sdk")
-    windows_tpl_ok = bool(official.get("windows") or tpls.get("windows"))
-    android_tpl_ok = bool(official.get("android") or tpls.get("android"))
+    signing_ok = bool(env.get("android_release_signing"))
     delta = env["delta"]
     pak = env["pak"]
     github = env.get("github") or {}
@@ -867,10 +817,8 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     env_issues: list[str] = []
     if not env["bash"]:
         env_issues.append("Bash 缺失")
-    if not env["godot"]:
-        env_issues.append("Godot 缺失")
     if not nsis_ok:
-        env_issues.append(f"NSIS: {nsis_detail}")
+        env_issues.append(f"NSIS(可选): {nsis_detail}")
     if not env["jdk"]:
         env_issues.append("JDK 缺失")
     if not android_sdk:
@@ -879,34 +827,37 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         env_issues.append("NDK 缺失")
     if rust_target is False:
         env_issues.append("Rust 目标 aarch64-linux-android 缺失")
+    if not signing_ok:
+        env_issues.append("Android release 签名缺失")
     if not env["pillow"]:
         env_issues.append("Pillow 未安装")
     host_ok = not env_issues
     host_summary = (
-        "Win/Godot/NSIS/Android/JDK/NDK 全部就绪"
+        "Bash/NSIS/Android SDK/JDK/NDK/Rust/签名 全部就绪"
         if host_ok
         else " | ".join(env_issues)
     )
 
-    # Row 3: 资源与模板
+    # Row 3: 无损媒体缓存
     res_issues: list[str] = []
-    if not windows_tpl_ok:
-        res_issues.append("Windows 导出模板缺失")
-    if not android_tpl_ok:
-        res_issues.append("Android 导出模板缺失")
     if delta["state"] != "v2":
         res_issues.append(f"媒体 v2={_delta_summary_text(delta)}")
-    if pak["godot_exists"] and pak["godot_stale_vs_v2"]:
-        res_issues.append("Godot media.pak 早于 v2 staging")
-    tpl_tag = (
-        "定制"
-        if tpls.get("windows") and tpls.get("android")
-        else f"Win={'定制' if tpls.get('windows') else ('官方' if official.get('windows') else '缺失')}/"
-        f"Android={'定制' if tpls.get('android') else ('官方' if official.get('android') else '缺失')}"
+    if pak.get("windows_exists") and pak.get("windows_stale_vs_v2"):
+        res_issues.append("Windows media.pak 早于 v2 staging")
+    if pak.get("android_exists") and pak.get("android_stale_vs_v2"):
+        res_issues.append("Android media.pak 早于 v2 staging")
+    if pak.get("windows_exists"):
+        pak_tag = f"Win={fmt_mib(pak['windows_bytes'])}"
+    elif pak.get("android_exists"):
+        pak_tag = f"And={fmt_mib(pak['android_bytes'])}"
+    else:
+        pak_tag = "按需构建"
+    res_ok = bool(
+        delta["state"] == "v2"
+        and not pak.get("windows_stale_vs_v2")
+        and not pak.get("android_stale_vs_v2")
     )
-    pak_tag = fmt_mib(pak["godot_bytes"]) if pak["godot_exists"] else "按需构建"
-    res_ok = bool(windows_tpl_ok and android_tpl_ok and delta["state"] == "v2" and not pak["godot_stale_vs_v2"])
-    res_summary = f"模板={tpl_tag} | 媒体 v2={'OK' if delta['state'] == 'v2' else '待生成'} | pak={pak_tag}"
+    res_summary = f"媒体 v2={'OK' if delta['state'] == 'v2' else '待生成'} | media.pak={pak_tag}"
     if res_issues:
         res_summary += " | " + "; ".join(res_issues)
 
@@ -917,7 +868,7 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     if not auth_sources:
         ios_issues.append("缺少 GitHub 凭据")
     if not github.get("workflow"):
-        ios_issues.append("iOS workflow 缺失")
+        ios_issues.append(f"{ios_actions.WORKFLOW_FILE} 缺失")
     rb_tag = "OFF" if not rb_enabled else ("RayBurst" if rb_reachable else "HTTP")
     ios_summary = (
         f"Actions={'OK' if github_ok else '异常'} | 下载={rb_tag} | 字体={'OK' if ios_font else '系统字体'}"
@@ -929,10 +880,10 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     if not ui.console:
         print()
         print("=" * 72)
-        print(" 妹！生活 ～単色～ · 发包控制台")
+        print(" 妹！生活 ～単色～ · 纯 Rust 壳发包控制台")
         print(f"  版本与模式  : [{'OK' if ver_ok else 'MISSING'}] {ver_summary}")
         print(f"  本机环境    : [{'OK' if host_ok else 'MISSING'}] {host_summary}")
-        print(f"  资源与模板  : [{'OK' if res_ok else 'WARN'}] {res_summary}")
+        print(f"  无损媒体缓存: [{'OK' if res_ok else 'WARN'}] {res_summary}")
         print(f"  iOS 云端构建: [{'OK' if github_ok else 'WARN'}] {ios_summary}")
         print("=" * 72)
         return
@@ -943,7 +894,7 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         else " [green](干净)[/green]"
     )
     header = (
-        f"妹！生活 ～単色～ · 发包控制台  "
+        f"妹！生活 ～単色～ · 纯 Rust 壳发包控制台  "
         f"[dim]branch={git_info['branch']}@{git_info['commit']}[/dim]{dirty}"
     )
     ui.console.print(Panel(header, style="bold cyan", box=box.ROUNDED))
@@ -963,8 +914,8 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
         return "[bold red]MISSING[/bold red]"
 
     table.add_row("版本与模式", badge(ver_ok and not ver_warn, warn=ver_warn), rich_escape(ver_summary))
-    table.add_row("本机环境", badge(host_ok, warn=bool(env["bash"] and env["godot"] and not host_ok)), rich_escape(host_summary))
-    table.add_row("资源与模板", badge(res_ok, warn=bool(windows_tpl_ok and android_tpl_ok)), rich_escape(res_summary))
+    table.add_row("本机环境", badge(host_ok, warn=bool(env["bash"] and not host_ok)), rich_escape(host_summary))
+    table.add_row("无损媒体缓存", badge(res_ok, warn=True), rich_escape(res_summary))
     table.add_row("iOS 云端构建", badge(github_ok, warn=True), rich_escape(ios_summary))
     ui.console.print(table)
 
@@ -973,27 +924,16 @@ def print_profile_table() -> None:
     print("可用的打包 profile：")
     print()
     for profile in PROFILES.values():
-        flags = []
-        if profile.needs_data:
-            flags.append("需要 Data")
-        if profile.macos_only:
-            flags.append("仅 macOS")
+        flags = ["需要 Data"] if profile.needs_data else []
         suffix = f" [{', '.join(flags)}]" if flags else ""
         print(f"  {profile.name:<13} {profile.title}{suffix}")
         print(f"  {'':<13} {profile.summary}")
         print(f"  {'':<13} 脚本: {profile.script}")
         print()
     print("宏与检查：")
-    print("  windows-all   playable + godot")
-    all_items = "cli + Windows 全套 + Android + iOS (GitHub Actions + 本地注入)"
-    print(f"  all           {all_items}")
+    print("  release       windows + android + ios（一键三端，自动复用 media.pak 并跑 release_audit）")
+    print("  all           cli + windows + android + ios")
     print("  verify        检查已存在产物的结构、大小、SHA-256 与 release_audit")
-
-
-def profile_available(profile: Profile) -> tuple[bool, str]:
-    if profile.macos_only and platform.system() != "Darwin":
-        return False, "该 profile 需要 macOS + Xcode"
-    return True, ""
 
 
 def expand_profile(name: str) -> list[str]:
@@ -1013,49 +953,47 @@ def append_option(args: list[str], flag: str, value: str | None = None) -> None:
 def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path:
     if opts.ios_out:
         return user_path(opts.ios_out)
-    if profile_name == "ios-shell":
-        return (
-            REPO_ROOT
-            / "work/out/dist/ios-shell-full"
-            / opts.version
-            / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
-        )
     if profile_name == "ios":
         return (
             REPO_ROOT
-            / "work/out/dist/ios"
+            / "work/out/dist/shell-ios"
             / opts.version
-            / f"ImoutoLife-{opts.version}-ios-arm64-unsigned.ipa"
+            / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
         )
     if not opts.ios_ipa:
-        return REPO_ROOT / "work/out/dist/ios/ios-inject-output.ipa"
+        return REPO_ROOT / "work/out/dist/shell-ios/ios-inject-output.ipa"
     path = user_path(opts.ios_ipa)
     return path.with_name(path.stem + "-full.ipa")
 
 
-def expected_ios_engine_ipa(opts: Options, profile_name: str = "ios") -> Path:
-    if profile_name == "ios-shell":
-        return (
-            WORK_OUT
-            / "ios-actions"
-            / f"ImoutoLife-{opts.version}-shell-ios-arm64-unsigned.ipa"
-        )
+def expected_ios_engine_ipa(opts: Options) -> Path:
     return (
         WORK_OUT
         / "ios-actions"
-        / f"ImoutoLife-{opts.version}-ios-arm64-unsigned-engine.ipa"
+        / f"ImoutoLife-{opts.version}-shell-ios-arm64-unsigned.ipa"
     )
 
 
 def write_ios_checksums(output: Path) -> Path:
     sums = output.parent / "SHA256SUMS.txt"
-    temp = sums.with_name(f".{sums.name}.tmp-{os.getpid()}-{time.time_ns()}")
     sums.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{sums.name}.",
+        suffix=".tmp",
+        dir=str(sums.parent),
+    )
+    temp = Path(temp_name)
     try:
-        with temp.open("w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
             handle.write(f"{hash_file(output)}  {output.name}\n")
         os.replace(temp, sums)
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if temp.exists():
             temp.unlink(missing_ok=True)
     return sums
@@ -1068,7 +1006,7 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
     commands: list[Command] = []
 
     if profile_name == "media-stage":
-        delta_root = REPO_ROOT / "work/out/delta" / version
+        delta_root = REPO_ROOT / "work/out/delta" / f"shell-{version}"
         delta_dest = delta_root / "media-src"
         delta_report = delta_root / "delta-report.json"
         delta_script = str(REPO_ROOT / "tools/package/delta_media.py")
@@ -1140,8 +1078,66 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         else:
             args.extend(["--report-json", str(delta_report)])
             label = "生成 WOLFDLT1 v2 无损媒体 staging"
+        commands.append(Command("media-stage", label, args, native_dry_run=True))
+        return commands
+
+    if profile_name == "windows":
+        script_path = to_posix_path(REPO_ROOT / profile.script)
+        args = [bash, script_path, "--version", version, "--data-root", data_root]
+        if not (resolve_data_root(opts.data_root) / "media.pak").is_file():
+            args.append("--pack-media")
+            delta_source = find_delta_source(version)
+            if delta_source is not None:
+                args.extend(["--delta-src", shell_path(delta_source)])
+        makensis = find_makensis()
+        if makensis and check_nsis_health(makensis)[0]:
+            args.append("--nsis")
+        if opts.skip_build:
+            args.append("--skip-build")
+        if opts.dry_run:
+            args.append("--dry-run")
         commands.append(
-            Command("media-stage", label, args, native_dry_run=True)
+            Command(
+                "windows",
+                profile.title,
+                args,
+                native_dry_run=profile.native_dry_run,
+            )
+        )
+        return commands
+
+    if profile_name == "android":
+        script_path = to_posix_path(REPO_ROOT / profile.script)
+        release_out = f"work/out/dist/shell-android/{version}"
+        args = [
+            bash,
+            script_path,
+            "--version",
+            version,
+            "--data-root",
+            data_root,
+            "--release",
+            "--out-dir",
+            release_out,
+        ]
+        reusable_pak = None if opts.force else find_reusable_media_pak(version, opts)
+        if reusable_pak is not None:
+            args.extend(["--media-pak", shell_path(reusable_pak)])
+        else:
+            delta_source = find_delta_source(version)
+            if delta_source is not None:
+                args.extend(["--delta-src", shell_path(delta_source)])
+        if opts.skip_build:
+            args.append("--skip-build")
+        if opts.dry_run:
+            args.append("--dry-run")
+        commands.append(
+            Command(
+                "android",
+                profile.title,
+                args,
+                native_dry_run=profile.native_dry_run,
+            )
         )
         return commands
 
@@ -1154,8 +1150,6 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             version,
             "--engine-out",
             str(engine_out),
-            "--template-dir",
-            str(WORK_OUT / "godot-template" / "out" / "4.7.2-aggressive" / "ios"),
         ]
         if opts.ios_ref:
             actions_args.extend(["--ref", opts.ios_ref])
@@ -1168,217 +1162,81 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         commands.append(
             Command(
                 "ios-actions",
-                "GitHub Actions 构建 iOS 定制模板 + engine-only IPA",
+                "GitHub Actions 构建纯 Rust iOS shell engine-only IPA",
                 actions_args,
                 native_dry_run=bool(opts.dry_run),
             )
         )
 
-        inject_script = to_posix_path(REPO_ROOT / "tools/inject-ios-data.sh")
         output = expected_ios_output(opts, "ios")
         inject_args = [
-            bash,
-            inject_script,
-            shell_path(engine_out),
-            shell_path(injection_data_root(opts)),
+            sys.executable,
+            str(REPO_ROOT / "tools/package/ios_inject_data.py"),
+            str(engine_out),
+            str(injection_data_root(opts)),
             "--out",
-            shell_path(output),
+            str(output),
         ]
         font = find_ios_font(opts)
         if font is not None:
-            inject_args.extend(["--font", shell_path(font)])
-        if opts.no_clean_text:
-            inject_args.append("--no-clean-text")
-        if opts.skip_build:
-            inject_args.append("--skip-build")
+            inject_args.extend(["--font", str(font)])
         if opts.force:
             inject_args.append("--force")
         commands.append(
             Command(
                 "ios-inject",
-                "本地注入 Data 生成完整 iOS IPA",
+                "本地注入 Data 与 media.pak 生成可重签完整 iOS IPA",
                 inject_args,
                 native_dry_run=False,
             )
         )
         return commands
 
-    if profile_name == "ios-shell":
-        engine_out = expected_ios_engine_ipa(opts, "ios-shell")
-        actions_args = [
-            sys.executable,
-            str(REPO_ROOT / "tools/package/ios_actions.py"),
-            "--flavor",
-            "ios-shell",
-            "--version",
-            version,
-            "--engine-out",
-            str(engine_out),
-        ]
-        if opts.ios_ref:
-            actions_args.extend(["--ref", opts.ios_ref])
-        if opts.ios_run_id:
-            actions_args.extend(["--run-id", opts.ios_run_id])
-        if opts.dry_run:
-            actions_args.append("--dry-run")
-        if opts.no_rayburst:
-            actions_args.append("--no-rayburst")
-        commands.append(
-            Command(
-                "ios-shell-actions",
-                "GitHub Actions 构建 iOS Rust shell engine-only IPA",
-                actions_args,
-                native_dry_run=bool(opts.dry_run),
-            )
-        )
-
-        inject_script = to_posix_path(REPO_ROOT / "tools/inject-ios-data.sh")
-        output = expected_ios_output(opts, "ios-shell")
+    if profile_name == "ios-inject":
+        if not opts.ios_ipa:
+            return None
+        output = expected_ios_output(opts, "ios-inject")
         inject_args = [
-            bash,
-            inject_script,
-            shell_path(engine_out),
-            shell_path(injection_data_root(opts)),
+            sys.executable,
+            str(REPO_ROOT / "tools/package/ios_inject_data.py"),
+            str(user_path(opts.ios_ipa)),
+            str(injection_data_root(opts)),
             "--out",
-            shell_path(output),
+            str(output),
         ]
         font = find_ios_font(opts)
         if font is not None:
-            inject_args.extend(["--font", shell_path(font)])
-        if opts.no_clean_text:
-            inject_args.append("--no-clean-text")
-        if opts.skip_build:
-            inject_args.append("--skip-build")
+            inject_args.extend(["--font", str(font)])
         if opts.force:
             inject_args.append("--force")
         commands.append(
-            Command(
-                "ios-shell-inject",
-                "本地注入 Data 与 media.pak 生成完整 iOS shell IPA",
-                inject_args,
-                native_dry_run=False,
-            )
+            Command("ios-inject", profile.title, inject_args, native_dry_run=False)
         )
         return commands
 
-    script = {
-        "cli": "tools/package.sh",
-        "playable": "tools/package-playable.sh",
-        "godot": "tools/package-godot.sh",
-        "android": "tools/package-android.sh",
-        "ios-inject": "tools/inject-ios-data.sh",
-    }[profile_name]
-    script_path = to_posix_path(REPO_ROOT / script)
-
-    def common(include_data: bool = True) -> list[str]:
-        args: list[str] = []
-        if profile_name != "ios-inject":
-            append_option(args, "--version", version)
-        if include_data and profile.needs_data:
-            append_option(args, "--data-root", data_root)
-        if opts.skip_build and profile_name in {
-            "cli",
-            "playable",
-            "godot",
-            "android",
-            "ios",
-        }:
-            args.append("--skip-build")
-        if opts.force and profile_name in {
-            "playable",
-            "godot",
-            "android",
-            "ios",
-            "ios-inject",
-        }:
-            args.append("--force")
-        return args
-
     if profile_name == "cli":
+        script_path = to_posix_path(REPO_ROOT / profile.script)
         args = [bash, script_path, "--version", version]
         if opts.skip_build:
             args.append("--skip-build")
         if opts.verify:
             args.extend(["--verify", "--data-root", data_root])
-        commands.append(
-            Command("cli", "诊断 CLI 包", args, native_dry_run=False)
-        )
-    elif profile_name == "playable":
-        args = [bash, script_path, *common()]
-        if opts.dry_run:
-            args.append("--dry-run")
-        commands.append(
-            Command(
-                "playable",
-                "Windows 可双击完整包",
-                args,
-                native_dry_run=profile.native_dry_run,
-            )
-        )
-    elif profile_name == "godot":
-        args = [bash, script_path, *common()]
-        delta_source = find_delta_source(version)
-        if delta_source is not None:
-            args.extend(["--delta-src", shell_path(delta_source)])
-        template = find_custom_template("windows")
-        if template is not None:
-            args.extend(["--template", shell_path(template)])
-        if opts.no_clean_text:
-            args.append("--no-clean-text")
-        if opts.dry_run:
-            args.append("--dry-run")
-        commands.append(
-            Command(profile_name, profile.title, args, native_dry_run=profile.native_dry_run)
-        )
-    elif profile_name == "android":
-        args = [bash, script_path, *common()]
-        delta_source = find_delta_source(version)
-        if delta_source is not None:
-            args.extend(["--delta-src", shell_path(delta_source)])
-        release_out = f"work/out/dist/android/{version}"
-        template = find_custom_template("android")
-        if template is not None:
-            args.extend(["--template", shell_path(template)])
-        if opts.no_clean_text:
-            args.append("--no-clean-text")
-        args.extend(["--release", "--out-dir", release_out])
-        if opts.dry_run:
-            args.append("--dry-run")
-        commands.append(
-            Command(profile_name, profile.title, args, native_dry_run=profile.native_dry_run)
-        )
-    elif profile_name == "ios-inject":
-        if not opts.ios_ipa:
-            return None
-        output = expected_ios_output(opts)
-        args = [
-            bash,
-            script_path,
-            shell_path(opts.ios_ipa),
-            shell_path(injection_data_root(opts)),
-            "--out",
-            shell_path(output),
-        ]
-        font = find_ios_font(opts)
-        if font is not None:
-            args.extend(["--font", shell_path(font)])
-        if opts.no_clean_text:
-            args.append("--no-clean-text")
-        if opts.skip_build:
-            args.append("--skip-build")
-        if opts.force:
-            args.append("--force")
-        commands.append(Command("ios-inject", profile.title, args, native_dry_run=False))
-    return commands
+        commands.append(Command("cli", profile.title, args, native_dry_run=False))
+        return commands
+
+    return None
 
 
-def print_plan(commands: Sequence[Command], *, dynamic_delta_hint: bool = False) -> None:
+def print_plan(commands: Sequence[Command], *, dynamic_media_hint: bool = False) -> None:
     print("将要执行：")
     for command in commands:
         print(f"  [{command.profile}] {command.label}")
         print(f"    $ {format_command(command.argv)}")
-    if dynamic_delta_hint:
-        print("  提示: 前序步骤生成 WOLFDLT1 v2 media-src 后，后续平台会自动追加 --delta-src 复用。")
+    if dynamic_media_hint:
+        print(
+            "  提示: 前序步骤生成无损 media-src / media.pak 后，"
+            "后续平台会自动复用 --media-pak / --delta-src。"
+        )
 
 
 def preflight(
@@ -1388,7 +1246,7 @@ def preflight(
     warnings: list[str] = []
     if not is_valid_version(opts.version):
         errors.append(
-            f"版本号格式无效: {opts.version!r}（仅允许数字点分段与可选 -suffix，如 0.1.3）"
+            f"版本号格式无效: {opts.version!r}（仅允许数字点分段与可选 -suffix，如 0.1.6）"
         )
 
     bash = find_bash()
@@ -1401,8 +1259,7 @@ def preflight(
     needs_data_profiles = [profile for profile in profiles if profile.needs_data]
     if needs_data_profiles:
         only_injection = all(
-            profile.name in {"ios", "ios-inject", "ios-shell"}
-            for profile in needs_data_profiles
+            profile.name in {"ios", "ios-inject"} for profile in needs_data_profiles
         )
         data = (
             injection_data_root(opts)
@@ -1413,77 +1270,38 @@ def preflight(
             errors.append(f"数据根缺少 BasicData: {data}")
         else:
             print(f"数据根: {data} [OK]")
-        if not opts.no_clean_text and any(
-            p in {"godot", "android", "ios", "ios-inject", "ios-shell"}
-            for p in profile_names
-        ):
-            text_map = REPO_ROOT / "tools/package/text_cleanup_map.toml"
-            if not text_map.is_file():
-                errors.append(f"显示文本清洗映射缺失: {text_map}")
-            else:
-                print(f"Text cleanup: {text_map.name} [OK]")
 
-    if any(profile.name in {"godot", "android", "media-stage"} for profile in profiles):
+    if any(profile.name in {"windows", "android", "media-stage"} for profile in profiles):
         if not pillow_version():
             errors.append(
-                "Pillow 未安装；Godot/Android/media-stage 媒体打包需要 Pillow。"
+                "Pillow 未安装；无损媒体打包需要 Pillow。"
                 f' 请运行: "{sys.executable}" -m pip install Pillow'
             )
 
-    if any(profile.name in {"godot", "android"} for profile in profiles):
-        godot = find_godot()
-        if godot:
-            print(f"Godot: {godot}")
-        elif for_dry_run:
-            warnings.append("未找到 Godot；实际导出前请设置 GODOT_BIN 或加入 PATH。")
-        else:
-            errors.append("未找到 Godot；请设置 GODOT_BIN 或加入 PATH。")
-
+    if any(profile.name in {"windows", "android"} for profile in profiles):
         delta_status = inspect_delta_status(opts.version)
         if delta_status["state"] == "legacy":
             warnings.append(
-                f"work/out/delta/{opts.version} 为旧版 Mode 1 缓存（缺少 schema={DELTA_REPORT_SCHEMA}），"
+                f"work/out/delta/shell-{opts.version} 为旧版缓存（缺少 schema={DELTA_REPORT_SCHEMA}），"
                 "将被忽略并按 v2 重建。"
             )
         elif delta_status["state"] == "v2":
             print(f"媒体 v2 缓存: {_delta_summary_text(delta_status)}")
 
-        if godot:
-            templates = inspect_export_templates(godot)
-            custom_windows = find_custom_template("windows")
-            custom_android = find_custom_template("android")
-            if "godot" in profile_names:
-                if custom_windows:
-                    print(f"Windows 模板: 定制 aggressive ({rel(custom_windows)})")
-                elif templates.get("windows"):
-                    print("Windows 模板: 官方回退")
-                else:
-                    warnings.append(
-                        "未探测到官方或定制 Godot Windows 导出模板；Godot 导出可能失败。"
-                    )
-            if "android" in profile_names:
-                if custom_android:
-                    print(f"Android 模板: 定制 aggressive ({rel(custom_android)})")
-                elif templates.get("android"):
-                    print("Android 模板: 官方回退")
-                else:
-                    warnings.append(
-                        "未探测到官方或定制 Godot Android 导出模板；Android 导出可能失败。"
-                    )
-
-    if "godot" in profile_names:
+    if "windows" in profile_names:
         makensis = find_makensis()
         if makensis:
-            print(f"NSIS: {makensis}")
             nsis_ok, nsis_detail = check_nsis_health(makensis)
-            if not nsis_ok:
-                msg = f"NSIS 环境异常：{nsis_detail}"
-                if for_dry_run:
-                    warnings.append(msg)
-                else:
-                    errors.append(msg)
+            if nsis_ok:
+                print(f"NSIS: {makensis}")
+            else:
+                warnings.append(f"NSIS 环境异常（将跳过安装包）: {nsis_detail}")
         else:
-            warnings.append("未找到 makensis.exe；实际导出到 NSIS 安装程序阶段会报错。")
+            warnings.append("未找到 makensis.exe；windows 将只生成便携目录和 zip。")
+        if not (WORK_OUT / "retail_saves/System.sav").is_file() and not (
+            resolve_data_root(opts.data_root) / "Save/System.sav"
+        ).is_file():
+            warnings.append("未找到干净 System.sav；打包脚本会失败或回退到本地模板。")
 
     if "android" in profile_names:
         jdk = find_jdk()
@@ -1491,7 +1309,7 @@ def preflight(
         if jdk:
             print(f"JDK: {jdk}")
         else:
-            warnings.append("未探测到 JDK/keytool；Android 签名需要 JAVA_HOME / JAVA21_HOME。")
+            warnings.append("未探测到 JDK/keytool；Android 签名构建需要 JDK 17-24。")
         if ndk_dir:
             print(f"NDK: {ndk_dir} ({ndk_rev or 'unknown'})")
         elif not opts.skip_build:
@@ -1502,7 +1320,7 @@ def preflight(
         else:
             warnings.append(
                 "未探测到 Android SDK（platform-tools/build-tools）；"
-                "请设置 ANDROID_HOME/ANDROID_SDK_ROOT 或在 Godot 中配置 Android SDK。"
+                "请设置 ANDROID_HOME / ANDROID_SDK_ROOT。"
             )
         rust_target = rust_target_installed("aarch64-linux-android")
         if rust_target is True:
@@ -1521,7 +1339,7 @@ def preflight(
             msg = (
                 "未找到完整的 Android release 签名材料；需要 "
                 "work/out/android/private/*.keystore + release-keystore.txt，"
-                "或设置 GODOT_ANDROID_KEYSTORE_RELEASE_PATH/_USER/_PASSWORD。"
+                "或设置 IMOUTO_KEYSTORE_FILE / IMOUTO_KEY_ALIAS / IMOUTO_KEYSTORE_PASSWORD。"
             )
             if for_dry_run:
                 warnings.append(msg)
@@ -1529,24 +1347,24 @@ def preflight(
                 errors.append(msg)
 
     def check_injection_data(
-        data: Path, label: str, *, godot_will_build: bool
+        data: Path, label: str, *, windows_will_build: bool
     ) -> None:
         media = data / "media.pak"
         if not media.is_file():
-            if godot_will_build:
+            if windows_will_build:
                 print(
-                    f"{label}: Data/media.pak 将由前序 godot 步骤生成 "
-                    f"({rel(packaged_data_root(opts.version) or (WORK_OUT / 'dist/godot' / opts.version / 'Data'))})"
+                    f"{label}: Data/media.pak 将由前序 windows 步骤生成 "
+                    f"({rel(WORK_OUT / 'dist/shell' / opts.version / f'ImoutoLife-{opts.version}-shell-windows-amd64' / 'Data')})"
                 )
             elif for_dry_run:
                 warnings.append(
                     f"{label} 需要已打包的 Data/media.pak: {data}"
-                    "（可由 godot/android 生成，或用 --data-root 指定对应 Data）"
+                    "（可由 windows 生成，或用 --data-root 指定含 media.pak 的 Data）"
                 )
             else:
                 errors.append(
-                    f"{label} 需要已打包的 Data/media.pak: {data}；请先构建 godot/android "
-                    "标准包，或用 --data-root 指定对应 Data。"
+                    f"{label} 需要已打包的 Data/media.pak: {data}；请先运行 windows "
+                    "生成标准 Data，或用 --data-root 指定对应 Data。"
                 )
         else:
             delta_status = inspect_delta_status(opts.version)
@@ -1555,16 +1373,16 @@ def preflight(
                 and media.stat().st_mtime < float(delta_status["mtime"] or 0.0)
             ):
                 warnings.append(
-                    f"{rel(media)} 早于当前 v2 delta 报告；建议先重跑 godot 刷新 media.pak。"
+                    f"{rel(media)} 早于当前 v2 delta 报告；建议先重跑 windows 刷新 media.pak。"
                 )
             elif delta_status["state"] == "legacy":
                 warnings.append(
-                    f"当前仅发现旧版 Mode 1 delta 缓存，请确认 {rel(media)} 已由新版 v2 流程产出。"
+                    f"当前仅发现旧版 delta 缓存，请确认 {rel(media)} 已由新版 v2 流程产出。"
                 )
         if not (data / "Save/System.sav").is_file():
-            if godot_will_build:
+            if windows_will_build:
                 warnings.append(
-                    f"{label}: 当前 Data 缺少 Save/System.sav，将使用前序 godot 步骤生成的 packaged Data。"
+                    f"{label}: 当前 Data 缺少 Save/System.sav，将使用前序 windows 步骤生成的 packaged Data。"
                 )
             elif for_dry_run:
                 warnings.append(f"{label} 的 Data 缺少 Save/System.sav: {data}")
@@ -1573,9 +1391,9 @@ def preflight(
 
     if "ios" in profile_names:
         github = inspect_github_env()
-        workflow_path = REPO_ROOT / ".github/workflows/ios-unsigned.yml"
+        workflow_path = REPO_ROOT / ".github/workflows" / ios_actions.WORKFLOW_FILE
         if not workflow_path.is_file():
-            errors.append(f"缺少 iOS Actions workflow: {workflow_path}")
+            errors.append(f"缺少 iOS shell Actions workflow: {workflow_path}")
         if not github.get("repo"):
             message = (
                 "未解析到 GitHub 仓库，无法触发 iOS Actions: "
@@ -1597,7 +1415,7 @@ def preflight(
         else:
             print(
                 f"GitHub Actions: {github['repo']} | "
-                f"凭据候选={','.join(github['auth'])} | workflow=OK"
+                f"凭据候选={','.join(github['auth'])} | {ios_actions.WORKFLOW_FILE}=OK"
             )
         if opts.ios_ref:
             try:
@@ -1615,7 +1433,7 @@ def preflight(
         check_injection_data(
             injection_data_root(opts),
             "ios",
-            godot_will_build="godot" in profile_names,
+            windows_will_build="windows" in profile_names,
         )
         if opts.ios_font and not user_path(opts.ios_font).is_file():
             errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
@@ -1627,69 +1445,13 @@ def preflight(
         if output.exists() and not opts.force:
             errors.append(f"iOS 输出已存在且未加 --force: {output}")
 
-    if "ios-shell" in profile_names:
-        github = inspect_github_env()
-        workflow_path = REPO_ROOT / ".github/workflows/ios-shell-unsigned.yml"
-        if not workflow_path.is_file():
-            errors.append(f"缺少 iOS shell Actions workflow: {workflow_path}")
-        if not github.get("repo"):
-            message = (
-                "未解析到 GitHub 仓库，无法触发 iOS shell Actions: "
-                f"{github.get('error') or '未知错误'}"
-            )
-            if for_dry_run:
-                warnings.append(message)
-            else:
-                errors.append(message)
-        elif not github.get("auth"):
-            message = (
-                "未找到 GitHub 凭据；请设置有 Actions 写权限的 GITHUB_TOKEN/GH_TOKEN、"
-                "配置 gh / Git Credential Manager，或写入 work/out/github_token.txt"
-            )
-            if for_dry_run:
-                warnings.append(message)
-            else:
-                errors.append(message)
-        else:
-            print(
-                f"GitHub Actions: {github['repo']} | "
-                f"凭据候选={','.join(github['auth'])} | ios-shell workflow=OK"
-            )
-        if opts.ios_ref:
-            try:
-                print(f"iOS Actions ref: {ios_actions.resolve_ref(opts.ios_ref)}")
-            except ios_actions.IosActionsError as exc:
-                errors.append(f"--ios-ref 无效: {exc}")
-        if opts.ios_run_id:
-            raw_run_id = str(opts.ios_run_id).strip()
-            if not raw_run_id.isdigit() or int(raw_run_id) <= 0:
-                errors.append(f"--ios-run-id 必须是正整数: {opts.ios_run_id!r}")
-            else:
-                print(f"iOS Actions 复用 run: #{int(raw_run_id)}")
-                if opts.ios_ref:
-                    warnings.append("已指定 --ios-run-id，--ios-ref 不参与本次下载。")
-        check_injection_data(
-            injection_data_root(opts),
-            "ios-shell",
-            godot_will_build="godot" in profile_names,
-        )
-        if opts.ios_font and not user_path(opts.ios_font).is_file():
-            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
-        elif not find_ios_font(opts):
-            warnings.append(
-                "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
-            )
-        output = expected_ios_output(opts, "ios-shell")
-        if output.exists() and not opts.force:
-            errors.append(f"iOS shell 输出已存在且未加 --force: {output}")
-
     if "ios-inject" in profile_names:
         if not opts.ios_ipa:
             errors.append("ios-inject 需要 --ios-ipa 指定 engine-only IPA。")
         elif not user_path(opts.ios_ipa).is_file():
             errors.append(f"iOS 输入 IPA 不存在: {opts.ios_ipa}")
         check_injection_data(
-            injection_data_root(opts), "ios-inject", godot_will_build=False
+            injection_data_root(opts), "ios-inject", windows_will_build=False
         )
         if opts.ios_font and not user_path(opts.ios_font).is_file():
             errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
@@ -1697,7 +1459,7 @@ def preflight(
             warnings.append(
                 "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
             )
-        output = expected_ios_output(opts)
+        output = expected_ios_output(opts, "ios-inject")
         if output.exists() and not opts.force:
             errors.append(f"iOS 输出已存在且未加 --force: {output}")
 
@@ -1705,34 +1467,20 @@ def preflight(
         exe_ext = ".exe" if platform.system() == "Windows" else ""
         if "cli" in profile_names and not (REPO_ROOT / f"target/release/wolf-cli{exe_ext}").is_file():
             errors.append(f"--skip-build 但 target/release/wolf-cli{exe_ext} 不存在。")
-        if "playable" in profile_names:
-            for binary in (f"wolf-cli{exe_ext}", f"imouto-life{exe_ext}"):
-                if not (REPO_ROOT / "target/release" / binary).is_file():
-                    errors.append(f"--skip-build 但 target/release/{binary} 不存在。")
-        if "godot" in profile_names:
-            if not (REPO_ROOT / "godot/bin/wolf_gdext.dll").is_file():
-                errors.append("--skip-build 但 godot/bin/wolf_gdext.dll 不存在。")
-        if "android" in profile_names:
-            if not (REPO_ROOT / "godot/bin/android/arm64-v8a/libwolf_gdext.so").is_file():
-                errors.append(
-                    "--skip-build 但 godot/bin/android/arm64-v8a/libwolf_gdext.so 不存在。"
-                )
-        if any(name in profile_names for name in ("ios", "ios-inject", "ios-shell")):
-            if not opts.no_clean_text and not (
-                REPO_ROOT / f"target/release/wolf-cli{exe_ext}"
-            ).is_file():
-                errors.append(
-                    f"--skip-build 但 target/release/wolf-cli{exe_ext} 不存在"
-                    "（iOS 注入文本清洗需要）。"
-                )
+        if "windows" in profile_names and not (
+            REPO_ROOT / f"target/release-dist/wolf-shell{exe_ext}"
+        ).is_file():
+            errors.append(
+                f"--skip-build 但 target/release-dist/wolf-shell{exe_ext} 不存在。"
+            )
+        if "android" in profile_names and not (
+            REPO_ROOT / "android-shell/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so"
+        ).is_file():
+            errors.append(
+                "--skip-build 但 android-shell/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so 不存在。"
+            )
         if "media-stage" in profile_names and find_media_raw() is None and not for_dry_run:
             warnings.append("--skip-build 但 media-raw 不存在，将自动编译 media-raw。")
-
-    if "playable" in profile_names or "godot" in profile_names:
-        if not (WORK_OUT / "retail_saves/System.sav").is_file() and not (
-            resolve_data_root(opts.data_root) / "Save/System.sav"
-        ).is_file():
-            warnings.append("未找到干净 System.sav；打包脚本会失败或回退到本地模板。")
 
     for message in warnings:
         print(f"WARN: {message}")
@@ -1765,13 +1513,11 @@ def extract_failure_diagnostics(log_text: str, max_lines: int = 12) -> list[str]
     if not non_empty:
         return []
 
-    # Priority 1: Gradle failure blocks often precede noisy trailing logs.
     for idx, line in enumerate(raw_lines):
         if "FAILURE: Build failed with an exception." in line or "* What went wrong:" in line:
             block = [ln for ln in raw_lines[idx : idx + 12] if ln.strip()]
             return block[:max_lines]
 
-    # Priority 2: Direct root-cause markers (NSIS, Cargo, Python, AV access denied, NDK).
     patterns = (
         r"\bError:\s",
         r"\berror:\s",
@@ -1785,8 +1531,6 @@ def extract_failure_diagnostics(log_text: str, max_lines: int = 12) -> list[str]
         r"Keystore was tampered with",
         r"\b(?:apksigner|jarsigner|zipalign|aapt2)\b.*(?:error|fail|exception|invalid|unable)",
         r"Traceback \(most recent call last\):",
-        r"SCRIPT ERROR:",
-        r"Parse Error:",
         r"\bFAILED\b",
         r"FAIL\b",
     )
@@ -1817,7 +1561,7 @@ def _build_ios_dispatch_command(opts: Options, run_id_out: Path) -> Command:
         args.append("--dry-run")
     return Command(
         "ios-actions-dispatch",
-        "提前并行触发 GitHub Actions iOS 构建",
+        "提前并行触发 GitHub Actions iOS shell 构建",
         args,
         native_dry_run=bool(opts.dry_run),
     )
@@ -1836,9 +1580,6 @@ def run_command(command: Command, session: str) -> int:
     python_bin = to_posix_path(sys.executable)
     env["PYTHON_BIN"] = python_bin
     env["PYTHON"] = python_bin
-    godot = find_godot()
-    if godot:
-        env.setdefault("GODOT_BIN", godot)
     makensis = find_makensis()
     if makensis:
         env.setdefault("MAKENSIS_BIN", makensis)
@@ -1848,9 +1589,13 @@ def run_command(command: Command, session: str) -> int:
     if command.profile == "android":
         signing = load_android_release_signing()
         if signing is not None:
-            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_PATH", signing["path"])
-            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_USER", signing["user"])
-            env.setdefault("GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD", signing["password"])
+            env.setdefault("IMOUTO_KEYSTORE_FILE", signing["path"])
+            env.setdefault("IMOUTO_KEY_ALIAS", signing["user"])
+            env.setdefault("IMOUTO_KEYSTORE_PASSWORD", signing["password"])
+            env.setdefault(
+                "IMOUTO_KEY_PASSWORD",
+                signing.get("key_password") or signing["password"],
+            )
 
     popen_kwargs: dict[str, Any] = {}
     if platform.system() != "Windows":
@@ -1913,11 +1658,6 @@ def run_profile(name: str, opts: Options) -> int:
     if not profile_names:
         print(f"unknown profile: {name}")
         return 2
-    for profile_name in profile_names:
-        available, reason = profile_available(PROFILES[profile_name])
-        if not available and not opts.dry_run:
-            print(f"ERROR: {reason}")
-            return 2
     bash = find_bash()
     if bash is None:
         print("ERROR: 未找到 bash。")
@@ -1935,11 +1675,11 @@ def run_profile(name: str, opts: Options) -> int:
     print_environment(opts)
     will_reuse_later = (
         len(profile_names) > 1
-        and "godot" in profile_names
-        and "android" in profile_names
-        and find_delta_source(opts.version) is None
+        and "windows" in profile_names
+        and ("android" in profile_names or "ios" in profile_names)
+        and find_reusable_media_pak(opts.version, opts) is None
     )
-    print_plan(commands, dynamic_delta_hint=will_reuse_later)
+    print_plan(commands, dynamic_media_hint=will_reuse_later)
     errors, _ = preflight(profile_names, opts, for_dry_run=opts.dry_run)
     if errors and not opts.dry_run:
         print()
@@ -1960,11 +1700,11 @@ def run_profile(name: str, opts: Options) -> int:
                 ran = True
             else:
                 print()
-                print(f"[{command.profile}] 该脚本没有 --dry-run；实际执行时会运行上一条命令。")
+                print(f"[{command.profile}] 该步骤没有 --dry-run；实际执行时会运行上一条命令。")
         if not ran:
             print()
             print("dry-run 完成：未执行构建或复制。")
-        print("注意: 当前为 --dry-run 预检模式，未生成或修改任何文件；如需实际生成，请在“只做预检 / dry-run？”输入 n。")
+        print("注意: 当前为 --dry-run 预检模式，未生成或修改任何文件。")
         return 0
 
     if not opts.yes:
@@ -2005,8 +1745,7 @@ def run_profile(name: str, opts: Options) -> int:
                     print(f"==> 已并行触发 iOS Actions run_id={dispatched_id}，继续本地构建。")
             except (OSError, ValueError, TypeError):
                 pass
-    # Rebuild per-profile commands dynamically so a v2 media-src generated by
-    # an earlier step (e.g. godot) is picked up via --delta-src by android.
+
     failed_profiles: list[tuple[str, int]] = []
     succeeded_profiles: list[str] = []
     interactive_batch = len(profile_names) > 1 and not opts.yes and sys.stdin.isatty()
@@ -2022,7 +1761,6 @@ def run_profile(name: str, opts: Options) -> int:
                     step_failed_code = code
                     break
         if step_failed_code is not None:
-            # code == 130 represents KeyboardInterrupt caught inside run_command.
             if (
                 step_failed_code != 130
                 and interactive_batch
@@ -2042,17 +1780,12 @@ def run_profile(name: str, opts: Options) -> int:
             if output.is_file():
                 sums = write_ios_checksums(output)
                 print(f"==> [ios] 校验和已更新: {rel(sums)}")
-        elif profile_name == "ios-shell":
-            output = expected_ios_output(run_opts, "ios-shell")
-            if output.is_file():
-                sums = write_ios_checksums(output)
-                print(f"==> [ios-shell] 校验和已更新: {rel(sums)}")
 
     verify_failures = 0
-    if run_opts.verify and succeeded_profiles:
+    if (run_opts.verify or name == "release") and succeeded_profiles:
         verify_failures = verify_many(succeeded_profiles, run_opts, strict=True)
     if failed_profiles:
-        summary = ", ".join(f"{name}(exit={code})" for name, code in failed_profiles)
+        summary = ", ".join(f"{pname}(exit={code})" for pname, code in failed_profiles)
         print(f"==> 以下平台构建失败: {summary}")
         return failed_profiles[0][1]
     if verify_failures:
@@ -2066,47 +1799,19 @@ check_low_integrity = artifact_verify.check_low_integrity
 
 
 def archive_specs(profile_name: str, version: str) -> list[Artifact]:
-    if profile_name == "ios-shell":
-        base = REPO_ROOT / "work/out/dist/ios-shell-full" / version
-        return [
-            Artifact(
-                base / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa",
-                "zip",
-            ),
-            Artifact(base / "SHA256SUMS.txt", "checksums"),
-        ]
     return artifact_verify.archive_specs(profile_name, version, repo_root=REPO_ROOT)
 
 
 def specs_for_profiles(
     profile_names: Iterable[str], opts: Options, ios_output: Path | None = None
 ) -> list[Artifact]:
-    names = list(profile_names)
-    extra: list[Artifact] = []
-    if "ios-shell" in names:
-        names.remove("ios-shell")
-        target = (
-            expected_ios_output(opts, "ios-shell")
-            if opts.ios_out
-            else archive_specs("ios-shell", opts.version)[0].path
-        )
-        extra.extend(
-            [Artifact(target, "zip"), Artifact(target.parent / "SHA256SUMS.txt", "checksums")]
-        )
-    specs = list(
-        artifact_verify.specs_for_profiles(
-            names,
-            opts,
-            ios_output=ios_output,
-            repo_root=REPO_ROOT,
-            expected_ios_output_fn=expected_ios_output,
-        )
+    return artifact_verify.specs_for_profiles(
+        profile_names,
+        opts,
+        ios_output=ios_output,
+        repo_root=REPO_ROOT,
+        expected_ios_output_fn=expected_ios_output,
     )
-    specs.extend(extra)
-    deduped: dict[Path, Artifact] = {}
-    for spec in specs:
-        deduped.setdefault(spec.path, spec)
-    return list(deduped.values())
 
 
 def verify_checksums(path: Path, summary: CheckSummary) -> bool:
@@ -2124,7 +1829,7 @@ def verify_specs(specs: Sequence[Artifact], strict: bool) -> CheckSummary:
 def run_release_audit_for_profiles(
     profile_names: Sequence[str], opts: Options, *, strict: bool
 ) -> int:
-    failures = artifact_verify.run_release_audit_for_profiles(
+    return artifact_verify.run_release_audit_for_profiles(
         profile_names,
         opts,
         strict=strict,
@@ -2132,43 +1837,6 @@ def run_release_audit_for_profiles(
         rel_fn=rel,
         expected_ios_output_fn=expected_ios_output,
     )
-    if "ios-shell" in profile_names:
-        out_file = expected_ios_output(opts, "ios-shell")
-        if out_file.is_file():
-            audit_tool = REPO_ROOT / "tools/release_audit.py"
-            args = [
-                sys.executable,
-                str(audit_tool),
-                "--dist",
-                str(out_file),
-                "--platform",
-                "ios",
-            ]
-            sums = out_file.parent / "SHA256SUMS.txt"
-            if sums.is_file():
-                args.extend(["--dist", str(sums)])
-            proc = subprocess.run(
-                args,
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            lines = [
-                line.strip()
-                for line in (proc.stdout or "").splitlines()
-                if line.strip()
-            ]
-            head = lines[0] if lines else f"exit={proc.returncode}"
-            label = f"ios-shell ({rel(out_file)})"
-            print(f"  {'OK' if proc.returncode == 0 else 'FAIL'}   {label}: {head}")
-            if proc.returncode != 0:
-                for extra in lines[1:]:
-                    print(f"       {extra}")
-                failures += 1
-    return failures
 
 
 def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> int:
@@ -2189,11 +1857,7 @@ def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> in
 
 
 def run_verify_all(opts: Options) -> int:
-    names = [
-        name
-        for name in PROFILES
-        if name not in {"ios-inject", "media-stage"}
-    ]
+    names = [name for name in PROFILES if name not in {"ios-inject", "media-stage"}]
     if opts.ios_ipa or opts.ios_out:
         names.append("ios-inject")
     specs = specs_for_profiles(names, opts)
@@ -2204,9 +1868,7 @@ def run_verify_all(opts: Options) -> int:
         print("当前没有任何已构建产物；请先运行 --profile <name>。")
         return 0
     summary = verify_specs(specs, strict=False)
-    audit_failures = run_release_audit_for_profiles(
-        names, opts, strict=False
-    )
+    audit_failures = run_release_audit_for_profiles(names, opts, strict=False)
     print()
     print(
         f"校验汇总: checked={summary.checked} missing={summary.missing} "
@@ -2407,10 +2069,12 @@ def interactive_options(
     ):
         opts.data_root = prompt("数据根", default_data) or default_data
     if profile_name in PROFILES or profile_name in MACROS:
-        opts.skip_build = prompt_yes(
-            "复用已有 release 产物（--skip-build）？", bool(config.get("skip_build", False))
-        )
-    if profile_name in ("ios", "ios-shell"):
+        if profile_name != "ios-inject":
+            opts.skip_build = prompt_yes(
+                "复用已有编译产物（--skip-build）？",
+                bool(config.get("skip_build", False)),
+            )
+    if profile_name == "ios":
         opts.ios_ref = prompt(
             "iOS Actions 触发分支/标签（留空=当前分支）", opts.ios_ref
         )
@@ -2435,10 +2099,6 @@ def interactive_options(
         opts.force = prompt_yes("覆盖已存在的输出 IPA（--force）？", False)
     elif profile_name not in ("verify",):
         opts.force = prompt_yes("覆盖已存在的输出目录/缓存（--force）？", False)
-    if profile_name in {"godot", "android", "ios", "ios-inject", "ios-shell"}:
-        opts.no_clean_text = prompt_yes(
-            "跳过显示文本清洗（--no-clean-text）？", False
-        )
     opts.dry_run = prompt_yes("只做预检 / dry-run？", base.dry_run)
     return opts
 
@@ -2474,10 +2134,10 @@ def _print_menu_items(ui: UI, items: Sequence[tuple[str, str, str]]) -> None:
 def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
     render_dashboard(ui, opts, env_info)
     items = [
-        ("1", "一键三端发包（Win + Android + 并行 iOS CI + 自动验真，回车默认）", "bold green"),
+        ("1", "一键三端发包（windows + android + 并行 ios CI + 自动验真，回车默认）", "bold green"),
         ("2", "修改版本号（直接输入新版本号并保存）", "yellow"),
         ("3", "校验已有 dist/ 产物", "cyan"),
-        ("4", "高级菜单（单端 / CLI / playable / 媒体缓存 / 体检 / 权限修复 / 详细配置）", "white"),
+        ("4", "高级菜单（单端 / 手动 iOS 注入 / CLI / 媒体缓存 / 体检 / 权限修复 / 配置）", "white"),
         ("0", "退出", "dim"),
     ]
     _print_menu_items(ui, items)
@@ -2487,15 +2147,12 @@ def _print_advanced_menu(ui: UI) -> None:
     print()
     print("---- 高级菜单 ----")
     items = [
-        ("1", "cli           诊断 CLI 包（不含 Data）", "cyan"),
-        ("2", "playable      Windows 可双击完整包（含 Data）", "cyan"),
-        ("3", "godot         Godot Windows 统一无损媒体版", "green"),
-        ("4", "android       Android arm64 统一无损媒体版（release）", "green"),
-        ("5", "ios           iOS：GitHub Actions 定制模板 + 本地注入", "green"),
-        ("6", "ios-inject    手动向 iOS engine-only IPA 注入 Data", "cyan"),
-        ("7", "windows-all   playable + godot（并自动接力缓存）", "green"),
-        ("8", "ios-shell      Rust + Metal iOS：Actions 壳 IPA + 本地注入", "green"),
-        ("a", "all           五项全打（cli + playable + godot + android + ios）", "bold cyan"),
+        ("1", "windows       Windows 纯 Rust 单文件版（wolf-shell）", "green"),
+        ("2", "android       Android arm64 纯 Rust 正式签名版（release）", "green"),
+        ("3", "ios           iOS 纯 Rust Metal 壳：Actions + 本地注入", "green"),
+        ("4", "ios-inject    手动向 iOS shell IPA 注入 Data", "cyan"),
+        ("5", "cli           诊断 CLI 包（不含 Data）", "cyan"),
+        ("a", "all           全套（cli + windows + android + ios）", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
         ("n", "integrity     检测并修复 Windows Low Integrity 可执行文件", "dim"),
@@ -2515,16 +2172,15 @@ def _pause_return() -> bool:
         return False
 
 
-def _advanced_menu_loop(ui: UI, base: Options, opts: Options, config: dict[str, object]) -> tuple[Options, dict[str, object]]:
+def _advanced_menu_loop(
+    ui: UI, base: Options, opts: Options, config: dict[str, object]
+) -> tuple[Options, dict[str, object]]:
     menu_map = {
-        "1": "cli",
-        "2": "playable",
-        "3": "godot",
-        "4": "android",
-        "5": "ios",
-        "6": "ios-inject",
-        "7": "windows-all",
-        "8": "ios-shell",
+        "1": "windows",
+        "2": "android",
+        "3": "ios",
+        "4": "ios-inject",
+        "5": "cli",
         "a": "all",
         "m": "media-stage",
     }
@@ -2560,7 +2216,7 @@ def _advanced_menu_loop(ui: UI, base: Options, opts: Options, config: dict[str, 
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-8、a、m、d、n、r、c、l 或 0。")
+            print("无效选择，请输入 1-5、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:
@@ -2646,7 +2302,10 @@ def interactive_loop(base: Options) -> int:
             yes=False,
         )
         print()
-        print(f"即将一键三端发包 v{local.version}: {', '.join(expand_profile('release'))}（提前并行触发 iOS CI，完成后自动验真）")
+        print(
+            f"即将一键三端发包 v{local.version}: {', '.join(expand_profile('release'))}"
+            "（提前并行触发 iOS CI，完成后自动验真）"
+        )
         code = run_profile("release", local)
         if code == 0:
             print("三端发包与自动验真完成。")
@@ -2674,16 +2333,17 @@ def interactive_loop(base: Options) -> int:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Imouto! Life ～単色～ 打包控制台（TUI + CLI）",
+        description="Imouto! Life ～単色～ 纯 Rust 壳三端打包控制台（TUI + CLI）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "无参数时进入交互菜单。\n"
             "示例:\n"
             "  python tools/package_tui.py --list\n"
-            "  python tools/package_tui.py --profile media-stage --dry-run\n"
-            "  python tools/package_tui.py --profile windows-all --yes\n"
+            "  python tools/package_tui.py --profile release --dry-run\n"
+            "  python tools/package_tui.py --profile windows --skip-build --yes\n"
+            "  python tools/package_tui.py --profile android --verify --yes\n"
             "  python tools/package_tui.py --profile ios --dry-run\n"
-            "  python tools/package_tui.py --profile android --verify --yes"
+            "  python tools/package_tui.py --profile ios-inject --ios-ipa <ipa>"
         ),
     )
     parser.add_argument("--list", action="store_true", help="列出 profile 并退出")
@@ -2694,7 +2354,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--version", default="", help="覆盖版本号")
     parser.add_argument("--data-root", default="", help=f"解包 Data 根（默认 {DEFAULT_DATA_ROOT}）")
-    parser.add_argument("--skip-build", action="store_true", help="复用已有 release 产物")
+    parser.add_argument("--skip-build", action="store_true", help="复用已有编译产物")
     parser.add_argument("--force", action="store_true", help="替换已有输出目录/文件")
     parser.add_argument("--dry-run", action="store_true", help="只打印命令并做预检")
     parser.add_argument("--yes", action="store_true", help="跳过执行前确认")
@@ -2722,11 +2382,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="iOS Actions artifact 下载禁用 RayBurst，强制使用内置 HTTP",
     )
-    parser.add_argument(
-        "--no-clean-text",
-        action="store_true",
-        help="跳过打包前的显示文本清洗（仅用于对照排查）",
-    )
     return parser.parse_args(argv)
 
 
@@ -2749,7 +2404,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         ios_ref=str(args.ios_ref),
         ios_run_id=str(args.ios_run_id),
         no_rayburst=bool(args.no_rayburst),
-        no_clean_text=bool(args.no_clean_text),
     )
 
     if args.list:

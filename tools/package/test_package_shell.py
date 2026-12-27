@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,16 @@ TINY_PNG_BYTES = _tiny_image_bytes("PNG")
 TINY_JPEG_BYTES = _tiny_image_bytes("JPEG")
 
 
+def _make_pe_amd64(payload: bytes = b"mock-wolf-shell-binary-payload") -> bytes:
+    pe_offset = 0x80
+    header = bytearray(pe_offset + 24)
+    header[0:2] = b"MZ"
+    struct.pack_into("<I", header, 0x3C, pe_offset)
+    header[pe_offset : pe_offset + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", header, pe_offset + 4, 0x8664)
+    return bytes(header) + payload
+
+
 def _require_bash() -> str:
     bash = shutil.which("bash")
     if bash is None:
@@ -59,7 +70,7 @@ class PackageShellTests(unittest.TestCase):
 
     def _create_mock_media_pak_data(self) -> tuple[Path, Path, Path]:
         mock_exe = self.root / "mock-wolf-shell.exe"
-        mock_exe.write_bytes(b"MZmock-wolf-shell-binary-payload")
+        mock_exe.write_bytes(_make_pe_amd64())
 
         mock_data = self.root / "mock_data"
         entries = release_data.read_manifest(MANIFEST_PATH)
@@ -84,7 +95,7 @@ class PackageShellTests(unittest.TestCase):
 
     def _create_mock_unpacked_data(self) -> tuple[Path, Path, Path]:
         mock_exe = self.root / "mock-wolf-shell-unpacked.exe"
-        mock_exe.write_bytes(b"MZmock-wolf-shell-binary-payload")
+        mock_exe.write_bytes(_make_pe_amd64())
 
         mock_data = self.root / "mock_unpacked_data"
         for rel in release_data.read_manifest(MANIFEST_PATH):
@@ -342,6 +353,8 @@ class PackageShellTests(unittest.TestCase):
             self.assertEqual(zf.read(exe_entry), mock_exe.read_bytes())
             self.assertEqual(zf.read(sys_entry), clean_sys.read_bytes())
             self.assertEqual(zf.read(pak_entry), (mock_data / "media.pak").read_bytes())
+            self.assertEqual(zf.getinfo(pak_entry).compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(zf.getinfo(game_entry).compress_type, zipfile.ZIP_DEFLATED)
 
             for name in names:
                 lowered = name.lower()
@@ -649,6 +662,7 @@ class PackageShellTests(unittest.TestCase):
             names = set(zf.namelist())
             pak_entry = f"{package_name}/Data/media.pak"
             self.assertIn(pak_entry, names)
+            self.assertEqual(zf.getinfo(pak_entry).compress_type, zipfile.ZIP_STORED)
             pak_bytes = zf.read(pak_entry)
             self.assertTrue(pak_bytes.startswith(b"WOLFPAK-stub:"))
             self.assertIn(b"Picture", pak_bytes)
@@ -838,6 +852,12 @@ class PackageShellTests(unittest.TestCase):
         script_text = SCRIPT_PATH.read_text(encoding="utf-8")
         self.assertNotIn("-printf", script_text)
         self.assertNotIn("env.sh >/dev/null 2>&1", script_text)
+        self.assertNotIn('with_suffix(".zip.tmp")', script_text)
+        self.assertNotIn('with_suffix(".txt.tmp")', script_text)
+        self.assertNotIn(".nsi.in.$$", script_text)
+        self.assertIn("tempfile.mkstemp", script_text)
+        self.assertIn("shutil.copyfileobj", script_text)
+        self.assertIn("ZIP_STORED", script_text)
 
         mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
         (mock_data / "Save" / "extra.tmp").write_bytes(b"EXTRA-TEMP-JUNK")

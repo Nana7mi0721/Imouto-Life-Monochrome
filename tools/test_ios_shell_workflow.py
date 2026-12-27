@@ -398,10 +398,10 @@ class IosShellWorkflowTests(unittest.TestCase):
         self.assertIn("target/aarch64-apple-ios/", cache_paths)
         self.assertFalse(any(p == "target/" for p in cache_paths))
 
-        other_ios = (
-            REPO_ROOT / ".github" / "workflows" / "ios-unsigned.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("ios-arm64-unsigned", other_ios)
+        self.assertFalse(
+            (REPO_ROOT / ".github" / "workflows" / "ios-unsigned.yml").exists(),
+            "legacy Godot ios-unsigned.yml should remain archived/removed",
+        )
 
         bash = shutil.which("bash")
         if bash and not re.search(r"system32|sysnative|windowsapps", bash, re.I):
