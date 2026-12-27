@@ -146,7 +146,9 @@ fi
 if [ "$CHECK_ONLY" -eq 1 ]; then
     CMD=(cargo clippy -p wolf-shell --lib --target "$TARGET" "${PROFILE_ARGS[@]}" -- -D warnings)
 else
-    CMD=(cargo build "${PROFILE_ARGS[@]}" --target "$TARGET" -p wolf-shell --lib)
+    # Only staticlib: the cdylib target links libwolf_shell.dylib standalone and fails
+    # on wolf_ios_*_picker symbols that belong to the Xcode ObjC host.
+    CMD=(cargo rustc "${PROFILE_ARGS[@]}" --target "$TARGET" -p wolf-shell --lib --crate-type staticlib)
 fi
 
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"

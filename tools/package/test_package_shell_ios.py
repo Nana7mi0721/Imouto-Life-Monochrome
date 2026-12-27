@@ -127,7 +127,7 @@ class PackageShellIosTests(unittest.TestCase):
 
         dry = self._run_bash(BUILD_SCRIPT, ["--dry-run"])
         self.assertEqual(dry.returncode, 0, msg=dry.stderr)
-        self.assertIn("cargo build --profile release-dist --target aarch64-apple-ios -p wolf-shell --lib", dry.stdout)
+        self.assertIn("cargo rustc --profile release-dist --target aarch64-apple-ios -p wolf-shell --lib --crate-type staticlib", dry.stdout)
         self.assertIn("libwolf_shell.a", dry.stdout)
 
         rel = self._run_bash(BUILD_SCRIPT, ["--profile", "release", "--dry-run"])
