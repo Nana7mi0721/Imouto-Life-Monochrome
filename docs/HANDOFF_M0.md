@@ -267,7 +267,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-28）
 
-* **2026-12-28 五端发行准备**　以 `660d7d8` 为审查基线，新增[五端发行准备任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)。M12–M16 覆盖共用改造、五端交付和 SteamOS 专项验收，M17 为独立 OHOS 预研。建议先并行认领 M12-01、M12-03、M12-05、M12-07。任务均待执行，`0.2.0` 为候选版本号。
+* **2026-12-28 M12 开发检查通过（`3c86ec1`）**　[逐项报告](milestones/M12_STARTUP_SAVES_BUILDS.md)和[五端任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)已同步。程序按随包位置查找资源，安装版迁移旧档并持有写锁。单档和 ZIP 共用导入预检及启动恢复。三端打包入口生成本地构建清单，iOS 按唯一请求和提交核对。公开交付清单仍为空，未发版。
+  - 离线工作区 2,097 项、真实数据 472 项、Python 89 + 126 项通过。桌面、iOS、Android 检查通过，verify 64 通过 / 1 跳过。离屏基准 4 项通过，标题峰值 93.1 MiB 为 WARN。清理后 `du -sh .` 为 5.1G，真实数据仅含零售系统档，证据见本地 `work/out/m12-checks/final/`。
+  - **接续 M13**　先处理 NSIS 升级和卸载中的旧档、同级备份保护。0.2.0 只做预检。正式包、实际 iOS 远程构建、各端设备与跨端存读档仍待测。不得将开发样本当成签名升级基线。
+
+* **2026-12-28 五端发行准备立项**　以 `660d7d8` 为审查基线，新增[五端发行准备任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)。M12–M16 覆盖共用改造、五端交付和 SteamOS 专项验收，M17 为独立 OHOS 预研。
   - 主干 CI 第 151 次运行（`52135323653`）已通过，含 Windows、Linux、macOS 与工具审计。此结果取代下方 12 月 27 日的 Linux/macOS CI 待验证结论。审查基线对应的 iOS 独立构建、正式签名 APK 和各平台候选包实机验收仍待完成。
   - Windows 改变工作目录后找不到包内 Data 已复现。NSIS 卸载可能删除 Save 同级备份为静态检查发现的风险，需隔离复测。现有发布流程仍覆盖三端。未改代码、未发版。
 

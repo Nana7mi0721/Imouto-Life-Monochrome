@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12 开发检查通过，M13–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -10,7 +10,7 @@
 
 | 里程碑 | 交付物 | 排期建议 |
 |---|---|---|
-| M12 | 资源与存档路径、升级与恢复、构建身份 | 先并行做 M12-01、M12-03、M12-05、M12-07 |
+| M12 | 资源与存档路径、升级与恢复、构建身份 | 开发检查已通过，实机结果随各端验收补充 |
 | M13 | Windows、Android、iOS 可供验收的候选包 | Windows 安装器保护可先做，移动端按各自依赖推进 |
 | M14 | macOS arm64 应用及 DMG | 路径约定确定后与 M15 并行 |
 | M15 | Linux 便携包、AppImage 和 Steam Deck 操作验证 | 单独记录 Linux 桌面与 SteamOS 结论 |
@@ -23,11 +23,13 @@
 
 ## 2. M12 · 启动、保档与版本管理
 
+2026-12-28 在 `3c86ec1` 完成以下七项开发检查。[逐项结果和证据](../milestones/M12_STARTUP_SAVES_BUILDS.md)对应本地 `work/out/m12-checks/final/`。勾选范围包括 Windows 隔离会话、跨平台路径测试、故障注入、离线构建验证与分发范围审查。正式候选包、远程构建和各端设备验收仍待测。公开交付清单为空。
+
 ### 2.1 路径与迁移
 
-**已复现**　在 Windows 上，用同一份程序和数据从包目录启动成功，切换到无 Data 的工作目录后启动失败，显式传入 `--data-root` 后恢复。[资源查找与默认存档路径](../../crates/wolf-shell/src/session.rs#L184) 需要分别处理程序位置与工作目录。
+**已修复**　Windows 原先切换到无 Data 的工作目录后启动失败。[路径解析器](../../crates/wolf-shell/src/platform/paths.rs)现以程序位置查找随包资源，隔离会话回归通过。
 
-- [ ] **M12-01 · P0 · 运行时负责人 · 统一路径解析**
+- [x] **M12-01 · P0 · 运行时负责人 · 统一路径解析**
   - `blocked_by` —　`write_scopes` `S/platform/`、`S/{session,config}.rs`、`T/platform_paths.rs`
   - 在现有 `PlatformServices` 上集中解析资源、存档、备份、配置、日志、缓存及临时目录。保留显式命令行参数优先级与 `WOLF_DATA_ROOT` 兼容性。发行模式优先找应用自带资源，开发时保留 `./Data` 和 `./work/Data`。程序缺资源时给出可操作的错误提示。
   - 验收时分别从包内、空目录、含另一份 Data 的目录和含中文空格的路径启动。核对所读数据、所写存档、显式覆盖及缺资源提示。只读资源目录下可正常存读档，便携模式遇到只读位置时明确提示。
@@ -41,38 +43,38 @@
 | macOS | `Contents/Resources/Data/` | 用户 `Library/Application Support/ImoutoLifeMonochrome/` 下的 Save |
 | Linux / SteamOS | 程序包内只读资源 | 使用 `XDG_DATA_HOME`，缺省回退到用户 `.local/share/`。配置沿用 XDG 配置目录 |
 
-- [ ] **M12-02 · P0 · 运行时负责人 · 迁移旧版并防止多实例抢写**
+- [x] **M12-02 · P0 · 运行时负责人 · 迁移旧版并防止多实例抢写**
   - `blocked_by` M12-01　`write_scopes` `S/{session,config}.rs`、`S/platform/`、`T/upgrade_paths.rs`
   - 以隔离的旧版副本核对实际存档和配置目录。先发现旧数据，再决定是否写入初始 `System.sav`。迁移时复制、校验、记录完成状态，保留来源。两边都有进度时保留双方并提示选择。相同存档目录的第二个写入实例应被拦截或转为只读。
   - 验收覆盖首次安装、旧版升级、二次启动、迁移中断、空间不足、同目录双开和不同目录并行。比对系统设置及四个槽位，迁移重试不得改写已确认的进度。
 
 ### 2.2 导入与恢复
 
-**现有行为**　[导入校验](../../crates/wolf-shell/src/save_transfer.rs#L745) 允许结构可解析但校验和异常的存档。ZIP 导入已有备份、失败回滚和清理缺失槽位的提示。后续重点是让玩家看清影响范围，并能从异常中断恢复。
+**已验证**　[导入校验与恢复](../../crates/wolf-shell/src/save_transfer.rs)对单档和 ZIP 使用同一套预检、备份及恢复流程。校验和异常时需在预览中明确确认。
 
-- [ ] **M12-03 · P0 · 存档负责人 · 导入预检和差异清单**
+- [x] **M12-03 · P0 · 存档负责人 · 导入预检和差异清单**
   - `blocked_by` —　`write_scopes` `S/save_transfer.rs`、`T/import_validation.rs`
   - 根据已验证的游戏标识、版本及存档结构判断兼容性，保留已支持的原版存档。检查系统档与进度档是否匹配目标。无法可靠判断时提示风险。结果列明新增、覆盖、保留和将删除的槽位。
   - 用单档、完整 ZIP、缺槽 ZIP、其他游戏存档、校验和异常及截断文件验证。明确不兼容的文件不可写入。异常校验和需明确确认，取消或校验失败后目录内容不变。
 
-- [ ] **M12-04 · P0 · 存档负责人 · 防止导入中断造成混合存档**
+- [x] **M12-04 · P0 · 存档负责人 · 防止导入中断造成混合存档**
   - `blocked_by` M12-02、M12-03　`write_scopes` `S/{save_transfer,session,ui_state,ui_render}.rs`、`T/import_recovery.rs`
   - 确认框显示具体槽位和备份位置，默认取消。导入期间协调读写、后台快照、退出落盘和重复导入。保留可恢复的操作记录，重启时先处理未完成导入，再加载进度。
   - 分别在备份后、写入首个槽后、删除旧槽时和完成前中断。重启后只能得到完整旧档或完整新档。检查原有设置不会反向覆盖新导入的 `System.sav`。回滚失败时保留备份及恢复提示。
 
 ### 2.3 构建身份与分发范围
 
-- [ ] **M12-05 · P0 · 打包负责人 · 统一候选包版本和来源**
+- [x] **M12-05 · P0 · 打包负责人 · 统一候选包版本和来源**
   - `blocked_by` —　`write_scopes` `tools/{package_tui,test_package_tui}.py`、`tools/package/{build_manifest,test_build_manifest}.py`
   - 生成本地发行清单，记录版本、平台构建号、完整 Git SHA、目标架构、资源清单摘要、各包 SHA-256。由打包入口传同一版本，各平台构建号按升级规则递增。区分共用媒体和平台专用字体等差异。
   - 核对文件名、包内版本、实际架构与清单。混入旧包、错误版本、错误架构或过期资源时验证失败。Android 覆盖升级以旧版 `versionCode=105` 为起点，随后对照上次实际出包记录。
 
-- [ ] **M12-06 · P0 · iOS 构建负责人 · 精确匹配远程构建**
+- [x] **M12-06 · P0 · iOS 构建负责人 · 精确匹配远程构建**
   - `blocked_by` M12-05　`write_scopes` `tools/package/{ios_actions,test_ios_actions}.py`、`.github/workflows/ios-shell-unsigned.yml`、`tools/test_ios_shell_workflow.py`
-  - 收紧 [同分支回退逻辑](../../tools/package/ios_actions.py#L694)。核对工作流、请求 ID、运行 ID、`head_sha`、版本和产物摘要。无法唯一匹配时停止并提示，重试沿用已验证的运行 ID。
+  - [精确匹配工作流运行](../../tools/package/ios_actions.py)，核对工作流、请求 ID、运行 ID、`head_sha`、版本和产物摘要。无法唯一匹配时停止并提示，重试沿用已验证的运行 ID。
   - 用模拟响应验证同分支并发、请求延迟、旧提交、摘要错误和断点续跑。只有与候选清单匹配的构建可用于本地注入。
 
-- [ ] **M12-07 · P0 · 交付负责人 · 逐项确认可分发内容**
+- [x] **M12-07 · P0 · 交付负责人 · 逐项确认可分发内容**
   - `blocked_by` —　`write_scopes` `docs/release/ASSETS.md`、`DISCLAIMER.md`
   - 对照 [原作说明记录](../HANDOFF_M0.md#L56) 与 [仓库声明](../../DISCLAIMER.md)，列出游戏数据、媒体、字体子集、图标和第三方组件的来源、分发依据及随附声明。私有证明只记受控位置。
   - 验收时逐项对照实际包内容。公开分发依据未确认的内容不进入公开交付清单。若 iOS 完整包因此无法交付，暂缓该端发布，禁止改发内部壳包。
