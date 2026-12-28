@@ -265,7 +265,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-27）
+### 11.1 当前状态（2026-12-28）
+
+* **2026-12-28 五端发行准备**　以 `660d7d8` 为审查基线，新增[五端发行准备任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)。M12–M16 覆盖共用改造、五端交付和 SteamOS 专项验收，M17 为独立 OHOS 预研。建议先并行认领 M12-01、M12-03、M12-05、M12-07。任务均待执行，`0.2.0` 为候选版本号。
+  - 主干 CI 第 151 次运行（`52135323653`）已通过，含 Windows、Linux、macOS 与工具审计。此结果取代下方 12 月 27 日的 Linux/macOS CI 待验证结论。审查基线对应的 iOS 独立构建、正式签名 APK 和各平台候选包实机验收仍待完成。
+  - Windows 改变工作目录后找不到包内 Data 已复现。NSIS 卸载可能删除 Save 同级备份为静态检查发现的风险，需隔离复测。现有发布流程仍覆盖三端。未改代码、未发版。
 
 > **现行架构（Wave 1 `b8a6592` 起）**：仓库已统一为 **9-crate 纯 Rust workspace**（`wolf-format` / `wolf-save` / `wolf-vm` / `wolf-render` / `wolf-audio` / `wolf-game` / `wolf-cli` / `wolf-launcher` / `wolf-shell`），原生宿主为桌面端、`android-shell/` 与 `ios-shell/`。**Godot 前端已归档下线**（备份见 `work/backup/godot-legacy-c98fc04/`，490 文件 / 16M）；下文早于 Wave 1 的 `godot/`、`crates/wolf-gdext/`、`ios-unsigned.yml`、`godot-headless` 与 10-crate 描述均为历史记录，不再代表现行代码。
 

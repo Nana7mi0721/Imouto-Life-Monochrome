@@ -2,8 +2,8 @@
 
 本文件是《妹！生活 ～単色～》Rust 重构工程的**唯一全局文档导航中心**。所有文档按功能领域进行模块化收归：
 
-> **状态（2026-12-27）**：工程已切换至 **9-crate 纯 Rust `wolf-shell` 跨平台架构**（Wave 1–3 已落地）；历史 Godot 4.7.2 / `wolf-gdext` 文件已归档至本地备份 `work/backup/godot-legacy-c98fc04/`。
-> 正式已发布版本仍为 **v0.1.4**（`v0.1.5` 预发布线未发版、无 tag/Release）。
+> **状态（2026-12-28）**　主干已切换至 9 个 crate 的纯 Rust `wolf-shell` 架构。历史 Godot 前端与 `wolf-gdext` 已归档至本地 `work/backup/godot-legacy-c98fc04/`。
+> 已发布的 [v0.1.5](../CHANGELOG.md) 是本轮升级测试的起点。五端候选包的准备和验收安排见[发行准备任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)。
 > 需要"现在是什么状态"时，先读 [HANDOFF_M0.md](HANDOFF_M0.md) §11.1，再按下面的索引下钻。
 
 ```mermaid
@@ -106,6 +106,7 @@ graph LR
 纯 Rust `wolf-shell` 三端发包、安装器构建、签名审计与仓库资产清单；历史 Godot 打包文档与脚本（`GODOT_TEMPLATE.md` 等）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
 
 - [release/README.md](release/README.md) — 发布流水线总览
+- [release/MULTIPLATFORM_RELEASE_TASKS.md](release/MULTIPLATFORM_RELEASE_TASKS.md) — M12–M17 五端发行准备、实机验收与 HarmonyOS NEXT 预研
 - [release/PACKAGING.md](release/PACKAGING.md) — **全平台打包指南**（Windows 流式 ZIP/NSIS、Android 纯 release 正式签名 APK、iOS 注入流水线与历史 0.1.0–0.1.5 台账）
 - [release/IOS_PRIVATE_BUILD.md](release/IOS_PRIVATE_BUILD.md) — iOS 未签名 shell IPA：`ios-shell-unsigned.yml`、流式 Data 注入与 Sideloadly 安装
 - [release/PACKAGE_TUI.md](release/PACKAGE_TUI.md) — 三端打包 TUI（`windows` / `android` / `ios` / `ios-inject` / `media-stage` / `cli` 与 `release` 宏）

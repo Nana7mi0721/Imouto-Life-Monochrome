@@ -1,6 +1,6 @@
 # 发布流水线与资产管理（docs/release）
 
-本目录包含纯 Rust `wolf-shell` Windows / Android / iOS 三端自动化打包流程、资源封包规范与仓库资产清理台账。
+本目录包含现行 Windows、Android、iOS 打包流程、资源封包规范、仓库资产台账及五端发行准备任务。
 
 > **历史 Godot 流水线归档**：原 Godot 4.7.2 / `wolf-gdext` 打包文档与脚本（`GODOT_TEMPLATE.md`、`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`ios-unsigned.yml` 等）已从 git 移除并归档至本地备份 `work/backup/godot-legacy-c98fc04/`。
 
@@ -8,6 +8,7 @@
 
 | 文档 | 状态 | 核心内容 |
 |---|---|---|
+| [MULTIPLATFORM_RELEASE_TASKS.md](MULTIPLATFORM_RELEASE_TASKS.md) | **待执行** | M12–M17 任务依赖、各端改动范围、候选包验证与实机证据表 |
 | [PACKAGE_TUI.md](PACKAGE_TUI.md) | **现行 · 入口** | 三端纯 Rust shell 打包控制台（TUI/CLI）：`windows` / `android` / `ios` / `ios-inject` / `cli` 与 `release` 宏 |
 | [PACKAGING.md](PACKAGING.md) | **现行 · 交付** | 全平台打包指南：Windows 流式 ZIP / 可选 NSIS、Android 纯 release 正式签名 APK、iOS Metal 壳与 Data 注入 |
 | [IOS_PRIVATE_BUILD.md](IOS_PRIVATE_BUILD.md) | **现行 · iOS** | iOS 未签名 shell IPA：`ios-shell-unsigned.yml` CI 构建、流式 Data 注入、Sideloadly 重签与 7 天重签边界 |
