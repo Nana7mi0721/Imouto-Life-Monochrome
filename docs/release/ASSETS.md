@@ -1,4 +1,35 @@
-# ASSETS.md — 素材摆放目录（wolf-cli assets）
+# 发行资产清单与素材摆放目录
+
+## M12-07 分发范围
+
+2026-12-28 对照[原作说明记录](../HANDOFF_M0.md#L56)、[仓库声明](../../DISCLAIMER.md)、[发行输入清单](../../tools/package/release-data.manifest)和本机旧包逐项复核。**当前公开交付清单为空**。本表登记来源与缺口。未核实的文件不进入公开包，含这些文件的整包也暂缓。私有授权证明由维护者在受控资料库保管，仓库只登记脱敏索引。本轮没有取得可登记的授权证明。
+
+| 类别 | 来源与核对依据 | 分发依据、随附声明与当前处置 |
+|---|---|---|
+| 数据库、事件、地图、初始系统档 | 本地零售数据与本地化文本，按发行输入清单筛选。初始档取零售副本 | 原作说明禁止二次发布及商业利用。未见另行授权及本地化许可，暂停公开交付。任何玩家进度、配置、导入记录和备份均排除 |
+| 图像、音乐、音效等媒体 | 零售资源经本地工具整理到 `media.pak` | 同上。封包后仍包含原作内容。需按来源逐项留存授权范围、署名与随附声明 |
+| `Lolita.ttf` 子集 | 本机原字体备份与字符集，旧包及当前输入 SHA-256 前缀均为 `0d9ff8880edfae40` | 字体 name 表未列许可。原作者、子集修改与再分发依据待核实，暂不公开 |
+| `◆GenJyuuGothicX-P-Bold.ttf` | 零售数据附带，版本 1.001.20150116，摘要前缀 `7be46e2a309afdcf` | name 表列有 Adobe 版权和 Apache License 2.0。待核对该派生版本来源、完整许可证、修改说明和上游声明，暂不公开 |
+| `07やさしさゴシックボールド.ttf` | 零售数据附带，当前输入清单未选入 | 未核实许可，继续排除 |
+| `NotoSansCJKsc-Bold.otf` | iOS 本地可选输入，版本 2.004，摘要前缀 `b5f0d1a190a7f9b4` | name 表列有 SIL Open Font License 1.1。需核实文件来源并随件提供版权声明与完整许可，暂不公开。系统字体仅在设备上查找 |
+| 桌面、Android 与 iOS 图标 | [桌面图标](../../crates/wolf-shell/assets/icons/)沿用原作图像裁切，见[历史记录](../HANDOFF_PROGRESS.md#L1877)。另核对 [Android 资源](../../android-shell/app/src/main/res/)及 [iOS 图标](../../ios-shell/Assets.xcassets/AppIcon.appiconset/) | 各尺寸及嵌入应用的版本均需确认原图来源、改编和分发范围。未取得可核验声明，暂不公开 |
+| 引擎、宿主与第三方组件 | 工作区代码、[Cargo.lock](../../Cargo.lock)、Android Gradle 依赖、安装器及其插件。参考实现另有[上游许可](../vendor/uberwolf-ref/LICENSE) | 按目标、特性和实际静态链接或随包文件生成依赖清单，核对各版本的版权、许可全文及适用的 NOTICE。参考源码、构建工具和随包组件分别统计。未完成逐包核对前暂不公开 |
+
+### 旧包抽样
+
+以下是本机历史构建，不能替代候选包验收。按包 SHA-256 定位后读取 ZIP 条目及字体元数据。三包均含游戏数据、零售 `System.sav`（`aaf62fc5…`）和相同的 `media.pak`（`829416767c7771fb…`）。均未找到独立的许可证或第三方声明文件。
+
+| 历史文件 | 包 SHA-256 前缀 | 字体 | 文本附件 |
+|---|---|---|---|
+| `ImoutoLife-0.2.0-dev-shell-windows-amd64.zip` | `324a6cd5faa23871` | Lolita、Gen Jyuu | 玩家指南、README |
+| `ImoutoLife-0.1.5-shell-android-arm64.apk` | `d6d5509ca577a009` | Lolita | 暂存清单 |
+| `ImoutoLife-0.1.5-shell-ios-arm64-full.ipa` | `230917bf1f68647d` | Lolita、Gen Jyuu、Noto Sans CJK SC | 未发现独立文本附件 |
+
+完整哈希和条目摘要见本地 `work/out/m12-checks/inventory.json`。复核发现上表的 APK 是开发样本，`aapt2` 读到构建号 106 和调试标志，候选包校验会拒绝该文件。上表的 iOS 样本也与当前输入有差异，包括两份数据库和 Gen Jyuu 字体。
+
+另查旧版交付目录 `work/out/release-upload-v0.1.5/`，记录见本地 `work/out/m12-checks/final/v015-inventory.json`。Windows ZIP（`32c993e29dba3d62`）和 iOS IPA（`e0e3f8d533219de0`）带有相同的初始系统档与媒体包，字体与上表对应平台一致。Android APK（`e03008bf0cda1559`）的版本为 0.1.5、构建号 105，作为升级起点。三个压缩包都未见独立许可证文件。旧 APK 未在 ZIP 层列出独立字体及媒体包，只能确认外层条目。旧 Windows 安装器（`8e7354a9ca10404b`）仅复核了文件摘要。
+
+候选包需重新核对字体筛选规则、应用图标、安装器及依赖声明。macOS、Linux 和 SteamOS 尚无候选包实测结果。iOS 只允许在完整包通过核对并获发布批准后交付，禁止以内部壳包替代。
 
 ## 目的
 
@@ -109,27 +140,19 @@ JSON 结构：
 `ptr_sc/` 是原版（zh-CN 2.03）实机截图。拿到某场景截图后，可用 `--filter` 查该场景用到的
 背景/立绘，再用 `--coords` 核对层槽与坐标，作为渲染是否对齐的客观依据。
 
-## 字体资产与子集（2026-12-20 起）
+## 字体资产与子集
 
 `wolf-cli assets` 导出的是**图像素材目录**；随包分发的**字体**走另一条链路，记录如下，
 避免与 `Game.dat` 的 `font_main`（"Microsoft Yahei UI Bold"）与原版日文字体混淆。
 
 | 字体 | 位置 | 大小 | 说明 |
 |---|---|---:|---|
-| `Lolita.ttf` | 数据根（发行包 `Data/Lolita.ttf`） | 772,332 B | **游戏专用裁剪子集**，随 Windows/Android 发行包分发 |
-| `NotoSansCJKsc-Bold.otf` | iOS 注入包 `Data/` | 17,002,248 B | iOS 侧注入的系统中文字体（见 `docs/release/IOS_PRIVATE_BUILD.md`） |
+| `Lolita.ttf` | 数据根及旧包 `Data/Lolita.ttf` | 778,848 B | 当前子集含 2,277 个字形，最佳 cmap 覆盖 2,272 个码位 |
+| `NotoSansCJKsc-Bold.otf` | iOS 本地注入输入 | 17,002,248 B | 可选中文字体（见 [iOS 构建说明](IOS_PRIVATE_BUILD.md)） |
 
-- **子集口径**：原字体 11,949,844 B / 35,893 glyphs → 子集 **772,332 B / 2,254 glyphs**
+- **早期子集记录**：原字体 11,949,844 B / 35,893 glyphs → 子集 **772,332 B / 2,254 glyphs**
   （2,248 个字符，约 **-93.5%**）。字符集按 `CommonEvent` / `MapData` 文本、`Game.dat`
   字符串、数据库默认值与第一方 GDScript/场景中的非 ASCII 字符扫描生成，保留 ASCII、
   `汉/妹`、`◆★♪`、箭头与中文标点；原字体备份与字符集分别留在
   `work/out/font_subset_backup/Lolita.full.ttf` 与 `work/out/font_subset_backup/charset.txt`。
-- **加载方式**（`godot/scripts/GameView.gd`）：`ANDROID_BUNDLED_FONT_NAME = "Lolita.ttf"`、
-  `ANDROID_BUNDLED_EMBOLDEN = 0.22`；两个字重共用同一个 `FontFile`，粗体是零拷贝的
-  `FontVariation` embolden，`allow_system_fallback = true`。
-- **缺字回退**：子集缺字时按需探测一次系统 CJK 字体
-  （`ensure_android_cjk_fallback_for_text`），把系统字体作为 fallback 挂到两个字重上
-  并清空 `WolfText` 段落缓存；字体缺失或不含 CJK 字形时直接回落系统字体栈。
-- **门禁**：`godot/tests/text_probe.gd -- --mode=check`（由 `tools/smoke-godot.sh` 调用）
-  输出 `bundled Lolita.ttf PASS`；Android 打包的 CJK 校验同样要求该 PASS，
-  未通过即中止发包。
+- **当前实现**见 [Rust 字体加载器](../../crates/wolf-shell/src/font_loader.rs)。候选包按平台分别核对字体文件和哈希，移动端过滤规则见 [android_data.py](../../tools/package/android_data.py) 与 [ios_inject_data.py](../../tools/package/ios_inject_data.py)。

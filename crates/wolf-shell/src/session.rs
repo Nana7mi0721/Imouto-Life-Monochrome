@@ -23,8 +23,7 @@ use crate::android_entry::{
 use crate::audio_bridge::AudioBridge;
 use crate::cli::{self, EntryMode, EyeCarePreset, FpsTier, LaunchOptions, ScalePreset};
 use crate::config::{
-    config_text_has_frontend_key, discover_legacy_godot_config, CliConfigOverrides, FrontendConfig,
-    CONFIG_FILENAME,
+    config_text_has_frontend_key, CliConfigOverrides, FrontendConfig, CONFIG_FILENAME,
 };
 use crate::flight_recorder::CrashFlightRecorder;
 use crate::font_loader;
@@ -38,7 +37,10 @@ use crate::input::{
 };
 use crate::mobile_host::{PickerRequestQueue, SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
-use crate::platform::{CurrentPlatform, PlatformServices};
+use crate::platform::{
+    paths::{PathEnvironment, SaveDirLock},
+    CurrentPlatform, PlatformServices,
+};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{
@@ -179,24 +181,16 @@ pub const fn eye_care_mode_for(preset: EyeCarePreset) -> EyeCareMode {
     }
 }
 
-/// Resolves the unpacked game data root (`--data-root` > `WOLF_DATA_ROOT` > `./Data` > `./work/Data`).
+/// Explicit overrides take precedence over the application bundle and development paths.
 #[must_use]
 pub fn resolve_data_root(opts: &LaunchOptions) -> PathBuf {
-    if let Some(path) = opts.data_root.as_ref() {
-        return path.clone();
-    }
-    if let Some(env_val) = std::env::var_os("WOLF_DATA_ROOT").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_val);
-    }
-    let direct = PathBuf::from("Data");
-    if direct.is_dir() {
-        return direct;
-    }
-    let work = PathBuf::from("work").join("Data");
-    if work.is_dir() {
-        return work;
-    }
-    direct
+    PathEnvironment::current()
+        .map(|env| env.data_root(CurrentPlatform::PATH_LAYOUT, opts))
+        .unwrap_or_else(|_| {
+            opts.data_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("Data"))
+        })
 }
 
 /// Resolves the frontend configuration and flight-recorder directory.
@@ -205,7 +199,7 @@ pub fn resolve_config_dir(opts: &LaunchOptions, save_dir: &Path) -> PathBuf {
     if let Some(path) = opts.config_dir.as_ref() {
         return path.clone();
     }
-    platform_config_dir().unwrap_or_else(|| save_dir.to_path_buf())
+    CurrentPlatform::config_dir().unwrap_or_else(|| save_dir.to_path_buf())
 }
 
 #[cfg(test)]
@@ -213,10 +207,6 @@ fn platform_config_dir_for(is_ios: bool) -> Option<PathBuf> {
     if is_ios {
         return None;
     }
-    CurrentPlatform::config_dir()
-}
-
-fn platform_config_dir() -> Option<PathBuf> {
     CurrentPlatform::config_dir()
 }
 
@@ -316,10 +306,18 @@ impl OverwriteGuard {
 /// event loop to dispatch via Android SAF or iOS `UIDocumentPickerViewController`.
 pub use crate::mobile_host::MobilePickerAction as PendingSafAction;
 
-/// Background ZIP save import worker handle polled from `advance_logic_tick`.
+/// Background save import worker handle polled from `advance_logic_tick`.
 struct PendingSaveImport {
     rx: mpsc::Receiver<Result<save_transfer::TransferReport, String>>,
     handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for PendingSaveImport {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Complete host runtime session shared by windowed and headless drivers.
@@ -385,7 +383,11 @@ pub struct ShellSession {
     safe_area_insets: SafeAreaInsets,
     pending_saf_action: PickerRequestQueue,
     active_saf_import_path: Option<PathBuf>,
+    prepared_import: Option<save_transfer::PreparedImport>,
     pending_save_import: Option<PendingSaveImport>,
+    // Fields drop in declaration order: join the worker before releasing the lease.
+    save_lock: Option<SaveDirLock>,
+    restart_required: bool,
     last_auto_saved_banner: bool,
     shutdown_done: bool,
     save_return_hovered: bool,
@@ -431,20 +433,18 @@ impl ShellSession {
         let open_started = Instant::now();
         let _ = wolf_game::install_local_clock(crate::localclock::now_local);
 
-        let data_root = make_absolute_path(resolve_data_root(opts));
-        if !data_root.is_dir() {
-            return Err(format!(
-                "game data root does not exist or is not a directory: {}",
-                data_root.display()
-            ));
-        }
-
-        let save_dir = make_absolute_path(
-            opts.save_dir
-                .clone()
-                .unwrap_or_else(|| data_root.join("Save")),
-        );
-        let config_dir = make_absolute_path(resolve_config_dir(opts, &save_dir));
+        let mut paths = CurrentPlatform::runtime_paths(opts)?;
+        let save_lock = if headless {
+            if save_transfer::recovery_pending(&paths.save_dir)? {
+                return Err("检测到未完成导入，请先以交互模式启动以恢复存档。".into());
+            }
+            None
+        } else {
+            Some(paths.prepare_for_play()?)
+        };
+        let data_root = paths.data_root;
+        let save_dir = paths.save_dir;
+        let config_dir = paths.config_dir;
         let _ = sweep_saf_staging_files(&config_dir);
 
         let cfg_path = config_dir.join(CONFIG_FILENAME);
@@ -454,10 +454,8 @@ impl ShellSession {
                 .is_some_and(|text| config_text_has_frontend_key(&text, "fps_tier"));
         let persisted_config = if cfg_path.is_file() {
             FrontendConfig::load_or_default(&cfg_path)
-        } else if opts.config_dir.is_none() {
-            match discover_legacy_godot_config()
-                .and_then(|legacy| FrontendConfig::load(&legacy).ok())
-            {
+        } else if let Some(legacy) = paths.legacy_config {
+            match FrontendConfig::load(&legacy).ok() {
                 Some(mut migrated) => {
                     migrated.migrated_from_godot = true;
                     if !headless {
@@ -482,14 +480,14 @@ impl ShellSession {
             opts.touch_mode,
         );
 
-        let mut flight = match CrashFlightRecorder::begin_session(&config_dir) {
+        let mut flight = match CrashFlightRecorder::begin_session(&paths.log_dir) {
             Ok(recorder) => recorder,
             Err(err) => {
                 eprintln!(
                     "[wolf-shell] cannot initialize flight recorder in {}: {err}; continuing in memory-only mode",
-                    config_dir.display()
+                    paths.log_dir.display()
                 );
-                CrashFlightRecorder::new_memory_only(&config_dir)
+                CrashFlightRecorder::new_memory_only(&paths.log_dir)
             }
         };
         if flight.is_persistence_enabled() {
@@ -620,6 +618,9 @@ impl ShellSession {
             data_root,
             save_dir,
             config_dir,
+            save_lock,
+            prepared_import: None,
+            restart_required: false,
             config,
             persisted_config,
             cli_overrides,
@@ -863,7 +864,8 @@ impl ShellSession {
     /// Returns `true` when the title save-grid export/import pills are visible and clickable.
     #[must_use]
     pub fn save_transfer_buttons_visible(&self) -> bool {
-        self.game.on_title_screen()
+        !self.save_io_blocked()
+            && self.game.on_title_screen()
             && self.game.save_grid_open()
             && !self.overlay.clean_view
             && !self.overlay.any_blocking_overlay()
@@ -888,12 +890,18 @@ impl ShellSession {
     /// replacement and a 64 MiB upper bound, returning `(staged_path, file_count)`
     /// for streaming Android SAF export.
     pub fn stage_export_save_zip(&self) -> Result<(PathBuf, usize), String> {
+        if self.save_io_blocked() {
+            return Err("存档不可用，请稍后再试。".into());
+        }
         stage_export_save_zip_in(&self.save_dir, &self.config_dir)
     }
 
     /// Opens the native save-file dialog (or queues an Android SAF export picker request)
     /// to export all transferable saves into a `.zip` archive.
     pub fn trigger_save_export(&mut self, owner_hwnd: Option<isize>) {
+        if self.save_io_blocked() || self.prepared_import.is_some() {
+            return;
+        }
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
@@ -948,6 +956,9 @@ impl ShellSession {
     /// Exports all transferable `.sav` files from `self.save_dir` into `dest` and opens
     /// a completion modal or error toast.
     pub fn export_saves_to_zip_path(&mut self, dest: &Path) {
+        if self.save_io_blocked() || self.prepared_import.is_some() {
+            return;
+        }
         match save_transfer::export_save_zip(&self.save_dir, dest) {
             Ok(report) => {
                 self.overwrite_guard.release_guard = true;
@@ -978,6 +989,9 @@ impl ShellSession {
     /// Opens the native file picker (or queues an Android SAF import picker request)
     /// for importing a `.zip` save archive or single `.sav` file.
     pub fn trigger_save_import(&mut self, owner_hwnd: Option<isize>) {
+        if self.save_io_blocked() || self.prepared_import.is_some() {
+            return;
+        }
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
@@ -1014,6 +1028,9 @@ impl ShellSession {
     /// inspecting the staged file directly on disk (without copying into an intermediate
     /// buffer) and opening the confirmation/target modal identically to desktop imports.
     pub fn handle_saf_import_result(&mut self, result: SafImportResult) {
+        if self.save_io_blocked() || self.prepared_import.is_some() {
+            return;
+        }
         if let Some(prev) = self.active_saf_import_path.take() {
             if result.staged_path.as_ref() != Some(&prev) && prev.is_file() {
                 let _ = fs::remove_file(&prev);
@@ -1056,24 +1073,16 @@ impl ShellSession {
     }
 
     fn begin_save_import_from_path_with_kind(&mut self, path: PathBuf, is_zip: bool) {
+        if self.save_io_blocked() || self.prepared_import.is_some() {
+            return;
+        }
         self.save_export_hovered = false;
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
 
         if is_zip {
-            match inspect_zip_for_import(&path) {
-                Ok(file_count) => {
-                    self.overwrite_guard.release_guard = true;
-                    self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmSaveImport {
-                        source_path: path,
-                        file_count,
-                    }));
-                }
-                Err(err) => {
-                    self.overwrite_guard.release_guard = false;
-                    self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
-                }
-            }
+            let prepared = save_transfer::PreparedImport::zip(&self.save_dir, &path);
+            self.show_import_preview(path, prepared);
         } else {
             match inspect_single_sav_for_import(&path) {
                 Ok(()) => {
@@ -1087,6 +1096,51 @@ impl ShellSession {
                     self.overwrite_guard.release_guard = false;
                     self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
                 }
+            }
+        }
+    }
+
+    fn save_io_blocked(&self) -> bool {
+        self.shutdown_done || self.restart_required || self.pending_save_import.is_some()
+    }
+
+    fn show_import_preview(
+        &mut self,
+        path: PathBuf,
+        prepared: Result<save_transfer::PreparedImport, String>,
+    ) {
+        match prepared {
+            Ok(plan) => {
+                let preview = plan.preview();
+                self.overwrite_guard.release_guard = true;
+                self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmSaveImport {
+                    source_path: path,
+                    file_count: preview.file_count,
+                    checksum_warning: !preview.checksum_warning_files.is_empty(),
+                    summary: format!(
+                        "{}\n{}",
+                        preview.summary(),
+                        if preview.overwritten_files.is_empty()
+                            && preview.retained_files.is_empty()
+                            && preview.removed_files.is_empty()
+                        {
+                            "当前没有存档，无需备份。".to_owned()
+                        } else {
+                            format!(
+                                "备份：{}",
+                                crate::platform::paths::backup_parent(&self.save_dir)
+                                    .join("Save-backup-*")
+                                    .display()
+                            )
+                        }
+                    ),
+                }));
+                self.prepared_import = Some(plan);
+            }
+            Err(err) => {
+                self.cleanup_active_saf_import_file();
+                self.overwrite_guard.release_guard = false;
+                self.overlay.show_toast(format!("导入失败：{err}"), 4.5);
             }
         }
     }
@@ -1156,6 +1210,7 @@ impl ShellSession {
                 // queued sound commands on the old Game instance.
                 self.audio_bridge.stop_all();
 
+                self.restart_required = false;
                 self.game = fresh_game;
                 self.render_bridge = RenderBridge::new();
                 self.render_bridge.on_renderer_rebuilt();
@@ -1169,6 +1224,13 @@ impl ShellSession {
                 self.overlay.show_toast("已重新加载存档", 2.2);
                 return;
             }
+        }
+
+        if self.restart_required {
+            self.overlay.modal = Some(ModalState::new(ModalKind::RestartRequired {
+                detail: "存档已写入，请退出后重新启动，以加载新设置。".into(),
+            }));
+            return;
         }
 
         // Fallback when reconstructing Game fails: stop prior audio, refresh summaries,
@@ -1561,7 +1623,7 @@ impl ShellSession {
             self.auto_new_game_done = true;
         }
 
-        let blocking_overlay = self.overlay.any_blocking_overlay();
+        let blocking_overlay = self.save_io_blocked() || self.overlay.any_blocking_overlay();
         let mut replayed_overwrite = false;
         let mut ff_any_source_active = false;
         let frame_us = if blocking_overlay {
@@ -1688,7 +1750,8 @@ impl ShellSession {
         }
 
         // Deferred one-time `_bg_resume.sav` check for `EntryMode::Boot` once splashes finish.
-        if !self.headless
+        if !self.save_io_blocked()
+            && !self.headless
             && self.opts.frames.is_none()
             && self.opts.capture.is_none()
             && !self.opts.auto_new_game
@@ -1870,9 +1933,42 @@ impl ShellSession {
 
     /// Resolves the active modal dialog. Returns `true` when the shell should exit cleanly.
     pub fn handle_modal_decision(&mut self, decision: ModalDecision) -> bool {
+        if self.restart_required {
+            return decision == ModalDecision::Confirm;
+        }
+        if self.save_io_blocked() {
+            return false;
+        }
         let Some(modal) = self.overlay.modal.take() else {
             return false;
         };
+        // A headless session can still be driven through the modal API by a host.
+        if self.save_lock.is_none()
+            && decision == ModalDecision::Confirm
+            && matches!(
+                modal.kind,
+                ModalKind::OverwriteSave { .. }
+                    | ModalKind::ConfirmDeleteSave { .. }
+                    | ModalKind::ConfirmSaveImport { .. }
+            )
+        {
+            let lease = SaveDirLock::acquire(&self.save_dir).and_then(|lease| {
+                if save_transfer::recovery_pending(&self.save_dir)? {
+                    return Err("有未完成的导入，请先重新启动恢复存档。".into());
+                }
+                Ok(lease)
+            });
+            match lease {
+                Ok(lease) => self.save_lock = Some(lease),
+                Err(err) => {
+                    self.prepared_import = None;
+                    self.cleanup_active_saf_import_file();
+                    self.overwrite_guard.cancel();
+                    self.overlay.show_toast(err, 4.0);
+                    return false;
+                }
+            }
+        }
         match (modal.kind, decision) {
             (ModalKind::RecoverBgResume { path }, ModalDecision::Confirm) => {
                 if let Err(err) = validate_bg_resume_file(&path) {
@@ -2003,11 +2099,10 @@ impl ShellSession {
                 self.input.clear_on_focus_loss();
                 false
             }
-            (ModalKind::ConfirmSaveImport { source_path, .. }, ModalDecision::Confirm) => {
-                if self.pending_save_import.is_some() {
-                    self.overlay.show_toast("存档导入正在进行中，请稍候", 2.0);
+            (ModalKind::ConfirmSaveImport { .. }, ModalDecision::Confirm) => {
+                let Some(plan) = self.prepared_import.take() else {
                     return false;
-                }
+                };
                 self.overwrite_guard.release_guard = true;
                 self.input.clear_on_focus_loss();
                 let save_dir = self.save_dir.clone();
@@ -2017,7 +2112,7 @@ impl ShellSession {
                 match thread::Builder::new()
                     .name("wolf-save-import".to_owned())
                     .spawn(move || {
-                        let res = save_transfer::import_save_zip(&save_dir, &source_path);
+                        let res = plan.apply_confirmed(&save_dir);
                         if let Some(saf_path) = active_saf_path {
                             if saf_path.is_file() {
                                 let _ = fs::remove_file(&saf_path);
@@ -2057,45 +2152,16 @@ impl ShellSession {
                     1..=4 => SaveTarget::Slot(target_index as u32),
                     _ => SaveTarget::Slot(1),
                 };
-                let res = save_transfer::import_single_sav(&self.save_dir, target, &source_path);
-                self.cleanup_active_saf_import_file();
-                cleanup_saf_import_staged_files_in(&self.config_dir);
-                match res {
-                    Ok(report) => {
-                        self.game.invalidate_save_summaries();
-                        self.flight
-                            .record(&format!("save import_single target={target_index}"));
-                        let written = report
-                            .written_files
-                            .first()
-                            .map_or("目标存档", String::as_str);
-                        let mut detail = format!("已导入存档至 {written}。");
-                        if let Some(name) = report
-                            .backup_dir
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                        {
-                            detail.push_str(&format!("\n原存档已备份至 {name}。"));
-                        }
-                        detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
-                        self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
-                            title: "导入完成".to_owned(),
-                            detail,
-                            can_restart: true,
-                        }));
-                    }
-                    Err(err) => {
-                        self.overwrite_guard.release_guard = false;
-                        self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
-                    }
-                }
+                let plan =
+                    save_transfer::PreparedImport::single(&self.save_dir, target, &source_path);
+                self.show_import_preview(source_path, plan);
                 false
             }
             (
                 ModalKind::ConfirmSaveImport { .. } | ModalKind::SelectSavImportTarget { .. },
                 ModalDecision::Cancel,
             ) => {
+                self.prepared_import = None;
                 self.cleanup_active_saf_import_file();
                 cleanup_saf_import_staged_files_in(&self.config_dir);
                 self.overwrite_guard.cancel();
@@ -2119,6 +2185,7 @@ impl ShellSession {
                 self.overwrite_guard.release_guard = true;
                 false
             }
+            (ModalKind::RestartRequired { .. }, ModalDecision::Confirm) => true,
             (_, ModalDecision::Cancel | ModalDecision::Secondary) => {
                 self.overwrite_guard.cancel();
                 false
@@ -2314,19 +2381,25 @@ impl ShellSession {
     /// Persists dirty `System.sav` settings (volume and key bindings) and `frontend.cfg`
     /// without marking clean exit (called during OS suspension as well as shutdown).
     pub fn persist_dirty_settings(&mut self) {
-        if !self.headless && self.opts.capture.is_none() && self.game.settings_dirty() {
+        if self.save_lock.is_some()
+            && !self.restart_required
+            && self.pending_save_import.is_none()
+            && !self.headless
+            && self.opts.capture.is_none()
+            && self.game.settings_dirty()
+        {
             let _ = self.game.save_system_settings();
         }
         self.save_config_best_effort();
     }
 
-    /// Returns `true` while a background ZIP save import worker is running.
+    /// Returns `true` while a background save import worker is running.
     #[must_use]
     pub const fn has_pending_save_import(&self) -> bool {
         self.pending_save_import.is_some()
     }
 
-    /// Polls the background ZIP save import worker, updating modal/toast state when done.
+    /// Polls the background save import worker, updating modal/toast state when done.
     ///
     /// Returns `true` when an in-flight import completed on this poll.
     pub fn poll_pending_save_import(&mut self) -> bool {
@@ -2338,7 +2411,7 @@ impl ShellSession {
                 if let Some(handle) = pending.handle.take() {
                     let _ = handle.join();
                 }
-                self.apply_zip_import_result(res);
+                self.apply_import_result(res);
                 true
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -2349,21 +2422,27 @@ impl ShellSession {
                 if let Some(handle) = pending.handle.take() {
                     let _ = handle.join();
                 }
-                self.overwrite_guard.release_guard = false;
-                self.overlay
-                    .show_toast("导入失败：后台导入线程意外终止", 3.5);
+                self.restart_required = true;
+                self.overlay.modal = Some(ModalState::new(ModalKind::RestartRequired {
+                    detail: "导入中断，请保留备份并重启。".into(),
+                }));
                 true
             }
         }
     }
 
-    fn apply_zip_import_result(&mut self, res: Result<save_transfer::TransferReport, String>) {
+    fn apply_import_result(&mut self, res: Result<save_transfer::TransferReport, String>) {
         self.overlay.toast = None;
         match res {
             Ok(report) => {
-                self.game.invalidate_save_summaries();
+                self.restart_required = true;
+                self.reload_after_save_transfer();
+                if self.restart_required {
+                    return;
+                }
+                self.overlay.toast = None;
                 self.flight.record(&format!(
-                    "save import_zip written={} removed={}",
+                    "save import written={} removed={}",
                     report.written_files.len(),
                     report.removed_files.len()
                 ));
@@ -2382,16 +2461,22 @@ impl ShellSession {
                 {
                     detail.push_str(&format!("\n原存档已备份至 {name}。"));
                 }
-                detail.push_str("\n点击「重启游戏」立即刷新存档列表。");
                 self.overlay.modal = Some(ModalState::new(ModalKind::SaveTransferDone {
                     title: "导入完成".to_owned(),
                     detail,
-                    can_restart: true,
+                    can_restart: false,
                 }));
             }
             Err(err) => {
                 self.overwrite_guard.release_guard = false;
-                self.overlay.show_toast(format!("导入失败：{err}"), 3.5);
+                if save_transfer::recovery_pending(&self.save_dir).unwrap_or(true) {
+                    self.restart_required = true;
+                    self.overlay.modal = Some(ModalState::new(ModalKind::RestartRequired {
+                        detail: format!("请保留存档同级的 Save-backup-* 并退出重启。\n{err}"),
+                    }));
+                } else {
+                    self.overlay.show_toast(format!("导入失败：{err}"), 4.5);
+                }
             }
         }
     }
@@ -2404,12 +2489,14 @@ impl ShellSession {
         }
         self.shutdown_done = true;
 
-        if let Some(mut pending) = self.pending_save_import.take() {
-            if let Some(handle) = pending.handle.take() {
-                let _ = handle.join();
-            }
+        if let Some(pending) = self.pending_save_import.take() {
+            drop(pending);
+            // The old Game has never seen the worker's final System.sav.
+            self.restart_required = true;
         }
-        self.delete_bg_resume_snapshot();
+        if !self.restart_required && !self.headless {
+            delete_bg_resume_files_in(&self.save_dir);
+        }
         self.cleanup_active_saf_import_file();
         if let Some(PendingSafAction::Export { staged_path, .. }) = self.pending_saf_action.pop() {
             if staged_path.is_file() {
@@ -2420,6 +2507,7 @@ impl ShellSession {
         self.persist_dirty_settings();
         self.flight.record(&format!("shutdown reason={reason}"));
         self.flight.mark_clean_exit();
+        self.save_lock = None;
     }
 
     /// Persists settings, cleans temporary/background-resume files, and records a clean
@@ -2440,7 +2528,7 @@ impl ShellSession {
     }
 
     fn save_bg_resume_snapshot(&mut self) {
-        if self.shutdown_done
+        if self.save_io_blocked()
             || self.headless
             || self.overlay.modal.is_some()
             || self.game.on_title_screen()
@@ -2458,7 +2546,9 @@ impl ShellSession {
     }
 
     fn delete_bg_resume_snapshot(&self) {
-        delete_bg_resume_files_in(&self.save_dir);
+        if !self.save_io_blocked() && self.save_lock.is_some() {
+            delete_bg_resume_files_in(&self.save_dir);
+        }
     }
 
     /// Builds a finalized [`BenchReport`] from the session's accumulated timing,
@@ -2768,17 +2858,6 @@ fn apply_saf_export_result(overlay: &mut OverlayState, result: SafExportResult) 
     }
 }
 
-/// Converts a relative path to an absolute path anchored to the current working directory.
-fn make_absolute_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.join(path),
-        Err(_) => path,
-    }
-}
-
 /// Removes `_bg_resume.sav`, `_bg_resume.sav.tmp`, and `_bg_resume.sav.prev` if present.
 fn delete_bg_resume_files_in(save_dir: &Path) {
     for name in [
@@ -2979,6 +3058,7 @@ fn install_fallback_font_path_into(
 
 /// Validates a `.zip` archive in memory and counts its valid transferable `.sav` files
 /// prior to opening [`ModalKind::ConfirmSaveImport`].
+#[cfg(test)]
 fn inspect_zip_for_import(path: &Path) -> Result<usize, String> {
     save_transfer::inspect_save_zip(path)
 }
@@ -3129,52 +3209,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Builds a minimal offline structurally valid encrypted WOLF `.sav` fixture.
-    fn synthetic_valid_save(label: &str) -> Vec<u8> {
-        let mut name_raw = label.as_bytes().to_vec();
-        name_raw.push(0);
-
-        let mut plain = vec![0u8; wolf_save::HEADER_LEN];
-        plain[0] = 0x11;
-        plain[3] = 0x22;
-        plain[6] = 0x55;
-        plain[9] = 0x33;
-        plain.push(wolf_save::START_BYTE);
-        plain.extend_from_slice(
-            &u16::try_from(name_raw.len())
-                .expect("label fits u16")
-                .to_le_bytes(),
-        );
-        plain.extend_from_slice(&name_raw);
-        plain.extend_from_slice(&0u16.to_le_bytes());
-        plain.extend_from_slice(&[0u8; 56]);
-        plain.extend_from_slice(&[0u8; 170]);
-        plain.extend_from_slice(&1u32.to_le_bytes());
-        plain.extend_from_slice(&0u32.to_le_bytes());
-        plain.extend_from_slice(&1u32.to_le_bytes());
-        plain.extend_from_slice(&2u32.to_le_bytes());
-        plain.extend_from_slice(&10u32.to_le_bytes());
-        plain.extend_from_slice(&20u32.to_le_bytes());
-        plain.extend_from_slice(&0u32.to_le_bytes());
-        plain.extend_from_slice(&1u32.to_le_bytes());
-        plain.push(1);
-        plain.extend_from_slice(&5u32.to_le_bytes());
-        plain.extend_from_slice(&1u32.to_le_bytes());
-        plain.push(1);
-        plain.extend_from_slice(&3u16.to_le_bytes());
-        plain.extend_from_slice(&[b'o', b'k', 0]);
-        plain.extend_from_slice(&[0u8; 82]);
-        plain.extend_from_slice(&[0u8; 2]);
-        plain.extend_from_slice(&[0x6F, 0, 0, 0, 0]);
-        plain.push(0);
-        plain.push(wolf_save::END_BYTE);
-
-        plain[2] = plain[wolf_save::CRYPT_START..]
-            .iter()
-            .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
-
-        wolf_save::encrypt(&plain).expect("encrypt synthetic save")
-    }
+    use crate::save_transfer::save_fixture::synthetic_valid_save;
 
     #[test]
     fn saf_import_result_handles_valid_zip_valid_sav_cancelled_oversized_missing_and_corrupt() {

@@ -30,6 +30,7 @@ pub struct WindowsPlatform;
 
 impl PlatformServices for WindowsPlatform {
     const NAME: &'static str = "windows";
+    const PATH_LAYOUT: super::paths::PathLayout = super::paths::PathLayout::Windows;
     const IS_MOBILE: bool = desktop::IS_MOBILE;
     const REFRESH_PLATFORM: RefreshPlatform = desktop::REFRESH_PLATFORM;
 

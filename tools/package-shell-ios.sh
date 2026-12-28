@@ -189,6 +189,9 @@ validate_version "$VERSION"
 PYTHON_BIN="$(find_python)" || die "Python 3.9+ was not found; set PYTHON_BIN"
 
 MARKETING_VERSION="$(printf '%s' "$VERSION" | sed -n 's/^\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\).*/\1/p')"
+if [[ -z "$MARKETING_VERSION" && "$VERSION" =~ ^([0-9]+\.[0-9]+)(-|$) ]]; then
+    MARKETING_VERSION="${BASH_REMATCH[1]}.0"
+fi
 if [ -z "$MARKETING_VERSION" ]; then
     MARKETING_VERSION="0.1.5"
 fi
@@ -206,6 +209,11 @@ else:
     print(max(1, major * 10000 + minor * 100 + patch))
 PY
 )"
+if [ -n "${IMOUTO_IOS_BUILD_NUMBER:-}" ]; then
+    [[ "$IMOUTO_IOS_BUILD_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$IMOUTO_IOS_BUILD_NUMBER" -le 2100000000 ] ||
+        die "invalid IMOUTO_IOS_BUILD_NUMBER"
+    BUILD_NUMBER="$IMOUTO_IOS_BUILD_NUMBER"
+fi
 
 if [ -z "$OUT_DIR" ]; then
     OUT_DIR="$REPO/work/out/dist/shell-ios/$VERSION"

@@ -161,6 +161,8 @@ work/out/playable/Imouto Life\
 
 ## 8. 纯 Rust `wolf-shell` 三端正式发布包
 
+候选包由[统一入口](PACKAGE_TUI.md#候选包清单)规划并登记构建身份。下文底层命令用于单项调试。Windows ZIP 使用程序旁的 `Data/Save/`，NSIS 通过安装目录里的 `.imouto-installed` 标记改用 `%LOCALAPPDATA%\ImoutoLifeMonochrome\Save\`。旧目录的首次迁移与同级备份位置见[玩家指南](../../PLAYER_GUIDE.md#51-各平台存档位置与升级卸载影响)。
+
 自纯 Rust 9-crate 架构（`wolf-shell`）落地后，三端正式打包入口统一如下（`tools/package_tui.py --profile release` 串联三端并复用本地无损 `media.pak` 缓存）：
 
 1. **Windows**（`tools/package-shell.sh`）：

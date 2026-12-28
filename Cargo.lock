@@ -3329,6 +3329,7 @@ dependencies = [
  "memmap2",
  "ndk",
  "rfd",
+ "rustix 1.1.6",
  "winit",
  "wolf-audio",
  "wolf-format",

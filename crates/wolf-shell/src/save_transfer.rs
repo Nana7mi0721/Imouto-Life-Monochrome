@@ -19,6 +19,7 @@ use flate2::Compression;
 use wolf_save::SaveFile;
 
 use crate::config::sync_parent_dir_best_effort;
+use crate::platform::paths::backup_parent;
 use crate::ui_state::BG_RESUME_FILENAME;
 
 /// Process-local monotonic counter for collision-free atomic temp files.
@@ -124,6 +125,71 @@ pub struct TransferReport {
     pub removed_files: Vec<String>,
     /// Sibling `Save-backup-*` directory created before mutating `save_dir`, if any.
     pub backup_dir: Option<PathBuf>,
+}
+
+/// Read-only impact report shown before an archive is imported.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveImportPreview {
+    pub file_count: usize,
+    pub added_files: Vec<String>,
+    pub overwritten_files: Vec<String>,
+    pub retained_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub checksum_warning_files: Vec<String>,
+    pub compatibility_warning: bool,
+}
+
+impl SaveImportPreview {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                return "无".to_owned();
+            }
+            let mut labels = Vec::new();
+            let mut slots = items
+                .iter()
+                .filter_map(|name| {
+                    name.strip_prefix("SaveData")?
+                        .strip_suffix(".sav")?
+                        .parse::<u8>()
+                        .ok()
+                })
+                .peekable();
+            if items.iter().any(|n| n == SYSTEM_SAVE_FILENAME) {
+                labels.push("系统".to_owned());
+            }
+            while let Some(first) = slots.next() {
+                let mut last = first;
+                while slots.next_if_eq(&(last + 1)).is_some() {
+                    last += 1;
+                }
+                labels.push(if last == first {
+                    format!("{first:02}")
+                } else {
+                    format!("{first:02}–{last:02}")
+                });
+            }
+            labels.join("、")
+        };
+        let mut text = format!(
+            "新增：{}\n覆盖：{}\n保留：{}\n将删除：{}",
+            list(&self.added_files),
+            list(&self.overwritten_files),
+            list(&self.retained_files),
+            list(&self.removed_files)
+        );
+        if !self.checksum_warning_files.is_empty() {
+            text.push_str(&format!(
+                "\n校验和异常，可能损坏：{}",
+                list(&self.checksum_warning_files)
+            ));
+        }
+        if self.compatibility_warning {
+            text.push_str("\n来源或版本未确认，请核实存档来自本作。");
+        }
+        text
+    }
 }
 
 /// Returns `true` when `name` is a flat, transferable WOLF save filename.
@@ -580,9 +646,6 @@ fn read_zip_entries_from_reader<R: Read + Seek>(
     let mut total_uncompressed: usize = 0;
 
     for meta in parsed_entries {
-        if validate_save_names && meta.canonical_name.is_none() {
-            continue;
-        }
         if (meta.comp_size as usize) > MAX_ARCHIVE_BYTES {
             return Err(format!(
                 "compressed payload exceeds maximum archive size for {:?}",
@@ -619,6 +682,23 @@ fn read_zip_entries_from_reader<R: Read + Seek>(
                 format!("zip archive uncompressed total exceeds {MAX_ARCHIVE_BYTES} bytes")
             })?;
 
+        if validate_save_names && meta.canonical_name.is_none() {
+            if !payload.is_empty() {
+                let manifest = std::str::from_utf8(&payload).map_err(|_| "存档说明文件编码无效")?;
+                for app in manifest
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("app="))
+                {
+                    if !matches!(
+                        app.trim(),
+                        crate::platform::LEGACY_GODOT_APP_NAME | "Imouto Life" | GAME_TITLE | ""
+                    ) {
+                        return Err("压缩包的游戏标识与本作不匹配。".into());
+                    }
+                }
+            }
+            continue;
+        }
         let out_name = meta.canonical_name.unwrap_or(meta.name);
         entries.push((out_name, payload));
     }
@@ -752,55 +832,158 @@ pub fn validate_save_bytes(bytes: &[u8], label: &str) -> Result<(), String> {
             bytes.len()
         ));
     }
-    SaveFile::parse(bytes)
-        .map(|_| ())
-        .map_err(|err| format!("{label}: invalid WOLF .sav file ({err})"))
+    check_import(
+        bytes,
+        label,
+        canonical_transferable_save_name(label).as_deref(),
+    )
+    .map(|_| ())
 }
 
-/// Creates a unique sibling `Save-backup-YYYYMMDD-HHMMSS` directory containing copies
-/// of all transferable `.sav` files currently in `save_dir`.
-///
-/// Appends `-1`, `-2`, ... if the timestamped directory already exists. Returns
-/// `Ok(None)` without creating any directory when `save_dir` does not exist or holds
-/// no transferable `.sav` files.
-pub fn create_save_backup(save_dir: &Path) -> Result<Option<PathBuf>, String> {
-    if !save_dir.is_dir() {
-        return Ok(None);
+const GAME_TITLE: &str = "Imouto! Life ~Monochrome~ zh-CN Ver.";
+const SAVE_VERSION: u16 = 0x80;
+const SLOT_SCHEMA: [u32; 30] = [
+    60, 100, 48, 100, 100, 100, 7, 1, 1, 1, 78, 100, 100, 100, 4, 60, 14, 21, 2, 11, 6, 0, 1, 1, 1,
+    9, 18, 6, 1, 1,
+];
+
+pub(crate) struct Compatibility {
+    pub checksum_warning: bool,
+    pub uncertain: bool,
+}
+
+pub(crate) fn check_import(
+    bytes: &[u8],
+    label: &str,
+    target: Option<&str>,
+) -> Result<Compatibility, String> {
+    let save =
+        SaveFile::parse(bytes).map_err(|e| format!("{label}: invalid WOLF .sav file ({e})"))?;
+    let title = save.name.trim();
+    if !title.is_empty() && title != GAME_TITLE {
+        return Err(format!("{label} 不是本作存档，游戏标识不匹配。"));
     }
-
-    let saves = collect_transferable_saves(save_dir)?;
-    if saves.is_empty() {
-        return Ok(None);
+    let mut uncertain = title.is_empty() || save.file_version != SAVE_VERSION;
+    let schema = &save.vardb.types;
+    let snapshot = &save.part1;
+    let system = snapshot.objects.is_empty() && schema.is_empty();
+    let slot = !snapshot.objects.is_empty() && !schema.is_empty();
+    if save.file_version == SAVE_VERSION {
+        if !save.part3.row_counts.starts_with(&[302, 4, 7])
+            || !(system || slot)
+            || (slot && schema.iter().map(|t| t.field_count).ne(SLOT_SCHEMA))
+        {
+            return Err(format!("{label} 的变量表或地图结构与本作不兼容。"));
+        }
+        if slot
+            && !matches!(
+                (snapshot.map_width, snapshot.map_height),
+                (64, 36) | (53, 30) | (70, 170)
+            )
+        {
+            return Err(format!("{label} 的地图尺寸与本作不匹配。"));
+        }
     }
+    if let Some(name) = target {
+        let target_system = name.eq_ignore_ascii_case(SYSTEM_SAVE_FILENAME);
+        if (target_system && slot)
+            || (!target_system && system && save.file_version == SAVE_VERSION)
+        {
+            return Err(format!("{label} 的系统档或进度档类型与 {name} 不匹配。"));
+        }
+        uncertain |= !(system || slot);
+    }
+    Ok(Compatibility {
+        checksum_warning: !save.checksum_ok(),
+        uncertain,
+    })
+}
 
-    let parent = match save_dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        Some(_) => Path::new("."),
-        None => save_dir,
-    };
-    fs::create_dir_all(parent).map_err(|err| {
-        format!(
-            "failed to prepare backup parent directory {}: {err}",
-            parent.display()
-        )
-    })?;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SaveEntry {
+    pub name: String,
+    pub(crate) disk_name: String,
+    crc: u32,
+    len: usize,
+}
 
-    let stamp = format_utc_timestamp(current_unix_secs());
-    let backup_dir = create_unique_backup_dir(parent, &stamp)?;
-
-    for (canonical_name, src_path) in &saves {
-        let dst_path = backup_dir.join(canonical_name);
-        if let Err(err) = fs::copy(src_path, &dst_path) {
-            let _ = fs::remove_dir_all(&backup_dir);
-            return Err(format!(
-                "failed to back up {} into {}: {err}",
-                src_path.display(),
-                backup_dir.display()
-            ));
+impl SaveEntry {
+    fn from_bytes(name: String, disk_name: String, bytes: &[u8]) -> Self {
+        Self {
+            name,
+            disk_name,
+            crc: crc32fast::hash(bytes),
+            len: bytes.len(),
         }
     }
 
-    Ok(Some(backup_dir))
+    pub fn read_verified(&self, dir: &Path) -> Result<Vec<u8>, String> {
+        let path = dir.join(&self.disk_name);
+        if path.is_symlink() || !path.is_file() {
+            return Err(format!("缺失存档或存档不是普通文件：{}", path.display()));
+        }
+        let bytes = read_file_bounded(&path, MAX_SAV_BYTES, &self.name)?;
+        if bytes.len() != self.len || crc32fast::hash(&bytes) != self.crc {
+            return Err(format!("存档校验失败：{}", path.display()));
+        }
+        Ok(bytes)
+    }
+
+    pub fn canonical(&self) -> Self {
+        Self {
+            disk_name: self.name.clone(),
+            ..self.clone()
+        }
+    }
+
+    pub fn record(&self) -> String {
+        format!("{} {} {:08x}\n", self.disk_name, self.len, self.crc)
+    }
+
+    pub fn is_retail_system(&self) -> bool {
+        self.name == SYSTEM_SAVE_FILENAME && self.len == 155615 && self.crc == 0x0c5a_c986
+    }
+}
+
+pub(crate) fn save_inventory(dir: &Path) -> Result<Vec<SaveEntry>, String> {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, path) in collect_all_transferable_entries(dir)? {
+        if !seen.insert(name.clone()) {
+            return Err(format!("存档有同名文件，请先核对 {name}。"));
+        }
+        let bytes = read_file_bounded(&path, MAX_SAV_BYTES, &name)?;
+        entries.push(SaveEntry::from_bytes(
+            name,
+            path.file_name().unwrap().to_string_lossy().into_owned(),
+            &bytes,
+        ));
+    }
+    Ok(entries)
+}
+
+pub fn create_save_backup(save_dir: &Path) -> Result<Option<PathBuf>, String> {
+    backup_inventory(save_dir, &save_inventory(save_dir)?)
+}
+
+fn backup_inventory(save_dir: &Path, saves: &[SaveEntry]) -> Result<Option<PathBuf>, String> {
+    if saves.is_empty() {
+        return Ok(None);
+    }
+    let stamp = format_utc_timestamp(current_unix_secs());
+    let backup = create_unique_backup_dir(backup_parent(save_dir), &stamp)?;
+    sync_parent_dir_best_effort(&backup);
+    for entry in saves {
+        let bytes = entry.read_verified(save_dir)?;
+        write_bytes_atomic(&backup.join(&entry.disk_name), &bytes)?;
+        if entry.read_verified(&backup)? != bytes {
+            return Err(format!("备份校验失败：{}", backup.display()));
+        }
+    }
+    Ok(Some(backup))
 }
 
 /// Exports all transferable `.sav` files (`System.sav` and `SaveDataNN.sav`) from
@@ -860,21 +1043,111 @@ pub fn export_save_zip_bounded(
     })
 }
 
-/// Inspects a save ZIP archive in memory without modifying disk, returning the count
-/// of validated transferable `.sav` files inside.
 pub fn inspect_save_zip(src_zip: &Path) -> Result<usize, String> {
-    let entries = load_and_validate_zip_entries(src_zip)?;
+    let entries = load_zip_entries(src_zip)?;
+    for (name, bytes) in &entries {
+        check_import(bytes, name, Some(name))?;
+    }
     Ok(entries.len())
 }
 
-/// Inspects a single `.sav` file in memory without modifying disk.
 pub fn inspect_single_sav(src_path: &Path) -> Result<(), String> {
-    let src_label = src_path.display().to_string();
-    let bytes = read_file_bounded(src_path, MAX_SAV_BYTES, &src_label)?;
-    validate_save_bytes(&bytes, &src_label)
+    let label = src_path.display().to_string();
+    let bytes = read_file_bounded(src_path, MAX_SAV_BYTES, &label)?;
+    check_import(&bytes, &label, None).map(|_| ())
 }
 
-fn load_and_validate_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// Only these validated bytes can be committed after the player confirms the preview.
+pub struct PreparedImport {
+    entries: Vec<(String, Vec<u8>)>,
+    previous: Vec<SaveEntry>,
+    preview: SaveImportPreview,
+}
+
+impl PreparedImport {
+    pub fn zip(save_dir: &Path, src_zip: &Path) -> Result<Self, String> {
+        Self::prepare(save_dir, load_zip_entries(src_zip)?, true)
+    }
+
+    pub fn single(save_dir: &Path, target: SaveTarget, src: &Path) -> Result<Self, String> {
+        let name = target.filename()?;
+        let bytes = read_file_bounded(src, MAX_SAV_BYTES, &src.display().to_string())?;
+        Self::prepare(save_dir, vec![(name, bytes)], false)
+    }
+
+    fn prepare(
+        save_dir: &Path,
+        entries: Vec<(String, Vec<u8>)>,
+        replace_slots: bool,
+    ) -> Result<Self, String> {
+        if recovery_pending(save_dir)? {
+            return Err("上次导入尚未恢复，请先重新启动。".into());
+        }
+        let previous = save_inventory(save_dir)?;
+        let mut preview = SaveImportPreview {
+            file_count: entries.len(),
+            ..Default::default()
+        };
+        for (name, bytes) in &entries {
+            let compatibility = check_import(bytes, name, Some(name))?;
+            preview.compatibility_warning |= compatibility.uncertain;
+            if compatibility.checksum_warning {
+                preview.checksum_warning_files.push(name.clone());
+            }
+            if previous.iter().any(|old| old.name == *name) {
+                preview.overwritten_files.push(name.clone());
+            } else {
+                preview.added_files.push(name.clone());
+            }
+        }
+        for old in &previous {
+            if entries.iter().any(|(name, _)| *name == old.name) {
+                continue;
+            }
+            if !replace_slots || old.name == SYSTEM_SAVE_FILENAME {
+                preview.retained_files.push(old.name.clone());
+            } else {
+                preview.removed_files.push(old.name.clone());
+            }
+        }
+        Ok(Self {
+            entries,
+            previous,
+            preview,
+        })
+    }
+
+    #[must_use]
+    pub fn preview(&self) -> &SaveImportPreview {
+        &self.preview
+    }
+
+    fn apply_without_warning(&self, save_dir: &Path) -> Result<TransferReport, String> {
+        if !self.preview.checksum_warning_files.is_empty() {
+            return Err("校验和异常，需要在导入预览中明确确认。".into());
+        }
+        let _lock = crate::platform::paths::SaveDirLock::acquire(save_dir)?;
+        self.apply_confirmed(save_dir)
+    }
+
+    pub(crate) fn apply_confirmed(&self, save_dir: &Path) -> Result<TransferReport, String> {
+        self.apply_with_ops(save_dir, write_bytes_atomic, remove_file_io)
+    }
+}
+
+pub fn preview_save_zip(save_dir: &Path, src_zip: &Path) -> Result<SaveImportPreview, String> {
+    Ok(PreparedImport::zip(save_dir, src_zip)?.preview)
+}
+
+pub fn preview_single_sav(
+    save_dir: &Path,
+    target: SaveTarget,
+    src: &Path,
+) -> Result<SaveImportPreview, String> {
+    Ok(PreparedImport::single(save_dir, target, src)?.preview)
+}
+
+fn load_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let src_label = src_zip.display().to_string();
     let meta = fs::symlink_metadata(src_zip)
         .map_err(|err| format!("failed to inspect {src_label}: {err}"))?;
@@ -893,14 +1166,7 @@ fn load_and_validate_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)
         ));
     }
 
-    let raw_entries = read_zip_entries_from_reader(&mut file, file_len, true)?;
-
-    let mut validated_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    for (canonical_name, payload) in raw_entries {
-        validate_save_bytes(&payload, &canonical_name)?;
-        validated_entries.push((canonical_name, payload));
-    }
-
+    let mut validated_entries = read_zip_entries_from_reader(&mut file, file_len, true)?;
     if validated_entries.is_empty() {
         return Err("zip archive contains no transferable .sav files".to_owned());
     }
@@ -909,173 +1175,248 @@ fn load_and_validate_zip_entries(src_zip: &Path) -> Result<Vec<(String, Vec<u8>)
     Ok(validated_entries)
 }
 
-/// Imports a save ZIP archive into `save_dir`.
-///
-/// Performs full path validation and `SaveFile::parse` checks on every entry in memory
-/// before creating a sibling `Save-backup-*` directory or modifying `save_dir`.
-/// Atomically writes every imported `.sav`, removes existing `SaveData*.sav` slots
-/// absent from the archive (never deleting `System.sav`), and deletes any stale
-/// `_bg_resume.sav`.
-///
-/// If any I/O error occurs after creating `Save-backup-*`, attempts to roll back
-/// `save_dir` from `backup_dir` and always reports the backup directory path in the
-/// returned error message.
 pub fn import_save_zip(save_dir: &Path, src_zip: &Path) -> Result<TransferReport, String> {
-    import_save_zip_with_ops(save_dir, src_zip, write_bytes_atomic, remove_file_io)
+    PreparedImport::zip(save_dir, src_zip)?.apply_without_warning(save_dir)
 }
 
 fn remove_file_io(path: &Path) -> Result<(), String> {
-    fs::remove_file(path).map_err(|err| {
-        format!(
-            "failed to remove obsolete save slot {}: {err}",
-            path.display()
-        )
-    })
+    fs::remove_file(path).map_err(|err| format!("无法删除存档 {}：{err}", path.display()))
 }
 
+#[cfg(test)]
 fn import_save_zip_with_ops<W, R>(
     save_dir: &Path,
     src_zip: &Path,
-    mut write_fn: W,
-    mut remove_fn: R,
+    write_fn: W,
+    remove_fn: R,
 ) -> Result<TransferReport, String>
 where
     W: FnMut(&Path, &[u8]) -> Result<(), String>,
     R: FnMut(&Path) -> Result<(), String>,
 {
-    let validated_entries = load_and_validate_zip_entries(src_zip)?;
-    let seen_names: HashSet<String> = validated_entries
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
-
-    let backup_dir = create_save_backup(save_dir)?;
-    let mut written_files = Vec::with_capacity(validated_entries.len());
-
-    let apply_result: Result<Vec<String>, String> = (|| {
-        fs::create_dir_all(save_dir).map_err(|err| {
-            format!(
-                "failed to create save directory {}: {err}",
-                save_dir.display()
-            )
-        })?;
-
-        for (canonical_name, payload) in &validated_entries {
-            let target_path = save_dir.join(canonical_name);
-            write_fn(&target_path, payload)?;
-            written_files.push(canonical_name.clone());
-        }
-
-        // Remove numbered SaveData*.sav slots not present in the imported ZIP (and any
-        // non-canonical-case duplicates on case-sensitive filesystems); never delete System.sav.
-        let mut removed_files = Vec::new();
-        for (existing_canonical, existing_path) in collect_all_transferable_entries(save_dir)? {
-            let actual_name = existing_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            let is_non_canonical_dup =
-                seen_names.contains(&existing_canonical) && actual_name != existing_canonical;
-            let is_obsolete_slot = existing_canonical != SYSTEM_SAVE_FILENAME
-                && !seen_names.contains(&existing_canonical);
-            if !is_obsolete_slot && !is_non_canonical_dup {
-                continue;
-            }
-            remove_fn(&existing_path)?;
-            if is_obsolete_slot {
-                removed_files.push(existing_canonical);
-            }
-        }
-        removed_files.sort_by(|a, b| compare_save_names(a, b));
-
-        remove_bg_resume_if_present(save_dir)?;
-        Ok(removed_files)
-    })();
-
-    match apply_result {
-        Ok(removed_files) => Ok(TransferReport {
-            written_files,
-            removed_files,
-            backup_dir,
-        }),
-        Err(err) => Err(rollback_and_format_error(
-            save_dir,
-            backup_dir.as_deref(),
-            &written_files,
-            err,
-        )),
-    }
+    PreparedImport::zip(save_dir, src_zip)?.apply_with_ops(save_dir, write_fn, remove_fn)
 }
 
-/// Attempts to restore `save_dir` to its pre-import state using `backup_dir` (and
-/// removes any newly introduced files that did not exist in `backup_dir`), returning a
-/// diagnostic error that always names `backup_dir` when present.
-fn rollback_and_format_error(
-    save_dir: &Path,
-    backup_dir: Option<&Path>,
-    written_files: &[String],
-    original_err: String,
-) -> String {
-    let mut rollback_errors: Vec<String> = Vec::new();
-    let mut backed_up_names: HashSet<String> = HashSet::new();
+const JOURNAL: &str = ".imouto-import-v1";
+const COMMITTED: &str = ".imouto-import-committed-v1";
 
-    if let Some(bk) = backup_dir {
-        match collect_transferable_saves(bk) {
-            Ok(backed_up) => {
-                for (canonical_name, src_path) in backed_up {
-                    backed_up_names.insert(canonical_name.clone());
-                    let dst_path = save_dir.join(&canonical_name);
-                    match read_file_bounded(&src_path, MAX_SAV_BYTES, &canonical_name) {
-                        Ok(bytes) => {
-                            if let Err(write_err) = write_bytes_atomic(&dst_path, &bytes) {
-                                rollback_errors.push(write_err);
-                            }
-                        }
-                        Err(read_err) => rollback_errors.push(read_err),
-                    }
+pub fn recovery_pending(dir: &Path) -> Result<bool, String> {
+    for name in [JOURNAL, COMMITTED] {
+        let path = dir.join(name);
+        if path.is_symlink() {
+            return Err(format!("恢复记录不能是链接：{}", path.display()));
+        }
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clear_record(path: &Path) -> Result<(), String> {
+    remove_file_io(path)?;
+    sync_parent_dir_best_effort(path);
+    Ok(())
+}
+
+fn finish_commit(dir: &Path) -> Result<(), String> {
+    remove_bg_resume_if_present(dir)?;
+    clear_record(&dir.join(COMMITTED))
+}
+
+/// Under the save directory lease, restore the verified old set or finish the
+/// committed set's snapshot cleanup. Leave the record in place on every error.
+pub(crate) fn recover_pending_import(dir: &Path) -> Result<bool, String> {
+    if !recovery_pending(dir)? {
+        return Ok(false);
+    }
+    let pending = dir.join(JOURNAL);
+    if dir.join(COMMITTED).exists() {
+        if pending.exists() {
+            return Err(format!(
+                "存档恢复记录冲突，请保留 {} 和同级备份。",
+                dir.display()
+            ));
+        }
+        finish_commit(dir)?;
+        return Ok(true);
+    }
+    let record = read_file_bounded(&pending, 16384, JOURNAL)?;
+    let invalid = || {
+        format!(
+            "导入记录损坏，请保留 {} 和同级 Save-backup-* 目录。",
+            dir.display()
+        )
+    };
+    let (checksum, body) = std::str::from_utf8(&record)
+        .ok()
+        .and_then(|s| s.split_once('\n'))
+        .ok_or_else(invalid)?;
+    if checksum != format!("{:08x}", crc32fast::hash(body.as_bytes())) {
+        return Err(invalid());
+    }
+    let mut lines = body.lines();
+    let backup_name = lines.next().ok_or_else(invalid)?;
+    let additions = lines
+        .next()
+        .ok_or_else(invalid)?
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    if additions
+        .iter()
+        .any(|n| canonical_transferable_save_name(n).as_deref() != Some(*n))
+    {
+        return Err(invalid());
+    }
+    let backup = backup_parent(dir).join(backup_name);
+    let previous = if backup_name == "-" {
+        Vec::new()
+    } else {
+        if !backup_name
+            .strip_prefix("Save-backup-")
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            })
+            || backup.is_symlink()
+        {
+            return Err(invalid());
+        }
+        if !backup.is_dir() {
+            return Err(format!(
+                "找不到备份 {}，请还原备份目录再重启。",
+                backup.display()
+            ));
+        }
+        save_inventory(&backup).map_err(|e| format!("无法读取备份 {}：{e}", backup.display()))?
+    };
+    let expected = previous.iter().map(|x| x.record()).collect::<String>();
+    if lines.ne(expected.lines())
+        || (previous.is_empty() && backup_name != "-")
+        || previous
+            .iter()
+            .any(|old| additions.contains(&old.name.as_str()))
+    {
+        return Err(format!(
+            "备份校验失败，请还原 {} 后重启。",
+            backup.display()
+        ));
+    }
+    let restore = || -> Result<(), String> {
+        for name in additions {
+            let path = dir.join(name);
+            if path.is_symlink() {
+                return Err(invalid());
+            }
+            if path.try_exists().map_err(|e| e.to_string())? && !path.is_dir() {
+                remove_file_io(&path)?;
+            }
+        }
+        for old in &previous {
+            let dest = dir.join(&old.disk_name);
+            if old.disk_name != old.name && dir.join(&old.name).is_file() && !dest.is_file() {
+                remove_file_io(&dir.join(&old.name))?;
+            }
+            let bytes = old.read_verified(&backup)?;
+            if old.read_verified(dir).is_ok_and(|b| b == bytes) {
+                continue;
+            }
+            write_bytes_atomic(&dest, &bytes)?;
+            old.read_verified(dir)?;
+        }
+        if save_inventory(dir)? != previous {
+            return Err("恢复后的存档清单与备份不一致。".into());
+        }
+        clear_record(&pending)
+    };
+    restore()
+        .map_err(|err| format!("回滚未完成。请保留备份 {} 并重启：{err}", backup.display()))?;
+    Ok(true)
+}
+
+impl PreparedImport {
+    fn verify_applied(&self, dir: &Path) -> Result<(), String> {
+        let mut expected: Vec<_> = self
+            .previous
+            .iter()
+            .filter(|old| self.preview.retained_files.contains(&old.name))
+            .cloned()
+            .collect();
+        expected.extend(
+            self.entries
+                .iter()
+                .map(|(name, bytes)| SaveEntry::from_bytes(name.clone(), name.clone(), bytes)),
+        );
+        expected.sort_by(|a, b| compare_save_names(&a.name, &b.name));
+        if save_inventory(dir)? != expected {
+            return Err("写入后的存档与确认清单不一致。".into());
+        }
+        Ok(())
+    }
+
+    fn apply_with_ops<W, R>(
+        &self,
+        dir: &Path,
+        mut write_fn: W,
+        mut remove_fn: R,
+    ) -> Result<TransferReport, String>
+    where
+        W: FnMut(&Path, &[u8]) -> Result<(), String>,
+        R: FnMut(&Path) -> Result<(), String>,
+    {
+        if recovery_pending(dir)? || save_inventory(dir)? != self.previous {
+            return Err("存档已发生变化，请重新检查导入清单。".into());
+        }
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let backup_dir = backup_inventory(dir, &self.previous)?;
+        let name = backup_dir
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("-");
+        let mut body = format!("{name}\n{}\n", self.preview.added_files.join(" "));
+        for old in &self.previous {
+            body.push_str(&old.record());
+        }
+        let journal = format!("{:08x}\n{body}", crc32fast::hash(body.as_bytes()));
+        let pending = dir.join(JOURNAL);
+        write_bytes_atomic(&pending, journal.as_bytes())?;
+
+        // The rename is the commit point. A crash on either side has one recovery path.
+        let apply = (|| -> Result<(), String> {
+            for (name, bytes) in &self.entries {
+                if let Some(old) = self
+                    .previous
+                    .iter()
+                    .find(|old| old.name == *name && old.disk_name != *name)
+                {
+                    remove_fn(&dir.join(&old.disk_name))?;
+                }
+                write_fn(&dir.join(name), bytes)?;
+            }
+            for old in &self.previous {
+                if self.preview.removed_files.contains(&old.name) {
+                    remove_fn(&dir.join(&old.disk_name))?;
                 }
             }
-            Err(enum_err) => rollback_errors.push(enum_err),
+            self.verify_applied(dir)?;
+            sync_parent_dir_best_effort(&pending);
+            fs::rename(&pending, dir.join(COMMITTED))
+                .map_err(|e| format!("无法提交存档导入：{e}"))?;
+            sync_parent_dir_best_effort(&pending);
+            Ok(())
+        })();
+        if let Err(err) = apply {
+            return Err(match recover_pending_import(dir) {
+                Ok(_) => format!("{err}（已回滚，备份：{name}）"),
+                Err(reason) => format!("{err}（{reason}）"),
+            });
         }
-    }
-
-    for written_name in written_files {
-        if backed_up_names.contains(written_name) {
-            continue;
-        }
-        let target_path = save_dir.join(written_name);
-        if is_symlink_path(&target_path) {
-            rollback_errors.push(format!(
-                "refusing to remove symlink during rollback: {}",
-                target_path.display()
-            ));
-            continue;
-        }
-        match fs::remove_file(&target_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => rollback_errors.push(format!(
-                "failed to remove partial file {}: {err}",
-                target_path.display()
-            )),
-        }
-    }
-
-    match (backup_dir, rollback_errors.is_empty()) {
-        (Some(bk), true) => format!(
-            "{original_err} (rolled back save directory from backup {})",
-            bk.display()
-        ),
-        (Some(bk), false) => format!(
-            "{original_err} (backup directory: {}; rollback encountered errors: {})",
-            bk.display(),
-            rollback_errors.join("; ")
-        ),
-        (None, true) => format!("{original_err} (cleaned up partial files)"),
-        (None, false) => format!(
-            "{original_err} (partial cleanup errors: {})",
-            rollback_errors.join("; ")
-        ),
+        finish_commit(dir).map_err(|e| format!("已导入，清理中断。请重启，备份：{name}。{e}"))?;
+        Ok(TransferReport {
+            written_files: self.entries.iter().map(|(name, _)| name.clone()).collect(),
+            removed_files: self.preview.removed_files.clone(),
+            backup_dir,
+        })
     }
 }
 
@@ -1102,51 +1443,12 @@ pub fn export_single_sav(
     })
 }
 
-/// Imports a single `.sav` file into `save_dir` at `target`.
-///
-/// Validates the input bytes in memory before creating an automatic backup or writing
-/// to `save_dir`, replaces the target slot atomically, and removes any stale
-/// `_bg_resume.sav`. Rolls back from `backup_dir` if writing fails after backup creation.
 pub fn import_single_sav(
     save_dir: &Path,
     target: SaveTarget,
     src_path: &Path,
 ) -> Result<TransferReport, String> {
-    let filename = target.filename()?;
-    let src_label = src_path.display().to_string();
-    let bytes = read_file_bounded(src_path, MAX_SAV_BYTES, &src_label)?;
-    validate_save_bytes(&bytes, &src_label)?;
-
-    let backup_dir = create_save_backup(save_dir)?;
-    let mut written_files = Vec::new();
-    let apply_result: Result<(), String> = (|| {
-        fs::create_dir_all(save_dir).map_err(|err| {
-            format!(
-                "failed to create save directory {}: {err}",
-                save_dir.display()
-            )
-        })?;
-
-        let target_path = save_dir.join(&filename);
-        write_bytes_atomic(&target_path, &bytes)?;
-        written_files.push(filename.clone());
-        remove_bg_resume_if_present(save_dir)?;
-        Ok(())
-    })();
-
-    match apply_result {
-        Ok(()) => Ok(TransferReport {
-            written_files,
-            removed_files: Vec::new(),
-            backup_dir,
-        }),
-        Err(err) => Err(rollback_and_format_error(
-            save_dir,
-            backup_dir.as_deref(),
-            &written_files,
-            err,
-        )),
-    }
+    PreparedImport::single(save_dir, target, src_path)?.apply_without_warning(save_dir)
 }
 
 /// Validates a raw ZIP entry path for `import_save_zip`.
@@ -1276,7 +1578,11 @@ fn compare_save_names(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn remove_bg_resume_if_present(save_dir: &Path) -> Result<(), String> {
-    for name in [BG_RESUME_FILENAME, &format!("{BG_RESUME_FILENAME}.tmp")] {
+    for name in [
+        BG_RESUME_FILENAME,
+        &format!("{BG_RESUME_FILENAME}.tmp"),
+        &format!("{BG_RESUME_FILENAME}.prev"),
+    ] {
         let bg_path = save_dir.join(name);
         match fs::remove_file(&bg_path) {
             Ok(()) => {}
@@ -1321,7 +1627,7 @@ fn is_symlink_path(path: &Path) -> bool {
 
 /// Atomically writes raw bytes to `target` via a unique `create_new` sibling `.tmp`
 /// file, `sync_all`, rename, and best-effort parent directory fsync. Rejects symlinks.
-fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             format!(
@@ -1486,6 +1792,10 @@ fn format_utc_timestamp(unix_secs: u64) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/m12/save_fixture.rs"]
+pub(crate) mod save_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1503,62 +1813,7 @@ mod tests {
         dir
     }
 
-    /// Builds a minimal, offline, structurally valid encrypted WOLF `.sav` fixture.
-    fn synthetic_valid_save(label: &str) -> Vec<u8> {
-        let mut name_raw = label.as_bytes().to_vec();
-        name_raw.push(0);
-
-        let mut plain = vec![0u8; wolf_save::HEADER_LEN];
-        plain[0] = 0x11;
-        plain[3] = 0x22;
-        plain[6] = 0x55; // UTF-8 flag
-        plain[9] = 0x33;
-        plain.push(wolf_save::START_BYTE);
-        plain.extend_from_slice(
-            &u16::try_from(name_raw.len())
-                .expect("label fits u16")
-                .to_le_bytes(),
-        );
-        plain.extend_from_slice(&name_raw);
-        plain.extend_from_slice(&0u16.to_le_bytes()); // file_version 0
-
-        // SavePart1 (version 0): 56 zero bytes.
-        plain.extend_from_slice(&[0u8; 56]);
-        // SavePart2 (version 0): 170 zero bytes.
-        plain.extend_from_slice(&[0u8; 170]);
-
-        // SavePart3: one normal-variable row, one event list, one CSelf5 string.
-        plain.extend_from_slice(&1u32.to_le_bytes()); // var1
-        plain.extend_from_slice(&0u32.to_le_bytes()); // var2 = 0 groups
-        plain.extend_from_slice(&1u32.to_le_bytes()); // var3 = 1 row
-        plain.extend_from_slice(&2u32.to_le_bytes()); // row_counts[0]
-        plain.extend_from_slice(&10u32.to_le_bytes());
-        plain.extend_from_slice(&20u32.to_le_bytes());
-        plain.extend_from_slice(&0u32.to_le_bytes()); // var4 = 0 mds1
-        plain.extend_from_slice(&1u32.to_le_bytes()); // var5 = 1 list
-        plain.push(1); // list_counts[0]
-        plain.extend_from_slice(&5u32.to_le_bytes());
-        plain.extend_from_slice(&1u32.to_le_bytes()); // var6 = 1 slot
-        plain.push(1); // slot_counts[0]
-        plain.extend_from_slice(&3u16.to_le_bytes());
-        plain.extend_from_slice(&[b'o', b'k', 0]);
-
-        plain.extend_from_slice(&[0u8; 82]); // SavePart4 (version 0)
-        plain.extend_from_slice(&[0u8; 2]); // SavePart5 (version 0, 0 events)
-        plain.extend_from_slice(&[0x6F, 0, 0, 0, 0]); // VariableDatabase, 0 types
-        plain.push(0); // SavePart7 gate
-        plain.push(wolf_save::END_BYTE);
-
-        plain[2] = plain[wolf_save::CRYPT_START..]
-            .iter()
-            .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
-
-        let encrypted = wolf_save::encrypt(&plain).expect("encrypt synthetic save");
-        let parsed = SaveFile::parse(&encrypted).expect("synthetic save must parse");
-        assert!(parsed.checksum_ok());
-        assert_eq!(parsed.name, label);
-        encrypted
-    }
+    use super::save_fixture::synthetic_valid_save;
 
     /// Constructs a raw single-entry ZIP with explicit header metadata (used to craft
     /// zip-bomb and forged-header fixtures).
@@ -2121,6 +2376,145 @@ mod tests {
         assert!(!save_dir.join("SaveData03.sav").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_checks_the_published_files_before_committing() {
+        let root = unique_temp_dir("verify-commit");
+        let save = root.join("Save");
+        fs::create_dir_all(&save).unwrap();
+        let old = synthetic_valid_save("before");
+        fs::write(save.join("SaveData02.sav"), &old).unwrap();
+        let plan = PreparedImport::prepare(
+            &save,
+            vec![("SaveData01.sav".into(), synthetic_valid_save("after"))],
+            true,
+        )
+        .unwrap();
+        for bad_write in [true, false] {
+            let err = plan
+                .apply_with_ops(
+                    &save,
+                    |path, bytes| {
+                        write_bytes_atomic(path, if bad_write { b"partial" } else { bytes })
+                    },
+                    |path| {
+                        if bad_write {
+                            remove_file_io(path)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("确认清单") && err.contains("已回滚"), "{err}");
+            assert!(!recovery_pending(&save).unwrap());
+            assert!(!save.join("SaveData01.sav").exists());
+            assert_eq!(fs::read(save.join("SaveData02.sav")).unwrap(), old);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_import_recovers_the_old_set_at_every_mutation_boundary() {
+        for phase in 0..=4 {
+            let root = unique_temp_dir("interrupted");
+            let save = root.join("Save");
+            fs::create_dir_all(&save).unwrap();
+            for name in [
+                "System.sav",
+                "SaveData01.sav",
+                "SaveData02.sav",
+                "SaveData04.sav",
+            ] {
+                fs::write(save.join(name), synthetic_valid_save(name)).unwrap();
+            }
+            let old = save_inventory(&save).unwrap();
+            let plan = PreparedImport::prepare(
+                &save,
+                ["System.sav", "SaveData01.sav", "SaveData03.sav"]
+                    .iter()
+                    .map(|n| (n.to_string(), synthetic_valid_save("new")))
+                    .collect(),
+                true,
+            )
+            .unwrap();
+            let stopped = std::panic::catch_unwind(|| {
+                let mut writes = 0;
+                let mut removed = 0;
+                let _ = plan.apply_with_ops(
+                    &save,
+                    |path, data| {
+                        if phase == 0 {
+                            panic!("after backup");
+                        }
+                        write_bytes_atomic(path, data)?;
+                        writes += 1;
+                        if phase == 1 && writes == 2 {
+                            panic!("after first slot");
+                        }
+                        Ok(())
+                    },
+                    |path| {
+                        remove_file_io(path)?;
+                        removed += 1;
+                        if phase == 2 && removed == 1 {
+                            panic!("during removal");
+                        }
+                        if phase >= 3 && removed == 2 {
+                            panic!("before commit");
+                        }
+                        Ok(())
+                    },
+                );
+            });
+            assert!(stopped.is_err() && recovery_pending(&save).unwrap());
+            if phase == 4 {
+                let backup = fs::read_dir(&root)
+                    .unwrap()
+                    .flatten()
+                    .find(|item| {
+                        item.file_name()
+                            .to_string_lossy()
+                            .starts_with("Save-backup-")
+                    })
+                    .unwrap()
+                    .path();
+                let path = backup.join("System.sav");
+                let bytes = fs::read(&path).unwrap();
+                fs::write(&path, b"partial").unwrap();
+                let err = recover_pending_import(&save).unwrap_err();
+                assert!(err.contains("Save-backup-") && save.join(JOURNAL).is_file());
+                assert_eq!(
+                    fs::read(save.join("SaveData03.sav")).unwrap(),
+                    synthetic_valid_save("new")
+                );
+                fs::write(&path, bytes).unwrap();
+            }
+            assert!(recover_pending_import(&save).unwrap());
+            assert_eq!(old, save_inventory(&save).unwrap());
+            assert!(!recover_pending_import(&save).unwrap());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn committed_import_retries_cleanup_without_restoring_old_saves() {
+        let root = unique_temp_dir("commit");
+        let save = root.join("Save");
+        fs::create_dir_all(save.join(BG_RESUME_FILENAME)).unwrap();
+        let path = save.join("System.sav");
+        fs::write(&path, synthetic_valid_save("before")).unwrap();
+        let new = synthetic_valid_save("after");
+        let plan = PreparedImport::prepare(&save, vec![("System.sav".into(), new.clone())], false)
+            .unwrap();
+        assert!(plan.apply_confirmed(&save).is_err());
+        assert!(save.join(COMMITTED).is_file());
+        fs::remove_dir(save.join(BG_RESUME_FILENAME)).unwrap();
+        assert!(recover_pending_import(&save).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), new);
+        assert!(!recovery_pending(&save).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

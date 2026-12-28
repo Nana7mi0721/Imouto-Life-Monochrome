@@ -12,11 +12,13 @@ pub mod ios;
 pub mod linux;
 pub mod macos;
 pub mod mobile;
+pub mod paths;
 pub mod windows;
 
 use std::path::PathBuf;
 
 use crate::frame_pacing::RefreshPlatform;
+use paths::{PathEnvironment, PathLayout, RuntimePaths};
 
 /// Canonical directory name used under per-user OS config roots.
 pub const APP_CONFIG_DIR_NAME: &str = "ImoutoLifeMonochrome";
@@ -28,6 +30,12 @@ pub const LEGACY_GODOT_APP_NAME: &str = "妹！生活 ～单色～";
 pub trait PlatformServices {
     /// Short lowercase identifier for diagnostics and tests.
     const NAME: &'static str;
+
+    const PATH_LAYOUT: PathLayout = PathLayout::Xdg;
+
+    fn runtime_paths(opts: &crate::cli::LaunchOptions) -> Result<RuntimePaths, String> {
+        PathEnvironment::current()?.resolve(Self::PATH_LAYOUT, opts)
+    }
 
     /// Whether this target belongs to a mobile host (`Android` or `iOS`).
     const IS_MOBILE: bool;
@@ -140,6 +148,7 @@ type ActivePlatform = desktop::GenericDesktopPlatform;
 
 impl PlatformServices for CurrentPlatform {
     const NAME: &'static str = <ActivePlatform as PlatformServices>::NAME;
+    const PATH_LAYOUT: PathLayout = ActivePlatform::PATH_LAYOUT;
     const IS_MOBILE: bool = <ActivePlatform as PlatformServices>::IS_MOBILE;
     const REFRESH_PLATFORM: RefreshPlatform =
         <ActivePlatform as PlatformServices>::REFRESH_PLATFORM;

@@ -529,6 +529,9 @@ fn execute_staging(
         )
     })?;
 
+    let _lease = crate::platform::paths::SaveDirLock::acquire(&plan.paths.save_dir)?;
+    crate::save_transfer::recover_pending_import(&plan.paths.save_dir)?;
+
     // Reclaim any `*.tmp` files left behind in `data/` by an earlier interrupted
     // or ENOSPC staging run before writing new payloads. Never touches `Save/`.
     cleanup_stale_tmp_files(&plan.paths.data_dir);

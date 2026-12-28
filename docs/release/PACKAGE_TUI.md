@@ -52,7 +52,7 @@ py -3 tools/package_tui.py --list
 
 ### 2.3 iOS Actions + 流式 Data 注入链路
 
-1. 调用 `tools/package/ios_actions.py` 触发 `.github/workflows/ios-shell-unsigned.yml`（`workflow_dispatch`，inputs 为 `version` 与 `request_id`）；workflow 在 `macos-15` 上构建纯 Rust `wolf-shell` 静态库与 XcodeGen 宿主，执行 `release_audit.py --platform ios-shell`，并上传 engine-only IPA artifact（`ImoutoLife-<version>-shell-ios-arm64-unsigned`）。
+1. 调用 `tools/package/ios_actions.py` 触发 `.github/workflows/ios-shell-unsigned.yml`，传入 `version`、`request_id`、`expected_sha` 和 `build_number`。工作流在 `macos-15` 上核对提交，构建静态库与 XcodeGen 宿主，执行 `release_audit.py --platform ios-shell`，上传内部 engine-only IPA artifact。
 2. 轮询该 run 直到 `success`（失败时列出失败步骤），校验 artifact digest、`SHA256SUMS.txt` 与 ZIP CRC 后下载到：
    `work/out/ios-actions/ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa`。
 3. 调用 `tools/package/ios_inject_data.py`（纯 Python 流式注入，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，拒绝本地 `SaveData*.sav`），与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，生成可重签 full IPA 并写入同目录 `SHA256SUMS.txt`。
@@ -105,6 +105,14 @@ py -3 tools/package_tui.py --profile verify
 非交互环境执行实际打包必须带 `--yes`。`--dry-run` 不需要确认。
 
 ## 4. 日志与校验
+
+### 候选包清单
+
+统一入口以完整 Git SHA 和指定版本规划构建。正式执行前需提交构建输入的改动。预检 `--dry-run` 允许查看未提交改动下的计划，不占用构建号。Windows、Android、iOS 分别从本机已有记录的最高构建号向上分配，初始下限为 105。Android 和 iOS 的显式构建号也必须递增。
+
+每个平台通过包内核对后，入口原子更新 `work/out/build-manifests/<版本>/<批次>.json`，记录资源摘要、平台字体、架构、构建号及文件 SHA-256。请保留这些本地清单，换构建机时一并迁移。`verify` 会按同版本各平台的最新记录重新读包，检查源码、资源和包体是否一致。手动运行底层脚本生成的无清单包不能直接用作候选包。
+
+继续 iOS 构建时请保留 `work/out/ios-actions/runs/<运行 ID>.json`、下载后的 IPA 和同名 `.ipa.json`。同分支的其他运行不能代替原请求。清单与构建检查通过后仍需完成[资产核对](ASSETS.md)、实机验收和发布审批。
 
 每次实际执行都会写入：
 

@@ -89,7 +89,7 @@ impl CrashFlightRecorder {
             flush_interval: FLUSH_THROTTLE_INTERVAL,
             dirty: false,
         };
-        recorder.record("[boot] session started");
+        recorder.record_boot();
         recorder
     }
 
@@ -171,8 +171,15 @@ impl CrashFlightRecorder {
             flush_interval: FLUSH_THROTTLE_INTERVAL,
             dirty: false,
         };
-        recorder.record("[boot] session started");
+        recorder.record_boot();
         Ok(recorder)
+    }
+
+    fn record_boot(&mut self) {
+        match option_env!("IMOUTO_BUILD_ID") {
+            Some(id) => self.record(&format!("[boot] session started build={id}")),
+            None => self.record("[boot] session started"),
+        }
     }
 
     /// Appends a timestamped, sanitized event and flushes to disk immediately for

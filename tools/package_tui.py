@@ -9,13 +9,11 @@ tool does not duplicate their staging logic; it provides a unified control surfa
 * dynamic per-step ``WOLFDLT1`` v2 ``--delta-src`` / ``media.pak`` reuse across
   multi-target runs (``windows``, ``android``, ``ios``);
 * one plain-text UTF-8 log file per executed profile under ``work/out/package-logs/``;
-* post-build ``--verify`` (automatic for ``release``) with PE/ZIP magic, SHA-256
-  checksums, ``release_audit.py``, and Windows Low-IL inspection.
+* local build manifests and post-build ``--verify`` (automatic for ``release``).
 
 It never stores signing passwords and never launches a game window. The
 optional RayBurst API secret is stored only in untracked
-``work/out/rayburst.json`` with current-user-only permissions. Windows
-executables are only opened for a PE/ZIP magic check.
+``work/out/rayburst.json`` with current-user-only permissions.
 """
 
 from __future__ import annotations
@@ -34,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, replace
 from importlib import metadata
 from pathlib import Path
@@ -44,6 +43,7 @@ if str(_PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_DIR))
 
 import artifact_verify  # noqa: E402
+import build_manifest  # noqa: E402
 import env_probe  # noqa: E402
 import ios_actions  # noqa: E402
 
@@ -226,6 +226,9 @@ class Options:
     ios_ref: str = ""
     ios_run_id: str = ""
     no_rayburst: bool = False
+    ios_request_id: str = ""
+    identity: build_manifest.Identity | None = None
+    batch: build_manifest.Batch | None = None
 
 
 @dataclass
@@ -234,6 +237,9 @@ class Command:
     label: str
     argv: list[str]
     native_dry_run: bool
+    identity: build_manifest.Identity | None = None
+    media: Path | None = None
+    engine: Path | None = None
 
 
 Artifact = artifact_verify.Artifact
@@ -582,10 +588,11 @@ def find_reusable_media_pak(version: str, opts: Options) -> Path | None:
     if raw_pak.is_file():
         return raw_pak
     status = inspect_media_pak_status(version)
-    if status["windows_exists"] and not status["windows_stale_vs_v2"]:
-        return status["windows_pak"]
-    if status["android_exists"] and not status["android_stale_vs_v2"]:
-        return status["android_pak"]
+    for platform_name in ("windows", "android"):
+        if status[f"{platform_name}_exists"] and not status[f"{platform_name}_stale_vs_v2"]:
+            path = status[f"{platform_name}_pak"]
+            if opts.batch is None or opts.batch.permits_cached_media(path):
+                return path
     return None
 
 
@@ -953,17 +960,12 @@ def append_option(args: list[str], flag: str, value: str | None = None) -> None:
 def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path:
     if opts.ios_out:
         return user_path(opts.ios_out)
-    if profile_name == "ios":
-        return (
-            REPO_ROOT
-            / "work/out/dist/shell-ios"
-            / opts.version
-            / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
-        )
-    if not opts.ios_ipa:
-        return REPO_ROOT / "work/out/dist/shell-ios/ios-inject-output.ipa"
-    path = user_path(opts.ios_ipa)
-    return path.with_name(path.stem + "-full.ipa")
+    return (
+        REPO_ROOT
+        / "work/out/dist/shell-ios"
+        / opts.version
+        / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
+    )
 
 
 def expected_ios_engine_ipa(opts: Options) -> Path:
@@ -997,6 +999,24 @@ def write_ios_checksums(output: Path) -> Path:
         if temp.exists():
             temp.unlink(missing_ok=True)
     return sums
+
+
+def _ios_identity_args(opts: Options) -> list[str]:
+    args = []
+    if opts.identity:
+        args.extend(["--expected-sha", opts.identity.git_sha,
+                     "--build-number", str(opts.identity.numbers["ios"])])
+    if opts.ios_request_id:
+        args.extend(["--request-id", opts.ios_request_id])
+    return args
+
+
+def _candidate_path(platform_name: str, opts: Options) -> Path:
+    if platform_name in ("ios", "ios-inject"):
+        return expected_ios_output(opts, platform_name)
+    suffix = ".zip" if platform_name == "windows" else ".apk"
+    return next(spec.path for spec in archive_specs(platform_name, opts.version)
+                if spec.path.suffix == suffix)
 
 
 def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command] | None:
@@ -1102,6 +1122,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
                 profile.title,
                 args,
                 native_dry_run=profile.native_dry_run,
+                identity=opts.identity,
+                media=_candidate_path("windows", opts).with_suffix("") / "Data/media.pak",
             )
         )
         return commands
@@ -1120,10 +1142,14 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             "--out-dir",
             release_out,
         ]
+        if opts.identity:
+            args.extend(["--version-code", str(opts.identity.numbers["android"])])
         reusable_pak = None if opts.force else find_reusable_media_pak(version, opts)
         if reusable_pak is not None:
             args.extend(["--media-pak", shell_path(reusable_pak)])
         else:
+            if opts.batch and opts.skip_build and (WORK_OUT / "android/media.pak").exists():
+                raise build_manifest.ManifestError("无法确认 Android 缓存媒体来源，请取消 --skip-build")
             delta_source = find_delta_source(version)
             if delta_source is not None:
                 args.extend(["--delta-src", shell_path(delta_source)])
@@ -1137,6 +1163,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
                 profile.title,
                 args,
                 native_dry_run=profile.native_dry_run,
+                identity=opts.identity,
+                media=reusable_pak or WORK_OUT / "android/media.pak",
             )
         )
         return commands
@@ -1150,6 +1178,7 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             version,
             "--engine-out",
             str(engine_out),
+            *_ios_identity_args(opts),
         ]
         if opts.ios_ref:
             actions_args.extend(["--ref", opts.ios_ref])
@@ -1169,11 +1198,12 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
 
         output = expected_ios_output(opts, "ios")
+        data = injection_data_root(opts)
         inject_args = [
             sys.executable,
             str(REPO_ROOT / "tools/package/ios_inject_data.py"),
             str(engine_out),
-            str(injection_data_root(opts)),
+            str(data),
             "--out",
             str(output),
         ]
@@ -1188,6 +1218,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
                 "本地注入 Data 与 media.pak 生成可重签完整 iOS IPA",
                 inject_args,
                 native_dry_run=False,
+                media=data / "media.pak",
+                engine=engine_out,
             )
         )
         return commands
@@ -1196,11 +1228,13 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         if not opts.ios_ipa:
             return None
         output = expected_ios_output(opts, "ios-inject")
+        data = injection_data_root(opts)
+        engine = user_path(opts.ios_ipa)
         inject_args = [
             sys.executable,
             str(REPO_ROOT / "tools/package/ios_inject_data.py"),
-            str(user_path(opts.ios_ipa)),
-            str(injection_data_root(opts)),
+            str(engine),
+            str(data),
             "--out",
             str(output),
         ]
@@ -1210,7 +1244,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         if opts.force:
             inject_args.append("--force")
         commands.append(
-            Command("ios-inject", profile.title, inject_args, native_dry_run=False)
+            Command("ios-inject", profile.title, inject_args, native_dry_run=False,
+                    media=data / "media.pak", engine=engine)
         )
         return commands
 
@@ -1428,8 +1463,6 @@ def preflight(
                 errors.append(f"--ios-run-id 必须是正整数: {opts.ios_run_id!r}")
             else:
                 print(f"iOS Actions 复用 run: #{int(raw_run_id)}")
-                if opts.ios_ref:
-                    warnings.append("已指定 --ios-run-id，--ios-ref 不参与本次下载。")
         check_injection_data(
             injection_data_root(opts),
             "ios",
@@ -1542,7 +1575,7 @@ def extract_failure_diagnostics(log_text: str, max_lines: int = 12) -> list[str]
 
 
 def _pending_ios_run_path(version: str) -> Path:
-    return WORK_OUT / "ios-actions" / f"pending-run-{version}.json"
+    return WORK_OUT / "ios-actions" / f"pending-run-{version}-{uuid.uuid4().hex}.json"
 
 
 def _build_ios_dispatch_command(opts: Options, run_id_out: Path) -> Command:
@@ -1554,6 +1587,7 @@ def _build_ios_dispatch_command(opts: Options, run_id_out: Path) -> Command:
         "--dispatch-only",
         "--run-id-out",
         str(run_id_out),
+        *_ios_identity_args(opts),
     ]
     if opts.ios_ref:
         args.extend(["--ref", opts.ios_ref])
@@ -1580,6 +1614,9 @@ def run_command(command: Command, session: str) -> int:
     python_bin = to_posix_path(sys.executable)
     env["PYTHON_BIN"] = python_bin
     env["PYTHON"] = python_bin
+    if command.identity:
+        env["IMOUTO_BUILD_ID"] = command.identity.source_id
+        env["IMOUTO_PACKAGE_ID"] = command.identity.package_id(command.profile)
     makensis = find_makensis()
     if makensis:
         env.setdefault("MAKENSIS_BIN", makensis)
@@ -1652,6 +1689,27 @@ def run_command(command: Command, session: str) -> int:
 
 
 def run_profile(name: str, opts: Options) -> int:
+    platforms = ["ios" if p == "ios-inject" else p for p in expand_profile(name)
+                 if p in (*build_manifest.ARCH, "ios-inject")]
+    try:
+        if not platforms:
+            return _run_profile(name, opts)
+        lock = contextlib.nullcontext() if opts.dry_run else build_manifest.package_lock(REPO_ROOT)
+        with lock:
+            identity = build_manifest.plan(REPO_ROOT, opts.version, platforms, dry_run=opts.dry_run)
+            if "ios" in platforms and opts.ios_out and user_path(opts.ios_out).name != identity.filename("ios"):
+                raise build_manifest.ManifestError(f"iOS 输出文件名应为 {identity.filename('ios')}")
+            request_id = opts.ios_request_id
+            if "ios" in platforms and not opts.ios_run_id and name != "ios-inject":
+                request_id = request_id or uuid.uuid4().hex
+            print(f"候选包 {identity.version} | Git {identity.git_sha} | 构建号 {identity.numbers}")
+            return _run_profile(name, replace(opts, identity=identity, ios_request_id=request_id))
+    except (build_manifest.ManifestError, ios_actions.IosActionsError, OSError) as exc:
+        print(f"ERROR: 构建身份校验失败，{exc}")
+        return 2
+
+
+def _run_profile(name: str, opts: Options) -> int:
     profile_names = expand_profile(name)
     if name == "verify":
         return run_verify_all(opts)
@@ -1725,6 +1783,10 @@ def run_profile(name: str, opts: Options) -> int:
     save_config(opts)
     session = time.strftime("%Y%m%d-%H%M%S")
     run_opts = replace(opts)
+    if opts.identity:
+        run_opts.batch = build_manifest.Batch(
+            REPO_ROOT, opts.identity, resolve_data_root(opts.data_root), find_ios_font(opts)
+        )
     if (
         len(profile_names) > 1
         and "ios" in profile_names
@@ -1736,15 +1798,19 @@ def run_profile(name: str, opts: Options) -> int:
         code = run_command(dispatch_cmd, session)
         if code != 0:
             return code
-        if run_id_out.is_file():
-            try:
-                payload = json.loads(run_id_out.read_text(encoding="utf-8"))
-                dispatched_id = int(payload.get("run_id") or 0)
-                if dispatched_id > 0:
-                    run_opts.ios_run_id = str(dispatched_id)
-                    print(f"==> 已并行触发 iOS Actions run_id={dispatched_id}，继续本地构建。")
-            except (OSError, ValueError, TypeError):
-                pass
+        try:
+            payload = json.loads(run_id_out.read_text(encoding="utf-8"))
+            if (not isinstance(payload, dict) or type(payload.get("run_id")) is not int
+                    or payload["run_id"] <= 0 or payload.get("request_id") != run_opts.ios_request_id
+                    or payload.get("version") != run_opts.version
+                    or payload.get("head_sha") != run_opts.identity.git_sha
+                    or payload.get("build_number") != run_opts.identity.numbers["ios"]):
+                raise ValueError
+        except (OSError, ValueError):
+            print("ERROR: 未得到与本次请求匹配的 iOS 运行记录，停止打包。")
+            return 2
+        run_opts.ios_run_id = str(payload["run_id"])
+        print(f"==> 已并行触发 iOS Actions run_id={run_opts.ios_run_id}，继续本地构建。")
 
     failed_profiles: list[tuple[str, int]] = []
     succeeded_profiles: list[str] = []
@@ -1752,10 +1818,19 @@ def run_profile(name: str, opts: Options) -> int:
     for idx, profile_name in enumerate(profile_names):
         step_commands = build_commands(profile_name, run_opts, bash)
         step_failed_code: int | None = None
+        receipt = None
         if step_commands is None:
             step_failed_code = 2
         else:
             for command in step_commands:
+                if command.engine is not None and run_opts.batch:
+                    if not command.media or not run_opts.batch.permits_cached_media(command.media):
+                        raise build_manifest.ManifestError("iOS 媒体与当前源数据不符，请重新暂存 Windows 数据")
+                    receipt = ios_actions.verify_receipt(
+                        command.engine, run_opts.identity,
+                        run_id=run_opts.ios_run_id, request_id=run_opts.ios_request_id,
+                        ref=run_opts.ios_ref,
+                    )
                 code = run_command(command, session)
                 if code != 0:
                     step_failed_code = code
@@ -1774,12 +1849,19 @@ def run_profile(name: str, opts: Options) -> int:
                     failed_profiles.append((profile_name, step_failed_code))
                     continue
             return step_failed_code
-        succeeded_profiles.append(profile_name)
-        if profile_name == "ios":
-            output = expected_ios_output(run_opts, "ios")
-            if output.is_file():
+        platform_name = "ios" if profile_name == "ios-inject" else profile_name
+        if run_opts.batch and platform_name in build_manifest.ARCH:
+            output = _candidate_path(profile_name, run_opts)
+            command = step_commands[-1]
+            if not command.media:
+                raise build_manifest.ManifestError(f"{platform_name} 缺少媒体来源")
+            run_opts.batch.record(platform_name, output, command.media, installer="--nsis" in command.argv,
+                                  receipt=receipt)
+            print(f"==> [{platform_name}] 构建清单 {rel(run_opts.batch.path)}")
+            if platform_name == "ios":
                 sums = write_ios_checksums(output)
                 print(f"==> [ios] 校验和已更新: {rel(sums)}")
+        succeeded_profiles.append(profile_name)
 
     verify_failures = 0
     if (run_opts.verify or name == "release") and succeeded_profiles:
@@ -1839,12 +1921,26 @@ def run_release_audit_for_profiles(
     )
 
 
+def _verify_manifest(profiles: Sequence[str], opts: Options, strict: bool) -> int:
+    paths = {("ios" if p == "ios-inject" else p): _candidate_path(p, opts)
+             for p in profiles if p in (*build_manifest.ARCH, "ios-inject")}
+    try:
+        count = build_manifest.verify(REPO_ROOT, opts.version, paths, resolve_data_root(opts.data_root),
+                                      find_ios_font(opts), strict=strict)
+        print(f"构建清单已核对 {count} 个平台")
+        return 0
+    except (build_manifest.ManifestError, OSError) as exc:
+        print(f"ERROR: 构建清单校验失败，{exc}")
+        return 1
+
+
 def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> int:
     print()
     print("==> 产物校验")
     print_environment(opts)
     specs = specs_for_profiles(profile_names, opts)
     summary = verify_specs(specs, strict=strict)
+    summary.failed += _verify_manifest(profile_names, opts, strict)
     audit_failures = run_release_audit_for_profiles(
         profile_names, opts, strict=strict
     )
@@ -1858,16 +1954,15 @@ def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> in
 
 def run_verify_all(opts: Options) -> int:
     names = [name for name in PROFILES if name not in {"ios-inject", "media-stage"}]
-    if opts.ios_ipa or opts.ios_out:
-        names.append("ios-inject")
     specs = specs_for_profiles(names, opts)
     print("==> 检查所有已知产物的结构、大小、SHA-256 与 release_audit")
     print_environment(opts)
     existing = [spec for spec in specs if spec.path.exists()]
     if not existing:
         print("当前没有任何已构建产物；请先运行 --profile <name>。")
-        return 0
+        return _verify_manifest(names, opts, strict=False)
     summary = verify_specs(specs, strict=False)
+    summary.failed += _verify_manifest(names, opts, strict=False)
     audit_failures = run_release_audit_for_profiles(names, opts, strict=False)
     print()
     print(
@@ -2360,8 +2455,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--yes", action="store_true", help="跳过执行前确认")
     parser.add_argument("--verify", action="store_true", help="构建后校验产物")
     parser.add_argument("--no-pause", action="store_true", help="供 .bat 使用：结束后不暂停")
-    parser.add_argument("--ios-ipa", default="", help="ios-inject 手动兜底的 engine-only IPA")
-    parser.add_argument("--ios-out", default="", help="ios / ios-inject 的输出 IPA")
+    parser.add_argument("--ios-ipa", default="", help="ios-inject 输入，须同时保留下载的 IPA 和对应的 .ipa.json")
+    parser.add_argument("--ios-out", default="", help="iOS 输出路径，文件名须为 ImoutoLife-<version>-shell-ios-arm64-full.ipa")
     parser.add_argument(
         "--ios-font",
         default="",
@@ -2375,7 +2470,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--ios-run-id",
         default="",
-        help="ios profile 复用已有 Actions run id，不触发新构建",
+        help="复用本地记录中已核验的 iOS Actions run id，不触发新构建",
     )
     parser.add_argument(
         "--no-rayburst",

@@ -1,19 +1,25 @@
 name: ios-shell-unsigned
-run-name: ios-shell-unsigned ${{ inputs.request_id || github.run_number }}
+run-name: ios-shell-unsigned ${{ inputs.request_id }} ${{ inputs.version }} ${{ inputs.build_number }}
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Package version (default: workspace Cargo.toml)"
-        required: false
+        description: "Candidate package version"
+        required: true
         type: string
-        default: ""
       request_id:
         description: "Unique caller request id shown in the run title"
-        required: false
+        required: true
         type: string
-        default: ""
+      expected_sha:
+        description: "Full Git SHA of the candidate"
+        required: true
+        type: string
+      build_number:
+        description: "Candidate CFBundleVersion"
+        required: true
+        type: string
 
 permissions:
   actions: read
@@ -71,27 +77,26 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-ios-arm64-
 
-      - name: Read workspace version
+      - name: Check candidate identity
         id: version
         env:
-          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           VERSION="${INPUT_VERSION}"
-          if [ -z "$VERSION" ]; then
-            VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-          fi
-          test -n "$VERSION"
-          case "$VERSION" in
-            ''|*..*|*[!0-9A-Za-z._+-]*)
-              echo "error: invalid version: $VERSION" >&2
-              exit 1 ;;
-          esac
-          case "$VERSION" in
-            [0-9A-Za-z]*) ;;
-            *) echo "error: invalid version: $VERSION" >&2; exit 1 ;;
-          esac
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          [[ "$REQUEST_ID" =~ ^[0-9A-Za-z_-]{1,64}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]
+          test "$BUILD_NUMBER" -le 2100000000
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "IMOUTO_BUILD_ID=imouto/$EXPECTED_SHA/$VERSION/" >> "$GITHUB_ENV"
+          echo "IMOUTO_IOS_BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
       - name: Install Rust iOS target and XcodeGen
         run: |

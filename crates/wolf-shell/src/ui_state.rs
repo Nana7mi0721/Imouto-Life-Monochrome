@@ -778,12 +778,12 @@ pub enum ModalKind {
     ConfirmReturnToTitle,
     /// Confirmation before exiting the application.
     ConfirmQuit,
-    /// Confirmation before importing a validated `.zip` save archive.
     ConfirmSaveImport {
-        /// Selected source `.zip` path.
         source_path: PathBuf,
-        /// Number of valid transferable `.sav` files detected inside the archive.
+        checksum_warning: bool,
         file_count: usize,
+        /// Read-only impact summary shown before the destructive import.
+        summary: String,
     },
     /// Target selector before importing a validated single `.sav` file.
     SelectSavImportTarget {
@@ -791,6 +791,9 @@ pub enum ModalKind {
         source_path: PathBuf,
         /// Selected destination index (`0` = `System.sav`, `1..=4` = `SaveData01..04.sav`).
         target_index: usize,
+    },
+    RestartRequired {
+        detail: String,
     },
     /// Completion summary modal after a save export or import operation.
     SaveTransferDone {
@@ -846,6 +849,7 @@ impl ModalState {
             ModalKind::ConfirmDeleteSave { .. }
             | ModalKind::ConfirmReturnToTitle
             | ModalKind::ConfirmQuit
+            | ModalKind::RestartRequired { .. }
             | ModalKind::ConfirmSaveImport { .. }
             | ModalKind::SelectSavImportTarget { .. } => 1,
             ModalKind::RecoverBgResume { .. } | ModalKind::SaveTransferDone { .. } => 0,
@@ -868,6 +872,7 @@ impl ModalState {
             ModalKind::RecoverBgResume { .. } => "恢复上次进度".to_owned(),
             ModalKind::ConfirmReturnToTitle => "返回标题画面？".to_owned(),
             ModalKind::ConfirmQuit => "退出游戏？".to_owned(),
+            ModalKind::RestartRequired { .. } => "需要重新启动".to_owned(),
             ModalKind::ConfirmSaveImport { .. } => "导入存档确认".to_owned(),
             ModalKind::SelectSavImportTarget { .. } => "选择导入目标".to_owned(),
             ModalKind::SaveTransferDone { title, .. } => title.clone(),
@@ -887,9 +892,11 @@ impl ModalState {
             }
             ModalKind::ConfirmReturnToTitle => "未保存的进度将会丢失。".to_owned(),
             ModalKind::ConfirmQuit => "确定要退出游戏吗？".to_owned(),
-            ModalKind::ConfirmSaveImport { file_count, .. } => format!(
-                "压缩包内含 {file_count} 个有效存档。\n导入前会自动备份当前存档到 Save-backup-*，并清理压缩包中未包含的旧槽位存档。"
-            ),
+            ModalKind::ConfirmSaveImport {
+                file_count,
+                summary,
+                ..
+            } => format!("将导入 {file_count} 个文件（数字代表槽位）。\n{summary}"),
             ModalKind::SelectSavImportTarget { source_path, .. } => {
                 let name = source_path
                     .file_name()
@@ -897,7 +904,9 @@ impl ModalState {
                     .unwrap_or("存档文件");
                 format!("文件：{name}\n使用 ↑/↓ 选择目标位置（导入前自动备份现有存档）")
             }
-            ModalKind::SaveTransferDone { detail, .. } => detail.clone(),
+            ModalKind::RestartRequired { detail } | ModalKind::SaveTransferDone { detail, .. } => {
+                detail.clone()
+            }
         }
     }
 
@@ -911,8 +920,13 @@ impl ModalState {
             ModalKind::RecoverBgResume { .. } => &["继续上次进度", "回到标题"],
             ModalKind::ConfirmReturnToTitle => &["是", "否"],
             ModalKind::ConfirmQuit => &["是", "否"],
+            ModalKind::RestartRequired { .. } => &["退出游戏", "保留提示"],
+            ModalKind::ConfirmSaveImport {
+                checksum_warning: true,
+                ..
+            } => &["仍要导入", "取消"],
             ModalKind::ConfirmSaveImport { .. } => &["确认导入", "取消"],
-            ModalKind::SelectSavImportTarget { .. } => &["导入到当前目标", "取消"],
+            ModalKind::SelectSavImportTarget { .. } => &["预览导入", "取消"],
             ModalKind::SaveTransferDone {
                 can_restart: true, ..
             } => &["重启游戏", "稍后"],
@@ -961,8 +975,21 @@ impl ModalState {
 
     /// Logical bounding rectangles for this modal's buttons (left to right).
     #[must_use]
+    pub fn panel_rect(&self) -> Rect {
+        match self.kind {
+            ModalKind::ConfirmSaveImport { .. } => Rect::new(82.0, 58.0, 860.0, 460.0),
+            _ => Self::PANEL_RECT,
+        }
+    }
+
+    #[must_use]
     pub fn button_rects(&self) -> Vec<Rect> {
-        Self::button_rects_for_count(self.button_count())
+        let mut buttons = Self::button_rects_for_count(self.button_count());
+        let panel = self.panel_rect();
+        for rect in &mut buttons {
+            rect.y = panel.y + panel.h - Self::BUTTON_H - 18.0;
+        }
+        buttons
     }
 
     /// Moves focused button selection by `delta`, wrapping across all buttons.
@@ -1012,7 +1039,7 @@ impl ModalState {
             self.cycle_import_target(if x < mid { -1 } else { 1 });
             return None;
         }
-        if !Self::PANEL_RECT.contains(x, y) {
+        if !self.panel_rect().contains(x, y) {
             return Some(ModalDecision::Cancel);
         }
         None
@@ -1699,6 +1726,8 @@ mod tests {
         let import_zip = ModalState::new(ModalKind::ConfirmSaveImport {
             source_path: PathBuf::from("saves.zip"),
             file_count: 2,
+            checksum_warning: false,
+            summary: "新增：01\n备份：../Save-backup-*".to_owned(),
         });
         assert_eq!(import_zip.selected, 1);
         assert_eq!(import_zip.confirm_selected(), ModalDecision::Cancel);
@@ -1820,6 +1849,8 @@ mod tests {
         let confirm_zip = ModalState::new(ModalKind::ConfirmSaveImport {
             source_path: PathBuf::from("saves.zip"),
             file_count: 3,
+            checksum_warning: false,
+            summary: "新增：01\n备份：../Save-backup-*".to_owned(),
         });
         assert_eq!(confirm_zip.title(), "导入存档确认");
         assert!(confirm_zip.body().contains("3"));
@@ -1831,7 +1862,7 @@ mod tests {
             target_index: 1,
         });
         assert_eq!(select.title(), "选择导入目标");
-        assert_eq!(select.button_labels(), &["导入到当前目标", "取消"]);
+        assert_eq!(select.button_labels(), &["预览导入", "取消"]);
         assert_eq!(save_import_target_label(0), "系统设置 (System.sav)");
         assert_eq!(save_import_target_label(1), "存档槽 01 (SaveData01.sav)");
         assert_eq!(save_import_target_label(4), "存档槽 04 (SaveData04.sav)");

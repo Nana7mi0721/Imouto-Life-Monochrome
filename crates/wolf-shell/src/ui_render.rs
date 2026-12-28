@@ -1356,7 +1356,7 @@ fn build_backlog(
 }
 
 fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOverlayFrame) {
-    let card = ModalState::PANEL_RECT;
+    let card = modal.panel_rect();
     let buttons = modal.button_rects();
     let labels = modal.button_labels();
     let outline_px = viewport.outline_px(2.0);
@@ -1445,6 +1445,36 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
                 1.0,
                 viewport,
             )
+            .with_outline(outline_px, TEXT_OUTLINE_BLACK),
+        );
+    } else if matches!(modal.kind, ModalKind::ConfirmSaveImport { .. }) {
+        let width = card.w - 48.0;
+        let units = (width - 24.0) / 16.0;
+        let lines = body
+            .lines()
+            .map(|line| {
+                if line.starts_with("备份：") {
+                    truncate_middle_ellipsis(line, units)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        frame.push_base_text(
+            TextItem::new(
+                lines,
+                viewport.map_rect(Rect::new(
+                    card.x + 24.0,
+                    card.y + 72.0,
+                    width,
+                    card.h - 146.0,
+                )),
+                viewport.font_px(16.0),
+            )
+            .with_align(TextAlign::Center)
+            .with_colour(TEXT_MODAL_BODY_MULTI)
+            .with_weight(400)
             .with_outline(outline_px, TEXT_OUTLINE_BLACK),
         );
     } else if body.contains('\n') {
@@ -2206,6 +2236,8 @@ mod tests {
             ModalKind::ConfirmSaveImport {
                 source_path: PathBuf::from("backup.zip"),
                 file_count: 2,
+                checksum_warning:true,
+                summary: "新增：01\n覆盖：系统\n保留：02\n将删除：03\n校验和异常：01\n来源或版本未确认\n备份：../Save-backup-*".to_owned(),
             },
             ModalKind::SelectSavImportTarget {
                 source_path: PathBuf::from("SaveData01.sav"),
@@ -2218,11 +2250,10 @@ mod tests {
             },
         ];
         let viewport = ViewportTransform::new([1920, 1080], [0.0, 0.0], 1.875);
-        let expected_card = viewport.map_rect(ModalState::PANEL_RECT);
-
         for kind in kinds {
             let is_select = matches!(kind, ModalKind::SelectSavImportTarget { .. });
             let modal = ModalState::new(kind);
+            let expected_card = viewport.map_rect(modal.panel_rect());
             let expected_title = modal.title();
             let expected_body = modal.body();
             let expected_labels = modal.button_labels();

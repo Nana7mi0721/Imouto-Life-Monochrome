@@ -53,6 +53,7 @@ pub struct MacosPlatform;
 
 impl PlatformServices for MacosPlatform {
     const NAME: &'static str = "macos";
+    const PATH_LAYOUT: super::paths::PathLayout = super::paths::PathLayout::Macos;
     const IS_MOBILE: bool = desktop::IS_MOBILE;
     const REFRESH_PLATFORM: RefreshPlatform = desktop::REFRESH_PLATFORM;
 

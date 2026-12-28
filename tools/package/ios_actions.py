@@ -33,10 +33,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import build_manifest
 import rayburst_downloader as _rayburst
 from rayburst_downloader import (
     RAYBURST_CONFIG_REL,
@@ -670,49 +673,81 @@ def _workflow_runs(
     return [run for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
 
 
+@dataclass(frozen=True)
+class BuildRequest:
+    ref: str
+    request_id: str
+    identity: build_manifest.Identity
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", self.request_id):
+            raise IosActionsError("缺少有效的 iOS 请求 ID")
+        if not re.fullmatch("[a-f0-9]{40}", self.identity.git_sha):
+            raise IosActionsError("需要完整的 Git SHA")
+        number = self.identity.numbers["ios"]
+        if type(number) is not int or not 0 < number <= 2100000000:
+            raise IosActionsError("iOS 构建号无效")
+
+    @property
+    def title(self) -> str:
+        return f"ios-shell-unsigned {self.request_id} {self.identity.version} {self.identity.numbers['ios']}"
+
+    def metadata(self, repo: str, run_id: int) -> dict[str, object]:
+        return {
+            "repo": repo, "workflow": WORKFLOW_FILE, "ref": self.ref,
+            "run_id": run_id, "request_id": self.request_id,
+            "version": self.identity.version, "head_sha": self.identity.git_sha,
+            "build_number": self.identity.numbers["ios"],
+        }
+
+    def validate_run(self, run: dict[str, object], run_id: int) -> None:
+        expected = {
+            "id": run_id, "path": f".github/workflows/{WORKFLOW_FILE}",
+            "event": "workflow_dispatch", "display_title": self.title,
+            "head_branch": self.ref, "head_sha": self.identity.git_sha,
+        }
+        different = [key for key, value in expected.items() if run.get(key) != value]
+        if different:
+            raise IosActionsError(f"run {run_id} 与本次 iOS 请求不符：{', '.join(different)}")
+
+
 def dispatch_and_find_run(
     client: GitHubClient,
     repo: str,
-    ref: str,
-    version: str,
-    request_id: str,
+    request: BuildRequest,
     *,
     wait_seconds: float = 90.0,
     poll_seconds: float = 3.0,
-    workflow_file: str = WORKFLOW_FILE,
 ) -> dict[str, object]:
-    known = {run.get("id") for run in _workflow_runs(client, repo, workflow_file)}
+    previous = _workflow_runs(client, repo)
+    if any(run.get("display_title") == request.title for run in previous):
+        raise IosActionsError("该请求已触发过，请使用已核验的 --run-id 续跑")
+    known = {run.get("id") for run in previous}
+    inputs = {
+        "version": request.identity.version, "request_id": request.request_id,
+        "expected_sha": request.identity.git_sha, "build_number": str(request.identity.numbers["ios"]),
+    }
     client.request_json(
         "POST",
-        f"/repos/{repo}/actions/workflows/{workflow_file}/dispatches",
-        {"ref": ref, "inputs": {"version": version, "request_id": request_id}},
+        f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches",
+        {"ref": request.ref, "inputs": inputs},
     )
-    log(f"已触发 {workflow_file} (ref={ref}, version={version}, request={request_id})")
-    started = time.monotonic()
+    log(f"已触发 {request.title} (ref={request.ref})")
     deadline = time.monotonic() + wait_seconds
     while True:
-        runs = _workflow_runs(client, repo, workflow_file)
-        fresh = [run for run in runs if run.get("id") not in known]
-        by_request = [
-            run
-            for run in fresh
-            if request_id in str(run.get("display_title") or "")
-        ]
-        if by_request:
-            return max(by_request, key=lambda run: int(run.get("id") or 0))
-        by_branch = [
-            run
-            for run in fresh
-            if run.get("head_branch") in (None, ref)
-            and run.get("event") in (None, "workflow_dispatch")
-        ]
-        # run-name carries request_id; only fall back to branch matching after a
-        # grace period so a concurrent dispatch cannot be mistaken for ours.
-        if by_branch and time.monotonic() - started >= 20.0:
-            return max(by_branch, key=lambda run: int(run.get("id") or 0))
+        matches = [run for run in _workflow_runs(client, repo)
+                   if run.get("id") not in known and run.get("display_title") == request.title]
+        if len(matches) > 1:
+            raise IosActionsError(f"多个运行匹配请求 {request.request_id}，停止下载")
+        if matches:
+            run_id = matches[0].get("id")
+            if type(run_id) is not int or run_id <= 0:
+                raise IosActionsError("GitHub API 返回的 run id 无效")
+            request.validate_run(matches[0], run_id)
+            return matches[0]
         if time.monotonic() >= deadline:
             raise IosActionsError(
-                f"已触发 workflow，但在 {wait_seconds:.0f}s 内未发现新 run；请检查 GitHub Actions 页面"
+                f"已触发 workflow，但在 {wait_seconds:.0f}s 内未找到唯一匹配的运行：{request.title}"
             )
         time.sleep(poll_seconds)
 
@@ -727,7 +762,7 @@ def get_run(
     if not isinstance(run, dict):
         raise IosActionsError(f"无法读取 Actions run {run_id}")
     path = str(run.get("path") or "")
-    if path and not path.endswith("/" + workflow_file) and path != workflow_file:
+    if path != f".github/workflows/{workflow_file}" or run.get("id") != run_id:
         raise IosActionsError(
             f"run {run_id} 不是 {workflow_file}（path={path}），拒绝处理"
         )
@@ -739,6 +774,7 @@ def wait_for_run(
     repo: str,
     run_id: int,
     *,
+    request: BuildRequest,
     timeout: float = 7200.0,
     poll_seconds: float = 15.0,
     workflow_file: str = WORKFLOW_FILE,
@@ -748,6 +784,7 @@ def wait_for_run(
     last_heartbeat = started
     while True:
         run = get_run(client, repo, run_id, workflow_file)
+        request.validate_run(run, run_id)
         status = str(run.get("status") or "unknown")
         conclusion = run.get("conclusion")
         url = str(run.get("html_url") or "")
@@ -891,29 +928,12 @@ def verify_file_digest(
 def _sha256sums_expected(sums_path: Path, filename: str) -> str | None:
     if not sums_path.is_file():
         return None
-    for raw in sums_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = re.match(r"^([0-9a-fA-F]{64}) [ *](.+)$", line)
-        if not match:
-            continue
-        expected, name = match.groups()
-        if Path(name.strip()).name == filename:
-            return expected.lower()
-    return None
-
-
-def _checksum_file_expected(checksum_path: Path, filename: str) -> str | None:
-    expected = _sha256sums_expected(checksum_path, filename)
-    if expected is not None:
-        return expected
-    if not checksum_path.is_file():
+    lines = sums_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    matches = [re.fullmatch(r"([0-9a-fA-F]{64}) [ *]" + re.escape(filename), line)
+               for line in lines if line.strip()]
+    if len(matches) != 1 or not matches[0]:
         return None
-    text = checksum_path.read_text(encoding="utf-8-sig", errors="replace").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{64}", text):
-        return text.lower()
-    return None
+    return matches[0].group(1).lower()
 
 
 def is_full_ipa(path: Path) -> bool:
@@ -965,44 +985,51 @@ def _download_artifact(
     return destination
 
 
+def _engine_digest(path: Path, identity: build_manifest.Identity) -> str:
+    validate_engine_ipa(path, identity.version)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            _, binary = build_manifest.ios_executable(archive, identity)
+        return hashlib.sha256(binary).hexdigest()
+    except (OSError, zipfile.BadZipFile, build_manifest.ManifestError) as exc:
+        raise IosActionsError(f"iOS engine-only IPA 与候选清单不符：{exc}") from exc
+
+
 def fetch_artifacts(
     client: GitHubClient,
     repo: str,
     run_id: int,
-    version: str,
+    identity: build_manifest.Identity,
     engine_out: Path,
+    *,
+    pinned_digest: str = "",
+    pin_digest: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
-    version = validate_version(version)
+    version = validate_version(identity.version)
     engine_out = _ensure_under_work_out(engine_out)
     result = client.request_json(
         "GET", f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
     )
-    raw_artifacts = result.get("artifacts") if isinstance(result, dict) else None
-    artifacts = [
-        item
-        for item in (raw_artifacts if isinstance(raw_artifacts, list) else [])
-        if isinstance(item, dict) and not item.get("expired")
-    ]
+    artifacts = result.get("artifacts") if isinstance(result, dict) else None
+    if not isinstance(artifacts, list) or result.get("total_count", len(artifacts)) != len(artifacts):
+        raise IosActionsError("artifact 列表不完整，无法唯一匹配")
     engine_name = engine_artifact_name(version)
-    engine_artifact = next(
-        (item for item in artifacts if item.get("name") == engine_name), None
-    )
-    if engine_artifact is None:
-        pattern_matches = [
-            item
-            for item in artifacts
-            if re.fullmatch(
-                r"ImoutoLife-[0-9A-Za-z][0-9A-Za-z._+-]*-shell-ios-arm64-unsigned",
-                str(item.get("name") or ""),
-            )
-        ]
-        if len(pattern_matches) == 1:
-            engine_artifact = pattern_matches[0]
-    if engine_artifact is None:
-        available = ", ".join(str(item.get("name")) for item in artifacts) or "(无)"
-        raise IosActionsError(
-            f"未找到 artifact {engine_name}；本次 run 的可用 artifact: {available}"
-        )
+    matches = [item for item in artifacts if isinstance(item, dict)
+               and item.get("name") == engine_name and item.get("expired") is False]
+    if len(matches) != 1:
+        raise IosActionsError(f"run {run_id} 应包含唯一未过期的 artifact {engine_name}")
+    engine_artifact = matches[0]
+    owner = engine_artifact.get("workflow_run")
+    if owner is not None and (not isinstance(owner, dict) or owner.get("id") != run_id
+                              or owner.get("head_sha") != identity.git_sha):
+        raise IosActionsError("artifact 所属运行或提交不匹配")
+    digest = engine_artifact.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise IosActionsError("缺少有效的 artifact SHA-256")
+    if pinned_digest and digest != pinned_digest:
+        raise IosActionsError("artifact 摘要与已核验的运行记录不一致")
+    if not pinned_digest and pin_digest is not None:
+        pin_digest(digest)
 
     engine_out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
@@ -1016,44 +1043,12 @@ def fetch_artifacts(
         engine_extract = work_dir / "engine"
         extract_zip_safely(engine_zip, engine_extract)
 
-        ipa_candidates = [
-            path
-            for path in sorted(engine_extract.rglob("*.ipa"))
-            if path.name.startswith("ImoutoLife-")
-            and "-shell-ios-arm64-unsigned" in path.name
-            and "-full" not in path.stem
-            and not is_full_ipa(path)
-        ]
-        expected_name = f"ImoutoLife-{version}-shell-ios-arm64-unsigned.ipa"
-        exact = [path for path in ipa_candidates if path.name == expected_name]
-        if exact:
-            engine_ipa = exact[0]
-        elif len(ipa_candidates) == 1:
-            engine_ipa = ipa_candidates[0]
-        elif not ipa_candidates:
-            raise IosActionsError(
-                f"iOS shell artifact 内未找到 engine-only IPA: {engine_extract}"
-            )
-        else:
-            raise IosActionsError(
-                "iOS shell artifact 内存在多个 engine-only IPA，无法确定使用哪一个: "
-                + ", ".join(
-                    str(path.relative_to(engine_extract)) for path in ipa_candidates
-                )
-            )
-
-        sums_candidates: list[Path] = []
-        local_sums = engine_ipa.parent / "SHA256SUMS.txt"
-        if local_sums.is_file():
-            sums_candidates.append(local_sums)
-        for candidate in sorted(engine_extract.rglob("SHA256SUMS.txt")):
-            if candidate not in sums_candidates:
-                sums_candidates.append(candidate)
-        expected_sum = None
-        for sums in sums_candidates:
-            expected_sum = _checksum_file_expected(sums, engine_ipa.name)
-            if expected_sum:
-                break
+        ipa_candidates = list(engine_extract.rglob("*.ipa"))
+        engine_ipa = engine_extract / f"{engine_name}.ipa"
+        if ipa_candidates != [engine_ipa]:
+            raise IosActionsError("artifact 中没有唯一且版本匹配的 engine-only IPA")
+        sums = engine_extract / "SHA256SUMS.txt"
+        expected_sum = _sha256sums_expected(sums, engine_ipa.name)
         if not expected_sum:
             raise IosActionsError(
                 f"iOS shell artifact 内缺少 {engine_ipa.name} 的 SHA256SUMS.txt 校验条目"
@@ -1064,7 +1059,7 @@ def fetch_artifacts(
                 "iOS shell engine-only IPA SHA-256 与 SHA256SUMS.txt 不一致: "
                 f"expected={expected_sum} actual={actual_sum}"
             )
-        validate_engine_ipa(engine_ipa, version)
+        executable_digest = _engine_digest(engine_ipa, identity)
         _atomic_move(engine_ipa, engine_out)
         log(f"iOS shell engine-only IPA 已保存: {engine_out} ({actual_sum[:16]}…)")
 
@@ -1072,7 +1067,48 @@ def fetch_artifacts(
         "engine_ipa": str(engine_out),
         "engine_sha256": actual_sum,
         "artifact": artifact_label,
+        "artifact_digest": digest,
+        "executable_sha256": executable_digest,
     }
+
+
+def _checkpoint(run_id: int) -> Path:
+    return WORK_OUT / "ios-actions" / "runs" / f"{run_id}.json"
+
+
+def _read_record(path: Path) -> dict[str, object]:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise IosActionsError(f"无法读取已核验的 iOS 运行记录：{path}") from exc
+    if not isinstance(record, dict):
+        raise IosActionsError("iOS 运行记录格式错误")
+    return record
+
+
+def _check_record(record: dict[str, object], expected: dict[str, object]) -> None:
+    mismatch = [k for k, value in expected.items() if record.get(k) != value]
+    if mismatch:
+        raise IosActionsError("iOS 运行记录与候选清单不符：" + ", ".join(mismatch))
+
+
+def verify_receipt(
+    engine: Path, identity: build_manifest.Identity, *, run_id: str = "", request_id: str = "",
+    ref: str = "", repo: str = "",
+) -> dict[str, object]:
+    record = _read_record(engine.with_suffix(".ipa.json"))
+    saved_id = record.get("run_id")
+    if type(saved_id) is not int or saved_id <= 0 or (run_id and str(saved_id) != run_id):
+        raise IosActionsError("iOS 运行 ID 不匹配")
+    request = BuildRequest(resolve_ref(ref), request_id or str(record.get("request_id") or ""), identity)
+    _check_record(record, request.metadata(parse_repo_slug(repo), saved_id))
+    if record != _read_record(_checkpoint(saved_id)):
+        raise IosActionsError("iOS 下载凭据与运行记录不同")
+    if (not re.fullmatch(r"sha256:[a-f0-9]{64}", str(record.get("artifact_digest", "")))
+            or record.get("engine_sha256") != _sha256_file(engine)
+            or record.get("executable_sha256") != _engine_digest(engine, identity)):
+        raise IosActionsError("iOS 下载凭据或 IPA 摘要不匹配")
+    return record
 
 
 def fetch(
@@ -1085,6 +1121,8 @@ def fetch(
     timeout: float = 7800.0,
     poll_seconds: float = 15.0,
     request_id: str = "",
+    expected_sha: str = "",
+    build_number: int | None = None,
     dry_run: bool = False,
     dispatch_only: bool = False,
     run_id_out: Path | None = None,
@@ -1099,7 +1137,24 @@ def fetch(
     engine_out = _ensure_under_work_out(engine_out)
     if run_id_out is not None:
         run_id_out = _ensure_under_work_out(run_id_out)
-    request_id = request_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    if not expected_sha or build_number is None:
+        try:
+            planned = build_manifest.plan(REPO_ROOT, version, ["ios"], dry_run=True)
+        except build_manifest.ManifestError as exc:
+            raise IosActionsError(str(exc)) from exc
+        expected_sha = expected_sha or planned.git_sha
+        if build_number is None:
+            build_number = planned.numbers["ios"]
+    identity = build_manifest.Identity(version, expected_sha, {"ios": build_number})
+    previous = {}
+    if run_id is not None and not dry_run:
+        previous = _read_record(_checkpoint(run_id))
+        request_id = request_id or str(previous.get("request_id") or "")
+    elif not request_id:
+        request_id = uuid.uuid4().hex
+    request = BuildRequest(ref, request_id, identity)
+    if run_id is not None and not dry_run:
+        _check_record(previous, request.metadata(repo, run_id))
     engine_name = engine_artifact_name(version)
     if dry_run:
         log("dry-run: 不会访问网络或修改文件")
@@ -1108,7 +1163,7 @@ def fetch(
             log(f"复用已有 Actions run id={run_id}")
         else:
             log(
-                f"将触发 workflow={WORKFLOW_FILE} inputs={{version: {version}, request_id: {request_id}}}"
+                f"将触发 workflow={WORKFLOW_FILE} {request.title} Git={expected_sha}"
             )
         if dispatch_only:
             log("dispatch-only: 触发后立即返回 run id，不等待或下载产物")
@@ -1147,30 +1202,23 @@ def fetch(
         log(f"GitHub Actions 认证通过: {client.auth.source} ({repo})")
     elif not dispatch_only and rayburst is not None and hasattr(client, "rayburst"):
         client.rayburst = rayburst
-    run_url = ""
+    run_url = str(previous.get("run_url") or "")
     if run_id is None:
         run = dispatch_and_find_run(
             client,
             repo,
-            ref,
-            version,
-            request_id,
+            request,
             poll_seconds=min(poll_seconds, 5.0) if poll_seconds > 0 else 1.0,
-            workflow_file=WORKFLOW_FILE,
         )
         run_id = int(run.get("id") or 0)
         if not run_id:
             raise IosActionsError("GitHub API 返回的 run 缺少 id")
         run_url = str(run.get("html_url") or "")
+        previous = {**request.metadata(repo, run_id), "run_url": run_url}
+        _atomic_write_text(_checkpoint(run_id), json.dumps(previous, indent=2) + "\n")
         log(f"已触发 iOS Actions run #{run.get('run_number', run_id)} (id={run_id}): {run_url}")
     if dispatch_only:
-        payload = {
-            "run_id": run_id,
-            "run_url": run_url,
-            "version": version,
-            "request_id": request_id,
-            "dispatch_only": True,
-        }
+        payload = {**previous, "dispatch_only": True}
         if run_id_out is not None:
             _atomic_write_text(
                 run_id_out, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
@@ -1180,14 +1228,26 @@ def fetch(
         client,
         repo,
         run_id,
+        request=request,
         timeout=timeout,
         poll_seconds=poll_seconds,
         workflow_file=WORKFLOW_FILE,
     )
     log(f"run #{run.get('run_number', run_id)} 完成: {run.get('html_url', '')}")
-    result = fetch_artifacts(client, repo, run_id, version, engine_out)
-    result["run_id"] = run_id
-    result["run_url"] = run.get("html_url", "")
+
+    def pin_digest(digest: str) -> None:
+        # A rerun can replace an artifact under the same run ID while a download is interrupted.
+        record = {**previous, "artifact_digest": digest}
+        _atomic_write_text(_checkpoint(run_id), json.dumps(record, indent=2) + "\n")
+
+    artifact = fetch_artifacts(
+        client, repo, run_id, identity, engine_out,
+        pinned_digest=str(previous.get("artifact_digest") or ""), pin_digest=pin_digest,
+    )
+    result = {**previous, **artifact, "run_url": run.get("html_url", "")}
+    record = json.dumps(result, indent=2) + "\n"
+    _atomic_write_text(_checkpoint(run_id), record)
+    _atomic_write_text(engine_out.with_suffix(".ipa.json"), record)
     return result
 
 
@@ -1259,6 +1319,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=7800.0, help="等待 Actions 完成的秒数")
     parser.add_argument("--poll", type=float, default=15.0, help="轮询间隔秒数")
     parser.add_argument("--request-id", default="", help="用于识别本次 run 的唯一请求 id")
+    parser.add_argument("--expected-sha", default="", help="候选清单中的完整 Git SHA")
+    parser.add_argument("--build-number", type=int, help="候选清单中的 iOS 构建号")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划，不访问网络或写文件")
     parser.add_argument(
         "--dispatch-only",
@@ -1334,6 +1396,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             poll_seconds=args.poll,
             request_id=args.request_id,
+            expected_sha=args.expected_sha,
+            build_number=args.build_number,
             dry_run=args.dry_run,
             dispatch_only=args.dispatch_only,
             run_id_out=Path(args.run_id_out) if args.run_id_out else None,
@@ -1341,10 +1405,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.inject_data_dir and not args.dry_run and not args.dispatch_only:
             engine_ipa_path = Path(str(result["engine_ipa"]))
+            identity = build_manifest.Identity(version, str(result["head_sha"]), {"ios": result["build_number"]})
+            verify_receipt(engine_ipa_path, identity, run_id=str(result["run_id"]),
+                           request_id=str(result["request_id"]), ref=args.ref, repo=args.repo)
             injected_path = (
                 Path(args.inject_out)
                 if args.inject_out
-                else engine_ipa_path.with_name(engine_ipa_path.stem + "-full.ipa")
+                else engine_ipa_path.with_name(identity.filename("ios"))
             )
             inject_into_ipa(
                 engine_ipa_path,
@@ -1359,7 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 130
-    except IosActionsError as exc:
+    except (IosActionsError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.dry_run:

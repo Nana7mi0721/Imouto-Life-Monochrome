@@ -158,12 +158,15 @@ VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_COPYRIGHT}"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VERSION4}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VERSION4}"
+!ifdef IMOUTO_PACKAGE_ID
+VIAddVersionKey /LANG=2052 "Comments" "${IMOUTO_PACKAGE_ID} ${IMOUTO_ZIP_SHA256}"
+!endif
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${SETUP_ICON}"
 !define MUI_UNICON "${SETUP_ICON}"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "安装程序将把游戏安装到您选择的文件夹。$\r$\n$\r$\n游戏存档保存在安装目录的 Data\\Save 中，升级或卸载不会删除编号存档。"
+!define MUI_WELCOMEPAGE_TEXT "安装程序将把游戏安装到您选择的文件夹。$\r$\n$\r$\n游戏存档保存在当前用户的本地应用数据目录中。"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "请选择安装位置。安装程序会在所选位置下建立「${APP_NAME}」游戏文件夹；若所选文件夹本身已使用该名称，则直接安装到其中。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Imouto Life.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
@@ -197,6 +200,12 @@ Section "游戏文件" SEC_GAME
     SetShellVarContext current
     SetOutPath "$INSTDIR"
     SetOverwrite on
+
+    ClearErrors
+    FileOpen $0 "$INSTDIR\.imouto-installed" w
+    IfErrors 0 +2
+        Abort "无法写入安装标记。请确认当前用户可写入 $INSTDIR。"
+    FileClose $0
 
     ; Preserve the previous System.sav while the replacement files are copied.
     IfFileExists "$INSTDIR\Data\Save\System.sav" 0 no_system_backup
@@ -257,6 +266,7 @@ Section "Uninstall"
     Delete "$DESKTOP\${APP_NAME}.lnk"
 
     Delete "$INSTDIR\Imouto Life.exe"
+    Delete "$INSTDIR\.imouto-installed"
     Delete "$INSTDIR\PLAYER_GUIDE.md"
     Delete "$INSTDIR\README.md"
     Delete "$INSTDIR\LICENSE"
@@ -511,6 +521,10 @@ if [ -z "$VERSION" ]; then
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
+if [ -n "${IMOUTO_PACKAGE_ID:-}" ]; then
+    [[ "$IMOUTO_PACKAGE_ID" =~ ^imouto/[0-9a-f]{40}/"$VERSION"/[1-9][0-9]*/$ ]] ||
+        die "invalid IMOUTO_PACKAGE_ID for version $VERSION"
+fi
 
 PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
 "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || \
@@ -974,6 +988,8 @@ try:
         compresslevel=6,
         allowZip64=True,
     ) as zf:
+        if os.environ.get("IMOUTO_PACKAGE_ID"):
+            zf.comment = os.environ["IMOUTO_PACKAGE_ID"].encode("ascii")
         for rel, full in files:
             info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
             is_media_pak = Path(rel).name.lower() == "media.pak"
@@ -1015,9 +1031,14 @@ if [ "$MAKE_NSIS" -eq 1 ]; then
     TMP_NSI_TEMPLATE=""
     NSI_WIN="$(py_path "$NSI_FILE")"
     NSIS_TEMP_WIN="$(py_path "$NSIS_TEMP_DIR")"
+    NSIS_DEFINES=()
+    if [ -n "${IMOUTO_PACKAGE_ID:-}" ]; then
+        ZIP_HASH="$("$PYTHON_BIN" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$(py_path "$ZIP_PATH")")"
+        NSIS_DEFINES=("/DIMOUTO_PACKAGE_ID=$IMOUTO_PACKAGE_ID" "/DIMOUTO_ZIP_SHA256=$ZIP_HASH")
+    fi
     rm -f -- "$SETUP_PATH"
     TEMP="$NSIS_TEMP_WIN" TMP="$NSIS_TEMP_WIN" \
-        MSYS2_ARG_CONV_EXCL='*' "$MAKENSIS" /V2 "$NSI_WIN"
+        MSYS2_ARG_CONV_EXCL='*' "$MAKENSIS" /V2 "${NSIS_DEFINES[@]}" "$NSI_WIN"
     [ -f "$SETUP_PATH" ] || die "NSIS did not create: $SETUP_PATH"
     normalize_exe_integrity "$SETUP_PATH"
     HASH_TARGETS+=("$(py_path "$SETUP_PATH")")

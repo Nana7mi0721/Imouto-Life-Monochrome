@@ -56,8 +56,8 @@ py -3 tools\package_tui.py --profile ios --yes
 
 TUI 会调用 `tools/package/ios_actions.py`：
 
-1. 触发 `ios-shell-unsigned.yml`（默认当前分支，可用 `--ios-ref` 指定分支/标签），等待 run 成功；中断后可用 `--ios-run-id <id>` 复用仍在运行/已完成的 run，不再触发新构建；
-2. 校验 artifact digest、`SHA256SUMS.txt` 与 ZIP CRC，下载到 `work/out/ios-actions/ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa`；
+1. 触发 `ios-shell-unsigned.yml`，传入版本、构建号、请求 ID 和完整 Git SHA。只接受工作流路径、引用、提交和请求标题全部匹配的唯一运行。中断后保留 `work/out/ios-actions/runs/<id>.json`，用相同版本和提交配合 `--ios-run-id <id>` 续跑。
+2. 校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC 和包内身份，下载到 `work/out/ios-actions/ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa`。保留旁边的 `.ipa.json`，本地注入前会重新比对运行记录、下载文件和主程序摘要。
 3. 调用 `tools/package/ios_inject_data.py`（流式注入，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，拒绝本地 `SaveData*.sav`），与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出可重签 full IPA 到 `work/out/dist/shell-ios/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 并更新 `SHA256SUMS.txt`。
 
 artifact 下载优先使用本机 RayBurst（若已安装/配置且可达）：先尝试 Aria2 JSON-RPC（默认 `127.0.0.1:29100`），再尝试 Extension API（默认 `127.0.0.1:29110`）；配置缺失、不可达、取消、超时或失败时自动回退内置 HTTP。配置来源优先级：`config.json` 自动探测 → 未跟踪的 `work/out/rayburst.json`（TUI 菜单 `[r]` 可写入，仅当前用户可读）→ `RAYBURST_*` / `LWSMF_RAYBURST_*` 环境变量 → `--rayburst-port` / `--rayburst-rpc-port` / `--rayburst-dir`。`--no-rayburst` 可强制使用内置 HTTP。

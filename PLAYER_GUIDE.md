@@ -23,11 +23,11 @@
 | 平台 | 发行文件 | 安装与升级说明 |
 | :--- | :--- | :--- |
 | **Windows x64（便携 ZIP）** | `ImoutoLife-<ver>-shell-windows-amd64.zip` | 完整解压到一个可写文件夹后运行主程序（含 `PerMonitorV2` DPI 感知与静默启动外壳）。不要只拖出 exe 单独运行。若以后要手动删掉旧解压目录换新版，请先把里面的 `Data\Save\` 复制出来。 |
-| **Windows x64（NSIS 安装版）** | `ImoutoLife-<ver>-shell-windows-amd64-setup.exe` | 向导默认安装到当前用户目录（`%LOCALAPPDATA%\Programs\` 下，无需管理员权限），也可自选安装目录。覆盖安装和卸载都会保留 `Data\Save\` 存档目录（详见第 5.1 节）。 |
+| **Windows x64（NSIS 安装版）** | `ImoutoLife-<ver>-shell-windows-amd64-setup.exe` | 向导默认安装到当前用户目录，也可自选位置。升级前请先导出存档，并单独保留旧备份。新版存档位置见第 5.1 节。 |
 | **macOS（源码/原生运行）** | 从源码构建 `wolf-shell` | 基于 `wgpu`（Metal 后端）与原生 `rfd` 文件对话框；支持 `gilrs` 手柄与 `~/Library/Application Support/ImoutoLifeMonochrome/` 配置目录。 |
 | **Linux / Steam Deck (x86_64)** | 从源码构建 `wolf-shell` | 基于 `wgpu` 原生窗口，`rfd` 仅启用 `xdg-portal`（不依赖 GTK3，避免 SteamOS/AppImage 冲突），内置 `gilrs` 手柄与虚拟右摇杆准星，配置位于 `~/.config/ImoutoLifeMonochrome/`（或 `$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`）。在 Steam Deck 游戏模式下可直接映射十字键/ABXY/扳机与右摇杆游玩。 |
-| **Android (arm64-v8a)** | `ImoutoLife-<ver>-shell-android-arm64.apk` | 64 位 ARM 设备专用（API 24 / Android 7.0 及以上），仅提供正式签名 Release 包（`shortEdges` 刘海屏适配）。`0.1.3`、`0.1.4` 与 `0.1.5` 使用同一正式签名证书，可直接覆盖安装保留存档。`0.1.2` 及更早版本证书不同，请先用游戏内「导出」备份存档后卸载旧版再安装（卸载会清除应用私有目录里的存档）。 |
-| **iOS (arm64)** | `ImoutoLife-<ver>-shell-ios-arm64-unsigned.ipa` | iOS 15.0+ 的**已注入完整游戏数据**无签名完整包（纯 Rust Metal 壳，不是 engine-only 中间包）。请用 AltStore / SideStore / Sideloadly 等工具自签后安装；已开启「文件」App 与 Finder 文件共享备份。iPhone 与 iPad 均为左右横屏。 |
+| **Android (arm64-v8a)** | `ImoutoLife-<ver>-shell-android-arm64.apk` | 需要 64 位 ARM 设备，Android 8.0（API 26）及以上。升级前请先导出存档。卸载旧版会清除应用私有目录里的存档。 |
+| **iOS (arm64)** | `ImoutoLife-<ver>-shell-ios-arm64-full.ipa` | 需要 iOS 15.0+ 的完整包。请用 AltStore / SideStore / Sideloadly 等工具自签后安装。支持「文件」App 与 Finder 文件共享备份，iPhone 与 iPad 均支持左右横屏。 |
 
 补充说明：
 
@@ -178,15 +178,20 @@
 
 | 平台 | 存档实际位置 | 升级 / 卸载 / 覆盖说明 |
 | :--- | :--- | :--- |
-| **Windows（便携 ZIP / NSIS 安装版）** | 游戏目录下的 **`Data\Save\`**（便携版在解压后的 `ImoutoLife-<ver>-shell-windows-amd64\Data\Save\`；安装版在所选安装目录的 `Data\Save\`） | **NSIS 升级与卸载均保留存档**：升级安装前会把旧 `System.sav` 改名备份，覆盖文件后再恢复回去，编号 `SaveData*.sav` 不动；卸载时会先把整个 `Save` 文件夹移出再删除其余数据文件，最后把 `Save` 放回原处（若 `Save` 被占用无法安全移动，则整个 `Data` 原样保留不删）。**但直接删除整个游戏文件夹会删掉存档**，清理前请手动备份 `Data\Save\`。 |
-| **Android** | 应用私有存储内的 **`Save/`**（`user://Save`，与释放数据的 `user://data` 分开存放） | 覆盖安装升级不会清除已有存档，首次启动释放资源也不会覆盖已有 `Save/`。**但卸载 App 或清除应用数据会删除全部存档**，且普通文件管理器无法直接浏览私有目录——换机或重装前务必用第 5.3 节的「导出」功能备份。 |
-| **iOS** | App 的 `Documents/Save/` 目录（对应前端 `user://Save`） | 已开启 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`。可直接打开系统**「文件」App → 我的 iPhone/iPad → 本游戏目录 → `Save`**（或连接 Mac Finder / Windows iTunes），备份、导出或放回 `.sav` 文件。 |
+| **Windows 便携版** | 主程序旁的 `Data\Save\` | 解压到可写目录。换机时先退出游戏，再复制整个游戏目录。 |
+| **Windows 新版安装版** | `%LOCALAPPDATA%\ImoutoLifeMonochrome\Save\` | 首次启动会检查安装目录里的旧 `Data\Save\`，复制并校验旧档，保留来源。两边都有进度时请选择本次要用的目录。旧版卸载前请把旧目录及同级备份另存到安装目录外。 |
+| **Android** | 应用私有目录 `files/Save/` | 更新资源时保留存档。卸载应用或清除数据前，请先导出到应用外。 |
+| **iOS** | 应用的 `Documents/Save/` | 也可在「文件」中打开「我的 iPhone/iPad」下的本游戏目录，备份或放回存档。 |
+| **macOS** | `~/Library/Application Support/ImoutoLifeMonochrome/Save/` | 位于应用包外。 |
+| **Linux / SteamOS** | `$XDG_DATA_HOME/ImoutoLifeMonochrome/Save/` | 未设置时使用 `~/.local/share/ImoutoLifeMonochrome/Save/`。 |
+
+同一存档目录一次只能由一个游戏实例写入。遇到占用提示，请先关闭另一实例。程序退出后锁会自动释放，无需删除目录中的锁文件。
 
 - **前端偏好与日志目录**：与游戏存档目录分离，存放 `frontend.cfg` 与崩溃黑匣子日志（删除 `frontend.cfg` 不会丢失游戏存档）：
   - **Windows**：`%APPDATA%\ImoutoLifeMonochrome\`（首次启动会自动探测并迁移旧版 Godot 目录中的 `frontend.cfg`）
   - **macOS**：`~/Library/Application Support/ImoutoLifeMonochrome/`
   - **Linux / Steam Deck**：`$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`（未设置时为 `~/.config/ImoutoLifeMonochrome/`）
-  - **iOS**：App `Documents/` 根目录（可在「文件」App 直接查看）
+  - **iOS** 使用应用内的 `Library/Application Support/ImoutoLife/`。首次启动时会查找 `Documents/frontend.cfg`。
 
 ### 5.2 游戏内防误覆盖与自动备份保护
 
@@ -212,23 +217,22 @@
 
 - **导入 ZIP 整包备份（推荐用于跨端迁移）**
   - 适用场景：把 Steam/电脑端存档整体搬到手机、把另一台设备导出的 `ImoutoLife-saves-*.zip` 完整恢复。
-  - 覆盖规则（确认弹窗会明确提示）：替换当前 `Save/` 里的 `System.sav` 与编号槽位；**如果压缩包里缺少某些当前已有的 `.sav` 槽位，这些多出来的槽位会被移除**，让存档目录与备份完全一致。
-  - **自动安全备份**：确认「导入」前，引擎会自动把当前整个 `Save/` 复制备份到**与 `Save/` 同级的 `Save-backup-时间戳` 目录**（Windows 即 `Data\Save-backup-时间戳\`；iOS 在「文件」App 的 `Documents` 下可直接看到该备份文件夹），万一导错可去该目录找回原档。
+  - **ZIP 中缺少的编号槽位会从当前目录移除**。如果 ZIP 中没有 `System.sav`，现有系统档会保留。
 - **导入单个 `.sav` 文件（兼容 Steam / DLsite 原版存档）**
   - 选择任意一个原版 `.sav` 文件后，会弹出「选择目标存档槽」窗口，可指定写入位置：
     - **系统** → 写入 `System.sav`
     - **槽 1 / 槽 2 / 槽 3 / 槽 4** → 分别写入 `SaveData01.sav` / `02` / `03` / `04`
-  - 单个导入**只覆盖你选的那一个目标文件，不会删除其他槽位**，且导入前同样自动备份当前整个 `Save/` 目录。
-  - **进阶小技巧**：如果要导入原版较高编号的槽位（例如原版的 `SaveData05.sav` 或 `SaveData12.sav`），可在电脑上**复制**一份副本改名为 `SaveData01.sav`，再导入到「槽 1」（请不要直接改原存档原件的名字）。
+  - 选择目标后点「预览导入」，核对槽位再确认。单档只写入选中的目标，不会移除其他槽位。原文件无需改名。
 
-#### 导入完成后的必要一步：点「重启游戏」
+#### 确认与恢复
 
-- 导入成功后弹窗提供 **「重启游戏」** 和 **「稍后」** 两个按钮。
-- **强烈建议点「重启游戏」**：它会清空旧的文字排版缓存并重新载入当前场景，立即从磁盘读取刚导入的存档摘要与状态。若点了「稍后」，请回标题重新进入读档页再读取新导入的槽位，不要直接在导入前的旧场景里继续玩并覆盖。
+- 确认框默认选中「取消」。请核对新增、覆盖、保留和将删除的内容。遇到来源、版本或校验和警告时，建议先取消并检查原文件。
+- 确认后，游戏会先把现有系统档和编号存档备份到 `Save` 同级的 `Save-backup-时间戳` 目录，校验成功后才写入。导入成功会自动重新加载。
+- 如果导入中断，请保留 `Save` 及同级备份，重新启动游戏。若提示备份缺失或损坏，请按提示还原原备份，避免手动混用两批进度。
 
 #### 手动复制 Windows 存档的小贴士
 
-- 也可以直接关游戏后手动复制 `.sav` 到 `<游戏目录>\Data\Save\`（格式与 Steam 原版完全互通）。
+- 也可以退出游戏后，按第 5.1 节找到当前版本的存档目录，备份后再复制 `.sav`。
 - 建议只复制编号存档 `SaveData*.sav`；**谨慎覆盖 `System.sav`**，因为它同时保存了全局系统设置与设置进度，跨版本或不同机器混用 `System.sav` 可能带入旧设置。用游戏内「导入」走自动备份流程更稳妥。
 
 ---

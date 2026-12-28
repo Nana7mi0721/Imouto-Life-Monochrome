@@ -15,6 +15,7 @@ pub struct AndroidPlatform;
 
 impl PlatformServices for AndroidPlatform {
     const NAME: &'static str = "android";
+    const PATH_LAYOUT: super::paths::PathLayout = super::paths::PathLayout::Android;
     const IS_MOBILE: bool = mobile::IS_MOBILE;
     const REFRESH_PLATFORM: RefreshPlatform = RefreshPlatform::Android;
 

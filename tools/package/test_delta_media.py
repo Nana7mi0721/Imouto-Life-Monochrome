@@ -41,6 +41,22 @@ def delta_body(
 
 
 class DeltaMediaTests(unittest.TestCase):
+    def test_reused_non_image_media_must_match_source_bytes(self) -> None:
+        scratch = TOOLS_DIR.parents[1] / "work/out"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            rel = "SE/sample.ogg"
+            source = root / "original"
+            source.write_bytes(b"new")
+            stage = root / "media-src"
+            (stage / rel).parent.mkdir(parents=True)
+            (stage / rel).write_bytes(b"old")
+            with self.assertRaisesRegex(SystemExit, "non-image media bytes differ"):
+                delta_media.verify_stage(stage, [rel], {rel: source}, {})
+            (stage / rel).write_bytes(source.read_bytes())
+            delta_media.verify_stage(stage, [rel], {rel: source}, {})
+
     def test_mode2_root_adds_one_delta_level(self) -> None:
         parent = {
             "Picture/a.png": "Picture/b.png",

@@ -279,6 +279,21 @@ class IosShellProjectTests(unittest.TestCase):
 
 
 class IosShellWorkflowTests(unittest.TestCase):
+    def test_workflow_matches_local_candidate(self) -> None:
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("run-name: ios-shell-unsigned ${{ inputs.request_id }} "
+                      "${{ inputs.version }} ${{ inputs.build_number }}", text)
+        self.assertIn("EXPECTED_SHA: ${{ inputs.expected_sha }}", text)
+        self.assertIn('test "$GITHUB_SHA" = "$EXPECTED_SHA"', text)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', text)
+        build = text.index("bash tools/build-shell-ios.sh")
+        for assignment in ("IMOUTO_BUILD_ID=imouto/$EXPECTED_SHA/$VERSION/",
+                           "IMOUTO_IOS_BUILD_NUMBER=$BUILD_NUMBER"):
+            self.assertLess(text.index(assignment), build)
+        package = (REPO_ROOT / "tools/package-shell-ios.sh").read_text(encoding="utf-8")
+        self.assertIn('BUILD_NUMBER="$IMOUTO_IOS_BUILD_NUMBER"', package)
+        self.assertIn('CURRENT_PROJECT_VERSION="$BUILD_NUMBER"', package)
+
     def test_workflow_structure_pins_and_steps(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         if yaml is None:
@@ -345,8 +360,8 @@ class IosShellWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(trigger)
         self.assertEqual(set(trigger.keys()), {"workflow_dispatch"})
         inputs = trigger["workflow_dispatch"]["inputs"]
-        self.assertIn("version", inputs)
-        self.assertIn("request_id", inputs)
+        self.assertEqual(set(inputs), {"version", "request_id", "expected_sha", "build_number"})
+        self.assertTrue(all(value["required"] for value in inputs.values()))
         self.assertEqual(doc["permissions"]["contents"], "read")
 
         job = doc["jobs"]["build"]

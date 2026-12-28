@@ -9,7 +9,9 @@ import http.server
 import io
 import json
 import os
+import plistlib
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -278,6 +280,11 @@ class IosActionsTests(unittest.TestCase):
             prefix="test-ios-actions-", dir=scratch_root
         )
         self.root = Path(self._temporary.name)
+        work_out = mock.patch.multiple(ios_actions, WORK_OUT=self.root, DEFAULT_ENGINE_DIR=self.root / "ios-actions")
+        work_out.start()
+        self.addCleanup(work_out.stop)
+        self.identity = ios_actions.build_manifest.Identity("0.1.6", "a" * 40, {"ios": 106})
+        self.request = ios_actions.BuildRequest("master", "req-123", self.identity)
         app_patcher = mock.patch.object(
             rayburst_downloader, "_detect_rayburst_app_config", return_value={}
         )
@@ -294,6 +301,15 @@ class IosActionsTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temporary.cleanup()
 
+    def run_metadata(self, run_id=42, **overrides):
+        return {
+            "id": run_id, "path": ".github/workflows/ios-shell-unsigned.yml",
+            "head_sha": self.identity.git_sha, "event": "workflow_dispatch",
+            "head_branch": "master", "display_title": self.request.title,
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://example.invalid/run/{run_id}", **overrides,
+        }
+
     def make_engine_ipa(
         self, version: str = "0.1.6", name: str | None = None
     ) -> Path:
@@ -302,8 +318,13 @@ class IosActionsTests(unittest.TestCase):
         make_zip(
             path,
             {
-                "Payload/ImoutoLife.app/Info.plist": b"<plist/>",
-                "Payload/ImoutoLife.app/ImoutoLife": b"\xcf\xfa\xed\xfe-shell",
+                "Payload/ImoutoLife.app/Info.plist": plistlib.dumps({
+                    "CFBundleExecutable": "ImoutoLife", "CFBundleIdentifier": "com.inusuku.imoutolife",
+                    "CFBundleShortVersionString": version, "CFBundleVersion": "106",
+                }),
+                "Payload/ImoutoLife.app/ImoutoLife": (
+                    struct.pack("<II24x", 0xFEEDFACF, 0x0100000C) + self.identity.source_id.encode("ascii")
+                ),
             },
         )
         return path
@@ -470,7 +491,7 @@ class IosActionsTests(unittest.TestCase):
         client = FakeGitHubClient([artifacts], downloads)
         engine_out = self.root / "ios-actions" / "shell-engine.ipa"
 
-        result = ios_actions.fetch_artifacts(client, "org/repo", 777, version, engine_out)
+        result = ios_actions.fetch_artifacts(client, "org/repo", 777, self.identity, engine_out)
 
         self.assertTrue(engine_out.is_file())
         self.assertEqual(engine_out.read_bytes(), inner_bytes)
@@ -479,6 +500,17 @@ class IosActionsTests(unittest.TestCase):
         self.assertEqual(len(client.download_urls), 1)
         leftovers = sorted(p.name for p in engine_out.parent.iterdir())
         self.assertEqual(leftovers, [engine_out.name])
+
+    def test_download_checks_embedded_candidate_before_replacing_engine(self) -> None:
+        artifacts, downloads, _ = self.build_shell_artifact_fixtures()
+        out = self.root / "engine.ipa"
+        out.write_bytes(b"previous")
+        for sha, build in [("b" * 40, 106), ("a" * 40, 107)]:
+            client = FakeGitHubClient([artifacts], downloads)
+            candidate = ios_actions.build_manifest.Identity("0.1.6", sha, {"ios": build})
+            with self.subTest(sha=sha, build=build), self.assertRaisesRegex(ios_actions.IosActionsError, "候选清单"):
+                ios_actions.fetch_artifacts(client, "org/repo", 777, candidate, out)
+            self.assertEqual(out.read_bytes(), b"previous")
 
     def test_fetch_artifacts_rejects_bad_sums_full_ipa_and_traversal(self) -> None:
         version = "0.1.6"
@@ -507,7 +539,7 @@ class IosActionsTests(unittest.TestCase):
             )
             out = self.root / f"out-{len(list(self.root.iterdir()))}" / "engine.ipa"
             with self.assertRaises(ios_actions.IosActionsError) as ctx:
-                ios_actions.fetch_artifacts(client, "org/repo", 778, version, out)
+                ios_actions.fetch_artifacts(client, "org/repo", 778, self.identity, out)
             self.assertFalse(out.exists())
             return str(ctx.exception)
 
@@ -521,6 +553,10 @@ class IosActionsTests(unittest.TestCase):
             ),
         )
         self.assertIn("SHA256SUMS", run_case({ipa_name: inner_bytes}))
+        self.assertIn("engine-only", run_case({ipa_name.replace(version, "0.1.5"): inner_bytes}))
+        self.assertIn("engine-only", run_case({ipa_name: inner_bytes, "duplicate.ipa": inner_bytes}))
+        sums = f"{sha256_bytes(inner_bytes)}  {ipa_name}\n".encode()
+        self.assertIn("SHA256SUMS", run_case({ipa_name: inner_bytes, "SHA256SUMS.txt": sums * 2}))
         traversal_msg = run_case({"../evil.ipa": inner_bytes})
         self.assertTrue("ZIP" in traversal_msg or "路径" in traversal_msg)
         self.assertIn("SHA-256", run_case({ipa_name: inner_bytes}, bad_digest=True))
@@ -545,30 +581,18 @@ class IosActionsTests(unittest.TestCase):
         )
 
     def test_dispatch_and_find_run_matches_request_id(self) -> None:
+        other = self.run_metadata(99, display_title=self.request.title.replace("123", "1234"))
         responses = [
             {"workflow_runs": [{"id": 1}]},
-            {
-                "workflow_runs": [
-                    {"id": 1},
-                    {
-                        "id": 42,
-                        "display_title": "ios-shell-unsigned req-123",
-                        "head_branch": "master",
-                        "event": "workflow_dispatch",
-                    },
-                ]
-            },
+            None,
+            {"workflow_runs": [other]},
+            {"workflow_runs": [other, self.run_metadata()]},
         ]
         client = FakeGitHubClient(responses)
-        run = ios_actions.dispatch_and_find_run(
-            client,
-            "org/repo",
-            "master",
-            "0.1.6",
-            "req-123",
-            wait_seconds=5,
-            poll_seconds=0.01,
-        )
+        with (mock.patch.object(ios_actions.time, "sleep") as sleep,
+              mock.patch.object(ios_actions.time, "monotonic", side_effect=[0, 45])):
+            run = ios_actions.dispatch_and_find_run(client, "org/repo", self.request)
+            sleep.assert_called_once()
         self.assertEqual(run["id"], 42)
         post_calls = [call for call in client.calls if call[0] == "POST"]
         self.assertEqual(len(post_calls), 1)
@@ -578,26 +602,47 @@ class IosActionsTests(unittest.TestCase):
         )
         self.assertEqual(
             post_calls[0][2],
-            {"ref": "master", "inputs": {"version": "0.1.6", "request_id": "req-123"}},
+            {"ref": "master", "inputs": {"version": "0.1.6", "request_id": "req-123",
+                                           "expected_sha": "a" * 40, "build_number": "106"}},
         )
 
+    def test_dispatch_rejects_ambiguous_delayed_stale_or_wrong_runs(self):
+        for runs in (
+            [self.run_metadata(), self.run_metadata(43)],
+            [self.run_metadata(head_sha="b" * 40)],
+            [self.run_metadata(path=".github/workflows/wrong.yml")],
+            [self.run_metadata(event="push")],
+            [self.run_metadata(head_branch="other")],
+            [self.run_metadata(display_title=self.request.title.replace("0.1.6", "0.1.5"))],
+            [self.run_metadata(display_title="ios-shell-unsigned req-123")],
+            [],
+        ):
+            client = FakeGitHubClient([{"workflow_runs": []}, None, {"workflow_runs": runs}])
+            with self.subTest(runs=runs), self.assertRaises(ios_actions.IosActionsError):
+                ios_actions.dispatch_and_find_run(client, "org/repo", self.request, wait_seconds=0)
+
+    def test_fetch_artifacts_rejects_old_ambiguous_expired_or_mismatched_run(self):
+        artifacts, downloads, _ = self.build_shell_artifact_fixtures()
+        item = artifacts["artifacts"][0]
+        for entries in ([dict(item, name=ios_actions.engine_artifact_name("0.1.5"))], [item, item],
+                        [dict(item, expired=True)], [dict(item, digest=None)],
+                        [dict(item, workflow_run={"id": 99, "head_sha": "a" * 40})]):
+            client = FakeGitHubClient([{"artifacts": entries}], downloads)
+            with self.subTest(entries=entries), self.assertRaises(ios_actions.IosActionsError):
+                ios_actions.fetch_artifacts(client, "org/repo", 777, self.identity, self.root / "engine.ipa")
+            self.assertFalse(client.download_urls)
+
     def test_wait_for_run_success_failure_and_timeout(self) -> None:
-        ok_run = {
-            "status": "completed",
-            "conclusion": "success",
-            "path": ".github/workflows/ios-shell-unsigned.yml",
-            "run_number": 12,
-            "html_url": "https://example.invalid/run/42",
-        }
+        ok_run = self.run_metadata()
         client = FakeGitHubClient(
             [
-                {"status": "queued", "path": ".github/workflows/ios-shell-unsigned.yml"},
+                self.run_metadata(status="queued"),
                 ok_run,
             ]
         )
         with mock.patch.object(ios_actions.time, "sleep"):
             run = ios_actions.wait_for_run(
-                client, "org/repo", 42, timeout=60, poll_seconds=0.01
+                client, "org/repo", 42, request=self.request, timeout=60, poll_seconds=0.01
             )
         self.assertEqual(run["conclusion"], "success")
 
@@ -614,11 +659,11 @@ class IosActionsTests(unittest.TestCase):
         with mock.patch.object(ios_actions.time, "sleep"):
             with self.assertRaises(ios_actions.IosActionsError) as ctx:
                 ios_actions.wait_for_run(
-                    failed_client, "org/repo", 42, timeout=60, poll_seconds=0.01
+                    failed_client, "org/repo", 42, request=self.request, timeout=60, poll_seconds=0.01
                 )
         self.assertIn("Package engine-only unsigned IPA", str(ctx.exception))
 
-        stuck = {"status": "in_progress", "path": ".github/workflows/ios-shell-unsigned.yml"}
+        stuck = self.run_metadata(status="in_progress")
         timeout_client = FakeGitHubClient([stuck])
         with (
             mock.patch.object(ios_actions.time, "sleep"),
@@ -626,7 +671,7 @@ class IosActionsTests(unittest.TestCase):
         ):
             with self.assertRaises(ios_actions.IosActionsError):
                 ios_actions.wait_for_run(
-                    timeout_client, "org/repo", 42, timeout=10, poll_seconds=0.01
+                    timeout_client, "org/repo", 42, request=self.request, timeout=10, poll_seconds=0.01
                 )
 
     def test_get_run_rejects_other_workflow(self) -> None:
@@ -639,30 +684,38 @@ class IosActionsTests(unittest.TestCase):
     def test_fetch_end_to_end_with_run_id_and_reject_non_positive(self) -> None:
         version = "0.1.6"
         artifacts, downloads, _ = self.build_shell_artifact_fixtures(version)
-        run = {
-            "status": "completed",
-            "conclusion": "success",
-            "path": ".github/workflows/ios-shell-unsigned.yml",
-            "run_number": 12,
-            "html_url": "https://example.invalid/run/777",
-        }
-        client = FakeGitHubClient([run, artifacts], downloads)
+        run = self.run_metadata(777)
+        client = FakeGitHubClient([{"workflow_runs": []}, None, {"workflow_runs": [run]}, run, artifacts], downloads)
         engine_out = self.root / "ios-actions" / "engine.ipa"
+        args = dict(version=version, ref="master", repo="org/repo", engine_out=engine_out,
+                    build_number=106, expected_sha=self.identity.git_sha, client=client)
+        pending = ios_actions.fetch(**args, dispatch_only=True, request_id="req-123")
+        self.assertEqual(pending["run_id"], 777)
         result = ios_actions.fetch(
-            version=version,
-            ref="master",
-            repo="org/repo",
-            engine_out=engine_out,
+            **args,
             run_id=777,
             timeout=60,
             poll_seconds=0.01,
-            request_id="",
-            dry_run=False,
-            client=client,
         )
         self.assertEqual(result["run_id"], 777)
         self.assertEqual(result["run_url"], "https://example.invalid/run/777")
         self.assertTrue(engine_out.is_file())
+        self.assertEqual(len([c for c in client.calls if c[0] == "POST"]), 1)
+        receipt = ios_actions.verify_receipt(engine_out, self.identity, run_id="777", ref="master", repo="org/repo")
+        self.assertEqual(receipt["request_id"], "req-123")
+        for mismatch in ({"request_id": "req-other"}, {"ref": "other"}, {"build_number": 107},
+                         {"expected_sha": "b" * 40}, {"version": "0.1.5"}):
+            with self.subTest(mismatch=mismatch), self.assertRaises(ios_actions.IosActionsError):
+                ios_actions.fetch(**{**args, **mismatch}, run_id=777)
+        for wrong in (self.run_metadata(778), self.run_metadata(777, head_sha="b" * 40)):
+            with self.assertRaises(ios_actions.IosActionsError):
+                ios_actions.fetch(**{**args, "client": FakeGitHubClient([wrong])}, run_id=777)
+        artifacts["artifacts"][0]["digest"] = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(ios_actions.IosActionsError, "摘要"):
+            ios_actions.fetch(**{**args, "client": FakeGitHubClient([run, artifacts])}, run_id=777)
+        engine_out.write_bytes(b"old")
+        with self.assertRaises(ios_actions.IosActionsError):
+            ios_actions.verify_receipt(engine_out, self.identity, ref="master", repo="org/repo")
 
         with self.assertRaises(ios_actions.IosActionsError):
             ios_actions.fetch(
@@ -673,6 +726,26 @@ class IosActionsTests(unittest.TestCase):
                 run_id=0,
                 client=FakeGitHubClient(),
             )
+
+    def test_interrupted_download_pins_digest_before_retry(self) -> None:
+        artifacts, downloads, inner = self.build_shell_artifact_fixtures()
+        run = self.run_metadata(778)
+        engine = self.root / "ios-actions" / "engine.ipa"
+        args = dict(version="0.1.6", ref="master", repo="org/repo", engine_out=engine,
+                    build_number=106, expected_sha=self.identity.git_sha)
+        first = FakeGitHubClient([{"workflow_runs": []}, None, {"workflow_runs": [run]}, run, artifacts])
+        with mock.patch.object(first, "download", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            ios_actions.fetch(**args, request_id="req-123", client=first)
+        self.assertFalse(engine.exists())
+        changed = dict(artifacts["artifacts"][0], digest="sha256:" + "f" * 64)
+        wrong = FakeGitHubClient([run, {"artifacts": [changed]}])
+        with self.assertRaisesRegex(ios_actions.IosActionsError, "摘要"):
+            ios_actions.fetch(**args, run_id=778, client=wrong)
+        self.assertFalse(wrong.download_urls)
+        retry = FakeGitHubClient([run, artifacts], downloads)
+        ios_actions.fetch(**args, run_id=778, client=retry)
+        self.assertTrue(all(method == "GET" for method, _, _ in retry.calls))
+        self.assertEqual(engine.read_bytes(), inner)
 
     def test_redirect_handler_only_strips_auth_cross_host(self) -> None:
         handler = ios_actions._AuthStrippingRedirectHandler()
@@ -877,6 +950,8 @@ class IosActionsTests(unittest.TestCase):
                 timeout=60.0,
                 poll_seconds=1.0,
                 request_id="req-test",
+                expected_sha=self.identity.git_sha,
+                build_number=106,
                 dry_run=False,
                 dispatch_only=True,
                 run_id_out=run_id_out,

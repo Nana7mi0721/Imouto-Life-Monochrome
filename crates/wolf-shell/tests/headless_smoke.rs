@@ -39,7 +39,7 @@ fn headless_session_rejects_missing_data_cleanly() {
 
     let err = ShellSession::run_headless(&opts).expect_err("missing data root must return Err");
     assert!(
-        err.contains("does not exist") || err.contains("cannot load"),
+        err.contains("CommonEvent.dat") && err.contains("--data-root"),
         "unexpected error message: {err}"
     );
 

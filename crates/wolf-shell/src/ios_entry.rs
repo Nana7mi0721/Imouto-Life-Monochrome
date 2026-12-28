@@ -115,7 +115,7 @@ pub fn cancel_picker() {
 mod imp {
     #![allow(unsafe_code)]
 
-    use super::{build_ios_launch_options, ensure_ios_save_dir_and_seed_system_save};
+    use super::build_ios_launch_options;
     use crate::mobile_host::{deliver_ios_picker_callback, lock_host_bridge, MobilePickerKind};
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::path::PathBuf;
@@ -319,12 +319,6 @@ mod imp {
             .clone()
             .unwrap_or_else(|| super::ios_config_dir(&home));
         let _ = std::fs::create_dir_all(&config_dir);
-
-        if let Some(save_dir) = opts.save_dir.as_deref() {
-            if let Err(err) = ensure_ios_save_dir_and_seed_system_save(&data_root, save_dir) {
-                eprintln!("[wolf-shell] iOS initial save seed warning: {err}");
-            }
-        }
 
         match crate::app::run_ios(opts) {
             Ok(()) => 0,

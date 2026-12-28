@@ -26,6 +26,16 @@ import package_tui  # noqa: E402
 
 
 class PackageTuiTests(unittest.TestCase):
+    def save_dispatch(self, cmd, run_id=778899):
+        def arg(flag):
+            return cmd.argv[cmd.argv.index(flag) + 1]
+
+        payload = {"run_id": run_id, "request_id": arg("--request-id"), "version": arg("--version"),
+                   "head_sha": arg("--expected-sha"), "build_number": int(arg("--build-number"))}
+        path = Path(arg("--run-id-out"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
     def setUp(self) -> None:
         scratch_root = REPO_ROOT / "work" / "out"
         scratch_root.mkdir(parents=True, exist_ok=True)
@@ -304,9 +314,7 @@ class PackageTuiTests(unittest.TestCase):
         def fake_run(cmd: package_tui.Command, _session: str) -> int:
             recorded.append(cmd)
             if cmd.profile == "ios-actions-dispatch":
-                out_path = Path(cmd.argv[cmd.argv.index("--run-id-out") + 1])
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(json.dumps({"run_id": 778899}), encoding="utf-8")
+                self.save_dispatch(cmd)
             if cmd.profile == "windows":
                 delta_dir = self.root / "work/out/delta" / f"shell-{ver}"
                 (delta_dir / "media-src").mkdir(parents=True, exist_ok=True)
@@ -369,6 +377,9 @@ class PackageTuiTests(unittest.TestCase):
             ),
             mock.patch.object(package_tui, "rust_target_installed", return_value=True),
             mock.patch.object(package_tui, "run_command", side_effect=fake_run),
+            mock.patch.object(package_tui.build_manifest, "git_sha", return_value="a" * 40),
+            mock.patch.object(package_tui.build_manifest, "Batch") as batch,
+            mock.patch.object(package_tui.ios_actions, "verify_receipt") as receipt,
             mock.patch.object(package_tui, "verify_many", side_effect=fake_verify),
             redirect_stdout(io.StringIO()),
         ):
@@ -386,6 +397,14 @@ class PackageTuiTests(unittest.TestCase):
             ],
         )
         by_profile = {cmd.profile: cmd.argv for cmd in recorded}
+        self.assertEqual([call.args[0] for call in batch.return_value.record.call_args_list],
+                         ["windows", "android", "ios"])
+        self.assertEqual(receipt.call_args.kwargs["run_id"], "778899")
+        self.assertIn("--version-code", by_profile["android"])
+        for flag in ("--request-id", "--expected-sha", "--build-number"):
+            dispatch = by_profile["ios-actions-dispatch"]
+            follow = by_profile["ios-actions"]
+            self.assertEqual(dispatch[dispatch.index(flag) + 1], follow[follow.index(flag) + 1])
         self.assertIn("--pack-media", by_profile["windows"])
         self.assertIn("--release", by_profile["android"])
         self.assertNotIn("--debug", by_profile["android"])
@@ -414,6 +433,43 @@ class PackageTuiTests(unittest.TestCase):
             sums.read_text(encoding="utf-8"),
         )
         self.assertEqual(verified, [["windows", "android", "ios"]])
+
+    def test_manual_ios_injection_and_verification_share_full_ipa_destination(self):
+        engine = self.root / "work/out/ios-actions/unsigned.ipa"
+        opts = package_tui.Options(version="0.2.0", data_root="Data", ios_ipa=str(engine))
+        with mock.patch.object(package_tui, "REPO_ROOT", self.root):
+            command, = package_tui.build_commands("ios-inject", opts, "bash")
+            output = Path(command.argv[command.argv.index("--out") + 1])
+            self.assertEqual(output, package_tui._candidate_path("ios", opts))
+            self.assertEqual(output, self.root / "work/out/dist/shell-ios/0.2.0/ImoutoLife-0.2.0-shell-ios-arm64-full.ipa")
+            self.assertNotEqual(output.parent, engine.parent)
+
+    def test_missing_dispatch_record_or_download_receipt_stops_before_injection(self):
+        ipa = self.root / "engine.ipa"
+        ipa.write_bytes(b"old")
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        (data / "media.pak").write_bytes(b"pak")
+        opts = package_tui.Options(version="0.2.0", data_root=str(data), yes=True, ios_ipa=str(ipa))
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui, "WORK_OUT", self.root / "work/out"),
+            mock.patch.object(package_tui, "save_config"),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "print_environment"),
+            mock.patch.object(package_tui, "preflight", return_value=([], [])),
+            mock.patch.object(package_tui.build_manifest, "git_sha", return_value="a" * 40),
+            mock.patch.object(package_tui.build_manifest, "Batch") as batch,
+            mock.patch.object(package_tui, "run_command", return_value=0) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(package_tui.run_profile("release", opts), 2)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0].profile, "ios-actions-dispatch")
+            run.reset_mock()
+            self.assertEqual(package_tui.run_profile("ios-inject", opts), 2)
+            run.assert_not_called()
+            batch.return_value.record.assert_not_called()
 
     def test_ios_profile_commands_use_actions_then_ios_inject_data(self) -> None:
         data = self.root / "Data"
@@ -1053,6 +1109,12 @@ class PackageTuiTests(unittest.TestCase):
 
             def fake_run(cmd: package_tui.Command, _session: str) -> int:
                 executed.append(cmd.profile)
+                if cmd.profile == "ios-actions-dispatch":
+                    self.save_dispatch(cmd)
+                if cmd.profile == "ios-inject":
+                    path = Path(cmd.argv[cmd.argv.index("--out") + 1])
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"full")
                 if cmd.profile == "android":
                     return 17
                 return 0
@@ -1062,7 +1124,7 @@ class PackageTuiTests(unittest.TestCase):
                 return 0
 
             opts = package_tui.Options(
-                version=ver, data_root=str(data_root), yes=yes, verify=True
+                version=ver, data_root=str(data_root), yes=yes, verify=True, force=True
             )
             fake_stdin = mock.MagicMock()
             fake_stdin.isatty.return_value = True
@@ -1105,6 +1167,9 @@ class PackageTuiTests(unittest.TestCase):
                     ),
                     (package_tui, "rust_target_installed", {"return_value": True}),
                     (package_tui, "run_command", {"side_effect": fake_run}),
+                    (package_tui.build_manifest, "git_sha", {"return_value": "a" * 40}),
+                    (package_tui.build_manifest, "Batch", {}),
+                    (package_tui.ios_actions, "verify_receipt", {}),
                     (package_tui, "verify_many", {"side_effect": fake_verify}),
                     (package_tui.sys, "stdin", {"new": fake_stdin}),
                     (package_tui, "prompt_yes", {"return_value": prompt_continue}),
@@ -1203,8 +1268,13 @@ class PackageTuiTests(unittest.TestCase):
         self.assertEqual(summary.failed, 0)
         self.assertGreaterEqual(summary.hashed, 1)
 
-        with mock.patch.object(package_tui, "print_environment"):
+        with mock.patch.object(package_tui, "print_environment"), mock.patch.object(
+            package_tui.build_manifest, "verify", return_value=1
+        ) as verify:
             rc = package_tui.verify_many(["ios"], opts, strict=True)
+            self.assertEqual(verify.call_args.args[2], {"ios": full_ipa})
+            verify.side_effect = package_tui.build_manifest.ManifestError("old IPA")
+            self.assertEqual(package_tui.verify_many(["ios"], opts, strict=True), 1)
         self.assertEqual(rc, 0)
 
         # Verify release_audit platform mapping for windows/android/ios.

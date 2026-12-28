@@ -24,6 +24,7 @@ SCRIPT_PATH = REPO_ROOT / "tools" / "package-shell.sh"
 MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
 
 sys.path.insert(0, str(PACKAGE_DIR))
+import build_manifest  # noqa: E402
 import release_data  # noqa: E402
 
 
@@ -371,6 +372,25 @@ class PackageShellTests(unittest.TestCase):
         expected_line = f"{expected_hash}  {zip_path.name}\n"
         self.assertEqual(raw_sums.decode("utf-8"), expected_line)
 
+    def test_portable_zip_rejects_package_id_for_another_version(self) -> None:
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        identity = build_manifest.Identity("0.1.5", "a" * 40, {"windows": 201})
+        out_dir = self.root / "dist"
+        result = subprocess.run(
+            [
+                _require_bash(), str(SCRIPT_PATH), "--version", "0.2.0",
+                "--skip-build", "--exe", str(mock_exe), "--data-root", str(mock_data),
+                "--system-save", str(clean_sys), "--out-dir", str(out_dir),
+            ],
+            cwd=REPO_ROOT,
+            env=dict(os.environ, IMOUTO_PACKAGE_ID=identity.package_id("windows")),
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"invalid IMOUTO_PACKAGE_ID", result.stderr)
+        self.assertFalse(out_dir.exists())
+
     def test_nsis_fails_clearly_when_makensis_missing(self) -> None:
         bash = _require_bash()
         mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
@@ -420,6 +440,8 @@ class PackageShellTests(unittest.TestCase):
         mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
         out_dir = self.root / "dist-nsis"
         version = "9.9.9-nsis"
+        identity = build_manifest.Identity(version, "b" * 40, {"windows": 201})
+        package_id = identity.package_id("windows")
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
         nsi_artifact = (
             REPO_ROOT / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
@@ -445,6 +467,7 @@ class PackageShellTests(unittest.TestCase):
                     makensis,
                 ],
                 cwd=REPO_ROOT,
+                env=dict(os.environ, IMOUTO_PACKAGE_ID=package_id),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -470,6 +493,12 @@ class PackageShellTests(unittest.TestCase):
         self.assertNotIn(b"\r", raw_sums)
         zip_hash = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         setup_hash = hashlib.sha256(setup_path.read_bytes()).hexdigest()
+        with zipfile.ZipFile(zip_path) as archive:
+            self.assertEqual(archive.comment, package_id.encode("ascii"))
+        _, version_block = build_manifest._pe_version(
+            setup_path.read_bytes(), version, installer=True
+        )
+        self.assertIn(f"{package_id} {zip_hash}\0".encode("utf-16le"), version_block)
         expected = (
             f"{zip_hash}  {zip_path.name}\n"
             f"{setup_hash}  {setup_path.name}\n"

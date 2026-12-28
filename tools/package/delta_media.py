@@ -907,6 +907,8 @@ def verify_bodies(
     depths: dict[str, int] = {}
     for rel in selected:
         if Path(rel).suffix.lower() not in IMAGE_EXTENSIONS:
+            if bodies[rel] != sources[rel].read_bytes():
+                fail(f"non-image media bytes differ from source: {rel}")
             modes["non_image"] += 1
             depths[rel] = 0
             continue

@@ -14,6 +14,7 @@ pub struct IosPlatform;
 
 impl PlatformServices for IosPlatform {
     const NAME: &'static str = "ios";
+    const PATH_LAYOUT: super::paths::PathLayout = super::paths::PathLayout::Ios;
     const IS_MOBILE: bool = mobile::IS_MOBILE;
     const REFRESH_PLATFORM: RefreshPlatform = RefreshPlatform::Ios;
 
@@ -34,8 +35,7 @@ impl PlatformServices for IosPlatform {
     }
 
     fn config_dir() -> Option<PathBuf> {
-        // iOS always stores `frontend.cfg` inside the app sandbox `save_dir`
-        // supplied by `ios_entry`.
+        // The host supplies a sandbox configuration directory outside Documents.
         None
     }
 
