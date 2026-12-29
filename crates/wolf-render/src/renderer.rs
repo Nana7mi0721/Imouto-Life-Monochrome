@@ -282,6 +282,9 @@ pub struct Renderer {
     adapter_info: wgpu::AdapterInfo,
     device_lost: Arc<AtomicBool>,
     validation_errors: Arc<AtomicU64>,
+    surface_lost: bool,
+    failed_acquisitions: u8,
+    last_present_succeeded: bool,
 
     /// `None` for the offscreen renderer or after `detach_surface`.
     surface: Option<wgpu::Surface<'static>>,
@@ -944,6 +947,9 @@ impl Renderer {
             adapter_info,
             device_lost,
             validation_errors,
+            surface_lost: false,
+            failed_acquisitions: 0,
+            last_present_succeeded: false,
             surface,
             config,
             swapchain_format,
@@ -1478,6 +1484,18 @@ impl Renderer {
         self.device_lost.load(Ordering::Acquire)
     }
 
+    /// A lost surface must be replaced before submitting more frames.
+    #[must_use]
+    pub fn needs_surface_recreation(&self) -> bool {
+        self.surface_lost
+    }
+
+    /// Skipped or lost frames must not replenish the host's recovery budget.
+    #[must_use]
+    pub fn last_present_succeeded(&self) -> bool {
+        self.last_present_succeeded && !self.is_device_lost()
+    }
+
     /// Read and clear the device-lost flag.
     #[must_use]
     pub fn take_device_lost(&mut self) -> bool {
@@ -1500,6 +1518,7 @@ impl Renderer {
     pub fn detach_surface(&mut self) {
         self.surface = None;
         self.config = None;
+        self.last_present_succeeded = false;
         self.clear_frozen_frame();
     }
 
@@ -1522,6 +1541,9 @@ impl Renderer {
         self.scaler = Scaler::new(size.width, size.height);
         self.surface = Some(surface);
         self.config = Some(config);
+        self.surface_lost = false;
+        self.failed_acquisitions = 0;
+        self.last_present_succeeded = false;
 
         if format != self.swapchain_format {
             self.sync_swapchain_format(format);
@@ -1606,7 +1628,11 @@ impl Renderer {
     }
 
     fn reconfigure(&mut self) {
-        if self.is_device_lost() || self.size.width == 0 || self.size.height == 0 {
+        if self.is_device_lost()
+            || self.surface_lost
+            || self.size.width == 0
+            || self.size.height == 0
+        {
             return;
         }
         let max_dim = self.device.limits().max_texture_dimension_2d;
@@ -1639,16 +1665,13 @@ impl Renderer {
             })
     }
 
-    /// Re-query surface capabilities and reconfigure the swapchain on foreground
-    /// return after `Resumed` (or to recover `Lost`/`Outdated`).
-    ///
-    /// Reconciles format, alpha mode, present mode, and clamped size against fresh
-    /// `surface.get_capabilities` before calling `surface.configure`, updates
-    /// `ui_text` screen size, and rebuilds swapchain-dependent pipelines if the
-    /// surface format changed. No-op when device is lost, size is zero, or no
-    /// surface is attached (e.g. headless offscreen).
+    /// A lost surface must be recreated before configuring it again.
     pub fn reconfigure_surface(&mut self) {
-        if self.is_device_lost() || self.size.width == 0 || self.size.height == 0 {
+        if self.is_device_lost()
+            || self.surface_lost
+            || self.size.width == 0
+            || self.size.height == 0
+        {
             return;
         }
         let Some(surface) = self.surface.as_ref() else {
@@ -1664,12 +1687,16 @@ impl Renderer {
                     fresh
                 } else {
                     self.config = Some(config);
+                    self.surface_lost = true;
                     return;
                 }
             }
             None => match build_surface_configuration(&caps, self.size, max_dim) {
                 Ok(fresh) => fresh,
-                Err(_) => return,
+                Err(_) => {
+                    self.surface_lost = true;
+                    return;
+                }
             },
         };
         surface.configure(&self.device, &config);
@@ -2318,14 +2345,10 @@ impl Renderer {
         self.frozen.is_some()
     }
 
-    /// Render the queued batch and put it on screen.
-    ///
-    /// Surface errors are handled, not returned: a 2D game has nothing useful
-    /// to do about `Outdated`/`Lost` beyond reconfiguring (done here) and
-    /// `Timeout`/`Occluded` beyond skipping the frame. A hard failure surfaces
-    /// on the next acquire anyway, where the caller's loop will see it.
+    /// After a failed acquire, check device and surface loss before retrying.
     pub fn present(&mut self) {
-        if self.is_device_lost() {
+        self.last_present_succeeded = false;
+        if self.is_device_lost() || self.surface_lost {
             return;
         }
         if self.surface.is_some() && (self.size.width == 0 || self.size.height == 0) {
@@ -2380,6 +2403,7 @@ impl Renderer {
         } else {
             self.queue.submit(Some(encoder.finish()));
         }
+        self.last_present_succeeded = true;
         self.freeze_pending_guard = false;
 
         // Release the frozen snapshot after `FROZEN_IDLE_RELEASE_FRAMES` idle frames
@@ -2637,55 +2661,38 @@ impl Renderer {
     }
 
     fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
-        // `take` rather than `as_ref` so the borrow checker lets us call
-        // `surface.configure` (which needs `&self.device`) in the Outdated arm.
-        let surface = self.surface.take()?;
-        let mut updated_format: Option<wgpu::TextureFormat> = None;
-        let mut updated_target: Option<[u32; 2]> = None;
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
-            // Suboptimal still hands us a usable image; showing one slightly
-            // mis-sized frame beats stalling the game loop.
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let max_dim = self.device.limits().max_texture_dimension_2d;
-                let caps = surface.get_capabilities(&self.adapter);
-                if let Some(config) = self.config.as_mut() {
-                    if reconcile_surface_config(config, &caps, self.size, max_dim) {
-                        surface.configure(&self.device, config);
-                        if config.format != self.swapchain_format {
-                            updated_format = Some(config.format);
-                        } else {
-                            updated_target = Some([config.width, config.height]);
-                        }
-                    } else {
-                        let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
-                        if should_log_rate_limited(count) {
-                            eprintln!(
-                                "[wolf-render] surface reconfigure skipped after Outdated/Lost: \
-                                 adapter reported no compatible surface formats (#{count})"
-                            );
-                        }
-                    }
-                }
+        let result = self.surface.as_ref()?.get_current_texture();
+        match result {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                self.failed_acquisitions = 0;
+                Some(t)
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.failed_acquisitions = 0;
                 None
             }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
-                if should_log_rate_limited(count) {
-                    eprintln!("[wolf-render] surface acquire returned Validation error (#{count})");
-                }
+            other => {
+                self.handle_acquire_failure(other);
                 None
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
-        };
-        self.surface = Some(surface);
-        if let Some(format) = updated_format {
-            self.sync_swapchain_format(format);
-        } else if let Some(target) = updated_target {
-            self.update_text_screen_size(target);
         }
-        frame
+    }
+
+    fn handle_acquire_failure(&mut self, failure: wgpu::CurrentSurfaceTexture) {
+        // wgpu requires a fresh surface after Lost. Outdated can recover in place,
+        // but a permanently invalid swapchain must reach the host's bounded retry path.
+        self.failed_acquisitions = self.failed_acquisitions.saturating_add(1);
+        self.surface_lost =
+            matches!(failure, wgpu::CurrentSurfaceTexture::Lost) || self.failed_acquisitions >= 5;
+        if matches!(failure, wgpu::CurrentSurfaceTexture::Validation) {
+            let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
+            if should_log_rate_limited(count) {
+                eprintln!("[wolf-render] surface acquire returned Validation error (#{count})");
+            }
+        } else if !self.surface_lost && !matches!(failure, wgpu::CurrentSurfaceTexture::Timeout) {
+            self.reconfigure_surface();
+        }
     }
 }
 
@@ -5723,6 +5730,36 @@ mod tests {
         renderer.set_ui_overlay_layers(&[(&bad_only, &[]), (&good_only, &[])]);
         assert_eq!(renderer.ui_sdf_ranges.len(), 1);
         assert_eq!(renderer.ui_layer_sdf_ranges, vec![0..0, 0..1]);
+    }
+
+    #[test]
+    fn lost_surface_requires_recreation_and_validation_retries_are_bounded() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.present();
+        assert!(renderer.last_present_succeeded());
+        renderer.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Outdated);
+        assert!(!renderer.needs_surface_recreation());
+        for _ in 0..4 {
+            renderer.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Validation);
+        }
+        assert!(renderer.needs_surface_recreation());
+        assert!(!renderer.is_device_lost());
+        renderer.present();
+        assert!(!renderer.last_present_succeeded());
+        let mut fresh = Renderer::new_offscreen().expect("replacement");
+        fresh.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Lost);
+        assert!(fresh.needs_surface_recreation());
+        assert!(!fresh.is_device_lost());
+        let mut timed_out = Renderer::new_offscreen().expect("timeout renderer");
+        for _ in 0..4 {
+            timed_out.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Timeout);
+            assert!(!timed_out.needs_surface_recreation());
+        }
+        timed_out.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Timeout);
+        assert!(timed_out.needs_surface_recreation());
+        assert!(!timed_out.is_device_lost());
     }
 
     #[test]

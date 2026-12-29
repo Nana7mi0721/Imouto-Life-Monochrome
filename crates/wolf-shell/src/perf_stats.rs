@@ -8,11 +8,13 @@
 //!   which is independent of 4 KiB vs 16 KiB Android page sizes.
 //! * Other platforms: returns `None`.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Frame/step duration threshold (16 ms) above which a frame counts as a perf spike.
 pub const PERF_SPIKE_THRESHOLD_US: u64 = 16_000;
@@ -25,9 +27,7 @@ pub const RSS_SAMPLE_INTERVAL_FRAMES: u64 = 30;
 /// running in interactive (non-benchmark) mode (~10 s at 60 Hz).
 pub const INTERACTIVE_RSS_SAMPLE_INTERVAL_FRAMES: u64 = 600;
 
-/// Maximum per-frame timing samples retained in interactive (non-benchmark) mode
-/// (60 seconds at 60 Hz ≈ 57 KiB total), preventing unbounded memory growth during long
-/// sessions.
+/// Limit per independent timing window. Only benchmark logic/step timings are unbounded.
 pub const INTERACTIVE_MAX_SAMPLES: usize = 3_600;
 
 /// 60 Hz logic frame floor in microseconds used when clamping 1% low FPS.
@@ -250,6 +250,38 @@ pub fn current_process_rss_bytes() -> Option<u64> {
     CurrentPlatform::process_rss_bytes()
 }
 
+#[derive(Clone, Debug, Default)]
+struct TimingWindow {
+    recent_us: VecDeque<u64>,
+    samples: u64,
+    lifetime_max_us: Option<u64>,
+}
+
+impl TimingWindow {
+    fn record(&mut self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        if self.recent_us.len() == INTERACTIVE_MAX_SAMPLES {
+            self.recent_us.pop_front();
+        }
+        self.recent_us.push_back(us);
+        self.samples = self.samples.saturating_add(1);
+        self.lifetime_max_us = Some(self.lifetime_max_us.unwrap_or(0).max(us));
+    }
+
+    fn report(&self) -> TimingWindowReport {
+        let mut sorted: Vec<_> = self.recent_us.iter().copied().collect();
+        sorted.sort_unstable();
+        TimingWindowReport {
+            samples: self.samples,
+            retained: sorted.len(),
+            p95_us: (!sorted.is_empty()).then(|| percentile_sorted(&sorted, 95)),
+            p99_us: (!sorted.is_empty()).then(|| percentile_sorted(&sorted, 99)),
+            max_us: sorted.last().copied(),
+            lifetime_max_us: self.lifetime_max_us,
+        }
+    }
+}
+
 /// Accumulates startup latency, per-frame timings, atlas upload counts, and periodic
 /// process RSS samples during a benchmark, headless, or interactive run.
 ///
@@ -278,6 +310,11 @@ pub struct PerfCollector {
     perf_spike_count: u64,
     atlas_uploads: u64,
     atlas_rebuilds: u64,
+    render_backend: Option<&'static str>,
+    exit_reason: Option<&'static str>,
+    pending_input: Option<Instant>,
+    input_wake: TimingWindow,
+    presentation_step: TimingWindow,
 }
 
 impl PerfCollector {
@@ -336,6 +373,11 @@ impl PerfCollector {
             perf_spike_count: 0,
             atlas_uploads: 0,
             atlas_rebuilds: 0,
+            render_backend: None,
+            exit_reason: None,
+            pending_input: None,
+            input_wake: TimingWindow::default(),
+            presentation_step: TimingWindow::default(),
         }
     }
 
@@ -381,6 +423,11 @@ impl PerfCollector {
             perf_spike_count: 0,
             atlas_uploads: 0,
             atlas_rebuilds: 0,
+            render_backend: None,
+            exit_reason: None,
+            pending_input: None,
+            input_wake: TimingWindow::default(),
+            presentation_step: TimingWindow::default(),
         }
     }
 
@@ -388,6 +435,60 @@ impl PerfCollector {
     #[must_use]
     pub const fn is_bench_mode(&self) -> bool {
         self.bench_mode
+    }
+
+    pub fn note_render_backend(&mut self, backend: &str) {
+        self.render_backend = match backend {
+            "Gl" | "gl" | "OpenGL" => Some("gl"),
+            "Metal" | "metal" => Some("metal"),
+            "Vulkan" | "vulkan" => Some("vulkan"),
+            "Dx12" | "dx12" => Some("dx12"),
+            "BrowserWebGpu" | "browserwebgpu" | "webgpu" => Some("webgpu"),
+            _ => None,
+        };
+    }
+
+    pub fn note_exit_reason(&mut self, reason: &str) {
+        self.exit_reason = [
+            "clean_exit",
+            "quit_requested",
+            "renderer_init_error",
+            "event_loop_error",
+            "window_create_error",
+            "session_open_error",
+            "cli_error",
+            "panic",
+            "frames_limit",
+            "close_requested",
+            "device_lost_exhausted",
+        ]
+        .into_iter()
+        .find(|candidate| *candidate == reason);
+    }
+
+    pub fn note_input_received(&mut self, now: Instant) {
+        self.pending_input = Some(self.pending_input.map_or(now, |previous| previous.min(now)));
+    }
+
+    pub fn discard_pending_input(&mut self) {
+        self.pending_input = None;
+    }
+
+    pub fn note_logic_wake(&mut self, now: Instant) {
+        let Some(elapsed) = self
+            .pending_input
+            .and_then(|start| now.checked_duration_since(start))
+        else {
+            return;
+        };
+        self.pending_input = None;
+        self.input_wake.record(elapsed);
+    }
+
+    /// Record one completed render step, including render-only redraws. Measure from
+    /// render preparation through presentation and glyph retries, excluding the logic tick.
+    pub fn record_presentation(&mut self, elapsed: Duration) {
+        self.presentation_step.record(elapsed);
     }
 
     /// Number of per-frame timing samples currently stored in memory.
@@ -592,6 +693,16 @@ impl PerfCollector {
 
         BenchReport {
             entry: entry.into(),
+            timing_samples: self.retained_sample_count(),
+            percentile_scope: if self.bench_mode {
+                "all_samples"
+            } else {
+                "recent_window"
+            },
+            render_backend: self.render_backend,
+            exit_reason: self.exit_reason,
+            input_wake: self.input_wake.report(),
+            presentation_step: self.presentation_step.report(),
             frames_run,
             startup_ms: self.startup_us as f64 / 1_000.0,
             avg_frame_us,
@@ -618,9 +729,48 @@ impl PerfCollector {
     }
 }
 
-/// Structured benchmark report emitted by `--bench-json`.
+/// Percentiles and max_us use the retained window in both collector modes.
+/// samples and lifetime_max_us cover the entire session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TimingWindowReport {
+    pub samples: u64,
+    pub retained: usize,
+    pub p95_us: Option<u64>,
+    pub p99_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub lifetime_max_us: Option<u64>,
+}
+
+impl TimingWindowReport {
+    fn write_json_field(&self, out: &mut String, key: &str) {
+        let _ = writeln!(
+            out,
+            concat!(
+                "    \"{}\": {{\"samples\": {}, \"retained\": {}, \"scope\": \"recent_window\", ",
+                "\"p95\": {}, \"p99\": {}, \"max\": {}, \"lifetime_max\": {}}},"
+            ),
+            key,
+            self.samples,
+            self.retained,
+            format_opt_u64(self.p95_us),
+            format_opt_u64(self.p99_us),
+            format_opt_u64(self.max_us),
+            format_opt_u64(self.lifetime_max_us),
+        );
+    }
+}
+
+/// Event receipt to the next logic wake.
+pub type InputWakeReport = TimingWindowReport;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BenchReport {
+    pub input_wake: InputWakeReport,
+    pub presentation_step: TimingWindowReport,
+    pub timing_samples: usize,
+    pub percentile_scope: &'static str,
+    pub render_backend: Option<&'static str>,
+    pub exit_reason: Option<&'static str>,
     /// Entry mode label (e.g. `"menu"`, `"boot"`, `"slot:1"`).
     pub entry: String,
     /// Total logic frames executed.
@@ -675,6 +825,41 @@ impl BenchReport {
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(640);
         out.push_str("{\n");
+        let identity = diagnostic_build_identity(option_env!("IMOUTO_BUILD_ID"));
+        let version = identity.map_or(env!("CARGO_PKG_VERSION"), |(_, version)| version);
+        let _ = writeln!(out, "  \"diagnostics\": {{");
+        let _ = writeln!(out, "    \"version\": {},", json_option(Some(version)));
+        let _ = writeln!(
+            out,
+            "    \"source_commit\": {},",
+            json_option(identity.map(|(sha, _)| sha))
+        );
+        let _ = writeln!(out, "    \"platform\": \"{}\",", std::env::consts::OS);
+        let _ = writeln!(out, "    \"architecture\": \"{}\",", std::env::consts::ARCH);
+        let _ = writeln!(
+            out,
+            "    \"render_backend\": {},",
+            json_option(self.render_backend)
+        );
+        let _ = writeln!(
+            out,
+            "    \"exit_reason\": {},",
+            json_option(self.exit_reason)
+        );
+        let _ = writeln!(out, "    \"timing_samples\": {},", self.timing_samples);
+        let _ = writeln!(
+            out,
+            "    \"percentile_scope\": {},",
+            json_option(Some(self.percentile_scope))
+        );
+        let _ = writeln!(out, "    \"timing_metric\": \"logic_and_step_elapsed_us\",");
+        let _ = writeln!(out, "    \"memory_metric\": \"{}\",", memory_metric());
+        self.input_wake
+            .write_json_field(&mut out, "input_wake_latency_us");
+        self.presentation_step
+            .write_json_field(&mut out, "presentation_step_us");
+        let _ = writeln!(out, "    \"power_watts\": null");
+        let _ = writeln!(out, "  }},");
         let _ = writeln!(out, "  \"entry\": \"{}\",", escape_json_string(&self.entry));
         let _ = writeln!(out, "  \"frames_run\": {},", self.frames_run);
         let _ = writeln!(
@@ -682,14 +867,28 @@ impl BenchReport {
             "  \"startup_ms\": {:.3},",
             sanitize_json_f64(self.startup_ms)
         );
+        // HeadlessReport keeps numeric fields. JSON distinguishes an empty window from 0 µs.
+        let percentile = |us| format_opt_u64((self.timing_samples != 0).then_some(us));
         let _ = writeln!(out, "  \"avg_frame_us\": {},", self.avg_frame_us);
-        let _ = writeln!(out, "  \"p50_frame_us\": {},", self.p50_frame_us);
-        let _ = writeln!(out, "  \"p95_frame_us\": {},", self.p95_frame_us);
-        let _ = writeln!(out, "  \"p99_frame_us\": {},", self.p99_frame_us);
+        let _ = writeln!(
+            out,
+            "  \"p50_frame_us\": {},",
+            percentile(self.p50_frame_us)
+        );
+        let _ = writeln!(
+            out,
+            "  \"p95_frame_us\": {},",
+            percentile(self.p95_frame_us)
+        );
+        let _ = writeln!(
+            out,
+            "  \"p99_frame_us\": {},",
+            percentile(self.p99_frame_us)
+        );
         let _ = writeln!(out, "  \"max_frame_us\": {},", self.max_frame_us);
         let _ = writeln!(out, "  \"avg_step_us\": {},", self.avg_step_us);
-        let _ = writeln!(out, "  \"p95_step_us\": {},", self.p95_step_us);
-        let _ = writeln!(out, "  \"p99_step_us\": {},", self.p99_step_us);
+        let _ = writeln!(out, "  \"p95_step_us\": {},", percentile(self.p95_step_us));
+        let _ = writeln!(out, "  \"p99_step_us\": {},", percentile(self.p99_step_us));
         let _ = writeln!(out, "  \"max_step_us\": {},", self.max_step_us);
         let _ = writeln!(
             out,
@@ -727,9 +926,8 @@ impl BenchReport {
     pub fn write_json(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!("create bench report parent dir {}: {err}", parent.display())
-                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("create bench report parent dir: {:?}", err.kind()))?;
             }
         }
 
@@ -748,19 +946,12 @@ impl BenchReport {
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "write temp bench report {}: {err}",
-                tmp_path.display()
-            ));
+            return Err(format!("write temp bench report: {:?}", err.kind()));
         }
 
         if let Err(err) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "rename temp bench report {} -> {}: {err}",
-                tmp_path.display(),
-                path.display()
-            ));
+            return Err(format!("rename temp bench report: {:?}", err.kind()));
         }
 
         Ok(())
@@ -774,6 +965,47 @@ fn percentile_sorted(sorted: &[u64], percentile: u32) -> u64 {
     let rank = (sorted.len().saturating_mul(percentile as usize)).div_ceil(100);
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
+}
+
+pub fn diagnostic_build_identity(value: Option<&str>) -> Option<(&str, &str)> {
+    let mut parts = value?.split('/');
+    if parts.next()? != "imouto" {
+        return None;
+    }
+    let sha = parts.next()?;
+    let version = parts.next()?;
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || version.len() > 64
+        || !version.starts_with(|c: char| c.is_ascii_digit())
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || !parts.next()?.is_empty()
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((sha, version))
+}
+
+fn json_option(value: Option<&str>) -> String {
+    value.map_or_else(
+        || "null".into(),
+        |v| format!("\"{}\"", escape_json_string(v)),
+    )
+}
+
+fn memory_metric() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "sampled_working_set_bytes"
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        "sampled_phys_footprint_bytes"
+    } else {
+        "sampled_rss_bytes"
+    }
 }
 
 fn compute_one_percent_low_fps(sorted_effective_us: &[u64]) -> f64 {
@@ -964,6 +1196,16 @@ RssAnon:\t   32000 kB
         assert_eq!(report.avg_frame_us, 0);
         assert_eq!(report.p50_frame_us, 0);
         assert_eq!(report.p99_step_us, 0);
+        let json = report.to_json();
+        for key in [
+            "p50_frame_us",
+            "p95_frame_us",
+            "p99_frame_us",
+            "p95_step_us",
+            "p99_step_us",
+        ] {
+            assert!(json.contains(&format!("\"{key}\": null,")), "{key}");
+        }
         assert_eq!(report.one_percent_low_fps, 0.0);
         assert!(report.start_rss_bytes.is_none());
         assert!(report.peak_rss_bytes.is_none());
@@ -978,6 +1220,12 @@ RssAnon:\t   32000 kB
         );
 
         let report = BenchReport {
+            input_wake: super::InputWakeReport::default(),
+            presentation_step: super::TimingWindowReport::default(),
+            timing_samples: 240,
+            percentile_scope: "all_samples",
+            render_backend: None,
+            exit_reason: None,
             entry: "slot:\"1\"\\demo".to_owned(),
             frames_run: 240,
             startup_ms: 42.125,

@@ -11,6 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  WOLF_DATA_ROOT: ${{ github.workspace }}/work/out/no-data-for-tests
+  WOLF_GAME_DIR: ${{ github.workspace }}/work/out/no-such-game
 
 jobs:
   check-and-test:
@@ -19,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -34,9 +38,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Check code formatting
         run: cargo fmt --all -- --check
@@ -45,7 +49,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Workspace Unit Tests (Offline / Mock data)
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --no-fail-fast -- --show-output
 
   linux-check:
     name: Linux Shell Check & Test (GTK-free xdg-portal)
@@ -53,6 +57,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux audio and input dev headers (no libgtk-3-dev)
         run: |
@@ -72,22 +78,49 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
 
-      - name: Check wolf-shell all targets
-        run: cargo check -p wolf-shell --all-targets
+      - name: Verify native x86_64 toolchain
+        run: |
+          test "$(uname -m)" = x86_64
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+
+      - name: Require xdg-portal without GTK
+        run: |
+          set -euo pipefail
+          deps="$(cargo tree --locked --color never -p wolf-shell --target x86_64-unknown-linux-gnu --prefix none -e features)"
+          grep -Fx 'rfd feature "xdg-portal"' <<< "$deps"
+          test "$(grep -Ec '^(gtk|gdk)(3|4)?(-sys)? ' <<< "$deps")" -eq 0
+
+      - name: Check all wolf-shell targets
+        run: cargo check -p wolf-shell --all-targets --locked --target x86_64-unknown-linux-gnu
+
+      - name: Link native development binary
+        run: cargo build -p wolf-shell --bin wolf-shell --locked --target x86_64-unknown-linux-gnu
 
       - name: Test wolf-shell library
-        run: cargo test -p wolf-shell --lib
+        run: cargo test -p wolf-shell --lib --locked --target x86_64-unknown-linux-gnu -- --show-output
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Test synthetic Linux packaging
+        run: python3 tools/package/test_package_shell_linux.py -v
 
   macos-check:
     name: macOS Shell Check & Test
-    runs-on: macos-latest
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -102,15 +135,82 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
 
-      - name: Check wolf-shell all targets
-        run: cargo check -p wolf-shell --all-targets
+      - name: Verify native arm64 toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+
+      - name: Check all wolf-shell targets
+        run: cargo check -p wolf-shell --all-targets --locked --target aarch64-apple-darwin
+
+      - name: Link native development binary
+        run: cargo build -p wolf-shell --bin wolf-shell --locked --target aarch64-apple-darwin
 
       - name: Test wolf-shell library
-        run: cargo test -p wolf-shell --lib
+        run: cargo test -p wolf-shell --lib --locked --target aarch64-apple-darwin -- --show-output
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Test synthetic macOS packaging
+        run: python3 tools/package/test_package_shell_macos.py -v
+
+  android-check:
+    name: Android NDK and Kotlin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-linux-android
+
+      - name: Check Rust with the runner NDK
+        run: bash tools/build-shell-android.sh --check-only
+
+      - name: Compile Kotlin with JDK 17
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?}"
+          export IMOUTO_COMPILE_SDK=35
+          if [[ ! -f "${ANDROID_HOME:?}/platforms/android-35/android.jar" ]]; then
+            if [[ -f "$ANDROID_HOME/platforms/android-36/android.jar" ]]; then
+              export IMOUTO_COMPILE_SDK=36
+            else
+              sdkmanager "platforms;android-35"
+            fi
+          fi
+          ./android-shell/gradlew -p android-shell --no-daemon :app:compileDebugKotlin
+
+  ios-check:
+    name: iOS arm64 Rust library
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios
+
+      - name: Check wolf-shell for iOS
+        run: cargo check --target aarch64-apple-ios -p wolf-shell --lib --locked
 
   tooling-and-audit:
     name: Tooling Tests, Repo Audit & Redlines
@@ -118,6 +218,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -128,7 +230,9 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check pillow
 
       - name: Shell script syntax check
-        run: find tools -name '*.sh' -exec bash -n {} +
+        run: |
+          set -euo pipefail
+          find tools -name '*.sh' -print0 | xargs -0 -n 1 bash -n
 
       - name: Tooling unit tests
         run: |
@@ -142,8 +246,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(grep -c 'android:screenOrientation="sensorLandscape"' android-shell/app/src/main/AndroidManifest.xml)" -eq 1
-          ! grep -Eiq 'screenOrientation="[^"]*(portrait)' android-shell/app/src/main/AndroidManifest.xml
+          test "$(grep -Eic 'screenOrientation="[^"]*(portrait)' android-shell/app/src/main/AndroidManifest.xml)" -eq 0
           grep -Eq '<string>UIInterfaceOrientationLandscapeLeft</string>' ios-shell/Info.plist
           grep -Eq '<string>UIInterfaceOrientationLandscapeRight</string>' ios-shell/Info.plist
           grep -Eq '<key>CADisableMinimumFrameDurationOnPhone</key>' ios-shell/Info.plist
-          ! grep -Eiq 'UIInterfaceOrientationPortrait' ios-shell/Info.plist
+          test "$(grep -Eic 'UIInterfaceOrientationPortrait' ios-shell/Info.plist)" -eq 0

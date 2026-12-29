@@ -43,6 +43,11 @@ impl DesktopInputMode {
 
 /// Mouse button bitmask: left button.
 pub const MOUSE_LEFT: u32 = 1;
+
+#[must_use]
+pub fn valid_pointer_position(position: [i32; 2]) -> bool {
+    (0..1024).contains(&position[0]) && (0..576).contains(&position[1])
+}
 /// Mouse button bitmask: right button.
 pub const MOUSE_RIGHT: u32 = 2;
 /// Mouse button bitmask: middle button.

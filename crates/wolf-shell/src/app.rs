@@ -27,12 +27,13 @@ use crate::frame_pacing::{
 use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
-    TouchGesture, WheelAction,
+    valid_pointer_position, TouchGesture, WheelAction,
 };
 use crate::lifecycle::ExitReason;
 use crate::platform::macos::{command_for_press, DesktopCommand};
 use crate::platform::{CurrentPlatform, PlatformServices};
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
+use crate::recovery::{redraw_after_resume, restore_renderer, DisplayRecovery, Recovery};
 use crate::session::{ShellSession, StepSummary};
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
@@ -58,12 +59,6 @@ const IDLE_THROTTLE_WAIT: Duration = Duration::from_millis(33);
 
 /// Touch ripple animation duration.
 const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(280);
-
-/// Maximum consecutive `Renderer::new` rebuild failures after `DeviceLost` before exiting cleanly.
-const MAX_DEVICE_LOST_REBUILD_FAILURES: u32 = 5;
-
-/// Backoff delay between `DeviceLost` renderer rebuild attempts.
-const DEVICE_LOST_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Deduplication window preventing a single Android back gesture from firing both
 /// `GameActivity` `NamedKey::GoBack` and `OnBackPressedCallback` back-to-back.
@@ -110,6 +105,24 @@ enum ShellHotkey {
     Escape,
     ToggleBacklog,
     ToggleCleanView,
+}
+
+// winit may synthesize presses on focus gain. A held key must not confirm
+// a replacement modal or produce a new action after its original panel closes.
+fn accept_key_press(key: PhysicalKey, synthetic: bool, repeat: bool) -> bool {
+    !synthetic
+        && (!repeat
+            || matches!(
+                key,
+                PhysicalKey::Code(
+                    KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                )
+            ))
 }
 
 /// Classifies a key press into a host shell hotkey, or returns `None` to let
@@ -450,6 +463,8 @@ pub fn run_android_with_staging(
         startup_error: None,
         window_focused: false,
         surface_attached: false,
+        recovery: DisplayRecovery::default(),
+        recovering_display: false,
     }));
     if let Err(err) = event_loop.run_app(&mut host) {
         if let AndroidHost::Running(mut app) = host {
@@ -479,6 +494,63 @@ struct AndroidStagingState {
     startup_error: Option<String>,
     window_focused: bool,
     surface_attached: bool,
+    recovery: DisplayRecovery,
+    recovering_display: bool,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidStagingState {
+    fn recover_display(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
+        let Some(window) = self.window.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        self.recovering_display = true;
+        let outcome = self.recovery.recover(now, || {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.detach_surface();
+                if renderer.is_device_lost()
+                    || renderer.attach_surface(Arc::clone(&window)).is_err()
+                {
+                    self.renderer = None;
+                }
+            }
+            if self.renderer.is_none() {
+                let mut renderer = Renderer::new(Arc::clone(&window))?;
+                if let Some(source) = crate::font_loader::discover_android_cjk_fallback()
+                    .and_then(|path| crate::font_loader::load_font_source(&path).ok())
+                {
+                    let _ = renderer.set_font_source(source);
+                }
+                self.renderer = Some(renderer);
+            }
+            let renderer = self
+                .renderer
+                .as_mut()
+                .ok_or(wolf_render::RenderError::DeviceLost)?;
+            renderer.present();
+            if renderer.last_present_succeeded() && !renderer.needs_surface_recreation() {
+                Ok(())
+            } else {
+                Err(wolf_render::RenderError::DeviceLost)
+            }
+        });
+        match outcome {
+            Recovery::Restored => {
+                self.recovering_display = false;
+                true
+            }
+            Recovery::RetryAt(retry) => {
+                self.next_poll = retry;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(retry));
+                false
+            }
+            Recovery::Exhausted => {
+                eprintln!("[wolf-shell] staging display recovery exhausted");
+                event_loop.exit();
+                false
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -493,6 +565,9 @@ impl ApplicationHandler for AndroidHost {
         match self {
             Self::Running(app) => app.resumed(event_loop),
             Self::Staging(state) => {
+                if state.window.is_some() {
+                    return;
+                }
                 let attributes = Window::default_attributes().with_title(BASE_WINDOW_TITLE);
                 let win = match event_loop.create_window(attributes) {
                     Ok(win) => Arc::new(win),
@@ -555,6 +630,7 @@ impl ApplicationHandler for AndroidHost {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match self {
             Self::Running(app) => app.window_event(event_loop, id, event),
+            Self::Staging(state) if state.window.as_ref().is_none_or(|w| w.id() != id) => {}
             Self::Staging(state) => match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Focused(focused) => {
@@ -567,8 +643,14 @@ impl ApplicationHandler for AndroidHost {
                 }
                 WindowEvent::RedrawRequested if state.surface_attached => {
                     if let Some(r) = state.renderer.as_mut() {
-                        if !r.is_device_lost() {
+                        if !r.is_device_lost()
+                            && !r.needs_surface_recreation()
+                            && !state.recovering_display
+                        {
                             r.present();
+                            if r.last_present_succeeded() {
+                                state.recovery.presented(Instant::now());
+                            }
                         }
                     }
                 }
@@ -582,6 +664,16 @@ impl ApplicationHandler for AndroidHost {
             Self::Running(app) => app.about_to_wait(event_loop),
             Self::Staging(state) => {
                 let now = Instant::now();
+                if state.surface_attached
+                    && state.window_focused
+                    && (state.recovering_display
+                        || state.renderer.as_ref().is_none_or(|r| {
+                            r.is_device_lost() || r.needs_surface_recreation() || !r.has_surface()
+                        }))
+                    && !state.recover_display(event_loop, now)
+                {
+                    return;
+                }
                 let mut progress = state.worker.poll();
                 if let Some(err) = state.startup_error.as_ref() {
                     progress.completed = true;
@@ -652,13 +744,16 @@ impl ApplicationHandler for AndroidHost {
                 if now >= state.next_poll {
                     if state.surface_attached {
                         if let Some(r) = state.renderer.as_mut() {
-                            if !r.is_device_lost() {
+                            if !r.is_device_lost() && !r.needs_surface_recreation() {
                                 let viewport = DesktopApp::viewport_for_renderer(r);
                                 let ui = crate::quick_dock::build_staging_overlay_sdf(
                                     &progress, viewport,
                                 );
                                 ui.submit_to_renderer(r);
                                 r.present();
+                                if r.last_present_succeeded() {
+                                    state.recovery.presented(now);
+                                }
                             }
                         }
                     }
@@ -695,13 +790,15 @@ struct DesktopApp {
     exit_error: Option<AppExitError>,
     first_frame_recorded: bool,
     last_recorded_resize: Option<(u32, u32)>,
-    device_lost_rebuild_failures: u32,
-    device_lost_next_retry: Option<Instant>,
+    recovery: DisplayRecovery,
+    recovering_display: bool,
+    pending_focus_restore: bool,
     last_cursor: [i32; 2],
     had_input_since_step: bool,
     last_idle_throttled: bool,
     wheel_pixel_accum: f64,
     touch_ripple: Option<TouchRipple>,
+    touch_target: TouchTarget,
     edge_swipe: EdgeSwipeTracker,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
@@ -743,13 +840,15 @@ impl DesktopApp {
             exit_error: None,
             first_frame_recorded: false,
             last_recorded_resize: None,
-            device_lost_rebuild_failures: 0,
-            device_lost_next_retry: None,
+            recovery: DisplayRecovery::default(),
+            recovering_display: false,
+            pending_focus_restore: true,
             last_cursor: [-1, -1],
             had_input_since_step: false,
             last_idle_throttled: false,
             wheel_pixel_accum: 0.0,
             touch_ripple: None,
+            touch_target: TouchTarget::Game,
             edge_swipe: EdgeSwipeTracker::new(),
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
@@ -830,7 +929,10 @@ impl DesktopApp {
             IS_MOBILE,
             self.window_focused,
             self.surface_attached,
-            self.app_suspended || self.rendering_suspended,
+            self.app_suspended
+                || self.rendering_suspended
+                || self.recovering_display
+                || self.pending_focus_restore,
             host_pause,
         );
         if should_pause {
@@ -889,7 +991,6 @@ impl DesktopApp {
                 renderer.resize(window_surface_size(window));
             }
         }
-        let _ = self.try_recover_device_lost(event_loop, now);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reconfigure_surface();
         }
@@ -900,7 +1001,7 @@ impl DesktopApp {
         self.applied_frame_rate_generation = self.session.target_fps_generation();
 
         let should_rebuild_audio = {
-            let bridge = crate::mobile_host::lock_host_bridge();
+            let mut bridge = crate::mobile_host::lock_host_bridge();
             let engine_needs_recovery = self
                 .session
                 .audio_bridge
@@ -909,15 +1010,18 @@ impl DesktopApp {
             should_rebuild_ios_audio_on_resume(
                 bridge.is_audio_interruption_paused(),
                 bridge.is_audio_noisy_paused(),
-                bridge.audio_route_needs_restart(),
+                bridge.take_audio_route_needs_restart(),
                 engine_needs_recovery,
             )
         };
         if should_rebuild_audio {
             self.session.audio_bridge.request_stream_rebuild();
         }
-        self.session.on_focus_gained_deferred_audio();
-        self.sync_audio_lifecycle();
+        self.pending_focus_restore = true;
+        self.recover_display(event_loop, now);
+        if self.recovering_display || event_loop.exiting() {
+            return;
+        }
         self.sync_safe_area_to_touch_controllers();
         self.refresh_window_title();
 
@@ -939,6 +1043,7 @@ impl DesktopApp {
             return;
         }
         self.rendering_suspended = true;
+        self.reset_window_input();
         crate::ios_display::set_ios_display_link_paused(true);
         self.session.persist_dirty_settings();
         self.session.audio_bridge.pause();
@@ -1016,9 +1121,7 @@ impl DesktopApp {
             self.session.flight.record("ios memory_warning_trim");
         }
         if route_restart {
-            if let Some(engine) = self.session.audio_bridge.engine_mut() {
-                engine.on_route_changed();
-            }
+            self.session.audio_bridge.request_stream_rebuild();
         }
         if noisy_notice {
             self.session
@@ -1042,7 +1145,6 @@ impl DesktopApp {
 
         let host_bg = self.app_suspended || bridge_app_suspended || bridge_activity_paused;
         if host_bg {
-            self.app_suspended = true;
             self.enter_ios_rendering_suspension();
             event_loop.set_control_flow(ControlFlow::Wait);
             return true;
@@ -1051,7 +1153,7 @@ impl DesktopApp {
         if self.rendering_suspended {
             self.resume_ios_existing_surface(event_loop);
         }
-        false
+        self.rendering_suspended
     }
 
     /// Synchronizes display-cutout safe-area insets to both left-edge swipe recognition
@@ -1069,72 +1171,83 @@ impl DesktopApp {
             .set_safe_area_insets_logical(logical_insets);
     }
 
-    /// Rebuilds [`Renderer`] in place after a GPU `DeviceLost` event, with bounded retry
-    /// protection to avoid spinning forever if the adapter stays unavailable.
-    ///
-    /// Returns `true` when `self.renderer` is healthy and ready to render.
-    fn try_recover_device_lost(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
-        if self.rendering_suspended {
-            return false;
-        }
-        let lost = self.renderer.as_ref().is_some_and(Renderer::is_device_lost)
+    fn display_needs_repair(&self) -> bool {
+        self.recovering_display
+            || self.renderer.as_ref().is_none_or(|r| {
+                r.is_device_lost() || r.needs_surface_recreation() || !r.has_surface()
+            })
             || self.session.render_bridge.needs_renderer_rebuild()
-            || (self.renderer.is_none() && self.surface_attached);
-        if !lost {
-            self.device_lost_rebuild_failures = 0;
-            self.device_lost_next_retry = None;
-            return self.renderer.is_some();
-        }
-        if self.device_lost_next_retry.is_some_and(|retry| now < retry) {
-            return false;
-        }
-        let Some(window) = self.window.as_ref().map(Arc::clone) else {
-            return false;
-        };
+    }
 
-        // Drop the dead swapchain/device before creating a new surface on the same window.
-        self.renderer = None;
-        match Renderer::new(window) {
-            Ok(mut new_renderer) => {
-                self.session.install_renderer_font(&mut new_renderer);
-                self.session.render_bridge.on_renderer_rebuilt();
-                self.renderer = Some(new_renderer);
+    fn recover_display(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        let Some(window) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if !self.recovering_display {
+            self.recovering_display = true;
+            self.reset_window_input();
+            self.sync_audio_lifecycle();
+        }
+        let outcome = self.recovery.recover(now, || {
+            let result = restore_renderer(
+                &mut self.session,
+                &mut self.renderer,
+                |r| r.attach_surface(Arc::clone(&window)),
+                || Renderer::new(Arc::clone(&window)),
+            )
+            .and_then(|()| {
+                let renderer = self
+                    .renderer
+                    .as_mut()
+                    .ok_or(wolf_render::RenderError::DeviceLost)?;
+                redraw_after_resume(&mut self.session, renderer)
+            });
+            if result.is_err() {
+                self.session.flight.record("renderer restore_failed");
+            }
+            result
+        });
+        match outcome {
+            Recovery::Restored => {
+                self.recovering_display = false;
                 self.sync_safe_area_to_touch_controllers();
-                self.device_lost_rebuild_failures = 0;
-                self.device_lost_next_retry = None;
-                self.session.flight.record("renderer device_lost_rebuilt");
-                eprintln!("[wolf-shell] renderer rebuilt after DeviceLost");
-                true
+                self.sync_target_fps_application(true);
+                self.finish_focus_restore();
+                self.sync_audio_lifecycle();
+                self.session.flight.record("renderer display_restored");
+                self.last_idle_throttled = false;
+                self.next_frame = Instant::now() + LOGIC_FRAME_TIME;
+                self.next_render = self.next_frame;
+                self.next_wake = self.next_frame;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_wake));
             }
-            Err(err) => {
-                self.device_lost_rebuild_failures =
-                    self.device_lost_rebuild_failures.saturating_add(1);
-                self.session.flight.record(&format!(
-                    "renderer device_lost_rebuild_failed attempt={}",
-                    self.device_lost_rebuild_failures
-                ));
-                eprintln!(
-                    "[wolf-shell] renderer rebuild after DeviceLost failed (attempt {}): {err}",
-                    self.device_lost_rebuild_failures
-                );
-                if self.device_lost_rebuild_failures >= MAX_DEVICE_LOST_REBUILD_FAILURES {
-                    self.exit_error = Some(AppExitError::new(
-                        ExitReason::DeviceLostExhausted,
-                        format!(
-                            "renderer rebuild after DeviceLost failed {} times: {err}",
-                            self.device_lost_rebuild_failures
-                        ),
-                    ));
-                    self.record_current_window_rect();
-                    let _ = self.session.write_bench_json_if_requested();
-                    self.session
-                        .shutdown_clean_with_reason("device_lost_exhausted");
-                    event_loop.exit();
-                } else {
-                    self.device_lost_next_retry = Some(now + DEVICE_LOST_RETRY_BACKOFF);
-                }
-                false
+            Recovery::RetryAt(retry) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(retry));
             }
+            Recovery::Exhausted => {
+                let attempts = self.recovery.attempts();
+                let message = format!("display recovery exhausted after {attempts} attempts");
+                eprintln!("[wolf-shell] {message}");
+                self.session.flight.record(&message);
+                self.exit_error = Some(AppExitError::new(ExitReason::DeviceLostExhausted, message));
+                self.record_current_window_rect();
+                self.session
+                    .shutdown_clean_with_reason("device_lost_exhausted");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn finish_focus_restore(&mut self) {
+        if self.pending_focus_restore
+            && self.window_focused
+            && self.surface_attached
+            && !self.app_suspended
+            && !self.rendering_suspended
+            && !self.display_needs_repair()
+        {
+            self.session.on_focus_gained_deferred_audio();
+            self.pending_focus_restore = false;
         }
     }
 
@@ -1241,7 +1354,7 @@ impl DesktopApp {
         if self.rendering_suspended {
             return self.session.step_logic_only(had_input);
         }
-        let renderer_ready = self.try_recover_device_lost(event_loop, now);
+        let renderer_ready = !self.display_needs_repair();
         if event_loop.exiting() || self.session.is_shutdown() {
             return self.session.step_logic_only(had_input);
         }
@@ -1251,13 +1364,13 @@ impl DesktopApp {
                 let summary =
                     self.session
                         .step_and_render(&mut renderer, had_input, viewport, ripple);
-                let device_lost = summary.device_lost || renderer.is_device_lost();
-                self.renderer = Some(renderer);
-                if !device_lost {
+                if !summary.device_lost && renderer.last_present_succeeded() {
+                    self.recovery.presented(now);
                     self.frames_since_render = 0;
                     self.fps_frames += 1;
+                    self.record_first_frame_if_needed();
                 }
-                self.record_first_frame_if_needed();
+                self.renderer = Some(renderer);
                 return summary;
             }
         }
@@ -1273,20 +1386,20 @@ impl DesktopApp {
         if self.rendering_suspended {
             return None;
         }
-        let renderer_ready = self.try_recover_device_lost(event_loop, now);
+        let renderer_ready = !self.display_needs_repair();
         if !renderer_ready || event_loop.exiting() || self.session.is_shutdown() {
             return None;
         }
         let mut renderer = self.renderer.take()?;
         let viewport = Self::viewport_for_renderer(&renderer);
         let summary = self.session.render_only(&mut renderer, viewport, ripple);
-        let device_lost = summary.device_lost || renderer.is_device_lost();
-        self.renderer = Some(renderer);
-        if !device_lost {
+        if !summary.device_lost && renderer.last_present_succeeded() {
+            self.recovery.presented(now);
             self.frames_since_render = 0;
             self.fps_frames += 1;
+            self.record_first_frame_if_needed();
         }
-        self.record_first_frame_if_needed();
+        self.renderer = Some(renderer);
         Some(summary)
     }
 
@@ -1437,6 +1550,29 @@ impl DesktopApp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TouchTarget {
+    Game,
+    Settings,
+    Backlog,
+    Modal(std::mem::Discriminant<ModalKind>),
+}
+
+impl TouchTarget {
+    #[must_use]
+    pub fn current(session: &ShellSession) -> Self {
+        if let Some(modal) = session.overlay.modal.as_ref() {
+            Self::Modal(std::mem::discriminant(&modal.kind))
+        } else if session.overlay.quick_settings.open {
+            Self::Settings
+        } else if session.overlay.backlog.open {
+            Self::Backlog
+        } else {
+            Self::Game
+        }
+    }
+}
+
 /// Shared overlay and pointer dispatch for window events and controller snapshots.
 pub struct ShellInput<'a> {
     pub session: &'a mut ShellSession,
@@ -1557,6 +1693,7 @@ impl DesktopApp {
     }
 
     fn update_pointer_hover(&mut self, lx: f32, ly: f32) -> bool {
+        let [lx, ly] = panel_point(&self.session, lx, ly);
         if let Some(modal) = self.session.overlay.modal.as_mut() {
             modal.on_mouse_move(lx, ly);
             let rt_changed = self.session.set_save_return_hovered(false);
@@ -1603,8 +1740,26 @@ impl DesktopApp {
         active
     }
 
-    fn clear_gamepad_state(&mut self) {
+    fn reset_window_input(&mut self) {
+        self.session.discard_pending_input();
+        self.modifiers = ModifiersState::empty();
+        self.held_confirm_keys.clear();
+        self.left_mouse_held = false;
+        self.wheel_pixel_accum = 0.0;
+        self.last_cursor = [-1, -1];
+        self.touch_ripple = None;
+        self.edge_swipe.reset();
         self.gamepad_router.clear_session(&mut self.session);
+        self.session.quick_dock.reset_input();
+        self.session.update_release_guard(false);
+        self.session.set_save_return_hovered(false);
+        self.session.set_save_transfer_hover(false, false);
+        self.session.overlay.quick_settings.clear_hover();
+        if let Some(modal) = self.session.overlay.modal.as_mut() {
+            modal.hover_button = None;
+        }
+        self.session.input.clear_on_focus_loss();
+        self.session.input.set_mouse_pos(self.last_cursor);
     }
 
     fn handle_edge_swipe(&mut self, touch_id: u64, action: EdgeSwipeAction) {
@@ -1641,8 +1796,54 @@ impl DesktopApp {
         )
     }
 }
+fn panel_point(session: &ShellSession, x: f32, y: f32) -> [f32; 2] {
+    let transform = ViewportTransform::identity().for_blocking_overlay(
+        &session.overlay,
+        session.quick_dock.safe_area_insets_logical(),
+    );
+    [
+        (x - transform.offset[0]) / transform.scale,
+        (y - transform.offset[1]) / transform.scale,
+    ]
+}
+
 impl ShellInput<'_> {
+    pub fn handle_touch_end(
+        &mut self,
+        target: TouchTarget,
+        id: u64,
+        pos: [f32; 2],
+        now: Instant,
+        allow_double_tap: bool,
+    ) {
+        // An in-flight finger cannot confirm a replacement modal or tap through a dismissed panel.
+        if target != TouchTarget::current(self.session) {
+            self.session.input.on_touch_cancel(id);
+            return;
+        }
+        let gesture = self
+            .session
+            .input
+            .on_touch_end_with_context(id, pos, now, allow_double_tap);
+        match gesture {
+            TouchGesture::SingleTap(tap) => {
+                if self.handle_shell_left_click(tap) {
+                    self.session.input.clear_on_focus_loss();
+                }
+            }
+            TouchGesture::TwoFingerCancel | TouchGesture::DoubleTapCancel => {
+                if self.handle_overlay_right_click() {
+                    self.session.input.clear_on_focus_loss();
+                }
+            }
+            TouchGesture::None => {}
+        }
+    }
+
     pub fn handle_shell_left_click(&mut self, logical: [i32; 2]) -> bool {
+        if !crate::input::valid_pointer_position(logical) {
+            return true;
+        }
         let (lx, ly) = (logical[0] as f32, logical[1] as f32);
         if self.handle_overlay_left_click(lx, ly) {
             return true;
@@ -1667,6 +1868,7 @@ impl ShellInput<'_> {
     }
 
     fn handle_overlay_left_click(&mut self, x: f32, y: f32) -> bool {
+        let [x, y] = panel_point(self.session, x, y);
         if self.session.overlay.modal.is_some() {
             let decision = self
                 .session
@@ -1745,8 +1947,15 @@ impl DesktopApp {
 impl ApplicationHandler for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "ios")]
+        {
+            self.app_suspended = false;
+            crate::mobile_host::lock_host_bridge().set_app_suspended(false);
+        }
         if self.window.is_some() {
-            self.resume_ios_existing_surface(event_loop);
+            #[cfg(target_os = "ios")]
+            if self.rendering_suspended || self.app_suspended {
+                self.resume_ios_existing_surface(event_loop);
+            }
             return;
         }
 
@@ -1840,22 +2049,7 @@ impl ApplicationHandler for DesktopApp {
             win_size.width, win_size.height, win_scale
         ));
 
-        let reattached = if let Some(renderer) = self.renderer.as_mut() {
-            if renderer.is_device_lost() {
-                self.renderer = None;
-                false
-            } else if let Err(err) = renderer.attach_surface(Arc::clone(&window)) {
-                eprintln!("[wolf-shell] renderer surface reattach failed, rebuilding: {err}");
-                self.renderer = None;
-                false
-            } else {
-                renderer.resize(window_surface_size(&window));
-                true
-            }
-        } else {
-            false
-        };
-
+        let restoring_window = self.renderer.is_some() || self.recovering_display;
         self.window = Some(Arc::clone(&window));
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.update_desktop_monitor_modes();
@@ -1867,10 +2061,12 @@ impl ApplicationHandler for DesktopApp {
         crate::mobile_host::lock_host_bridge().set_app_suspended(false);
         self.surface_attached = true;
         self.window_focused = true;
-        self.session.on_focus_gained_deferred_audio();
-        self.sync_audio_lifecycle();
+        self.pending_focus_restore = true;
 
-        if !reattached {
+        if restoring_window {
+            self.recover_display(event_loop, Instant::now());
+            return;
+        } else {
             crate::lifecycle::set_stage("renderer_init_begin");
             self.session.flight.record("renderer_init_begin");
             let mut renderer = match Renderer::new(Arc::clone(&window)) {
@@ -1903,8 +2099,16 @@ impl ApplicationHandler for DesktopApp {
                 .session
                 .step_and_render(&mut renderer, false, viewport, None);
             self.frames_since_render = 0;
+            let presented =
+                renderer.last_present_succeeded() && !renderer.needs_surface_recreation();
             self.renderer = Some(renderer);
-            self.record_first_frame_if_needed();
+            if presented {
+                self.finish_focus_restore();
+                self.record_first_frame_if_needed();
+            } else {
+                self.recover_display(event_loop, Instant::now());
+                return;
+            }
             if summary.quit_requested
                 || self
                     .session
@@ -1925,6 +2129,7 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
+        self.sync_audio_lifecycle();
         self.sync_safe_area_to_touch_controllers();
         self.refresh_window_title();
         let next = Instant::now() + LOGIC_FRAME_TIME;
@@ -1937,6 +2142,9 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.app_suspended {
+            return;
+        }
         self.app_suspended = true;
         self.rendering_suspended = true;
         self.modifiers = ModifiersState::empty();
@@ -1951,14 +2159,7 @@ impl ApplicationHandler for DesktopApp {
             return;
         }
         self.record_current_window_rect();
-        self.held_confirm_keys.clear();
-        self.left_mouse_held = false;
-        self.clear_gamepad_state();
-        self.edge_swipe.reset();
-        self.session.quick_dock.reset_input();
-        self.session.update_release_guard(false);
-        self.session.set_save_return_hovered(false);
-        self.session.set_save_transfer_hover(false, false);
+        self.reset_window_input();
         self.session.on_focus_lost(true);
         self.session.persist_dirty_settings();
         self.session.game.trim_memory_caches();
@@ -1991,8 +2192,23 @@ impl ApplicationHandler for DesktopApp {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if !self.session.opts.input_mode.accepts_window_event(&event) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|window| window.id() != id)
+            || !self.session.opts.input_mode.accepts_window_event(&event)
+        {
+            return;
+        }
+        if (!self.window_focused || self.rendering_suspended || self.recovering_display)
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::ModifiersChanged(_)
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::Touch(_)
+            )
+        {
             return;
         }
         match event {
@@ -2089,28 +2305,28 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
-                self.modifiers = ModifiersState::empty();
-                self.held_confirm_keys.clear();
-                self.left_mouse_held = false;
-                self.clear_gamepad_state();
-                self.edge_swipe.reset();
-                self.session.quick_dock.reset_input();
-                self.session.update_release_guard(false);
-                self.session.set_save_return_hovered(false);
-                self.session.set_save_transfer_hover(false, false);
-                self.session.input.clear_on_focus_loss();
+                self.reset_window_input();
                 self.sync_audio_lifecycle();
             }
             WindowEvent::Focused(true) => {
                 self.window_focused = true;
-                self.session.on_focus_gained_deferred_audio();
+                self.pending_focus_restore = true;
                 self.sync_audio_lifecycle();
                 let now = Instant::now();
                 self.next_frame = now;
                 self.next_wake = now;
                 self.next_render = now;
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if event.state == ElementState::Pressed
+                    && !accept_key_press(event.physical_key, is_synthetic, event.repeat)
+                {
+                    return;
+                }
                 self.had_input_since_step = true;
                 if event.state == ElementState::Pressed {
                     self.maybe_resume_audio_after_noisy_input();
@@ -2131,6 +2347,7 @@ impl ApplicationHandler for DesktopApp {
                         && !event.repeat
                         && should_handle_back_press(&mut self.last_back_handled_at, Instant::now())
                     {
+                        self.session.note_input_received(Instant::now());
                         let _ = self.session.handle_android_back();
                     }
                     return;
@@ -2144,15 +2361,19 @@ impl ApplicationHandler for DesktopApp {
                             && self.modifiers.alt_key()
                             && !self.modifiers.control_key()
                             && !self.modifiers.super_key();
-                        if !is_alt_enter
-                            && self.is_confirm_key(code)
-                            && !self.held_confirm_keys.contains(&code)
-                        {
+                        if !is_alt_enter && self.is_confirm_key(code) {
+                            if event.repeat || self.held_confirm_keys.contains(&code) {
+                                return;
+                            }
                             self.held_confirm_keys.push(code);
                         }
+                        self.session.note_input_received(Instant::now());
                         self.handle_key_press(event_loop, code, event.repeat, self.modifiers);
                     }
                     ElementState::Released => {
+                        if !is_synthetic {
+                            self.session.note_input_received(Instant::now());
+                        }
                         self.held_confirm_keys.retain(|&held| held != code);
                         self.session.input.release_key(code);
                         self.session
@@ -2164,6 +2385,9 @@ impl ApplicationHandler for DesktopApp {
                 let Some(renderer) = self.renderer.as_ref() else {
                     return;
                 };
+                if !position.x.is_finite() || !position.y.is_finite() {
+                    return;
+                }
                 let logical = renderer.window_to_game(position.x, position.y);
                 let in_game_area = logical[0] >= 0
                     && logical[0] < LOGICAL_W as i32
@@ -2171,8 +2395,8 @@ impl ApplicationHandler for DesktopApp {
                     && logical[1] < LOGICAL_H as i32;
                 let moved = logical != self.last_cursor;
                 let delta_px = if self.last_cursor[0] >= 0 && self.last_cursor[1] >= 0 {
-                    let dx = (logical[0] - self.last_cursor[0]) as f32;
-                    let dy = (logical[1] - self.last_cursor[1]) as f32;
+                    let dx = logical[0] as f32 - self.last_cursor[0] as f32;
+                    let dy = logical[1] as f32 - self.last_cursor[1] as f32;
                     (dx * dx + dy * dy).sqrt()
                 } else {
                     0.0
@@ -2180,6 +2404,7 @@ impl ApplicationHandler for DesktopApp {
                 self.last_cursor = logical;
                 let (lx, ly) = (logical[0] as f32, logical[1] as f32);
                 if moved && in_game_area {
+                    self.session.note_input_received(Instant::now());
                     self.had_input_since_step = true;
                 }
                 if self
@@ -2201,6 +2426,9 @@ impl ApplicationHandler for DesktopApp {
                 self.session.input.set_mouse_pos([-1, -1]);
                 self.session.input.on_mouse_move([-1.0, -1.0]);
                 self.session.overlay.quick_settings.clear_hover();
+                if let Some(modal) = self.session.overlay.modal.as_mut() {
+                    modal.hover_button = None;
+                }
                 let rt_changed = self.session.set_save_return_hovered(false);
                 let st_changed = self.session.set_save_transfer_hover(false, false);
                 if rt_changed || st_changed {
@@ -2211,10 +2439,20 @@ impl ApplicationHandler for DesktopApp {
                 self.had_input_since_step = true;
                 match state {
                     ElementState::Pressed => {
+                        if button == MouseButton::Left && !valid_pointer_position(self.last_cursor)
+                        {
+                            return;
+                        }
                         self.maybe_resume_audio_after_noisy_input();
                         if button == MouseButton::Left {
+                            if self.left_mouse_held {
+                                return;
+                            }
                             self.left_mouse_held = true;
                         }
+                        self.session.note_input_received(Instant::now());
+                        self.gamepad_router.cursor_mut().hide();
+                        self.session.set_gamepad_cursor_overlay(None);
                         if is_clean_view_mouse(button) {
                             if !self.session.overlay.any_blocking_overlay() {
                                 self.session.toggle_clean_view();
@@ -2247,6 +2485,9 @@ impl ApplicationHandler for DesktopApp {
                         }
                     }
                     ElementState::Released => {
+                        if valid_pointer_position(self.last_cursor) {
+                            self.session.note_input_received(Instant::now());
+                        }
                         if button == MouseButton::Left {
                             self.left_mouse_held = false;
                             self.session.input.on_mouse_left_up();
@@ -2264,7 +2505,11 @@ impl ApplicationHandler for DesktopApp {
                 if notches == 0 {
                     return;
                 }
-                match route_wheel(notches, self.session.wheel_context()) {
+                let action = route_wheel(notches, self.session.wheel_context());
+                if action != WheelAction::None {
+                    self.session.note_input_received(Instant::now());
+                }
+                match action {
                     WheelAction::BacklogScroll(d) => {
                         self.session.overlay.backlog.scroll_wheel(d);
                     }
@@ -2281,6 +2526,12 @@ impl ApplicationHandler for DesktopApp {
                 self.had_input_since_step = true;
                 self.gamepad_router.cursor_mut().on_touch_event();
                 self.session.set_gamepad_cursor_overlay(None);
+                if !touch.location.x.is_finite() || !touch.location.y.is_finite() {
+                    self.session.quick_dock.on_touch_cancel(touch.id);
+                    self.session.input.on_touch_cancel(touch.id);
+                    self.edge_swipe.reset();
+                    return;
+                }
                 #[cfg(target_os = "ios")]
                 if !self.rendering_suspended {
                     if let (Some(window), Some(renderer)) =
@@ -2297,6 +2548,9 @@ impl ApplicationHandler for DesktopApp {
                     return;
                 };
                 let logical = renderer.window_to_game(touch.location.x, touch.location.y);
+                if valid_pointer_position(logical) {
+                    self.session.note_input_received(Instant::now());
+                }
                 let pos = [logical[0] as f32, logical[1] as f32];
                 let now = Instant::now();
                 let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
@@ -2305,10 +2559,14 @@ impl ApplicationHandler for DesktopApp {
                 match touch.phase {
                     TouchPhase::Started => {
                         self.maybe_resume_audio_after_noisy_input();
-                        let dock_outcome = self
-                            .session
-                            .quick_dock
-                            .on_touch_down(touch.id, pos[0], pos[1], now);
+                        let dock_outcome = if self.session.overlay.any_blocking_overlay() {
+                            self.session.quick_dock.reset_input();
+                            DockTouchOutcome::Ignored
+                        } else {
+                            self.session
+                                .quick_dock
+                                .on_touch_down(touch.id, pos[0], pos[1], now)
+                        };
                         if let DockTouchOutcome::Triggered(btn) = dock_outcome {
                             self.session.handle_quick_dock_button(btn);
                         }
@@ -2330,6 +2588,9 @@ impl ApplicationHandler for DesktopApp {
                             );
                         } else {
                             self.edge_swipe.reset();
+                        }
+                        if self.session.input.active_touch_count() == 0 {
+                            self.touch_target = TouchTarget::current(&self.session);
                         }
                         self.session.input.on_touch_start(touch.id, pos, now);
                         self.touch_ripple = Some(TouchRipple {
@@ -2398,53 +2659,14 @@ impl ApplicationHandler for DesktopApp {
                             self.edge_swipe.reset();
                         }
                         let allow_double_tap = self.allow_touch_double_tap_back();
-                        match self.session.input.on_touch_end_with_context(
+                        let target = self.touch_target;
+                        self.shell_input(&|| event_loop.exit()).handle_touch_end(
+                            target,
                             touch.id,
                             pos,
                             now,
                             allow_double_tap,
-                        ) {
-                            TouchGesture::SingleTap(tap)
-                                if self.session.overlay.any_blocking_overlay() =>
-                            {
-                                // Clear the game-side mouse latch so overlay clicks stay isolated.
-                                self.session.input.clear_on_focus_loss();
-                                let _ = self
-                                    .shell_input(&|| event_loop.exit())
-                                    .handle_overlay_left_click(tap[0] as f32, tap[1] as f32);
-                            }
-                            TouchGesture::TwoFingerCancel | TouchGesture::DoubleTapCancel
-                                if self.session.overlay.any_blocking_overlay() =>
-                            {
-                                self.session.input.clear_on_focus_loss();
-                                let _ = self
-                                    .shell_input(&|| event_loop.exit())
-                                    .handle_overlay_right_click();
-                            }
-                            TouchGesture::SingleTap(tap) => {
-                                let (tx, ty) = (tap[0] as f32, tap[1] as f32);
-                                if self.session.save_return_button_visible()
-                                    && SAVE_RETURN_RECT.contains(tx, ty)
-                                {
-                                    self.session.open_return_to_title_modal();
-                                } else if self.session.save_transfer_buttons_visible()
-                                    && SAVE_EXPORT_RECT.contains(tx, ty)
-                                {
-                                    let hwnd = self.owner_hwnd();
-                                    self.session.trigger_save_export(hwnd);
-                                } else if self.session.save_transfer_buttons_visible()
-                                    && SAVE_IMPORT_RECT.contains(tx, ty)
-                                {
-                                    let hwnd = self.owner_hwnd();
-                                    self.session.trigger_save_import(hwnd);
-                                } else {
-                                    let _ = self.session.try_intercept_save_click(tap);
-                                }
-                            }
-                            TouchGesture::TwoFingerCancel
-                            | TouchGesture::DoubleTapCancel
-                            | TouchGesture::None => {}
-                        }
+                        );
                         if !self.session.overlay.any_blocking_overlay()
                             && !self.session.has_pending_saf_action()
                         {
@@ -2636,6 +2858,31 @@ impl ApplicationHandler for DesktopApp {
             self.sync_audio_lifecycle();
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
+        }
+
+        if self.display_needs_repair() {
+            self.recover_display(event_loop, now);
+            return;
+        }
+        if self.pending_focus_restore && self.window_focused {
+            let presented = self
+                .renderer
+                .as_mut()
+                .is_some_and(|renderer| redraw_after_resume(&mut self.session, renderer).is_ok());
+            if !presented {
+                self.recover_display(event_loop, now);
+                return;
+            }
+            self.finish_focus_restore();
+            self.sync_audio_lifecycle();
+        }
+        if self.session.audio_bridge.take_recovery_exhausted() {
+            self.session.flight.record("audio recovery_exhausted");
+            self.session.overlay.show_toast(
+                "音频设备不可用，已静音。重新连接后可重启游戏恢复声音。",
+                4.0,
+            );
+            self.had_input_since_step = true;
         }
 
         // Wake immediately from idle throttling if any fresh input arrived.
@@ -2845,6 +3092,66 @@ impl ApplicationHandler for DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_pointer_cannot_cancel_background_progress_recovery() {
+        use crate::ui_state::ModalState;
+        let root =
+            crate::session::create_synthetic_bootable_data_root_for_tests("pointer_recovery");
+        let save_dir = root.join("Save");
+        std::fs::create_dir_all(&save_dir).expect("save dir");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir.clone()),
+            config_dir: Some(root.join("cfg")),
+            no_audio: true,
+            input_mode: crate::input::DesktopInputMode::KeyboardMouse,
+            ..LaunchOptions::default()
+        };
+        let session = ShellSession::open(&opts, false).expect("session");
+        let mut app = DesktopApp::new(session);
+        let path = save_dir.join(crate::ui_state::BG_RESUME_FILENAME);
+        std::fs::write(&path, b"isolated snapshot").expect("snapshot");
+        app.session.overlay.modal = Some(ModalState::new(ModalKind::RecoverBgResume {
+            path: path.clone(),
+        }));
+        app.reset_window_input();
+        assert_eq!(app.last_cursor, [-1, -1]);
+        let pos = app.last_cursor;
+        assert!(app.shell_input(&|| {}).handle_shell_left_click(pos));
+        assert!(matches!(
+            app.session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::RecoverBgResume { .. })
+        ));
+        assert!(path.is_file());
+        assert!(app.shell_input(&|| {}).handle_shell_left_click([0, 0]));
+        assert!(app.session.overlay.modal.is_none());
+        assert!(!path.exists());
+        app.session.shutdown_clean();
+        drop(app);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn held_action_keys_and_synthetic_focus_presses_cannot_activate_a_new_panel() {
+        for key in [
+            KeyCode::Enter,
+            KeyCode::KeyZ,
+            KeyCode::Escape,
+            KeyCode::Space,
+            KeyCode::F2,
+        ] {
+            let code = PhysicalKey::Code(key);
+            assert!(accept_key_press(code, false, false));
+            assert!(!accept_key_press(code, true, false));
+            assert!(!accept_key_press(code, false, true));
+        }
+        assert!(accept_key_press(
+            PhysicalKey::Code(KeyCode::ArrowDown),
+            false,
+            true
+        ));
+    }
 
     #[test]
     fn hotkey_w_only_cycles_fps_when_fps_title_visible_and_unmodified() {

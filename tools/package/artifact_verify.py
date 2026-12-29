@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
 import re
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -40,15 +42,105 @@ def _default_rel(path: Path, repo_root: Path) -> str:
         return str(path)
 
 
+DESKTOP = ("macos", "linux")
+
+
+def source_sha(opts: Any, root: Path) -> str:
+    sha = getattr(getattr(opts, "identity", None), "git_sha", None) or getattr(opts, "source_sha", "")
+    if not sha:
+        import build_manifest
+
+        sha = build_manifest.git_sha(root, clean=False)
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("需要完整的 Git 提交 SHA")
+    return sha
+
+
+def macos_options(opts: Any):
+    import macos_bundle
+
+    flags = ["--sign", getattr(opts, "macos_sign", "unsigned")]
+    if getattr(opts, "macos_notarize", False):
+        flags.append("--notarize")
+    number = getattr(opts, "macos_build_number", "")
+    if number:
+        flags.extend(["--build-number", str(number)])
+    return macos_bundle.arguments(["package", "--version", opts.version, *flags])
+
+
+def linux_input(opts: Any, key: str, root: Path) -> Path | None:
+    import linux_bundle
+
+    env = {
+        "appimagetool": "APPIMAGETOOL",
+        "runtime_file": "APPIMAGETOOL_RUNTIME_FILE",
+        "binary": "IMOUTO_LINUX_BINARY",
+        "system_save": "IMOUTO_SYSTEM_SAVE",
+    }
+    value = getattr(opts, "linux_" + key, None)
+    if value is None and key in {"binary", "system_save"}:
+        value = getattr(opts, key, None)
+    if value is None:
+        value = os.environ.get(env[key])
+    if value is None:
+        return None
+    if not value or any(ord(ch) < 32 for ch in str(value)):
+        raise ValueError("Linux 工具路径无效")
+    return linux_bundle.absolute(root / value)
+
+
+def desktop_specs(name: str, opts: Any, root: Path) -> list[Artifact]:
+    version = opts.version
+    dist = root / "work/out/dist"
+    if name == "macos":
+        mac = macos_options(opts)
+        mode = mac.sign + ("-notarized" if mac.notarize else "")
+        base = dist / "macos-shell" / version / f"{mac.build_number}-{mode}"
+        files = [Artifact(base / "ImoutoLife.app", "app"),
+                 Artifact(base / f"ImoutoLife-{version}-shell-macos-arm64-{mode}.dmg", "dmg")]
+    elif name == "linux":
+        import linux_bundle
+
+        sha = source_sha(opts, root)
+        build_id = f"imouto/{sha}/{version}/"
+        if not linux_bundle.SOURCE.fullmatch(build_id):
+            raise ValueError("Linux 版本须为 X.Y.Z 或 X.Y.Z-rcN")
+        base = dist / "linux-shell" / sha / version
+        _, image, archive = linux_bundle.names(build_id)
+        files = [Artifact(base / image, "appimage"), Artifact(base / archive, "tar.gz")]
+    else:
+        raise ValueError("未知桌面平台")
+    return [*files, Artifact(base / "package.json", "receipt"),
+            Artifact(base / "SHA256SUMS.txt", "checksums")]
+
+
 def archive_specs(
     profile_name: str,
     version: str,
     *,
     repo_root: Path | None = None,
+    source_sha: str | None = None,
+    macos_sign: str = "unsigned",
+    macos_build_number: str = "",
+    macos_notarize: bool = False,
 ) -> list[Artifact]:
+    """Return expected files for one profile.
+
+    Desktop callers may pin ``source_sha`` and macOS signing fields explicitly.
+    The defaults retain the existing version-only archive API.
+    """
     root = repo_root if repo_root is not None else REPO_ROOT
     dist = root / "work/out/dist"
     specs: list[Artifact] = []
+    if profile_name in DESKTOP:
+        opts = SimpleNamespace(
+            version=version,
+            source_sha=source_sha or "",
+            macos_sign=macos_sign,
+            macos_build_number=macos_build_number,
+            macos_notarize=macos_notarize,
+        )
+        return desktop_specs(profile_name, opts, root)
     if profile_name == "cli":
         base = dist / version
         specs.extend(
@@ -104,7 +196,9 @@ def specs_for_profiles(
     root = repo_root if repo_root is not None else REPO_ROOT
     specs: list[Artifact] = []
     for name in profile_names:
-        if name == "ios-inject":
+        if name in DESKTOP:
+            specs.extend(desktop_specs(name, opts, root))
+        elif name == "ios-inject":
             if ios_output is not None:
                 target = ios_output
             elif expected_ios_output_fn is not None:
@@ -112,6 +206,7 @@ def specs_for_profiles(
             else:
                 raise ValueError("expected_ios_output_fn is required for ios-inject")
             specs.append(Artifact(target, "zip"))
+            specs.append(Artifact(target.parent / "SHA256SUMS.txt", "checksums"))
         elif name == "ios" and getattr(opts, "ios_out", ""):
             if expected_ios_output_fn is None:
                 raise ValueError("expected_ios_output_fn is required for custom ios_out")
@@ -140,6 +235,10 @@ def check_magic(path: Path, kind: str) -> tuple[bool, str]:
     elif kind in ("zip", "apk", "ipa"):
         if not head.startswith(b"PK"):
             return False, "不是 ZIP 容器（缺少 PK 头）"
+    elif kind == "appimage" and head != b"\x7fELF":
+        return False, "AppImage 缺少 ELF 文件头"
+    elif kind == "tar.gz" and not head.startswith(b"\x1f\x8b"):
+        return False, "便携包缺少 gzip 文件头"
     return True, ""
 
 
@@ -181,6 +280,7 @@ def verify_checksums(
     *,
     repo_root: Path | None = None,
     rel_fn: Callable[[Path], str] | None = None,
+    required: Iterable[str] = (),
 ) -> bool:
     root = repo_root if repo_root is not None else REPO_ROOT
     fmt_rel = rel_fn if rel_fn is not None else (lambda p: _default_rel(p, root))
@@ -193,6 +293,7 @@ def verify_checksums(
         summary.failed += 1
         return False
     entries = 0
+    listed: set[str] = set()
     for line_no, line in enumerate(lines, 1):
         line = line.rstrip()
         if not line or line.lstrip().startswith("#"):
@@ -205,11 +306,13 @@ def verify_checksums(
             continue
         expected, name = match.groups()
         name = name.strip()
-        if not name or Path(name).is_absolute() or ".." in Path(name).parts:
+        if (not name or "\0" in name or Path(name).is_absolute() or ".." in Path(name).parts
+                or name in listed or "\\" in name or ":" in name):
             print(f"  FAIL {fmt_rel(path)}:{line_no}: 非法路径 {name!r}")
             summary.failed += 1
             ok = False
             continue
+        listed.add(name)
         target = (base / name).resolve()
         if base != target and base not in target.parents:
             print(f"  FAIL {fmt_rel(path)}:{line_no}: 路径逃逸 {name!r}")
@@ -234,9 +337,15 @@ def verify_checksums(
             summary.failed += 1
             ok = False
         entries += 1
-    if entries == 0:
-        print(f"  WARN {fmt_rel(path)}: 没有校验和条目")
-    else:
+    if not listed and ok:
+        print(f"  FAIL {fmt_rel(path)}: 没有校验和条目")
+        summary.failed += 1
+        ok = False
+    for missing in sorted(set(required) - listed):
+        print(f"  FAIL {fmt_rel(path)}: 未列入 SHA-256 清单 {missing}")
+        summary.failed += 1
+        ok = False
+    if ok:
         print(f"  OK   {fmt_rel(path)} ({entries} 条)")
     return ok
 
@@ -264,7 +373,10 @@ def verify_specs(
             if spec.required and strict:
                 summary.failed += 1
             continue
-        if not spec.path.is_file():
+        if spec.kind == "app" and spec.path.is_dir() and not spec.path.is_symlink():
+            print(f"  DIR  {fmt_rel(spec.path)} (待检查 Bundle)")
+            continue
+        if not spec.path.is_file() or spec.path.is_symlink():
             print(f"  FAIL {fmt_rel(spec.path)}: 不是普通文件")
             summary.failed += 1
             continue
@@ -280,13 +392,56 @@ def verify_specs(
             print(f"  FAIL {fmt_rel(spec.path)} ({size_mib:.1f} MiB): {detail}")
             summary.failed += 1
     for path in checksum_files:
-        if not path.exists():
-            print(f"  MISS {fmt_rel(path)}: 校验和文件不存在")
-            if strict:
+        if not path.is_file() or path.is_symlink():
+            summary.missing += 1
+            mandatory = strict or path.parent.exists() or path.is_symlink()
+            print(f"  {'FAIL' if mandatory else 'MISS'} {fmt_rel(path)}: 缺失普通校验和文件")
+            if mandatory:
                 summary.failed += 1
             continue
-        verify_checksums(path, summary, repo_root=root, rel_fn=fmt_rel)
+        required = [s.path.name for s in specs if s.path.parent == path.parent
+                    and s.kind not in ("app", "checksums") and (s.required or s.path.exists())]
+        verify_checksums(path, summary, repo_root=root, rel_fn=fmt_rel, required=required)
     return summary
+
+
+def desktop_audit_args(name: str, opts: Any, root: Path) -> list[str]:
+    folder = desktop_specs(name, opts, root)[0].path.parent
+    data_value = Path(getattr(opts, "data_root", "work/Data"))
+    data = data_value if data_value.is_absolute() else root / data_value
+    build_id = f"imouto/{source_sha(opts, root)}/{opts.version}/"
+    args = ["--platform", name + "-shell", "--expected-build-id", build_id,
+            "--expected-version", opts.version, "--data-root", str(data), "--check-source"]
+    if name == "linux":
+        runtime = linux_input(opts, "runtime_file", root)
+        if not runtime or not runtime.is_file() or runtime.is_symlink():
+            raise ValueError("缺失可信 --linux-runtime-file 或 APPIMAGETOOL_RUNTIME_FILE")
+        args.extend(["--dist", str(folder), "--runtime-file", str(runtime)])
+        binary = linux_input(opts, "binary", root)
+        if binary is not None:
+            if not binary.is_file() or binary.is_symlink():
+                raise ValueError("缺失可信 Linux wolf-shell binary")
+            args.extend(["--linux-binary", str(binary)])
+        system_save = linux_input(opts, "system_save", root)
+        if system_save is None:
+            fallback = root / "work/out/retail_saves/System.sav"
+            if fallback.is_file() and not fallback.is_symlink():
+                system_save = fallback
+            else:
+                fallback = data / "Save/System.sav"
+                if fallback.is_file() and not fallback.is_symlink():
+                    system_save = fallback
+        if system_save is None or not system_save.is_file() or system_save.is_symlink():
+            raise ValueError("缺失可信零售 System.sav")
+        args.extend(["--system-save", str(system_save)])
+    else:
+        mac = macos_options(opts)
+        args.extend(["--dist", str(folder / "ImoutoLife.app"),
+                     "--macos-receipt", str(folder / "package.json"),
+                     "--macos-build-number", mac.build_number, "--macos-sign", mac.sign])
+        if mac.notarize:
+            args.append("--macos-notarize")
+    return args
 
 
 def run_release_audit_for_profiles(
@@ -301,15 +456,17 @@ def run_release_audit_for_profiles(
     root = repo_root if repo_root is not None else REPO_ROOT
     fmt_rel = rel_fn if rel_fn is not None else (lambda p: _default_rel(p, root))
     audit_tool = root / "tools/release_audit.py"
-    if not audit_tool.is_file():
-        return 0
+    if not audit_tool.is_file() and set(profile_names) - {"cli", "media-stage"}:
+        print("  FAIL 缺少 tools/release_audit.py")
+        return 1
     dist = root / "work/out/dist"
     version = opts.version
     audit_jobs: list[tuple[str, list[str]]] = []
 
+    failures = 0
     if "windows" in profile_names:
         win_dir = dist / "shell" / version
-        if win_dir.is_dir():
+        if strict or os.path.lexists(win_dir):
             audit_jobs.append(
                 (
                     f"windows ({fmt_rel(win_dir)})",
@@ -319,42 +476,46 @@ def run_release_audit_for_profiles(
 
     if "android" in profile_names:
         and_dir = dist / "shell-android" / version
-        if and_dir.is_dir():
+        if strict or os.path.lexists(and_dir):
             audit_jobs.append(
                 (
                     f"android ({fmt_rel(and_dir)})",
-                    ["--dist", str(and_dir), "--platform", "android-shell"],
+                    ["--dist", str(and_dir), "--platform", "android-shell", "--verify-android-signing"],
                 )
             )
 
-    if "ios" in profile_names:
-        if getattr(opts, "ios_out", "") and expected_ios_output_fn is not None:
-            ios_ipa = expected_ios_output_fn(opts, "ios")
+    for name in ("ios", "ios-inject"):
+        if name not in profile_names:
+            continue
+        if expected_ios_output_fn is not None:
+            ipa = expected_ios_output_fn(opts, name)
         else:
-            ios_ipa = dist / "shell-ios" / version / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa"
-        if ios_ipa.is_file():
-            args = ["--dist", str(ios_ipa), "--platform", "ios"]
-            sums = ios_ipa.parent / "SHA256SUMS.txt"
-            if sums.is_file():
-                args.extend(["--dist", str(sums)])
-            audit_jobs.append((f"ios ({fmt_rel(ios_ipa)})", args))
+            ipa = dist / "shell-ios" / version / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa"
+        if strict or os.path.lexists(ipa.parent):
+            args = ["--dist", str(ipa), "--platform", "ios",
+                    "--dist", str(ipa.parent / "SHA256SUMS.txt")]
+            audit_jobs.append((f"{name} ({fmt_rel(ipa)})", args))
 
-    if "ios-inject" in profile_names and expected_ios_output_fn is not None:
-        out_ipa = expected_ios_output_fn(opts, "ios-inject")
-        if out_ipa.is_file():
-            audit_jobs.append(
-                (f"ios-inject ({fmt_rel(out_ipa)})", ["--dist", str(out_ipa), "--platform", "ios"])
-            )
+    for name in DESKTOP:
+        if name not in profile_names:
+            continue
+        try:
+            folder = desktop_specs(name, opts, root)[0].path.parent
+            if strict or os.path.lexists(folder):
+                audit_jobs.append((name, desktop_audit_args(name, opts, root)))
+        except (OSError, ValueError):
+            print(f"  FAIL {name} 校验失败，请核对 Git 来源、构建参数和所需本地文件"
+                  + ("（含可信 --linux-runtime-file）" if name == "linux" else ""))
+            failures += 1
 
     if not audit_jobs:
-        return 0
+        return failures
 
     print()
     print("==> release_audit 载荷审计")
-    failures = 0
     for label, job_args in audit_jobs:
         proc = subprocess.run(
-            [sys.executable, str(audit_tool), *job_args],
+            [sys.executable, "-B", "-X", "utf8", str(audit_tool), *job_args],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -370,8 +531,7 @@ def run_release_audit_for_profiles(
             print(f"  FAIL {label}: {head}")
             for extra in lines[1:]:
                 print(f"       {extra}")
-            if strict or proc.returncode != 0:
-                failures += 1
+            failures += 1
     return failures
 
 

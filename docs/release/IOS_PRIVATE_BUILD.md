@@ -133,7 +133,7 @@ bash tools/inject-ios-data.sh \
 - 可选把字体写成 `<app>/Data/NotoSansCJKsc-Bold.otf`；
 - 原 IPA 中的符号链接条目按原字节复制，不依赖 Windows 创建符号链接权限；
 - 原条目的 Unix mode 通过 `ZipInfo.external_attr` 保留（可执行位不丢失）；
-- `tools/release_audit.py` 会校验 `ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa` 命名契约、Mach-O arm64 头与载荷卫生（并拦截 `engine-only` IPA、keystore、`.mobileprovision`、`.sav.*`、`_bg_resume.sav`）。
+- 完整包命名为 `ImoutoLife-<version>-shell-ios-arm64-full.ipa`；`tools/release_audit.py --platform ios` 校验 Mach-O arm64、完整 Data 和载荷卫生，并拦截 engine-only IPA 及个人材料。内部无数据包使用 `--platform ios-shell` 单独审计。
 
 Windows、Android、iOS 三端统一使用同一份 `standard-lossless` `media.pak` 媒体契约（早期 `0.1.1`/`0.1.2` 的独立 slim 变体已退役，不再产出）。
 
@@ -141,7 +141,7 @@ Windows、Android、iOS 三端统一使用同一份 `standard-lossless` `media.p
 
 1. 在 Windows 安装 Apple 设备驱动（iTunes/Apple Devices）和 Sideloadly，USB 连接
    iPhone/iPad，解锁并选择“信任此电脑”。
-2. 把 `ImoutoLife-0.1.4-ios-arm64-unsigned.ipa` 拖入 Sideloadly。
+2. 把当前版本已审计的 `ImoutoLife-<version>-shell-ios-arm64-full.ipa` 拖入 Sideloadly；不要使用名称含 `unsigned` 的内部 engine-only 包。本文后半部的旧文件名仅是历史发行记录。
 3. 输入自己的 Apple ID，按提示完成免费开发者签名；不要使用他人的账号。
 4. 选择设备并开始安装。若系统要求开发者模式，按下一节开启后重试。
 5. 安装完成后首次启动可能提示“不受信任的开发者”，按下一节信任证书。

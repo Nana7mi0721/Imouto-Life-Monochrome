@@ -74,6 +74,10 @@ def main():
     capture_path.write_bytes(b"\\x89PNG\\r\\n\\x1a\\nMOCKPNG")
 
     mode = os.environ.get("MOCK_SHELL_MODE", "pass")
+    print("[wolf-render] selected backend=Gl adapter=private-adapter device_type=IntegratedGpu")
+    if mode == "child_error":
+        sys.stderr.write("Bearer private-credential")
+        return 3
     peak_rss_bytes = 64 * 1024 * 1024
     spikes = 0
     low_fps = 59.95
@@ -88,6 +92,16 @@ def main():
         peak_rss_bytes = None
 
     report = {
+        "diagnostics": {
+            "exit_reason": "frames_limit",
+            "timing_samples": frames,
+            "percentile_scope": "all_samples",
+            "presentation_step_us": {
+                "scope": "recent_window", "samples": frames * 2, "retained": min(frames * 2, 3600),
+                "p95": 234, "p99": 567, "max": 910, "lifetime_max": 910,
+                "adapter": "private-adapter", "path": str(save_dir), "token": "private-credential",
+            },
+        },
         "entry": entry,
         "frames_run": frames,
         "startup_ms": 18.425,
@@ -117,7 +131,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 """
 
 
@@ -129,9 +143,193 @@ class BenchShellUnitTests(unittest.TestCase):
             prefix="test-bench-shell-", dir=scratch_root
         )
         self.root = Path(self._temporary.name)
+        # Subprocess defaults must resolve inside the fixture, including retail saves.
+        self.bench_script = self.root / "tools" / BENCH_SCRIPT.name
+        self.bench_script.parent.mkdir()
+        self.bench_script.write_bytes(BENCH_SCRIPT.read_bytes())
 
     def tearDown(self) -> None:
         self._temporary.cleanup()
+
+    def test_bench_metrics_reject_nonfinite_negative_and_boolean_counts(self) -> None:
+        base = dict(frames_run=1, startup_ms=1.0, avg_frame_us=2, p99_frame_us=3,
+                    one_percent_low_fps=60.0, perf_spike_count=0, atlas_pages=0, atlas_uploads=0)
+        report = self.root / "private-report.json"
+        for key, value in [("frames_run", True), ("atlas_pages", -1),
+                           ("startup_ms", float("nan")), ("one_percent_low_fps", float("inf")),
+                           ("perf_spike_count", "0")]:
+            report.write_text(json.dumps({**base, key: value}), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError) as raised:
+                bench_shell.parse_bench_json(report)
+            self.assertNotIn(str(report), str(raised.exception))
+        report.write_text(json.dumps({**base, "save_contents": "private marker"}), encoding="utf-8")
+        self.assertNotIn("save_contents", bench_shell.parse_bench_json(report))
+
+    def test_diagnostic_context_keeps_missing_measurements_and_rejects_identifiers(self) -> None:
+        base = dict(frames_run=1, startup_ms=1.0, avg_frame_us=2, p99_frame_us=3,
+                    one_percent_low_fps=60.0, perf_spike_count=0, atlas_pages=0, atlas_uploads=0)
+        report = self.root / "report.json"
+        context = dict(version="0.2.0-rc2", source_commit="a" * 40, platform="linux",
+                       architecture="x86_64", render_backend=None, exit_reason=None,
+                       timing_samples=1, percentile_scope="all_samples",
+                       timing_metric="logic_and_step_elapsed_us", memory_metric="sampled_rss_bytes",
+                       input_wake_latency_us=dict(samples=0, retained=0, scope="recent_window",
+                                                  p95=None, p99=None, max=None))
+        report.write_text(json.dumps({**base, "diagnostics": context}), encoding="utf-8")
+        parsed = bench_shell.parse_bench_json(report)["diagnostics"]
+        self.assertIsNone(parsed["render_backend"])
+        self.assertIsNone(parsed["input_wake_latency_us"]["p99"])
+        self.assertIsNone(parsed["power_watts"])
+        for key, value in [("render_backend", "private-device-marker"), ("source_commit", "short"),
+                           ("timing_samples", 2)]:
+            report.write_text(json.dumps({**base, "diagnostics": {**context, key: value}}), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench_shell.parse_bench_json(report)
+
+    def _parse_report(self, **fields):
+        metrics = dict(frames_run=1, startup_ms=1.0, avg_frame_us=2, p99_frame_us=3,
+                       one_percent_low_fps=60.0, perf_spike_count=0, atlas_pages=0, atlas_uploads=0)
+        report = self.root / "synthetic.json"
+        report.write_text(json.dumps({**metrics, **fields}), encoding="utf-8")
+        return bench_shell.parse_bench_json(report)
+
+    def test_zero_frame_percentiles_are_missing_in_current_and_legacy_reports(self) -> None:
+        keys = ("p50_frame_us", "p95_frame_us", "p99_frame_us", "p95_step_us", "p99_step_us")
+        empty = dict(scope="recent_window", samples=0, retained=0, p95=None, p99=None,
+                     max=None, lifetime_max=None)
+        for sentinel in (None, 0):
+            with self.subTest(sentinel=sentinel):
+                metrics = self._parse_report(
+                    frames_run=0, avg_frame_us=0, one_percent_low_fps=0,
+                    diagnostics=dict(timing_samples=0, presentation_step_us=empty),
+                    **dict.fromkeys(keys, sentinel),
+                )
+                for key in keys:
+                    self.assertIsNone(metrics[key])
+                self.assertEqual(metrics["diagnostics"]["presentation_step_us"], empty)
+                md = bench_shell.format_markdown_report({"scenarios": [{"metrics": metrics}]})
+                self.assertIn("logic P95/P99 `N/A / N/A`", md)
+                self.assertIn("Presentation step P95/P99 `N/A / N/A`", md)
+                self.assertIn("0 retained / 0 lifetime samples", md)
+                self.assertNotIn("None", md)
+        for key in keys:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self._parse_report(**{key: None})
+        for invalid in (False, 1, -1, 0.0):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self._parse_report(frames_run=0, p99_frame_us=invalid)
+        measured = self._parse_report(**dict.fromkeys(keys, 0))
+        for key in keys:
+            self.assertEqual(measured[key], 0)
+        self.assertNotIn("diagnostics", measured)
+
+    def test_presentations_may_outnumber_ticks_and_use_a_separate_window(self) -> None:
+        window = dict(scope="recent_window", samples=7200, retained=3600, p95=312,
+                      p99=916, max=1000, lifetime_max=23000)
+        metrics = self._parse_report(
+            frames_run=3600, p95_frame_us=2, p99_frame_us=3, p95_step_us=51, p99_step_us=60,
+            diagnostics=dict(timing_samples=3600, percentile_scope="all_samples",
+                             presentation_step_us={**window, "adapter": "private-adapter",
+                                                   "path": str(self.root), "password": "private-key"}),
+        )
+        self.assertEqual(metrics["diagnostics"]["presentation_step_us"], window)
+        md = bench_shell.format_markdown_report({"scenarios": [{"metrics": metrics}]})
+        self.assertIn("logic P95/P99 `2 / 3`", md)
+        self.assertIn("step P95/P99 `51 / 60`", md)
+        self.assertIn("Presentation step P95/P99 `312 / 916`", md)
+        self.assertIn("window max `1000`", md)
+        self.assertIn("lifetime max `23000`", md)
+        self.assertIn("3600 retained / 7200 lifetime samples", md)
+        self.assertNotIn("private-", md)
+        self.assertNotIn(str(self.root), md)
+
+        zero = dict(scope="recent_window", samples=1, retained=1, p95=0, p99=0, max=0, lifetime_max=0)
+        only = self._parse_report(frames_run=0, p99_frame_us=None,
+                                  diagnostics=dict(timing_samples=0, presentation_step_us=zero))
+        self.assertEqual(only["diagnostics"]["presentation_step_us"], zero)
+        self.assertIsNone(only["p99_frame_us"])
+        legacy = self._parse_report(diagnostics={"timing_samples": 1}, p99_step_us=999)
+        self.assertIsNone(legacy["diagnostics"]["presentation_step_us"])
+
+    def test_inconsistent_or_private_presentation_fields_are_rejected(self) -> None:
+        window = dict(scope="recent_window", samples=2, retained=2, p95=12, p99=34,
+                      max=56, lifetime_max=56)
+        for invalid in (
+            dict(samples=True), dict(samples=-1), dict(samples=2**64), dict(samples=0),
+            dict(retained=1), dict(retained=3), dict(retained=3601, samples=5000),
+            dict(retained=0, samples=0), dict(retained=False), dict(scope="all_samples"),
+            dict(p95=None), dict(p95=12.0), dict(p95=35), dict(p99=57), dict(max=-1),
+            dict(lifetime_max=55), dict(lifetime_max=57), dict(lifetime_max=2**64),
+            dict(max=False), dict(p99="private-credential"), dict(scope=str(self.root)),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError) as error:
+                self._parse_report(diagnostics={"presentation_step_us": {**window, **invalid}})
+            self.assertNotIn("private-", str(error.exception))
+            self.assertNotIn(str(self.root), str(error.exception))
+
+    def test_app_exit_reasons_survive_public_json_and_markdown(self) -> None:
+        for reason in (
+            "frames_limit", "close_requested", "device_lost_exhausted", "quit_requested",
+            "clean_exit", "renderer_init_error", "event_loop_error", "window_create_error",
+            "session_open_error", "cli_error", "panic",
+        ):
+            with self.subTest(reason=reason):
+                metrics = self._parse_report(diagnostics={"exit_reason": reason})
+                self.assertEqual(metrics["diagnostics"]["exit_reason"], reason)
+                md = bench_shell.format_markdown_report({"scenarios": [{"metrics": metrics}]})
+                self.assertIn(f"Exit `{reason}`", md)
+        with self.assertRaises(ValueError):
+            self._parse_report(diagnostics={"exit_reason": "close_requested private-marker"})
+
+    def test_shareable_reports_redact_paths_devices_and_sensitive_error_text(self) -> None:
+        synthetic_home = "/".join(("", "home", "private"))
+        summary = {"data_root": str(self.root), "binary": {"path": str(self.root / "shell")},
+                   "scenarios": [{"metrics": {"render_adapter": "private-device-marker"},
+                                  "reasons": [f"failed {synthetic_home}/account/file", "token=private-marker"]}]}
+        text = json.dumps(bench_shell.shareable_summary(summary))
+        for forbidden in (str(self.root), "private-device-marker", synthetic_home, "private-marker"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(bench_shell.sanitize_diagnostic_text("p99 140 us"), "p99 140 us")
+
+    def test_persisted_synthetic_benchmark_summaries_do_not_include_local_paths(self) -> None:
+        mock_bin, data_root, _, out_dir = self._make_mock_fixture()
+        result = bench_shell.main(["--bin", str(mock_bin), "--data-root", str(data_root),
+                                   "--out-dir", str(out_dir), "--quick"],
+                                  scratch_root=self.root / "scratch", retail_save=None)
+        self.assertEqual(result, 0)
+        for name in ("bench_summary.json", "bench_summary.md", "scenarios/title_120f.json"):
+            text = (out_dir / name).read_text(encoding="utf-8")
+            self.assertNotIn(str(self.root), text)
+            self.assertNotIn(self.root.as_posix(), text)
+            self.assertNotIn("private-adapter", text)
+            self.assertNotIn("private-credential", text)
+        summary = json.loads((out_dir / "bench_summary.json").read_text(encoding="utf-8"))
+        diagnostics = summary["scenarios"][0]["metrics"]["diagnostics"]
+        self.assertEqual(diagnostics["exit_reason"], "frames_limit")
+        self.assertEqual(diagnostics["presentation_step_us"]["samples"], 120)
+        self.assertEqual(diagnostics["presentation_step_us"]["p99"], 567)
+        self.assertNotIn("path", diagnostics["presentation_step_us"])
+        md = (out_dir / "bench_summary.md").read_text(encoding="utf-8")
+        self.assertIn("Presentation step P95/P99 `234 / 567`", md)
+
+    def test_child_error_text_and_unrecognized_gpu_labels_are_private(self) -> None:
+        mock_bin, data_root, _, out_dir = self._make_mock_fixture()
+        cmd = [sys.executable, str(self.bench_script), "--bin", str(mock_bin),
+               "--data-root", str(data_root), "--out-dir", str(out_dir),
+               "--scenarios", "title_120f", "--strict"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              env={**subprocess.os.environ, "MOCK_SHELL_MODE": "child_error"},
+                              check=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("process exited with code 3", proc.stdout)
+        for text in (proc.stdout, (out_dir / "bench_summary.json").read_text(encoding="utf-8"),
+                     (out_dir / "bench_summary.md").read_text(encoding="utf-8")):
+            self.assertNotIn("private-", text)
+        labels = bench_shell.shareable_summary({
+            "render_device_type": "private-device", "render_adapter": "private-adapter",
+            "render_backend": "private-backend",
+        })
+        self.assertNotIn("private-", json.dumps(labels))
 
     def test_scenario_selection_defaults_quick_and_custom_list(self) -> None:
         all_specs = bench_shell.select_scenarios()
@@ -307,7 +505,7 @@ class BenchShellUnitTests(unittest.TestCase):
         proc_title = subprocess.run(
             [
                 sys.executable,
-                str(BENCH_SCRIPT),
+                str(self.bench_script),
                 "--bin",
                 str(mock_bin),
                 "--data-root",
@@ -340,7 +538,7 @@ class BenchShellUnitTests(unittest.TestCase):
         proc_eyecare = subprocess.run(
             [
                 sys.executable,
-                str(BENCH_SCRIPT),
+                str(self.bench_script),
                 "--bin",
                 str(mock_bin),
                 "--data-root",
@@ -533,7 +731,7 @@ class BenchShellUnitTests(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                str(BENCH_SCRIPT),
+                str(self.bench_script),
                 "--bin",
                 str(mock_bin),
                 "--data-root",
@@ -581,7 +779,7 @@ class BenchShellUnitTests(unittest.TestCase):
         proc_warn = subprocess.run(
             [
                 sys.executable,
-                str(BENCH_SCRIPT),
+                str(self.bench_script),
                 "--bin",
                 str(mock_bin),
                 "--data-root",
@@ -610,7 +808,7 @@ class BenchShellUnitTests(unittest.TestCase):
         fail_out = self.root / "bench_out_fail"
         base_fail_cmd = [
             sys.executable,
-            str(BENCH_SCRIPT),
+            str(self.bench_script),
             "--bin",
             str(mock_bin),
             "--data-root",
@@ -656,7 +854,7 @@ class BenchShellUnitTests(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                str(BENCH_SCRIPT),
+                str(self.bench_script),
                 "--quick",
                 "--dry-run",
                 "--out-dir",

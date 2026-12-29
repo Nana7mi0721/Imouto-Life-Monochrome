@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused unit tests for tools/package_tui.py (pure Rust shell 3-platform flow)."""
+"""Focused unit tests for tools/package_tui.py (pure Rust shell package flows)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class PackageTuiTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     def setUp(self) -> None:
-        scratch_root = REPO_ROOT / "work" / "out"
+        scratch_root = Path(os.environ.get("WOLF_PACKAGE_TEST_ROOT", REPO_ROOT / "work/out"))
         scratch_root.mkdir(parents=True, exist_ok=True)
         self._temporary = tempfile.TemporaryDirectory(
             prefix="test-package-tui-", dir=scratch_root
@@ -65,6 +65,12 @@ class PackageTuiTests(unittest.TestCase):
             package_tui.expand_profile("all"),
             ["cli", "windows", "android", "ios"],
         )
+        self.assertEqual(
+            package_tui.expand_profile("release-all"),
+            ["windows", "android", "ios", "macos", "linux"],
+        )
+        for name in ("macos", "linux", "release-all"):
+            self.assertIn(name, package_tui.ALL_PROFILE_CHOICES)
         for legacy in ("godot", "playable", "ios-shell", "windows-all"):
             self.assertNotIn(legacy, package_tui.PROFILES)
             self.assertNotIn(legacy, package_tui.ALL_PROFILE_CHOICES)
@@ -1222,6 +1228,37 @@ class PackageTuiTests(unittest.TestCase):
         rendered = out.getvalue()
         self.assertNotIn("godot", rendered.lower())
         self.assertNotIn("ios-shell", rendered.lower())
+
+    def test_advanced_menu_routes_native_and_five_platform_profiles(self) -> None:
+        opts = package_tui.Options(version="0.2.0", dry_run=True)
+        ui = package_tui.UI()
+        ui.console = None
+        output = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=["6", "7", "8", "0"]),
+            mock.patch.object(package_tui, "interactive_options", return_value=None) as choose,
+            redirect_stdout(output),
+        ):
+            package_tui._advanced_menu_loop(ui, opts, opts, {})
+        self.assertEqual([call.args[0] for call in choose.call_args_list], ["macos", "linux", "release-all"])
+        for label in ("macos", "linux", "release-all"):
+            self.assertIn(label, output.getvalue())
+
+    def test_dry_run_survives_main_menu_enter(self) -> None:
+        opts = package_tui.Options(version="0.2.0", dry_run=True)
+        with (
+            mock.patch("builtins.input", side_effect=["", "", "0"]),
+            mock.patch.object(package_tui, "collect_environment"),
+            mock.patch.object(package_tui, "load_config", return_value={}),
+            mock.patch.object(package_tui, "print_menu"),
+            mock.patch.object(package_tui, "save_config") as save,
+            mock.patch.object(package_tui, "run_profile", return_value=0) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(package_tui.interactive_loop(opts), 0)
+        self.assertEqual(run.call_args.args[0], "release")
+        self.assertTrue(run.call_args.args[1].dry_run)
+        save.assert_not_called()
 
     def test_ios_verify_wrappers_and_release_audit_args(self) -> None:
         full_ipa = self.root / "ImoutoLife-0.1.6-shell-ios-arm64-full.ipa"

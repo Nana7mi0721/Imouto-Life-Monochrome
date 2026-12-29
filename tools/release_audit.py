@@ -14,6 +14,7 @@ import hashlib
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -67,7 +68,10 @@ FORBIDDEN_PATTERNS = (
     ("slim package name", re.compile(r"(?:^|[-_/])slim(?:[-_/.]|$)", re.IGNORECASE)),
     ("debug symbols", re.compile(r"\.pdb$", re.IGNORECASE)),
     ("Wolf archive", re.compile(r"\.wolf$", re.IGNORECASE)),
-    ("signing keystore", re.compile(r"\.(?:keystore|jks|p12)$", re.IGNORECASE)),
+    ("signing keystore", re.compile(r"\.(?:keystore|jks|p12|pfx|pem|key|p8|pk8)(?:$|\.)", re.IGNORECASE)),
+    ("private configuration", re.compile(r"(?:^|/)(?:release-keystore\.txt|\.env(?:\..*)?|github_token\.txt)$", re.IGNORECASE)),
+    ("user log", re.compile(r"\.(?:log|dmp|crash|ips)(?:$|\.)", re.IGNORECASE)),
+    ("debug APK", re.compile(r"(?:^|[-_/])debug(?:[-_.][^/]*)?\.apk$", re.IGNORECASE)),
     ("provisioning profile", re.compile(r"\.mobileprovision$", re.IGNORECASE)),
     ("development addon", re.compile(r"addons/godot_ai", re.IGNORECASE)),
     ("MCP dev helper", re.compile(r"_mcp_game_helper", re.IGNORECASE)),
@@ -189,7 +193,8 @@ def _posix(path: Path, root: Path) -> str:
 def _is_forbidden_save_name(name: str) -> bool:
     normalized = name.replace("\\", "/")
     base = PurePosixPath(normalized).name
-    return FORBIDDEN_SAVE_RE.match(base) is not None
+    return (FORBIDDEN_SAVE_RE.match(base) is not None
+            or base.casefold().endswith(".sav") and base.casefold() != "system.sav")
 
 
 def _scan_name(
@@ -241,8 +246,10 @@ def _scan_text_line(
                 if key in seen:
                     continue
                 seen.add(key)
-            errors.append(f"{relative}:{lineno}: {label}: {line.strip()[:160]}")
+            errors.append(f"{relative}:{lineno}: {label}: [redacted]")
     if not repo:
+        if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", line):
+            errors.append(f"{relative}:{lineno}: private key [redacted]")
         lowered = line.lower()
         for marker in FORBIDDEN_EXPORT_TEXT_MARKERS:
             if marker in lowered:
@@ -252,7 +259,7 @@ def _scan_text_line(
                     if key in seen:
                         continue
                     seen.add(key)
-                errors.append(f"{relative}:{lineno}: {label}: {line.strip()[:160]}")
+                errors.append(f"{relative}:{lineno}: {label}: [redacted]")
 
 
 def _scan_text(text: str, relative: str, errors: list[str], *, repo: bool) -> None:
@@ -387,12 +394,15 @@ def _verify_checksums(
 ) -> None:
     base = manifest.parent
     resolved_base = base.resolve()
+    listed: set[str] = set()
+    saw_nonempty = False
     for lineno, raw_line in enumerate(
         manifest.read_text(encoding="utf-8", errors="replace").splitlines(), 1
     ):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        saw_nonempty = True
         match = CHECKSUM_RE.match(line)
         if match is None:
             errors.append(
@@ -411,6 +421,10 @@ def _verify_checksums(
                 f"{manifest.name}:{lineno}: invalid checksum path: {relative}"
             )
             continue
+        if "\0" in relative or rel_posix.as_posix() in listed:
+            errors.append(f"{manifest.name}:{lineno}: invalid or duplicate checksum path")
+            continue
+        listed.add(rel_posix.as_posix())
         target = base / relative
         try:
             resolved_target = target.resolve()
@@ -436,6 +450,8 @@ def _verify_checksums(
             )
             continue
         stats["hashed"] += 1
+    if not listed and not saw_nonempty:
+        errors.append(f"{manifest.name}: empty checksum manifest")
 
 
 def _checksum_listed_relpaths(manifest: Path) -> set[str]:
@@ -1162,8 +1178,126 @@ def _audit_archive(
                     errors.append(f"{relative}: cannot read text entry {name}: {error}")
                     continue
             stats["archives"] += 1
-    except (OSError, zipfile.BadZipFile) as error:
-        errors.append(f"{relative}: invalid archive: {error}")
+    except (OSError, RuntimeError, zipfile.BadZipFile):
+        errors.append(f"{relative}: invalid archive [redacted]")
+
+
+def _audit_linux_package(
+    path: Path, errors: list[str], stats: dict[str, int], *, expected_build_id: str | None,
+    expected_version: str | None, runtime_file: Path | None, data_root: Path | None,
+    binary: Path | None, system_save: Path | None, check_source: bool,
+) -> None:
+    from package import linux_bundle as linux
+
+    if not expected_build_id or not runtime_file:
+        errors.append("Linux audit requires --expected-build-id and a trusted --runtime-file")
+        return
+    match = linux.SOURCE.fullmatch(expected_build_id)
+    if not match or expected_version not in (None, match[2]):
+        errors.append("invalid Linux source or version")
+        return
+    if check_source and linux.identity(match[2]) != expected_build_id:
+        errors.append("Linux source differs from the current checkout")
+        return
+    data = data_root or linux.ROOT / "work/Data"
+    findings = linux.audit_package(
+        path, expected_build_id=expected_build_id, expected_version=match[2],
+        runtime_file=runtime_file, binary=binary, data_root=data, system_save=system_save,
+    )
+    if findings:
+        errors.append("Linux package audit failed [redacted]")
+        return
+    # audit_package has matched both payloads byte for byte to these local inputs.
+    for entry in (linux.ROOT / linux.MANIFEST).read_text(encoding="utf-8").splitlines():
+        if not entry:
+            continue
+        findings = []
+        _scan_name(entry, findings, "payload", platform="linux-shell")
+        if Path(entry).suffix.lower() in TEXT_SUFFIXES:
+            _scan_text_file(data / entry, entry, findings, repo=False)
+        if findings:
+            errors.append("Linux payload contains restricted files or private text [redacted]")
+            return
+    for item in path.iterdir():
+        stats["files"] += 1
+        stats["bytes"] += item.stat().st_size
+    stats["archives"] += 2
+    stats["hashed"] += 3
+
+
+def _verify_macos_candidate(app: Path, receipt: Path | None, args: argparse.Namespace,
+                            errors: list[str], stats: dict[str, int]) -> None:
+    from package import macos_bundle as mac
+
+    identity = args.expected_build_id
+    if not identity or not mac.SOURCE.fullmatch(identity.encode("utf-8")):
+        errors.append("expected a full macOS --expected-build-id")
+        return
+    version = identity.split("/")[2]
+    if args.expected_version not in (None, version) or (
+        args.check_source and mac.build_identity(version) != identity
+    ):
+        errors.append("macOS version or source differs from the requested checkout")
+        return
+    receipt = receipt or app.parent / "package.json"
+    record = mac.checked_receipt(app, receipt)
+    if (record["build_id"] != identity or record["version"] != version
+            or args.macos_build_number is not None and str(record["build_number"]) != args.macos_build_number
+            or args.macos_sign is not None and record["signing"] != args.macos_sign
+            or record["notarized"] != args.macos_notarize):
+        errors.append("macOS receipt does not match expected source, build number or signing status")
+        return
+    if receipt.parent == app.parent and {p.name for p in app.parent.iterdir()} != {
+        mac.APP, record["dmg"], "package.json", "SHA256SUMS.txt"
+    }:
+        errors.append("unexpected entries in macOS output directory [redacted]")
+        return
+    data = Path(args.data_root).absolute() if args.data_root else mac.ROOT / "work/Data"
+    save, entries = mac.source_files(data, None)
+    if mac.resources_digest(data, entries, mac.icon_bytes(), save=save) != record["resources_sha256"]:
+        errors.append("macOS resources do not match local inputs")
+        return
+    stats["hashed"] += 2
+
+
+def _verify_android_signing(folder: Path, errors: list[str]) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "package"))
+    try:
+        import env_probe
+    finally:
+        sys.path.pop(0)
+
+    apks = list(folder.glob("*.apk"))
+    if len(apks) != 1 or not apks[0].is_file():
+        errors.append("expected exactly one release APK")
+        return
+    tool = os.environ.get("APKSIGNER")
+    if not tool:
+        sdk = env_probe.find_android_sdk()
+        name = "apksigner.bat" if os.name == "nt" else "apksigner"
+        tools = list((sdk / "build-tools").glob("*/" + name)) if sdk else []
+        tool = str(max(tools, key=lambda t: env_probe._version_sort_key(t.parent.name))) if tools else shutil.which("apksigner")
+    if not tool:
+        errors.append("apksigner missing, Android signing unverified")
+        return
+    expected = os.environ.get("IMOUTO_EXPECTED_CERT_SHA256",
+                              "568b54bb224985839a636b523eee9699652b789225155f4a15bedacb8915d36f")
+    expected = expected.replace(":", "").lower()
+    try:
+        output = subprocess.check_output(
+            [tool, "verify", "--print-certs", str(apks[0])], stderr=subprocess.STDOUT,
+            timeout=60, encoding="utf-8", errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        errors.append("release APK signature verification failed [redacted]")
+        return
+    subjects = re.findall(r"^Signer #(\S+) certificate DN: (.*)$", output, re.M)
+    digests = re.findall(r"^Signer #(\S+) certificate SHA-256 digest: (.*)$", output, re.M)
+    if (len(subjects) != 1 or subjects[0][0] != "1" or not subjects[0][1].strip()
+            or re.search(r"android\s*debug", subjects[0][1], re.I)
+            or not re.fullmatch("[a-f0-9]{64}", expected) or len(digests) != 1
+            or digests[0][0] != "1" or digests[0][1].replace(":", "").lower() != expected):
+        errors.append("expected one non-debug APK signer matching the release certificate [redacted]")
 
 
 def _audit_macos_app(
@@ -1179,6 +1313,7 @@ def _audit_macos_app(
 def _inspect_macos_app(
     path: Path, errors: list[str], stats: dict[str, int],
     receipt: Path | None,
+    candidate: argparse.Namespace | None = None,
 ) -> None:
     if path.suffix.casefold() != ".app" or not path.is_dir():
         errors.append("macOS audit requires an .app directory; inspect mounted DMG contents separately")
@@ -1186,7 +1321,9 @@ def _inspect_macos_app(
 
     from package.macos_bundle import audit_app, audit_receipt
 
-    bundle_errors = audit_app(path)
+    bundle_errors = (audit_app(path, expected_build_id=candidate.expected_build_id,
+                               expected_version=candidate.expected_version)
+                     if candidate else audit_app(path))
     errors.extend(bundle_errors)
     if bundle_errors:
         return
@@ -1202,6 +1339,10 @@ def _inspect_macos_app(
         receipt_errors = audit_receipt(path, receipt)
         errors.extend(receipt_errors)
         if receipt_errors:
+            return
+    if candidate:
+        _verify_macos_candidate(path, receipt, candidate, errors, stats)
+        if errors:
             return
 
     # Bundle validation rejects redirected paths before payload files are opened.
@@ -1244,7 +1385,23 @@ def _audit_path(
     stats: dict[str, int],
     *,
     macos_receipt: Path | None = None,
+    expected_build_id: str | None = None,
+    expected_version: str | None = None,
+    runtime_file: Path | None = None,
+    data_root: Path | None = None,
+    linux_binary: Path | None = None,
+    system_save: Path | None = None,
+    check_source: bool = False,
 ) -> None:
+    if platform == "linux-shell":
+        try:
+            _audit_linux_package(path, errors, stats, expected_build_id=expected_build_id,
+                                 expected_version=expected_version, runtime_file=runtime_file,
+                                 data_root=data_root, binary=linux_binary, system_save=system_save,
+                                 check_source=check_source)
+        except (OSError, ValueError, TypeError, OverflowError, RuntimeError):
+            errors.append("cannot verify Linux source, runtime or package [redacted]")
+        return
     if platform == "macos-shell":
         _audit_macos_app(path, errors, stats, macos_receipt)
         return
@@ -1315,6 +1472,11 @@ def _audit_path(
             errors.append("Android shell release has no arm64 APK")
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("Android shell release missing: SHA256SUMS.txt")
+        else:
+            listed = _checksum_listed_relpaths(path / "SHA256SUMS.txt")
+            for apk in path.glob("*.apk"):
+                if apk.name not in listed:
+                    errors.append("SHA256SUMS.txt does not cover Android APK")
     elif platform == "ios":
         if not any(
             any(path.glob(pattern)) for pattern in IOS_FULL_IPA_GLOBS
@@ -1322,6 +1484,11 @@ def _audit_path(
             errors.append("iOS release has no unsigned IPA")
         if not (path / "SHA256SUMS.txt").is_file():
             errors.append("iOS release missing: SHA256SUMS.txt")
+        else:
+            listed = _checksum_listed_relpaths(path / "SHA256SUMS.txt")
+            for ipa in path.glob("*.ipa"):
+                if ipa.name not in listed:
+                    errors.append("SHA256SUMS.txt does not cover iOS IPA")
     elif platform == "ios-shell":
         ipas = sorted(
             item
@@ -1435,6 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
             "ios",
             "ios-shell",
             "macos-shell",
+            "linux-shell",
             "generic",
         ),
         default="generic",
@@ -1444,14 +1612,56 @@ def main(argv: list[str] | None = None) -> int:
         "--macos-receipt",
         help="original package.json for a separately mounted macOS app; otherwise use a sibling receipt if present",
     )
+    parser.add_argument("--expected-build-id", help="trusted imouto/<40-hex Git SHA>/<version>/")
+    parser.add_argument("--expected-version")
+    parser.add_argument("--check-source", action="store_true", help="also require a matching clean checkout")
+    parser.add_argument("--data-root", help="trusted unpacked desktop resources")
+    parser.add_argument("--runtime-file", "--linux-runtime-file", default=None,
+                        help="trusted local Linux Type 2 runtime or APPIMAGETOOL_RUNTIME_FILE")
+    parser.add_argument("--linux-binary", help="trusted wolf-shell beside build.json")
+    parser.add_argument("--system-save", help="trusted retail System.sav for Linux resource verification")
+    parser.add_argument("--macos-build-number")
+    parser.add_argument("--macos-sign", choices=["unsigned", "ad-hoc", "developer-id"])
+    parser.add_argument("--macos-notarize", action="store_true", help="require a notarized receipt")
+    parser.add_argument("--verify-android-signing", action="store_true",
+                        help="require apksigner verification against the expected release certificate")
     args = parser.parse_args(argv)
+    if args.verify_android_signing and (args.platform != "android-shell" or not args.dist):
+        parser.error("--verify-android-signing requires --platform android-shell and --dist")
+    if (args.linux_binary is not None or args.runtime_file is not None or args.system_save is not None) and args.platform != "linux-shell":
+        parser.error("Linux input options require --platform linux-shell")
+    if (args.macos_build_number is not None or args.macos_sign or args.macos_notarize) and args.platform != "macos-shell":
+        parser.error("macOS options require --platform macos-shell")
+    if (args.expected_version or args.expected_build_id or args.data_root or args.check_source) and (
+        args.platform not in ("linux-shell", "macos-shell") or not args.dist
+    ):
+        parser.error("desktop source options require a desktop --platform and --dist")
     if args.macos_receipt is not None and (args.platform != "macos-shell" or not args.dist):
         parser.error("--macos-receipt requires --platform macos-shell and --dist")
 
     errors: list[str] = []
     stats = {"files": 0, "bytes": 0, "archives": 0, "hashed": 0}
+    if args.platform in ("linux-shell", "macos-shell") and not args.dist:
+        errors.append("missing desktop --dist")
+    strict_mac = any((args.expected_build_id is not None, args.expected_version is not None,
+                      args.data_root is not None, args.check_source, args.macos_build_number is not None,
+                      args.macos_sign, args.macos_notarize))
     for raw_path in args.dist:
-        if args.platform == "macos-shell":
+        if args.platform == "linux-shell":
+            from package import linux_bundle as linux
+
+            try:
+                runtime = args.runtime_file if args.runtime_file is not None else os.environ.get("APPIMAGETOOL_RUNTIME_FILE")
+                _audit_path(linux.absolute(raw_path), args.platform, errors, stats,
+                            runtime_file=linux.absolute(runtime) if runtime else None,
+                            expected_build_id=args.expected_build_id, expected_version=args.expected_version,
+                            data_root=linux.absolute(args.data_root) if args.data_root is not None else None,
+                            linux_binary=linux.absolute(args.linux_binary) if args.linux_binary is not None else None,
+                            system_save=linux.absolute(args.system_save) if args.system_save is not None else None,
+                            check_source=args.check_source)
+            except (OSError, ValueError):
+                errors.append("invalid Linux audit path [redacted]")
+        elif args.platform == "macos-shell":
             try:
                 path = Path(raw_path)
                 receipt = Path(args.macos_receipt) if args.macos_receipt is not None else None
@@ -1462,16 +1672,23 @@ def main(argv: list[str] | None = None) -> int:
                     path = Path.cwd() / path
                 if receipt is not None and not receipt.is_absolute():
                     receipt = Path.cwd() / receipt
-                _audit_path(path, args.platform, errors, stats, macos_receipt=receipt)
-            except OSError:
+                if strict_mac:
+                    _inspect_macos_app(path, errors, stats, receipt, candidate=args)
+                else:
+                    _audit_path(path, args.platform, errors, stats, macos_receipt=receipt)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError, OverflowError,
+                    struct.error, plistlib.InvalidFileException):
                 errors.append("cannot inspect macOS bundle or receipt: check readable paths [redacted]")
         else:
-            _audit_path(Path(raw_path).resolve(), args.platform, errors, stats)
+            path = Path(raw_path).resolve()
+            _audit_path(path, args.platform, errors, stats)
+            if args.verify_android_signing and not errors:
+                _verify_android_signing(path, errors)
     if args.repo_scan:
         errors.extend(_repo_scan(Path(__file__).resolve().parent.parent))
 
     if errors:
-        print("RELEASE_AUDIT_FAIL" if args.dist else "REPO_AUDIT_FAIL")
+        print("RELEASE_AUDIT_FAIL" if args.dist or not args.repo_scan else "REPO_AUDIT_FAIL")
         for error in errors:
             print(f"- {error}")
         return 1

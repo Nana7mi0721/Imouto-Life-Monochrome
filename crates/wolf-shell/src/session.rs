@@ -795,6 +795,7 @@ impl ShellSession {
     /// Sets whether gamepad `RT` fast-forward skip (`WOLF_KEY_CTRL_SKIP`) is currently held.
     pub fn set_gamepad_skip_held(&mut self, held: bool) {
         self.gamepad_skip_held = held;
+        self.quick_dock.skip_active = held || self.touch_skip_active;
     }
 
     /// Returns `true` when the touch quick-dock fast-forward skip toggle is active.
@@ -1414,7 +1415,10 @@ impl ShellSession {
         active_input: bool,
         update_idle: bool,
     ) -> StepSummary {
+        let render_started = Instant::now();
         renderer.set_eye_care(eye_care_mode_for(self.config.eye_care));
+        self.perf_collector
+            .note_render_backend(renderer.adapter_info().backend.to_str());
         renderer.set_scale_mode(self.config.scale_mode.to_render_mode());
 
         let perf: FramePerfSample =
@@ -1483,6 +1487,8 @@ impl ShellSession {
             ));
         }
 
+        self.perf_collector
+            .record_presentation(render_started.elapsed());
         let idle_throttled = if update_idle {
             self.update_idle_tracking(
                 active_input,
@@ -1609,6 +1615,7 @@ impl ShellSession {
     }
 
     fn advance_logic_tick(&mut self, had_input: bool) -> (u64, bool) {
+        self.perf_collector.note_logic_wake(Instant::now());
         self.poll_pending_save_import();
         self.input
             .set_key_config(self.game.live_settings().key_config);
@@ -2001,8 +2008,7 @@ impl ShellSession {
                 false
             }
             (ModalKind::ConfirmQuit, ModalDecision::Confirm) => {
-                let _ = self.write_bench_json_if_requested();
-                self.shutdown_clean();
+                self.shutdown_clean_with_reason("quit_requested");
                 true
             }
             (ModalKind::OverwriteSave { slot, .. }, ModalDecision::Confirm) => {
@@ -2351,6 +2357,7 @@ impl ShellSession {
     /// Handles window focus loss or OS suspension: clears held/latched input, pauses audio,
     /// and optionally writes `_bg_resume.sav` when mid-gameplay.
     pub fn on_focus_lost(&mut self, save_bg_resume: bool) {
+        self.perf_collector.discard_pending_input();
         self.input.clear_on_focus_loss();
         self.quick_dock.reset_input();
         self.audio_bridge.pause();
@@ -2362,7 +2369,8 @@ impl ShellSession {
     /// Cleans up any stale `_bg_resume.sav` upon returning to foreground without modifying
     /// audio pause state (used by the event loop before calling its unified audio sync).
     pub fn on_focus_gained_deferred_audio(&mut self) {
-        let recovering_bg = self.overlay.bg_resume.pending_delete
+        let recovering_bg = !self.overlay.bg_resume.checked
+            || self.overlay.bg_resume.pending_delete
             || matches!(
                 self.overlay.modal.as_ref().map(|m| &m.kind),
                 Some(ModalKind::RecoverBgResume { .. })
@@ -2487,14 +2495,21 @@ impl ShellSession {
         if self.shutdown_done {
             return;
         }
+        if reason == "device_lost_exhausted" {
+            self.save_bg_resume_snapshot();
+        }
         self.shutdown_done = true;
+        self.perf_collector.note_exit_reason(reason);
+        if self.write_bench_json_if_requested().is_err() {
+            self.flight.record("diagnostic report unavailable");
+        }
 
         if let Some(pending) = self.pending_save_import.take() {
             drop(pending);
             // The old Game has never seen the worker's final System.sav.
             self.restart_required = true;
         }
-        if !self.restart_required && !self.headless {
+        if !self.restart_required && !self.headless && reason != "device_lost_exhausted" {
             delete_bg_resume_files_in(&self.save_dir);
         }
         self.cleanup_active_saf_import_file();
@@ -2527,7 +2542,7 @@ impl ShellSession {
         }
     }
 
-    fn save_bg_resume_snapshot(&mut self) {
+    pub(crate) fn save_bg_resume_snapshot(&mut self) {
         if self.save_io_blocked()
             || self.headless
             || self.overlay.modal.is_some()
@@ -2564,6 +2579,19 @@ impl ShellSession {
             self.last_texts,
             asset_cache_bytes,
         )
+    }
+
+    pub fn note_input_received(&mut self, now: Instant) {
+        self.perf_collector.note_input_received(now);
+    }
+
+    pub fn discard_pending_input(&mut self) {
+        self.perf_collector.discard_pending_input();
+    }
+
+    pub fn finish_diagnostics(&mut self, reason: &str) -> Result<Option<PathBuf>, String> {
+        self.perf_collector.note_exit_reason(reason);
+        self.write_bench_json_if_requested()
     }
 
     /// Writes a [`BenchReport`] JSON file when `--bench-json <path>` was configured.
@@ -2661,6 +2689,14 @@ impl ShellSession {
         };
 
         let atlas_pages = renderer.atlas_page_count();
+        session
+            .perf_collector
+            .note_render_backend(renderer.adapter_info().backend.to_str());
+        session.perf_collector.note_exit_reason(if quit_requested {
+            "quit_requested"
+        } else {
+            "clean_exit"
+        });
         let (bench, bench_json_path) = match session.finish_bench_report_and_write() {
             Ok(res) => res,
             Err(err) => {
@@ -2981,21 +3017,12 @@ fn dispatch_android_back_core(
 /// Windows `%WINDIR%\Fonts` (`msyhbd.ttc`, `msyh.ttc`, ...) and then macOS / Linux
 /// POSIX CJK font paths.
 fn discover_lazy_cjk_fallback(touch_mode: bool) -> Option<PathBuf> {
-    if CurrentPlatform::IS_MOBILE {
-        return CurrentPlatform::discover_system_font();
-    }
     let android = if touch_mode {
         font_loader::discover_android_cjk_fallback()
     } else {
         None
     };
-    android
-        .or_else(CurrentPlatform::discover_system_font)
-        .or_else(|| {
-            let dirs = font_loader::windows_system_font_dirs();
-            font_loader::discover_windows_font_in(&dirs)
-                .or_else(font_loader::discover_posix_cjk_font)
-        })
+    android.or_else(font_loader::discover_system_cjk_font)
 }
 
 /// Returns true when `a` and `b` refer to the same font file path.
@@ -4083,8 +4110,10 @@ mod tests {
         let cfg_dir = root.join("cfg");
         fs::create_dir_all(&cfg_dir).expect("create cfg dir");
 
-        let primary_bytes = synthetic_ttf_with_name("PrimarySubset", 1000, &[('A', 600)]);
-        let cjk_bytes = synthetic_ttf_with_name("SystemCjk", 1000, &[('A', 900), ('妹', 850)]);
+        let primary_bytes =
+            synthetic_ttf_with_name("PrimarySubset", 1000, &[('A', 600), ('妹', 850)]);
+        let cjk_bytes =
+            synthetic_ttf_with_name("SystemCjk", 1000, &[('A', 900), ('妹', 850), ('汉', 850)]);
         let symbol_bytes = synthetic_ttf_with_name("SystemSym", 1000, &[('▶', 700)]);
 
         let primary_path = root.join("Lolita.ttf");
@@ -4106,11 +4135,10 @@ mod tests {
         assert_eq!(session.installed_font_paths, vec![primary_path.clone()]);
         session.install_renderer_font(&mut renderer);
 
-        // Stage 1: missing CJK glyph `'妹'` in a Pass 1 message triggers CJK fallback first
-        // and does NOT eagerly load the symbol fallback once CJK resolves the missing glyph.
+        // Bundled Japanese subsets may omit simplified Chinese glyphs.
         let empty_ui = ui_render::UiOverlayFrame::default();
         session.game.messages = vec![wolf_game::Message {
-            text: "A妹".to_owned(),
+            text: "A汉".to_owned(),
             face: None,
             frames: 0,
         }];
@@ -4149,7 +4177,7 @@ mod tests {
         // Stage 2: a subsequent frame with missing symbol `'▶'` triggers symbol fallback
         // without re-running CJK discovery.
         session.game.messages = vec![wolf_game::Message {
-            text: "A妹▶".to_owned(),
+            text: "A妹汉▶".to_owned(),
             face: None,
             frames: 0,
         }];
@@ -4191,6 +4219,7 @@ mod tests {
         assert_eq!(reloaded.fallback_count(), 2);
         assert_eq!(reloaded.advance('A', 20.0), 12.0);
         assert_eq!(reloaded.advance('妹', 20.0), 17.0);
+        assert_eq!(reloaded.advance('汉', 20.0), 17.0);
         assert_eq!(reloaded.advance('▶', 20.0), 14.0);
 
         // Stage 3: when bundled font is missing and the system CJK font is already the primary
@@ -4426,6 +4455,76 @@ mod tests {
             gameplay,
             "{\"phase\": \"gameplay\", \"frame_index\": 300, \"on_title\": false, \"elapsed_ms\": 9500, \"scene_epoch\": 4}\n"
         );
+    }
+
+    #[test]
+    fn unprobed_boot_focus_keeps_snapshot_available_for_title_validation() {
+        let root = create_synthetic_bootable_data_root("boot_snapshot_probe");
+        let save_dir = root.join("Save");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir.clone()),
+            config_dir: Some(root.join("cfg")),
+            entry: EntryMode::Boot,
+            frames: Some(1),
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut previous = ShellSession::open(&opts, false).expect("previous session");
+        let snapshot = save_dir.join(BG_RESUME_FILENAME);
+        let bytes = crate::save_transfer::save_fixture::synthetic_valid_save("progress");
+        fs::write(&snapshot, &bytes).expect("snapshot");
+        previous.shutdown_clean_with_reason("device_lost_exhausted");
+        drop(previous);
+        let mut next = ShellSession::open(&opts, false).expect("boot session");
+        assert!(!next.overlay.bg_resume.checked);
+        next.on_focus_gained_deferred_audio();
+        assert_eq!(fs::read(&snapshot).expect("unprobed snapshot"), bytes);
+        probe_bg_resume_with_validation(&mut next.overlay, &mut next.flight, &save_dir);
+        assert!(next.overlay.bg_resume.checked);
+        assert!(matches!(
+            next.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::RecoverBgResume { .. })
+        ));
+        next.on_focus_gained_deferred_audio();
+        assert_eq!(fs::read(&snapshot).expect("offered snapshot"), bytes);
+        next.shutdown_clean_with_reason("device_lost_exhausted");
+        drop(next);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn lost_display_shutdown_preserves_snapshot_and_writes_the_actual_exit_reason() {
+        let root = create_synthetic_bootable_data_root("display_shutdown");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).expect("save dir");
+        let report = root.join("exit.json");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir.clone()),
+            config_dir: Some(root.join("cfg")),
+            bench_json: Some(report.clone()),
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, false).expect("session");
+        let snapshot = save_dir.join(BG_RESUME_FILENAME);
+        fs::write(&snapshot, b"isolated progress").expect("snapshot");
+        session.shutdown_clean_with_reason("device_lost_exhausted");
+        assert_eq!(
+            fs::read(&snapshot).expect("retained snapshot"),
+            b"isolated progress"
+        );
+        let json = fs::read_to_string(&report).expect("final report");
+        assert!(
+            json.contains(r#""exit_reason": "device_lost_exhausted""#),
+            "{json}"
+        );
+        session.shutdown_clean();
+        assert!(snapshot.is_file());
+        assert_eq!(fs::read_to_string(report).expect("unchanged report"), json);
+        drop(session);
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
@@ -5202,6 +5301,10 @@ mod frame_rate_session_tests {
         }
         assert_eq!(session.frame_index, idx);
         assert_eq!(session.game.playtime_frames(), playtime);
+        let timings = session.build_bench_report();
+        assert_eq!(timings.presentation_step.samples, 10);
+        assert_eq!(timings.frames_run, idx);
+        assert!(timings.presentation_step.p95_us.is_some());
 
         session.step_logic_only(false);
         assert_eq!(session.frame_index, idx + 1);

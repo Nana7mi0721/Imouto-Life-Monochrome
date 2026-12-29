@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12 开发检查通过，M13、M14 代码复审通过，M15 开发中，M16–M17 待执行；候选构建及验收暂停　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12 开发检查通过，M13、M14 代码复审通过，M15 开发检查通过但最终独立复核待补，M16 实现与开发检查收尾，M17 待执行；候选构建及验收暂停　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -149,28 +149,35 @@
 
 ## 6. M16 · 共用体验、打包与最终验收
 
+本轮开发证据与局限见 [M16 专题](../milestones/M16_RELEASE_ACCEPTANCE.md)。以下任务包含平台、干净账户或性能验收，因此开发测试通过后仍保持未勾选。M16-06 尚未冻结候选。实际执行通过官方 Codex CLI 固定模型和 effort，线程分工及预算停止记录登记在专题中；公共 `session.rs` 接线由主代理统一负责。
+
 - [ ] **M16-01 · P1 · 前端负责人 · 输入、高清显示与设备恢复**
-  - `blocked_by` M12-04、M15-02　`write_scopes` `S/{app,audio_bridge,ui_render,ui_state,quick_dock,font_loader}.rs`、`crates/wolf-render/src/renderer.rs`、`T/device_resume.rs`
+  - `blocked_by` M12-04、M15-02　`write_scopes` `S/{app,audio_bridge,input,recovery,session,ui_render,ui_state,quick_dock,font_loader,lib}.rs`、`crates/wolf-render/src/{renderer,text,lib}.rs`、`T/device_resume.rs`
+  - 开发实现与恢复、输入、裁切布局、字体合成回归已落盘；实际设备移除、窗口重建、音频和各端显示复测待验收。
   - 集中处理各端共用事件循环的缺陷。测试键鼠、手柄、触控切换，确保一次操作只触发一次。检查字体缺字、长文本、宿主 UI 缩放、四向安全区和弹窗焦点。保留原版逻辑坐标及 12xxx save-grid 的命中范围。
   - 模拟音频设备移除、图形设备丢失和窗口重建。恢复后应继续当前进度，不能持续重试或重复播放音频。无法恢复时给出诊断和可用退出路径。凡共享代码改变，受影响平台都要复测。
 
 - [ ] **M16-02 · P1 · 性能负责人 · 帧率、续航与诊断**
-  - `blocked_by` M16-01　`write_scopes` `S/{frame_pacing,perf_stats,flight_recorder}.rs`、`tools/{bench-shell,test_bench_shell}.py`、`T/long_session.rs`
+  - `blocked_by` M16-01　`write_scopes` `S/{frame_pacing,perf_stats,flight_recorder}.rs`、`S/{app,session}.rs`（仅主代理维护诊断接线）、`tools/{bench-shell,test_bench_shell}.py`、`T/long_session.rs`
+  - 逻辑与呈现耗时、窗口事件唤醒延迟、来源与退出原因及隐私过滤已实现；两小时合成时钟模拟不代表真实长测，设备帧率、内存和耗电仍待测。
   - 保持逻辑 60 Hz。对比静止降帧、均衡 60 帧、高刷三种场景，记录输入唤醒延迟、帧时间 P95/P99、峰值内存及可用的耗电数据。诊断报告包含版本、提交、平台、图形后端和退出原因，剔除用户路径、存档内容与设备标识。
   - 使用第 8 节场景复测，区分离屏与真机结果。同机相同设置复现性能恶化时，记录原因和复测结果再确认。
 
 - [ ] **M16-03 · P1 · 工具负责人 · 扩展打包入口与最终审计**
-  - `blocked_by` M12-05、M13-01、M13-03、M13-05、M14-01、M15-01　`write_scopes` `tools/{package_tui,release_audit,test_package_tui,test_release_audit}.py`、`tools/package/{artifact_verify,test_artifact_verify}.py`
+  - `blocked_by` M12-05、M13-01、M13-03、M13-05、M14-01、M15-01　`write_scopes` `tools/{package_tui,release_audit,test_package_tui,test_release_audit,test_package_multiplatform,test_release_audit_linux}.py`、`tools/package/{artifact_verify,test_artifact_verify}.py`
+  - macOS/Linux 独立入口、Windows 五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审；真实候选与签名审计待恢复构建后执行。
   - 在 [现有三端入口](../../tools/package_tui.py#L156) 增加 macOS、Linux 独立选项和五端组合，保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
   - 严格校验结构、架构、来源提交、资源清单、签名状态及逐包 SHA-256。缺件、错版、调试 APK、内部 IPA、个人存档、密钥或用户日志混入均须失败。测试中使用合成夹具，禁止将真实游戏数据和签名材料放入仓库。
 
 - [ ] **M16-04 · P1 · CI 负责人 · 扩大持续验证范围**
   - `blocked_by` M12-06、M14-01、M15-01　`write_scopes` `.github/workflows/ci.yml`、`tools/test_ci_platforms.py`
+  - 已配置五端开发检查，CI 契约及本地可用检查通过；同提交远端 Actions、macOS/Linux 原生开发链接和 CI 的 JDK 17 编译结果尚待运行记录。
   - 保留 Windows 工作区测试和工具审计。增加 Android NDK 交叉检查、Kotlin 编译、iOS Rust 检查及 macOS arm64、Linux x86_64 原生构建。原生脚本就绪后接入 M14-01、M15-01 的无私有数据打包测试。iOS 完整链接走独立 macOS 工作流。
   - 用同一提交记录各任务链接及结果。缺少驱动或数据的跳过项单列。CI 不接入正式签名私钥，不自动发布。Android 正式签名仍在受控环境完成。
 
 - [ ] **M16-05 · P1 · 文档负责人 · 校准玩家指南和恢复说明**
   - `blocked_by` M16-03　`write_scopes` `README.md`、`README_EN.md`、`PLAYER_GUIDE.md`、`docs/release/{README,PACKAGE_TUI,PACKAGING,IOS_PRIVATE_BUILD}.md`、`docs/IOS_METAL_SHELL.md`
+  - 玩家入口和五端打包接口已按实际实现校准；干净账户安装、导出恢复及卸载操作仍待测，文档不列未经验证的下载候选。
   - 按实际包更正 Android API 26、Start 设置键、Windows 启动程序、iOS 完整包命名及存档位置。补充 macOS、Linux、SteamOS 安装和卸载说明、恢复备份、最低实测系统与已知限制。核对中英文入口一致。
   - 使用干净账户仅按指南安装、建档、导出、恢复和卸载，检查每个可下载文件名、配置路径和手柄提示。
 

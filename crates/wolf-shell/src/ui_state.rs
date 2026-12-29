@@ -901,7 +901,8 @@ impl ModalState {
                 let name = source_path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("存档文件");
+                    .unwrap_or("存档文件")
+                    .replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ");
                 format!("文件：{name}\n使用 ↑/↓ 选择目标位置（导入前自动备份现有存档）")
             }
             ModalKind::RestartRequired { detail } | ModalKind::SaveTransferDone { detail, .. } => {
@@ -994,6 +995,7 @@ impl ModalState {
 
     /// Moves focused button selection by `delta`, wrapping across all buttons.
     pub fn move_selection(&mut self, delta: i32) {
+        self.hover_button = None;
         let count = self.button_count().max(1) as i32;
         self.selected = (self.selected as i32 + delta).rem_euclid(count) as usize;
     }

@@ -110,8 +110,8 @@ impl CrashFlightRecorder {
         let mut persistence_enabled = true;
         if let Err(err) = fs::create_dir_all(&dir) {
             eprintln!(
-                "[wolf-shell] flight recorder directory unavailable ({}): {err}; degrading to memory-only mode",
-                dir.display()
+                "[wolf-shell] flight recorder directory unavailable: {:?}; degrading to memory-only mode",
+                err.kind()
             );
             persistence_enabled = false;
         }
@@ -135,8 +135,8 @@ impl CrashFlightRecorder {
                             if persistence_enabled {
                                 if let Err(err) = write_flight_file(&crash_path, &sanitized) {
                                     eprintln!(
-                                        "[wolf-shell] flight recorder failed to archive crash log ({}): {err}; degrading to memory-only mode",
-                                        crash_path.display()
+                                        "[wolf-shell] flight recorder failed to archive crash log: {:?}; degrading to memory-only mode",
+                                        err.kind()
                                     );
                                     persistence_enabled = false;
                                 }
@@ -176,10 +176,13 @@ impl CrashFlightRecorder {
     }
 
     fn record_boot(&mut self) {
-        match option_env!("IMOUTO_BUILD_ID") {
-            Some(id) => self.record(&format!("[boot] session started build={id}")),
-            None => self.record("[boot] session started"),
-        }
+        let identity = crate::perf_stats::diagnostic_build_identity(option_env!("IMOUTO_BUILD_ID"));
+        let version = identity.map_or(env!("CARGO_PKG_VERSION"), |(_, version)| version);
+        let commit = identity.map_or("unknown", |(commit, _)| commit);
+        self.record(&format!(
+            "[boot] session started version={version} commit={commit} platform={}",
+            std::env::consts::OS
+        ));
     }
 
     /// Appends a timestamped, sanitized event and flushes to disk immediately for
@@ -260,8 +263,8 @@ impl CrashFlightRecorder {
         }
         if let Err(err) = self.flush() {
             eprintln!(
-                "[wolf-shell] flight recorder write failed ({}): {err}; degrading to memory-only mode",
-                self.flight_log_path().display()
+                "[wolf-shell] flight recorder write failed: {:?}; degrading to memory-only mode",
+                err.kind()
             );
             self.persistence_enabled = false;
         }

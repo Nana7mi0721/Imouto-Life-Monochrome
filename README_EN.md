@@ -42,7 +42,7 @@ Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgp
 
 - **🖥️ Pure Rust Cross-Platform Support**
   - **Windows (x64)**: native `wgpu` host + console-free `wolf-launcher` (`PerMonitorV2` DPI manifest), `rfd` native file dialogs, `gilrs` gamepad polling, portable ZIP and optional NSIS installer.
-  - **macOS (Apple Silicon / Intel)**: native `wgpu` (Metal backend) window, `rfd` dialogs, and `gilrs` gamepad support.
+  - **macOS (Apple Silicon)**: native arm64 `.app` / DMG packaging entry points, `wgpu` (Metal backend) window, `rfd` dialogs, and `gilrs` gamepad support; system acceptance remains pending.
   - **Linux / Steam Deck (x86_64)**: native `wgpu` window, GTK-free `rfd` (`xdg-portal` only, avoiding SteamOS/AppImage conflicts), and `gilrs` gamepad support.
   - **Android (arm64-v8a)**: thin Gradle host `android-shell/` (`GameActivity`, `shortEdges` cutout theme) linking `wolf-shell`; release-only signed APKs (`:app:assembleRelease`).
   - **iOS (arm64)**: thin XcodeGen + ObjC Metal host `ios-shell/` linking the `wolf-shell` staticlib, with Files app & Finder backup enabled (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
@@ -74,9 +74,11 @@ Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgp
 Visit the [Releases page](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases) to download published builds. The latest published tag is `v0.1.5`; packages produced from the pure Rust `wolf-shell` pipeline on `master` use the `ImoutoLife-<version>-shell-*` naming scheme:
 
 - **Windows (x64)**: `ImoutoLife-<version>-shell-windows-amd64.zip` (portable archive) and optional `ImoutoLife-<version>-shell-windows-amd64-setup.exe` (NSIS installer).
-- **Android (arm64-v8a)**: `ImoutoLife-<version>-shell-android-arm64.apk` (release-signed arm64 APK, API 24+; debug release builds are rejected).
-- **iOS (arm64)**: `ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa` (full unsigned IPA with game Data and CJK font injected); re-sign with your own Apple ID via Sideloadly / AltStore before installing (see [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)).
+- **Android (arm64-v8a)**: `ImoutoLife-<version>-shell-android-arm64.apk` (release-signed arm64 APK, API 26 / Android 8.0+; debug release builds are rejected).
+- **iOS (arm64)**: `ImoutoLife-<version>-shell-ios-arm64-full.ipa` (full IPA with game Data and CJK font injected); re-sign with your own Apple ID via Sideloadly / AltStore before installing (see [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)).
   - Release checksums are provided in `SHA256SUMS.txt`; engine-only IPAs are never published as release assets.
+
+The main branch also provides packaging entry points for macOS Apple Silicon DMG and Linux x86_64 AppImage / `tar.gz`. Candidate builds and platform acceptance remain paused. SteamOS uses the Linux payload; Steam Deck game mode, the minimum tested OS, and glibc remain unverified. These formats do not imply that downloads are already available on the Releases page. See the [player guide](PLAYER_GUIDE.md) for installation, removal, and save preservation.
 
 > **Android signing note**: `0.1.3`, `0.1.4`, and `0.1.5` share the same release certificate and upgrade in place; when upgrading from `0.1.2` or older, back up saves and uninstall the old build first.
 

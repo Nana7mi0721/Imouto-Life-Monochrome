@@ -60,13 +60,8 @@ const MAX_SAFE_INSET_X_LOGICAL: f32 = 160.0;
 /// Maximum vertical logical safe-area inset applied inside the `1024x576` viewport.
 const MAX_SAFE_INSET_Y_LOGICAL: f32 = 96.0;
 
-/// Converts physical display-cutout / system-bar insets reported by Android into
-/// `[left, top, right, bottom]` logical pixel margins inside the `1024x576` viewport.
-///
-/// Any letterbox margin already outside the active game rectangle absorbs the
-/// corresponding physical cutout first; only the remaining overlap is scaled back to
-/// logical pixels and clamped (`<= 160.0` horizontally, `<= 96.0` vertically) so HUD
-/// chrome can never collapse.
+/// Logical margins of the visible canvas, including device cutouts in
+/// `[left, top, right, bottom]` order. Only device overlap is capped.
 #[must_use]
 pub fn safe_area_insets_logical(insets: SafeAreaInsets, viewport: ViewportTransform) -> [f32; 4] {
     let scale = viewport.scale;
@@ -74,27 +69,38 @@ pub fn safe_area_insets_logical(insets: SafeAreaInsets, viewport: ViewportTransf
         return [0.0; 4];
     }
 
-    let sw = viewport.surface_size[0] as f32;
-    let sh = viewport.surface_size[1] as f32;
-    let game_w = LOGICAL_W as f32 * scale;
-    let game_h = LOGICAL_H as f32 * scale;
+    let [left, top] = viewport.offset;
+    let right = viewport.surface_size[0] as f32 - (left + LOGICAL_W as f32 * scale);
+    let bottom = viewport.surface_size[1] as f32 - (top + LOGICAL_H as f32 * scale);
+    let margins = [left, top, right, bottom];
+    let crop = margins.map(|m| (-m / scale).max(0.0));
+    let overlap = |device: i32, margin: f32| (device as f32 - margin.max(0.0)) / scale;
+    let device = [
+        sanitize_inset_x(overlap(insets.left, left)),
+        sanitize_inset_y(overlap(insets.top, top)),
+        sanitize_inset_x(overlap(insets.right, right)),
+        sanitize_inset_y(overlap(insets.bottom, bottom)),
+    ];
+    let combined = std::array::from_fn(|i| crop[i] + device[i]);
+    visible_insets(combined, crop)
+}
 
-    let lb_left = viewport.offset[0].max(0.0);
-    let lb_top = viewport.offset[1].max(0.0);
-    let lb_right = (sw - (viewport.offset[0] + game_w)).max(0.0);
-    let lb_bottom = (sh - (viewport.offset[1] + game_h)).max(0.0);
-
-    let left_phys = (insets.left.max(0) as f32 - lb_left).max(0.0);
-    let top_phys = (insets.top.max(0) as f32 - lb_top).max(0.0);
-    let right_phys = (insets.right.max(0) as f32 - lb_right).max(0.0);
-    let bottom_phys = (insets.bottom.max(0) as f32 - lb_bottom).max(0.0);
-
-    [
-        (left_phys / scale).clamp(0.0, MAX_SAFE_INSET_X_LOGICAL),
-        (top_phys / scale).clamp(0.0, MAX_SAFE_INSET_Y_LOGICAL),
-        (right_phys / scale).clamp(0.0, MAX_SAFE_INSET_X_LOGICAL),
-        (bottom_phys / scale).clamp(0.0, MAX_SAFE_INSET_Y_LOGICAL),
-    ]
+/// Keep a positive area for the inverse pointer transform even if system bars overlap.
+pub(crate) fn visible_insets(insets: [f32; 4], crop: [f32; 4]) -> [f32; 4] {
+    let axis = |a: usize, b: usize, extent: f32| {
+        let start = insets[a].max(crop[a]);
+        let end = insets[b].max(crop[b]);
+        if start + end < extent {
+            (start, end)
+        } else if crop[a] + crop[b] < extent {
+            (crop[a], crop[b])
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    let (left, right) = axis(0, 2, LOGICAL_W as f32);
+    let (top, bottom) = axis(1, 3, LOGICAL_H as f32);
+    [left, top, right, bottom]
 }
 
 /// Full-surface dark backdrop for the first-launch staging screen.
@@ -225,13 +231,13 @@ pub struct QuickDockState {
     pub skip_active: bool,
     /// Active visual highlight indicator for clean-view (UI hidden) mode.
     pub clean_view_active: bool,
-    /// Left-edge safe-area cutout margin in `1024x576` logical pixels (`0.0..=160.0`).
+    /// Left logical margin including canvas cropping.
     pub left_inset_logical: f32,
-    /// Top-edge safe-area cutout margin in `1024x576` logical pixels (`0.0..=96.0`).
+    /// Top logical margin including canvas cropping.
     pub top_inset_logical: f32,
-    /// Right-edge safe-area cutout shift in `1024x576` logical pixels (`0.0..=160.0`).
+    /// Right logical margin including canvas cropping.
     pub right_inset_logical: f32,
-    /// Bottom-edge safe-area margin in `1024x576` logical pixels (`0.0..=96.0`).
+    /// Bottom logical margin including canvas cropping.
     pub bottom_inset_logical: f32,
     /// Touch ID currently owned by the dock so its move/lift never leaks to the game.
     tracked_touch_id: Option<u64>,
@@ -271,16 +277,25 @@ impl QuickDockState {
         }
     }
 
-    /// Stores all four logical safe-area insets (`[left, top, right, bottom]`).
-    ///
-    /// The right inset shifts the dock leftward and the top inset pushes it
-    /// downward; left/bottom are retained so hit-testing and layout share one
-    /// source of truth with the left-edge swipe recognizer.
+    /// Stores the combined margins from [`safe_area_insets_logical`].
+    /// Hit testing must invert the panel transform with the full canvas crop.
     pub fn set_safe_area_insets_logical(&mut self, insets: [f32; 4]) {
-        self.set_left_inset_logical(insets[0]);
-        self.set_top_inset_logical(insets[1]);
-        self.set_right_inset_logical(insets[2]);
-        self.set_bottom_inset_logical(insets[3]);
+        [
+            self.left_inset_logical,
+            self.top_inset_logical,
+            self.right_inset_logical,
+            self.bottom_inset_logical,
+        ] = visible_insets(insets, [0.0; 4]);
+    }
+
+    #[must_use]
+    pub fn safe_area_insets_logical(&self) -> [f32; 4] {
+        [
+            self.left_inset_logical,
+            self.top_inset_logical,
+            self.right_inset_logical,
+            self.bottom_inset_logical,
+        ]
     }
 
     /// Updates the left-edge safe-area inset in logical pixels (`0.0..=160.0`).
@@ -1888,6 +1903,40 @@ mod tests {
             ViewportTransform::identity(),
         );
         assert_eq!(clamped, [0.0, 96.0, 160.0, 0.0]);
+    }
+
+    #[test]
+    fn canvas_crop_is_independent_of_device_inset_limits() {
+        let viewport =
+            ViewportTransform::from_surface_and_mode([512, 288], wolf_render::ScaleMode::Integer);
+        let crop = safe_area_insets_logical(SafeAreaInsets::default(), viewport);
+        assert_eq!(crop, [256.0, 144.0, 256.0, 144.0]);
+        let margins = safe_area_insets_logical(
+            SafeAreaInsets {
+                left: 999,
+                top: -1,
+                right: 12,
+                bottom: 999,
+            },
+            viewport,
+        );
+        assert_eq!(margins, [416.0, 144.0, 268.0, 240.0]);
+        let mut dock = QuickDockState::new();
+        dock.set_safe_area_insets_logical(margins);
+        assert_eq!(dock.safe_area_insets_logical(), margins);
+
+        let tiny =
+            ViewportTransform::from_surface_and_mode([128, 72], wolf_render::ScaleMode::Integer);
+        let excessive = SafeAreaInsets {
+            left: 999,
+            top: 999,
+            right: 999,
+            bottom: 999,
+        };
+        assert_eq!(
+            safe_area_insets_logical(excessive, tiny),
+            [448.0, 252.0, 448.0, 252.0]
+        );
     }
 
     #[test]

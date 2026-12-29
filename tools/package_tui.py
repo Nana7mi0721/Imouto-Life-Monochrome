@@ -9,7 +9,7 @@ tool does not duplicate their staging logic; it provides a unified control surfa
 * dynamic per-step ``WOLFDLT1`` v2 ``--delta-src`` / ``media.pak`` reuse across
   multi-target runs (``windows``, ``android``, ``ios``);
 * one plain-text UTF-8 log file per executed profile under ``work/out/package-logs/``;
-* local build manifests and post-build ``--verify`` (automatic for ``release``).
+* local build manifests and post-build ``--verify`` (automatic for release and native desktop packages).
 
 It never stores signing passwords and never launches a game window. The
 optional RayBurst API secret is stored only in untracked
@@ -46,6 +46,8 @@ import artifact_verify  # noqa: E402
 import build_manifest  # noqa: E402
 import env_probe  # noqa: E402
 import ios_actions  # noqa: E402
+import linux_bundle  # noqa: E402
+import macos_bundle  # noqa: E402
 
 
 if sys.version_info < (3, 9):
@@ -178,6 +180,22 @@ PROFILES: dict[str, Profile] = {
         "tools/package/ios_actions.py + tools/package/ios_inject_data.py",
         needs_data=True,
     ),
+    "macos": Profile(
+        "macos",
+        "macOS Apple Silicon",
+        "在 macOS 上生成 arm64 .app、DMG 和签名回执，默认 unsigned",
+        "tools/package-shell-macos.sh",
+        needs_data=True,
+        native_dry_run=True,
+    ),
+    "linux": Profile(
+        "linux",
+        "Linux / SteamOS x86_64",
+        "在 x86_64 glibc Linux 上使用本地 appimagetool 和 runtime 生成 AppImage 与便携包",
+        "tools/package-shell-linux.sh",
+        needs_data=True,
+        native_dry_run=True,
+    ),
     "ios-inject": Profile(
         "ios-inject",
         "手动向 iOS shell IPA 注入 Data",
@@ -206,6 +224,7 @@ PROFILES: dict[str, Profile] = {
 MACROS: dict[str, tuple[str, ...]] = {
     "release": ("windows", "android", "ios"),
     "all": ("cli", "windows", "android", "ios"),
+    "release-all": ("windows", "android", "ios", *artifact_verify.DESKTOP),
 }
 
 ALL_PROFILE_CHOICES = tuple(PROFILES) + tuple(MACROS) + ("verify",)
@@ -229,6 +248,14 @@ class Options:
     ios_request_id: str = ""
     identity: build_manifest.Identity | None = None
     batch: build_manifest.Batch | None = None
+    verify_only: bool = False
+    macos_sign: str = "unsigned"
+    macos_build_number: str = ""
+    macos_notarize: bool = False
+    linux_appimagetool: str | None = None
+    linux_runtime_file: str | None = None
+    linux_binary: str | None = None
+    source_sha: str = ""
 
 
 @dataclass
@@ -240,6 +267,7 @@ class Command:
     identity: build_manifest.Identity | None = None
     media: Path | None = None
     engine: Path | None = None
+    source_id: str = ""
 
 
 Artifact = artifact_verify.Artifact
@@ -619,10 +647,9 @@ def load_android_release_signing() -> dict[str, str] | None:
 
 
 def rel(path: Path) -> str:
-    try:
+    if path.is_relative_to(REPO_ROOT) and ".." not in path.parts:
         return str(path.relative_to(REPO_ROOT))
-    except ValueError:
-        return str(path)
+    return "<外部路径>"
 
 
 def fmt_mib(num_bytes: int) -> str:
@@ -630,9 +657,21 @@ def fmt_mib(num_bytes: int) -> str:
 
 
 def format_command(argv: Sequence[str]) -> str:
-    if platform.system() == "Windows":
-        return subprocess.list2cmdline(list(argv))
-    return shlex.join(argv)
+    hidden = {
+        "--data-root", "--delta-src", "--bin", "--appimagetool", "--runtime-file",
+        "--font", "--ref", "--media-pak", "--engine-out", "--out", "--run-id-out",
+        "--request-id",
+    }
+    display = []
+    for index, value in enumerate(argv):
+        if index == 0:
+            value = "python" if value == sys.executable else "bash"
+        elif argv[index - 1] in hidden:
+            value = "<已隐藏>"
+        elif value.startswith("/") or Path(value).is_absolute():
+            value = Path(value).name if value.endswith((".sh", ".py")) else "<本地文件>"
+        display.append(value)
+    return subprocess.list2cmdline(display) if platform.system() == "Windows" else shlex.join(display)
 
 
 def collect_environment(opts: Options) -> dict[str, Any]:
@@ -653,7 +692,7 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "ndk_rev": ndk_rev,
         "rust_android_target": rust_target_installed("aarch64-linux-android"),
         "android_release_keystore": find_android_release_keystore(),
-        "android_release_signing": load_android_release_signing(),
+        "android_release_signing": None if opts.dry_run else load_android_release_signing(),
         "pillow": pillow_version(),
         "data_path": resolve_data_root(opts.data_root),
         "data_ok": data_root_ok(opts.data_root),
@@ -662,7 +701,8 @@ def collect_environment(opts: Options) -> dict[str, Any]:
         "media_pack": find_media_pack(),
         "delta": delta,
         "pak": pak,
-        "github": inspect_github_env(),
+        "github": ({"workflow": (REPO_ROOT / ".github/workflows" / ios_actions.WORKFLOW_FILE).is_file()}
+                   if opts.dry_run else inspect_github_env()),
         "rayburst": ios_actions.inspect_rayburst(REPO_ROOT, probe=not opts.dry_run),
         "ios_ipas": discover_ios_engine_ipas(opts.version),
         "ios_font": find_ios_font(opts),
@@ -718,38 +758,17 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
     pak = env["pak"]
     github = env.get("github") or {}
     auth_sources = github.get("auth") or []
-    github_text = (
-        f"{github.get('repo') or github.get('error') or '未解析'} | "
-        f"凭据候选={','.join(auth_sources) if auth_sources else '无'} | "
-        f"workflow={ios_actions.WORKFLOW_FILE}:{'OK' if github.get('workflow') else '缺失'}"
-    )
-    print(f"仓库      : {REPO_ROOT}")
+    github_text = "预览不探测凭据" if opts.dry_run else ("已配置" if auth_sources else "无凭据")
     print(f"版本      : {opts.version}")
     print(f"主机      : {platform.system()} {platform.machine()}")
-    print(f"Python    : {platform.python_version()} ({sys.executable})")
+    print(f"Python    : {platform.python_version()}")
     print(f"Pillow    : {env['pillow'] or '未安装（无损媒体打包必需）'}")
-    print(f"Bash      : {env['bash'] or '未找到（Windows 需 Git Bash）'}")
-    nsis_note = (
-        f"{env['makensis']} [{env.get('nsis_detail', 'OK')}]"
-        if env["makensis"]
-        else "未找到（可选：生成 Windows 安装包需要）"
+    for label, key in (("Bash", "bash"), ("NSIS（可选）", "nsis_ok"), ("Android SDK", "android_sdk"),
+                       ("JDK", "jdk"), ("NDK", "ndk_dir")):
+        print(f"{label}: {'OK' if env.get(key) else '未就绪'}")
+    signing_text = "预览不读取凭据" if opts.dry_run else (
+        "就绪" if env.get("android_release_signing") else "未就绪"
     )
-    print(f"NSIS      : {nsis_note}")
-    ndk_text = (
-        f"{env['ndk_dir']} ({env['ndk_rev'] or 'unknown'})"
-        if env["ndk_dir"]
-        else "未检测到（Android 非 --skip-build 需要）"
-    )
-    sdk_text = str(env.get("android_sdk") or "未检测到")
-    print(f"Android   : SDK={sdk_text} | JDK={env['jdk'] or '未找到'} | NDK={ndk_text}")
-    signing = env.get("android_release_signing")
-    release_keystore = env.get("android_release_keystore")
-    if signing:
-        signing_text = f"就绪 ({rel(Path(signing['path']))}, alias={signing['user']})"
-    elif release_keystore:
-        signing_text = f"发现 {release_keystore} 但缺少 alias/password"
-    else:
-        signing_text = "未发现（需要 work/out/android/private/*.keystore + release-keystore.txt 或 IMOUTO_KEYSTORE_*）"
     print(f"Android 签名: {signing_text}")
     print(
         "Rust 目标 : aarch64-linux-android="
@@ -771,10 +790,8 @@ def print_environment(opts: Options, env_info: dict[str, Any] | None = None) -> 
             else "未知"
         )
     )
-    print(
-        f"iOS 字体  : {env.get('ios_font') or '未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf（可使用系统字体）'}"
-    )
-    print(f"数据根    : {env['data_path']} [{'OK' if env['data_ok'] else '缺失 BasicData'}]")
+    print(f"iOS 字体  : {'已配置' if env.get('ios_font') else '系统字体'}")
+    print(f"数据根    : [{'OK' if env['data_ok'] else '缺失 BasicData'}]")
     print(f"媒体 v2   : {_delta_summary_text(delta)}")
     if pak.get("windows_exists"):
         stale = " [警告: 早于当前 v2 staging]" if pak.get("windows_stale_vs_v2") else ""
@@ -806,7 +823,7 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     # Row 1: 版本与模式
     ver_issues: list[str] = []
     if not env["data_ok"]:
-        ver_issues.append(f"数据根缺失({opts.data_root})")
+        ver_issues.append("数据根缺失")
     if not env["retail_save_ok"]:
         ver_issues.append("retail System.sav 回退本地")
     ver_summary = (
@@ -871,7 +888,7 @@ def render_dashboard(ui: UI, opts: Options, env: dict[str, Any]) -> None:
     # Row 4: iOS 云端构建
     ios_issues: list[str] = []
     if not github.get("repo"):
-        ios_issues.append(str(github.get("error") or "未解析 GitHub 仓库"))
+        ios_issues.append("未解析 GitHub 仓库")
     if not auth_sources:
         ios_issues.append("缺少 GitHub 凭据")
     if not github.get("workflow"):
@@ -940,6 +957,8 @@ def print_profile_table() -> None:
     print("宏与检查：")
     print("  release       windows + android + ios（一键三端，自动复用 media.pak 并跑 release_audit）")
     print("  all           cli + windows + android + ios")
+    print("  release-all   Windows 上先校验并复用 macos + linux，再执行 release，最终严格校验五端")
+    print("  --verify-only 仅严格校验所选 profile，不构建、不派发 Actions")
     print("  verify        检查已存在产物的结构、大小、SHA-256 与 release_audit")
 
 
@@ -1019,7 +1038,50 @@ def _candidate_path(platform_name: str, opts: Options) -> Path:
                 if spec.path.suffix == suffix)
 
 
+def _desktop_binary(name: str, opts: Options) -> Path:
+    if name == "linux" and opts.linux_binary is not None:
+        if not opts.linux_binary or any(ord(c) < 32 for c in str(opts.linux_binary)):
+            raise ValueError("无效的 --linux-binary")
+        return linux_bundle.absolute(REPO_ROOT / opts.linux_binary)
+    sha = artifact_verify.source_sha(opts, REPO_ROOT)
+    return REPO_ROOT / f"work/out/{name}-shell" / sha / opts.version / "wolf-shell"
+
+
+def _reuse_binary(name: str, opts: Options) -> bool:
+    return opts.skip_build or (name == "linux" and opts.linux_binary is not None)
+
+
+def _desktop_commands(name: str, opts: Options, bash: str) -> list[Command]:
+    profile = PROFILES[name]
+    source_id = f"imouto/{artifact_verify.source_sha(opts, REPO_ROOT)}/{opts.version}/"
+    common = ["--version", opts.version]
+    if opts.dry_run:
+        common.append("--dry-run")
+    commands = []
+    if not _reuse_binary(name, opts):
+        commands.append(Command(
+            f"{name}-build", f"原生编译 {name} wolf-shell",
+            [bash, f"tools/build-shell-{name}.sh", *common], True, source_id=source_id,
+        ))
+    args = [bash, profile.script, *common, "--data-root", shell_path(resolve_data_root(opts.data_root)),
+            "--bin", shell_path(_desktop_binary(name, opts))]
+    if name == "macos":
+        mac = artifact_verify.macos_options(opts)
+        args.extend(["--build-number", mac.build_number, "--sign", mac.sign])
+        if mac.notarize:
+            args.append("--notarize")
+    else:
+        for key in ("appimagetool", "runtime_file"):
+            value = artifact_verify.linux_input(opts, key, REPO_ROOT)
+            if value is not None:
+                args.extend(["--" + key.replace("_", "-"), shell_path(value)])
+    commands.append(Command(name, profile.title, args, True, source_id=source_id))
+    return commands
+
+
 def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command] | None:
+    if profile_name in artifact_verify.DESKTOP:
+        return _desktop_commands(profile_name, opts, bash)
     profile = PROFILES[profile_name]
     version = opts.version
     data_root = shell_path(opts.data_root)
@@ -1274,6 +1336,93 @@ def print_plan(commands: Sequence[Command], *, dynamic_media_hint: bool = False)
         )
 
 
+def _desktop_preflight(
+    name: str, opts: Options, *, reuse: bool,
+) -> list[str]:
+    problems: list[str] = []
+    specs = artifact_verify.desktop_specs(name, opts, REPO_ROOT)
+    folder = specs[0].path.parent
+    binary = _desktop_binary(name, opts)
+    required = {"git"}
+    if not (REPO_ROOT / "tools/release_audit.py").is_file():
+        problems.append("缺少 tools/release_audit.py")
+    if reuse:
+        for spec in specs:
+            exists = spec.path.is_dir() if spec.kind == "app" else spec.path.is_file()
+            if not exists or spec.path.is_symlink():
+                problems.append(f"{name} 缺少可复用的 {spec.path.name}，请先在原生主机构建并同步完整目录")
+    else:
+        if os.path.lexists(folder):
+            problems.append(f"{name} 输出目录已存在，原生脚本不支持覆盖，请先核对或移走旧产物")
+        if not (REPO_ROOT / PROFILES[name].script).is_file():
+            problems.append(f"缺少 {PROFILES[name].script}")
+        if not _reuse_binary(name, opts):
+            required.add("cargo")
+            if not (REPO_ROOT / f"tools/build-shell-{name}.sh").is_file():
+                problems.append(f"缺少 tools/build-shell-{name}.sh")
+            if os.path.lexists(binary.parent):
+                problems.append(f"{name} 编译目录已存在，核对来源后可用 --skip-build")
+        if name == "macos":
+            if platform.system() != "Darwin" or platform.machine().lower() not in {"arm64", "aarch64"}:
+                problems.append("macos 需在 Apple Silicon macOS 主机上打包")
+            required.add("hdiutil")
+            if opts.macos_sign != "unsigned":
+                required.add("codesign")
+            if opts.macos_sign == "developer-id":
+                required.add("spctl")
+                print("macOS 需在钥匙串中配置唯一的 Developer ID Application 身份")
+            if opts.macos_notarize:
+                required.update(("ditto", "xcrun"))
+                print("公证将提交 app 和 DMG 给 Apple，需配置 imouto-macos-notary 钥匙串配置")
+        else:
+            try:
+                linux_bundle.native_host()
+            except (ValueError, OSError, AttributeError):
+                problems.append("linux 需在 x86_64 Linux (glibc) 主机上打包")
+            required.update(("readelf", "desktop-file-validate"))
+            tool = artifact_verify.linux_input(opts, "appimagetool", REPO_ROOT)
+            if not tool or not tool.is_file() or tool.is_symlink() or not os.access(tool, os.X_OK):
+                problems.append("缺少可执行的 --linux-appimagetool 或 APPIMAGETOOL")
+            elif tool in (binary, artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)):
+                problems.append("appimagetool、runtime 与 wolf-shell 必须使用不同文件")
+    if name == "linux":
+        required.add("unsquashfs")
+        runtime = artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)
+        if not runtime or not runtime.is_file() or runtime.is_symlink():
+            problems.append("缺少可信 --linux-runtime-file 或 APPIMAGETOOL_RUNTIME_FILE")
+        elif runtime == binary:
+            problems.append("runtime 和 wolf-shell 必须使用不同文件")
+    if (reuse and name == "linux") or (not reuse and _reuse_binary(name, opts)):
+        if not binary.is_file() or binary.is_symlink():
+            problems.append(f"{name} 缺少可信 wolf-shell" + ("，可指定 --linux-binary" if name == "linux" else ""))
+        if name == "linux" and not binary.with_name("build.json").is_file():
+            problems.append("linux 缺少可信 wolf-shell 同目录的 build.json")
+    missing = [tool for tool in sorted(required) if not shutil.which(tool)]
+    if missing:
+        problems.append(f"{name} 缺少工具 {', '.join(missing)}")
+    return problems
+
+
+def _print_candidate_plan(names: Sequence[str], opts: Options, *, reuse: Sequence[str]) -> None:
+    print("候选产物（存在性检查，完整校验另行执行）")
+    for name in names:
+        for spec in specs_for_profiles([name], opts):
+            state = "拟复用" if name in reuse else "拟构建"
+            if spec.path.is_symlink():
+                state = "校验失败，链接"
+            elif not spec.path.exists():
+                state += "，缺失" if spec.required else "，可选未生成"
+            elif spec.path.is_dir() != (spec.kind == "app"):
+                state = "校验失败，类型错误"
+            else:
+                state += "，已存在待核验" if name in reuse else "，已有旧产物"
+            print(f"  [{name}] {state}  {rel(spec.path)}")
+        if name in artifact_verify.DESKTOP and name not in reuse:
+            print(f"  [{name}] {'复用' if _reuse_binary(name, opts) else '拟原生编译'} wolf-shell")
+        if name == "ios" and name not in reuse and opts.ios_run_id:
+            print("  [ios] 拟复用已记录的 Actions run，注入后只交付 full IPA")
+
+
 def preflight(
     profile_names: Sequence[str], opts: Options, for_dry_run: bool
 ) -> tuple[list[str], list[str]]:
@@ -1288,9 +1437,22 @@ def preflight(
     if not bash:
         errors.append("未找到 bash（已排除 WSL system32 shim）。Windows 请安装 Git for Windows。")
     else:
-        print(f"Bash: {bash}")
+        print("Bash: OK")
 
     profiles = [PROFILES[name] for name in profile_names if name in PROFILES]
+    desktop = [p.name for p in profiles if p.name in artifact_verify.DESKTOP]
+    reuse = "windows" in profile_names
+    if desktop and reuse and platform.system() != "Windows":
+        (warnings if for_dry_run else errors).append(
+            "release-all 在 Windows 上执行三端构建，macOS 和 Linux 包须在各自原生主机生成"
+        )
+    for name in desktop:
+        try:
+            problems = _desktop_preflight(name, opts, reuse=reuse)
+        except (ValueError, OSError):
+            errors.append(f"{name} 版本、来源或输入参数无效，请核对 --list 及 --help")
+        else:
+            (warnings if for_dry_run else errors).extend(problems)
     needs_data_profiles = [profile for profile in profiles if profile.needs_data]
     if needs_data_profiles:
         only_injection = all(
@@ -1302,15 +1464,15 @@ def preflight(
             else resolve_data_root(opts.data_root)
         )
         if not (data / "BasicData").is_dir():
-            errors.append(f"数据根缺少 BasicData: {data}")
+            errors.append("数据根缺少 BasicData，请检查 --data-root")
         else:
-            print(f"数据根: {data} [OK]")
+            print("数据根: [OK]")
 
     if any(profile.name in {"windows", "android", "media-stage"} for profile in profiles):
         if not pillow_version():
             errors.append(
                 "Pillow 未安装；无损媒体打包需要 Pillow。"
-                f' 请运行: "{sys.executable}" -m pip install Pillow'
+                " 请运行 python -m pip install Pillow"
             )
 
     if any(profile.name in {"windows", "android"} for profile in profiles):
@@ -1328,9 +1490,9 @@ def preflight(
         if makensis:
             nsis_ok, nsis_detail = check_nsis_health(makensis)
             if nsis_ok:
-                print(f"NSIS: {makensis}")
+                print("NSIS: OK")
             else:
-                warnings.append(f"NSIS 环境异常（将跳过安装包）: {nsis_detail}")
+                warnings.append("NSIS 环境异常（将跳过安装包）")
         else:
             warnings.append("未找到 makensis.exe；windows 将只生成便携目录和 zip。")
         if not (WORK_OUT / "retail_saves/System.sav").is_file() and not (
@@ -1342,16 +1504,16 @@ def preflight(
         jdk = find_jdk()
         ndk_dir, ndk_rev = find_android_ndk()
         if jdk:
-            print(f"JDK: {jdk}")
+            print("JDK: OK")
         else:
             warnings.append("未探测到 JDK/keytool；Android 签名构建需要 JDK 17-24。")
         if ndk_dir:
-            print(f"NDK: {ndk_dir} ({ndk_rev or 'unknown'})")
+            print("NDK: OK")
         elif not opts.skip_build:
             warnings.append("未探测到 Android NDK；非 --skip-build 需要 ANDROID_NDK_HOME。")
         sdk_dir = find_android_sdk()
         if sdk_dir:
-            print(f"Android SDK: {sdk_dir}")
+            print("Android SDK: OK")
         else:
             warnings.append(
                 "未探测到 Android SDK（platform-tools/build-tools）；"
@@ -1365,21 +1527,17 @@ def preflight(
                 "未安装 Rust 目标 aarch64-linux-android；非 --skip-build 需要执行 "
                 "rustup target add aarch64-linux-android。"
             )
-        signing = load_android_release_signing()
-        if signing is not None:
-            print(
-                f"Android 签名: release ({rel(Path(signing['path']))}, alias={signing['user']})"
-            )
+        if for_dry_run:
+            print("Android 签名: 预览不读取凭据，执行时必须提供正式签名")
+        elif load_android_release_signing() is not None:
+            print("Android 签名: release 就绪")
         else:
             msg = (
                 "未找到完整的 Android release 签名材料；需要 "
                 "work/out/android/private/*.keystore + release-keystore.txt，"
                 "或设置 IMOUTO_KEYSTORE_FILE / IMOUTO_KEY_ALIAS / IMOUTO_KEYSTORE_PASSWORD。"
             )
-            if for_dry_run:
-                warnings.append(msg)
-            else:
-                errors.append(msg)
+            errors.append(msg)
 
     def check_injection_data(
         data: Path, label: str, *, windows_will_build: bool
@@ -1393,12 +1551,12 @@ def preflight(
                 )
             elif for_dry_run:
                 warnings.append(
-                    f"{label} 需要已打包的 Data/media.pak: {data}"
+                    f"{label} 需要已打包的 Data/media.pak"
                     "（可由 windows 生成，或用 --data-root 指定含 media.pak 的 Data）"
                 )
             else:
                 errors.append(
-                    f"{label} 需要已打包的 Data/media.pak: {data}；请先运行 windows "
+                    f"{label} 需要已打包的 Data/media.pak；请先运行 windows "
                     "生成标准 Data，或用 --data-root 指定对应 Data。"
                 )
         else:
@@ -1420,47 +1578,33 @@ def preflight(
                     f"{label}: 当前 Data 缺少 Save/System.sav，将使用前序 windows 步骤生成的 packaged Data。"
                 )
             elif for_dry_run:
-                warnings.append(f"{label} 的 Data 缺少 Save/System.sav: {data}")
+                warnings.append(f"{label} 的 Data 缺少 Save/System.sav")
             else:
-                errors.append(f"{label} 的 Data 缺少 Save/System.sav: {data}")
+                errors.append(f"{label} 的 Data 缺少 Save/System.sav")
 
     if "ios" in profile_names:
-        github = inspect_github_env()
         workflow_path = REPO_ROOT / ".github/workflows" / ios_actions.WORKFLOW_FILE
         if not workflow_path.is_file():
-            errors.append(f"缺少 iOS shell Actions workflow: {workflow_path}")
-        if not github.get("repo"):
-            message = (
-                "未解析到 GitHub 仓库，无法触发 iOS Actions: "
-                f"{github.get('error') or '未知错误'}"
-            )
-            if for_dry_run:
-                warnings.append(message)
-            else:
-                errors.append(message)
-        elif not github.get("auth"):
-            message = (
-                "未找到 GitHub 凭据；请设置有 Actions 写权限的 GITHUB_TOKEN/GH_TOKEN、"
-                "配置 gh / Git Credential Manager，或写入 work/out/github_token.txt"
-            )
-            if for_dry_run:
-                warnings.append(message)
-            else:
-                errors.append(message)
+            errors.append(f"缺少 iOS shell Actions workflow: {ios_actions.WORKFLOW_FILE}")
+        if for_dry_run:
+            print("iOS Actions: 预览不探测凭据或派发任务")
         else:
-            print(
-                f"GitHub Actions: {github['repo']} | "
-                f"凭据候选={','.join(github['auth'])} | {ios_actions.WORKFLOW_FILE}=OK"
-            )
+            github = inspect_github_env()
+            if not github.get("repo"):
+                errors.append("未解析到 GitHub 仓库，无法触发 iOS Actions")
+            elif not github.get("auth"):
+                errors.append("未找到 GitHub 凭据，请设置 GITHUB_TOKEN/GH_TOKEN 或配置本地凭据管理器")
+            else:
+                print("GitHub Actions: 凭据已配置")
         if opts.ios_ref:
             try:
-                print(f"iOS Actions ref: {ios_actions.resolve_ref(opts.ios_ref)}")
-            except ios_actions.IosActionsError as exc:
-                errors.append(f"--ios-ref 无效: {exc}")
+                ios_actions.resolve_ref(opts.ios_ref)
+            except ios_actions.IosActionsError:
+                errors.append("--ios-ref 无效")
         if opts.ios_run_id:
             raw_run_id = str(opts.ios_run_id).strip()
             if not raw_run_id.isdigit() or int(raw_run_id) <= 0:
-                errors.append(f"--ios-run-id 必须是正整数: {opts.ios_run_id!r}")
+                errors.append("--ios-run-id 必须是正整数")
             else:
                 print(f"iOS Actions 复用 run: #{int(raw_run_id)}")
         check_injection_data(
@@ -1469,32 +1613,32 @@ def preflight(
             windows_will_build="windows" in profile_names,
         )
         if opts.ios_font and not user_path(opts.ios_font).is_file():
-            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
+            errors.append("--ios-font 指定的字体不存在")
         elif not find_ios_font(opts):
             warnings.append(
                 "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
             )
         output = expected_ios_output(opts, "ios")
         if output.exists() and not opts.force:
-            errors.append(f"iOS 输出已存在且未加 --force: {output}")
+            errors.append("iOS 输出已存在且未加 --force")
 
     if "ios-inject" in profile_names:
         if not opts.ios_ipa:
             errors.append("ios-inject 需要 --ios-ipa 指定 engine-only IPA。")
         elif not user_path(opts.ios_ipa).is_file():
-            errors.append(f"iOS 输入 IPA 不存在: {opts.ios_ipa}")
+            errors.append("iOS 输入 IPA 不存在")
         check_injection_data(
             injection_data_root(opts), "ios-inject", windows_will_build=False
         )
         if opts.ios_font and not user_path(opts.ios_font).is_file():
-            errors.append(f"--ios-font 指定的字体不存在: {opts.ios_font}")
+            errors.append("--ios-font 指定的字体不存在")
         elif not find_ios_font(opts):
             warnings.append(
                 "未找到 work/out/ios-fonts/NotoSansCJKsc-Bold.otf；iOS 将回退到系统字体。"
             )
         output = expected_ios_output(opts, "ios-inject")
         if output.exists() and not opts.force:
-            errors.append(f"iOS 输出已存在且未加 --force: {output}")
+            errors.append("iOS 输出已存在且未加 --force")
 
     if opts.skip_build:
         exe_ext = ".exe" if platform.system() == "Windows" else ""
@@ -1601,6 +1745,12 @@ def _build_ios_dispatch_command(opts: Options, run_id_out: Path) -> Command:
     )
 
 
+def _safe_message(message: str) -> str:
+    if re.search(r"(?:[a-zA-Z]:[\\/]|\\\\|(?<![\w.])/(?!/)|://)", message):
+        return "[已隐藏包含本地路径或 URL 的输出]" + ("\n" if message.endswith("\n") else "")
+    return message
+
+
 def run_command(command: Command, session: str) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"{session}-{command.profile}.log"
@@ -1614,16 +1764,20 @@ def run_command(command: Command, session: str) -> int:
     python_bin = to_posix_path(sys.executable)
     env["PYTHON_BIN"] = python_bin
     env["PYTHON"] = python_bin
+    if command.source_id:
+        env["IMOUTO_BUILD_ID"] = command.source_id
+        env.pop("IMOUTO_PACKAGE_ID", None)
     if command.identity:
         env["IMOUTO_BUILD_ID"] = command.identity.source_id
         env["IMOUTO_PACKAGE_ID"] = command.identity.package_id(command.profile)
-    makensis = find_makensis()
-    if makensis:
-        env.setdefault("MAKENSIS_BIN", makensis)
-    ndk_dir, _ = find_android_ndk()
-    if ndk_dir:
-        env.setdefault("ANDROID_NDK_HOME", str(ndk_dir))
+    if command.profile == "windows":
+        makensis = find_makensis()
+        if makensis:
+            env.setdefault("MAKENSIS_BIN", makensis)
     if command.profile == "android":
+        ndk_dir, _ = find_android_ndk()
+        if ndk_dir:
+            env.setdefault("ANDROID_NDK_HOME", str(ndk_dir))
         signing = load_android_release_signing()
         if signing is not None:
             env.setdefault("IMOUTO_KEYSTORE_FILE", signing["path"])
@@ -1634,6 +1788,14 @@ def run_command(command: Command, session: str) -> int:
                 signing.get("key_password") or signing["password"],
             )
 
+    sensitive = {env.get(key) for key in (
+        "IMOUTO_KEYSTORE_FILE", "IMOUTO_KEY_ALIAS", "IMOUTO_KEYSTORE_PASSWORD",
+        "IMOUTO_KEY_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "RAYBURST_SECRET",
+    )}
+    sensitive.update(value for flag, value in zip(command.argv, command.argv[1:])
+                     if flag in ("--appimagetool", "--runtime-file", "--bin", "--data-root", "--request-id"))
+    sensitive.discard(None)
+    sensitive.discard("")
     popen_kwargs: dict[str, Any] = {}
     if platform.system() != "Windows":
         popen_kwargs["start_new_session"] = True
@@ -1658,12 +1820,15 @@ def run_command(command: Command, session: str) -> int:
             )
             assert process.stdout is not None
             for line in process.stdout:
+                line = _safe_message(line)
+                for value in sensitive:
+                    line = line.replace(value, "<已隐藏>")
                 print(line, end="")
                 log.write(line)
                 captured_lines.append(line)
             code = process.wait()
-    except FileNotFoundError as exc:
-        print(f"ERROR: {exc}")
+    except FileNotFoundError:
+        print("ERROR: 找不到打包命令或工作目录")
         return 127
     except KeyboardInterrupt:
         if process is not None and process.poll() is None:
@@ -1688,11 +1853,42 @@ def run_command(command: Command, session: str) -> int:
     return code
 
 
+def _check_desktop_options(names: Sequence[str], opts: Options) -> None:
+    if not is_valid_version(opts.version):
+        raise ValueError("无效版本号")
+    if "macos" in names:
+        if (opts.macos_sign not in ("unsigned", "ad-hoc", "developer-id")
+                or opts.macos_notarize and opts.macos_sign != "developer-id"):
+            raise ValueError("--macos-notarize 需要 --macos-sign developer-id")
+        if opts.macos_build_number and not macos_bundle.valid_number(str(opts.macos_build_number)):
+            raise ValueError("--macos-build-number 必须是 1 到 2100000000 的整数")
+        artifact_verify.macos_options(opts)
+    if "linux" in names:
+        if not re.fullmatch(linux_bundle.VERSION, opts.version):
+            raise ValueError("Linux 版本须为 X.Y.Z 或 X.Y.Z-rcN")
+        artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)
+        if "windows" not in names and not opts.verify_only:
+            artifact_verify.linux_input(opts, "appimagetool", REPO_ROOT)
+        if opts.linux_binary is not None:
+            _desktop_binary("linux", opts)
+
+
 def run_profile(name: str, opts: Options) -> int:
-    platforms = ["ios" if p == "ios-inject" else p for p in expand_profile(name)
+    names = expand_profile(name)
+    platforms = ["ios" if p == "ios-inject" else p for p in names
                  if p in (*build_manifest.ARCH, "ios-inject")]
     try:
+        if opts.verify_only and (name in {"verify", "media-stage"} or opts.dry_run):
+            print("ERROR: --verify-only 需要具体产物或宏，不能与 --dry-run 同用")
+            return 2
+        _check_desktop_options(names, opts)
+        if name == "verify":
+            return run_verify_all(opts)
+        if opts.verify_only:
+            return verify_many(names, opts, strict=True)
         if not platforms:
+            if name in artifact_verify.DESKTOP:
+                opts = replace(opts, source_sha=build_manifest.git_sha(REPO_ROOT, clean=False))
             return _run_profile(name, opts)
         lock = contextlib.nullcontext() if opts.dry_run else build_manifest.package_lock(REPO_ROOT)
         with lock:
@@ -1704,15 +1900,18 @@ def run_profile(name: str, opts: Options) -> int:
                 request_id = request_id or uuid.uuid4().hex
             print(f"候选包 {identity.version} | Git {identity.git_sha} | 构建号 {identity.numbers}")
             return _run_profile(name, replace(opts, identity=identity, ios_request_id=request_id))
-    except (build_manifest.ManifestError, ios_actions.IosActionsError, OSError) as exc:
-        print(f"ERROR: 构建身份校验失败，{exc}")
+    except (ValueError, ios_actions.IosActionsError) as exc:
+        print(f"ERROR: 构建身份或输入校验失败，{_safe_message(str(exc))}")
+        return 2
+    except OSError:
+        print("ERROR: 无法读取或写入打包文件，请检查路径和权限。")
         return 2
 
 
 def _run_profile(name: str, opts: Options) -> int:
-    profile_names = expand_profile(name)
-    if name == "verify":
-        return run_verify_all(opts)
+    selected = expand_profile(name)
+    reuse = artifact_verify.DESKTOP if name == "release-all" else ()
+    profile_names = [p for p in selected if p not in reuse]
     if not profile_names:
         print(f"unknown profile: {name}")
         return 2
@@ -1730,7 +1929,12 @@ def _run_profile(name: str, opts: Options) -> int:
     if not commands:
         return 2
 
-    print_environment(opts)
+    if name in artifact_verify.DESKTOP or reuse:
+        print(f"候选来源 {artifact_verify.source_sha(opts, REPO_ROOT)} | 版本 {opts.version}")
+    else:
+        print_environment(opts)
+    if name != "media-stage":
+        _print_candidate_plan(selected, opts, reuse=reuse)
     will_reuse_later = (
         len(profile_names) > 1
         and "windows" in profile_names
@@ -1738,32 +1942,19 @@ def _run_profile(name: str, opts: Options) -> int:
         and find_reusable_media_pak(opts.version, opts) is None
     )
     print_plan(commands, dynamic_media_hint=will_reuse_later)
-    errors, _ = preflight(profile_names, opts, for_dry_run=opts.dry_run)
+    errors, _ = preflight(selected, opts, for_dry_run=opts.dry_run)
     if errors and not opts.dry_run:
         print()
         print("预检失败，未执行打包。")
         return 2
 
     if opts.dry_run:
-        if name == "all":
-            print()
-            print("all 为计划模式：已列出全部命令；如需逐步预检，请单独运行各 profile。")
-            return 0
-        ran = False
-        for command in commands:
-            if command.native_dry_run:
-                code = run_command(command, time.strftime("%Y%m%d-%H%M%S"))
-                if code != 0:
-                    return code
-                ran = True
-            else:
-                print()
-                print(f"[{command.profile}] 该步骤没有 --dry-run；实际执行时会运行上一条命令。")
-        if not ran:
-            print()
-            print("dry-run 完成：未执行构建或复制。")
-        print("注意: 当前为 --dry-run 预检模式，未生成或修改任何文件。")
+        print("dry-run 仅预览计划和依赖，未执行脚本、远程构建或产物审计。")
         return 0
+
+    if reuse and verify_many(reuse, opts, strict=True):
+        print("macOS / Linux 复用校验失败，未触发 Actions 或构建。")
+        return 1
 
     if not opts.yes:
         if not sys.stdin.isatty():
@@ -1864,8 +2055,8 @@ def _run_profile(name: str, opts: Options) -> int:
         succeeded_profiles.append(profile_name)
 
     verify_failures = 0
-    if (run_opts.verify or name == "release") and succeeded_profiles:
-        verify_failures = verify_many(succeeded_profiles, run_opts, strict=True)
+    if (run_opts.verify or name == "release" or reuse or name in artifact_verify.DESKTOP) and succeeded_profiles:
+        verify_failures = verify_many([*succeeded_profiles, *reuse], run_opts, strict=True)
     if failed_profiles:
         summary = ", ".join(f"{pname}(exit={code})" for pname, code in failed_profiles)
         print(f"==> 以下平台构建失败: {summary}")
@@ -1911,33 +2102,34 @@ def verify_specs(specs: Sequence[Artifact], strict: bool) -> CheckSummary:
 def run_release_audit_for_profiles(
     profile_names: Sequence[str], opts: Options, *, strict: bool
 ) -> int:
-    return artifact_verify.run_release_audit_for_profiles(
-        profile_names,
-        opts,
-        strict=strict,
-        repo_root=REPO_ROOT,
-        rel_fn=rel,
-        expected_ios_output_fn=expected_ios_output,
-    )
+    names = list(profile_names)
+    failures = 0
+    if names:
+        failures += artifact_verify.run_release_audit_for_profiles(
+            names, opts, strict=strict, repo_root=REPO_ROOT, rel_fn=rel,
+            expected_ios_output_fn=expected_ios_output,
+        )
+    return failures
 
 
 def _verify_manifest(profiles: Sequence[str], opts: Options, strict: bool) -> int:
     paths = {("ios" if p == "ios-inject" else p): _candidate_path(p, opts)
              for p in profiles if p in (*build_manifest.ARCH, "ios-inject")}
+    if not paths:
+        return 0
     try:
         count = build_manifest.verify(REPO_ROOT, opts.version, paths, resolve_data_root(opts.data_root),
                                       find_ios_font(opts), strict=strict)
         print(f"构建清单已核对 {count} 个平台")
         return 0
     except (build_manifest.ManifestError, OSError) as exc:
-        print(f"ERROR: 构建清单校验失败，{exc}")
+        print(f"ERROR: 构建清单校验失败，{_safe_message(str(exc))}")
         return 1
 
 
 def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> int:
     print()
     print("==> 产物校验")
-    print_environment(opts)
     specs = specs_for_profiles(profile_names, opts)
     summary = verify_specs(specs, strict=strict)
     summary.failed += _verify_manifest(profile_names, opts, strict)
@@ -1953,23 +2145,23 @@ def verify_many(profile_names: Sequence[str], opts: Options, strict: bool) -> in
 
 
 def run_verify_all(opts: Options) -> int:
-    names = [name for name in PROFILES if name not in {"ios-inject", "media-stage"}]
-    specs = specs_for_profiles(names, opts)
-    print("==> 检查所有已知产物的结构、大小、SHA-256 与 release_audit")
-    print_environment(opts)
-    existing = [spec for spec in specs if spec.path.exists()]
-    if not existing:
-        print("当前没有任何已构建产物；请先运行 --profile <name>。")
-        return _verify_manifest(names, opts, strict=False)
-    summary = verify_specs(specs, strict=False)
-    summary.failed += _verify_manifest(names, opts, strict=False)
-    audit_failures = run_release_audit_for_profiles(names, opts, strict=False)
-    print()
-    print(
-        f"校验汇总: checked={summary.checked} missing={summary.missing} "
-        f"failed={summary.failed} hashed={summary.hashed} audit_failed={audit_failures}"
-    )
-    return 1 if (summary.failed or audit_failures) else 0
+    names = [name for name in PROFILES if name not in {"ios-inject", "media-stage", *artifact_verify.DESKTOP}]
+    dist = REPO_ROOT / "work/out/dist"
+    desktop = []
+    if os.path.lexists(dist / "macos-shell" / opts.version):
+        desktop.append("macos")
+    linux = dist / "linux-shell"
+    if linux.is_dir() and any(os.path.lexists(d / opts.version) for d in linux.iterdir()):
+        desktop.append("linux")
+    _check_desktop_options(desktop, replace(opts, verify_only=True))
+    if opts.dry_run:
+        _print_candidate_plan([*names, *desktop], opts, reuse=[*names, *desktop])
+        print("dry-run 仅列出校验计划，未执行审计。")
+        return 0
+    failures = verify_many(names, opts, strict=False)
+    if desktop:
+        failures |= verify_many(desktop, opts, strict=True)
+    return failures
 
 
 def run_deep_diagnostics(opts: Options) -> int:
@@ -2163,12 +2355,29 @@ def interactive_options(
         profile_name in PROFILES and PROFILES[profile_name].needs_data
     ):
         opts.data_root = prompt("数据根", default_data) or default_data
+    desktop = profile_name in artifact_verify.DESKTOP or profile_name == "release-all"
+    if desktop:
+        opts.verify_only = prompt_yes("仅严格校验已有产物（--verify-only）？", opts.verify_only)
     if profile_name in PROFILES or profile_name in MACROS:
-        if profile_name != "ios-inject":
+        if profile_name != "ios-inject" and not opts.verify_only:
             opts.skip_build = prompt_yes(
                 "复用已有编译产物（--skip-build）？",
                 bool(config.get("skip_build", False)),
             )
+    if profile_name in {"macos", "release-all"}:
+        opts.macos_sign = prompt("macOS 签名模式 unsigned / ad-hoc / developer-id", opts.macos_sign)
+        opts.macos_build_number = prompt("macOS 构建号（留空按脚本推导）", opts.macos_build_number)
+        opts.macos_notarize = opts.macos_sign == "developer-id" and prompt_yes(
+            "要求 Apple 公证（原生打包时将提交 app 和 DMG）？", opts.macos_notarize
+        )
+    if profile_name in {"linux", "release-all"}:
+        opts.linux_runtime_file = prompt("可信 Linux runtime 路径（留空沿用参数或环境变量）") or opts.linux_runtime_file
+        if profile_name == "linux" and not opts.verify_only:
+            opts.linux_appimagetool = prompt("本地 appimagetool 路径（留空沿用参数或环境变量）") or opts.linux_appimagetool
+        if profile_name == "release-all" or opts.skip_build or opts.verify_only:
+            opts.linux_binary = prompt("可信 wolf-shell 路径（旁需 build.json，留空沿用默认）") or opts.linux_binary
+    if opts.verify_only:
+        return opts
     if profile_name == "ios":
         opts.ios_ref = prompt(
             "iOS Actions 触发分支/标签（留空=当前分支）", opts.ios_ref
@@ -2192,9 +2401,9 @@ def interactive_options(
             "可选 CJK 字体路径（留空=自动探测 work/out/ios-fonts）", opts.ios_font
         )
         opts.force = prompt_yes("覆盖已存在的输出 IPA（--force）？", False)
-    elif profile_name not in ("verify",):
+    elif profile_name not in ("verify", *artifact_verify.DESKTOP):
         opts.force = prompt_yes("覆盖已存在的输出目录/缓存（--force）？", False)
-    opts.dry_run = prompt_yes("只做预检 / dry-run？", base.dry_run)
+    opts.dry_run = base.dry_run or prompt_yes("只做预检 / dry-run？", False)
     return opts
 
 
@@ -2247,7 +2456,10 @@ def _print_advanced_menu(ui: UI) -> None:
         ("3", "ios           iOS 纯 Rust Metal 壳：Actions + 本地注入", "green"),
         ("4", "ios-inject    手动向 iOS shell IPA 注入 Data", "cyan"),
         ("5", "cli           诊断 CLI 包（不含 Data）", "cyan"),
-        ("a", "all           全套（cli + windows + android + ios）", "bold cyan"),
+        ("6", "macos         Apple Silicon .app + DMG", "green"),
+        ("7", "linux         Linux / SteamOS AppImage + tar.gz", "green"),
+        ("8", "release-all   Windows 上复用已核验 macos + linux，执行三端并严格校验五端", "bold green"),
+        ("a", "all           cli + windows + android + ios", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
         ("n", "integrity     检测并修复 Windows Low Integrity 可执行文件", "dim"),
@@ -2276,6 +2488,9 @@ def _advanced_menu_loop(
         "3": "ios",
         "4": "ios-inject",
         "5": "cli",
+        "6": "macos",
+        "7": "linux",
+        "8": "release-all",
         "a": "all",
         "m": "media-stage",
     }
@@ -2311,16 +2526,18 @@ def _advanced_menu_loop(
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-5、a、m、d、n、r、c、l 或 0。")
+            print("无效选择，请输入 1-8、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:
             continue
         if profile_name in MACROS:
             print()
-            print(f"{profile_name} 将依次执行: {', '.join(expand_profile(profile_name))}")
+            print(f"{profile_name} 选择平台: {', '.join(expand_profile(profile_name))}")
         code = run_profile(profile_name, local)
-        if code == 0:
+        if code == 0 and (local.dry_run or local.verify_only):
+            print("预览完成。" if local.dry_run else "校验通过。")
+        elif code == 0:
             print("完成。")
             config = {
                 "version": local.version,
@@ -2374,10 +2591,11 @@ def interactive_loop(base: Options) -> int:
                 print(f"WARN: 忽略无效版本号 {ver!r}")
             continue
         if choice == "3":
-            code = run_verify_all(opts)
+            code = run_profile("verify", opts)
             print(f"校验退出码: {code}")
             if (
-                platform.system() == "Windows"
+                not opts.dry_run
+                and platform.system() == "Windows"
                 and (WORK_OUT / "dist").is_dir()
                 and prompt_yes("是否在资源管理器中打开 work/out/dist？", False)
             ):
@@ -2392,7 +2610,7 @@ def interactive_loop(base: Options) -> int:
         local = replace(
             opts,
             force=True,
-            dry_run=False,
+            dry_run=opts.dry_run,
             verify=True,
             yes=False,
         )
@@ -2402,7 +2620,9 @@ def interactive_loop(base: Options) -> int:
             "（提前并行触发 iOS CI，完成后自动验真）"
         )
         code = run_profile("release", local)
-        if code == 0:
+        if code == 0 and local.dry_run:
+            print("三端预览完成。")
+        elif code == 0:
             print("三端发包与自动验真完成。")
             config = {
                 "version": local.version,
@@ -2428,13 +2648,17 @@ def interactive_loop(base: Options) -> int:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Imouto! Life ～単色～ 纯 Rust 壳三端打包控制台（TUI + CLI）",
+        description="Imouto! Life ～単色～ 纯 Rust 壳五端打包控制台（TUI + CLI）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "无参数时进入交互菜单。\n"
             "示例:\n"
             "  python tools/package_tui.py --list\n"
             "  python tools/package_tui.py --profile release --dry-run\n"
+            "  python tools/package_tui.py --profile release-all --dry-run\n"
+            "  python tools/package_tui.py --profile macos --macos-sign ad-hoc --dry-run\n"
+            "  python tools/package_tui.py --profile linux --linux-appimagetool TOOL --linux-runtime-file FILE --dry-run\n"
+            "  python tools/package_tui.py --profile release-all --verify-only --linux-runtime-file FILE\n"
             "  python tools/package_tui.py --profile windows --skip-build --yes\n"
             "  python tools/package_tui.py --profile android --verify --yes\n"
             "  python tools/package_tui.py --profile ios --dry-run\n"
@@ -2454,6 +2678,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="只打印命令并做预检")
     parser.add_argument("--yes", action="store_true", help="跳过执行前确认")
     parser.add_argument("--verify", action="store_true", help="构建后校验产物")
+    parser.add_argument("--verify-only", action="store_true", help="仅严格校验所选平台及来源，不构建或派发")
+    parser.add_argument("--macos-build-number", default="", help="CFBundleVersion，默认沿用原生脚本推导规则")
+    parser.add_argument("--macos-sign", choices=("unsigned", "ad-hoc", "developer-id"), default="unsigned",
+                        help="macOS 打包和校验使用同一签名模式")
+    parser.add_argument("--macos-notarize", action="store_true",
+                        help="要求公证，原生打包时向 Apple 提交，需 --macos-sign developer-id")
+    parser.add_argument("--linux-appimagetool", "--appimagetool", help="本地工具路径，默认 APPIMAGETOOL")
+    parser.add_argument("--linux-runtime-file", "--runtime-file", help="打包及审计用的可信 runtime，默认 APPIMAGETOOL_RUNTIME_FILE")
+    parser.add_argument("--linux-binary", "--linux-bin", help="复用可信 wolf-shell 和相邻 build.json，打包与审计共用")
     parser.add_argument("--no-pause", action="store_true", help="供 .bat 使用：结束后不暂停")
     parser.add_argument("--ios-ipa", default="", help="ios-inject 输入，须同时保留下载的 IPA 和对应的 .ipa.json")
     parser.add_argument("--ios-out", default="", help="iOS 输出路径，文件名须为 ImoutoLife-<version>-shell-ios-arm64-full.ipa")
@@ -2499,16 +2732,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         ios_ref=str(args.ios_ref),
         ios_run_id=str(args.ios_run_id),
         no_rayburst=bool(args.no_rayburst),
+        verify_only=args.verify_only,
+        macos_build_number=args.macos_build_number,
+        macos_sign=args.macos_sign,
+        macos_notarize=args.macos_notarize,
+        linux_appimagetool=args.linux_appimagetool,
+        linux_runtime_file=args.linux_runtime_file,
+        linux_binary=args.linux_binary,
     )
 
     if args.list:
-        print_environment(opts)
+        print_environment(replace(opts, dry_run=True))
         print()
         print_profile_table()
         return 0
     if args.profile is None:
+        if args.verify_only:
+            print("ERROR: --verify-only 必须指定 --profile")
+            return 2
         if args.verify:
-            return run_verify_all(opts)
+            return run_profile("verify", opts)
         return interactive_loop(opts)
     try:
         return run_profile(args.profile, opts)

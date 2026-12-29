@@ -685,6 +685,27 @@ fn missing_chars(buffer: &Buffer, font_id: fontdb::ID, fallback_ids: &[fontdb::I
     out
 }
 
+/// Checks nominal glyph coverage across the faces accepted by the renderer.
+/// The source stays shared, and no host fallback fonts enter the database.
+#[must_use]
+pub fn font_source_covers(source: &SharedFontBytes, sample: &str) -> bool {
+    let Ok((mut system, primary, _, siblings, _)) = build_font_system_sources(source, &[]) else {
+        return false;
+    };
+    sample.chars().all(|ch| {
+        std::iter::once(primary)
+            .chain(siblings.iter().copied())
+            .any(|id| {
+                system.get_font(id, Weight(700)).is_some_and(|font| {
+                    let glyph = font.as_swash().charmap().map(ch);
+                    font.metrics().units_per_em != 0
+                        && glyph != 0
+                        && glyph < font.metrics().glyph_count
+                })
+            })
+    })
+}
+
 /// Report which characters of `text` the given font cannot draw.
 ///
 /// Pure CPU work (no GPU): a caller can use it to pick between the fonts a WOLF

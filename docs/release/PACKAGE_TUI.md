@@ -1,6 +1,8 @@
 # 打包控制台（TUI / CLI）
 
-`tools/package_tui.py` 是纯 Rust `wolf-shell` 三端打包脚本的统一入口。控制台核心只用 Python 3.9+ 标准库（若已安装 `rich` 则自动启用彩色仪表盘，缺失时降级为纯文本）；真正的构建、媒体打包、NSIS 与签名仍由底层脚本完成。`windows` / `android` / `media-stage` 的统一无损媒体流程（VP8L + WOLFDLT1 v2）会调用 Pillow，因此这些 profile 要求当前 Python 解释器已安装 Pillow。
+`tools/package_tui.py` 是纯 Rust `wolf-shell` 五端打包脚本的统一入口。控制台核心只用 Python 3.9+ 标准库（若已安装 `rich` 则自动启用彩色仪表盘，缺失时降级为纯文本）；真正的构建、媒体打包、NSIS 与签名仍由底层脚本完成。`windows` / `android` / `media-stage` 的统一无损媒体流程（VP8L + WOLFDLT1 v2）会调用 Pillow，因此这些 profile 要求当前 Python 解释器已安装 Pillow。
+
+当前暂停候选构建与平台验收。以下实际构建命令用于恢复构建后的操作说明；开发阶段仅运行 `--dry-run`、合成测试及已有产物的只读审计。M16 没有冻结候选包或给出最低系统、设备恢复及性能验收结论。
 
 iOS 的 engine-only IPA 由 GitHub Actions 的 `.github/workflows/ios-shell-unsigned.yml` 在 `macos-15` 上构建，TUI 只负责触发/下载并在本地通过 `tools/package/ios_inject_data.py` 注入 Data；本机不需要安装 macOS、Xcode 或 iOS 工具链。
 
@@ -36,10 +38,13 @@ py -3 tools/package_tui.py --list
 | `android` | `work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk` + `SHA256SUMS.txt`（**纯 release 正式签名**，无 debug 包） | JDK 17/21、Android SDK（含 `apksigner`）、NDK、`aarch64-linux-android`、Pillow、`work/Data`、正式 release keystore |
 | `ios` | `work/out/dist/shell-ios/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` + `SHA256SUMS.txt`（可重签 full IPA） | GitHub 仓库 + Actions 写权限凭据 + 网络；含 `media.pak` 的 Data；可选 iOS 字体；**不需要 macOS/Xcode** |
 | `ios-inject` | 指定输出 IPA（手动兜底） | engine-only IPA（`ImoutoLife-*-shell-ios-arm64-unsigned.ipa`）、含 `media.pak` 的 Data |
+| `macos` | `work/out/dist/macos-shell/<version>/<build-number>-<sign-mode>/` 内的 `.app`、DMG、回执和校验和 | macOS Apple Silicon 原生工具链、可信 Data；签名及公证按所选模式配置 |
+| `linux` | `work/out/dist/linux-shell/<完整提交>/<version>/` 内的 AppImage、tar.gz、回执和校验和 | Linux x86_64 原生工具链、可信 appimagetool、runtime、Data 与零售系统档 |
 | `media-stage` | `work/out/delta/shell-<version>/media-src` + `delta-report.json` | `media-raw`、Pillow、`work/Data` |
 | `cli` | `work/out/dist/<version>/` 诊断 CLI 包（不含游戏数据） | Rust 工具链 |
 | `release` | 宏：依次执行 `("windows", "android", "ios")`，跨端复用本地无损 `media.pak` 缓存并自动执行 `--verify` / `release_audit.py` | 同三端 profile |
 | `all` | 宏：依次执行 `("cli", "windows", "android", "ios")` | 同各 profile |
+| `release-all` | 五端组合：先严格核对本地同步的 macOS/Linux 包，再执行原 `release`，最后严格核对五端 | Windows 主机、原三端构建条件、同提交同版本的完整 macOS/Linux 候选及可信输入 |
 | `verify` | 不构建，校验已有产物（含 PE/ZIP/SHA-256 与 `release_audit.py`） | Python 标准库 |
 
 ### 2.1 跨端无损媒体缓存复用
@@ -69,6 +74,14 @@ py -3 tools/package_tui.py --list
 
 配置优先级从低到高：RayBurst 桌面端 `config.json`（密钥永不打印）→ 未跟踪的 `work/out/rayburst.json`（菜单 `[r]` 可写入，当前用户可读）→ `RAYBURST_*` / `LWSMF_RAYBURST_*` 环境变量 → helper 参数 `--rayburst-port` / `--rayburst-rpc-port` / `--rayburst-dir`。`--no-rayburst` 可强制使用内置 HTTP。
 
+### 2.5 macOS、Linux 与五端组合
+
+`macos`、`linux` 分别在对应原生主机调用独立打包脚本。macOS 使用 `--macos-build-number N`、`--macos-sign unsigned|ad-hoc|developer-id`；`--macos-notarize` 要求 `developer-id`，实际执行时会向 Apple 提交。Linux 使用 `--linux-appimagetool TOOL`、`--linux-runtime-file FILE`，也接受 `--appimagetool`、`--runtime-file`。复用二进制用 `--linux-binary FILE`（或 `--linux-bin`），必须保留相邻可信 `build.json`。工具和 runtime 也可由 `APPIMAGETOOL`、`APPIMAGETOOL_RUNTIME_FILE` 指定。
+
+`release`、`all` 继续使用原三端语义。`release-all` 实际执行限定 Windows；请先将其他两台主机生成的完整候选目录和所需可信输入同步到本机。预检显示拟构建、拟复用、缺失和校验状态。已有桌面包的严格预审失败会在三端构建之前停止；末尾再核对五端。该宏不会替代原生主机的构建、签名或运行测试。
+
+`--verify-only` 必须与具体产物 profile 或宏同用，严格复验所选平台，不申请构建号、不构建、不派发 Actions，不能与 `--dry-run` 同用。它与兼容保留的 `--profile verify` 行为不同：后者按旧入口检查已有产物。Linux 严格审计需要外部可信 runtime、二进制及来源、Data 和固定零售种子；仅有包自身的校验和不够。macOS 审计同时约束预期版本、完整来源、构建号、签名模式和回执。
+
 ## 3. 常用命令
 
 ```bash
@@ -80,6 +93,9 @@ py -3 tools/package_tui.py --profile release --dry-run
 py -3 tools/package_tui.py --profile windows --dry-run
 py -3 tools/package_tui.py --profile android --dry-run
 py -3 tools/package_tui.py --profile ios --dry-run
+py -3 tools/package_tui.py --profile macos --dry-run
+py -3 tools/package_tui.py --profile linux --dry-run
+py -3 tools/package_tui.py --profile release-all --dry-run
 
 # 三端正式打包（windows + android + ios），自动复用本地无损 media.pak 缓存并执行校验/审计
 py -3 tools/package_tui.py --profile release --yes
@@ -100,6 +116,11 @@ py -3 tools/package_tui.py --profile ios-inject \
 
 # 只校验现有产物
 py -3 tools/package_tui.py --profile verify
+
+# 严格只读复验五端，需要同批完整候选及可信输入
+py -3 tools/package_tui.py --profile release-all --verify-only \
+  --linux-runtime-file work/out/trusted/linux-runtime \
+  --linux-binary work/out/trusted/wolf-shell
 ```
 
 非交互环境执行实际打包必须带 `--yes`。`--dry-run` 不需要确认。
@@ -111,6 +132,8 @@ py -3 tools/package_tui.py --profile verify
 统一入口以完整 Git SHA 和指定版本规划构建。正式执行前需提交构建输入的改动。预检 `--dry-run` 允许查看未提交改动下的计划，不占用构建号。Windows、Android、iOS 分别从本机已有记录的最高构建号向上分配，初始下限为 105。Android 和 iOS 的显式构建号也必须递增。
 
 每个平台通过包内核对后，入口原子更新 `work/out/build-manifests/<版本>/<批次>.json`，记录资源摘要、平台字体、架构、构建号及文件 SHA-256。请保留这些本地清单，换构建机时一并迁移。`verify` 会按同版本各平台的最新记录重新读包，检查源码、资源和包体是否一致。手动运行底层脚本生成的无清单包不能直接用作候选包。
+
+上述本机构建号与 `build-manifests` 清单目前覆盖 Windows、Android、iOS。macOS/Linux 使用独立脚本的构建身份、回执及完整 SHA 校验和，经统一入口联通严格审计；它们尚未写入原三端清单 schema。macOS 未指定构建号时沿用原生脚本推导规则。
 
 继续 iOS 构建时请保留 `work/out/ios-actions/runs/<运行 ID>.json`、下载后的 IPA 和同名 `.ipa.json`。同分支的其他运行不能代替原请求。清单与构建检查通过后仍需完成[资产核对](ASSETS.md)、实机验收和发布审批。
 
@@ -140,6 +163,8 @@ work/out/package-logs/<YYYYmmdd-HHMMSS>-<profile>.log
 | `android` | `bash tools/package-shell-android.sh --version V --data-root DIR --release --out-dir work/out/dist/shell-android/V [--media-pak ... \| --delta-src ...] [--skip-build] [--dry-run]` |
 | `ios` | `python tools/package/ios_actions.py --version V --engine-out ...` + `python tools/package/ios_inject_data.py <engine-ipa> <Data> --out ... [--font ...] [--force]` |
 | `ios-inject` | `python tools/package/ios_inject_data.py <ipa> <Data> --out ... [--font ...] [--force]` |
+| `macos` | `bash tools/package-shell-macos.sh --version V --data-root DIR [--build-number N] [--sign MODE] [--notarize] [--skip-build] [--dry-run]` |
+| `linux` | `bash tools/package-shell-linux.sh --version V --data-root DIR --appimagetool TOOL --runtime-file FILE [--bin FILE] [--skip-build] [--dry-run]` |
 | `media-stage` | `python tools/package/delta_media.py ...` |
 | `cli` | `bash tools/package.sh --version V [--skip-build]` |
 

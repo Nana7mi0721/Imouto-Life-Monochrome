@@ -210,6 +210,8 @@ pub struct AudioBridge {
     last_se_vol: i32,
     prewarmed: bool,
     last_ducked: bool,
+    duck_cache_valid: bool,
+    recovery_exhausted: bool,
     last_paused: bool,
 }
 
@@ -234,6 +236,8 @@ impl AudioBridge {
             last_se_vol: -1,
             prewarmed: false,
             last_ducked: false,
+            duck_cache_valid: true,
+            recovery_exhausted: false,
             last_paused: false,
         }
     }
@@ -258,6 +262,8 @@ impl AudioBridge {
             last_se_vol: -1,
             prewarmed: false,
             last_ducked: false,
+            duck_cache_valid: true,
+            recovery_exhausted: false,
             last_paused: false,
         }
     }
@@ -336,6 +342,8 @@ impl AudioBridge {
             last_se_vol: -1,
             prewarmed: false,
             last_ducked: false,
+            duck_cache_valid: true,
+            recovery_exhausted: false,
             last_paused: false,
         }
     }
@@ -397,9 +405,18 @@ impl AudioBridge {
             engine.apply_sound_cmd(&cmd);
         }
         engine.drain_retired_voices();
-        if engine.needs_recovery() && engine.poll_recovery() {
-            self.invalidate_stream_cache();
+        if !engine.is_paused() && engine.needs_recovery() {
+            if engine.poll_recovery() {
+                self.invalidate_stream_cache();
+                self.recovery_exhausted = false;
+            } else if !engine.needs_recovery() && engine.is_silent() {
+                self.recovery_exhausted = true;
+            }
         }
+    }
+
+    pub fn take_recovery_exhausted(&mut self) -> bool {
+        std::mem::take(&mut self.recovery_exhausted)
     }
 
     /// Clears cached volume, pause, and ducking state so subsequent sync calls replay
@@ -409,6 +426,7 @@ impl AudioBridge {
         self.last_se_vol = -1;
         self.last_paused = false;
         self.last_ducked = false;
+        self.duck_cache_valid = false;
     }
 
     /// Requests an output stream rebuild on the underlying engine and clears cached
@@ -416,7 +434,10 @@ impl AudioBridge {
     pub fn request_stream_rebuild(&mut self) {
         self.invalidate_stream_cache();
         if let Some(engine) = self.engine.as_mut() {
-            engine.request_stream_rebuild();
+            // Repeated route notifications must not reset the engine's retry budget.
+            if !engine.needs_recovery() {
+                engine.request_stream_rebuild();
+            }
         }
     }
 
@@ -460,7 +481,8 @@ impl AudioBridge {
     ///
     /// Returns immediately without locking the mixer when already running.
     pub fn resume(&mut self) {
-        if !self.last_paused {
+        // The mixer survives stream replacement, including its paused cursor.
+        if !self.last_paused && !self.is_paused() {
             return;
         }
         self.last_paused = false;
@@ -481,9 +503,10 @@ impl AudioBridge {
     /// Tracks the ducking state even when audio is disabled (`engine: None`) and forwards
     /// changes to [`Engine::set_ducked`] whenever an engine is present.
     pub fn set_ducked(&mut self, ducked: bool) {
-        if self.last_ducked == ducked {
+        if self.duck_cache_valid && self.last_ducked == ducked {
             return;
         }
+        self.duck_cache_valid = true;
         self.last_ducked = ducked;
         if let Some(engine) = self.engine.as_ref() {
             engine.set_ducked(ducked);

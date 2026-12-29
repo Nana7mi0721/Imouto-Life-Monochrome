@@ -195,6 +195,41 @@ impl ViewportTransform {
         }
     }
 
+    // Invert this transform only for blocking panels. Game and 12xxx save-grid
+    // hit tests must stay in the original logical space.
+    #[must_use]
+    pub fn for_blocking_overlay(self, overlay: &OverlayState, insets: [f32; 4]) -> Self {
+        use crate::quick_dock::{safe_area_insets_logical, visible_insets};
+        let panel = if let Some(modal) = &overlay.modal {
+            modal.panel_rect()
+        } else if overlay.quick_settings.open {
+            QuickSettingsState::PANEL_RECT
+        } else if overlay.backlog.open {
+            BACKLOG_PANEL_RECT
+        } else {
+            return self;
+        };
+        let crop = safe_area_insets_logical(Default::default(), self);
+        let [left, top, right, bottom] = visible_insets(insets, crop);
+        let right = LOGICAL_W as f32 - right;
+        let bottom = LOGICAL_H as f32 - bottom;
+        let scale = ((right - left) / panel.w)
+            .min((bottom - top) / panel.h)
+            .min(1.0);
+        let place = |origin: f32, extent: f32, min: f32, max: f32| {
+            let centered = origin + extent * (1.0 - scale) * 0.5;
+            centered.clamp(min, (max - extent * scale).max(min)) - origin * scale
+        };
+        Self {
+            offset: self.map_pt(
+                place(panel.x, panel.w, left, right),
+                place(panel.y, panel.h, top, bottom),
+            ),
+            scale: self.scale * scale,
+            ..self
+        }
+    }
+
     /// Full physical swapchain rectangle `[0, 0, width, height]`.
     #[must_use]
     pub fn surface_rect(&self) -> [f32; 4] {
@@ -577,19 +612,20 @@ pub fn build_ui_overlay_with_insets(
         );
     }
 
+    let panel_viewport = viewport.for_blocking_overlay(overlay, safe_area_insets_logical);
     // Blocking overlays (at most one active layer rendered, highest precedence wins).
     if let Some(modal) = overlay.modal.as_ref() {
-        build_modal(modal, viewport, &mut frame);
+        build_modal(modal, panel_viewport, &mut frame);
     } else if overlay.quick_settings.open {
         build_quick_settings(
             &overlay.quick_settings,
             config,
             idle_throttle_effective,
-            viewport,
+            panel_viewport,
             &mut frame,
         );
     } else if overlay.backlog.open {
-        build_backlog(&overlay.backlog, history, viewport, &mut frame);
+        build_backlog(&overlay.backlog, history, panel_viewport, &mut frame);
     }
 
     // Non-blocking transient overlays.
@@ -1382,7 +1418,7 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
     // Title text.
     frame.push_base_text(
         centered_text(
-            modal.title(),
+            truncate_tail_ellipsis(&modal.title(), (card.w - 48.0) / 26.0),
             Rect::new(card.x + 24.0, card.y + 26.0, card.w - 48.0, 34.0),
             26.0,
             TextAlign::Center,
@@ -1450,17 +1486,16 @@ fn build_modal(modal: &ModalState, viewport: ViewportTransform, frame: &mut UiOv
     } else if matches!(modal.kind, ModalKind::ConfirmSaveImport { .. }) {
         let width = card.w - 48.0;
         let units = (width - 24.0) / 16.0;
-        let lines = body
-            .lines()
-            .map(|line| {
-                if line.starts_with("备份：") {
-                    truncate_middle_ellipsis(line, units)
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Preserve the complete slot list and checksum warnings before the path.
+        let lines = if let Some((details, path)) = body.split_once("\n备份：") {
+            let path = path.replace(['\r', '\n', '\t'], " ");
+            format!(
+                "{details}\n备份：{}",
+                truncate_middle_ellipsis(&path, units - 3.0)
+            )
+        } else {
+            body
+        };
         frame.push_base_text(
             TextItem::new(
                 lines,
@@ -1798,7 +1833,7 @@ fn string_visual_units(s: &str) -> f32 {
 }
 
 fn truncate_tail_ellipsis(text: &str, max_units: f32) -> String {
-    let sanitized = text.replace(['\r', '\n'], " ");
+    let sanitized = text.replace(['\r', '\n', '\t'], " ");
     if string_visual_units(&sanitized) <= max_units {
         return sanitized;
     }
@@ -1824,49 +1859,29 @@ fn truncate_middle_ellipsis(text: &str, max_units: f32) -> String {
     }
     let ellipsis = '…';
     let avail = (max_units - char_visual_units(ellipsis)).max(0.0);
-    let chars: Vec<char> = text.chars().collect();
-    if avail <= 0.0 || chars.is_empty() {
-        return ellipsis.to_string();
-    }
     // Keep slightly more of the tail so filenames and extensions remain legible.
     let head_budget = avail * 0.42;
     let tail_budget = avail - head_budget;
-
-    let mut head_end = 0usize;
+    let mut head_end = 0;
     let mut head_used = 0.0;
-    for &ch in &chars {
-        let w = char_visual_units(ch);
-        if head_used + w > head_budget {
+    for (idx, ch) in text.char_indices() {
+        head_used += char_visual_units(ch);
+        if head_used > head_budget {
             break;
         }
-        head_used += w;
-        head_end += 1;
+        head_end = idx + ch.len_utf8();
     }
 
-    let mut tail_start = chars.len();
+    let mut tail_start = text.len();
     let mut tail_used = 0.0;
-    for &ch in chars[head_end..].iter().rev() {
-        let w = char_visual_units(ch);
-        if tail_used + w > tail_budget {
+    for (idx, ch) in text.char_indices().rev() {
+        tail_used += char_visual_units(ch);
+        if idx < head_end || tail_used > tail_budget {
             break;
         }
-        tail_used += w;
-        tail_start -= 1;
+        tail_start = idx;
     }
-
-    if head_end == 0 && tail_start == chars.len() {
-        return ellipsis.to_string();
-    }
-
-    let mut out = String::with_capacity(text.len());
-    for &ch in &chars[..head_end] {
-        out.push(ch);
-    }
-    out.push(ellipsis);
-    for &ch in &chars[tail_start..] {
-        out.push(ch);
-    }
-    out
+    format!("{}{ellipsis}{}", &text[..head_end], &text[tail_start..])
 }
 
 fn truncate_modal_multiline(
@@ -2013,6 +2028,111 @@ mod tests {
         assert!(frame.is_empty());
         assert_eq!(frame.sdf_batches.len(), 0);
         assert_eq!(frame.text_items.len(), 0);
+    }
+
+    #[test]
+    fn cropped_integer_panels_fit_and_hit_test_in_the_visible_canvas() {
+        use crate::android_entry::SafeAreaInsets;
+        use crate::quick_dock::{safe_area_insets_logical, QuickDockState};
+        use crate::ui_state::{ModalDecision, QuickSettingsClick};
+
+        for (size, device, center) in [
+            ([640, 360], SafeAreaInsets::default(), [512, 288]),
+            ([512, 288], SafeAreaInsets::default(), [512, 288]),
+            (
+                [513, 289],
+                SafeAreaInsets {
+                    left: 14,
+                    top: 7,
+                    right: 23,
+                    bottom: 11,
+                },
+                [511, 287],
+            ),
+        ] {
+            let [w, h] = size;
+            let scaler = integer_scale(w, h);
+            let viewport = ViewportTransform::from_surface_and_mode(size, ScaleMode::Integer);
+            let insets = safe_area_insets_logical(device, viewport);
+            let mut dock = QuickDockState::new();
+            dock.set_safe_area_insets_logical(insets);
+            let mut overlay = OverlayState::new();
+            assert_eq!(viewport.for_blocking_overlay(&overlay, insets), viewport);
+            assert_eq!(
+                scaler.game_point(f64::from(w / 2), f64::from(h / 2)),
+                center
+            );
+
+            let first_button_hit = |overlay: &OverlayState| {
+                let frame = build_ui_overlay_with_insets(
+                    overlay,
+                    &FrontendConfig::default(),
+                    &[],
+                    false,
+                    viewport,
+                    None,
+                    ChromeContext {
+                        on_title: true,
+                        save_grid_open: true,
+                        ..Default::default()
+                    },
+                    insets,
+                );
+                if overlay.modal.is_some() {
+                    let chrome = &frame.chrome_layer.sdf_batches[0].primitives;
+                    approx_rect(chrome[0].rect, viewport.map_rect(SAVE_NOTICE_RECT));
+                    approx_rect(chrome[1].rect, viewport.map_rect(SAVE_IMPORT_RECT));
+                    approx_rect(chrome[2].rect, viewport.map_rect(SAVE_EXPORT_RECT));
+                }
+                let prims = &frame.base_layer.sdf_batches[0].primitives;
+                for prim in &prims[1..] {
+                    let [x, y, width, height] = prim.rect;
+                    assert!(width > 0.0 && height > 0.0);
+                    assert!(
+                        x >= device.left as f32 - 0.001 && y >= device.top as f32 - 0.001,
+                        "size={size:?} rect={:?}",
+                        prim.rect
+                    );
+                    assert!(x + width <= w as f32 - device.right as f32 + 0.001);
+                    assert!(y + height <= h as f32 - device.bottom as f32 + 0.001);
+                }
+                let [x, y, width, height] = prims[2].rect;
+                let [lx, ly] =
+                    scaler.game_point(f64::from(x + width * 0.5), f64::from(y + height * 0.5));
+                let panel = ViewportTransform::identity()
+                    .for_blocking_overlay(overlay, dock.safe_area_insets_logical());
+                [
+                    (lx as f32 - panel.offset[0]) / panel.scale,
+                    (ly as f32 - panel.offset[1]) / panel.scale,
+                ]
+            };
+
+            overlay.backlog.open_with(&[]);
+            let [x, y] = first_button_hit(&overlay);
+            assert!(BACKLOG_PANEL_RECT.contains(x, y) && BACKLOG_CLOSE_RECT.contains(x, y));
+            overlay.backlog.close();
+
+            overlay.quick_settings.open();
+            let [x, y] = first_button_hit(&overlay);
+            overlay.quick_settings.on_mouse_move(x, y);
+            assert!(overlay.quick_settings.hover_close);
+            assert_eq!(
+                overlay.quick_settings.on_mouse_click(x, y),
+                QuickSettingsClick::Closed
+            );
+
+            overlay.modal = Some(ModalState::new(ModalKind::ConfirmSaveImport {
+                source_path: PathBuf::from("backup.zip"),
+                file_count: 1,
+                checksum_warning: false,
+                summary: String::new(),
+            }));
+            let [x, y] = first_button_hit(&overlay);
+            assert_eq!(
+                overlay.modal.as_mut().unwrap().on_mouse_click(x, y),
+                Some(ModalDecision::Confirm)
+            );
+        }
     }
 
     #[test]

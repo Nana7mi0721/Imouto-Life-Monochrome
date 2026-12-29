@@ -4,10 +4,12 @@
 用户 README、Windows 启动器与校验和。**不打包、不提交游戏数据**（`work/Data`、`.exe`
 都在 `.gitignore` 中）。
 
-> **出货口径（截至 2026-12-27）**：对外发布的现行流水线已切换为 **纯 Rust `wolf-shell` 三端打包线**——
+> **打包入口现状（2026-12-29）**：纯 Rust `wolf-shell` 已有五端开发实现。当前仍暂停候选构建与验收，新增 macOS/Linux 包没有最低系统或设备验收结论。
 > - Windows：`tools/package-shell.sh`（单文件便携流式 ZIP，`media.pak` `ZIP_STORED`，可选 `--nsis` 安装包，PE AMD64 校验）
 > - Android：`tools/package-shell-android.sh`（**纯 release** `:app:assembleRelease`，强制正式签名并经 `apksigner` SHA-256 校验，ELF64 AArch64 校验）
 > - iOS：`.github/workflows/ios-shell-unsigned.yml`（engine-only 内部 artifact，**禁止**上传 Release）+ `tools/package/ios_inject_data.py` / `tools/inject-ios-data.sh`（流式注入，`media.pak` `ZIP_STORED`，对外仅发可重签 full IPA）
+> - macOS：`tools/build-shell-macos.sh` + `tools/package-shell-macos.sh`，原生 Apple Silicon `.app`/DMG，支持 unsigned、ad-hoc、Developer ID 及显式公证。11.0 是声明部署目标，实际最低系统待测。
+> - Linux/SteamOS：`tools/build-shell-linux.sh` + `tools/package-shell-linux.sh`，原生 x86_64 AppImage/tar.gz，外部可信 runtime、二进制、Data、零售系统档与同源载荷审计；Steam Deck 游戏模式和最低 glibc 环境待测。
 >
 > 原 Godot 4.7.2 / `wolf-gdext` 脚本与模板（`build-godot*.sh`、`package-godot.sh`、`package-android.sh`、`package-ios.sh`、`smoke-godot.sh`、`GODOT_TEMPLATE.md`、`ios-unsigned.yml` 等）已于 Wave 1（`b8a6592`）从 git 移除并归档至本地备份 `work/backup/godot-legacy-c98fc04/`。本文 §8.7–§8.20 保留为历史 0.1.0–0.1.5 Godot 时期出货记录。
 > 本文 §1–§7 的 `wolf-cli.exe` / `tools/package.sh` / `tools/package-playable.sh` 属 **legacy playable 与诊断线**，只用于开发验证，不是出货产物。
@@ -15,7 +17,7 @@
 
 ## 1. 一键打包
 
-需要交互菜单或统一选择 Windows/Android/iOS 渠道时，优先使用打包控制台：
+需要交互菜单或统一选择五端渠道时，优先使用打包控制台：
 
 ```bash
 py -3 tools/package_tui.py                  # 交互菜单（Windows / macOS / Linux）
@@ -24,10 +26,14 @@ py -3 tools/package_tui.py --profile release --dry-run   # 三端（windows / an
 py -3 tools/package_tui.py --profile windows --dry-run
 py -3 tools/package_tui.py --profile android --dry-run
 py -3 tools/package_tui.py --profile ios --dry-run
+py -3 tools/package_tui.py --profile macos --dry-run
+py -3 tools/package_tui.py --profile linux --dry-run
+py -3 tools/package_tui.py --profile release-all --dry-run
 ```
 
 它只是现有脚本的统一入口，说明见 [PACKAGE_TUI.md](PACKAGE_TUI.md)。
 非 Windows 环境把 `py -3` 换成 `python3`。
+`release` 和 `all` 保持原三端含义。`release-all` 在 Windows 上先严格核对已同步的同提交 macOS/Linux 候选，再执行原三端并最终严格核对五端；不会跨主机生成桌面包。`--profile <单端或宏> --verify-only` 只复验现有包，不申请构建号或派发 Actions，不能与 `--dry-run` 同用。可信输入、macOS 签名参数及输出目录见 [PACKAGE_TUI.md](PACKAGE_TUI.md#25-macoslinux-与五端组合)。
 iOS 默认由 TUI 触发 GitHub Actions 的 `.github/workflows/ios-shell-unsigned.yml`（在 `macos-15` 上构建纯 Rust `wolf-shell` engine-only IPA），下载后在本地经 `tools/package/ios_inject_data.py` 注入 Data；不需要本机 macOS/Xcode。`tools/package-shell-ios.sh` 仅作为 Actions runner 或维护者本机 macOS 诊断的底层脚本。注入结果必须经 `tools/release_audit.py` 审计，且**只允许把 full IPA 作为发布资产**。
 下面的命令仍可直接单独使用。
 

@@ -41,7 +41,7 @@
 
 - **🖥️ 纯 Rust 全平台原生支持**
   - **Windows (x64)**：原生 `wgpu` 渲染宿主 + 静默启动外壳 `wolf-launcher`（`PerMonitorV2` DPI 感知），支持 `rfd` 原生文件对话框与 `gilrs` 手柄，提供便携 ZIP 与可选 NSIS 安装程序。
-  - **macOS (Apple Silicon / Intel)**：`wgpu`（Metal 后端）原生窗口、系统文件对话框（`rfd`）与手柄支持（`gilrs`）。
+  - **macOS (Apple Silicon)**：原生 arm64 `.app` / DMG 打包入口，`wgpu`（Metal 后端）窗口、系统文件对话框（`rfd`）与手柄支持（`gilrs`）；真实系统验收待测。
   - **Linux / Steam Deck (x86_64)**：`wgpu` 原生窗口，GTK-free `rfd`（仅启用 `xdg-portal`，避免与 SteamOS/AppImage 冲突）及 `gilrs` 手柄支持。
   - **Android (arm64-v8a)**：`android-shell/` 薄 Gradle 宿主（`GameActivity` + `shortEdges` 刘海屏主题）链接 `wolf-shell` 动态库，仅构建正式签名 Release APK（`:app:assembleRelease`）。
   - **iOS (arm64)**：`ios-shell/`（XcodeGen + ObjC 薄宿主）链接 `wolf-shell` 静态库直连 Metal，已开启「文件」App 与 Finder 文件共享备份（`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`）。
@@ -73,9 +73,11 @@
 请前往 [Releases 页面](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/releases) 按平台下载已发布版本。当前最新正式版标签为 `v0.1.5`；使用 `master` 主干新架构（`wolf-shell`）打包的产物采用 `ImoutoLife-<version>-shell-*` 命名：
 
 - **Windows (x64)**：便携包 `ImoutoLife-<version>-shell-windows-amd64.zip` 与可选安装器 `ImoutoLife-<version>-shell-windows-amd64-setup.exe`。
-- **Android (arm64-v8a)**：正式签名 Release 包 `ImoutoLife-<version>-shell-android-arm64.apk`（需 API 24 / Android 7.0+，不提供 debug 发布包）。
-- **iOS (arm64)**：已注入完整游戏数据与中文字体的无签名完整包 `ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa`，需通过 Sideloadly / AltStore 等工具使用个人 Apple ID 重签名后安装（参见 [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)）。
+- **Android (arm64-v8a)**：正式签名 Release 包 `ImoutoLife-<version>-shell-android-arm64.apk`（需 API 26 / Android 8.0+，不提供 debug 发布包）。
+- **iOS (arm64)**：已注入完整游戏数据与中文字体的完整包 `ImoutoLife-<version>-shell-ios-arm64-full.ipa`，需通过 Sideloadly / AltStore 等工具使用个人 Apple ID 重签名后安装（参见 [docs/release/IOS_PRIVATE_BUILD.md](docs/release/IOS_PRIVATE_BUILD.md)）。
   - Release 资产校验和见同页 `SHA256SUMS.txt`；engine-only 构建中间产物不会挂到 Release。
+
+主干已增加 macOS Apple Silicon DMG 和 Linux x86_64 AppImage / `tar.gz` 打包入口；这些是开发中的交付格式，尚未完成候选构建与平台验收。SteamOS 共用 Linux 包，Steam Deck 游戏模式、最低实测系统和 glibc 仍待测，不表示 Release 页面已有对应下载。安装、卸载与保留存档的方法见 [玩家指南](PLAYER_GUIDE.md)。
 
 > **Android 签名提示**：`0.1.3`、`0.1.4` 与 `0.1.5` 共用同一正式 release 证书，可相互覆盖升级；从 `0.1.2` 或更早版本升级前请先备份存档并卸载旧版。
 

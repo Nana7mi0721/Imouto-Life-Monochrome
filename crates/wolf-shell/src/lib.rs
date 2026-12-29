@@ -37,6 +37,7 @@ pub mod perf_stats;
 pub mod platform;
 pub mod platform_dialog;
 pub mod quick_dock;
+pub mod recovery;
 pub mod render_bridge;
 pub mod save_transfer;
 pub mod session;

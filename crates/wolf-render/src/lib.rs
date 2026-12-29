@@ -51,7 +51,8 @@ pub use scaler::{fit_scale, integer_scale, FitScaler, ScaleMode, Scaler, LOGICAL
 pub use sdf::{clamp_scissor, SdfBatch, SdfPrimitive};
 pub use sprite::{BlendMode, PagedSprite, SpriteInstance};
 pub use text::{
-    layout_box, logical_item_bounds, map_text_item_to_physical, missing_glyphs, substitute_missing,
-    LayeredText, LayoutBox, Outline, SharedFontBytes, TextAlign, TextError, TextItem, TextRenderer,
-    TextStats, AUTO_BOX_THRESHOLD, LINE_HEIGHT_FACTOR, MAX_SIZE_PX, MIN_SIZE_PX, REPLACEMENT_CHAR,
+    font_source_covers, layout_box, logical_item_bounds, map_text_item_to_physical, missing_glyphs,
+    substitute_missing, LayeredText, LayoutBox, Outline, SharedFontBytes, TextAlign, TextError,
+    TextItem, TextRenderer, TextStats, AUTO_BOX_THRESHOLD, LINE_HEIGHT_FACTOR, MAX_SIZE_PX,
+    MIN_SIZE_PX, REPLACEMENT_CHAR,
 };

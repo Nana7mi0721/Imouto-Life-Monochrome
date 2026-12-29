@@ -39,6 +39,7 @@ GODOT_BASELINE_WIN_MB = 43.8
 QUICK_SCENARIO_NAMES = ("title_120f", "eyecare_night_120f")
 QUICK_FRAMES = 60
 DEFAULT_TIMEOUT_SEC = 300.0
+TIMING_WINDOW_LIMIT = 3_600
 
 
 @dataclasses.dataclass(frozen=True)
@@ -296,7 +297,7 @@ def bytes_to_mib(value: Optional[int | float]) -> Optional[float]:
         numeric = float(value)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(numeric):
+    if not math.isfinite(numeric) or numeric < 0:
         return None
     return numeric / float(BYTES_PER_MIB)
 
@@ -343,8 +344,8 @@ def evaluate_budget(
 
     if budget.max_spikes is not None:
         spikes_raw = metrics.get("perf_spike_count")
-        if spikes_raw is None:
-            failures.append("missing perf_spike_count")
+        if (not isinstance(spikes_raw, int) or isinstance(spikes_raw, bool) or spikes_raw < 0):
+            failures.append("missing/invalid perf_spike_count")
         elif int(spikes_raw) > budget.max_spikes:
             failures.append(
                 f"perf_spike_count {int(spikes_raw)} > {budget.max_spikes}"
@@ -374,11 +375,60 @@ def evaluate_budget(
     return "PASS", []
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate bench JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("non-finite bench JSON constant")
+
+
+def _is_u64(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**64
+
+
+def _parse_timing_window(raw: Any, *, legacy_wake: bool = False) -> Optional[dict[str, Any]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.get("scope") != "recent_window":
+        raise ValueError("invalid timing window")
+    samples, retained = raw.get("samples"), raw.get("retained")
+    if not _is_u64(samples) or not _is_u64(retained):
+        raise ValueError("invalid timing window counts")
+    if retained != min(samples, TIMING_WINDOW_LIMIT):
+        raise ValueError("inconsistent timing window counts")
+    clean = {"scope": "recent_window", "samples": samples, "retained": retained}
+    fields = ["p95", "p99", "max"]
+    if not legacy_wake or "lifetime_max" in raw:
+        fields.append("lifetime_max")
+    previous = 0
+    for key in fields:
+        value = raw.get(key)
+        if retained:
+            if not _is_u64(value) or value < previous:
+                raise ValueError("invalid or unordered timing window measurements")
+            if key == "lifetime_max" and samples == retained and value != previous:
+                raise ValueError("inconsistent lifetime maximum")
+            previous = value
+        elif value is not None:
+            raise ValueError("measurement without timing samples")
+        clean[key] = value
+    return clean
+
+
 def parse_bench_json(path: Path) -> dict[str, Any]:
-    """Load and lightly validate a JSON report emitted by `wolf-shell --bench-json`."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    """Validate measured fields and retain only the public report schema."""
+    if path.stat().st_size > 1024 * 1024:
+        raise ValueError("bench JSON exceeds size limit")
+    raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant,
+                     object_pairs_hook=_unique_json_object)
     if not isinstance(raw, dict):
-        raise ValueError(f"bench JSON root is not an object: {path}")
+        raise ValueError("bench JSON root is not an object")
 
     required_keys = (
         "frames_run",
@@ -393,9 +443,114 @@ def parse_bench_json(path: Path) -> dict[str, Any]:
     missing = [key for key in required_keys if key not in raw]
     if missing:
         raise ValueError(
-            f"bench JSON missing required key(s) {', '.join(missing)}: {path}"
+            f"bench JSON missing required key(s) {', '.join(missing)}"
         )
-    return raw
+    percentiles = {"p50_frame_us", "p95_frame_us", "p99_frame_us", "p95_step_us", "p99_step_us"}
+    integers = percentiles | {
+        "frames_run", "avg_frame_us", "max_frame_us", "avg_step_us", "max_step_us",
+        "perf_spike_count", "atlas_pages", "atlas_uploads", "atlas_rebuilds",
+        "last_sprites", "last_texts", "asset_cache_bytes",
+        "start_rss_bytes", "peak_rss_bytes", "end_rss_bytes",
+    }
+    nullable = {"start_rss_bytes", "peak_rss_bytes", "end_rss_bytes"}
+    public: dict[str, Any] = {}
+    for key in integers | {"startup_ms", "one_percent_low_fps", "peak_rss_mib"}:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key in percentiles and raw["frames_run"] == 0:
+            # Older reports used 0 for empty windows.
+            if value is not None and not (_is_u64(value) and value == 0):
+                raise ValueError(f"invalid empty bench percentile {key}")
+            public[key] = None
+            continue
+        if value is None and key in nullable:
+            public[key] = None
+            continue
+        if key in integers:
+            valid = _is_u64(value)
+        else:
+            valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+            try:
+                valid = valid and math.isfinite(value) and value >= 0
+            except OverflowError:
+                valid = False
+        if not valid:
+            raise ValueError(f"invalid bench metric {key}")
+        public[key] = value
+    entry = raw.get("entry")
+    if isinstance(entry, str) and re.fullmatch(r"(?:menu|boot|slot(?::[0-9]+)?)", entry):
+        public["entry"] = entry
+    context = raw.get("diagnostics")
+    if context is not None:
+        if not isinstance(context, dict):
+            raise ValueError("invalid diagnostic context")
+        clean: dict[str, Any] = {}
+        patterns = {
+            "version": r"[0-9]+(?:\.[0-9]+){2}(?:-[0-9A-Za-z.-]+)?",
+            "source_commit": r"[0-9a-f]{40}",
+            "platform": r"windows|macos|linux|android|ios|unknown",
+            "architecture": r"x86_64|aarch64|x86|arm|wasm32",
+            "render_backend": r"gl|metal|vulkan|dx12|webgpu",
+            "exit_reason": (
+                r"clean_exit|quit_requested|renderer_init_error|event_loop_error|window_create_error|"
+                r"session_open_error|cli_error|panic|frames_limit|close_requested|device_lost_exhausted"
+            ),
+            "percentile_scope": r"all_samples|recent_window",
+            "timing_metric": r"logic_and_step_elapsed_us",
+            "memory_metric": r"sampled_(?:working_set|phys_footprint|rss)_bytes",
+        }
+        for key, pattern in patterns.items():
+            value = context.get(key)
+            if value is not None and (not isinstance(value, str) or not re.fullmatch(pattern, value)):
+                raise ValueError(f"invalid diagnostic field {key}")
+            clean[key] = value
+        sample_count = context.get("timing_samples")
+        if sample_count is not None and (
+            not _is_u64(sample_count)
+            or sample_count > public["frames_run"]
+            or (sample_count == 0 and public["frames_run"] != 0)
+        ):
+            raise ValueError("invalid timing sample count")
+        clean["timing_samples"] = sample_count
+        clean["input_wake_latency_us"] = _parse_timing_window(
+            context.get("input_wake_latency_us"), legacy_wake=True
+        )
+        clean["presentation_step_us"] = _parse_timing_window(context.get("presentation_step_us"))
+        clean["power_watts"] = None
+        public["diagnostics"] = clean
+    return public
+
+
+def sanitize_diagnostic_text(value: str) -> str:
+    sensitive = (r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|/(?:[^ /]+/)|\\\\)"
+                 r"|(?i:token|password|secret|api[_-]?key|authorization)\s*[:=]"
+                 r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+    return "<redacted>" if re.search(sensitive, value) else value
+
+
+def shareable_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    def clean(value, key=""):
+        if value is None:
+            return None
+        if key in {"path", "data_root", "render_adapter", "adapter"}:
+            return "<redacted>"
+        if key == "render_backend" and value not in (
+            "Gl", "Metal", "Vulkan", "Dx12", "BrowserWebGpu", "gl", "metal", "vulkan", "dx12", "webgpu"
+        ):
+            return "<redacted>"
+        if key == "render_device_type" and value not in (
+            "Other", "IntegratedGpu", "DiscreteGpu", "VirtualGpu", "Cpu"
+        ):
+            return "<redacted>"
+        if isinstance(value, dict):
+            return {k: clean(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v, key) for v in value]
+        if isinstance(value, str):
+            return sanitize_diagnostic_text(value)
+        return value
+    return clean(dict(summary))
 
 
 def binary_size_info(
@@ -452,6 +607,10 @@ def format_binary_size_delta(
     )
 
 
+def _measured(value: Any) -> str:
+    return "N/A" if value is None else str(value)
+
+
 def format_markdown_report(summary: Mapping[str, Any]) -> str:
     """Render the consolidated benchmark summary as a Markdown table with footer."""
     lines: list[str] = [
@@ -470,8 +629,11 @@ def format_markdown_report(summary: Mapping[str, Any]) -> str:
         if isinstance(metrics, Mapping):
             frames = str(int(metrics["frames_run"]))
             startup = f"{float(metrics['startup_ms']):.1f}"
-            avg_p99 = f"{int(metrics['avg_frame_us'])} / {int(metrics['p99_frame_us'])}"
+            avg_p99 = f"{int(metrics['avg_frame_us'])} / {_measured(metrics['p99_frame_us'])}"
             low_fps = f"{float(metrics['one_percent_low_fps']):.2f}"
+            if not metrics["frames_run"]:
+                avg_p99 = "N/A / N/A"
+                low_fps = "N/A"
             spikes = str(int(metrics["perf_spike_count"]))
             atlas = f"{int(metrics['atlas_pages'])} / {int(metrics['atlas_uploads'])}"
             peak_rss_mib = bytes_to_mib(metrics.get("peak_rss_bytes"))
@@ -515,6 +677,46 @@ def format_markdown_report(summary: Mapping[str, Any]) -> str:
         )
     if backend_lines:
         lines.extend(["", "### Render Backend & Adapter", *backend_lines])
+
+    context_lines = []
+    for entry in summary.get("scenarios", []):
+        metrics = entry.get("metrics") or {}
+        context = metrics.get("diagnostics")
+        if not isinstance(context, Mapping):
+            continue
+        wake = context.get("input_wake_latency_us") or {}
+        presentation = context.get("presentation_step_us") or {}
+        context_lines.append(
+            f"- `{entry.get('name', '')}` logic P95/P99 "
+            f"`{_measured(metrics.get('p95_frame_us'))} / {_measured(metrics.get('p99_frame_us'))}` µs, "
+            f"step P95/P99 `{_measured(metrics.get('p95_step_us'))} / "
+            f"{_measured(metrics.get('p99_step_us'))}` µs "
+            f"(`{_measured(context.get('percentile_scope'))}`, "
+            f"{_measured(context.get('timing_samples'))} samples). "
+            f"Memory `{_measured(context.get('memory_metric'))}`. "
+            f"Exit `{_measured(context.get('exit_reason'))}`."
+        )
+        context_lines.append(
+            f"  - Presentation step P95/P99 `{_measured(presentation.get('p95'))} / "
+            f"{_measured(presentation.get('p99'))}` µs, "
+            f"window max `{_measured(presentation.get('max'))}` µs, "
+            f"lifetime max `{_measured(presentation.get('lifetime_max'))}` µs "
+            f"({_measured(presentation.get('retained'))} retained / "
+            f"{_measured(presentation.get('samples'))} lifetime samples)."
+        )
+        context_lines.append(
+            f"  - Input receipt to logic wake P95/P99 `{_measured(wake.get('p95'))} / "
+            f"{_measured(wake.get('p99'))}` µs."
+        )
+    if context_lines:
+        lines.extend([
+            "", "### Measurement Scope",
+            "Logic and step averages, maxima and counters cover the session. "
+            "Presentation steps include render-only redraws and exclude logic. "
+            f"Presentation and input percentiles each use the latest {TIMING_WINDOW_LIMIT:,} samples. "
+            "Elapsed times do not measure display cadence. Power is unmeasured.",
+            *context_lines,
+        ])
 
     binary_info = summary.get("binary") or {}
     size_bytes = binary_info.get("size_bytes")
@@ -606,7 +808,6 @@ def run_scenario(
 
     started = time.monotonic()
     exit_code: Optional[int] = None
-    stderr_tail = ""
     metrics: Optional[dict[str, Any]] = None
     render_selection: dict[str, str] = {}
     status = "FAIL"
@@ -624,25 +825,30 @@ def run_scenario(
         )
         exit_code = completed.returncode
         render_selection = parse_render_selection(completed.stdout)
-        stderr_tail = (completed.stderr or "").strip()[-400:]
         if completed.returncode != 0:
+            # Arbitrary child stderr can contain credentials or private paths.
             reasons.append(f"process exited with code {completed.returncode}")
-            if stderr_tail:
-                reasons.append(stderr_tail.splitlines()[-1])
         elif not bench_json_path.is_file():
             reasons.append(f"missing bench report JSON: {bench_json_path.name}")
         else:
             try:
-                metrics = parse_bench_json(bench_json_path)
+                parsed = parse_bench_json(bench_json_path)
+                atomic_write_text(bench_json_path, json.dumps(parsed, indent=2, allow_nan=False) + "\n")
+                metrics = parsed
             except (OSError, ValueError, json.JSONDecodeError) as exc:
-                reasons.append(f"invalid bench JSON: {exc}")
+                reasons.append(f"invalid bench JSON: {type(exc).__name__}")
             else:
                 status, reasons = evaluate_budget(metrics, spec.budget)
     except subprocess.TimeoutExpired:
         reasons.append(f"timed out after {timeout_sec:.1f}s")
     except OSError as exc:
-        reasons.append(f"failed to launch binary: {exc}")
+        reasons.append(f"failed to launch binary: {type(exc).__name__}")
     finally:
+        if metrics is None:
+            try:
+                bench_json_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if not keep_capture:
             try:
                 capture_path.unlink()
@@ -677,8 +883,8 @@ def run_scenario(
         "reasons": reasons,
         "wall_ms": wall_ms,
         "exit_code": exit_code,
-        "bench_json_path": str(bench_json_path),
-        "capture_path": str(capture_path) if keep_capture else None,
+        "bench_json_path": f"scenarios/{spec.name}.json",
+        "capture_path": f"captures/{spec.name}.png" if keep_capture else None,
         "metrics": enriched_metrics,
     }
 
@@ -789,11 +995,11 @@ def main(
         display_bin = bin_path or (repo_root / "target" / "release-dist" / "wolf-shell.exe")
         fake_scratch = scratch_root / "bench-shell-tmp-<ephemeral>"
         lines = [
-            f"[dry-run] binary: {display_bin}"
+            "[dry-run] binary: <selected-binary>"
             + ("" if display_bin.is_file() else " (not found yet)"),
-            f"[dry-run] data_root: {data_root.resolve()}"
+            "[dry-run] data_root: <data-root>"
             + ("" if data_root.is_dir() else " (missing)"),
-            f"[dry-run] out_dir: {out_dir.resolve()}",
+            "[dry-run] out_dir: <output-directory>",
             f"[dry-run] scenarios ({len(scenarios)}):",
         ]
         for spec in scenarios:
@@ -812,7 +1018,7 @@ def main(
                 bench_json_path=out_dir / "scenarios" / f"{spec.name}.json",
                 scenario_args=spec.args,
             )
-            quoted = " ".join(shlex.quote(part) for part in cmd)
+            quoted = " ".join(shlex.quote(sanitize_diagnostic_text(part)) for part in cmd)
             lines.append(f"  - {spec.name}: {quoted}")
         safe_print("\n".join(lines) + "\n")
         return 0
@@ -826,7 +1032,7 @@ def main(
         return 2
 
     if not data_root.is_dir():
-        sys.stderr.write(f"bench-shell: data root directory not found: {data_root}\n")
+        sys.stderr.write("bench-shell: data root directory not found\n")
         return 2
 
     scratch_root.mkdir(parents=True, exist_ok=True)
@@ -867,7 +1073,8 @@ def main(
     summary_json_path = out_dir / "bench_summary.json"
     summary_md_path = out_dir / "bench_summary.md"
 
-    atomic_write_text(summary_json_path, json.dumps(summary, indent=2) + "\n")
+    summary = shareable_summary(summary)
+    atomic_write_text(summary_json_path, json.dumps(summary, indent=2, allow_nan=False) + "\n")
     markdown = format_markdown_report(summary)
     atomic_write_text(summary_md_path, markdown)
     safe_print(markdown)

@@ -266,6 +266,12 @@ pub fn load_font_source(path: &Path) -> io::Result<Arc<dyn AsRef<[u8]> + Send + 
     let initial_cap = usize::try_from(meta.len().min(MAX_HEAP_PREALLOC_BYTES)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(initial_cap);
     file.read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty font file",
+        ));
+    }
     let font: FontBytes = Arc::new(bytes);
     Ok(font)
 }
@@ -287,18 +293,27 @@ pub fn discover_desktop_font(data_root: &Path) -> Option<PathBuf> {
 /// All platforms (desktop and mobile/touch) prefer bundled subset fonts under
 /// `data_root`, `data_root/Font`, and `data_root/Fonts` (`Lolita.ttf`, etc.) first so
 /// startup avoids eagerly parsing 18–35 MB system `.ttc` collections and typography stays
-/// unified across desktop and mobile. Only when no bundled font is present does discovery
+/// unified across desktop and mobile. Only when no usable bundled font is present does discovery
 /// fall back to system CJK fonts (Android `/system/fonts`, Windows `%WINDIR%\Fonts`,
 /// iOS PingFang fixed paths / CoreText, or macOS / Linux POSIX CJK paths).
 #[must_use]
 pub fn discover_primary_font(data_root: &Path, touch_mode: bool) -> Option<PathBuf> {
+    let _ = touch_mode;
+    discover_bundled_font(data_root).or_else(discover_system_cjk_font)
+}
+
+/// Use the same validated system candidates at startup and for lazy fallback.
+#[must_use]
+pub fn discover_system_cjk_font() -> Option<PathBuf> {
     use crate::platform::{CurrentPlatform, PlatformServices};
 
-    let _ = touch_mode;
-    let system_dirs = windows_system_font_dirs();
-    discover_bundled_font(data_root)
-        .or_else(CurrentPlatform::discover_system_font)
-        .or_else(|| discover_windows_font_in(&system_dirs))
+    if CurrentPlatform::IS_MOBILE || cfg!(windows) {
+        return CurrentPlatform::discover_system_font().or_else(discover_posix_cjk_font);
+    }
+    CurrentPlatform::cjk_font_candidates()
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| font_file_covers(path, CJK_SAMPLE))
         .or_else(discover_posix_cjk_font)
 }
 
@@ -316,24 +331,34 @@ pub fn discover_primary_font_in(
     discover_bundled_font(data_root).or_else(|| discover_windows_font_in(windows_font_dirs))
 }
 
-/// Returns the first candidate path that exists as a regular file, for lazy on-demand
-/// `mmap` CJK fallback loading when `TextStats::missing` reports uncovered code points.
+// Japanese bundled subsets may omit simplified Chinese forms.
+const BUNDLED_SAMPLE: &str = "妹";
+const CJK_SAMPLE: &str = "汉妹";
+const SYMBOL_SAMPLE: &str = "▶◀";
+
+fn font_file_covers(path: &Path, sample: &str) -> bool {
+    path.is_file()
+        && load_font_source(path)
+            .is_ok_and(|source| wolf_render::font_source_covers(&source, sample))
+}
+
 #[must_use]
 pub fn discover_cjk_fallback_in(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|path| path.is_file()).cloned()
+    candidates
+        .iter()
+        .find(|path| font_file_covers(path, CJK_SAMPLE))
+        .cloned()
 }
 
 /// Discovers the first available Android system CJK font from [`ANDROID_CJK_CANDIDATES`],
 /// falling back to scanning `/system/fonts` for OEM CJK faces.
 #[must_use]
 pub fn discover_android_cjk_fallback() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = ANDROID_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
-    discover_cjk_fallback_in(&candidates)
-        .or_else(|| discover_cjk_fallback_in_dir(Path::new("/system/fonts")))
+    discover_cjk_fallback_in_dir(Path::new("/system/fonts"))
 }
 
 /// Deterministic iOS CJK fallback selection over explicit candidate paths: returns
-/// the first path that exists as a regular file, in slice order.
+/// the first loadable font covering the CJK sample, in slice order.
 #[must_use]
 pub fn discover_ios_cjk_fallback_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     discover_cjk_fallback_in(candidates)
@@ -365,81 +390,38 @@ pub fn discover_ios_cjk_fallback() -> Option<PathBuf> {
 /// coverage (`汉` / `妹`) so non-Latin OEM faces are still discovered.
 #[must_use]
 pub fn discover_cjk_fallback_in_dir(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-
-    // 1. Known Android / OEM filenames in priority order.
-    for full in ANDROID_CJK_CANDIDATES {
-        if let Some(name) = Path::new(full).file_name() {
-            let path = dir.join(name);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-
-    let Ok(entries) = fs::read_dir(dir) else {
-        return None;
-    };
-    let mut fonts: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && is_font_extension(p))
+    // Fixed paths may be readable even on devices which disallow listing the directory.
+    let known: Vec<_> = ANDROID_CJK_CANDIDATES
+        .iter()
+        .filter_map(|p| Path::new(p).file_name())
         .collect();
-    fonts.sort();
-
-    // 2. Filename hint pass (fast, avoids parsing Latin-only fonts).
-    for path in &fonts {
-        let lower = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        if CJK_FALLBACK_NAME_HINTS
-            .iter()
-            .any(|hint| lower.contains(hint))
-        {
-            return Some(path.clone());
-        }
-    }
-
-    // 3. Fallback glyph-coverage probe for arbitrary OEM font names.
-    for path in fonts {
-        let Ok(src) = load_font_source(&path) else {
-            continue;
-        };
-        let bytes = (*src).as_ref();
-        if font_covers_cjk_sample(bytes) {
+    for name in &known {
+        let path = dir.join(name);
+        if font_file_covers(&path, CJK_SAMPLE) {
             return Some(path);
         }
     }
-    None
-}
 
-/// Fast SFNT/TTC header validation + CJK glyph coverage probe (`汉`/`妹`).
-///
-/// Guards against `wolf_render::missing_glyphs` returning an empty vec on unparseable
-/// blobs by verifying the SFNT/TTC magic header and probing an unmapped sentinel code
-/// point (`U+10FFFD`) to confirm the font actually parsed.
-fn font_covers_cjk_sample(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 {
-        return false;
-    }
-    let magic = &bytes[0..4];
-    let valid_magic = magic == [0, 1, 0, 0]
-        || magic == b"OTTO"
-        || magic == b"true"
-        || magic == b"typ1"
-        || magic == b"ttcf";
-    if !valid_magic {
-        return false;
-    }
-    // `missing_glyphs` returns empty on parse error; a real parsed font reports the sentinel as missing.
-    if wolf_render::missing_glyphs(bytes, "\u{10FFFD}", 16.0).is_empty() {
-        return false;
-    }
-    wolf_render::missing_glyphs(bytes, "汉妹", 16.0).is_empty()
+    let mut fonts: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| is_font_extension(p) && !known.contains(&p.file_name().unwrap_or_default()))
+        .collect();
+    fonts.sort();
+    fonts.sort_by_cached_key(|path| {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        !CJK_FALLBACK_NAME_HINTS
+            .iter()
+            .any(|hint| name.contains(hint))
+    });
+    fonts
+        .into_iter()
+        .find(|path| font_file_covers(path, CJK_SAMPLE))
 }
 
 /// Discovers a lightweight Windows symbol fallback font (such as `seguisym.ttf`) to
@@ -456,7 +438,7 @@ pub fn discover_windows_symbol_fallback_in(windows_font_dirs: &[PathBuf]) -> Opt
     for dir in windows_font_dirs {
         for name in WINDOWS_SYMBOL_FALLBACK_CANDIDATES {
             let path = dir.join(name);
-            if path.is_file() {
+            if font_file_covers(&path, SYMBOL_SAMPLE) {
                 return Some(path);
             }
         }
@@ -478,7 +460,7 @@ pub fn discover_windows_font_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf
     for dir in windows_font_dirs {
         for name in WINDOWS_FONT_CANDIDATES {
             let path = dir.join(name);
-            if path.is_file() {
+            if font_file_covers(&path, CJK_SAMPLE) {
                 return Some(path);
             }
         }
@@ -487,7 +469,6 @@ pub fn discover_windows_font_in(windows_font_dirs: &[PathBuf]) -> Option<PathBuf
 }
 
 fn discover_bundled_font(data_root: &Path) -> Option<PathBuf> {
-    // 1. Known bundled faces in `data_root`, `data_root/Font`, and `data_root/Fonts`.
     let bundled_dirs = [
         data_root.to_path_buf(),
         data_root.join("Font"),
@@ -496,24 +477,29 @@ fn discover_bundled_font(data_root: &Path) -> Option<PathBuf> {
     for dir in &bundled_dirs {
         for name in BUNDLED_FONT_CANDIDATES {
             let path = dir.join(name);
-            if path.is_file() {
+            if font_file_covers(&path, BUNDLED_SAMPLE) {
                 return Some(path);
             }
         }
     }
 
-    // 2. Any remaining `.ttf` / `.ttc` / `.otf` inside `data_root/Font` or `data_root/Fonts`.
-    for dir in [data_root.join("Font"), data_root.join("Fonts")] {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    for dir in &bundled_dirs[1..] {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         let mut fonts: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && is_font_extension(p))
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                is_font_extension(p) && !BUNDLED_FONT_CANDIDATES.contains(&name)
+            })
             .collect();
         fonts.sort();
-        if let Some(first) = fonts.into_iter().next() {
+        if let Some(first) = fonts
+            .into_iter()
+            .find(|path| font_file_covers(path, BUNDLED_SAMPLE))
+        {
             return Some(first);
         }
     }
@@ -536,7 +522,7 @@ pub fn discover_posix_cjk_font() -> Option<PathBuf> {
         .chain(LINUX_CJK_CANDIDATES.iter())
     {
         let path = Path::new(candidate);
-        if path.is_file() {
+        if font_file_covers(path, CJK_SAMPLE) {
             return Some(path.to_path_buf());
         }
     }
@@ -677,7 +663,10 @@ mod imp {
             }
             let path = PathBuf::from(OsStr::from_bytes(bytes));
             let under_system_fonts = path.starts_with(Path::new("/System/Library/Fonts"));
-            if under_system_fonts && super::is_font_extension(&path) && path.is_file() {
+            if under_system_fonts
+                && super::is_font_extension(&path)
+                && super::font_file_covers(&path, super::CJK_SAMPLE)
+            {
                 Some(path)
             } else {
                 None
@@ -849,6 +838,149 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // A two-glyph SFNT. Each requested scalar maps to the same square outline,
+    // so coverage and rejection can be tested without a host font installation.
+    fn sample_font(chars: &str) -> Vec<u8> {
+        fn words(values: &[u16]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_be_bytes()).collect()
+        }
+        let mut codes: Vec<u32> = chars.chars().map(u32::from).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let count = codes.len() as u32;
+        let mut cmap = words(&[0, 1, 3, 10, 0, 12, 12, 0]);
+        for n in [16 + 12 * count, 0, count] {
+            cmap.extend(n.to_be_bytes());
+        }
+        for cp in codes {
+            for n in [cp, cp, 1] {
+                cmap.extend(n.to_be_bytes());
+            }
+        }
+
+        let mut head = [0u16; 27];
+        head[..10].copy_from_slice(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
+        head[20..22].copy_from_slice(&[500, 500]);
+        let mut hhea = [0u16; 18];
+        hhea[..5].copy_from_slice(&[1, 0, 800, (-200i16) as u16, 600]);
+        hhea[17] = 2;
+        let mut maxp = [0u16; 16];
+        maxp[..5].copy_from_slice(&[1, 0, 2, 4, 1]);
+        let mut name = words(&[0, 2, 30, 3, 1, 0x409, 1, 8, 0, 3, 1, 0x409, 6, 8, 0]);
+        name.extend("Test".encode_utf16().flat_map(u16::to_be_bytes));
+        let glyf = words(&[
+            1,
+            0,
+            0,
+            500,
+            500,
+            3,
+            0,
+            0x3111,
+            0x2111,
+            500,
+            500,
+            (-500i16) as u16,
+        ]);
+        let tables = [
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", words(&head)),
+            (*b"hhea", words(&hhea)),
+            (*b"hmtx", words(&[600, 0, 600, 0])),
+            (*b"loca", words(&[0, 0, 12])),
+            (*b"maxp", words(&maxp)),
+            (*b"name", name),
+        ];
+        let mut font = words(&[1, 0, 8, 128, 3, 0]);
+        font.resize(12 + 16 * tables.len(), 0);
+        for (i, (tag, data)) in tables.into_iter().enumerate() {
+            let start = 12 + i * 16;
+            let offset = font.len() as u32;
+            font[start..start + 4].copy_from_slice(&tag);
+            font[start + 8..start + 12].copy_from_slice(&offset.to_be_bytes());
+            font[start + 12..start + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            font.extend(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    fn cjk_font() -> Vec<u8> {
+        sample_font("汉妹")
+    }
+
+    #[test]
+    fn synthetic_font_has_measurable_advances_and_reports_missing_glyphs() {
+        let font = cjk_font();
+        let metrics = wolf_game::FontMetrics::load_slice(&font).expect("parse synthetic face");
+        assert_eq!(metrics.advance('妹', 20.0), 12.0);
+        assert_eq!(wolf_render::missing_glyphs(&font, "汉妹A", 16.0), vec!['A']);
+    }
+
+    #[test]
+    fn invalid_or_uncovered_preferred_fonts_do_not_mask_working_candidates() {
+        let root = unique_temp_dir("invalid_preferred");
+        let damaged = &cjk_font()[..32];
+        let latin = sample_font("A");
+        let preferred = root.join("Lolita.ttf");
+        let second = root.join("NotoSansCJKsc-Bold.otf");
+        let system = root.join("msyh.ttc");
+        fs::write(&preferred, damaged).unwrap();
+        fs::write(&second, cjk_font()).unwrap();
+        fs::write(root.join("msyhbd.ttc"), damaged).unwrap();
+        fs::write(&system, cjk_font()).unwrap();
+        let dirs = std::slice::from_ref(&root);
+        assert_eq!(
+            discover_primary_font_in(&root, dirs, true),
+            Some(second.clone())
+        );
+        assert_eq!(discover_primary_font(&root, false), Some(second.clone()));
+        assert_eq!(discover_windows_font_in(dirs), Some(system.clone()));
+        fs::write(&preferred, &latin).unwrap();
+        assert_eq!(
+            discover_primary_font_in(&root, dirs, false),
+            Some(second.clone())
+        );
+        fs::write(&second, []).unwrap();
+        assert_eq!(discover_primary_font_in(&root, dirs, false), Some(system));
+
+        let fonts = root.join("Fonts");
+        fs::create_dir(&fonts).unwrap();
+        fs::write(fonts.join("A.ttf"), damaged).unwrap();
+        fs::write(fonts.join("B.ttf"), latin).unwrap();
+        let custom = fonts.join("C.ttf");
+        fs::write(&custom, cjk_font()).unwrap();
+        assert_eq!(discover_bundled_font(&root), Some(custom));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fallback_probes_reject_broken_fonts_and_require_the_target_glyphs() {
+        let dir = unique_temp_dir("invalid_fallback");
+        let known = dir.join("MiSansVF.ttf");
+        let hinted = dir.join("VendorHans.ttf");
+        let other = dir.join("Other.ttf");
+        fs::write(&known, &cjk_font()[..32]).unwrap();
+        fs::write(&hinted, sample_font("妹")).unwrap();
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), None);
+        fs::write(&other, cjk_font()).unwrap();
+        let ordered = [known, hinted, other.clone()];
+        assert_eq!(discover_cjk_fallback_in(&ordered), Some(other.clone()));
+        assert_eq!(discover_ios_cjk_fallback_in(&ordered), Some(other.clone()));
+        assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(other));
+        let sym = dir.join("seguisym.ttf");
+        let emoji = dir.join("seguiemj.ttf");
+        fs::write(&sym, cjk_font()).unwrap();
+        let dirs = std::slice::from_ref(&dir);
+        assert_eq!(discover_windows_symbol_fallback_in(dirs), None);
+        fs::write(&emoji, sample_font("▶◀")).unwrap();
+        assert_eq!(discover_windows_symbol_fallback_in(dirs), Some(emoji));
+        fs::write(&sym, sample_font("▶◀")).unwrap();
+        assert_eq!(discover_windows_symbol_fallback_in(dirs), Some(sym));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn discover_font_in_follows_system_then_bundled_precedence() {
         let dir = unique_temp_dir("discover");
@@ -866,7 +998,7 @@ mod tests {
 
         // Fallback custom font in data_root/Font/*.ttf.
         let custom = font_sub.join("CustomCJK.ttf");
-        fs::write(&custom, b"dummy").unwrap();
+        fs::write(&custom, cjk_font()).unwrap();
         assert_eq!(
             discover_font_in(&data_root, std::slice::from_ref(&sys_dir)),
             Some(custom.clone())
@@ -874,7 +1006,7 @@ mod tests {
 
         // Bundled data_root/Lolita.ttf takes priority over arbitrary Font/*.ttf.
         let lolita = data_root.join("Lolita.ttf");
-        fs::write(&lolita, b"dummy").unwrap();
+        fs::write(&lolita, cjk_font()).unwrap();
         assert_eq!(
             discover_font_in(&data_root, std::slice::from_ref(&sys_dir)),
             Some(lolita.clone())
@@ -882,7 +1014,7 @@ mod tests {
 
         // Windows system font msyh.ttc takes priority over bundled Lolita.ttf.
         let msyh = sys_dir.join("msyh.ttc");
-        fs::write(&msyh, b"dummy").unwrap();
+        fs::write(&msyh, cjk_font()).unwrap();
         assert_eq!(
             discover_font_in(&data_root, std::slice::from_ref(&sys_dir)),
             Some(msyh.clone())
@@ -890,7 +1022,7 @@ mod tests {
 
         // msyhbd.ttc takes priority over msyh.ttc.
         let msyhbd = sys_dir.join("msyhbd.ttc");
-        fs::write(&msyhbd, b"dummy").unwrap();
+        fs::write(&msyhbd, cjk_font()).unwrap();
         assert_eq!(discover_font_in(&data_root, &[sys_dir]), Some(msyhbd));
 
         let _ = fs::remove_dir_all(&dir);
@@ -906,7 +1038,7 @@ mod tests {
         fs::create_dir_all(&font_sub).unwrap();
 
         let msyh = sys_dir.join("msyh.ttc");
-        fs::write(&msyh, b"system-msyh").unwrap();
+        fs::write(&msyh, cjk_font()).unwrap();
 
         // When no bundled font exists, both desktop and mobile fall back to system CJK fonts.
         assert_eq!(
@@ -919,7 +1051,7 @@ mod tests {
         );
 
         let msyhbd = sys_dir.join("msyhbd.ttc");
-        fs::write(&msyhbd, b"system-ttc").unwrap();
+        fs::write(&msyhbd, cjk_font()).unwrap();
         assert_eq!(
             discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
             Some(msyhbd.clone())
@@ -931,7 +1063,7 @@ mod tests {
 
         // Once a bundled font exists in data_root/Font, both desktop and touch prefer it over system fonts.
         let custom = font_sub.join("CustomSubset.ttf");
-        fs::write(&custom, b"bundled-custom").unwrap();
+        fs::write(&custom, cjk_font()).unwrap();
         assert_eq!(
             discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
             Some(custom.clone())
@@ -943,7 +1075,7 @@ mod tests {
 
         // Named bundled Lolita.ttf wins over arbitrary Font/*.ttf and system fonts on all platforms.
         let lolita = data_root.join("Lolita.ttf");
-        fs::write(&lolita, b"bundled-lolita").unwrap();
+        fs::write(&lolita, cjk_font()).unwrap();
         assert_eq!(
             discover_primary_font_in(&data_root, std::slice::from_ref(&sys_dir), false),
             Some(lolita.clone())
@@ -964,9 +1096,10 @@ mod tests {
         let present_second = dir.join("DroidSansFallback.ttf");
 
         let payload_len = (MMAP_THRESHOLD_BYTES as usize) + 8192;
-        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 17) % 251) as u8).collect();
+        let mut payload = cjk_font();
+        payload.extend((payload.len()..payload_len).map(|i| ((i * 17) % 251) as u8));
         fs::write(&present_first, &payload).unwrap();
-        fs::write(&present_second, b"secondary-fallback").unwrap();
+        fs::write(&present_second, cjk_font()).unwrap();
 
         // Non-existent list returns None.
         assert_eq!(
@@ -1016,17 +1149,17 @@ mod tests {
 
         // OEM font matched via filename hint.
         let custom_oem = dir.join("VendorHansFallback.ttf");
-        fs::write(&custom_oem, b"oem-hinted").unwrap();
+        fs::write(&custom_oem, cjk_font()).unwrap();
         assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(custom_oem.clone()));
 
         // Known OEM candidate (`MiSansVF.ttf`) takes priority over generic hint.
         let misans = dir.join("MiSansVF.ttf");
-        fs::write(&misans, b"misans").unwrap();
+        fs::write(&misans, cjk_font()).unwrap();
         assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(misans));
 
         // Higher-priority candidate (`NotoSansSC-Regular.ttf`) wins over `MiSansVF.ttf`.
         let noto_sc = dir.join("NotoSansSC-Regular.ttf");
-        fs::write(&noto_sc, b"noto-sc").unwrap();
+        fs::write(&noto_sc, cjk_font()).unwrap();
         assert_eq!(discover_cjk_fallback_in_dir(&dir), Some(noto_sc));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1042,16 +1175,17 @@ mod tests {
         fs::create_dir_all(&font_sub).unwrap();
 
         let jp_bundled = font_sub.join("07やさしさゴシックボールド.ttf");
-        fs::write(&jp_bundled, b"jp-bundled").unwrap();
+        fs::write(&jp_bundled, sample_font("妹")).unwrap();
+        assert_eq!(discover_bundled_font(&dir), Some(jp_bundled));
 
         // NotoSansCJKsc-Bold.otf injected at data_root root outranks data_root/Font/*.ttf.
         let noto = dir.join("NotoSansCJKsc-Bold.otf");
-        fs::write(&noto, b"noto-sc").unwrap();
+        fs::write(&noto, cjk_font()).unwrap();
         assert_eq!(discover_bundled_font(&dir), Some(noto.clone()));
 
         // Lolita.ttf stays highest priority over NotoSansCJKsc-Bold.otf.
         let lolita = dir.join("Lolita.ttf");
-        fs::write(&lolita, b"lolita").unwrap();
+        fs::write(&lolita, cjk_font()).unwrap();
         assert_eq!(discover_bundled_font(&dir), Some(lolita));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1079,11 +1213,11 @@ mod tests {
         let ordered = vec![language_support.clone(), core.clone()];
         assert_eq!(discover_ios_cjk_fallback_in(&ordered), None);
 
-        fs::write(&core, b"core-pingfang").unwrap();
+        fs::write(&core, cjk_font()).unwrap();
         assert_eq!(discover_ios_cjk_fallback_in(&ordered), Some(core.clone()));
 
         // Higher-priority candidate wins once both exist; directories are skipped.
-        fs::write(&language_support, b"ls-pingfang").unwrap();
+        fs::write(&language_support, cjk_font()).unwrap();
         assert_eq!(
             discover_ios_cjk_fallback_in(&ordered),
             Some(language_support.clone())
