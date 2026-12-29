@@ -267,6 +267,10 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-29）
 
+* **2026-12-29 M15 Linux 与 SteamOS 实现及开发检查完成，独立复审中断**　从本地 `c5c8c5a` 开始，[专题记录](milestones/M15_LINUX_STEAMOS.md)登记 Linux AppImage/便携包独立入口、静态 ELF 与载荷审计、手柄输入模式、XDG 路径及门户错误说明。官方 Codex CLI 四个线程均固定 `firten/gpt-6.3-astra` / `xhigh`、零压缩，打包完成 70 轮，手柄预算停止 77 轮后由主代理接手；独立审查 51 轮及修复复核 21 轮均遭模型服务端 403 中断，不能记作复审通过。六项已确认问题已修复并经主代理核查及回归覆盖，仍需补独立最终复核。
+  - Rust 离线 2,141 项、真实数据模式 shell/render 522 项、Python 工具 109 项和打包 225 项通过；其中 Linux 打包 23 项、手柄会话 8 项、Linux 路径 4 项。格式、Clippy、桌面/macOS 全目标、iOS/Android 开发检查、编译、Shell 语法、TUI 预检与仓库审计通过；verify 64 通过 / 1 既有跳过，真实存档摘要不变。证据位于本地 `work/out/m15-checks/`。
+  - 本机无可用 Linux 原生开发环境，原生链接、真实 AppImage 工具链及桌面/SteamOS 均待测。沿用暂停候选构建与验收的要求，M13 六项、M14 两项、M15 三项平台验收保持未勾选，未发布。保留开发证据及缓存，待平台里程碑完成后再清理。上轮 M14 推送因既有代理不可用及直连超时失败，本轮代码交接时重试，最终同步结果以 Git 状态为准。
+
 * **2026-12-29 M14 macOS 代码实现与独立复审通过，构建及验收暂停**　从已推送的 `94792a6` 开始，[专题记录](milestones/M14_MACOS_APP_DMG.md)登记原生 arm64 构建及独立 `.app`/DMG 打包入口、Bundle 与回执审计、Command 快捷键与原生退出清理。通过 Codex CLI 执行打包、桌面和独立审查三个线程，均固定 `firten/gpt-6.3-astra` / `xhigh`，未压缩，保守累计分别为 65、75、72 轮。独立审查发现的 2 项 P1、5 项 P2 均已修复并复核关闭，最终报告为本地 `work/out/m14-checks/review/closeout-report.md`；当前审查范围无尚存确定 P0/P1/P2 缺陷。
   - Rust 离线 2,121 项、真实数据模式 shell/render 502 项通过，含新增桌面 7 项；格式、Clippy、桌面及 macOS 全目标、iOS/Android 交叉检查通过。打包专项 18 项、审计入口及联通 16 项通过。Python 工具及打包完整回归、编译、Shell 语法、三端预检、macOS 入口预览与检查模式均通过。verify 64 通过 / 1 既有跳过，真实存档哈希未变，证据在本地 `work/out/m14-checks/integration/`。基线 `94792a6` 的主干 CI `52504111439` 已成功。
   - 沿用用户暂停候选构建与验收的要求，仅推进实现、合成测试和代码交接。声明部署目标为 macOS 11.0，真实 Apple Silicon、链接、签名、公证、DMG 与 Finder、Retina/Spaces 及音频恢复仍待测。M13 六项和 M14 两项平台验收保持未勾选，未发布。

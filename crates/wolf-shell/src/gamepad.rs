@@ -7,7 +7,13 @@
 
 use std::time::{Duration, Instant};
 
+use winit::keyboard::KeyCode;
 use wolf_game::key;
+
+use crate::app::ShellInput;
+use crate::input::{route_escape_with_root_title, EscapeAction, MOUSE_LEFT, MOUSE_RIGHT};
+use crate::session::ShellSession;
+use crate::ui_state::ModalKind;
 
 /// Logical playfield width in pixels (`1024x576`).
 pub const LOGICAL_WIDTH: f32 = 1024.0;
@@ -336,6 +342,26 @@ pub struct GamepadSnapshot {
     pub right_stick: [f32; 2],
 }
 
+impl GamepadSnapshot {
+    fn neutral(&self) -> bool {
+        !self.dpad_up
+            && !self.dpad_down
+            && !self.dpad_left
+            && !self.dpad_right
+            && !self.a
+            && !self.b
+            && !self.x
+            && !self.y
+            && !self.lb
+            && !self.rb
+            && !self.back
+            && !self.start
+            && self.lt < TriggerLatch::RELEASE_THRESHOLD
+            && self.rt < TriggerLatch::RELEASE_THRESHOLD
+            && compute_velocity(self.right_stick, 1.0) == [0.0, 0.0]
+    }
+}
+
 /// Analog trigger hysteresis latch with mid-range stuck-trigger protection.
 ///
 /// Engages at `>= 0.55`, releases immediately below `0.45`, and force-releases if a
@@ -428,8 +454,7 @@ pub enum GamepadAction {
 /// Per-frame output produced by [`GamepadRouter::update`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GamepadFrameDelta {
-    /// Held WOLF logical key bits (`wolf_game::key::*`): D-Pad, `A` confirm when virtual
-    /// cursor is hidden, and `B` cancel.
+    /// Only D-pad and confirm are levels. Cancel must be routed once via the B edge.
     pub wolf_keys: u32,
     /// True while `RT` is latched pressed (caller routes this through
     /// `input::evaluate_fast_forward`, never into `Game::raw_keys`).
@@ -500,6 +525,10 @@ pub struct GamepadRouter {
     cursor: VirtualCursorState,
     lt_latch: TriggerLatch,
     rt_latch: TriggerLatch,
+    awaiting_neutral: bool,
+    modal_kind: Option<std::mem::Discriminant<ModalKind>>,
+    awaiting_center: bool,
+    held_keys: u32,
     prev_a: bool,
     prev_b: bool,
     prev_y: bool,
@@ -529,6 +558,10 @@ impl GamepadRouter {
             cursor: VirtualCursorState::new(),
             lt_latch: TriggerLatch::new(),
             rt_latch: TriggerLatch::new(),
+            awaiting_neutral: false,
+            modal_kind: None,
+            awaiting_center: false,
+            held_keys: 0,
             prev_a: false,
             prev_b: false,
             prev_y: false,
@@ -545,6 +578,156 @@ impl GamepadRouter {
         }
     }
 
+    pub(crate) fn confirm_or_left_held(&self) -> bool {
+        self.a_cursor_held || self.rb_cursor_held || self.held_keys & key::OK != 0
+    }
+
+    pub fn clear_session(&mut self, session: &mut ShellSession) {
+        if self.cursor.is_visible() {
+            clear_hover(session);
+        }
+        self.clear_on_focus_loss();
+        session.input.clear_gamepad();
+        session.set_gamepad_cursor_overlay(None);
+        session.set_gamepad_skip_held(false);
+    }
+
+    /// Poll immediately before the session consumes the next 60 Hz frame.
+    pub fn tick(
+        &mut self,
+        shell: &mut ShellInput<'_>,
+        poller: &mut dyn GamepadPoller,
+        focused: bool,
+        physical_confirm_held: bool,
+        now: Instant,
+    ) -> bool {
+        let prev_keys = self.held_keys;
+        let was_held = self.confirm_or_left_held();
+        let was_visible = self.cursor.is_visible();
+        let mut snap = if focused && shell.session.opts.input_mode.accepts_gamepad() {
+            poller.poll()
+        } else {
+            GamepadSnapshot::default()
+        };
+        if !snap.connected {
+            self.clear_session(shell.session);
+            if was_held {
+                shell.session.update_release_guard(physical_confirm_held);
+            }
+            return was_held || was_visible || prev_keys != 0;
+        }
+
+        self.sync_modal(shell.session);
+        if self.awaiting_center {
+            self.awaiting_center = compute_velocity(snap.right_stick, 1.0) != [0.0, 0.0];
+            snap.right_stick = [0.0, 0.0];
+        }
+        let delta = self.update(&snap, 1.0 / 60.0, now);
+        let pressed = delta.wolf_keys & !prev_keys;
+        let pos = self.cursor.logical_pixel_position();
+        let released = (u32::from(delta.cursor_left_up) * MOUSE_LEFT)
+            | (u32::from(delta.cursor_right_up) * MOUSE_RIGHT);
+        let blocking = shell.session.overlay.any_blocking_overlay();
+        let mut forward = 0;
+
+        // One destination per tick: a chord cannot dismiss a panel and then
+        // activate a button underneath it, or move and confirm a modal at once.
+        if delta.toggle_quick_settings {
+            shell.session.toggle_quick_settings();
+        } else if delta.cancel_pressed {
+            let session = &mut shell.session;
+            let ctx = session.overlay.escape_context(
+                session.game.in_submenu(),
+                session.game.save_grid_open(),
+                session.game.on_title_screen(),
+            );
+            if route_escape_with_root_title(ctx, session.game.is_on_root_title_menu())
+                == EscapeAction::ForwardCancelToGame
+            {
+                forward = key::CANCEL;
+            } else {
+                session.handle_escape();
+            }
+        } else if delta.toggle_backlog {
+            if snap.back && shell.session.overlay.quick_settings.open {
+                shell.session.toggle_quick_settings();
+            } else {
+                shell.session.toggle_backlog();
+            }
+        } else if delta.toggle_clean_view {
+            shell.session.toggle_clean_view();
+        } else if delta.cursor_right_down {
+            if !shell.handle_overlay_right_click() {
+                shell.session.input.press_gamepad_mouse(MOUSE_RIGHT);
+            }
+        } else if delta.cursor_left_down {
+            if !shell.handle_shell_left_click(pos) {
+                shell.session.input.press_gamepad_mouse(MOUSE_LEFT);
+            }
+        } else if blocking {
+            for (bit, code) in [
+                (key::UP, KeyCode::ArrowUp),
+                (key::DOWN, KeyCode::ArrowDown),
+                (key::LEFT, KeyCode::ArrowLeft),
+                (key::RIGHT, KeyCode::ArrowRight),
+                (key::OK, KeyCode::Enter),
+            ] {
+                if pressed & bit != 0 {
+                    shell.handle_overlay_key(code);
+                    break;
+                }
+            }
+        } else if pressed & key::OK == 0 || !shell.session.try_intercept_save_confirm() {
+            forward = pressed;
+        }
+
+        let session = &mut shell.session;
+        let blocked_now = session.overlay.any_blocking_overlay();
+        if blocking || blocked_now {
+            session.input.clear_gamepad();
+        }
+        if blocking && !blocked_now {
+            self.cursor.hide();
+        }
+        self.sync_modal(session);
+        let visible = self.cursor.is_visible();
+        if was_visible && !visible {
+            clear_hover(session);
+        }
+        session
+            .input
+            .update_gamepad(delta.wolf_keys, forward, visible.then_some(pos), released);
+        session.set_gamepad_cursor_overlay(visible.then_some((
+            self.cursor.position(),
+            self.cursor.alpha(),
+            self.cursor.pressed(),
+        )));
+        session.set_gamepad_skip_held(delta.raw_skip_held && !blocked_now);
+        if was_held || (blocking && !blocked_now) {
+            session.update_release_guard(physical_confirm_held || self.confirm_or_left_held());
+        }
+        delta.any_activity || was_visible || visible || prev_keys != delta.wolf_keys
+    }
+
+    fn sync_modal(&mut self, session: &mut ShellSession) {
+        let modal = session
+            .overlay
+            .modal
+            .as_ref()
+            .map(|state| std::mem::discriminant(&state.kind));
+        if modal != self.modal_kind {
+            // A replacement panel must not inherit a pointer over its destructive
+            // button. Keep button edges latched until release and physical input owned.
+            if self.cursor.is_visible() {
+                clear_hover(session);
+            }
+            self.cursor.on_touch_event();
+            session.input.clear_gamepad();
+            self.awaiting_center = modal.is_some();
+            self.modal_kind = modal;
+        }
+    }
+
     /// Processes one normalized controller snapshot over elapsed `dt_secs` at timestamp `now`.
     pub fn update(
         &mut self,
@@ -553,32 +736,24 @@ impl GamepadRouter {
         now: Instant,
     ) -> GamepadFrameDelta {
         if !snap.connected {
-            let mut delta = GamepadFrameDelta::default();
-            if self.a_cursor_held || self.rb_cursor_held {
-                delta.cursor_left_up = true;
-            }
-            if self.lt_cursor_held {
-                delta.cursor_right_up = true;
-            }
-            self.a_cursor_held = false;
-            self.rb_cursor_held = false;
-            self.lt_cursor_held = false;
-            self.prev_a = false;
-            self.prev_b = false;
-            self.prev_y = false;
-            self.prev_lb = false;
-            self.prev_rb = false;
-            self.prev_back = false;
-            self.prev_start = false;
-            self.lt_latch.reset();
-            self.rt_latch.reset();
-            self.cursor.set_stick([0.0, 0.0]);
-            self.cursor.set_pressed(false);
-            self.cursor.tick(dt_secs);
-            return delta;
+            let release = GamepadFrameDelta {
+                cursor_left_up: self.a_cursor_held || self.rb_cursor_held,
+                cursor_right_up: self.lt_cursor_held,
+                ..Default::default()
+            };
+            self.clear_on_focus_loss();
+            return release;
+        }
+        if self.awaiting_neutral {
+            self.awaiting_neutral = !snap.neutral();
+            return GamepadFrameDelta::default();
         }
 
-        // Advance right-stick virtual cursor before evaluating cursor-visible click bindings.
+        if (snap.dpad_up || snap.dpad_down || snap.dpad_left || snap.dpad_right || snap.start)
+            && !self.cursor.pressed()
+        {
+            self.cursor.hide();
+        }
         self.cursor.set_stick(snap.right_stick);
         let stick_active =
             compute_velocity(snap.right_stick, self.cursor.sensitivity()) != [0.0, 0.0];
@@ -640,7 +815,7 @@ impl GamepadRouter {
         }
 
         self.cursor
-            .set_pressed(now_left_held || self.lt_cursor_held);
+            .set_pressed(cursor_visible && (now_left_held || self.lt_cursor_held));
 
         let mut wolf_keys = 0u32;
         if snap.dpad_up {
@@ -655,12 +830,11 @@ impl GamepadRouter {
         if snap.dpad_right {
             wolf_keys |= key::RIGHT;
         }
-        if snap.a && !self.a_cursor_held && !cursor_visible {
+        // A held through a pointer takeover must not produce a second confirm.
+        if snap.a && !self.a_cursor_held {
             wolf_keys |= key::OK;
         }
-        if snap.b {
-            wolf_keys |= key::CANCEL;
-        }
+        self.held_keys = wolf_keys;
 
         let toggle_backlog = if lb_down || back_down {
             if allow_after_dedup(self.last_backlog_press, now) {
@@ -767,21 +941,23 @@ impl GamepadRouter {
     /// Clears all held buttons, latches, virtual cursor press state, and wake inhibition
     /// on window focus loss or background suspension.
     pub fn clear_on_focus_loss(&mut self) {
-        self.cursor.on_touch_event();
-        self.lt_latch.reset();
-        self.rt_latch.reset();
-        self.prev_a = false;
-        self.prev_b = false;
-        self.prev_y = false;
-        self.prev_lb = false;
-        self.prev_rb = false;
-        self.prev_back = false;
-        self.prev_start = false;
-        self.a_cursor_held = false;
-        self.rb_cursor_held = false;
-        self.lt_cursor_held = false;
-        self.last_activity = None;
+        let mut cursor = self.cursor;
+        cursor.on_touch_event();
+        *self = Self {
+            cursor,
+            awaiting_neutral: true,
+            ..Self::new()
+        };
     }
+}
+
+fn clear_hover(session: &mut ShellSession) {
+    if let Some(modal) = session.overlay.modal.as_mut() {
+        modal.hover_button = None;
+    }
+    session.overlay.quick_settings.clear_hover();
+    session.set_save_return_hovered(false);
+    session.set_save_transfer_hover(false, false);
 }
 
 fn allow_after_dedup(last: Option<Instant>, now: Instant) -> bool {
@@ -861,10 +1037,195 @@ mod native_gamepad {
 
     use super::{
         normalize_gilrs_right_stick, normalize_gilrs_trigger, GamepadPoller, GamepadSnapshot,
-        INNER_DEADZONE,
     };
 
-    const TRIGGER_ACTIVE_THRESHOLD: f32 = 0.05;
+    // Only newly active pads can claim control. An old held trigger or noisy
+    // deflected stick must not repeatedly take it back.
+    struct Selection<Id> {
+        active: Option<Id>,
+        held: Vec<Id>,
+        next_held: Vec<Id>,
+    }
+
+    impl<Id: Copy + Eq> Selection<Id> {
+        fn new() -> Self {
+            Self {
+                active: None,
+                held: Vec::new(),
+                next_held: Vec::new(),
+            }
+        }
+
+        fn sample(
+            &mut self,
+            pads: impl Iterator<Item = (Id, GamepadSnapshot)>,
+            active_disconnected: bool,
+        ) -> GamepadSnapshot {
+            let mut first = None;
+            let mut current = None;
+            let mut fresh = None;
+            self.next_held.clear();
+            for (id, snap) in pads {
+                first.get_or_insert((id, snap));
+                let active = self.active == Some(id);
+                if active {
+                    current = Some((id, snap));
+                }
+                if !snap.neutral() {
+                    self.next_held.push(id);
+                    if !self.held.contains(&id) && (active || fresh.is_none()) {
+                        fresh = Some((id, snap));
+                    }
+                }
+            }
+            std::mem::swap(&mut self.held, &mut self.next_held);
+            let previous = self.active;
+            let selected = fresh.or(current).or(first);
+            self.active = selected.map(|(id, _)| id);
+            // A disconnected frame forces a release before two devices can share
+            // edge history, including a reconnect reusing the same gilrs slot.
+            if active_disconnected || (previous.is_some() && self.active != previous) {
+                return GamepadSnapshot::default();
+            }
+            selected.map(|(_, snap)| snap).unwrap_or_default()
+        }
+    }
+
+    #[cfg(test)]
+    mod selection_tests {
+        use super::Selection;
+        use crate::gamepad::GamepadSnapshot;
+
+        fn idle() -> GamepadSnapshot {
+            GamepadSnapshot {
+                connected: true,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_new_device_releases_the_previous_device_before_exposing_its_state() {
+            let mut selection = Selection::new();
+            let first = GamepadSnapshot { a: true, ..idle() };
+            let second = GamepadSnapshot { rt: 1.0, ..idle() };
+            assert_eq!(selection.sample([(1, first)].into_iter(), false), first);
+            assert_eq!(
+                selection.sample([(1, first), (2, second)].into_iter(), false),
+                GamepadSnapshot::default()
+            );
+            assert_eq!(
+                selection.sample([(1, first), (2, second)].into_iter(), false),
+                second
+            );
+            for _ in 0..5 {
+                assert_eq!(
+                    selection.sample([(1, first), (2, second)].into_iter(), false),
+                    second
+                );
+            }
+            assert_eq!(selection.active, Some(2));
+        }
+
+        #[test]
+        fn an_old_held_axis_cannot_reclaim_control_without_returning_to_neutral() {
+            let mut selection = Selection::new();
+            let axis = GamepadSnapshot {
+                right_stick: [0.8, 0.0],
+                ..idle()
+            };
+            let button = GamepadSnapshot { a: true, ..idle() };
+            selection.sample([(1, axis), (2, idle())].into_iter(), false);
+            selection.sample([(1, axis), (2, button)].into_iter(), false);
+            assert_eq!(
+                selection.sample([(1, axis), (2, idle())].into_iter(), false),
+                idle()
+            );
+            assert_eq!(selection.active, Some(2));
+            selection.sample([(1, idle()), (2, idle())].into_iter(), false);
+            assert_eq!(
+                selection.sample([(1, axis), (2, idle())].into_iter(), false),
+                GamepadSnapshot::default()
+            );
+            assert_eq!(selection.active, Some(1));
+            assert_eq!(
+                selection.sample([(1, axis), (2, idle())].into_iter(), false),
+                axis
+            );
+        }
+
+        #[test]
+        fn disconnect_and_reused_device_ids_still_publish_a_release_boundary() {
+            let mut selection = Selection::new();
+            let button = GamepadSnapshot { b: true, ..idle() };
+            selection.sample([(1, button)].into_iter(), false);
+            assert_eq!(
+                selection.sample([(1, button)].into_iter(), true),
+                GamepadSnapshot::default()
+            );
+            assert_eq!(selection.sample([(1, button)].into_iter(), false), button);
+            assert_eq!(
+                selection.sample([(2, idle())].into_iter(), true),
+                GamepadSnapshot::default()
+            );
+            assert_eq!(selection.sample([(2, idle())].into_iter(), false), idle());
+            assert_eq!(
+                selection.sample([].into_iter(), true),
+                GamepadSnapshot::default()
+            );
+            assert_eq!(selection.active, None);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::gamepad::GamepadRouter;
+        use std::time::Instant;
+
+        #[test]
+        fn switching_releases_both_buttons_and_waits_for_neutral_on_the_new_pad() {
+            let mut selection = Selection::new();
+            let mut router = GamepadRouter::new();
+            let idle = GamepadSnapshot {
+                connected: true,
+                ..Default::default()
+            };
+            let busy = GamepadSnapshot {
+                a: true,
+                b: true,
+                lb: true,
+                lt: 1.0,
+                rt: 1.0,
+                dpad_down: true,
+                right_stick: [0.5, 0.0],
+                ..idle
+            };
+            let now = Instant::now();
+            let mut frame = |pads: &[(u8, GamepadSnapshot)], unplugged| {
+                let snap = selection.sample(pads.iter().copied(), unplugged);
+                router.update(&snap, 1.0 / 60.0, now)
+            };
+            let press = frame(&[(0, busy), (1, idle)], false);
+            assert!(press.cursor_left_down && press.cursor_right_down && press.raw_skip_held);
+            let release = frame(&[(0, busy), (1, busy)], false);
+            assert!(release.cursor_left_up && release.cursor_right_up);
+            assert!(!release.raw_skip_held && !release.cancel_pressed && !release.toggle_backlog);
+            assert_eq!(release.wolf_keys, 0);
+            assert_eq!(frame(&[(0, busy), (1, busy)], false), Default::default());
+            assert_eq!(frame(&[(0, busy), (1, idle)], false), Default::default());
+            let press = frame(&[(0, busy), (1, busy)], false);
+            assert!(press.cancel_pressed && press.toggle_backlog && press.raw_skip_held);
+            let release = frame(&[(0, busy)], true);
+            assert!(release.cursor_left_up && release.cursor_right_up);
+            assert_eq!(frame(&[(0, busy)], false), Default::default());
+            frame(&[(0, idle)], false);
+            assert!(frame(&[(0, busy)], false).raw_skip_held);
+            // A slot can be reused before the event queue is drained.
+            let release = frame(&[(0, busy)], true);
+            assert!(release.cursor_left_up && release.cursor_right_up);
+            assert_eq!(frame(&[(0, busy)], false), Default::default());
+        }
+    }
 
     fn snapshot_from_gamepad(gamepad: Gamepad<'_>) -> GamepadSnapshot {
         let lt_analog = gamepad.button_data(Button::LeftTrigger2).map(|d| d.value());
@@ -900,7 +1261,7 @@ mod native_gamepad {
     /// (Windows, macOS, Linux, and Steam Deck).
     pub struct NativeGamepadPoller {
         gilrs: Option<Gilrs>,
-        active_id: Option<GamepadId>,
+        selection: Selection<GamepadId>,
     }
 
     impl Default for NativeGamepadPoller {
@@ -913,7 +1274,6 @@ mod native_gamepad {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("NativeGamepadPoller")
                 .field("available", &self.gilrs.is_some())
-                .field("active_id", &self.active_id)
                 .finish()
         }
     }
@@ -923,11 +1283,10 @@ mod native_gamepad {
         /// or when device permissions prevent enumeration.
         #[must_use]
         pub fn new() -> Self {
-            let gilrs = Gilrs::new().ok();
-            let active_id = gilrs
-                .as_ref()
-                .and_then(|ctx| ctx.gamepads().next().map(|(id, _)| id));
-            Self { gilrs, active_id }
+            Self {
+                gilrs: Gilrs::new().ok(),
+                selection: Selection::new(),
+            }
         }
 
         /// Returns `true` if `gilrs` initialized successfully.
@@ -943,50 +1302,20 @@ mod native_gamepad {
                 return GamepadSnapshot::default();
             };
 
+            let mut disconnected = false;
             while let Some(ev) = gilrs.next_event() {
-                match ev.event {
-                    EventType::Connected => {
-                        if self
-                            .active_id
-                            .and_then(|id| gilrs.connected_gamepad(id))
-                            .is_none()
-                        {
-                            self.active_id = Some(ev.id);
-                        }
-                    }
-                    EventType::Disconnected => {
-                        if self.active_id == Some(ev.id) {
-                            self.active_id = None;
-                        }
-                    }
-                    EventType::ButtonPressed(_, _) => {
-                        self.active_id = Some(ev.id);
-                    }
-                    EventType::ButtonChanged(_, value, _)
-                        if value.is_finite() && value >= TRIGGER_ACTIVE_THRESHOLD =>
-                    {
-                        self.active_id = Some(ev.id);
-                    }
-                    EventType::AxisChanged(_, value, _)
-                        if value.is_finite() && value.abs() > INNER_DEADZONE =>
-                    {
-                        self.active_id = Some(ev.id);
-                    }
-                    _ => {}
+                if matches!(ev.event, EventType::Disconnected)
+                    && self.selection.active == Some(ev.id)
+                {
+                    disconnected = true;
                 }
             }
-
-            let active_connected = self
-                .active_id
-                .is_some_and(|id| gilrs.connected_gamepad(id).is_some());
-            if !active_connected {
-                self.active_id = gilrs.gamepads().next().map(|(id, _)| id);
-            }
-
-            self.active_id
-                .and_then(|id| gilrs.connected_gamepad(id))
-                .map(snapshot_from_gamepad)
-                .unwrap_or_default()
+            self.selection.sample(
+                gilrs
+                    .gamepads()
+                    .map(|(id, pad)| (id, snapshot_from_gamepad(pad))),
+                disconnected,
+            )
         }
     }
 
@@ -1224,16 +1553,16 @@ mod tests {
             ..GamepadSnapshot::default()
         };
 
-        // First B press fires cancel_pressed and sets key::CANCEL.
+        // A cancel edge may never also be a held VM input.
         let d1 = router.update(&b_press, 1.0 / 60.0, t0);
         assert!(d1.cancel_pressed);
-        assert_eq!(d1.wolf_keys, key::CANCEL);
+        assert_eq!(d1.wolf_keys, 0);
 
         // Release and re-press B 50 ms later: deduplicated (cancel_pressed == false).
         router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(25));
         let d2 = router.update(&b_press, 1.0 / 60.0, t0 + Duration::from_millis(50));
         assert!(!d2.cancel_pressed);
-        assert_eq!(d2.wolf_keys, key::CANCEL);
+        assert_eq!(d2.wolf_keys, 0);
 
         // Release and re-press B after >= 100 ms: allowed again.
         router.update(&idle, 1.0 / 60.0, t0 + Duration::from_millis(75));

@@ -171,6 +171,82 @@ pub fn pick_file_with_owner(
     platform_impl::pick_file(kind, initial_dir, owner_hwnd)
 }
 
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn with_linux_portal<T>(
+    available: Option<bool>,
+    select: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, String> {
+    if available == Some(false) {
+        return Err("请启用 xdg-desktop-portal；关闭提示返回游戏，存档未改动。".into());
+    }
+    Ok(select())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn linux_portal_available() -> Option<bool> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let probes: [(&str, &[&str]); 2] = [
+        (
+            "/usr/bin/gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.portal.FileChooser",
+                "version",
+            ],
+        ),
+        (
+            "/usr/bin/busctl",
+            &[
+                "--user",
+                "--timeout=2s",
+                "get-property",
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.FileChooser",
+                "version",
+            ],
+        ),
+    ];
+    for (program, args) in probes {
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        // Probe only the portal property, never open a window or print D-Bus addresses.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status.success()),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(false);
+                }
+            }
+        }
+    }
+    // Some minimal systems lack both optional probe utilities; keep the rfd backend usable.
+    None
+}
+
 /// RAII drop guard running a cleanup closure unconditionally on return or unwind.
 struct RestoreGuard<F: FnOnce()> {
     on_drop: Option<F>,
@@ -217,6 +293,16 @@ mod platform_impl {
         initial_dir: Option<&Path>,
         _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
+        if cfg!(target_os = "linux") {
+            super::with_linux_portal(super::linux_portal_available(), || {
+                select_file(kind, initial_dir)
+            })
+        } else {
+            Ok(select_file(kind, initial_dir))
+        }
+    }
+
+    fn select_file(kind: FileDialogKind, initial_dir: Option<&Path>) -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let _cwd_guard = super::capture_cwd_guard();
 
@@ -232,7 +318,7 @@ mod platform_impl {
             }
         }
 
-        let selected = match &kind {
+        match &kind {
             FileDialogKind::OpenSaveOrZip => dialog.pick_file(),
             FileDialogKind::SaveZip { default_name } => dialog
                 .set_file_name(sanitize_default_filename(default_name, "saves.zip"))
@@ -240,9 +326,7 @@ mod platform_impl {
             FileDialogKind::SaveSingleSav { default_name } => dialog
                 .set_file_name(sanitize_default_filename(default_name, "SaveData01.sav"))
                 .save_file(),
-        };
-
-        Ok(selected)
+        }
     }
 }
 
@@ -264,6 +348,54 @@ mod platform_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_portal_returns_recovery_instructions_without_opening_a_dialog() {
+        let error =
+            with_linux_portal::<PathBuf>(Some(false), || panic!("unavailable portal")).unwrap_err();
+        assert!(error.contains("xdg-desktop-portal"));
+        assert!(error.contains("返回游戏"));
+        assert!(error.contains("存档未改动"));
+    }
+
+    #[test]
+    fn portal_recovery_instructions_fit_the_rendered_session_toast() {
+        let error =
+            with_linux_portal::<PathBuf>(Some(false), || panic!("unavailable portal")).unwrap_err();
+        for prefix in ["无法打开保存对话框：", "无法打开文件对话框："] {
+            let message = format!("{prefix}{error}");
+            let mut overlay = crate::ui_state::OverlayState::new();
+            overlay.show_toast(&message, 3.5);
+            let frame = crate::ui_render::build_ui_overlay(
+                &overlay,
+                &crate::config::FrontendConfig::default(),
+                &[],
+                false,
+                crate::ui_render::ViewportTransform::identity(),
+                None,
+            );
+            assert!(frame.text_items.iter().any(|item| item.text == message));
+        }
+    }
+
+    #[test]
+    fn portal_cancellation_is_preserved_without_reporting_an_error() {
+        for available in [Some(true), None] {
+            let result = with_linux_portal::<PathBuf>(available, || None);
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    #[test]
+    fn portal_selection_keeps_unicode_paths_when_optional_probes_are_absent() {
+        let path = PathBuf::from("中文 存档/SaveData01.sav");
+        for available in [Some(true), None] {
+            assert_eq!(
+                with_linux_portal(available, || Some(path.clone())),
+                Ok(Some(path.clone()))
+            );
+        }
+    }
 
     fn decode_utf16_lossy(units: &[u16]) -> String {
         String::from_utf16_lossy(units)

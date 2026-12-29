@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+launcher=$(readlink -f -- "$0")
+exec "${launcher%/*}/usr/bin/wolf-shell" "$@"

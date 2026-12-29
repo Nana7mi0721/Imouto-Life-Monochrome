@@ -286,6 +286,8 @@ pub struct LaunchOptions {
     pub log_perf: bool,
     /// Decoded image cache budget override in MiB.
     pub asset_cache_mb: Option<u32>,
+    /// Desktop source selection for gamepad and keyboard/mouse templates.
+    pub input_mode: crate::input::DesktopInputMode,
     /// Force mobile touch interaction mode.
     pub touch_mode: bool,
     /// Optional scaling preset override.
@@ -330,6 +332,9 @@ pub const fn usage() -> &'static str {
        --bench-state-file <path>     Write diagnostic phase state JSON on transitions\n\
        --log-perf                    Log frame timing and >16 ms spikes\n\
        --asset-cache-mb <n>          Decoded asset cache budget in MiB\n\
+       --input-mode <mixed|gamepad|keyboard-mouse> (desktop, default: mixed)\n\
+                                     Steam Input Gamepad template: gamepad (ignores keyboard/mouse)\n\
+                                     Desktop template: keyboard-mouse (disables gamepad polling)\n\
        --touch-mode                  Enable touch-first UI and gestures\n\
        --scale <integer|fit-nearest|fit-linear>\n\
                                      Scaling preset override\n\
@@ -457,6 +462,21 @@ where
                     return Err("--asset-cache-mb must be greater than 0".to_owned());
                 }
                 opts.asset_cache_mb = Some(parsed);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            "--input-mode" => {
+                use crate::input::DesktopInputMode;
+                opts.input_mode = match take_str_value("--input-mode")?.as_str() {
+                    "mixed" => DesktopInputMode::Mixed,
+                    "gamepad" => DesktopInputMode::Gamepad,
+                    "keyboard-mouse" => DesktopInputMode::KeyboardMouse,
+                    _ => {
+                        return Err(
+                            "invalid --input-mode (expected mixed, gamepad, or keyboard-mouse)"
+                                .to_owned(),
+                        )
+                    }
+                };
             }
             "--touch-mode" => {
                 reject_inline("--touch-mode")?;

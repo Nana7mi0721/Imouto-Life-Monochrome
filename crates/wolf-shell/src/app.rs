@@ -27,7 +27,7 @@ use crate::frame_pacing::{
 use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
-    TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
+    TouchGesture, WheelAction,
 };
 use crate::lifecycle::ExitReason;
 use crate::platform::macos::{command_for_press, DesktopCommand};
@@ -705,10 +705,8 @@ struct DesktopApp {
     edge_swipe: EdgeSwipeTracker,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
-    gamepad_poller: NativeGamepadPoller,
+    gamepad_poller: Option<NativeGamepadPoller>,
     gamepad_router: GamepadRouter,
-    gamepad_wolf_keys_held: u32,
-    gamepad_left_held: bool,
     fps_frames: u32,
     fps_since: Instant,
     current_fps: u32,
@@ -720,6 +718,11 @@ struct DesktopApp {
 impl DesktopApp {
     fn new(session: ShellSession) -> Self {
         let now = Instant::now();
+        let gamepad_poller = session
+            .opts
+            .input_mode
+            .accepts_gamepad()
+            .then(NativeGamepadPoller::new);
         Self {
             session,
             #[cfg(target_os = "android")]
@@ -750,10 +753,8 @@ impl DesktopApp {
             edge_swipe: EdgeSwipeTracker::new(),
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
-            gamepad_poller: NativeGamepadPoller::new(),
+            gamepad_poller,
             gamepad_router: GamepadRouter::new(),
-            gamepad_wolf_keys_held: 0,
-            gamepad_left_held: false,
             fps_frames: 0,
             fps_since: now,
             current_fps: 0,
@@ -1150,9 +1151,8 @@ impl DesktopApp {
 
     fn any_confirm_or_left_held(&self) -> bool {
         self.left_mouse_held
-            || self.gamepad_left_held
             || !self.held_confirm_keys.is_empty()
-            || (self.gamepad_wolf_keys_held & wolf_game::key::OK) != 0
+            || self.gamepad_router.confirm_or_left_held()
     }
 
     fn render_stride(&self) -> u64 {
@@ -1415,6 +1415,38 @@ impl DesktopApp {
             return;
         }
 
+        if self.session.overlay.any_blocking_overlay() {
+            self.shell_input(&|| event_loop.exit())
+                .handle_overlay_key(code);
+            return;
+        }
+        if !repeat && self.is_confirm_key(code) && self.session.try_intercept_save_confirm() {
+            return;
+        }
+
+        self.session.input.latch_key_press(code);
+    }
+
+    fn shell_input<'a>(&'a mut self, exit: &'a dyn Fn()) -> ShellInput<'a> {
+        ShellInput {
+            owner_hwnd: self.owner_hwnd(),
+            session: &mut self.session,
+            renderer: self.renderer.as_mut(),
+            exit,
+        }
+    }
+}
+
+/// Shared overlay and pointer dispatch for window events and controller snapshots.
+pub struct ShellInput<'a> {
+    pub session: &'a mut ShellSession,
+    pub renderer: Option<&'a mut Renderer>,
+    pub owner_hwnd: Option<isize>,
+    pub exit: &'a dyn Fn(),
+}
+
+impl ShellInput<'_> {
+    pub(crate) fn handle_overlay_key(&mut self, code: KeyCode) {
         // Route navigation keys to the active blocking overlay (modal > quick settings > backlog).
         if self.session.overlay.modal.is_some() {
             let is_target_select = matches!(
@@ -1450,13 +1482,13 @@ impl DesktopApp {
                         .as_ref()
                         .map_or(ModalDecision::Cancel, |m| m.confirm_selected());
                     if self.session.handle_modal_decision(decision) {
-                        event_loop.exit();
+                        (self.exit)();
                     }
                 }
                 KeyCode::KeyX | KeyCode::Backspace
                     if self.session.handle_modal_decision(ModalDecision::Cancel) =>
                 {
-                    event_loop.exit();
+                    (self.exit)();
                 }
                 _ => {}
             }
@@ -1470,19 +1502,19 @@ impl DesktopApp {
                 KeyCode::ArrowLeft => {
                     if let Some(change) = self.session.overlay.quick_settings.step_current(-1) {
                         self.session
-                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                            .apply_quick_settings_change(change, self.renderer.as_deref_mut());
                     }
                 }
                 KeyCode::ArrowRight => {
                     if let Some(change) = self.session.overlay.quick_settings.step_current(1) {
                         self.session
-                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                            .apply_quick_settings_change(change, self.renderer.as_deref_mut());
                     }
                 }
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::KeyZ => {
                     if let Some(change) = self.session.overlay.quick_settings.activate_current() {
                         self.session
-                            .apply_quick_settings_change(change, self.renderer.as_mut());
+                            .apply_quick_settings_change(change, self.renderer.as_deref_mut());
                     }
                 }
                 KeyCode::KeyX | KeyCode::Backspace => {
@@ -1505,16 +1537,11 @@ impl DesktopApp {
                 KeyCode::KeyX | KeyCode::Backspace => self.session.overlay.backlog.close(),
                 _ => {}
             }
-            return;
         }
-
-        if !repeat && self.is_confirm_key(code) && self.session.try_intercept_save_confirm() {
-            return;
-        }
-
-        self.session.input.latch_key_press(code);
     }
+}
 
+impl DesktopApp {
     fn toggle_fullscreen(&mut self) {
         if !self.session.config.fullscreen {
             self.record_current_window_rect();
@@ -1552,136 +1579,32 @@ impl DesktopApp {
         rt_changed || st_changed
     }
 
-    fn handle_shell_left_click(&mut self, event_loop: &ActiveEventLoop, logical: [i32; 2]) -> bool {
-        let (lx, ly) = (logical[0] as f32, logical[1] as f32);
-        if self.handle_overlay_left_click(event_loop, lx, ly) {
-            return true;
-        }
-        if self.session.save_return_button_visible() && SAVE_RETURN_RECT.contains(lx, ly) {
-            self.session.open_return_to_title_modal();
-            return true;
-        }
-        if self.session.save_transfer_buttons_visible() {
-            if SAVE_EXPORT_RECT.contains(lx, ly) {
-                let hwnd = self.owner_hwnd();
-                self.session.trigger_save_export(hwnd);
-                return true;
-            }
-            if SAVE_IMPORT_RECT.contains(lx, ly) {
-                let hwnd = self.owner_hwnd();
-                self.session.trigger_save_import(hwnd);
-                return true;
-            }
-        }
-        self.session.try_intercept_save_click(logical)
-    }
-
     fn poll_gamepad_tick(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
-        let snap = self.gamepad_poller.poll();
-        let delta = self.gamepad_router.update(&snap, 1.0 / 60.0, now);
-
-        self.session.set_gamepad_skip_held(delta.raw_skip_held);
-
-        if delta.toggle_quick_settings {
-            self.session.toggle_quick_settings();
+        let owner_hwnd = self.owner_hwnd();
+        let Some(poller) = self.gamepad_poller.as_mut() else {
+            return false;
+        };
+        let active = self.gamepad_router.tick(
+            &mut ShellInput {
+                session: &mut self.session,
+                renderer: self.renderer.as_mut(),
+                owner_hwnd,
+                exit: &|| event_loop.exit(),
+            },
+            poller,
+            self.window_focused,
+            self.left_mouse_held || !self.held_confirm_keys.is_empty(),
+            now,
+        );
+        if self.gamepad_router.cursor().is_visible() {
+            let [x, y] = self.gamepad_router.cursor().position();
+            self.update_pointer_hover(x, y);
         }
-        if delta.toggle_backlog {
-            self.session.toggle_backlog();
-        }
-        if delta.toggle_clean_view {
-            self.session.toggle_clean_view();
-        }
-        if delta.cancel_pressed {
-            self.session.handle_escape();
-        }
-
-        let cursor_visible = self.gamepad_router.cursor().is_visible();
-        let cursor_pos = self.gamepad_router.cursor().position();
-        let cursor_px = self.gamepad_router.cursor().logical_pixel_position();
-        if cursor_visible {
-            self.session.input.set_mouse_pos(cursor_px);
-            let _ = self.update_pointer_hover(cursor_pos[0], cursor_pos[1]);
-            self.session.set_gamepad_cursor_overlay(Some((
-                cursor_pos,
-                self.gamepad_router.cursor().alpha(),
-                self.gamepad_router.cursor().pressed(),
-            )));
-        } else {
-            self.session.set_gamepad_cursor_overlay(None);
-        }
-
-        if delta.cursor_left_down {
-            self.gamepad_left_held = true;
-            if !self.handle_shell_left_click(event_loop, cursor_px) {
-                self.session.input.latch_mouse_click(MOUSE_LEFT, cursor_px);
-            }
-        }
-        if delta.cursor_left_up {
-            self.gamepad_left_held = false;
-            self.session.input.release_mouse_button(MOUSE_LEFT);
-            self.session
-                .update_release_guard(self.any_confirm_or_left_held());
-        }
-        if delta.cursor_right_down && !self.handle_overlay_right_click(event_loop) {
-            self.session.input.latch_mouse_click(MOUSE_RIGHT, cursor_px);
-        }
-        if delta.cursor_right_up {
-            self.session.input.release_mouse_button(MOUSE_RIGHT);
-        }
-
-        // Edge-sync D-Pad and `A` (when virtual cursor is hidden) into overlays or WOLF input.
-        const KEY_MAP: [(u32, KeyCode); 5] = [
-            (wolf_game::key::UP, KeyCode::ArrowUp),
-            (wolf_game::key::DOWN, KeyCode::ArrowDown),
-            (wolf_game::key::LEFT, KeyCode::ArrowLeft),
-            (wolf_game::key::RIGHT, KeyCode::ArrowRight),
-            (wolf_game::key::OK, KeyCode::Enter),
-        ];
-        let prev_bits = self.gamepad_wolf_keys_held;
-        let curr_bits = delta.wolf_keys;
-        let pressed_bits = curr_bits & !prev_bits;
-        let released_bits = prev_bits & !curr_bits;
-        self.gamepad_wolf_keys_held = curr_bits;
-
-        for &(bit, code) in &KEY_MAP {
-            if (released_bits & bit) != 0 {
-                self.session.input.release_key(code);
-            }
-        }
-        if (released_bits & wolf_game::key::OK) != 0 {
-            self.session
-                .update_release_guard(self.any_confirm_or_left_held());
-        }
-
-        if pressed_bits != 0 {
-            if self.session.overlay.any_blocking_overlay() {
-                for &(bit, code) in &KEY_MAP {
-                    if (pressed_bits & bit) != 0 {
-                        self.handle_key_press(event_loop, code, false, ModifiersState::empty());
-                    }
-                }
-            } else {
-                for &(bit, code) in &KEY_MAP {
-                    if (pressed_bits & bit) == 0 {
-                        continue;
-                    }
-                    if bit == wolf_game::key::OK && self.session.try_intercept_save_confirm() {
-                        continue;
-                    }
-                    self.session.input.latch_key_press(code);
-                }
-            }
-        }
-
-        delta.any_activity || cursor_visible
+        active
     }
 
     fn clear_gamepad_state(&mut self) {
-        self.gamepad_wolf_keys_held = 0;
-        self.gamepad_left_held = false;
-        self.gamepad_router.clear_on_focus_loss();
-        self.session.set_gamepad_cursor_overlay(None);
-        self.session.set_gamepad_skip_held(false);
+        self.gamepad_router.clear_session(&mut self.session);
     }
 
     fn handle_edge_swipe(&mut self, touch_id: u64, action: EdgeSwipeAction) {
@@ -1717,8 +1640,33 @@ impl DesktopApp {
             self.session.input.is_hold_skip_active(),
         )
     }
+}
+impl ShellInput<'_> {
+    pub fn handle_shell_left_click(&mut self, logical: [i32; 2]) -> bool {
+        let (lx, ly) = (logical[0] as f32, logical[1] as f32);
+        if self.handle_overlay_left_click(lx, ly) {
+            return true;
+        }
+        if self.session.save_return_button_visible() && SAVE_RETURN_RECT.contains(lx, ly) {
+            self.session.open_return_to_title_modal();
+            return true;
+        }
+        if self.session.save_transfer_buttons_visible() {
+            if SAVE_EXPORT_RECT.contains(lx, ly) {
+                let hwnd = self.owner_hwnd;
+                self.session.trigger_save_export(hwnd);
+                return true;
+            }
+            if SAVE_IMPORT_RECT.contains(lx, ly) {
+                let hwnd = self.owner_hwnd;
+                self.session.trigger_save_import(hwnd);
+                return true;
+            }
+        }
+        self.session.try_intercept_save_click(logical)
+    }
 
-    fn handle_overlay_left_click(&mut self, event_loop: &ActiveEventLoop, x: f32, y: f32) -> bool {
+    fn handle_overlay_left_click(&mut self, x: f32, y: f32) -> bool {
         if self.session.overlay.modal.is_some() {
             let decision = self
                 .session
@@ -1728,7 +1676,7 @@ impl DesktopApp {
                 .and_then(|m| m.on_mouse_click(x, y));
             if let Some(d) = decision {
                 if self.session.handle_modal_decision(d) {
-                    event_loop.exit();
+                    (self.exit)();
                 }
             }
             return true;
@@ -1738,7 +1686,7 @@ impl DesktopApp {
                 self.session.overlay.quick_settings.on_mouse_click(x, y)
             {
                 self.session
-                    .apply_quick_settings_change(change, self.renderer.as_mut());
+                    .apply_quick_settings_change(change, self.renderer.as_deref_mut());
             }
             self.session.drain_quick_settings_pending_toast();
             return true;
@@ -1752,10 +1700,10 @@ impl DesktopApp {
         false
     }
 
-    fn handle_overlay_right_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn handle_overlay_right_click(&mut self) -> bool {
         if self.session.overlay.modal.is_some() {
             if self.session.handle_modal_decision(ModalDecision::Cancel) {
-                event_loop.exit();
+                (self.exit)();
             }
             return true;
         }
@@ -1769,7 +1717,8 @@ impl DesktopApp {
         }
         false
     }
-
+}
+impl DesktopApp {
     fn wheel_notches_from_delta(&mut self, delta: MouseScrollDelta) -> i32 {
         match delta {
             MouseScrollDelta::LineDelta(_, y) => {
@@ -2043,6 +1992,9 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if !self.session.opts.input_mode.accepts_window_event(&event) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.record_current_window_rect();
@@ -2269,13 +2221,17 @@ impl ApplicationHandler for DesktopApp {
                             }
                             return;
                         }
-                        if button == MouseButton::Left
-                            && self.handle_shell_left_click(event_loop, self.last_cursor)
-                        {
+                        if button == MouseButton::Left && {
+                            let pos = self.last_cursor;
+                            self.shell_input(&|| event_loop.exit())
+                                .handle_shell_left_click(pos)
+                        } {
                             return;
                         }
                         if button == MouseButton::Right
-                            && self.handle_overlay_right_click(event_loop)
+                            && self
+                                .shell_input(&|| event_loop.exit())
+                                .handle_overlay_right_click()
                         {
                             return;
                         }
@@ -2453,17 +2409,17 @@ impl ApplicationHandler for DesktopApp {
                             {
                                 // Clear the game-side mouse latch so overlay clicks stay isolated.
                                 self.session.input.clear_on_focus_loss();
-                                let _ = self.handle_overlay_left_click(
-                                    event_loop,
-                                    tap[0] as f32,
-                                    tap[1] as f32,
-                                );
+                                let _ = self
+                                    .shell_input(&|| event_loop.exit())
+                                    .handle_overlay_left_click(tap[0] as f32, tap[1] as f32);
                             }
                             TouchGesture::TwoFingerCancel | TouchGesture::DoubleTapCancel
                                 if self.session.overlay.any_blocking_overlay() =>
                             {
                                 self.session.input.clear_on_focus_loss();
-                                let _ = self.handle_overlay_right_click(event_loop);
+                                let _ = self
+                                    .shell_input(&|| event_loop.exit())
+                                    .handle_overlay_right_click();
                             }
                             TouchGesture::SingleTap(tap) => {
                                 let (tx, ty) = (tap[0] as f32, tap[1] as f32);

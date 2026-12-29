@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Imouto Life Monochrome
+Exec=/bin/sh -c "exec \\"\\$(dirname -- \\"\\$0\\")/AppRun\\" \\"\\$@\\"" %k %F
+Icon=ImoutoLife
+Terminal=false
+Categories=Game;

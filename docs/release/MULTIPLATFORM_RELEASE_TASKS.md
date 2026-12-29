@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12 开发检查通过，M13、M14 代码复审通过、候选构建及验收暂停，M15–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12 开发检查通过，M13、M14 代码复审通过，M15 开发中，M16–M17 待执行；候选构建及验收暂停　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -130,13 +130,15 @@
 
 ## 5. M15 · Linux x86_64 与 SteamOS
 
+2026-12-29 从本地 `c5c8c5a` 开始，[专题记录](../milestones/M15_LINUX_STEAMOS.md)登记打包、手柄输入、路径回归及开发检查。已修复审查发现的弹窗指针继承、门户说明截断和四项 ELF 边界问题；独立审查及修复复核均因模型服务端 403 中断，未形成完整复审结论。沿用用户暂停候选构建与验收的要求，三项平台验收保持未勾选。
+
 - [ ] **M15-01 · P1 · Linux 打包负责人 · AppImage 与便携包**
-  - `blocked_by` M12-01、M12-05　`write_scopes` `linux-shell/`、`tools/{build-shell-linux,package-shell-linux}.sh`、`tools/package/test_package_shell_linux.py`
+  - `blocked_by` M12-01、M12-05　`write_scopes` `linux-shell/`、`tools/{build-shell-linux,package-shell-linux}.sh`、`tools/package/{linux_bundle,test_package_shell_linux}.py`、`S/platform_dialog.rs`、`T/linux_desktop.rs`
   - 产出 AppImage 与 `tar.gz`，提供图标、`.desktop` 入口和可执行权限。记录最低验证过的 glibc、动态库依赖和启动参数。保留 xdg-portal 文件选择，检查缺少门户时有可理解的提示和退出方式。
   - 在干净用户环境分别从文件管理器、任意目录及 Steam 游戏库启动。覆盖 X11、Wayland 和只读挂载。确认 XDG 路径、中文字体、音频和存档正常。记录缺依赖或 AppImage 无法挂载时便携包能否运行。
 
 - [ ] **M15-02 · P1 · 输入负责人 · 掌机全手柄流程**
-  - `blocked_by` M12-04　`write_scopes` `S/{gamepad,input}.rs`、`T/deck_controls.rs`
+  - `blocked_by` M12-04　`write_scopes` `S/{gamepad,input}.rs`、`S/{app,cli}.rs`（仅输入模式和共享分派薄接入）、`T/deck_controls.rs`
   - 沿用右摇杆虚拟光标、十字键、AB、肩键和 Start 设置入口。测试 Steam Input 与原生输入组合，防止同一操作执行两次。断连、失焦和手柄切换后清除按住状态。移动端不引入 `gilrs` 或 `rfd`。
   - 无外接键鼠完成“标题 → 新游戏 → 对话和选择 → 保存 → 返回标题 → 读取 → 设置 → 退出”。每一步可返回，弹窗默认焦点安全。模拟输入测试先行，实际游戏模式复核交 M15-03。
 

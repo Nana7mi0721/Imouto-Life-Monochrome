@@ -6,9 +6,40 @@
 
 use std::time::{Duration, Instant};
 
-use winit::event::MouseButton;
+use winit::event::{MouseButton, WindowEvent};
 use winit::keyboard::KeyCode;
 use wolf_game::key;
+
+/// Steam Input keyboard and mouse events have no reliable source tag in winit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DesktopInputMode {
+    #[default]
+    Mixed,
+    Gamepad,
+    KeyboardMouse,
+}
+
+impl DesktopInputMode {
+    #[must_use]
+    pub const fn accepts_gamepad(self) -> bool {
+        !matches!(self, Self::KeyboardMouse)
+    }
+
+    #[must_use]
+    pub fn accepts_window_event(self, event: &WindowEvent) -> bool {
+        self != Self::Gamepad
+            || !matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::ModifiersChanged(_)
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+            )
+    }
+}
 
 /// Mouse button bitmask: left button.
 pub const MOUSE_LEFT: u32 = 1;
@@ -519,6 +550,9 @@ struct TouchContact {
 /// Stateful host input router with inter-frame edge latching and touch self-healing.
 #[derive(Debug)]
 pub struct InputRouter {
+    gamepad_keys: u32,
+    gamepad_mouse: u32,
+    gamepad_pos: Option<[i32; 2]>,
     held_keys: Vec<KeyCode>,
     latched_keys: Vec<KeyCode>,
     mouse_pos: [i32; 2],
@@ -555,6 +589,9 @@ impl InputRouter {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            gamepad_keys: 0,
+            gamepad_mouse: 0,
+            gamepad_pos: None,
             held_keys: Vec::new(),
             latched_keys: Vec::new(),
             mouse_pos: [-1, -1],
@@ -602,6 +639,29 @@ impl InputRouter {
         self.held_keys.retain(|&held| held != code);
     }
 
+    // A virtual release must never release a physical key or mouse button.
+    pub(crate) fn update_gamepad(
+        &mut self,
+        held: u32,
+        pressed: u32,
+        pos: Option<[i32; 2]>,
+        mouse_released: u32,
+    ) {
+        self.gamepad_keys = (self.gamepad_keys & held) | pressed;
+        self.gamepad_pos = pos;
+        self.gamepad_mouse &= !mouse_released;
+    }
+
+    pub(crate) fn press_gamepad_mouse(&mut self, button: u32) {
+        self.gamepad_mouse |= button;
+    }
+
+    pub(crate) fn clear_gamepad(&mut self) {
+        self.gamepad_keys = 0;
+        self.gamepad_mouse = 0;
+        self.gamepad_pos = None;
+    }
+
     /// Updates the current pointer position in `1024x576` logical coordinates.
     pub fn set_mouse_pos(&mut self, pos: [i32; 2]) {
         self.mouse_pos = pos;
@@ -636,7 +696,7 @@ impl InputRouter {
     /// never injects synthetic fast-forward codes so CE132 `0x101` key capture remains clean.
     pub fn consume_logic_frame_input(&mut self) -> FrameInputSnapshot {
         let mut raw_keys = Vec::with_capacity(self.held_keys.len() + self.latched_keys.len());
-        let mut key_bits = 0u32;
+        let mut key_bits = self.gamepad_keys;
 
         for &code in self.held_keys.iter().chain(self.latched_keys.iter()) {
             key_bits |= keycode_to_wolf_bit(code, &self.key_config);
@@ -647,10 +707,16 @@ impl InputRouter {
             }
         }
 
-        let mouse_buttons = self.mouse_held | self.mouse_latched;
-        let mouse_pos = self.mouse_latched_pos.unwrap_or(self.mouse_pos);
+        let mouse_buttons = self.mouse_held | self.mouse_latched | self.gamepad_mouse;
+        let mouse_pos = self
+            .mouse_latched_pos
+            .or(self.gamepad_pos)
+            .unwrap_or(self.mouse_pos);
         let wheel_delta = self.wheel_delta;
 
+        // The VM spends confirm/cancel inside a choice before recording its
+        // previous keys. Replaying a held confirm would dismiss the next line.
+        self.gamepad_keys &= !(key::OK | key::CANCEL);
         self.latched_keys.clear();
         self.mouse_latched = 0;
         self.mouse_latched_pos = None;
@@ -669,6 +735,7 @@ impl InputRouter {
     /// Resets all held/latched keyboard, mouse, wheel, and touch states on window focus
     /// loss or background suspension.
     pub fn clear_on_focus_loss(&mut self) {
+        self.clear_gamepad();
         self.held_keys.clear();
         self.latched_keys.clear();
         self.mouse_held = 0;
