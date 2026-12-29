@@ -8,7 +8,8 @@
 
 | 文档 | 状态 | 核心内容 |
 |---|---|---|
-| [MULTIPLATFORM_RELEASE_TASKS.md](MULTIPLATFORM_RELEASE_TASKS.md) | **M12 开发检查通过，M13 进行中** | M12–M17 任务依赖、各端改动范围、候选包验证与实机证据表 |
+| [MULTIPLATFORM_RELEASE_TASKS.md](MULTIPLATFORM_RELEASE_TASKS.md) | **M13、M14 代码复审通过；候选构建及验收暂停** | M12–M17 任务依赖、各端改动范围、候选包验证与实机证据表 |
+| [M14 macOS 专题](../milestones/M14_MACOS_APP_DMG.md) | **开发检查与代码复审通过** | 原生 arm64 应用、DMG、桌面行为和审计，真实构建与验收待恢复 |
 | [PACKAGE_TUI.md](PACKAGE_TUI.md) | **现行 · 入口** | 三端纯 Rust shell 打包控制台（TUI/CLI）：`windows` / `android` / `ios` / `ios-inject` / `cli` 与 `release` 宏 |
 | [PACKAGING.md](PACKAGING.md) | **现行 · 交付** | 全平台打包指南：Windows 流式 ZIP / 可选 NSIS、Android 纯 release 正式签名 APK、iOS Metal 壳与 Data 注入 |
 | [IOS_PRIVATE_BUILD.md](IOS_PRIVATE_BUILD.md) | **现行 · iOS** | iOS 未签名 shell IPA：`ios-shell-unsigned.yml` CI 构建、流式 Data 注入、Sideloadly 重签与 7 天重签边界 |

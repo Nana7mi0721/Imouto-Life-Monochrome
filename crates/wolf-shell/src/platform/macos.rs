@@ -3,9 +3,42 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use winit::keyboard::{Key, ModifiersState};
+
 use crate::config::legacy_godot_config_in_appdata;
 use crate::frame_pacing::RefreshPlatform;
 use crate::platform::{desktop, PlatformServices, APP_CONFIG_DIR_NAME};
+use crate::ui_state::OverlayState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCommand {
+    OpenSettings,
+    Quit,
+    Consume,
+}
+
+// Commands follow the active layout. Even a blocked command must be consumed
+// before the game can capture a remapped confirm key.
+#[must_use]
+pub fn command_for_press(
+    key: &Key,
+    modifiers: ModifiersState,
+    repeat: bool,
+    overlay: &OverlayState,
+) -> Option<DesktopCommand> {
+    if modifiers != ModifiersState::SUPER {
+        return None;
+    }
+    match key.as_ref() {
+        Key::Character(",") if repeat || overlay.modal.is_some() || overlay.quick_settings.open => {
+            Some(DesktopCommand::Consume)
+        }
+        Key::Character(",") => Some(DesktopCommand::OpenSettings),
+        Key::Character("q" | "Q") if repeat => Some(DesktopCommand::Consume),
+        Key::Character("q" | "Q") => Some(DesktopCommand::Quit),
+        _ => None,
+    }
+}
 
 /// Ordered macOS system CJK font paths in descending priority.
 pub const CJK_FONT_CANDIDATES: &[&str] = &[

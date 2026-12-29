@@ -267,6 +267,10 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-29）
 
+* **2026-12-29 M14 macOS 代码实现与独立复审通过，构建及验收暂停**　从已推送的 `94792a6` 开始，[专题记录](milestones/M14_MACOS_APP_DMG.md)登记原生 arm64 构建及独立 `.app`/DMG 打包入口、Bundle 与回执审计、Command 快捷键与原生退出清理。通过 Codex CLI 执行打包、桌面和独立审查三个线程，均固定 `firten/gpt-6.3-astra` / `xhigh`，未压缩，保守累计分别为 65、75、72 轮。独立审查发现的 2 项 P1、5 项 P2 均已修复并复核关闭，最终报告为本地 `work/out/m14-checks/review/closeout-report.md`；当前审查范围无尚存确定 P0/P1/P2 缺陷。
+  - Rust 离线 2,121 项、真实数据模式 shell/render 502 项通过，含新增桌面 7 项；格式、Clippy、桌面及 macOS 全目标、iOS/Android 交叉检查通过。打包专项 18 项、审计入口及联通 16 项通过。Python 工具及打包完整回归、编译、Shell 语法、三端预检、macOS 入口预览与检查模式均通过。verify 64 通过 / 1 既有跳过，真实存档哈希未变，证据在本地 `work/out/m14-checks/integration/`。基线 `94792a6` 的主干 CI `52504111439` 已成功。
+  - 沿用用户暂停候选构建与验收的要求，仅推进实现、合成测试和代码交接。声明部署目标为 macOS 11.0，真实 Apple Silicon、链接、签名、公证、DMG 与 Finder、Retina/Spaces 及音频恢复仍待测。M13 六项和 M14 两项平台验收保持未勾选，未发布。
+
 * **2026-12-29 M13 代码修复与独立复审通过，后续构建及验收暂停**　[专题记录](milestones/M13_PLATFORM_CANDIDATES.md)登记 Windows 旧版发现、安全卸载器与迁移保护、Android 导出目录及恢复材料保护、零售模板摘要、iOS 构建身份、注入预期版本和 Mach-O 边界修复。首轮实现 `883d792` 已推送且主干 CI 全部通过。后续通过本机 Codex CLI 实际执行六个独立线程及同线程续接，模型均为 `firten/gpt-6.3-astra`、`xhigh`，未压缩，最高保守轮数 73。原独立复审发现的问题及修复后复核发现的问题均已关闭，最终报告为本地 `work/out/m13-checks/codex-cli-fix-review/closeout-review.md`，审查范围内无尚存确定 P0/P1/P2 缺陷。
   - 修复后离线工作区 2,114 项、真实数据 495 项、Python 93 + 184 项通过；格式、Clippy、桌面及移动交叉检查、Python 编译、Shell 语法、三端预检和仓库审计通过。verify 64 通过 / 1 跳过，真实存档哈希未变。Windows 最终联合回归 42 项通过，含 24 项 NSIS 合成安装器实测。新证据位于本地 `work/out/m13-checks/integration/`，首轮 `final/` 保留为历史记录。
   - 仓库版本保持 0.1.5。旧 0.2.0-rc1 的 Windows ZIP/NSIS 与正式签名 APK 已生成并审计，Windows 三种工作目录离屏启动通过；旧候选不含本轮修复。`883d792` 的 iOS Metal 集成测试 20 执行、0 跳过，静态库编译成功后因 `lipo` 参数顺序失败，完整 IPA 未生成。按用户最新要求，先不构建 rc2、不开展平台验收；恢复构建时再核对来源提交，规划构建号为 201。Windows 真实用户环境升级、Android 同签名隔离副本升级、iPhone/iPad 及跨端传档仍待测，任务书 M13 六项保持未勾选，未发版。

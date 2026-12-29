@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12 开发检查通过，M13 进行中，M14–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12 开发检查通过，M13、M14 代码复审通过、候选构建及验收暂停，M15–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -116,13 +116,15 @@
 
 ## 4. M14 · macOS Apple Silicon
 
+2026-12-29 从 `94792a6` 开始实现，[专题记录](../milestones/M14_MACOS_APP_DMG.md)分别登记打包、桌面行为、审计及开发检查。实现和独立复审已通过，2 项 P1、5 项 P2 均修复并复核关闭。沿用用户暂停候选构建与验收的要求，本轮仅做实现、合成回归、代码审查和交接，不以开发结果勾选平台验收。
+
 - [ ] **M14-01 · P1 · macOS 打包负责人 · 构建原生应用和 DMG**
-  - `blocked_by` M12-01、M12-05　`write_scopes` `macos-shell/`、`tools/{build-shell-macos,package-shell-macos}.sh`、`tools/package/test_package_shell_macos.py`
+  - `blocked_by` M12-01、M12-05　`write_scopes` `macos-shell/`、`tools/{build-shell-macos,package-shell-macos}.sh`、`tools/package/{macos_bundle,test_package_shell_macos}.py`、`tools/{release_audit,test_release_audit_macos}.py`
   - 生成 `aarch64-apple-darwin` 可执行文件，组装 `Contents/MacOS/`、`Contents/Resources/Data/`、`Info.plist` 与 icns 图标。验证架构、Bundle ID、版本和资源位置。资源组装完成后再签名，按分发方式验证 Developer ID、公证及 Gatekeeper，记录未具备的条件。
   - 在干净账户挂载 DMG，复制到“应用程序”，弹出镜像后从 Finder 双击启动。确认存读档、配置和日志写入用户目录，应用包内容未改变。未完成公证时如实标注分发限制。
 
 - [ ] **M14-02 · P1 · macOS 负责人 · 窗口、菜单及输入**
-  - `blocked_by` M12-04、M14-01　`write_scopes` `S/platform/macos.rs`、`T/macos_desktop.rs`、`work/out/acceptance/<提交>/macos/`
+  - `blocked_by` M12-04、M14-01　`write_scopes` `S/platform/macos.rs`、`S/app.rs`（仅 macOS 薄接入）、`T/macos_desktop.rs`、`work/out/acceptance/<提交>/macos/`
   - 验证 Retina 与外屏切换、Spaces 全屏、菜单栏、Command+Q 安全退出、Command+逗号打开设置、触控板滚动和辅助点击。检查原生文件选择器取消、中文字体回退、合盖恢复及蓝牙音频重连。
   - 记录 Apple Silicon 机型、系统、arm64 进程、Metal 后端和实测结果。需修改共享事件循环的缺陷交给 M16-01 处理后复测。
 

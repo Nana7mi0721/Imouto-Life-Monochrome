@@ -30,6 +30,7 @@ use crate::input::{
     TouchGesture, WheelAction, MOUSE_LEFT, MOUSE_RIGHT,
 };
 use crate::lifecycle::ExitReason;
+use crate::platform::macos::{command_for_press, DesktopCommand};
 use crate::platform::{CurrentPlatform, PlatformServices};
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
 use crate::session::{ShellSession, StepSummary};
@@ -300,6 +301,47 @@ pub fn run_windowed_detailed(opts: LaunchOptions) -> Result<(), AppExitError> {
 /// Runs the interactive desktop `winit` event loop until closed or `--frames` elapses.
 pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
     run_windowed_detailed(opts).map_err(|err| err.message)
+}
+
+#[must_use]
+pub fn handle_macos_key_press(
+    session: &mut ShellSession,
+    key: &Key,
+    modifiers: ModifiersState,
+    repeat: bool,
+    request_exit: impl FnOnce(),
+) -> bool {
+    match command_for_press(key, modifiers, repeat, &session.overlay) {
+        Some(DesktopCommand::OpenSettings) => {
+            session.toggle_quick_settings();
+        }
+        Some(DesktopCommand::Quit) => request_exit(),
+        Some(DesktopCommand::Consume) => {}
+        None => return false,
+    }
+    true
+}
+
+// AppKit's terminate: can end the process without returning from run_app.
+pub fn finish_macos_exit(
+    session: &mut ShellSession,
+    renderer: &mut Option<Renderer>,
+    error: Option<&AppExitError>,
+) {
+    if !session.is_shutdown() {
+        if let Some(error) = error {
+            session.shutdown_clean_with_reason(error.reason.as_str());
+        } else {
+            let _ = session.write_bench_json_if_requested();
+            session.shutdown_clean_with_reason("quit_requested");
+        }
+    }
+    if let Some(mut renderer) = renderer.take() {
+        if let Err(err) = renderer.wait_idle() {
+            eprintln!("[wolf-shell] macOS wait_idle failed: {err}");
+        }
+        renderer.detach_surface();
+    }
 }
 
 /// Runs the interactive `winit` event loop on iOS on the main thread.
@@ -2120,6 +2162,17 @@ impl ApplicationHandler for DesktopApp {
                 self.had_input_since_step = true;
                 if event.state == ElementState::Pressed {
                     self.maybe_resume_audio_after_noisy_input();
+                    if cfg!(target_os = "macos")
+                        && handle_macos_key_press(
+                            &mut self.session,
+                            &event.logical_key,
+                            self.modifiers,
+                            event.repeat,
+                            || event_loop.exit(),
+                        )
+                    {
+                        return;
+                    }
                 }
                 if matches!(event.logical_key, Key::Named(NamedKey::GoBack)) {
                     if event.state == ElementState::Pressed
@@ -2812,7 +2865,22 @@ impl ApplicationHandler for DesktopApp {
         self.session.flight.record("memory_warning");
     }
 
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") {
+            if !self.session.is_shutdown() && self.exit_error.is_none() {
+                self.record_current_window_rect();
+            }
+            finish_macos_exit(
+                &mut self.session,
+                &mut self.renderer,
+                self.exit_error.as_ref(),
+            );
+            // AppKit dispatches LoopExiting without setting winit's exit request flag.
+            if !event_loop.exiting() && self.exit_error.is_none() {
+                let reason = ExitReason::CleanExit;
+                crate::lifecycle::record_exit_reason(reason, reason.default_exit_code(), "");
+            }
+        }
         #[cfg(target_os = "ios")]
         crate::ios_entry::cancel_picker();
     }

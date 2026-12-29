@@ -1166,12 +1166,88 @@ def _audit_archive(
         errors.append(f"{relative}: invalid archive: {error}")
 
 
+def _audit_macos_app(
+    path: Path, errors: list[str], stats: dict[str, int],
+    receipt: Path | None = None,
+) -> None:
+    try:
+        _inspect_macos_app(path, errors, stats, receipt)
+    except OSError:
+        errors.append("cannot inspect macOS bundle or receipt: check readable paths [redacted]")
+
+
+def _inspect_macos_app(
+    path: Path, errors: list[str], stats: dict[str, int],
+    receipt: Path | None,
+) -> None:
+    if path.suffix.casefold() != ".app" or not path.is_dir():
+        errors.append("macOS audit requires an .app directory; inspect mounted DMG contents separately")
+        return
+
+    from package.macos_bundle import audit_app, audit_receipt
+
+    bundle_errors = audit_app(path)
+    errors.extend(bundle_errors)
+    if bundle_errors:
+        return
+    if receipt is None:
+        sibling = path.parent / "package.json"
+        try:
+            sibling.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            receipt = sibling
+    if receipt is not None:
+        receipt_errors = audit_receipt(path, receipt)
+        errors.extend(receipt_errors)
+        if receipt_errors:
+            return
+
+    # Bundle validation rejects redirected paths before payload files are opened.
+    for item in sorted(path.rglob("*")):
+        if item.is_symlink():
+            errors.append("macOS bundle changed during audit: symbolic link found")
+            return
+        if not item.is_file():
+            continue
+        relative = item.relative_to(path).as_posix()
+        stats["files"] += 1
+        stats["bytes"] += item.stat().st_size
+        _scan_name(relative, errors, "payload", platform="macos-shell")
+        found: list[str] = []
+        if item.suffix.lower() == ".plist":
+            try:
+                with item.open("rb") as handle:
+                    values = [plistlib.load(handle)]
+                while values:
+                    value = values.pop()
+                    if isinstance(value, str):
+                        _scan_text(value, relative, found, repo=False)
+                    elif isinstance(value, dict):
+                        values.extend(value.keys())
+                        values.extend(value.values())
+                    elif isinstance(value, list):
+                        values.extend(value)
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                errors.append(f"{relative}: cannot inspect property list")
+        elif item.suffix.lower() in TEXT_SUFFIXES:
+            _scan_text_file(item, relative, found, repo=False)
+        if found:
+            errors.append(f"{relative}: private path, email or development reference found [redacted]")
+
+
 def _audit_path(
     path: Path,
     platform: str,
     errors: list[str],
     stats: dict[str, int],
+    *,
+    macos_receipt: Path | None = None,
 ) -> None:
+    if platform == "macos-shell":
+        _audit_macos_app(path, errors, stats, macos_receipt)
+        return
     root = path.parent
     if path.is_file():
         relative = path.name
@@ -1358,17 +1434,39 @@ def main(argv: list[str] | None = None) -> int:
             "android-shell",
             "ios",
             "ios-shell",
+            "macos-shell",
             "generic",
         ),
         default="generic",
     )
     parser.add_argument("--repo-scan", action="store_true")
+    parser.add_argument(
+        "--macos-receipt",
+        help="original package.json for a separately mounted macOS app; otherwise use a sibling receipt if present",
+    )
     args = parser.parse_args(argv)
+    if args.macos_receipt is not None and (args.platform != "macos-shell" or not args.dist):
+        parser.error("--macos-receipt requires --platform macos-shell and --dist")
 
     errors: list[str] = []
     stats = {"files": 0, "bytes": 0, "archives": 0, "hashed": 0}
     for raw_path in args.dist:
-        _audit_path(Path(raw_path).resolve(), args.platform, errors, stats)
+        if args.platform == "macos-shell":
+            try:
+                path = Path(raw_path)
+                receipt = Path(args.macos_receipt) if args.macos_receipt is not None else None
+                if ".." in path.parts or receipt is not None and ".." in receipt.parts:
+                    errors.append("macOS audit paths must not contain parent traversal")
+                    continue
+                if not path.is_absolute():
+                    path = Path.cwd() / path
+                if receipt is not None and not receipt.is_absolute():
+                    receipt = Path.cwd() / receipt
+                _audit_path(path, args.platform, errors, stats, macos_receipt=receipt)
+            except OSError:
+                errors.append("cannot inspect macOS bundle or receipt: check readable paths [redacted]")
+        else:
+            _audit_path(Path(raw_path).resolve(), args.platform, errors, stats)
     if args.repo_scan:
         errors.extend(_repo_scan(Path(__file__).resolve().parent.parent))
 
