@@ -503,9 +503,18 @@ fn execute_staging(
     let mut total_bytes = 0u64;
     for entry in entries {
         let (dest, force_preserve) = plan.paths.resolve_destination(&entry.rel_path)?;
+        if dest == plan.paths.staging_stamp {
+            return Err("staging manifest cannot supply the completion stamp".to_owned());
+        }
         total_bytes = total_bytes.saturating_add(entry.size_bytes);
         let preserve = entry.preserve_if_exists || force_preserve;
         resolved.push((entry, dest, preserve));
+    }
+    if !resolved
+        .iter()
+        .any(|(item, _, _)| item.rel_path == GAME_DAT_REL)
+    {
+        return Err(format!("staging manifest is missing {GAME_DAT_REL}"));
     }
 
     {
@@ -532,6 +541,13 @@ fn execute_staging(
     let _lease = crate::platform::paths::SaveDirLock::acquire(&plan.paths.save_dir)?;
     crate::save_transfer::recover_pending_import(&plan.paths.save_dir)?;
 
+    // An interrupted upgrade must never leave a valid stamp for a mixed resource tree.
+    match fs::remove_file(&plan.paths.staging_stamp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to invalidate staging stamp: {err}")),
+    }
+
     // Reclaim any `*.tmp` files left behind in `data/` by an earlier interrupted
     // or ENOSPC staging run before writing new payloads. Never touches `Save/`.
     cleanup_stale_tmp_files(&plan.paths.data_dir);
@@ -547,8 +563,20 @@ fn execute_staging(
             guard.current_file.clone_from(&entry.rel_path);
         }
 
-        if !(preserve && dest.exists()) {
+        let keep = preserve
+            && dest.try_exists().map_err(|err| {
+                format!("cannot inspect protected file {}: {err}", dest.display())
+            })?;
+        if !keep {
             let bytes = plan.source.read_entry(&entry.rel_path)?;
+            if bytes.len() as u64 != entry.size_bytes {
+                return Err(format!(
+                    "staging size mismatch for {:?}: expected {}, read {}",
+                    entry.rel_path,
+                    entry.size_bytes,
+                    bytes.len()
+                ));
+            }
             write_bytes_atomic(&dest, &bytes).map_err(|err| {
                 format!(
                     "failed to stage {:?} -> {}: {err}",
@@ -1077,18 +1105,35 @@ mod tests {
         let files_dir = dir.join("files");
         let paths = AndroidUserPaths::from_files_dir(&files_dir);
 
-        // Simulate existing v0.1.5 player saves before upgrading.
         let player_system = b"PLAYER_SYSTEM_SAV_WITH_CG_UNLOCKS_V015";
-        let player_slot1 = b"PLAYER_SAVEDATA01_DAY14_PROGRESS";
         fs::create_dir_all(&paths.save_dir).unwrap();
         fs::write(paths.save_dir.join("System.sav"), player_system).unwrap();
-        fs::write(paths.save_dir.join("SaveData01.sav"), player_slot1).unwrap();
+        fs::write(&paths.config_file, b"PLAYER_PREFERENCES").unwrap();
+        for slot in 1..=4 {
+            fs::write(
+                paths.save_dir.join(format!("SaveData{slot:02}.sav")),
+                [slot; 8],
+            )
+            .unwrap();
+        }
 
-        // Bundle ships retail System.sav and updated v0.2.0 data.
+        write_fixture(&paths.data_dir, GAME_DAT_REL, b"OLD");
+        fs::write(&paths.staging_stamp, b"previous").unwrap();
         write_fixture(&assets, "BasicData/Game.dat", b"UPDATED_GAME_DAT");
         write_fixture(&assets, "Save/System.sav", b"BLANK_RETAIL_SYSTEM_SAV");
+        write_fixture(&assets, "MapData/Title.mps", b"UPDATED_MAP");
 
         let source = Arc::new(DirAssetSource::new(&assets));
+        let blocked = paths.data_dir.join("MapData");
+        fs::write(&blocked, b"BLOCKED").unwrap();
+        let interrupted = StagingPlan::new(paths.clone(), "0.2.0-v2", source.clone())
+            .start()
+            .wait();
+        assert!(interrupted.error.is_some());
+        assert_eq!(interrupted.done_files, 1);
+        assert!(!paths.is_up_to_date("previous"));
+        assert!(!paths.is_up_to_date("0.2.0-v2"));
+        fs::remove_file(blocked).unwrap();
         let final_state = StagingPlan::new(paths.clone(), "0.2.0-v2", source)
             .start()
             .wait();
@@ -1098,20 +1143,67 @@ mod tests {
             final_state.error
         );
 
-        // Core data updated, player saves preserved byte-for-byte.
+        assert!(paths.is_up_to_date("0.2.0-v2"));
         assert_eq!(
             fs::read(paths.game_dat_path()).unwrap(),
             b"UPDATED_GAME_DAT"
         );
         assert_eq!(
+            fs::read(paths.data_dir.join("MapData/Title.mps")).unwrap(),
+            b"UPDATED_MAP"
+        );
+        assert_eq!(
             fs::read(paths.save_dir.join("System.sav")).unwrap(),
             player_system
         );
-        assert_eq!(
-            fs::read(paths.save_dir.join("SaveData01.sav")).unwrap(),
-            player_slot1
-        );
+        assert_eq!(fs::read(&paths.config_file).unwrap(), b"PLAYER_PREFERENCES");
+        for slot in 1..=4 {
+            assert_eq!(
+                fs::read(paths.save_dir.join(format!("SaveData{slot:02}.sav"))).unwrap(),
+                [slot; 8]
+            );
+        }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_first_copy_never_commits_a_stamp_or_partial_system_save() {
+        struct ShortRead;
+        impl StagingAssetSource for ShortRead {
+            fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+                BadEntrySource {
+                    bad_path: SYSTEM_SAVE_REL.to_owned(),
+                }
+                .list_entries()
+            }
+
+            fn read_entry(&self, rel: &str) -> Result<Vec<u8>, String> {
+                Ok(if rel == SYSTEM_SAVE_REL {
+                    vec![1]
+                } else {
+                    vec![0; 4]
+                })
+            }
+        }
+        let dir = unique_temp_dir("short_read");
+        let paths = AndroidUserPaths::from_files_dir(dir.join("files"));
+        let result = StagingPlan::new(paths.clone(), "new", Arc::new(ShortRead))
+            .start()
+            .wait();
+        assert!(result.error.unwrap().contains("size mismatch"));
+        assert_eq!(result.done_files, 1);
+        assert!(!paths.system_save_path().exists());
+        assert!(!paths.staging_stamp.exists());
+        let assets = dir.join("assets");
+        write_fixture(&assets, GAME_DAT_REL, b"complete");
+        write_fixture(&assets, SYSTEM_SAVE_REL, b"retail");
+        let retry = StagingPlan::new(paths.clone(), "new", Arc::new(DirAssetSource::new(assets)))
+            .start()
+            .wait();
+        assert!(retry.is_ok());
+        assert!(paths.is_up_to_date("new"));
+        assert_eq!(fs::read(paths.system_save_path()).unwrap(), b"retail");
         let _ = fs::remove_dir_all(&dir);
     }
 

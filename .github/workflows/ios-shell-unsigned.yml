@@ -39,6 +39,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -94,6 +95,7 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]
           [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]
           test "$BUILD_NUMBER" -le 2100000000
+          echo "iOS candidate $EXPECTED_SHA / $VERSION / $BUILD_NUMBER / run $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "IMOUTO_BUILD_ID=imouto/$EXPECTED_SHA/$VERSION/" >> "$GITHUB_ENV"
           echo "IMOUTO_IOS_BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
@@ -111,7 +113,10 @@ jobs:
       - name: Verify Metal rendering tests
         run: |
           set -euo pipefail
-          WOLF_RENDER_BACKEND=metal cargo test -p wolf-render
+          status=0
+          WOLF_RENDER_BACKEND=metal cargo test -p wolf-render --locked --color never -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/metal.log" || status=$?
+          python3 tools/metal_test_summary.py "$RUNNER_TEMP/metal.log" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Build Rust wolf-shell iOS static library
         run: bash tools/build-shell-ios.sh --profile release-dist

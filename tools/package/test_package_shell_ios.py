@@ -8,7 +8,6 @@ import os
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -22,7 +21,6 @@ TOOLS_DIR = REPO_ROOT / "tools"
 BUILD_SCRIPT = TOOLS_DIR / "build-shell-ios.sh"
 PACKAGE_SCRIPT = TOOLS_DIR / "package-shell-ios.sh"
 AUDIT_SCRIPT = TOOLS_DIR / "release_audit.py"
-INJECT_SCRIPT = PACKAGE_DIR / "ios_inject_data.py"
 INFO_PLIST_SRC = REPO_ROOT / "ios-shell" / "Info.plist"
 
 for entry in (str(TOOLS_DIR), str(PACKAGE_DIR)):
@@ -31,6 +29,7 @@ for entry in (str(TOOLS_DIR), str(PACKAGE_DIR)):
 
 import ios_actions  # noqa: E402
 import package_tui  # noqa: E402
+from test_ios_inject_data import make_macho_arm64, make_staged_data, run_fixture_cli  # noqa: E402
 
 
 def find_git_bash() -> str:
@@ -67,6 +66,8 @@ class PackageShellIosTests(unittest.TestCase):
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHON_BIN"] = sys.executable
         env.pop("WOLF_LIB_DIR", None)
+        env.pop("IMOUTO_IOS_BUILD_NUMBER", None)
+        env.pop("IMOUTO_BUILD_ID", None)
         return env
 
     def _run_bash(
@@ -113,10 +114,7 @@ class PackageShellIosTests(unittest.TestCase):
 
         with (app / "Info.plist").open("wb") as handle:
             plistlib.dump(render(plist), handle)
-        (app / "ImoutoLife").write_bytes(
-            struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0)
-            + b"\x00" * 64
-        )
+        (app / "ImoutoLife").write_bytes(make_macho_arm64())
         os.chmod(app / "ImoutoLife", 0o755)
         (app / "Assets.car").write_bytes(b"SYNTHETIC-ASSET-CATALOG")
         (app / ".DS_Store").write_bytes(b"SHOULD-BE-EXCLUDED")
@@ -281,55 +279,36 @@ class PackageShellIosTests(unittest.TestCase):
         self.assertEqual(audit.returncode, 0, msg=audit.stdout + audit.stderr)
         self.assertIn("RELEASE_AUDIT_OK", audit.stdout)
 
-        data_dir = self.root / "clean-data"
-        (data_dir / "BasicData").mkdir(parents=True)
-        (data_dir / "Save").mkdir()
-        (data_dir / "BasicData" / "Game.dat").write_bytes(b"SYNTHETIC-GAME-DAT")
-        (data_dir / "Save" / "System.sav").write_bytes(b"CLEAN-SYSTEM-SAV")
-        (data_dir / "Lolita.ttf").write_bytes(b"SYNTHETIC-FONT")
-        (data_dir / "media.pak").write_bytes(b"SYNTHETIC-MEDIA-PAK")
+        data_dir = make_staged_data(self.root / "clean-data")
+        font = self.root / "font.otf"
+        font.write_bytes(b"OTTO-SYNTHETIC-FONT")
 
         full_ipa = self.root / "injected" / "ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
-        inject = subprocess.run(
-            [
-                sys.executable,
-                str(INJECT_SCRIPT),
-                str(ipa),
-                str(data_dir),
-                "--out",
-                str(full_ipa),
-            ],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+        inject = run_fixture_cli(
+            str(ipa), str(data_dir), "--out", str(full_ipa), "--font", str(font)
         )
         self.assertEqual(inject.returncode, 0, msg=inject.stdout + inject.stderr)
         self.assertIn("RELEASE_AUDIT_OK", inject.stdout)
+        marker = f"executable_sha256={sha256_file(app / 'ImoutoLife')}"
+        self.assertIn(marker, res.stdout)
+        self.assertEqual(inject.stdout.count(marker), 2)
 
         with zipfile.ZipFile(full_ipa) as archive:
             names = archive.namelist()
             self.assertIn("Payload/ImoutoLife.app/Data/media.pak", names)
             self.assertIn("Payload/ImoutoLife.app/Data/BasicData/Game.dat", names)
             self.assertIn("Payload/ImoutoLife.app/Data/Save/System.sav", names)
+            self.assertEqual(archive.read("Payload/ImoutoLife.app/Data/NotoSansCJKsc-Bold.otf"),
+                             font.read_bytes())
             self.assertFalse(any(re.search(r"savedata.*\.sav", n, re.I) for n in names))
             exe_info = archive.getinfo("Payload/ImoutoLife.app/ImoutoLife")
             self.assertEqual(exe_info.create_system, 3)
             self.assertEqual((exe_info.external_attr >> 16) & 0o777, 0o755)
 
-        # Also exercise the ios_actions Python helper delegating to ios_inject_data.py.
-        helper_out = self.root / "injected-via-helper" / "full.ipa"
-        returned = ios_actions.inject_into_ipa(
-            ipa, data_dir, helper_out, font=None, force=True
-        )
-        self.assertEqual(returned, helper_out)
-        self.assertTrue(helper_out.is_file())
-        with zipfile.ZipFile(helper_out) as archive:
-            self.assertIn("Payload/ImoutoLife.app/Data/media.pak", archive.namelist())
-            exe_info = archive.getinfo("Payload/ImoutoLife.app/ImoutoLife")
-            self.assertEqual((exe_info.external_attr >> 16) & 0o111, 0o111)
+        previous = sha256_file(full_ipa)
+        with self.assertRaisesRegex(ios_actions.IosActionsError, "retail template"):
+            ios_actions.inject_into_ipa(ipa, data_dir, full_ipa, font=None, force=True)
+        self.assertEqual(sha256_file(full_ipa), previous)
 
     def test_packager_rejects_game_data_and_sav_files_in_app(self) -> None:
         app_with_data = self._make_synthetic_app(name="WithData")
@@ -364,6 +343,38 @@ class PackageShellIosTests(unittest.TestCase):
         )
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn("save", res2.stderr.lower())
+
+    def test_packager_checks_requested_build_and_source_before_replacing_ipa(self) -> None:
+        app = self._make_synthetic_app()
+        out = self.root / "candidate"
+        out.mkdir()
+        ipa = out / "ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa"
+        ipa.write_bytes(b"previous")
+        args = ["--app-dir", str(app), "--version", "0.1.5", "--out-dir", str(out)]
+        env = self._env()
+        env["IMOUTO_IOS_BUILD_NUMBER"] = "106"
+        mismatch = self._run_bash(PACKAGE_SCRIPT, args, env=env)
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("CFBundleVersion", mismatch.stderr)
+        self.assertEqual(ipa.read_bytes(), b"previous")
+        env["IMOUTO_IOS_BUILD_NUMBER"] = "105"
+        env["IMOUTO_BUILD_ID"] = f"imouto/{'a' * 40}/0.1.5/"
+        stale = self._run_bash(PACKAGE_SCRIPT, args, env=env)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("IMOUTO_BUILD_ID", stale.stderr)
+        self.assertEqual(ipa.read_bytes(), b"previous")
+        with (app / "ImoutoLife").open("ab") as executable:
+            executable.write(env["IMOUTO_BUILD_ID"].encode("ascii"))
+        ambiguous = self._run_bash(PACKAGE_SCRIPT, args, env=env)
+        self.assertNotEqual(ambiguous.returncode, 0)
+        self.assertIn("unique embedded IMOUTO_BUILD_ID", ambiguous.stderr)
+        self.assertEqual(ipa.read_bytes(), b"previous")
+        (app / "ImoutoLife").write_bytes(make_macho_arm64())
+        env.pop("IMOUTO_BUILD_ID")
+        good = self._run_bash(PACKAGE_SCRIPT, args, env=env)
+        self.assertEqual(good.returncode, 0, msg=good.stderr)
+        self.assertIn("IOS_SHELL_OK version=0.1.5 build=105", good.stdout)
+        self.assertIn(sha256_file(app / "ImoutoLife"), good.stdout)
 
     def test_stubbed_xcodegen_xcodebuild_and_lib_override(self) -> None:
         template_app = self._make_synthetic_app(name="TemplateApp")

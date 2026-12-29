@@ -265,7 +265,11 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-28）
+### 11.1 当前状态（2026-12-29）
+
+* **2026-12-29 M13 开发检查通过，候选包与设备验收进行中**　[专题记录](milestones/M13_PLATFORM_CANDIDATES.md)登记 NSIS 逐文件保档、窗口恢复、APK 正式签名与 16 KB 校验、Android 中断重试、iOS 来源和注入审计及真实 Metal 计数。接手时已有改动已做本地快照。指定子代理模型的服务端累计调用上限阻断执行与复审，主代理接手收尾，独立集成复审待补。
+  - 最终离线工作区 2,100 项、真实数据 481 项、Python 93 + 143 项通过；格式、Clippy、桌面及移动交叉检查、脚本语法、三端预检和仓库审计通过。verify 64 通过 / 1 跳过，真实存档哈希未变。证据位于本地 `work/out/m13-checks/final/`。
+  - 仓库版本保持 0.1.5，接续从已提交来源构建 0.2.0-rc1。Windows 真正用户环境升级、Android 同签名隔离副本升级、iPhone/iPad 及跨端传档仍待测，任务书 M13 六项保持未勾选。仅交接代码与准备本地候选，未发版。
 
 * **2026-12-28 M12 开发检查通过（`3c86ec1`）**　[逐项报告](milestones/M12_STARTUP_SAVES_BUILDS.md)和[五端任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)已同步。程序按随包位置查找资源，安装版迁移旧档并持有写锁。单档和 ZIP 共用导入预检及启动恢复。三端打包入口生成本地构建清单，iOS 按唯一请求和提交核对。公开交付清单仍为空，未发版。
   - 离线工作区 2,097 项、真实数据 472 项、Python 89 + 126 项通过。桌面、iOS、Android 检查通过，verify 64 通过 / 1 跳过。离屏基准 4 项通过，标题峰值 93.1 MiB 为 WARN。清理后 `du -sh .` 为 5.1G，真实数据仅含零售系统档，证据见本地 `work/out/m12-checks/final/`。

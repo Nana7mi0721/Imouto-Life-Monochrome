@@ -12,6 +12,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from metal_test_summary import GPU_SUITES, counts
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised on stdlib-only Python
@@ -23,6 +25,31 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ios-shell-unsigned.yml"
 
 
 class IosShellProjectTests(unittest.TestCase):
+    def test_metal_run_distinguishes_skipped_gpu_cases_from_passes(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("--color never -- --nocapture --test-threads=1", workflow)
+        self.assertIn("tools/metal_test_summary.py", workflow)
+        self.assertIn("GITHUB_STEP_SUMMARY", workflow)
+        self.assertIn('exit "$status"', workflow)
+        self.assertLess(workflow.index("tools/metal_test_summary.py"),
+                        workflow.index("bash tools/build-shell-ios.sh"))
+        log = "".join(
+            f"     Running tests/{suite}.rs (target/debug/deps/{suite}-abcd)\n"
+            "running 5 tests\n"
+            "test a ... skipping GPU test: no adapter\nok\n"
+            "test b ... [wolf-render] selected backend=Metal adapter=mock\n"
+            "skipping font-dependent test: no font\nok\n"
+            "test c ... skipping Metal adapter check: unavailable\nok\n"
+            "test d ... [wolf-render] selected backend=Metal adapter=mock\nok\n"
+            "test e ... ignored\n"
+            "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+            for suite in GPU_SUITES
+        )
+        self.assertEqual(counts(log), {name: (1, 4) for name in GPU_SUITES})
+        for bad in [log + log, log.split("test result:")[0], log.replace("4 passed", "2 passed")]:
+            with self.assertRaises(ValueError):
+                counts(bad)
+
     def test_info_plist_required_keys_and_orientation_contract(self) -> None:
         with (IOS_SHELL_DIR / "Info.plist").open("rb") as handle:
             plist = plistlib.load(handle)

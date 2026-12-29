@@ -408,7 +408,7 @@ class IosActionsTests(unittest.TestCase):
         )
         with self.assertRaises(ios_actions.IosActionsError):
             ios_actions.parse_repo_slug("https://gitlab.com/owner/repo")
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "EnvOwner/EnvRepo"}):
+        with mock.patch.object(os, "environ", {**os.environ, "GITHUB_REPOSITORY": "EnvOwner/EnvRepo"}):
             self.assertEqual(ios_actions.parse_repo_slug(), "EnvOwner/EnvRepo")
 
     def test_validate_version(self) -> None:
@@ -807,7 +807,7 @@ class IosActionsTests(unittest.TestCase):
                 "download_dir": str(dl_file),
             },
         )
-        with mock.patch.dict(os.environ, clean_rayburst_env(), clear=False):
+        with mock.patch.object(os, "environ", {**os.environ, **clean_rayburst_env()}):
             cfg = ios_actions.resolve_rayburst_config(repo)
             self.assertTrue(cfg.enabled)
             self.assertTrue(cfg.has_credentials)
@@ -823,7 +823,7 @@ class IosActionsTests(unittest.TestCase):
             RAYBURST_RPC_PORT="31012",
             RAYBURST_DOWNLOAD_DIR=str(dl_env),
         )
-        with mock.patch.dict(os.environ, env, clear=False):
+        with mock.patch.object(os, "environ", {**os.environ, **env}):
             from_env = ios_actions.resolve_rayburst_config(repo)
             self.assertEqual(from_env.secret, "env-secret")
             from_cli = ios_actions.resolve_rayburst_config(
@@ -853,7 +853,7 @@ class IosActionsTests(unittest.TestCase):
                 "secret": "ext-secret",
             },
         )
-        with mock.patch.dict(os.environ, clean_rayburst_env(), clear=False):
+        with mock.patch.object(os, "environ", {**os.environ, **clean_rayburst_env()}):
             info = ios_actions.inspect_rayburst(repo)
             self.assertTrue(info["reachable"], info)
             downloader = ios_actions.RayBurstDownloader(

@@ -153,7 +153,7 @@ pub fn load_embedded_platform_window_icon(scale_factor: f64) -> Option<Icon> {
 /// Returns `None` if `saved` is smaller than `320×180` (degenerate/minimized sentinel).
 /// Returns `Some(saved)` unmodified if `monitors` contains no valid non-empty bounds.
 ///
-/// When the saved window's top titlebar strip (top 40 px) overlaps a connected monitor
+/// When the resized window's top titlebar strip (top 40 px) overlaps a connected monitor
 /// by at least 80 px horizontally and 16 px vertically, its position is preserved and
 /// only oversized dimensions are clamped to that monitor. Otherwise, the window is
 /// moved onto the nearest monitor and clamped to fit completely inside it.
@@ -176,9 +176,7 @@ pub fn clamp_window_rect_to_monitors(
     }
 
     let strip_x0 = i64::from(saved.x);
-    let strip_x1 = strip_x0 + i64::from(saved.width);
     let strip_y0 = i64::from(saved.y);
-    let strip_y1 = strip_y0 + i64::from(saved.height).min(TITLEBAR_STRIP_HEIGHT);
 
     // Pick the monitor with the widest visible titlebar overlap, if any qualifies.
     let mut best_visible: Option<(i64, MonitorBounds)> = None;
@@ -188,6 +186,10 @@ pub fn clamp_window_rect_to_monitors(
         let my0 = i64::from(monitor.y);
         let my1 = my0 + i64::from(monitor.height);
 
+        // Shrinking a window anchored on a disconnected left display can hide its entire titlebar.
+        let strip_x1 = strip_x0 + i64::from(saved.width.min(monitor.width));
+        let strip_y1 =
+            strip_y0 + i64::from(saved.height.min(monitor.height)).min(TITLEBAR_STRIP_HEIGHT);
         let overlap_x = (strip_x1.min(mx1) - strip_x0.max(mx0)).max(0);
         let overlap_y = (strip_y1.min(my1) - strip_y0.max(my0)).max(0);
         if overlap_x >= MIN_VISIBLE_TITLEBAR_WIDTH && overlap_y >= MIN_VISIBLE_TITLEBAR_HEIGHT {

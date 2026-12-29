@@ -254,22 +254,8 @@ class PackageShellTests(unittest.TestCase):
 
     def test_dry_run_and_nsis_dry_run_succeed(self) -> None:
         bash = _require_bash()
-        extra_args: list[str] = []
-        if not (REPO_ROOT / "work" / "Data" / "BasicData").is_dir():
-            dry_data = self.root / "dry_data"
-            for rel in release_data.read_manifest(MANIFEST_PATH):
-                target = dry_data.joinpath(*Path(rel).parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(b"x")
-            dry_sys = self.root / "dry_saves" / "System.sav"
-            dry_sys.parent.mkdir(parents=True, exist_ok=True)
-            dry_sys.write_bytes(b"clean-system-save")
-            extra_args = [
-                "--data-root",
-                str(dry_data),
-                "--system-save",
-                str(dry_sys),
-            ]
+        _, dry_data, dry_sys = self._create_mock_unpacked_data()
+        extra_args = ["--data-root", str(dry_data), "--system-save", str(dry_sys)]
 
         portable = subprocess.run(
             [bash, str(SCRIPT_PATH), "--dry-run", *extra_args],
@@ -495,6 +481,7 @@ class PackageShellTests(unittest.TestCase):
         setup_hash = hashlib.sha256(setup_path.read_bytes()).hexdigest()
         with zipfile.ZipFile(zip_path) as archive:
             self.assertEqual(archive.comment, package_id.encode("ascii"))
+            self.assertNotIn(f"{package_name}/.imouto-installed", archive.namelist())
         _, version_block = build_manifest._pe_version(
             setup_path.read_bytes(), version, installer=True
         )
@@ -792,8 +779,22 @@ class PackageShellTests(unittest.TestCase):
         self.assertIn(r'Delete "$INSTDIR\Imouto Life.exe"', nsi_text)
         self.assertIn(r'Delete "$INSTDIR\PLAYER_GUIDE.md"', nsi_text)
         self.assertIn(r'Delete "$INSTDIR\README.md"', nsi_text)
-        self.assertIn(r'Delete "$INSTDIR\LICENSE"', nsi_text)
-        self.assertIn(r'Rename "$INSTDIR\Data\Save" "$INSTDIR\.save-keep"', nsi_text)
+        self.assertEqual(
+            r'Delete "$INSTDIR\LICENSE"' in nsi_text, (REPO_ROOT / "LICENSE").is_file()
+        )
+        self.assertIn(r'FileOpen $0 "$INSTDIR\.imouto-installed" w', nsi_text)
+        self.assertNotIn("File /r", nsi_text)
+        self.assertIn(r'File "${SOURCE_DIR}\Data\BasicData\Game.dat"', nsi_text)
+        self.assertIn(r'IfFileExists "$INSTDIR\Data\Save\System.sav" system_ready', nsi_text)
+        self.assertIn(r'Rename "$1" "$INSTDIR\Data\Save\System.sav"', nsi_text)
+        self.assertNotIn(r'Rename "$INSTDIR', nsi_text)
+        self.assertNotIn("RMDir /r", nsi_text)
+        uninstall = nsi_text.split('Section "Uninstall"', 1)[1]
+        self.assertNotIn(r"$INSTDIR\Data\Save", uninstall)
+        self.assertNotIn(r"$INSTDIR\.save-keep", uninstall)
+        self.assertIn(r'Delete "$INSTDIR\Data\media.pak"', uninstall)
+        self.assertIn(r'Delete "$INSTDIR\Data\BasicData\Game.dat"', uninstall)
+        self.assertNotRegex(uninstall, r'(?im)^\s*Delete .*[?*]')
 
     def test_media_pack_bin_env_override_with_spaces_and_invalid_error(self) -> None:
         bash = _require_bash()

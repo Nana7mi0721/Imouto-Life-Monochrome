@@ -166,6 +166,9 @@ validate_version_code() {
         ''|*[!0-9]*)
             die "invalid --version-code: $code (expected integer >= 106)" ;;
     esac
+    if [ "${#code}" -gt 10 ] || [ "$((10#$code))" -gt 2100000000 ]; then
+        die "invalid --version-code (maximum 2100000000)"
+    fi
     if [ "$((10#$code))" -lt 106 ]; then
         die "invalid --version-code: $code (must be >= 106 to upgrade over v0.1.5 versionCode=105)"
     fi
@@ -624,75 +627,40 @@ find_media_raw_bin() {
     return 1
 }
 
+find_build_tool() {
+    local name="$1" candidate dir
+    local names=("$name")
+    if is_windows_host; then
+        if [ "$name" = "apksigner" ]; then
+            names=("apksigner.bat" "$name")
+        else
+            names=("$name.exe" "$name")
+        fi
+    fi
+    if [ -n "$SDK_DIR" ]; then
+        while IFS= read -r dir; do
+            for candidate in "${names[@]}"; do
+                if [ -f "$dir/$candidate" ] && { [ -x "$dir/$candidate" ] || [[ "$candidate" == *.bat ]]; }; then
+                    printf '%s\n' "$dir/$candidate"
+                    return 0
+                fi
+            done
+        done < <(printf '%s\n' "$SDK_DIR"/build-tools/* | sort -Vr)
+    fi
+    for candidate in "${names[@]}"; do
+        command -v "$candidate" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 APKSIGNER_BIN=""
 find_apksigner() {
-    APKSIGNER_BIN=""
-    local candidate bt_dir d resolved
-
     if [ -n "${APKSIGNER:-}" ]; then
-        candidate="$(to_posix_path "$APKSIGNER")"
-        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]] || [[ "$candidate" == *.cmd ]]; }; then
-            APKSIGNER_BIN="$candidate"
-            return 0
-        fi
-        return 1
-    fi
-
-    local sdk_roots=()
-    [ -n "${SDK_DIR:-}" ] && sdk_roots+=("$SDK_DIR")
-    [ -n "${ANDROID_SDK_ROOT:-}" ] && sdk_roots+=("$(to_posix_path "$ANDROID_SDK_ROOT")")
-    [ -n "${ANDROID_HOME:-}" ] && sdk_roots+=("$(to_posix_path "$ANDROID_HOME")")
-
-    local sdk_root
-    for sdk_root in "${sdk_roots[@]}"; do
-        bt_dir="$sdk_root/build-tools"
-        [ -d "$bt_dir" ] || continue
-        local versions=()
-        local v
-        shopt -s nullglob
-        for v in "$bt_dir"/*; do
-            [ -d "$v" ] && versions+=("$v")
-        done
-        shopt -u nullglob
-        if [ "${#versions[@]}" -gt 0 ]; then
-            while IFS= read -r d; do
-                [ -n "$d" ] || continue
-                if is_windows_host; then
-                    for candidate in "$d/apksigner.bat" "$d/apksigner"; do
-                        if [ -f "$candidate" ] && { [ -x "$candidate" ] || [[ "$candidate" == *.bat ]]; }; then
-                            APKSIGNER_BIN="$candidate"
-                            return 0
-                        fi
-                    done
-                else
-                    for candidate in "$d/apksigner" "$d/apksigner.bat"; do
-                        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-                            APKSIGNER_BIN="$candidate"
-                            return 0
-                        fi
-                    done
-                fi
-            done < <(printf '%s\n' "${versions[@]}" | sort -Vr)
-        fi
-    done
-
-    if is_windows_host; then
-        for candidate in apksigner.bat apksigner; do
-            resolved="$(command -v "$candidate" 2>/dev/null || true)"
-            if [ -n "$resolved" ]; then
-                APKSIGNER_BIN="$resolved"
-                return 0
-            fi
-        done
+        APKSIGNER_BIN="$(to_posix_path "$APKSIGNER")"
+        [ -f "$APKSIGNER_BIN" ] && { [ -x "$APKSIGNER_BIN" ] || [[ "$APKSIGNER_BIN" == *.bat || "$APKSIGNER_BIN" == *.cmd ]]; }
     else
-        resolved="$(command -v apksigner 2>/dev/null || true)"
-        if [ -n "$resolved" ]; then
-            APKSIGNER_BIN="$resolved"
-            return 0
-        fi
+        APKSIGNER_BIN="$(find_build_tool apksigner)"
     fi
-
-    return 1
 }
 
 verify_release_apk_cert() {
@@ -708,36 +676,28 @@ verify_release_apk_cert() {
         esac
     fi
 
-    local verify_output status
-    set +e
-    verify_output="$("$APKSIGNER_BIN" verify --print-certs "$apk_arg" 2>&1)"
-    status=$?
-    set -e
-    if [ "$status" -ne 0 ]; then
-        die "apksigner verify failed for $apk_path (exit $status):"$'\n'"$verify_output"
-    fi
-
-    local raw_digest actual_sha256
-    raw_digest="$(printf '%s\n' "$verify_output" \
-        | tr -d '\r' \
-        | { grep -iE '^[[:space:]]*Signer[[:space:]]+#1[[:space:]]+certificate[[:space:]]+SHA-256[[:space:]]+digest:' || true; } \
-        | head -n 1 \
-        | sed 's/^[^:]*:[[:space:]]*//' \
-        | tr -d '[:space:]')"
-
-    if [ -z "$raw_digest" ]; then
-        die "could not parse 'Signer #1 certificate SHA-256 digest:' from apksigner output:"$'\n'"$verify_output"
-    fi
-
-    if ! actual_sha256="$(normalize_cert_sha256 "$raw_digest")"; then
-        die "apksigner returned invalid Signer #1 SHA-256 digest '$raw_digest'"
-    fi
-
-    if [ "$actual_sha256" != "$expected_sha256" ]; then
-        die "APK signing certificate SHA-256 mismatch (incompatible with v0.1.5 upgrade signature):"$'\n'"  actual  : $actual_sha256"$'\n'"  expected: $expected_sha256 ($EXPECTED_CERT_SHA256_SOURCE)"
-    fi
-
-    echo "verified APK signing cert SHA-256: $actual_sha256 ($EXPECTED_CERT_SHA256_SOURCE)"
+    local verify_output line digest="" subjects=0 signers=0
+    verify_output="$("$APKSIGNER_BIN" verify --print-certs "$apk_arg" 2>&1)" || \
+        die "apksigner verify failed for release APK"
+    # Never echo certificate subjects or diagnostics that may contain signing paths.
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        case "$line" in
+            "Signer #"*" certificate DN: "*)
+                subjects=$((subjects + 1))
+                [[ "$line" == "Signer #1 certificate DN: "?* ]] || die "expected exactly one APK signer"
+                if printf '%s\n' "$line" | grep -qiE 'android[[:space:]]*debug'; then
+                    die "Android debug signing certificate refused"
+                fi ;;
+            "Signer #"*" certificate SHA-256 digest: "*)
+                signers=$((signers + 1))
+                [[ "$line" == "Signer #1 certificate SHA-256 digest: "* ]] || die "expected exactly one APK signer"
+                digest="$(normalize_cert_sha256 "${line#*: }")" || die "invalid APK certificate digest" ;;
+        esac
+    done <<< "$verify_output"
+    [ "$signers" -eq 1 ] && [ "$subjects" -eq 1 ] || die "expected exactly one APK signer with a certificate subject and digest"
+    [ "$digest" = "$expected_sha256" ] || die "APK signing certificate SHA-256 mismatch ($EXPECTED_CERT_SHA256_SOURCE)"
+    echo "verified APK signing cert SHA-256 ($EXPECTED_CERT_SHA256_SOURCE)"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -827,22 +787,22 @@ fi
 KEYSTORE_PATH=""
 if [ -n "$KEYSTORE_OPT" ]; then
     KEYSTORE_PATH="$(abs_path "$KEYSTORE_OPT")"
-    [ -f "$KEYSTORE_PATH" ] || die "keystore file not found: $KEYSTORE_PATH"
+    [ -f "$KEYSTORE_PATH" ] || die "keystore file not found"
 elif [ -n "${IMOUTO_KEYSTORE_FILE:-}" ]; then
     KEYSTORE_PATH="$(abs_path "$IMOUTO_KEYSTORE_FILE")"
-    [ -f "$KEYSTORE_PATH" ] || die "IMOUTO_KEYSTORE_FILE does not exist: $KEYSTORE_PATH"
+    [ -f "$KEYSTORE_PATH" ] || die "IMOUTO_KEYSTORE_FILE does not exist"
 fi
 
 KEY_ALIAS="${KS_USER_OPT:-${IMOUTO_KEY_ALIAS:-}}"
 KEYSTORE_PASS=""
 if [ -n "$KS_PASS_FILE_OPT" ]; then
     KS_PASS_FILE="$(abs_path "$KS_PASS_FILE_OPT")"
-    [ -f "$KS_PASS_FILE" ] || die "--ks-pass-file file not found: $KS_PASS_FILE"
-    [ -r "$KS_PASS_FILE" ] || die "--ks-pass-file is not readable: $KS_PASS_FILE"
+    [ -f "$KS_PASS_FILE" ] || die "--ks-pass-file file not found"
+    [ -r "$KS_PASS_FILE" ] || die "--ks-pass-file is not readable"
     IFS= read -r KEYSTORE_PASS < "$KS_PASS_FILE" || [ -n "$KEYSTORE_PASS" ] || \
-        die "--ks-pass-file is empty or first line is empty: $KS_PASS_FILE"
+        die "--ks-pass-file is empty or first line is empty"
     KEYSTORE_PASS="${KEYSTORE_PASS%$'\r'}"
-    [ -n "$KEYSTORE_PASS" ] || die "--ks-pass-file first line is empty: $KS_PASS_FILE"
+    [ -n "$KEYSTORE_PASS" ] || die "--ks-pass-file first line is empty"
 fi
 if [ -z "$KEYSTORE_PASS" ]; then
     KEYSTORE_PASS="${IMOUTO_KEYSTORE_PASSWORD:-}"
@@ -855,6 +815,10 @@ if [ "$SKIP_GRADLE" -eq 0 ]; then
     fi
     if [ -z "$KEY_ALIAS" ]; then
         die "Android shell packaging is release-only and requires --ks-user <alias> (or IMOUTO_KEY_ALIAS)"
+    fi
+    if [ "$(printf '%s' "$KEY_ALIAS" | tr '[:upper:]' '[:lower:]')" = "androiddebugkey" ] || \
+        [ "$(basename -- "$KEYSTORE_PATH" | tr '[:upper:]' '[:lower:]')" = "debug.keystore" ]; then
+        die "Android debug signing credentials refused"
     fi
     if [ -z "$KEYSTORE_PASS" ]; then
         die "Android shell packaging is release-only and requires IMOUTO_KEYSTORE_PASSWORD env var or --ks-pass-file <file>"
@@ -1036,7 +1000,7 @@ SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
 echo "==> wolf-shell Android APK packager (release-only)"
 echo "    version     : $VERSION (release, task=$GRADLE_TASK)"
 echo "    version-code: $VERSION_CODE"
-echo "    cert-sha256 : $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
+echo "    cert-sha256 : $EXPECTED_CERT_SHA256_SOURCE"
 echo "    data-root   : $DATA_ROOT"
 echo "    system-save : $SYSTEM_SAVE ($SYSTEM_SAVE_SOURCE)"
 echo "    media-pak   : $MEDIA_PAK_SRC ($MEDIA_PAK_MODE)"
@@ -1214,7 +1178,9 @@ PY
     if [ "$SKIP_GRADLE" -eq 1 ]; then
         echo "    would skip APK export and SHA256SUMS.txt (--skip-gradle)"
     else
-        echo "    would copy APK: <gradle-output> -> $APK_PATH"
+        echo "    would verify  : aapt2 dump badging (release ID, version, API 26, arm64-v8a)"
+        echo "    would verify  : zipalign -c -P 16 4 and every ELF LOAD segment (16 KB)"
+        echo "    would copy APK: <verified-gradle-output> -> $APK_PATH"
         echo "    would inspect : lib/arm64-v8a/libwolf_shell.so, uncompressed assets/Data/media.pak,"
         echo "                    assets/Data/staging_manifest.txt, assets/Data/.staging_stamp,"
         echo "                    assets/Data/Save/System.sav, zero SaveData*.sav"
@@ -1223,7 +1189,7 @@ PY
         else
             echo "    apksigner     : not detected (real run requires apksigner to verify release APK cert)"
         fi
-        echo "    would verify  : apksigner certificate SHA-256 == $ACTIVE_EXPECTED_CERT_SHA256 ($EXPECTED_CERT_SHA256_SOURCE)"
+        echo "    would verify  : apksigner certificate SHA-256 ($EXPECTED_CERT_SHA256_SOURCE)"
         echo "    would write   : $SUMS_PATH (LF, double-space SHA-256)"
         echo "    would run     : $PYTHON_BIN tools/release_audit.py --dist $OUT_DIR --platform android-shell"
     fi
@@ -1231,7 +1197,11 @@ PY
     exit 0
 fi
 
-# 5. Real run: install strict EXIT cleanup trap before creating any staged or temp files.
+# Only clean up a tree created by this invocation.
+if [ -e "$STAGE_DATA_DIR" ] || [ -L "$STAGE_DATA_DIR" ] || [ -L "$ASSETS_DIR" ]; then
+    die "refusing to overwrite existing or linked Android asset staging directory"
+fi
+STAGE_OWNED=0
 if [ -d "$ASSETS_DIR" ]; then
     ASSETS_DIR_EXISTED=1
 else
@@ -1240,8 +1210,8 @@ fi
 
 cleanup() {
     local expected actual
-    expected="$(realpath -m -- "$REPO/android-shell/app/src/main/assets/Data")"
-    if [ -n "${STAGE_DATA_DIR:-}" ] && { [ -d "$STAGE_DATA_DIR" ] || [ -e "$STAGE_DATA_DIR" ]; }; then
+    expected="$REPO/android-shell/app/src/main/assets/Data"
+    if [ "$STAGE_OWNED" -eq 1 ] && [ -d "$STAGE_DATA_DIR" ] && [ ! -L "$STAGE_DATA_DIR" ]; then
         actual="$(realpath -m -- "$STAGE_DATA_DIR")"
         if [ "$actual" = "$expected" ]; then
             rm -rf -- "$actual"
@@ -1390,10 +1360,9 @@ esac
 
 # 8. Stage non-media data, embed media.pak, generate staging_manifest.txt & .staging_stamp, and audit.
 echo "==> Step 3/5: staging Data into $STAGE_DATA_DIR"
-if [ -e "$STAGE_DATA_DIR" ]; then
-    rm -rf -- "$STAGE_DATA_DIR"
-fi
 mkdir -p "$ASSETS_DIR"
+mkdir "$STAGE_DATA_DIR" || die "Android staging directory already in use"
+STAGE_OWNED=1
 
 STAGE_ARGS=(
     "$(to_native_path "$RELEASE_DATA_TOOL")" stage
@@ -1486,7 +1455,14 @@ if save_entries != ["Save/System.sav"]:
 if "Lolita.ttf" not in entry_names:
     fail("staged Data is missing required font Lolita.ttf")
 
-manifest_lines = ["# Generated by tools/package-shell-android.sh\n"]
+# Include content in the stamp even when an update preserves names and byte sizes.
+payload_hash = hashlib.sha256()
+for rel, _ in entries:
+    with (stage_dir / rel).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            payload_hash.update(chunk)
+manifest_lines = ["# Generated by tools/package-shell-android.sh\n",
+                  f"# staged-sha256 {payload_hash.hexdigest()}\n"]
 for rel, size in entries:
     manifest_lines.append(f"{rel}\t{size}\n")
 manifest_text = "".join(manifest_lines)
@@ -1624,124 +1600,33 @@ echo "    Gradle      : $GRADLE_CMD $GRADLE_TASK --no-daemon"
     "$GRADLE_CMD" "$GRADLE_TASK" --no-daemon
 )
 
-BUILT_APK=""
 APK_CANDIDATE_DIR="$ANDROID_SHELL_DIR/app/build/outputs/apk/release"
-if [ -f "$APK_CANDIDATE_DIR/app-release.apk" ]; then
-    BUILT_APK="$APK_CANDIDATE_DIR/app-release.apk"
-else
-    BUILT_APK="$(find "$APK_CANDIDATE_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' 2>/dev/null | LC_ALL=C sort | head -n1 || true)"
-fi
-[ -n "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
+BUILT_APK="$APK_CANDIDATE_DIR/app-release.apk"
+[ -f "$BUILT_APK" ] && [ ! -L "$BUILT_APK" ] && [ -s "$BUILT_APK" ] || \
     die "signed release APK not found in $APK_CANDIDATE_DIR (check signing credentials)"
 
-mkdir -p "$OUT_DIR"
-cp -f -- "$BUILT_APK" "$APK_PATH"
-[ -s "$APK_PATH" ] || die "failed to copy APK to: $APK_PATH"
-
-# 10. Inspect APK archive contents, generate SHA256SUMS.txt, and audit output dir.
 echo "==> Step 5/5: verifying APK, writing SHA256SUMS.txt, and auditing $OUT_DIR"
-"$PYTHON_BIN" - \
-    "$(to_native_path "$APK_PATH")" \
-    "${ANDROID_EXCLUDED_FONTS[@]}" <<'PY'
-import re
-import sys
-import zipfile
-from pathlib import Path, PurePosixPath
-
-apk_path = Path(sys.argv[1]).resolve()
-excluded_fonts = {name.casefold() for name in sys.argv[2:]}
-SAVEDATA_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
-
-
-def fail(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(1)
-
-
-with zipfile.ZipFile(apk_path, "r") as zf:
-    bad = zf.testzip()
-    if bad is not None:
-        fail(f"APK zip integrity check failed on entry: {bad}")
-
-    entries = {
-        info.filename.replace("\\", "/"): info
-        for info in zf.infolist()
-        if not info.filename.endswith("/")
-    }
-
-    so_key = "lib/arm64-v8a/libwolf_shell.so"
-    if so_key not in entries or entries[so_key].file_size <= 0:
-        fail(f"APK is missing non-empty {so_key}")
-
-    media_key = "assets/Data/media.pak"
-    if media_key not in entries or entries[media_key].file_size <= 0:
-        fail(f"APK is missing non-empty {media_key}")
-    if entries[media_key].compress_type != zipfile.ZIP_STORED:
-        fail(
-            f"{media_key} must be stored uncompressed (compress_type=0), "
-            f"got {entries[media_key].compress_type}"
-        )
-
-    for required in (
-        "assets/Data/staging_manifest.txt",
-        "assets/Data/.staging_stamp",
-        "assets/Data/Save/System.sav",
-        "assets/Data/Lolita.ttf",
-    ):
-        if required not in entries or entries[required].file_size <= 0:
-            fail(f"APK is missing non-empty required asset: {required}")
-
-    manifest_raw = zf.read("assets/Data/staging_manifest.txt").decode("utf-8")
-    listed = 0
-    for raw_line in manifest_raw.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "\t" not in line:
-            fail(f"staging_manifest.txt line missing tab size: {line!r}")
-        rel, size_str = line.split("\t", 1)
-        expected_size = int(size_str)
-        apk_asset = f"assets/Data/{rel}"
-        if apk_asset not in entries:
-            fail(f"APK missing asset declared in staging_manifest.txt: {apk_asset}")
-        if entries[apk_asset].file_size != expected_size:
-            fail(
-                f"APK asset size mismatch for {apk_asset}: "
-                f"manifest={expected_size}, apk={entries[apk_asset].file_size}"
-            )
-        listed += 1
-
-    save_entries: list[str] = []
-    for name in sorted(entries):
-        if not name.startswith("assets/Data/"):
-            continue
-        rel = name[len("assets/Data/"):]
-        base = PurePosixPath(name).name
-        lower = base.casefold()
-        if SAVEDATA_RE.match(base) or lower.endswith(".prev") or lower == "_bg_resume.sav":
-            fail(f"APK contains forbidden save artifact: {name}")
-        if lower in excluded_fonts:
-            fail(f"APK contains excluded desktop font: {name}")
-        if rel.split("/", 1)[0].casefold() == "save":
-            save_entries.append(name)
-
-    if save_entries != ["assets/Data/Save/System.sav"]:
-        fail(
-            "APK assets/Data/Save/ must contain only System.sav, "
-            f"found: {save_entries}"
-        )
-
-print(
-    f"verified APK: {apk_path.name} ({apk_path.stat().st_size} bytes, "
-    f"manifest_entries={listed}, media.pak=stored/{entries[media_key].file_size}B)"
-)
-PY
-
+CANDIDATE="$TMP_WORK_DIR/$APK_NAME"
+cp -- "$BUILT_APK" "$CANDIDATE"
+CANDIDATE_NATIVE="$(to_native_path "$CANDIDATE")"
 if ! find_apksigner; then
     die "apksigner not found (checked APKSIGNER, Android SDK build-tools, and PATH); required to verify release APK certificate fingerprint"
 fi
 echo "    apksigner   : $APKSIGNER_BIN"
-verify_release_apk_cert "$APK_PATH" "$ACTIVE_EXPECTED_CERT_SHA256"
+verify_release_apk_cert "$CANDIDATE" "$ACTIVE_EXPECTED_CERT_SHA256"
+AAPT2_BIN="$(find_build_tool aapt2)" || die "aapt2 not found in SDK build-tools or PATH"
+ZIPALIGN_BIN="$(find_build_tool zipalign)" || die "zipalign not found in SDK build-tools or PATH"
+"$AAPT2_BIN" dump badging "$CANDIDATE_NATIVE" >"$TMP_WORK_DIR/badging.txt" || die "aapt2 dump badging failed"
+"$ZIPALIGN_BIN" -c -P 16 4 "$CANDIDATE_NATIVE" || die "APK zipalign 16 KB check failed (requires build-tools 35+)"
+echo "verified APK zipalign -c -P 16 4"
+"$PYTHON_BIN" "$(to_native_path "$RELEASE_AUDIT_TOOL")" --dist "$CANDIDATE_NATIVE" --platform android-shell
+"$PYTHON_BIN" "$(to_native_path "$REPO/tools/package/android_apk.py")" \
+    "$CANDIDATE_NATIVE" "$(to_native_path "$STAGE_DATA_DIR")" \
+    "$(to_native_path "$TMP_WORK_DIR/badging.txt")" "$VERSION" "$VERSION_CODE"
+
+mkdir -p "$OUT_DIR"
+cp -f -- "$CANDIDATE" "$APK_PATH"
+[ -s "$APK_PATH" ] || die "failed to copy APK to: $APK_PATH"
 
 "$PYTHON_BIN" - \
     "$(to_native_path "$SUMS_PATH")" \

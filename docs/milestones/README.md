@@ -1,6 +1,6 @@
 # 里程碑研发记录（docs/milestones）
 
-本目录归档项目从 M0 数据勘察至 M12 五端发行准备的专题研发记录、设计草稿与阶段性验证报告。
+本目录归档项目从 M0 数据勘察至 M13 三端候选包准备的专题研发记录、设计草稿与阶段性验证报告。
 
 > **阅读说明**：本目录文档记录各里程碑攻坚时的一手推导过程与设计决策。如需查询当前实现的最新事实标准，请优先查阅根目录 [HANDOFF_M0.md](../HANDOFF_M0.md) 与 [engine/](../engine/README.md)。
 
@@ -52,3 +52,7 @@
 
 ### M12 启动、保档与版本管理
 - [M12_STARTUP_SAVES_BUILDS.md](M12_STARTUP_SAVES_BUILDS.md) 记录路径与迁移、导入恢复、候选包身份、分发范围和开发检查结果。
+
+### M13 Windows、Android 与 iOS 候选包准备
+
+- [M13_PLATFORM_CANDIDATES.md](M13_PLATFORM_CANDIDATES.md) 记录安装器保档、正式包校验、iOS 注入、开发门禁及尚未完成的设备验收。

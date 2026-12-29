@@ -188,6 +188,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 [ -s "$SRC_A" ] || die "expected static library missing or empty after cargo build: $SRC_A"
+xcrun lipo -verify_arch arm64 "$SRC_A" || die "static library is missing arm64: $SRC_A"
+echo "==> verified arm64 static library"
 
 FINAL_A="$SRC_A"
 if [ -n "$ABS_OUT_DIR" ]; then

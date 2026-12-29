@@ -378,10 +378,9 @@ echo "==> packaging engine-only IPA from $APP_DIR"
     "$(to_native_path "$OUT_DIR")" \
     "$(to_native_path "$IPA_PATH")" \
     "$(to_native_path "$SUMS_PATH")" \
-    "$IPA_NAME" <<'PY'
+    "$IPA_NAME" "$VERSION" "$BUILD_NUMBER" <<'PY'
 import hashlib
 import os
-import plistlib
 import re
 import shutil
 import stat
@@ -390,6 +389,9 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, "tools/package")
+from ios_inject_data import audit_engine
 
 app_dir = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
@@ -423,23 +425,8 @@ if (app_dir / "Data").exists() or (app_dir / "Data").is_symlink():
         "remove game Data from .app (inject private Data later with tools/inject-ios-data.sh)"
     )
 
-plist_path = app_dir / "Info.plist"
-try:
-    with plist_path.open("rb") as handle:
-        info_plist = plistlib.load(handle)
-except Exception as error:
-    fail(f"cannot parse app Info.plist ({plist_path}): {error}")
-if not isinstance(info_plist, dict):
-    fail("app Info.plist root must be a dictionary")
-exec_name = info_plist.get("CFBundleExecutable")
-if isinstance(exec_name, str) and not exec_name.startswith("$(") and exec_name != "ImoutoLife":
-    fail(
-        f"Info.plist CFBundleExecutable={exec_name!r} does not match packaged binary 'ImoutoLife'"
-    )
-
-resolved_root = app_dir.resolve()
 dir_entries: list[tuple[str, float]] = []
-file_entries: list[tuple[str, Path | bytes, float, int]] = []
+file_entries: list[tuple[str, Path, float, int]] = []
 saw_top_dir = False
 
 for root, dirnames, filenames in os.walk(app_dir, followlinks=False):
@@ -457,12 +444,7 @@ for root, dirnames, filenames in os.walk(app_dir, followlinks=False):
         if SAVEDATA_RE.match(dirname) or dirname.lower().endswith(".sav"):
             fail(f"forbidden save artifact name in .app directory tree: {rel}")
         if full.is_symlink():
-            dirnames.remove(dirname)
-            target_bytes = os.readlink(full).encode("utf-8")
-            resolved_link = (full.parent / os.readlink(full)).resolve()
-            if not resolved_link.is_relative_to(resolved_root):
-                fail(f"symlink escapes .app bundle: {rel} -> {os.readlink(full)}")
-            file_entries.append((rel, target_bytes, full.lstat().st_mtime, stat.S_IFLNK | 0o777))
+            fail(f"unexpected symlink in static iOS shell: {rel}")
 
     rel_dir_arc = (
         f"Payload/ImoutoLife.app/{rel_root.as_posix()}/"
@@ -482,12 +464,7 @@ for root, dirnames, filenames in os.walk(app_dir, followlinks=False):
         if SAVEDATA_RE.match(filename) or lower.endswith(".sav") or lower.endswith(".sav.prev"):
             fail(f"forbidden save artifact inside .app: {rel}")
         if full.is_symlink():
-            link_text = os.readlink(full)
-            resolved_link = (full.parent / link_text).resolve()
-            if not resolved_link.is_relative_to(resolved_root):
-                fail(f"symlink escapes .app bundle: {rel} -> {link_text}")
-            file_entries.append((rel, link_text.encode("utf-8"), full.lstat().st_mtime, stat.S_IFLNK | 0o777))
-            continue
+            fail(f"unexpected symlink in static iOS shell: {rel}")
         st = full.stat()
         if not stat.S_ISREG(st.st_mode):
             fail(f"non-regular file inside .app: {rel}")
@@ -527,32 +504,18 @@ try:
             info = zipfile.ZipInfo(arcname, date_time=zip_datetime(mtime))
             info.create_system = 3
             info.external_attr = (mode & 0xFFFF) << 16
-            if (mode & 0o170000) == stat.S_IFLNK or PurePosixPath(rel).suffix.lower() in (".png", ".car", ".pak"):
+            if PurePosixPath(rel).suffix.lower() in (".png", ".car", ".pak"):
                 info.compress_type = zipfile.ZIP_STORED
             else:
                 info.compress_type = zipfile.ZIP_DEFLATED
-            if isinstance(source, bytes):
-                archive.writestr(info, source)
-            else:
-                with archive.open(info, "w") as dst, source.open("rb") as src:
-                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            with archive.open(info, "w") as dst, source.open("rb") as src:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
 
     with zipfile.ZipFile(tmp_zip, "r") as archive:
         bad = archive.testzip()
         if bad is not None:
             fail(f"IPA CRC verification failed on entry: {bad}")
-        infos = {info.filename: info for info in archive.infolist()}
-        exe_info = infos.get("Payload/ImoutoLife.app/ImoutoLife")
-        if exe_info is None:
-            fail("packaged IPA missing Payload/ImoutoLife.app/ImoutoLife")
-        if exe_info.create_system != 3 or ((exe_info.external_attr >> 16) & 0o111) == 0:
-            fail("packaged main executable lost Unix executable permissions")
-        for name in archive.namelist():
-            normalized = name.replace("\\", "/")
-            if "\\" in name or ".." in PurePosixPath(normalized).parts:
-                fail(f"unsafe member path in IPA: {name!r}")
-            if normalized.startswith("Payload/ImoutoLife.app/Data/") or normalized == "Payload/ImoutoLife.app/Data":
-                fail(f"engine-only IPA must not contain Data/: {name}")
+        audit_engine(archive, package_version=sys.argv[6], build_number=sys.argv[7])
 
     os.replace(tmp_zip, ipa_path)
 finally:

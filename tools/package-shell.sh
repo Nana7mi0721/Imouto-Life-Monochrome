@@ -198,29 +198,41 @@ FunctionEnd
 Section "游戏文件" SEC_GAME
     SectionIn RO
     SetShellVarContext current
-    SetOutPath "$INSTDIR"
-    SetOverwrite on
+    SetOverwrite try
+    @CHECK_INSTALL_DIRS@
 
+    ; An interrupted legacy install may have left the only system save elsewhere.
+    IfFileExists "$INSTDIR\Data\Save\System.sav\*.*" install_failed
+    IfFileExists "$INSTDIR\Data\Save\System.sav" system_ready
+    IfFileExists "$INSTDIR\.save-keep" recovery_required
+    IfFileExists "$INSTDIR\Data\Save\System.sav.*" recovery_required
+    IfFileExists "$INSTDIR\Data\Save\.imouto-import-*" recovery_required
+    IfFileExists "$INSTDIR\Data\Save\.imouto-migration-pending" recovery_required
+
+    ; Rename without /REBOOTOK publishes a complete seed only if the target is still absent.
     ClearErrors
+    CreateDirectory "$INSTDIR\Data\Save"
+    IfErrors install_failed
+    GetTempFileName $1 "$INSTDIR\Data\Save"
+    IfErrors install_failed
+    File /oname=$1 "${SOURCE_DIR}\Data\Save\System.sav"
+    IfErrors install_failed
+    Rename "$1" "$INSTDIR\Data\Save\System.sav"
+    IfErrors install_failed
+
+    system_ready:
+    ClearErrors
+    SetOutPath "$INSTDIR"
+    IfErrors install_failed
     FileOpen $0 "$INSTDIR\.imouto-installed" w
-    IfErrors 0 +2
-        Abort "无法写入安装标记。请确认当前用户可写入 $INSTDIR。"
+    IfErrors install_failed
     FileClose $0
-
-    ; Preserve the previous System.sav while the replacement files are copied.
-    IfFileExists "$INSTDIR\Data\Save\System.sav" 0 no_system_backup
-        Delete "$INSTDIR\Data\Save\System.sav.bak"
-        Rename "$INSTDIR\Data\Save\System.sav" "$INSTDIR\Data\Save\System.sav.bak"
-    no_system_backup:
-
-    File /r "${SOURCE_DIR}\*.*"
-
-    IfFileExists "$INSTDIR\Data\Save\System.sav.bak" 0 no_system_restore
-        Delete "$INSTDIR\Data\Save\System.sav"
-        Rename "$INSTDIR\Data\Save\System.sav.bak" "$INSTDIR\Data\Save\System.sav"
-    no_system_restore:
+    @INSTALL_PAYLOAD@
+    SetOutPath "$INSTDIR"
+    IfErrors install_failed
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
+    IfErrors install_failed
     WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -231,6 +243,14 @@ Section "游戏文件" SEC_GAME
     WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+    IfErrors install_failed
+    Goto install_done
+
+    recovery_required:
+        Abort "旧版系统档缺失。请先备份并核对 $INSTDIR\.save-keep 和 $INSTDIR\Data\Save 中的待恢复文件，再重试安装。"
+    install_failed:
+        Abort "安装未完成。请关闭游戏，检查 $INSTDIR 的写入权限和剩余空间后重试。旧存档和备份保留在原处。"
+    install_done:
 SectionEnd
 
 Section "开始菜单快捷方式" SEC_STARTMENU
@@ -259,46 +279,86 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    @CHECK_UNINSTALL_DIRS@
+    ClearErrors
+    @UNINSTALL_PAYLOAD@
 
+    ; Non-empty directories must stay in place.
+    ClearErrors
+    Delete "$INSTDIR\.imouto-installed"
+    IfErrors uninstall_failed
     Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
     Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
     RMDir "$SMPROGRAMS\${APP_NAME}"
     Delete "$DESKTOP\${APP_NAME}.lnk"
 
-    Delete "$INSTDIR\Imouto Life.exe"
-    Delete "$INSTDIR\.imouto-installed"
-    Delete "$INSTDIR\PLAYER_GUIDE.md"
-    Delete "$INSTDIR\README.md"
-    Delete "$INSTDIR\LICENSE"
-
-    ; Move the whole Save folder out of Data before removing release data.
-    ; This preserves System.sav and every numbered save. If the move fails
-    ; (for example because a save is locked), leave Data untouched rather
-    ; than risk deleting the player's progress.
-    IfFileExists "$INSTDIR\Data\Save" 0 uninstall_delete_data
-    ClearErrors
-    Rename "$INSTDIR\Data\Save" "$INSTDIR\.save-keep"
-    IfErrors uninstall_keep_data
-    RMDir /r "$INSTDIR\Data"
-    CreateDirectory "$INSTDIR\Data"
-    Rename "$INSTDIR\.save-keep" "$INSTDIR\Data\Save"
-    Goto uninstall_data_done
-
-    uninstall_delete_data:
-        RMDir /r "$INSTDIR\Data"
-        Goto uninstall_data_done
-
-    uninstall_keep_data:
-        ; Leave Data in place when the Save folder cannot be moved safely.
-
-    uninstall_data_done:
-
     Delete "$INSTDIR\uninstall.exe"
     DeleteRegKey HKCU "${UNINST_KEY}"
     DeleteRegKey HKCU "${APP_REG_KEY}"
     RMDir "$INSTDIR"
+    Goto uninstall_done
+    uninstall_failed:
+        Abort "卸载未完成。请关闭游戏，检查 $INSTDIR 的写入权限后重试。旧存档和备份保留在原处。"
+    uninstall_done:
 SectionEnd
 EOF
+    # Install and remove exactly the same files. NSIS File /r only reports failure after
+    # attempting the entire tree, which can overwrite later files after an earlier error.
+    "$PYTHON_BIN" - "$(py_path "$dst")" "$(py_path "$STAGE_DIR")" "$(py_path "$MANIFEST")" <<'PY'
+import os
+import sys
+from pathlib import Path, PureWindowsPath
+
+template, stage, manifest = map(Path, sys.argv[1:])
+allowed = {"Imouto Life.exe", "PLAYER_GUIDE.md", "README.md", "LICENSE", "Data/media.pak"}
+allowed.update("Data/" + entry for entry in manifest.read_text(encoding="utf-8").splitlines())
+files = []
+dirs = set()
+for file in sorted(stage.rglob("*")):
+    if not file.is_file():
+        continue
+    rel = file.relative_to(stage)
+    name = rel.as_posix()
+    if name == "Data/Save/System.sav":
+        continue
+    if (name not in allowed or name.casefold().startswith("data/save")
+            or any(c in name for c in '"$*?@\\:\r\n')):
+        raise SystemExit(f"invalid NSIS payload path: {rel}")
+    files.append(PureWindowsPath(rel))
+    dirs.update(PureWindowsPath(d) for d in rel.parents if d.parts)
+
+# Refuse junctions that could redirect writes or removals into a sibling backup.
+def check_dirs(paths, failure):
+    for directory in sorted(paths):
+        yield f'${{GetFileAttributes}} "$INSTDIR\\{directory}" "REPARSE_POINT" $3'
+        yield f'StrCmp $3 1 {failure}'
+        yield 'ClearErrors'
+
+install, uninstall = [], []
+parent = PureWindowsPath(".")
+for file in sorted(files, key=lambda p: (p.name != "Imouto Life.exe", p.parent.parts, p.name)):
+    if file.parent != parent:
+        parent = file.parent
+        install.extend([f'SetOutPath "$INSTDIR\\{parent}"', "IfErrors install_failed"])
+    install.extend([f'File "${{SOURCE_DIR}}\\{file}"', "IfErrors install_failed"])
+    uninstall.extend([f'Delete "$INSTDIR\\{file}"', "IfErrors uninstall_failed"])
+uninstall.extend(f'RMDir "$INSTDIR\\{d}"' for d in sorted(dirs, reverse=True))
+
+text = template.read_text(encoding="utf-8")
+for marker, lines in (
+    ("@CHECK_INSTALL_DIRS@", check_dirs(dirs | {PureWindowsPath("Data/Save")}, "install_failed")),
+    ("@CHECK_UNINSTALL_DIRS@", check_dirs(dirs, "uninstall_failed")),
+    ("@INSTALL_PAYLOAD@", install),
+    ("@UNINSTALL_PAYLOAD@", uninstall),
+):
+    if text.count(marker) != 1:
+        raise SystemExit(f"invalid NSIS template: {marker}")
+    text = text.replace(marker, "\n    ".join(lines))
+temp = template.with_name(template.name + ".new")
+with temp.open("x", encoding="utf-8", newline="") as stream:
+    stream.write(text)
+os.replace(temp, template)
+PY
 }
 
 need_arg() {

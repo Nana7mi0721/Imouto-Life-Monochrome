@@ -14,7 +14,7 @@ graph LR
     Root --> Frontend["frontend/ (纯 Rust wolf-shell)"]
     Root --> Release["release/ (三端打包与资产)"]
     Root --> Reviews["reviews/ (审查与修复台账)"]
-    Root --> Milestones["milestones/ (M0-M11 研发记录)"]
+    Root --> Milestones["milestones/ (M0-M13 研发记录)"]
     Root --> RE["re/ (逆向工程底稿)"]
     Root --> Research["research/ (调研与前置实验)"]
     Root --> Translations["translations/ (多语言 TSV)"]
@@ -148,13 +148,14 @@ graph LR
 
 ## 7. 历次里程碑研发记录（[milestones/](milestones/README.md)）
 
-收纳 M0~M11（含 M25 实机 UX）历次研发攻坚的一手技术备忘录：
+收纳 M0~M13（含 M25 实机 UX）历次研发攻坚的一手技术备忘录：
 
 - [milestones/README.md](milestones/README.md) — 里程碑总览
 - **日常与运行时（M2~M3）**：[M2_SLICE.md](milestones/M2_SLICE.md)、[M25_LIVE_UX.md](milestones/M25_LIVE_UX.md)、[M3_RUNTIME.md](milestones/M3_RUNTIME.md)、[M3_EVENT_GRAPH.md](milestones/M3_EVENT_GRAPH.md)、[M3_EVENT_MAP.md](milestones/M3_EVENT_MAP.md)、[M3_MAP_EVENTS.md](milestones/M3_MAP_EVENTS.md)、[M3_EVENT_INPUTS.md](milestones/M3_EVENT_INPUTS.md)、[M3_ENDINGS.md](milestones/M3_ENDINGS.md)、[M3_TITLE_UX.md](milestones/M3_TITLE_UX.md)、[M3_STRING_DECODE.md](milestones/M3_STRING_DECODE.md)、[M3_ASSET_REFS.md](milestones/M3_ASSET_REFS.md)、[M3_VARDB_BUG.md](milestones/M3_VARDB_BUG.md)、[M3_MANUAL_ALIGNMENT.md](milestones/M3_MANUAL_ALIGNMENT.md)
 - **对等与调优（M4）**：[M4_PARITY.md](milestones/M4_PARITY.md)、[M4_HUD.md](milestones/M4_HUD.md)、[M4_SETTINGS_UI.md](milestones/M4_SETTINGS_UI.md)、[M4_PERF.md](milestones/M4_PERF.md)、[M4_V8_AUDIT.md](milestones/M4_V8_AUDIT.md)
 - **超越与扩展（M5~M7）**：[M5_BEYOND.md](milestones/M5_BEYOND.md)、[M6_INPUT.md](milestones/M6_INPUT.md)、[M7_I18N.md](milestones/M7_I18N.md)、[M7_PATCH.md](milestones/M7_PATCH.md)、[M7_HOTKEYS.md](milestones/M7_HOTKEYS.md)
 - **前端与发包（M8~M11）**：[M8_FRONTEND_UX.md](milestones/M8_FRONTEND_UX.md)、[M9_PACKAGE_0.1.4.md](milestones/M9_PACKAGE_0.1.4.md)、[M10_PERF_0.1.5.md](milestones/M10_PERF_0.1.5.md)、[M10_QUICKDOCK_HIDPI_HFR.md](milestones/M10_QUICKDOCK_HIDPI_HFR.md)、[M11_IOS_RUST_METAL_SHELL.md](milestones/M11_IOS_RUST_METAL_SHELL.md)
+- **发行准备（M12~M13）**：[M12_STARTUP_SAVES_BUILDS.md](milestones/M12_STARTUP_SAVES_BUILDS.md)、[M13_PLATFORM_CANDIDATES.md](milestones/M13_PLATFORM_CANDIDATES.md)
 
 ---
 

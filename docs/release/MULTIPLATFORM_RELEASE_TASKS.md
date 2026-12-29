@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12 开发检查通过，M13–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12 开发检查通过，M13 进行中，M14–M17 待执行　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -80,6 +80,8 @@
   - 验收时逐项对照实际包内容。公开分发依据未确认的内容不进入公开交付清单。若 iOS 完整包因此无法交付，暂缓该端发布，禁止改发内部壳包。
 
 ## 3. M13 · Windows、Android 与 iOS
+
+2026-12-29 开始接续已有改动，分平台执行并独立审查。[开发检查与候选包记录](../milestones/M13_PLATFORM_CANDIDATES.md)区分合成测试、真实数据、正式包和设备验收；尚未完成的验收保持未勾选。
 
 - [ ] **M13-01 · P0 · Windows 打包负责人 · 修复升级和卸载保档**
   - `blocked_by` —　`write_scopes` `tools/package-shell.sh`、`tools/package/test_package_shell.py`、`tools/package/test_nsis_preservation.py`
