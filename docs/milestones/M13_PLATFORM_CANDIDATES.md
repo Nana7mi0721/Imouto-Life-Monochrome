@@ -1,12 +1,12 @@
 # M13 Windows、Android 与 iOS 候选包准备
 
-2026-12-29 接续 [M12](M12_STARTUP_SAVES_BUILDS.md)，推进[五端任务书](../release/MULTIPLATFORM_RELEASE_TASKS.md)的 M13。当前仍在开发验证阶段，任务书的六项验收保持未勾选。仓库版本仍为 0.1.5，未发布。
+2026-12-29 接续 [M12](M12_STARTUP_SAVES_BUILDS.md)，推进[五端任务书](../release/MULTIPLATFORM_RELEASE_TASKS.md)的 M13。复审发现的代码缺口已修复，最终独立代码复审通过；这不代表平台验收完成。按用户最新要求，暂停后续候选包构建与验收，任务书的六项验收保持未勾选。仓库版本仍为 0.1.5，未发布。
 
 ## 分工与证据
 
-Windows、Android、iOS 分别由独立执行代理处理，另设集成审查和原工作区门禁验证。子代理使用 `firten/gpt-6.3-astra`、`xhigh`，按文件划分写入范围。执行线程随后均收到服务端累计 100 次调用上限错误，新建接手线程也立即返回相同错误；主代理接手收尾和验证，独立集成审查未完成。接手时已有改动的快照保存在本地 `work/out/m13-checks/orchestrator-start/`，不包含无关归档。
+Windows、Android、iOS 分别由独立执行代理处理，另设集成审查和原工作区门禁验证。子代理使用 `firten/gpt-6.3-astra`、`xhigh`，按文件划分写入范围。首批执行线程收到服务端累计 100 次调用上限错误后，由主代理接手收尾和验证。随后通过本机 Codex CLI 0.180.0 建立六个独立线程，并实际验证同线程续接；会话记录确认模型和推理强度符合要求，均未压缩上下文，最高保守轮数为 73。原实现经两轮独立审查，修复后另设独立线程复核，最终报告为本地 `work/out/m13-checks/codex-cli-fix-review/closeout-review.md`，审查范围内无尚存确定 P0、P1 或 P2 缺陷。接手时已有改动的快照保存在本地 `work/out/m13-checks/orchestrator-start/`，不包含无关归档。
 
-本仓库验证日志位于 `work/out/m13-checks/final/`，分平台证据位于其上级目录。合成夹具、离线检查、真实数据检查、正式候选包和设备验收分别记录。
+首轮验证日志位于 `work/out/m13-checks/final/`，本轮修复后的最终集成检查位于 `work/out/m13-checks/integration/`，分平台证据位于其上级目录。合成夹具、离线检查、真实数据检查、正式候选包和设备验收分别记录。
 
 ## Windows
 
@@ -14,15 +14,17 @@ M13-01 的 NSIS 安装与卸载共用明确的发行文件清单，不再递归�
 
 M13-02 修复副屏断开后缩小窗口会使标题栏消失的恢复位置判断，增加显示器移除、缩放和物理点击映射回归。物理多屏和混合 DPI 仍待测。
 
-Windows ZIP 和 NSIS 候选包及干净账户验收结果待补充。混合 DPI、多屏、驱动、音频切换、锁屏和休眠结果待测。
+本轮补齐实际 `v0.1.5` 的注册表键、默认及自定义目录发现，优先原位升级，改选目录时停止。检查安装目录的全部祖先，拒绝目录联接和盘根；写入发行程序前先原子替换安全卸载器，失败停止。仅在成功升级后退役路径匹配的旧注册表项，并显式传播删除失败。模板迁移记录不能遮蔽真实旧进度，完成记录与中断记录并存时停止并保留材料。
+
+提交 `883d79249f1e23b852ea4656340ca0606cad738e` 已生成 `0.2.0-rc1` ZIP 和 NSIS 安装器并通过包审计。候选程序从中文空格路径中的包目录、空工作目录、含另一份 Data 的目录分别离屏启动 120 帧，三项均退出 0，输出图像的 SHA-256 相同，候选系统档未变。证据在 `work/out/m13-checks/windows-candidate/`。这些旧候选不含本轮修复。干净账户、混合 DPI、多屏、驱动、音频切换、锁屏和休眠结果待测。
 
 ## Android
 
-M13-03 新增 APK 独立核验，核对 Release 正式签名、应用身份、版本号、API 26、arm64、媒体存储方式、本地 ZIP 头的真实 16 KB 偏移和每份原生库的 ELF LOAD 对齐。拒绝调试证书、重复或异常归档路径及资源内容不一致，验证成功前不复制候选 APK。暂存目录只清理本次创建的内容。
+M13-03 新增 APK 独立核验，核对 Release 正式签名、应用身份、版本号、API 26、arm64、媒体存储方式、本地 ZIP 头的真实 16 KB 偏移和每份原生库的 ELF LOAD 对齐。拒绝调试证书、重复或异常归档路径及资源内容不一致，验证成功前不复制候选 APK。本轮对外部 `--stage-out` 拒绝已有 Data、符号链接、目录联接及祖先重定向；复制后逐文件核对，绑定临时目录身份并无覆盖发布。临时目录不再递归清理，成功时只删除空目录，失败或存在其他材料时保留现场。暂存前后和 APK 发布前均核对固定零售系统档摘要。
 
-Android 资源更新先使旧完成标记失效，复制长度不符或中途失败时不提交新标记。已有系统档、四槽和配置保持原字节，重试后再确认完整资源。
+Android 资源更新先使旧完成标记失效，复制长度不符或中途失败时不提交新标记。已有系统档、四槽和配置保持原字节，重试后再确认完整资源。本轮补齐缺主系统档时的 `.prev`、同级备份及导入、迁移残留保护；同版本完成标记不能绕过检查。拒绝存档和恢复路径链接，持有存档锁后再处理恢复及资源更新。
 
-本机已有 SDK、NDK、JDK 和受控签名配置。只读复核历史正式包为构建号 105、API 24、签名匹配；已有 shell 样本为构建号 106、API 26，但为调试包，不能作为正式升级证据。连接设备运行 Android 15 / API 35、4 KB 页，当前安装 106。未进行安装、卸载或清除数据，不能据此认定隔离副本升级已经通过。正式候选包、真实空间不足和 M13-04 触控及生命周期结果待测。
+本机已有 SDK、NDK、JDK 和受控签名配置。只读复核历史正式包为构建号 105、API 24、签名匹配；已有 shell 样本为构建号 106、API 26，但为调试包，不能作为正式升级证据。`0.2.0-rc1` 正式签名 APK 已生成，构建号 200，API 26，签名、ZIP 16 KB 对齐、原生库三个 ELF LOAD 段及暂存资源一致性均通过核对。旧候选不含本轮修复。此前只读检查的连接设备运行 Android 15 / API 35、4 KB 页，安装版本为 106。未进行安装、卸载或清除数据，不能据此认定隔离副本升级已经通过。真实空间不足和 M13-04 触控及生命周期结果待测；Linux/macOS 原子发布分支仅做 API 核对及模拟，尚未在对应系统实跑。
 
 ## iOS
 
@@ -30,28 +32,34 @@ M13-05 强制检查当前提交和完整候选版本对应的唯一内嵌来源�
 
 Metal 日志按四组 GPU 测试逐项核对真实后端、完成、忽略和提前返回，空测试或跳过不能当成功。静态库构建后追加 arm64 检查。修复中断改动中的调用参数不一致、过期夹具和 Windows 测试原地恢复环境变量导致空 Git 配置丢失的问题。
 
-Windows 主机已安装 iOS Rust 目标，并配置既有 Actions 构建入口及本地字体。macOS 真实链接、同提交远程构建、本地完整包注入和 M13-06 的 iPhone、iPad 验收结果待测。
+Windows 主机已安装 iOS Rust 目标，并配置既有 Actions 构建入口及本地字体。`883d792` 的 [Actions 运行 52492612521](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/actions/runs/52492612521) 在 macOS 上实际执行四组 Metal 集成测试，20 项执行、0 项跳过；这不代表所有字体相关单测均执行。Rust `release-dist` 静态库编译成功，随后 Apple `lipo` 将错误顺序中的输入路径当作架构名，校验步骤失败，因此未执行 Xcode 链接或产生完整 IPA。CLI 执行代理已修正参数顺序并以合成 arm64、x86_64 验证成功和拒绝路径。
+
+本轮统一建立并核对含完整提交和预发布版本的构建身份，补齐 Mach-O 段大小、权限及完整四字节入口检查。注入预期版本来自标准文件名、显式 `--expected-version` 或匹配当前提交的构建身份，缺失或冲突时失败。全部验证及摘要计算完成后才替换完整 IPA。真实 Apple 工具链链接、本地完整包注入和 M13-06 的 iPhone、iPad 验收结果待测。
 
 ## 开发检查
 
-Rust、Python 和脚本检查均在平台实现收尾后复跑。
+下表记录修复后的集成结果。首轮 `final/` 中的离线 2,100 项、真实数据 481 项、Python 93 + 143 项保留为历史证据，不作为本轮最终计数。
 
 | 项目 | 结果 | 本地证据 |
 |---|---|---|
-| 格式、桌面全目标检查、工作区 Clippy | 通过 | `final/{format,desktop,clippy}.log` |
-| 离线工作区测试 | 2,100 项通过 | `final/workspace.log` |
-| 真实数据 shell 与 render 测试 | 481 项通过 | `final/real.log` |
-| iOS 和 Android 交叉检查 | 通过 | `final/{ios,android}.log` |
-| CLI 构建及基线 | 64 项通过，`dxarchive.header` 既有跳过 1 项 | `final/{cli-build,verify}.log` |
-| 真实存档目录 | 前后文件名和 SHA-256 一致 | `final/saves-{before,after}.json` |
-| Python 工具与打包回归 | 93 与 143 项通过，0 失败 | `final/python-{tools,package}.log` |
-| Python 编译、Shell 语法 | 通过 | `final/{compile,shell}.log` |
-| 现行版本与 0.2.0 三端预检、仓库审计 | 通过，仓库泄漏数 0 | `final/{dry-current,dry-candidate,audit}.log` |
+| 格式、桌面全目标检查、工作区 Clippy | 通过 | `integration/{format,desktop,clippy}.log` |
+| 离线工作区测试 | 2,114 项通过 | `integration/workspace.log` |
+| 真实数据 shell 与 render 测试 | 495 项通过 | `integration/real.log` |
+| iOS 和 Android 交叉检查 | 通过 | `integration/{ios,android}.log` |
+| CLI 构建及基线 | 64 项通过，`dxarchive.header` 既有跳过 1 项 | `integration/{cli-build,verify}.log` |
+| 真实存档目录 | 前后文件名和 SHA-256 一致 | `integration/saves-{before,after}.json` |
+| Python 工具与打包回归 | 93 与 184 项通过，0 失败 | `integration/python-{tools,package}.log` |
+| Python 编译、Shell 语法 | 通过 | `integration/{compile,shell}.log` |
+| 现行版本与 0.2.0 三端预检、仓库审计 | 通过，仓库泄漏数 0；预检不构建候选包 | `integration/{dry-current,dry-candidate,audit}.log` |
 
-Windows NSIS 合成安装器回归 8 项覆盖中文路径安装、升级、卸载、重装、恢复残留、只读和被占用文件、目录联接重定向，逐文件核对保留内容。iOS 注入 11 项、iOS 打包 6 项、Android 打包 31 项均纳入上述完整打包回归。
+最终 Windows 两模块联合检查 42 项通过，其中 NSIS 合成安装器回归 24 项覆盖中文路径、旧版发现、安装、升级、卸载、重装、恢复残留、只读及被占用文件、目录联接和旧注册表删除失败，逐文件核对保留内容。真实注册表操作映射到测试私有 INI，未进行用户环境安装。Android 导出与恢复、iOS 构建及注入回归纳入对应工具和 Rust 集成检查。
 
 原始 Godot 工作区只读门禁由独立代理执行，13 组命令均退出 0。Converter、工具、移动工具分别 71、95、85 项；C# 317 项；Android 插件 76 项；Godot 总门禁与 `ClockTest` 11 项检查通过。引擎退出有 4 个 ObjectDB 实例泄漏警告，未改动该仓库。证据在其本地 `work/out/m13-workspace-gates/`。
 
 ## 剩余验收
 
-完整开发门禁通过后提交并推送实现，随后从同一提交生成 `0.2.0-rc1` 本地候选，日志位于 `work/out/m13-checks/candidate-build/`。候选包与设备结果尚未取得时保持待测，独立集成复审仍需补充。提交与推送仅用于代码交接，不能代替用户验收或授权发布。
+首轮实现已提交并推送为 `883d792`，对应主干 CI 全部通过。`0.2.0-rc1` 的构建日志、包哈希和存档基线分别保存在 `work/out/m13-checks/candidate-build/`、`rc1-acceptance.json`；它只有 Windows 和 Android 候选，不能视作三端验收完成。
+
+原实现两轮独立复审记录的 1 项 P0、4 项 P1、2 项 P2 已修复，随后独立复核发现的临时目录清理、卸载重装与错误传播缺口也已关闭。原报告在本地 `work/out/m13-checks/codex-cli/followup-review.md`，最终报告在 `codex-cli-fix-review/closeout-review.md`。代码复审结论只覆盖已审查范围。
+
+按用户最新要求，本轮在代码、测试和文档交接后暂停，不构建 `0.2.0-rc2`，也不开展平台验收。后续恢复构建时，规划三端构建号为 201，必须从届时确认的提交生成新来源清单，不能沿用旧候选。Windows 真实用户环境升级、Android 同签名隔离副本升级、iPhone/iPad 及跨端传档仍待测。提交与推送仅用于代码交接，不能代替用户验收或授权发布。

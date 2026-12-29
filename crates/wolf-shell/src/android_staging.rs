@@ -94,12 +94,19 @@ impl AndroidUserPaths {
         self.save_dir.join("System.sav")
     }
 
-    /// Returns true when the staging stamp matches `expected_stamp` and
-    /// `data/BasicData/Game.dat` exists as a regular file.
+    /// A matching resource stamp cannot bypass recovery of a missing system save.
     #[must_use]
     pub fn is_up_to_date(&self, expected_stamp: &str) -> bool {
         let expected = expected_stamp.trim();
-        if expected.is_empty() || !self.game_dat_path().is_file() {
+        if expected.is_empty()
+            || !self.game_dat_path().is_file()
+            || check_save_directories(self).is_err()
+            || !matches!(system_save_present(&self.save_dir), Ok(true))
+            || !matches!(
+                crate::save_transfer::recovery_pending(&self.save_dir),
+                Ok(false)
+            )
+        {
             return false;
         }
         match fs::read_to_string(&self.staging_stamp) {
@@ -393,8 +400,7 @@ pub struct StagingWorker {
 impl StagingWorker {
     /// Launches staging according to `plan`.
     ///
-    /// When `plan.paths.staging_stamp` matches `plan.expected_stamp` and
-    /// `data/BasicData/Game.dat` already exists, returns immediately in the completed
+    /// When the stamp and both required files are current, returns in the completed
     /// `skipped_up_to_date` state without spawning a thread or copying any files.
     #[must_use]
     pub fn start(plan: StagingPlan) -> Self {
@@ -525,28 +531,32 @@ fn execute_staging(
         guard.total_bytes = total_bytes;
     }
 
+    // The lease creates its lock file, so reject redirected directories first.
+    check_save_directories(&plan.paths).map_err(|err| err.to_string())?;
+    let _lease = crate::platform::paths::SaveDirLock::acquire(&plan.paths.save_dir)?;
+
+    // Recovery can fail even when the previous resource stamp matches this APK.
+    match fs::remove_file(&plan.paths.staging_stamp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to invalidate staging stamp: {err}")),
+    }
+
+    if crate::save_transfer::recovery_pending(&plan.paths.save_dir)? {
+        system_save_present(&plan.paths.save_dir).map_err(|err| err.to_string())?;
+        inspect_backup_dirs(&plan.paths, |dir| system_save_present(dir).map(|_| ()))
+            .map_err(|err| err.to_string())?;
+    }
+    crate::save_transfer::recover_pending_import(&plan.paths.save_dir)?;
+    check_system_save_recovery(&plan.paths)
+        .map_err(|err| format!("无法安全初始化 System.sav，请保留存档与备份并核对后重试。{err}"))?;
+
     fs::create_dir_all(&plan.paths.data_dir).map_err(|err| {
         format!(
             "failed to create data directory {}: {err}",
             plan.paths.data_dir.display()
         )
     })?;
-    fs::create_dir_all(&plan.paths.save_dir).map_err(|err| {
-        format!(
-            "failed to create save directory {}: {err}",
-            plan.paths.save_dir.display()
-        )
-    })?;
-
-    let _lease = crate::platform::paths::SaveDirLock::acquire(&plan.paths.save_dir)?;
-    crate::save_transfer::recover_pending_import(&plan.paths.save_dir)?;
-
-    // An interrupted upgrade must never leave a valid stamp for a mixed resource tree.
-    match fs::remove_file(&plan.paths.staging_stamp) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("failed to invalidate staging stamp: {err}")),
-    }
 
     // Reclaim any `*.tmp` files left behind in `data/` by an earlier interrupted
     // or ENOSPC staging run before writing new payloads. Never touches `Save/`.
@@ -604,6 +614,89 @@ fn execute_staging(
         )
     })?;
 
+    Ok(())
+}
+
+fn unlinked_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    let redirected = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let redirected = meta.is_symlink();
+    if redirected {
+        return Err(io::Error::other("存档或备份路径不能是链接或重解析点。"));
+    }
+    Ok(Some(meta))
+}
+
+fn check_save_directories(paths: &AndroidUserPaths) -> io::Result<()> {
+    for dir in [&paths.files_dir, &paths.save_dir] {
+        if unlinked_metadata(dir)?.is_some_and(|meta| !meta.is_dir()) {
+            return Err(io::Error::other("存档路径不是目录。"));
+        }
+    }
+    Ok(())
+}
+
+fn system_save_present(dir: &Path) -> io::Result<bool> {
+    match unlinked_metadata(&dir.join("System.sav"))? {
+        Some(meta) if !meta.is_file() => Err(io::Error::other("System.sav 不是普通文件。")),
+        meta => Ok(meta.is_some()),
+    }
+}
+
+// Only the import journal can identify and verify a rollback set. Seeding over
+// an unresolved loss lets the next settings write rotate the seed into .prev.
+fn check_system_save_recovery(paths: &AndroidUserPaths) -> io::Result<()> {
+    if system_save_present(&paths.save_dir)? {
+        return Ok(());
+    }
+    check_recovery_files(&paths.save_dir)?;
+    inspect_backup_dirs(paths, check_recovery_files)
+}
+
+fn inspect_backup_dirs(
+    paths: &AndroidUserPaths,
+    inspect: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(&paths.files_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("save-backup-") {
+            let path = entry.path();
+            let meta = unlinked_metadata(&path)?.ok_or(io::ErrorKind::NotFound)?;
+            if meta.is_dir() {
+                inspect(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_recovery_files(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let file = entry?.file_name();
+        let name = file.to_string_lossy().to_ascii_lowercase();
+        if name == "system.sav"
+            || name.starts_with("system.sav.")
+            || name.starts_with(".imouto-import-")
+            || name.starts_with(".imouto-migration-")
+            || name.starts_with(".imouto-save-migration-")
+        {
+            return Err(io::Error::other(format!(
+                "缺少 System.sav，发现恢复材料 {}。",
+                file.to_string_lossy()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1002,6 +1095,23 @@ mod tests {
         fn read_entry(&self, _rel_path: &str) -> Result<Vec<u8>, String> {
             Ok(vec![1, 2, 3, 4])
         }
+    }
+
+    #[test]
+    fn missing_recovery_scan_directories_are_not_empty_inventories() {
+        let dir = unique_temp_dir("recovery_scan");
+        let mut paths = AndroidUserPaths::from_files_dir(&dir);
+        assert_eq!(
+            check_system_save_recovery(&paths).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::create_dir(&paths.save_dir).unwrap();
+        paths.files_dir = dir.join("missing");
+        assert_eq!(
+            check_system_save_recovery(&paths).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

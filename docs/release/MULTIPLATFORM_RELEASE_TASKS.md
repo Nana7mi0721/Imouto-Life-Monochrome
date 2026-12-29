@@ -81,11 +81,11 @@
 
 ## 3. M13 · Windows、Android 与 iOS
 
-2026-12-29 开始接续已有改动，分平台执行并独立审查。[开发检查与候选包记录](../milestones/M13_PLATFORM_CANDIDATES.md)区分合成测试、真实数据、正式包和设备验收；尚未完成的验收保持未勾选。
+2026-12-29 接续已有改动，分平台执行并通过 Codex CLI 完成独立代码审查及修复后复核。已关闭审查范围内的确定 P0/P1/P2 缺陷，[开发检查与候选包记录](../milestones/M13_PLATFORM_CANDIDATES.md)区分合成测试、真实数据、正式包和设备验收。`883d792` 的旧 `0.2.0-rc1` 已生成 Windows ZIP/NSIS 和正式签名 APK；iOS Metal 集成 20 项执行、0 跳过，静态库编译后因架构校验参数顺序失败，未生成完整 IPA。旧候选不含本轮修复。按用户最新要求，暂停后续候选构建与验收，六项任务保持未勾选；代码复审通过不等于设备验收通过。
 
 - [ ] **M13-01 · P0 · Windows 打包负责人 · 修复升级和卸载保档**
   - `blocked_by` —　`write_scopes` `tools/package-shell.sh`、`tools/package/test_package_shell.py`、`tools/package/test_nsis_preservation.py`
-  - [备份代码](../../crates/wolf-shell/src/save_transfer.rs#L765) 将 `Save-backup-*` 放在 Save 同级。[NSIS 模板](../../tools/package-shell.sh#L201) 升级时改名并恢复系统档，卸载时只移出 Save 再递归删除 Data。静态检查发现旧备份有被删除的风险，待隔离实测。
+  - [备份代码](../../crates/wolf-shell/src/save_transfer.rs) 将 `Save-backup-*` 放在 Save 同级。[NSIS 模板](../../tools/package-shell.sh) 已改为按发行清单逐文件安装和卸载，保留存档及同级备份，并补齐旧版目录发现、安全卸载器、祖先路径检查与旧登记退役。24 项合成安装器实测通过，真实 Windows 用户环境升级仍待测。
   - 保留旧路径下的 Save、全部备份和待恢复文件。复制、改名或还原失败时停止破坏性步骤，保留源文件并提示位置。安装版写入 M12-01 约定的模式标记。
   - 在一次性 Windows 用户环境中安装、升级、卸载、重装。覆盖已有备份、上次中断残留、文件被占用、无写权限。逐文件比对哈希。可先写模板测试，最终迁移联测等待 M12-02。
 

@@ -13,6 +13,7 @@ export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
 
 TARGET="aarch64-apple-ios"
+VERSION=""
 PROFILE="release-dist"
 OUT_DIR=""
 CHECK_ONLY=0
@@ -22,6 +23,8 @@ usage() {
     cat <<'USAGE'
 Usage: tools/build-shell-ios.sh [options]
 
+  --version <ver>               Full candidate version, including any prerelease suffix
+                                (default: current build identity or workspace version)
   --profile <release-dist|release|dev>
                                 Cargo build profile (default: release-dist)
   --out-dir <dir>               Optional directory to copy libwolf_shell.a into
@@ -95,6 +98,8 @@ file_sha256() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --version=*)   VERSION="${1#*=}"; [ -n "$VERSION" ] || die "--version requires a value"; shift ;;
+        --version)     need_arg "$@"; VERSION="$2"; shift 2 ;;
         --profile=*)   PROFILE="${1#*=}"; [ -n "$PROFILE" ] || die "--profile requires a value"; shift ;;
         --profile)     need_arg "$@"; PROFILE="$2"; shift 2 ;;
         --out-dir=*)   OUT_DIR="${1#*=}"; [ -n "$OUT_DIR" ] || die "--out-dir requires a value"; shift ;;
@@ -112,6 +117,22 @@ case "$PROFILE" in
     dev)          ARTIFACT_DIR="debug";        PROFILE_ARGS=() ;;
     *) die "--profile must be 'release-dist', 'release', or 'dev' (got: $PROFILE)" ;;
 esac
+
+if [ -n "${IMOUTO_BUILD_ID:-}" ] && [ -z "$VERSION" ]; then
+    # The standalone Actions step supplies the candidate through GITHUB_ENV.
+    [[ "$IMOUTO_BUILD_ID" =~ ^imouto/[a-f0-9]{40}/([^/]+)/$ ]] || die "invalid IMOUTO_BUILD_ID"
+    VERSION="${BASH_REMATCH[1]}"
+elif [ -z "$VERSION" ]; then
+    VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' "$REPO/Cargo.toml" \
+        | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n1)"
+fi
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || die "invalid version: $VERSION"
+HEAD_SHA="$(git rev-parse --verify HEAD)" || die "cannot resolve Git HEAD"
+[[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || die "expected a full Git commit SHA"
+BUILD_ID="imouto/$HEAD_SHA/$VERSION/"
+[ "${IMOUTO_BUILD_ID:-$BUILD_ID}" = "$BUILD_ID" ] || die "IMOUTO_BUILD_ID does not match Git HEAD and version"
+export IMOUTO_BUILD_ID="$BUILD_ID"
 
 TARGET_ROOT="$REPO/target"
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
@@ -153,6 +174,7 @@ fi
 
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 echo "==> wolf-shell iOS static library ($TARGET)"
+echo "    build ID    : $IMOUTO_BUILD_ID"
 echo "    host        : $HOST_OS"
 echo "    profile     : $PROFILE (dir=$ARTIFACT_DIR)"
 echo "    check-only  : $CHECK_ONLY"
@@ -188,7 +210,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 [ -s "$SRC_A" ] || die "expected static library missing or empty after cargo build: $SRC_A"
-xcrun lipo -verify_arch arm64 "$SRC_A" || die "static library is missing arm64: $SRC_A"
+xcrun lipo "$SRC_A" -verify_arch arm64 || die "static library is missing arm64: $SRC_A"
 echo "==> verified arm64 static library"
 
 FINAL_A="$SRC_A"

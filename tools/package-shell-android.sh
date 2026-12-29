@@ -111,8 +111,8 @@ Usage: tools/package-shell-android.sh [options]
   --skip-build          Reuse existing libwolf_shell.so (or --so) and existing media.pak
   --skip-gradle         Run full staging, manifest/stamp generation, and release_audit.py,
                         then stop before invoking Gradle
-  --stage-out <dir>     Copy generated assets/Data tree to <dir>/Data before EXIT cleanup
-                        (useful with --skip-gradle for CI and offline verification)
+  --stage-out <dir>     Publish a verified snapshot to a new <dir>/Data before cleanup
+                        (rejects existing Data, symlinks and junctions along the path)
   --debug               Debug builds are no longer supported (release-only).
   --release             Compatibility alias; release is the default and only build mode
                         (always assembles :app:assembleRelease; requires signing
@@ -765,7 +765,7 @@ validate_version_code "$VERSION_CODE"
 VERSION_CODE="$((10#$VERSION_CODE))"
 
 PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
-"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
+"$PYTHON_BIN" -I -B -S -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' || \
     die "Python 3.9 or newer is required: $PYTHON_BIN"
 
 [ -f "$MANIFEST" ] || die "release manifest not found: $MANIFEST"
@@ -850,75 +850,184 @@ if [ -z "$OUT_DIR" ]; then
 fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 
-STAGE_OUT_DIR=""
-if [ -n "$STAGE_OUT_OPT" ]; then
-    STAGE_OUT_DIR="$(abs_path "$STAGE_OUT_OPT")"
-    case "$STAGE_OUT_DIR" in
-        ""|"/"|"$REPO"|"$REPO/"|"$ASSETS_DIR"|"$STAGE_DATA_DIR")
-            die "refusing unsafe --stage-out path: $STAGE_OUT_DIR" ;;
-    esac
-    "$PYTHON_BIN" - \
-        "$(to_native_path "$STAGE_OUT_DIR")" \
+# realpath and cygpath can both follow junctions before Python sees the path.
+stage_snapshot() {
+    MSYS2_ARG_CONV_EXCL='*' "$PYTHON_BIN" -I -B -S - "$1" "$STAGE_OUT_DIR" \
         "$(to_native_path "$DATA_ROOT")" \
         "$(to_native_path "$REPO")" \
-        "$(to_native_path "$ASSETS_DIR")" \
         "$(to_native_path "$STAGE_DATA_DIR")" <<'PY'
 import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+mode, raw = sys.argv[1:3]
+data_root, repo, source = map(Path, sys.argv[3:])
+
+
+def refuse(reason):
+    raise SystemExit(f"error: refusing --stage-out {raw}: {reason}")
+
+
+if os.name == "nt" and re.match(r"^/[a-zA-Z](/|$)", raw):
+    raw = raw[1] + ":" + (raw[2:] or "/")
+if Path(raw).anchor and not Path(raw).is_absolute():
+    refuse("use a relative or fully qualified path")
+out = Path.cwd() / raw
+
+
+def checked_stat(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        refuse(f"symlink or reparse point: {path}")
+    return info
+
+
+def check_destination(*, create=False):
+    for path in (*reversed(out.parents), out):
+        try:
+            info = checked_stat(path)
+        except FileNotFoundError:
+            if not create:
+                continue
+            path.mkdir()
+            info = checked_stat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            refuse(f"not a directory: {path}")
+
+    current = out.resolve()
+    if current == current.parent or current == repo:
+        refuse("unsafe directory")
+    for protected in (data_root, repo / "work/Data", source.parent):
+        protected = protected.resolve()
+        if current == protected or current in protected.parents or protected in current.parents:
+            refuse(f"overlaps {protected}")
+    try:
+        (out / "Data").lstat()
+    except FileNotFoundError:
+        return
+    refuse("Data already exists")
+
+
+def publish_new(candidate):
+    # POSIX rename alone can replace an empty directory created after the last check.
+    if os.name == "nt":
+        os.rename(candidate, "Data")
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        AT_FDCWD, RENAME_NOREPLACE = -100, 1
+        args = (AT_FDCWD, os.fsencode(candidate), AT_FDCWD, b"Data", RENAME_NOREPLACE)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename = libc.renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        RENAME_EXCL = 0x00000004
+        args = (os.fsencode(candidate), b"Data", RENAME_EXCL)
+    else:
+        refuse("atomic no-replace rename unavailable")
+    rename.restype = ctypes.c_int
+    if rename(*args) != 0:
+        raise OSError(ctypes.get_errno(), "cannot publish new Data directory")
+
+
+def snapshot(root):
+    files = {}
+
+    def visit(path):
+        info = checked_stat(path)
+        name = path.relative_to(root).as_posix()
+        if stat.S_ISDIR(info.st_mode):
+            files[name] = None
+            for child in path.iterdir():
+                visit(child)
+        elif stat.S_ISREG(info.st_mode):
+            files[name] = hash_file(path)
+        else:
+            refuse(f"unexpected file type: {path}")
+
+    visit(root)
+    if files.get("Save/System.sav") != RETAIL_SYSTEM:
+        refuse("System.sav SHA-256 does not match the retail template")
+    return files
+
+
+def export():
+    expected = snapshot(source)
+    check_destination(create=True)
+    parent = checked_stat(out)
+    # Relative names keep both publication and cleanup in the same working directory.
+    os.chdir(out)
+    if not os.path.samestat(parent, os.stat(".")):
+        refuse("directory changed before copying")
+    temp = tempfile.mkdtemp(prefix=".android-stage-", dir=".")
+    scratch = Path(os.path.basename(temp))
+    owned = checked_stat(scratch)
+    try:
+        candidate = scratch / "Data"
+        shutil.copytree(source, candidate, symlinks=True)
+        copied = checked_stat(candidate)
+        if not stat.S_ISDIR(copied.st_mode) or not copied.st_ino:
+            refuse("cannot identify copied Data directory")
+        if snapshot(candidate) != expected:
+            refuse("copied Data differs from staging")
+        check_destination()
+        if not os.path.samestat(parent, checked_stat(out)) or not os.path.samestat(
+            owned, checked_stat(scratch)
+        ):
+            refuse("directory changed during copy")
+        if not os.path.samestat(copied, checked_stat(candidate)):
+            refuse("copied Data directory changed after verification")
+        publish_new(candidate)
+    except BaseException:
+        print(f"error: --stage-out failed, scratch retained at {out / scratch}", file=sys.stderr)
+        raise
+
+    # A verified directory identity does not establish ownership of later arrivals.
+    try:
+        if not os.path.samestat(parent, os.stat(".")) or not os.path.samestat(owned, scratch.lstat()):
+            raise OSError("scratch or parent directory changed")
+        scratch.rmdir()
+    except OSError as error:
+        print(f"warning: Data published, scratch retained at {out / scratch}: {error}", file=sys.stderr)
+
+
+try:
+    check_destination()
+    if mode == "export":
+        sys.path.insert(0, str(repo / "tools/package"))
+        from build_manifest import RETAIL_SYSTEM, hash_file
+        export()
+except OSError as error:
+    refuse(error)
+PY
+}
+
+STAGE_OUT_DIR="$STAGE_OUT_OPT"
+if [ -n "$STAGE_OUT_DIR" ]; then
+    stage_snapshot check
+fi
+
+verify_retail_system() {
+    "$PYTHON_BIN" -I -B -S - "$(to_native_path "$REPO/tools/package")" "$(to_native_path "$1")" <<'PY'
 import sys
 from pathlib import Path
 
-stage_out_raw = Path(sys.argv[1])
-data_root_raw = Path(sys.argv[2])
-repo_raw = Path(sys.argv[3])
-assets_raw = Path(sys.argv[4])
-stage_data_raw = Path(sys.argv[5])
+sys.path.insert(0, sys.argv[1])
+from build_manifest import RETAIL_SYSTEM, hash_file
 
-stage_out_data_raw = stage_out_raw / "Data"
-
-
-def fail(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(1)
-
-
-def norm(path: Path) -> Path:
-    return Path(os.path.normcase(os.path.abspath(os.path.realpath(path))))
-
-
-def overlaps(a: Path, b: Path) -> bool:
-    return a == b or a in b.parents or b in a.parents
-
-
-if stage_out_raw.is_symlink() or stage_out_data_raw.is_symlink():
-    fail(f"refusing symlink --stage-out path: {stage_out_raw}")
-
-stage_out = norm(stage_out_raw)
-stage_out_data = norm(stage_out_data_raw)
-data_root = norm(data_root_raw)
-repo = norm(repo_raw)
-repo_work_data = norm(repo_raw / "work" / "Data")
-assets_dir = norm(assets_raw)
-stage_data_dir = norm(stage_data_raw)
-
-if stage_out == stage_out.parent or stage_out == repo:
-    fail(f"refusing unsafe --stage-out path: {stage_out_raw}")
-
-if overlaps(stage_out, data_root) or overlaps(stage_out_data, data_root):
-    fail(
-        f"refusing --stage-out path overlapping --data-root ({data_root_raw}): "
-        f"{stage_out_raw} (would copy/remove {stage_out_data_raw})"
-    )
-
-if overlaps(stage_out_data, repo_work_data) or stage_out == repo_work_data or repo_work_data in stage_out.parents:
-    fail(
-        f"refusing --stage-out path overlapping repository work/Data ({repo_work_data}): "
-        f"{stage_out_raw}"
-    )
-
-if overlaps(stage_out, assets_dir) or overlaps(stage_out_data, stage_data_dir):
-    fail(f"refusing --stage-out path overlapping android-shell assets: {stage_out_raw}")
+template = Path(sys.argv[2])
+if not template.is_file() or hash_file(template) != RETAIL_SYSTEM:
+    raise SystemExit("error: System.sav SHA-256 does not match the retail template")
 PY
-fi
+}
 
 SYSTEM_SAVE=""
 SYSTEM_SAVE_SOURCE=""
@@ -939,6 +1048,7 @@ fi
 [ -s "$SYSTEM_SAVE" ] || die "System.sav template is missing or empty: $SYSTEM_SAVE"
 [ "$(basename "$SYSTEM_SAVE" | tr '[:upper:]' '[:lower:]')" = "system.sav" ] || \
     die "System.sav template must be named System.sav: $SYSTEM_SAVE"
+verify_retail_system "$SYSTEM_SAVE"
 
 MEDIA_PAK_MODE=""
 MEDIA_PAK_SRC=""
@@ -1378,6 +1488,7 @@ for font in "${ANDROID_EXCLUDED_FONTS[@]}"; do
     STAGE_ARGS+=(--exclude-prefix "$font")
 done
 "$PYTHON_BIN" "${STAGE_ARGS[@]}"
+verify_retail_system "$STAGE_DATA_DIR/Save/System.sav"
 
 cp -f -- "$MEDIA_PAK_SRC" "$STAGE_DATA_DIR/media.pak"
 
@@ -1519,24 +1630,7 @@ echo "==> auditing staged Data directory with release_audit.py"
 
 if [ -n "$STAGE_OUT_DIR" ]; then
     echo "==> copying staged Data tree to $STAGE_OUT_DIR/Data"
-    "$PYTHON_BIN" - \
-        "$(to_native_path "$STAGE_DATA_DIR")" \
-        "$(to_native_path "$STAGE_OUT_DIR/Data")" <<'PY'
-import shutil
-import sys
-from pathlib import Path
-
-src = Path(sys.argv[1]).resolve()
-dst_raw = Path(sys.argv[2])
-if dst_raw.is_symlink():
-    print(f"error: refusing to remove symlink destination: {dst_raw}", file=sys.stderr)
-    raise SystemExit(1)
-dst = dst_raw.resolve()
-dst.parent.mkdir(parents=True, exist_ok=True)
-if dst.exists():
-    shutil.rmtree(dst)
-shutil.copytree(src, dst)
-PY
+    stage_snapshot export
 fi
 
 if [ "$SKIP_GRADLE" -eq 1 ]; then
@@ -1623,6 +1717,7 @@ echo "verified APK zipalign -c -P 16 4"
 "$PYTHON_BIN" "$(to_native_path "$REPO/tools/package/android_apk.py")" \
     "$CANDIDATE_NATIVE" "$(to_native_path "$STAGE_DATA_DIR")" \
     "$(to_native_path "$TMP_WORK_DIR/badging.txt")" "$VERSION" "$VERSION_CODE"
+verify_retail_system "$STAGE_DATA_DIR/Save/System.sav"
 
 mkdir -p "$OUT_DIR"
 cp -f -- "$CANDIDATE" "$APK_PATH"

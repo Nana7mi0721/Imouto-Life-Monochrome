@@ -94,6 +94,147 @@ fn conflicting_saves_and_an_invalid_source_are_never_merged() {
 }
 
 #[test]
+fn a_prior_template_only_install_does_not_hide_an_in_place_windows_upgrade() {
+    use wolf_shell::{
+        cli::LaunchOptions,
+        platform::paths::{PathEnvironment, PathLayout, INSTALL_MARKER},
+    };
+
+    let fixture = Fixture::new("windows-legacy");
+    let install = fixture.0.join("自定义 目录/妹！生活 ～单色～ Godot");
+    let data = install.join("Data");
+    let old = data.join("Save");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(data.join("CommonEvent.dat"), b"fixture").unwrap();
+    fs::write(install.join(INSTALL_MARKER), b"").unwrap();
+    let paths = PathEnvironment {
+        exe_dir: install,
+        local_app_data: Some(fixture.0.join("Local")),
+        ..Default::default()
+    }
+    .resolve(PathLayout::Windows, &LaunchOptions::default())
+    .unwrap();
+    assert_eq!(paths.data_root, data);
+    assert_eq!(paths.save_location, SaveLocation::User);
+    let target = &paths.save_dir;
+    let _lock = SaveDirLock::acquire(target).unwrap();
+    let marker = target.join(".imouto-save-migration-v1");
+    fs::write(&marker, b"System.sav 155615 0c5ac986\n").unwrap();
+    let backup = data.join("Save-backup-1");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("System.sav"), b"backup").unwrap();
+    let names = ["System.sav", "SaveData01.sav"];
+    for name in names {
+        fs::write(old.join(name), synthetic_valid_save(name)).unwrap();
+    }
+    let migrate = || migrate_legacy_saves(&data, target, paths.save_location).unwrap();
+    assert_eq!(
+        migrate(),
+        SaveMigration::Migrated {
+            source: old.clone(),
+            files: 2
+        }
+    );
+    for name in names {
+        assert_eq!(
+            fs::read(old.join(name)).unwrap(),
+            synthetic_valid_save(name)
+        );
+        assert_eq!(
+            fs::read(target.join(name)).unwrap(),
+            synthetic_valid_save(name)
+        );
+    }
+    assert_eq!(fs::read(backup.join("System.sav")).unwrap(), b"backup");
+    fs::write(target.join("SaveData01.sav"), b"later").unwrap();
+    assert_eq!(migrate(), SaveMigration::None);
+    assert_eq!(fs::read(target.join("SaveData01.sav")).unwrap(), b"later");
+}
+
+#[test]
+fn a_partial_legacy_source_must_not_be_marked_complete() {
+    let fixture = Fixture::new("partial-source");
+    let source = fixture.save();
+    let target = fixture.0.join("user/Save");
+    let _lock = SaveDirLock::acquire(&target).unwrap();
+    let pending = source.join(".imouto-migration-pending");
+    fs::write(&pending, b"partial").unwrap();
+    fs::write(source.join("System.sav"), synthetic_valid_save("old")).unwrap();
+    assert!(migrate_legacy_saves(&fixture.0, &target, SaveLocation::User).is_err());
+    assert_eq!(fs::read(pending).unwrap(), b"partial");
+    assert!(!target.join("System.sav").exists());
+    assert!(!target.join(".imouto-save-migration-v1").exists());
+}
+
+#[test]
+fn simultaneous_completed_and_pending_records_require_recovery() {
+    let fixture = Fixture::new("migration-records");
+    let target = fixture.0.join("user/Save");
+    let _lock = SaveDirLock::acquire(&target).unwrap();
+    let marker = target.join(".imouto-save-migration-v1");
+    let pending = target.join(".imouto-migration-pending");
+    fs::write(&marker, b"previous migration").unwrap();
+    fs::write(&pending, b"interrupted").unwrap();
+    assert!(migrate_legacy_saves(&fixture.0, &target, SaveLocation::User).is_err());
+    assert_eq!(fs::read(marker).unwrap(), b"previous migration");
+    assert_eq!(fs::read(pending).unwrap(), b"interrupted");
+}
+
+#[test]
+fn template_marker_and_matching_pending_plan_are_preserved_together() {
+    let fixture = Fixture::new("matching-pending");
+    let target = fixture.0.join("user/Save");
+    let _lock = SaveDirLock::acquire(&target).unwrap();
+    let bytes = synthetic_valid_save("slot");
+    let plan = format!(
+        "SaveData01.sav {} {:08x}\n",
+        bytes.len(),
+        crc32fast::hash(&bytes)
+    );
+    let marker = target.join(".imouto-save-migration-v1");
+    let pending = target.join(".imouto-migration-pending");
+    let template = b"System.sav 155615 0c5ac986\n";
+    fs::write(&marker, template).unwrap();
+    fs::write(&pending, &plan).unwrap();
+    fs::write(fixture.save().join("SaveData01.sav"), &bytes).unwrap();
+    assert!(migrate_legacy_saves(&fixture.0, &target, SaveLocation::User).is_err());
+    assert_eq!(fs::read(marker).unwrap(), template);
+    assert_eq!(fs::read(pending).unwrap(), plan.as_bytes());
+    assert!(!target.join("SaveData01.sav").exists());
+}
+
+#[test]
+fn template_marker_allows_slot_only_migration_but_not_conflict_overwrite() {
+    let fixture = Fixture::new("slot-marker");
+    let target = fixture.0.join("user/Save");
+    let _lock = SaveDirLock::acquire(&target).unwrap();
+    let marker = target.join(".imouto-save-migration-v1");
+    let template = b"System.sav 155615 0c5ac986\n";
+    let slot = target.join("SaveData01.sav");
+    let old = synthetic_valid_save("old slot");
+    let new = synthetic_valid_save("current slot");
+    fs::write(&marker, template).unwrap();
+    fs::write(&slot, &new).unwrap();
+    fs::write(fixture.save().join("SaveData01.sav"), &old).unwrap();
+    let migrate = || migrate_legacy_saves(&fixture.0, &target, SaveLocation::User).unwrap();
+    assert!(matches!(migrate(), SaveMigration::Conflict { .. }));
+    assert_eq!(fs::read(&slot).unwrap(), new);
+    assert_eq!(fs::read(&marker).unwrap(), template);
+    fs::remove_file(&slot).unwrap();
+    assert!(matches!(
+        migrate(),
+        SaveMigration::Migrated { files: 1, .. }
+    ));
+    assert_eq!(fs::read(&slot).unwrap(), old);
+    let completed = fs::read(&marker).unwrap();
+    assert!(completed.starts_with(b"SaveData01.sav "));
+    fs::write(&slot, &new).unwrap();
+    assert_eq!(migrate(), SaveMigration::None);
+    assert_eq!(fs::read(&slot).unwrap(), new);
+    assert_eq!(fs::read(marker).unwrap(), completed);
+}
+
+#[test]
 fn a_pristine_system_template_does_not_block_settings_or_slot_only_migration() {
     let Some(data) = std::env::var_os("WOLF_DATA_ROOT").map(std::path::PathBuf::from) else {
         eprintln!("skipping: no data");

@@ -36,6 +36,7 @@ def _tiny_image_bytes(fmt: str) -> bytes:
     return buf.getvalue()
 
 
+TEST_SYSTEM = b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE"
 TINY_PNG_BYTES = _tiny_image_bytes("PNG")
 TINY_JPEG_BYTES = _tiny_image_bytes("JPEG")
 
@@ -64,7 +65,29 @@ class PackageShellTests(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory(
             prefix="test-package-shell-", dir=scratch_root
         )
-        self.root = Path(self._temporary.name)
+        # Keep template lookup, generated installers and delta output inside this fixture.
+        self.repo = Path(self._temporary.name)
+        self.root = self.repo / "work/out"
+        self.root.mkdir(parents=True)
+        package = self.repo / "tools/package"
+        package.mkdir(parents=True)
+        self.script = Path(shutil.copy(SCRIPT_PATH, package.parent))
+        self.manifest = Path(shutil.copy(MANIFEST_PATH, package))
+        for name in ("Cargo.toml", "README.md", "PLAYER_GUIDE.md", "LICENSE", "tools/release_audit.py"):
+            if (REPO_ROOT / name).is_file():
+                shutil.copy(REPO_ROOT / name, self.repo / name)
+        shutil.copy(PACKAGE_DIR / "icon_windows.ico", package)
+        for helper in PACKAGE_DIR.glob("*.py"):
+            if not helper.name.startswith("test_"):
+                shutil.copy(helper, package)
+        manifest = package / "build_manifest.py"
+        source = manifest.read_text(encoding="utf-8")
+        self.assertEqual(source.count(build_manifest.RETAIL_SYSTEM), 1)
+        manifest.write_text(
+            source.replace(build_manifest.RETAIL_SYSTEM, hashlib.sha256(TEST_SYSTEM).hexdigest()),
+            encoding="utf-8",
+            newline="",
+        )
 
     def tearDown(self) -> None:
         self._temporary.cleanup()
@@ -91,7 +114,7 @@ class PackageShellTests(unittest.TestCase):
 
         clean_sys = self.root / "clean_saves" / "System.sav"
         clean_sys.parent.mkdir(parents=True, exist_ok=True)
-        clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
+        clean_sys.write_bytes(TEST_SYSTEM)
         return mock_exe, mock_data, clean_sys
 
     def _create_mock_unpacked_data(self) -> tuple[Path, Path, Path]:
@@ -117,7 +140,7 @@ class PackageShellTests(unittest.TestCase):
 
         clean_sys = self.root / "clean_saves_unpacked" / "System.sav"
         clean_sys.parent.mkdir(parents=True, exist_ok=True)
-        clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-TEMPLATE")
+        clean_sys.write_bytes(TEST_SYSTEM)
         return mock_exe, mock_data, clean_sys
 
     def _create_stub_media_pack(self, record_path: Path | None = None) -> Path:
@@ -213,7 +236,7 @@ class PackageShellTests(unittest.TestCase):
     def test_help_exits_zero(self) -> None:
         bash = _require_bash()
         result = subprocess.run(
-            [bash, str(SCRIPT_PATH), "--help"],
+            [bash, str(self.script), "--help"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -258,7 +281,7 @@ class PackageShellTests(unittest.TestCase):
         extra_args = ["--data-root", str(dry_data), "--system-save", str(dry_sys)]
 
         portable = subprocess.run(
-            [bash, str(SCRIPT_PATH), "--dry-run", *extra_args],
+            [bash, str(self.script), "--dry-run", *extra_args],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -276,7 +299,7 @@ class PackageShellTests(unittest.TestCase):
             self.assertNotIn("--features windows-subsystem", portable.stdout)
 
         nsis = subprocess.run(
-            [bash, str(SCRIPT_PATH), "--nsis", "--dry-run", *extra_args],
+            [bash, str(self.script), "--nsis", "--dry-run", *extra_args],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -286,6 +309,50 @@ class PackageShellTests(unittest.TestCase):
         self.assertIn("[dry-run]", nsis.stdout)
         self.assertIn("-shell-windows-amd64-setup.exe", nsis.stdout)
         self.assertIn("NSIS", nsis.stdout)
+
+    def test_dirty_system_save_fails_before_staging_for_all_sources(self) -> None:
+        exe, data, _ = self._create_mock_media_pak_data()
+        dirty = data / "Save/System.sav"
+        default = self.repo / "work/out/retail_saves/System.sav"
+        out = self.root / "dist"
+        for source in ("fallback", "explicit", "default"):
+            with self.subTest(source=source):
+                if source == "default":
+                    default.parent.mkdir(parents=True)
+                    shutil.copy(dirty, default)
+                args = ["--system-save", str(dirty)] if source == "explicit" else []
+                result = subprocess.run(
+                    [_require_bash(), self.script, "--version", "9.9.9", "--exe", exe,
+                     "--data-root", data, "--out-dir", out, *args],
+                    cwd=self.repo,
+                    env=dict(os.environ, RETAIL_SYSTEM=hashlib.sha256(dirty.read_bytes()).hexdigest()),
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("System.sav", result.stderr)
+                self.assertIn("SHA-256", result.stderr)
+                self.assertFalse(out.exists())
+
+    def test_staged_system_save_is_rechecked_before_zip(self) -> None:
+        exe, data, clean = self._create_mock_media_pak_data()
+        out = self.root / "dist"
+        helper = self.repo / "tools/package/release_data.py"
+        with helper.open("a", encoding="utf-8", newline="") as stream:
+            stream.write(
+                '\nif __name__ == "__main__" and "--dest" in sys.argv:\n'
+                '    dest = Path(sys.argv[sys.argv.index("--dest") + 1])\n'
+                '    (dest / "Save/System.sav").write_bytes(b"changed after preflight")\n'
+            )
+        result = subprocess.run(
+            [_require_bash(), self.script, "--version", "9.9.9", "--exe", exe,
+             "--data-root", data, "--system-save", clean, "--out-dir", out],
+            cwd=self.repo,
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("SHA-256", result.stderr)
+        self.assertFalse(list(out.glob("*.zip")))
+        self.assertFalse((out / "SHA256SUMS.txt").exists())
 
     def test_mock_end_to_end_portable_zip_and_sha256(self) -> None:
         bash = _require_bash()
@@ -297,7 +364,7 @@ class PackageShellTests(unittest.TestCase):
         result = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",
@@ -364,7 +431,7 @@ class PackageShellTests(unittest.TestCase):
         out_dir = self.root / "dist"
         result = subprocess.run(
             [
-                _require_bash(), str(SCRIPT_PATH), "--version", "0.2.0",
+                _require_bash(), str(self.script), "--version", "0.2.0",
                 "--skip-build", "--exe", str(mock_exe), "--data-root", str(mock_data),
                 "--system-save", str(clean_sys), "--out-dir", str(out_dir),
             ],
@@ -386,7 +453,7 @@ class PackageShellTests(unittest.TestCase):
         result = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-test",
                 "--skip-build",
@@ -430,13 +497,13 @@ class PackageShellTests(unittest.TestCase):
         package_id = identity.package_id("windows")
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
         nsi_artifact = (
-            REPO_ROOT / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
+            self.repo / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
         )
         try:
             result = subprocess.run(
                 [
                     bash,
-                    str(SCRIPT_PATH),
+                    str(self.script),
                     "--version",
                     version,
                     "--skip-build",
@@ -497,12 +564,12 @@ class PackageShellTests(unittest.TestCase):
         mock_exe, mock_data, clean_sys = self._create_mock_unpacked_data()
         out_dir = self.root / "dist-pack-dry"
         version = "9.9.9-packdry"
-        delta_dir = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        delta_dir = self.repo / "work" / "out" / "delta" / f"shell-{version}"
 
         result = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--dry-run",
@@ -545,7 +612,7 @@ class PackageShellTests(unittest.TestCase):
         no_delta_res = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--dry-run",
@@ -579,7 +646,7 @@ class PackageShellTests(unittest.TestCase):
         delta_src_res = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--dry-run",
@@ -627,11 +694,11 @@ class PackageShellTests(unittest.TestCase):
         env = os.environ.copy()
         env["DELTA_MEDIA_TOOL"] = str(failing_delta)
 
-        before_tmp = set((REPO_ROOT / "work" / "out").glob("package-shell-media.*"))
+        before_tmp = set((self.repo / "work" / "out").glob("package-shell-media.*"))
         result = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",
@@ -664,7 +731,7 @@ class PackageShellTests(unittest.TestCase):
 
         # Source data_root must stay untouched and temporary media dir must be cleaned up.
         self.assertFalse((mock_data / "media.pak").exists())
-        after_tmp = set((REPO_ROOT / "work" / "out").glob("package-shell-media.*"))
+        after_tmp = set((self.repo / "work" / "out").glob("package-shell-media.*"))
         self.assertEqual(
             after_tmp - before_tmp,
             set(),
@@ -705,7 +772,7 @@ class PackageShellTests(unittest.TestCase):
         version = "9.9.9-nsistest"
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
         nsi_artifact = (
-            REPO_ROOT / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
+            self.repo / "work" / "out" / "nsis" / f"ImoutoLife-{version}-shell.nsi"
         )
         captured_nsi = self.root / "captured.nsi"
         setup_path = out_dir / f"{package_name}-setup.exe"
@@ -736,7 +803,7 @@ class PackageShellTests(unittest.TestCase):
             result = subprocess.run(
                 [
                     bash,
-                    str(SCRIPT_PATH),
+                    str(self.script),
                     "--version",
                     version,
                     "--skip-build",
@@ -769,8 +836,21 @@ class PackageShellTests(unittest.TestCase):
         self.assertTrue(captured_nsi.is_file(), msg="stub makensis did not capture rendered .nsi")
         nsi_text = captured_nsi.read_text(encoding="utf-8-sig")
 
-        # Must not retain legacy Godot/GDExtension branding in registry keys or descriptions.
-        self.assertNotIn("godot", nsi_text.lower())
+        # Old product references are limited to discovery and matching registration retirement.
+        legacy = [line.strip() for line in nsi_text.splitlines() if "godot" in line.lower()]
+        self.assertEqual(legacy, [
+            r'StrCmp $1 "${APP_NAME} Godot" identified',
+            r'ReadRegStr $0 HKCU "Software\Imouto Life\Godot" "InstallDir"',
+            r'DeleteRegKey HKCU "Software\Imouto Life\Godot"',
+            r'ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot" "InstallLocation"',
+            r'DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot"',
+            r'ReadRegStr $0 HKCU "Software\Imouto Life\Godot" "InstallDir"',
+            r'ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot" "InstallLocation"',
+            r'StrCpy $0 "$LOCALAPPDATA\Programs\${APP_NAME} Godot"',
+        ])
+        self.assertNotRegex(nsi_text, r"(?im)^\s*(?:Exec|ExecWait|ExecShell)\b.*uninstall")
+        self.assertIn('ReadRegStr $INSTDIR HKCU "${APP_REG_KEY}" "InstallDir"', nsi_text)
+        self.assertIn('WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"', nsi_text)
         self.assertNotIn("gdextension", nsi_text.lower())
         self.assertIn(r'Software\Imouto Life\Shell', nsi_text)
         self.assertIn(r'Uninstall\Imouto Life', nsi_text)
@@ -814,7 +894,7 @@ class PackageShellTests(unittest.TestCase):
         res_ok = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",
@@ -851,7 +931,7 @@ class PackageShellTests(unittest.TestCase):
         res_bad = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",
@@ -909,7 +989,7 @@ class PackageShellTests(unittest.TestCase):
         res = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",
@@ -954,7 +1034,7 @@ class PackageShellTests(unittest.TestCase):
         conflict = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-conflict",
                 "--dry-run",
@@ -982,7 +1062,7 @@ class PackageShellTests(unittest.TestCase):
         missing = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-conflict",
                 "--dry-run",
@@ -1010,7 +1090,7 @@ class PackageShellTests(unittest.TestCase):
         wrong = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-conflict",
                 "--dry-run",
@@ -1051,7 +1131,7 @@ class PackageShellTests(unittest.TestCase):
         res_env = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawenv",
                 "--skip-build",
@@ -1091,7 +1171,7 @@ class PackageShellTests(unittest.TestCase):
         res_flag = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawflag",
                 "--skip-build",
@@ -1135,7 +1215,7 @@ class PackageShellTests(unittest.TestCase):
         res_bad_flag = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawbad",
                 "--skip-build",
@@ -1167,7 +1247,7 @@ class PackageShellTests(unittest.TestCase):
         res_bad_flag_dry = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawbad",
                 "--dry-run",
@@ -1198,7 +1278,7 @@ class PackageShellTests(unittest.TestCase):
         res_bad_env = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawbadenv",
                 "--skip-build",
@@ -1228,7 +1308,7 @@ class PackageShellTests(unittest.TestCase):
         res_bad_env_dry = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 "9.9.9-rawbadenv",
                 "--dry-run",
@@ -1264,7 +1344,7 @@ class PackageShellTests(unittest.TestCase):
         out_dir = self.root / "dist-delta-default"
         version = "9.9.9-deltae2e"
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
-        expected_delta_parent = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        expected_delta_parent = self.repo / "work" / "out" / "delta" / f"shell-{version}"
         expected_delta_dest = expected_delta_parent / "media-src"
         expected_delta_report = expected_delta_parent / "delta-report.json"
 
@@ -1274,7 +1354,7 @@ class PackageShellTests(unittest.TestCase):
             result = subprocess.run(
                 [
                     bash,
-                    str(SCRIPT_PATH),
+                    str(self.script),
                     "--version",
                     version,
                     "--skip-build",
@@ -1306,7 +1386,7 @@ class PackageShellTests(unittest.TestCase):
 
             recorded = json.loads(delta_log.read_text(encoding="utf-8"))
             self.assertEqual(Path(recorded["root"]).resolve(), mock_data.resolve())
-            self.assertEqual(Path(recorded["manifest"]).resolve(), MANIFEST_PATH.resolve())
+            self.assertEqual(Path(recorded["manifest"]).resolve(), self.manifest.resolve())
             self.assertEqual(Path(recorded["dest"]).resolve(), expected_delta_dest.resolve())
             self.assertEqual(
                 Path(recorded["report_json"]).resolve(),
@@ -1355,14 +1435,14 @@ class PackageShellTests(unittest.TestCase):
         out_dir = self.root / "dist-delta-verify"
         version = "9.9.9-deltaverify"
         package_name = f"ImoutoLife-{version}-shell-windows-amd64"
-        unused_default_delta = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        unused_default_delta = self.repo / "work" / "out" / "delta" / f"shell-{version}"
 
         env = os.environ.copy()
         env["DELTA_MEDIA_TOOL"] = str(stub_delta)
         result = subprocess.run(
             [
                 bash,
-                str(SCRIPT_PATH),
+                str(self.script),
                 "--version",
                 version,
                 "--skip-build",

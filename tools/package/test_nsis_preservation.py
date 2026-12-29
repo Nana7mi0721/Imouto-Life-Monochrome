@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -16,7 +18,11 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent
 REPO = PACKAGE.parents[1]
 SCRATCH = REPO / "work/out/m13-checks/windows"
-GAME_DIR = "中文 路径"
+APP_NAME = "妹！生活 ～单色～"
+GAME_DIR = Path("中文 路径/Programs") / APP_NAME
+OLD_NAME = f"{APP_NAME} Godot"
+OLD_KEY = r"Software\Imouto Life\Godot"
+OLD_UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot"
 SEED = b"retail system template"
 
 
@@ -65,10 +71,56 @@ def _compile_fixture(root: Path, stage: Path | None = None) -> Path:
     for line in template.read_text(encoding="utf-8").splitlines():
         if redirect_links:
             line = line.replace("$SMPROGRAMS", r"$EXEDIR\menu").replace("$DESKTOP", r"$EXEDIR\desktop")
+        line = line.replace("$LOCALAPPDATA", r"$EXEDIR\中文 路径")
+        read = re.fullmatch(r'\s*ReadRegStr (\$\w+) HKCU "([^"]+)" "([^"]+)"', line)
+        if read:
+            dest, key, name = read.groups()
+            line = fr'    ReadINIStr {dest} "$EXEDIR\registry.ini" "{key}" "{name}"'
+        write = re.fullmatch(r'\s*WriteRegStr HKCU "([^"]+)" "([^"]+)" (.*)', line)
+        if write:
+            key, name, value = write.groups()
+            line = fr'    WriteINIStr "$EXEDIR\registry.ini" "{key}" "{name}" {value}'
+        delete = re.fullmatch(r'\s*DeleteRegKey HKCU "([^"]+)"', line)
+        if delete:
+            key = delete.group(1)
+            line = fr'    DeleteINISec "$EXEDIR\registry.ini" "{key}"'
+            if key in (OLD_KEY, OLD_UNINSTALL):
+                target = "install" if key == OLD_KEY else "uninstall"
+                lines.extend([
+                    fr'    IfFileExists "$EXEDIR\fail-retire-{target}" 0 +3',
+                    "    SetErrors",
+                    f"    Goto retire_{target}_done",
+                    line,
+                    f"    retire_{target}_done:",
+                ])
+                continue
         if any(token in line for token in ("HKCU", "$SMPROGRAMS", "$DESKTOP")):
             continue
-        if line.startswith("InstallDir "):
-            line = f'InstallDir "$EXEDIR\\{GAME_DIR}"'
+        if line.strip() == "Function .onInit":
+            # Exercise the volume guard without ever assigning the root to $INSTDIR.
+            lines.extend([
+                line,
+                r'    IfFileExists "$EXEDIR\probe-volume" 0 probe_done',
+                r'    ${GetRoot} "$EXEDIR" $0',
+                r'    StrCpy $0 "$0\"',
+                r'    !insertmacro CheckInstallPath "$0" probe_rejected',
+                '    SetErrorLevel 0',
+                '    Quit',
+                '    probe_rejected:',
+                '    SetErrorLevel 42',
+                '    Quit',
+                '    probe_done:',
+            ])
+            continue
+        if line.strip() == "SectionIn RO":
+            lines.extend([
+                line,
+                r'    IfFileExists "$EXEDIR\change-directory" 0 +2',
+                r'    StrCpy $INSTDIR "$EXEDIR\改选目录"',
+                r'    IfFileExists "$EXEDIR\directory-page" 0 +2',
+                "    Call EnsureGameFolder",
+            ])
+            continue
         if line.strip().startswith("CreateShortCut") and not line.strip().startswith(
             ('CreateShortCut "$EXEDIR\\menu\\', 'CreateShortCut "$EXEDIR\\desktop\\')
         ):
@@ -77,11 +129,12 @@ def _compile_fixture(root: Path, stage: Path | None = None) -> Path:
     isolated = "\n".join(lines)
     if (
         "RequestExecutionLevel user" not in isolated
-        or f'InstallDir "$EXEDIR\\{GAME_DIR}"' not in isolated
+        or r'$EXEDIR\中文 路径\Programs\${APP_NAME}' not in isolated
         or any(
             token in isolated
             for token in (
                 "RegKey",
+                "ReadReg",
                 "WriteReg",
                 "$LOCALAPPDATA",
                 "HKLM",
@@ -110,7 +163,7 @@ def _compile_fixture(root: Path, stage: Path | None = None) -> Path:
             "--setup-icon",
             PACKAGE / "icon_windows.ico",
             "--app-name",
-            "Test",
+            APP_NAME,
             "--publisher",
             "Test",
             "--copyright",
@@ -143,9 +196,15 @@ class NsisPreservationTests(unittest.TestCase):
         self.root = Path(scratch.name)
         self.game = self.root / GAME_DIR
         self.setup = Path(shutil.copy(self.setup_exe, self.root))
+        self._registry()
 
-    def _run(self, *, uninstall: bool = False, success: bool = True) -> None:
+    def _run(
+        self, *, uninstall: bool = False, success: bool = True, directory: Path | None = None
+    ) -> None:
         command = f'"{self.setup}" /S'
+        if directory is not None:
+            self.assertTrue(directory.resolve().is_relative_to(self.root.resolve()))
+            command += f" /D={directory}"
         if uninstall:
             # _?= must be last and unquoted. Run a separate copy so we can wait for the exit code.
             uninstaller = shutil.copy(self.game / "uninstall.exe", self.root)
@@ -192,6 +251,237 @@ class NsisPreservationTests(unittest.TestCase):
     def _assert_unchanged(self, hashes: dict[Path, str]) -> None:
         for path, expected in hashes.items():
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), expected, path)
+
+    def _legacy(self, path: Path) -> dict[Path, str]:
+        self.game = path
+        hashes = self._player_files()
+        (path / "Imouto Life.exe").write_bytes(b"old executable")
+        (path / "uninstall.exe").write_bytes(b"never execute this")
+        (path / "bin").mkdir()
+        (path / "bin/wolf_gdext.dll").write_bytes(b"old binary")
+        return hashes
+
+    def _registry(self, *values: tuple[str, str, Path]) -> None:
+        for _, _, path in values:
+            self.assertTrue(path.resolve().is_relative_to(self.root.resolve()))
+        (self.root / "registry.ini").write_text(
+            "".join(f"[{key}]\n{name}={path}\n" for key, name, path in values),
+            encoding="utf-16",
+        )
+
+    def _assert_legacy_upgrade(self, new: Path, hashes: dict[Path, str]) -> None:
+        self._run()
+        self.assertFalse(new.exists())
+        self.assertTrue((self.game / ".imouto-installed").is_file())
+        self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"test executable")
+        self.assertEqual((self.game / "bin/wolf_gdext.dll").read_bytes(), b"old binary")
+        replacement = (self.game / "uninstall.exe").read_bytes()
+        self.assertTrue(replacement.startswith(b"MZ"))
+        self.assertNotEqual(replacement, b"never execute this")
+        self._assert_unchanged(hashes)
+        self._run(uninstall=True)
+        self._assert_unchanged(hashes)
+        self._run(directory=self.game)
+        self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"test executable")
+        self._assert_unchanged(hashes)
+
+    def test_old_default_without_registration_survives_directory_page(self) -> None:
+        new = self.game
+        hashes = self._legacy(new.with_name(OLD_NAME))
+        (self.root / "directory-page").touch()
+        self._assert_legacy_upgrade(new, hashes)
+
+    def test_old_install_dir_finds_a_custom_path(self) -> None:
+        new = self.game
+        hashes = self._legacy(self.root / "自定义 位置" / OLD_NAME)
+        self._registry((OLD_KEY, "InstallDir", self.game))
+        self._assert_legacy_upgrade(new, hashes)
+
+    def test_old_uninstall_location_after_stale_install_dir(self) -> None:
+        new = self.game
+        hashes = self._legacy(self.root / "另一处 安装")
+        self._registry(
+            (OLD_KEY, "InstallDir", self.root / "removed"),
+            (OLD_UNINSTALL, "InstallLocation", self.game),
+        )
+        self._assert_legacy_upgrade(new, hashes)
+
+    def test_upgrade_retires_only_registration_for_the_upgraded_directory(self) -> None:
+        new = self.game
+        hashes = self._legacy(self.root / "自定义旧目录")
+        unrelated = self.root / "其他安装位置"
+        self._registry(
+            (OLD_KEY, "InstallDir", unrelated),
+            (OLD_UNINSTALL, "InstallLocation", self.game),
+        )
+        self._assert_legacy_upgrade(new, hashes)
+        registry = configparser.ConfigParser(interpolation=None)
+        registry.read(self.root / "registry.ini", encoding="utf-16")
+        self.assertEqual(registry.get(OLD_KEY, "InstallDir"), str(unrelated))
+        self.assertFalse(registry.has_section(OLD_UNINSTALL))
+
+    def _failed_retirement(self, target: str) -> None:
+        hashes = self._legacy(self.root / "自定义升级目录")
+        self._registry(
+            (OLD_KEY, "InstallDir", self.game),
+            (OLD_UNINSTALL, "InstallLocation", self.game),
+        )
+        failure = self.root / f"fail-retire-{target}"
+        failure.touch()
+        self._run(success=False)
+        self._assert_unchanged(hashes)
+        registry = configparser.ConfigParser(interpolation=None)
+        registry.read(self.root / "registry.ini", encoding="utf-16")
+        self.assertEqual(registry.has_section(OLD_KEY), target == "install")
+        self.assertEqual(registry.get(OLD_UNINSTALL, "InstallLocation"), str(self.game))
+        failure.unlink()
+        self._run()
+        self._assert_unchanged(hashes)
+        registry.clear()
+        registry.read(self.root / "registry.ini", encoding="utf-16")
+        self.assertFalse(registry.has_section(OLD_KEY))
+        self.assertFalse(registry.has_section(OLD_UNINSTALL))
+        self._run(uninstall=True)
+        self._run(directory=self.game)
+        self._assert_unchanged(hashes)
+
+    def test_failed_old_install_record_retirement_reports_failure_and_can_retry(self) -> None:
+        self._failed_retirement("install")
+
+    def test_failed_old_uninstall_record_retirement_reports_failure_and_can_retry(self) -> None:
+        self._failed_retirement("uninstall")
+
+    def test_redirected_upgrade_stops_before_either_directory_changes(self) -> None:
+        new = self.game
+        hashes = self._legacy(self.root / "旧版")
+        self._registry((OLD_KEY, "InstallDir", self.game))
+        self._run(directory=new, success=False)
+        self.assertFalse(new.exists())
+        self._assert_unchanged(hashes)
+        self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"old executable")
+        self.assertEqual((self.game / "uninstall.exe").read_bytes(), b"never execute this")
+        self.assertFalse((self.game / ".imouto-installed").exists())
+
+    def test_directory_page_cannot_redirect_a_registered_upgrade(self) -> None:
+        default = self.game
+        hashes = self._legacy(self.root / "自选位置")
+        self._registry((OLD_UNINSTALL, "InstallLocation", self.game))
+        (self.root / "change-directory").touch()
+        (self.root / "directory-page").touch()
+        self._run(success=False)
+        self.assertFalse((self.root / "改选目录").exists())
+        self.assertFalse(default.exists())
+        self.assertFalse((self.game / ".imouto-installed").exists())
+        self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"old executable")
+        self.assertEqual((self.game / "uninstall.exe").read_bytes(), b"never execute this")
+        self._assert_unchanged(hashes)
+
+    def test_uninstall_location_with_only_recovery_material_blocks_seeding(self) -> None:
+        old = self.root / "未完成的升级"
+        recovery = old / "Data/Save/System.sav.prev"
+        recovery.parent.mkdir(parents=True)
+        recovery.write_bytes(b"only copy")
+        self._registry((OLD_UNINSTALL, "InstallLocation", old))
+        self._run(success=False)
+        self.assertFalse(self.game.exists())
+        self.assertEqual([p for p in old.rglob("*") if p.is_file()], [recovery])
+        self.assertEqual(recovery.read_bytes(), b"only copy")
+
+    def test_locked_old_uninstaller_stops_before_replacing_the_game(self) -> None:
+        new = self.game
+        hashes = self._legacy(self.root / "升级目录")
+        self._registry((OLD_UNINSTALL, "InstallLocation", self.game))
+        with (self.game / "uninstall.exe").open("rb"):
+            self._run(success=False)
+        self.assertFalse(new.exists())
+        self.assertEqual((self.game / "uninstall.exe").read_bytes(), b"never execute this")
+        self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"old executable")
+        self.assertFalse((self.game / ".imouto-installed").exists())
+        self.assertFalse((self.game / "Data/media.pak").exists())
+        self._assert_unchanged(hashes)
+
+    def test_volume_root_is_rejected_before_any_payload(self) -> None:
+        (self.root / "probe-volume").touch()
+        result = subprocess.run(
+            [self.setup, "/S"],
+            cwd=self.root,
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
+        )
+        self.assertEqual(result.returncode, 42)
+        self.assertFalse(self.game.exists())
+
+    def test_parent_junction_cannot_redirect_the_registered_installation(self) -> None:
+        import _winapi
+
+        new = self.game
+        backup = self.root / "backup"
+        hashes = self._legacy(backup / OLD_NAME)
+        alias = self.root / "old-parent"
+        _winapi.CreateJunction(str(backup), str(alias))
+        try:
+            self._registry((OLD_KEY, "InstallDir", alias / OLD_NAME))
+            self._run(success=False)
+            self.assertFalse(new.exists())
+            self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"old executable")
+            self.assertFalse((self.game / ".imouto-installed").exists())
+            self._assert_unchanged(hashes)
+        finally:
+            alias.rmdir()
+
+    def test_old_default_with_only_backup_stops_before_seeding(self) -> None:
+        old = self.game.with_name(OLD_NAME)
+        backup = old / "Data/Save-backup-1/System.sav"
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(b"last copy")
+        self._run(success=False)
+        self.assertEqual(backup.read_bytes(), b"last copy")
+        self.assertFalse(self.game.exists())
+        self.assertFalse((old / "Data/Save").exists())
+        self.assertFalse((old / ".imouto-installed").exists())
+
+    def test_stale_legacy_path_does_not_replace_current_shell_location(self) -> None:
+        unrelated = self.root / "其他目录"
+        unrelated.mkdir()
+        shell = self.root / "自定义" / APP_NAME
+        self._registry(
+            (OLD_KEY, "InstallDir", unrelated),
+            (r"Software\Imouto Life\Shell", "InstallDir", shell),
+        )
+        (self.root / "directory-page").touch()
+        self._run()
+        self.assertEqual(list(unrelated.iterdir()), [])
+        self.assertFalse(self.game.exists())
+        self.assertEqual((shell / "Data/Save/System.sav").read_bytes(), SEED)
+
+    def test_interrupted_custom_uninstall_stops_without_seeding_a_new_folder(self) -> None:
+        legacy = self.root / "旧版"
+        saved = legacy / ".save-keep/System.sav"
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(b"interrupted")
+        self._registry((OLD_KEY, "InstallDir", legacy))
+        self._run(success=False)
+        self.assertEqual(saved.read_bytes(), b"interrupted")
+        self.assertFalse((legacy / "Data").exists())
+        self.assertFalse(self.game.exists())
+
+    def test_old_install_root_junction_cannot_redirect_upgrade(self) -> None:
+        import _winapi
+
+        new = self.game
+        hashes = self._legacy(self.root / "backup")
+        alias = self.root / "旧安装位置"
+        _winapi.CreateJunction(str(self.game), str(alias))
+        try:
+            self._registry((OLD_KEY, "InstallDir", alias))
+            self._run(success=False)
+            self._assert_unchanged(hashes)
+            self.assertEqual((self.game / "Imouto Life.exe").read_bytes(), b"old executable")
+            self.assertFalse((self.game / ".imouto-installed").exists())
+            self.assertFalse(new.exists())
+        finally:
+            alias.rmdir()
 
     def test_install_upgrade_uninstall_reinstall(self) -> None:
         self._run()

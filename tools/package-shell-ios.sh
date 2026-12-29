@@ -41,8 +41,8 @@ usage() {
     cat <<'USAGE'
 Usage: tools/package-shell-ios.sh [options]
 
-  --version <ver>       Package version (default: [workspace.package] in Cargo.toml;
-                        must match ^[0-9A-Za-z][0-9A-Za-z._+-]*$ and not contain '..')
+  --version <ver>       Full candidate version, including any prerelease suffix
+                        (default: [workspace.package] in Cargo.toml)
   --out-dir <dir>       Output directory
                         (default: work/out/dist/shell-ios/<version>)
   --lib <dir-or-a>      Prebuilt libwolf_shell.a file or directory containing it;
@@ -84,14 +84,7 @@ need_arg() {
 
 validate_version() {
     local version="$1"
-    case "$version" in
-        ''|*..*|*[!0-9A-Za-z._+-]*)
-            die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
-    esac
-    case "$version" in
-        [0-9A-Za-z]*) ;;
-        *) die "invalid version: $version (expected ^[0-9A-Za-z][0-9A-Za-z._+-]*$)" ;;
-    esac
+    [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || die "invalid version: $version"
 }
 
 to_posix_path() {
@@ -279,7 +272,7 @@ echo "    ipa         : $IPA_PATH"
 
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SKIP_BUILD" -eq 0 ] && [ -z "$LIB_OPT" ]; then
-        echo "    would run   : bash tools/build-shell-ios.sh --profile release-dist"
+        echo "    would run   : bash tools/build-shell-ios.sh --profile release-dist --version $VERSION"
     else
         echo "    would skip  : Rust staticlib build"
     fi
@@ -302,9 +295,15 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 if [ -z "$APP_DIR" ]; then
+    HEAD_SHA="$(git rev-parse --verify HEAD)" || die "cannot resolve Git HEAD"
+    [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || die "expected a full Git commit SHA"
+    BUILD_ID="imouto/$HEAD_SHA/$VERSION/"
+    [ "${IMOUTO_BUILD_ID:-$BUILD_ID}" = "$BUILD_ID" ] || die "IMOUTO_BUILD_ID does not match Git HEAD and version"
+    export IMOUTO_BUILD_ID="$BUILD_ID"
+
     if [ "$SKIP_BUILD" -eq 0 ] && [ -z "$LIB_OPT" ]; then
         echo "==> Step 1/4: building libwolf_shell.a (release-dist, aarch64-apple-ios)"
-        bash "$BUILD_SCRIPT" --profile release-dist
+        bash "$BUILD_SCRIPT" --profile release-dist --version "$VERSION"
     else
         echo "==> Step 1/4: skipping Rust staticlib build"
     fi

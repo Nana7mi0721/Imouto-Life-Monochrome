@@ -6,7 +6,7 @@
 #
 # Usage:
 #   tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE]
-#                                  [--force] [--no-clean-text] [--skip-build]
+#          [--expected-version VERSION] [--force] [--no-clean-text] [--skip-build]
 #
 # The Data argument may be a release package output that was played locally.
 # Before injection it is restaged from release-data.manifest with a clean
@@ -68,6 +68,8 @@ Usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [options]
 
   --font FILE        copy FILE to Data/NotoSansCJKsc-Bold.otf
   --out FILE         output IPA (default: <input>-full.ipa)
+  --expected-version VERSION
+                     require this full candidate version for renamed IPA files
   --force            replace an existing output
   --no-clean-text    keep the staged display strings byte-for-byte
   --skip-build       reuse target/release/wolf-cli(.exe) instead of building it
@@ -91,7 +93,7 @@ while [ "$#" -gt 0 ]; do
             CLEAN_TEXT=0
             shift
             ;;
-        --font|--out)
+        --font|--out|--expected-version)
             [ "$#" -ge 2 ] || die "option $1 requires a value"
             PASSTHROUGH+=("$1" "$2")
             shift 2
@@ -118,7 +120,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ "${#POSITIONALS[@]}" -eq 2 ] || {
-    echo "usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE] [--force] [--no-clean-text] [--skip-build]" >&2
+    echo "usage: tools/inject-ios-data.sh <engine-only.ipa> <Data> [--font FILE] [--out FILE] [--expected-version VERSION] [--force] [--no-clean-text] [--skip-build]" >&2
     exit 2
 }
 

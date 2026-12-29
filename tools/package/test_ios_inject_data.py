@@ -88,7 +88,7 @@ class IosInjectDataTests(unittest.TestCase):
         self._temporary.cleanup()
 
     def make_engine_ipa(
-        self, name: str = "engine.ipa", *, version: str = "0.1.5",
+        self, name: str = "ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa", *, version: str = "0.1.5",
         overrides: dict | None = None, executable: bytes | None = None,
         mode: int = 0o100755, assets: bytes = b"ASSETS",
     ) -> Path:
@@ -100,7 +100,7 @@ class IosInjectDataTests(unittest.TestCase):
         plist = {
             "CFBundleExecutable": "ImoutoLife",
             "CFBundleIdentifier": "com.inusuku.imoutolife",
-            "CFBundleShortVersionString": version,
+            "CFBundleShortVersionString": version.split("-", 1)[0],
             "CFBundleVersion": "1",
             "CFBundleIconName": "AppIcon",
             "CFBundlePackageType": "APPL",
@@ -187,6 +187,83 @@ class IosInjectDataTests(unittest.TestCase):
             ios_inject_data.expected_package_version(
                 source, self.root / "ImoutoLife-0.2.0-rc2-shell-ios-arm64-full.ipa"
             )
+
+    def test_text_segment_and_arm64_entry_bounds(self) -> None:
+        original = make_macho_arm64()
+        segment = 32
+        main = segment + 72 + 24
+        entry = struct.unpack_from("<Q", original, main + 8)[0]
+        for label, field, value, message in (
+            ("empty virtual segment", segment + 32, 0, "segment bounds"),
+            ("undersized virtual segment", segment + 32, len(original) - 1, "segment bounds"),
+            ("overflowing virtual segment", segment + 24, (1 << 64) - 4, "segment bounds"),
+            ("non-executable maximum", segment + 56, 1, "__TEXT"),
+            ("one byte left", segment + 48, entry + 1, "LC_MAIN"),
+            ("three bytes left", segment + 48, entry + 3, "LC_MAIN"),
+            ("misaligned entry", main + 8, entry + 1, "LC_MAIN"),
+        ):
+            with self.subTest(case=label):
+                binary = bytearray(original)
+                struct.pack_into("<I" if field == segment + 56 else "<Q", binary, field, value)
+                errors = io.StringIO()
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(errors):
+                    ios_inject_data.check_device_binary(bytes(binary))
+                self.assertIn(message, errors.getvalue())
+        binary = bytearray(original)
+        struct.pack_into("<Q", binary, segment + 48, entry + 4)
+        binary[entry:entry + 4] = b"abcd"
+        ios_inject_data.check_device_binary(bytes(binary))
+
+    def test_nonstandard_names_require_an_external_candidate_version(self) -> None:
+        version = "0.2.0-rc1"
+        ipa = self.make_engine_ipa("engine.ipa", version=version)
+        output = self.root / "out.ipa"
+        data = self.make_data_dir()
+        args = [str(ipa), str(data), "--out", str(output)]
+        with mock.patch.object(ios_inject_data, "audit_engine") as audit:
+            missing = run_fixture_cli(*args)
+            audit.assert_not_called()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("--expected-version", missing.stderr)
+        self.assertFalse(output.exists())
+
+        explicit = run_fixture_cli(*args, "--expected-version", version)
+        self.assertEqual(explicit.returncode, 0, msg=explicit.stderr)
+        self.assertIn(f"IOS_SHELL_OK version={version}", explicit.stdout)
+        self.assertIn("IOS_FULL_OK", explicit.stdout)
+        head = ios_inject_data.build_manifest.git_sha(REPO_ROOT, clean=False)
+        os.environ["IMOUTO_BUILD_ID"] = f"imouto/{head}/{version}/"
+        verified = run_fixture_cli(*args, "--force")
+        self.assertEqual(verified.returncode, 0, msg=verified.stderr)
+        self.assertIn(f"IOS_SHELL_OK version={version}", verified.stdout)
+        self.assertIn("IOS_FULL_OK", verified.stdout)
+
+    def test_candidate_conflicts_never_replace_existing_ipa(self) -> None:
+        head = ios_inject_data.build_manifest.git_sha(REPO_ROOT, clean=False)
+        other = ("0" if head[0] != "0" else "1") + head[1:]
+        rc1, rc2 = "0.2.0-rc1", "0.2.0-rc2"
+        data = self.make_data_dir()
+        output = self.root / "out.ipa"
+        output.write_bytes(b"previous")
+        standard = f"ImoutoLife-{rc2}-shell-ios-arm64-unsigned.ipa"
+        for case, name, sha, version, env_id, number, message in (
+            ("binary version", "engine.ipa", head, rc2, "", "", "IMOUTO_BUILD_ID"),
+            ("binary commit", "engine.ipa", other, rc1, "", "", "IMOUTO_BUILD_ID"),
+            ("filename", standard, head, rc1, "", "", "conflicting"),
+            ("environment version", "engine.ipa", head, rc1, f"imouto/{head}/{rc2}/", "", "conflicting"),
+            ("environment commit", "engine.ipa", head, rc1, f"imouto/{other}/{rc1}/", "", "current commit"),
+            ("build number", "engine.ipa", head, rc1, "", "2", "CFBundleVersion"),
+        ):
+            with self.subTest(case=case):
+                os.environ["IMOUTO_BUILD_ID"] = env_id
+                os.environ["IMOUTO_IOS_BUILD_NUMBER"] = number
+                binary = make_macho_arm64(source_id=f"imouto/{sha}/{version}/")
+                ipa = self.make_engine_ipa(name, version=rc1, executable=binary)
+                result = run_fixture_cli(str(ipa), str(data), "--out", str(output),
+                                         "--expected-version", rc1, "--force")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(output.read_bytes(), b"previous")
 
     def test_rejects_preinjected_or_ambiguous_shell(self) -> None:
         data = self.make_data_dir()

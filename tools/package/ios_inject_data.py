@@ -159,17 +159,21 @@ def check_device_binary(binary: bytes) -> None:
         elif cmd == 0x19:  # LC_SEGMENT_64
             if length < 72:
                 fail("truncated LC_SEGMENT_64")
-            offset, size, _, protection, sections = struct.unpack_from("<QQIII", binary, pos + 40)
-            if length != 72 + sections * 80 or offset + size > len(binary):
+            vmaddr, vmsize, offset, filesize, maxprot, protection, sections = struct.unpack_from(
+                "<4Q3I", binary, pos + 24
+            )
+            if (length != 72 + sections * 80 or offset + filesize > len(binary)
+                    or filesize > vmsize or vmaddr + vmsize > 1 << 64):
                 fail("invalid Mach-O segment bounds")
             if binary[pos + 8:pos + 24].rstrip(b"\0") == b"__TEXT":
-                if text_end is not None or offset or not protection & 4:
+                if (text_end is not None or offset or vmaddr % 4 or filesize < end
+                        or not protection & 4 or protection & ~maxprot):
                     fail("invalid executable __TEXT segment")
-                text_end = size
+                text_end = filesize
         pos += length
     if pos != end or platforms != [2]:
         fail("expected LC_BUILD_VERSION for an iOS device")
-    if entry is None or text_end is None or not end <= entry < text_end or entry % 4:
+    if entry is None or text_end is None or entry < end or entry % 4 or entry + 4 > text_end:
         fail("expected LC_MAIN inside executable __TEXT")
 
 
@@ -195,7 +199,7 @@ def shell_identity(archive: zipfile.ZipFile) -> ShellIdentity:
 def audit_engine(
     archive: zipfile.ZipFile,
     *,
-    package_version: str | None = None,
+    package_version: str,
     build_number: str | None = None,
 ) -> ShellIdentity:
     check_static_members(archive)
@@ -223,7 +227,9 @@ def audit_engine(
         fail("missing AppIcon or empty Assets.car")
     identity = shell_identity(archive)
     source = identity.source_id
-    version = package_version or source.split("/")[2]
+    version = package_version
+    if not version or not re.fullmatch(VERSION, version):
+        fail("invalid expected package version")
     marketing = ".".join(render_nsis.version4(version).split(".")[:3])
     if plist.get("CFBundleShortVersionString") != marketing:
         fail("invalid or mismatched CFBundleShortVersionString")
@@ -393,17 +399,29 @@ def verify_output(
     print(f"IOS_FULL_OK executable_sha256={expected_shell.executable_sha256}")
 
 
-def expected_package_version(source: Path, destination: Path) -> str | None:
+def expected_package_version(
+    source: Path, destination: Path, expected_version: str | None = None,
+) -> str:
     versions = set()
     for name in (source.name, destination.name):
         match = re.fullmatch(r"ImoutoLife-(.+)-shell-ios-arm64-(?:unsigned|(?:unsigned-)?full)\.ipa", name)
         if match:
             versions.add(match.group(1))
-    if len(versions) > 1:
-        fail("input and output IPA versions differ")
-    if versions:
-        return versions.pop()
-    return None
+    if expected_version is not None:
+        versions.add(expected_version)
+    if build_id := os.environ.get("IMOUTO_BUILD_ID"):
+        head = build_manifest.git_sha(REPO_ROOT, clean=False)
+        match = re.fullmatch(rf"imouto/{head}/({VERSION})/", build_id)
+        if not match:
+            fail("invalid IMOUTO_BUILD_ID for the current commit")
+        versions.add(match.group(1))
+    if not versions:
+        fail("missing external package version; supply --expected-version for nonstandard IPA names")
+    if not all(re.fullmatch(VERSION, version) for version in versions):
+        fail("invalid expected package version")
+    if len(versions) != 1:
+        fail("conflicting package versions in IPA names, --expected-version or IMOUTO_BUILD_ID")
+    return versions.pop()
 
 
 def inject(
@@ -412,14 +430,17 @@ def inject(
     output: Path,
     font: Path | None,
     force: bool,
+    *,
+    expected_version: str | None = None,
 ) -> None:
     source = ipa.resolve()
+    destination = output.resolve()
+    version = expected_package_version(source, destination, expected_version)
     if not source.is_file():
         fail(f"input IPA not found: {ipa}")
     if not zipfile.is_zipfile(source):
         fail(f"input IPA is not a ZIP archive: {ipa}")
 
-    destination = output.resolve()
     if destination.suffix.lower() != ".ipa":
         fail("output must be an .ipa file")
     if destination == source:
@@ -430,7 +451,7 @@ def inject(
     with zipfile.ZipFile(source, "r") as archive:
         shell = audit_engine(
             archive,
-            package_version=expected_package_version(source, destination),
+            package_version=version,
             build_number=os.environ.get("IMOUTO_IOS_BUILD_NUMBER") or None,
         )
         app_prefix = APP
@@ -459,9 +480,10 @@ def inject(
                 write_data(output_zip, files, directories)
 
             verify_output(temp, shell, files)
+            digest = build_manifest.hash_file(temp)
+            size = temp.stat().st_size
             os.replace(temp, destination)
-    digest = build_manifest.hash_file(destination)
-    print(f"wrote {destination} ({destination.stat().st_size} bytes)")
+    print(f"wrote {destination} ({size} bytes)")
     print(f"app {app_prefix}")
     print(f"data files {len(files)} directories {len(directories)}")
     if font is not None:
@@ -482,6 +504,7 @@ def main() -> None:
         help=f"optional CJK font copied to Data/{FONT_NAME}",
     )
     parser.add_argument("--out", type=Path, help="output IPA (default: <input>-full.ipa)")
+    parser.add_argument("--expected-version", help="full candidate version including any prerelease suffix")
     parser.add_argument("--force", action="store_true", help="replace an existing output")
     args = parser.parse_args()
 
@@ -489,7 +512,7 @@ def main() -> None:
     if output is None:
         output = args.ipa.with_name(args.ipa.stem + "-full.ipa")
     try:
-        inject(args.ipa, args.data_dir, output, args.font, args.force)
+        inject(args.ipa, args.data_dir, output, args.font, args.force, expected_version=args.expected_version)
     except (OSError, RuntimeError, zipfile.BadZipFile) as error:
         fail(f"IPA injection failed: {error}")
 

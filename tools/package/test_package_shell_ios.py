@@ -27,6 +27,7 @@ for entry in (str(TOOLS_DIR), str(PACKAGE_DIR)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+import build_manifest  # noqa: E402
 import ios_actions  # noqa: E402
 import package_tui  # noqa: E402
 from test_ios_inject_data import make_macho_arm64, make_staged_data, run_fixture_cli  # noqa: E402
@@ -85,7 +86,7 @@ class PackageShellIosTests(unittest.TestCase):
         )
 
     def _make_synthetic_app(
-        self, name: str = "Synthetic.app", version: str = "0.1.5"
+        self, name: str = "Synthetic.app", version: str = "0.1.5", build_number: str = "105"
     ) -> Path:
         app = self.root / f"{name}-{len(list(self.root.iterdir()))}" / "ImoutoLife.app"
         app.mkdir(parents=True)
@@ -97,7 +98,7 @@ class PackageShellIosTests(unittest.TestCase):
             "$(PRODUCT_BUNDLE_IDENTIFIER)": "com.inusuku.imoutolife",
             "$(PRODUCT_NAME)": "ImoutoLife",
             "$(MARKETING_VERSION)": version,
-            "$(CURRENT_PROJECT_VERSION)": "105",
+            "$(CURRENT_PROJECT_VERSION)": build_number,
             "$(IPHONEOS_DEPLOYMENT_TARGET)": "15.0",
         }
 
@@ -173,6 +174,150 @@ class PackageShellIosTests(unittest.TestCase):
         ):
             bad = self._run_bash(BUILD_SCRIPT, bad_args)
             self.assertNotEqual(bad.returncode, 0, msg=f"{bad_args} unexpectedly succeeded")
+
+    def _stub_build(self, root: Path) -> tuple[Path, dict[str, str]]:
+        tools = root / "tools"
+        tools.mkdir(parents=True)
+        script = tools / BUILD_SCRIPT.name
+        shutil.copyfile(BUILD_SCRIPT, script)
+        (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n',
+                                         encoding="utf-8", newline="\n")
+        (tools / "env.sh").write_text(
+            r"""
+uname() { echo Darwin; }
+rustup() { [[ "$*" == "target list --installed" ]] && echo aarch64-apple-ios; }
+if [[ "$0" == *build-shell-ios.sh ]]; then printf '%s\n' "$@" > build.args; fi
+cargo() {
+    printf '%s\n' "$1" >> cargo.calls
+    [[ "$1" != clippy ]] || return 0
+    [[ "$1" == rustc ]] || return 2
+    local dir=target/aarch64-apple-ios/release-dist
+    mkdir -p "$dir"
+    printenv IMOUTO_BUILD_ID > "$dir/cargo.id"
+    printf '%s\n' "$STUB_ARCH" > "$dir/libwolf_shell.a"
+}
+xcrun() {
+    printf '%s\n' "$PWD" "$@" >> xcrun.args
+    [[ $# == 4 && "$1" == lipo && -s "$2" && "$3" == -verify_arch ]] || return 2
+    [[ $(<"$2") == "$4" ]]
+}
+""",
+            encoding="utf-8",
+            newline="\n",
+        )
+        env = self._env()
+        env.pop("CARGO_TARGET_DIR", None)
+        env["STUB_ARCH"] = "arm64"
+        return script, env
+
+    def test_build_script_verifies_arm64_before_copying_staticlib(self) -> None:
+        for arch in ("arm64", "x86_64"):
+            with self.subTest(arch=arch):
+                root = self.root / f"iOS build {arch}"
+                script, env = self._stub_build(root)
+                env["STUB_ARCH"] = arch
+                res = self._run_bash(script, ["--out-dir", "export"], env=env)
+                log = root / "xcrun.args"
+                self.assertTrue(log.is_file(), msg=res.stdout + res.stderr)
+                cwd, *args = log.read_text(encoding="utf-8").splitlines()
+                library = f"{cwd}/target/aarch64-apple-ios/release-dist/libwolf_shell.a"
+                self.assertEqual(args, ["lipo", library, "-verify_arch", "arm64"])
+                copied = root / "export" / "libwolf_shell.a"
+                if arch == "arm64":
+                    self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                    self.assertEqual(copied.read_bytes(), b"arm64\n")
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("static library is missing arm64", res.stderr)
+                    self.assertFalse(copied.exists())
+
+    def test_build_identity_reaches_cargo_and_conflicts_stop_before_compilation(self) -> None:
+        head = build_manifest.git_sha(REPO_ROOT, clean=False)
+        other = ("0" if head[0] != "0" else "1") + head[1:]
+        candidate = f"imouto/{head}/0.2.0-rc1/"
+        for case, args, inherited, expected in (
+            ("workspace", [], "", f"imouto/{head}/1.2.3/"),
+            ("explicit", ["--version", "0.2.0-rc1"], "", candidate),
+            ("workflow", [], candidate, candidate),
+            ("matching", ["--version=0.2.0-rc1"], candidate, candidate),
+            ("stale commit", [], f"imouto/{other}/0.2.0-rc1/", None),
+            ("stale version", ["--version", "0.2.0-rc2"], candidate, None),
+        ):
+            with self.subTest(case=case):
+                root = self.root / case
+                script, env = self._stub_build(root)
+                if inherited:
+                    env["IMOUTO_BUILD_ID"] = inherited
+                result = self._run_bash(script, args, env=env)
+                calls = root / "cargo.calls"
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("IMOUTO_BUILD_ID", result.stderr)
+                    self.assertFalse(calls.exists())
+                    self.assertFalse((root / "xcrun.args").exists())
+                else:
+                    self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+                    self.assertEqual(calls.read_text().splitlines(), ["rustc"])
+                    identity = root / "target/aarch64-apple-ios/release-dist/cargo.id"
+                    self.assertEqual(identity.read_text().splitlines(), [expected])
+
+    def test_check_only_and_dry_run_do_not_invoke_lipo(self) -> None:
+        for args in (["--dry-run"], ["--check-only"], ["--check-only", "--dry-run"]):
+            with self.subTest(args=args):
+                root = self.root / " ".join(args)
+                script, env = self._stub_build(root)
+                result = self._run_bash(script, args, env=env)
+                self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+                self.assertFalse((root / "xcrun.args").exists())
+                calls = root / "cargo.calls"
+                if "--dry-run" in args:
+                    self.assertFalse(calls.exists())
+                else:
+                    self.assertEqual(calls.read_text().splitlines(), ["clippy"])
+
+    def test_local_packager_forwards_candidate_and_audits_reused_library_and_app(self) -> None:
+        root = self.root / "local packaging"
+        build, env = self._stub_build(root)
+        package = build.parent / PACKAGE_SCRIPT.name
+        shutil.copyfile(PACKAGE_SCRIPT, package)
+        shutil.copyfile(AUDIT_SCRIPT, build.parent / AUDIT_SCRIPT.name)
+        env["PYTHONPATH"] = os.pathsep.join((str(TOOLS_DIR), str(PACKAGE_DIR)))
+        (root / "ios-shell").mkdir()
+        for filename in ("project.yml", "Info.plist"):
+            shutil.copyfile(INFO_PLIST_SRC.parent / filename, root / "ios-shell" / filename)
+        (root / "Fixture.xcodeproj").mkdir()
+        app = self._make_synthetic_app(version="0.2.0", build_number="200")
+        (app / "ImoutoLife").write_bytes(make_macho_arm64(source_id="stub"))
+        shutil.copytree(app, root / "template")
+        with (build.parent / "env.sh").open("a", encoding="utf-8", newline="\n") as stubs:
+            stubs.write(r"""
+stub_xcodebuild() {
+    local arg lib="" app=derived/Build/Products/Release-iphoneos/ImoutoLife.app
+    for arg in "$@"; do
+        case "$arg" in WOLF_LIB_DIR=*) lib="${arg#*=}" ;; esac
+    done
+    mkdir -p "$app"
+    cp -R template/. "$app"
+    cat "$lib/cargo.id" >> "$app/ImoutoLife"
+}
+""")
+        args = ["--skip-xcodegen", "--project", "Fixture.xcodeproj", "--xcodebuild",
+                "stub_xcodebuild", "--derived-data", "derived", "--out-dir", "dist"]
+        result = self._run_bash(package, [*args, "--version", "0.2.0-rc1"], env=env)
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        build_args = (root / "build.args").read_text().splitlines()
+        self.assertEqual(build_args[build_args.index("--version") + 1], "0.2.0-rc1")
+        self.assertIn("IOS_SHELL_OK version=0.2.0-rc1 build=200", result.stdout)
+        self.assertIn("RELEASE_AUDIT_OK", result.stdout)
+        library = "target/aarch64-apple-ios/release-dist/libwolf_shell.a"
+        prebuilt = "derived/Build/Products/Release-iphoneos/ImoutoLife.app"
+        for reuse in (["--lib", library], ["--app-dir", prebuilt]):
+            with self.subTest(reuse=reuse):
+                stale = self._run_bash(package, [*args, "--version", "0.2.0-rc2", *reuse], env=env)
+                self.assertNotEqual(stale.returncode, 0)
+                self.assertIn("IMOUTO_BUILD_ID", stale.stderr)
+                self.assertFalse((root / "dist/ImoutoLife-0.2.0-rc2-shell-ios-arm64-unsigned.ipa").exists())
+        self.assertEqual((root / "cargo.calls").read_text().splitlines(), ["rustc"])
 
     def test_package_script_help_dry_run_and_version_validation(self) -> None:
         for flag in ("--help", "-h"):

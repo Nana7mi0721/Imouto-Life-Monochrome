@@ -23,10 +23,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parents[1]
 SCRIPT_PATH = REPO_ROOT / "tools" / "package-shell-android.sh"
 MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
-ASSETS_DATA_DIR = (
-    REPO_ROOT / "android-shell" / "app" / "src" / "main" / "assets" / "Data"
-)
-ASSETS_DIR = ASSETS_DATA_DIR.parent
+SYNTHETIC_SYSTEM = b"CLEAN-RETAIL-SYSTEM-SAVE-BYTES"
 ANDROID_APP_DIR = REPO_ROOT / "android-shell" / "app"
 ANDROID_MAIN_DIR = ANDROID_APP_DIR / "src" / "main"
 ANDROID_RES_DIR = ANDROID_MAIN_DIR / "res"
@@ -102,7 +99,7 @@ def _require_bash() -> str:
     return bash
 
 
-class PackageShellAndroidTests(unittest.TestCase):
+class AndroidPackageFixture(unittest.TestCase):
     def setUp(self) -> None:
         scratch_root = REPO_ROOT / "work" / "out"
         scratch_root.mkdir(parents=True, exist_ok=True)
@@ -110,10 +107,33 @@ class PackageShellAndroidTests(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory(
             prefix="pkg-shell-android-", dir=scratch_root
         )
+        self.addCleanup(self._temporary.cleanup)
         self.root = Path(self._temporary.name)
-
-    def tearDown(self) -> None:
-        self._temporary.cleanup()
+        self.repo = self.root / "repo"
+        self.script = self.repo / "tools" / SCRIPT_PATH.name
+        self.package = self.script.parent / "package"
+        self.package.mkdir(parents=True)
+        self.app = self.repo / "android-shell" / "app"
+        self.assets = self.app / "src" / "main" / "assets"
+        self.assets_data = self.assets / "Data"
+        for rel in (
+            "build.gradle.kts",
+            "src/main/res/mipmap-anydpi-v26/ic_launcher.xml",
+            "src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png",
+        ):
+            stub = self.app / rel
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.touch()
+        shutil.copy2(SCRIPT_PATH, self.script)
+        shutil.copy2(REPO_ROOT / "Cargo.toml", self.repo)
+        shutil.copy2(SCRIPT_PATH.parent / "release_audit.py", self.script.parent)
+        shutil.copy2(MANIFEST_PATH, self.package)
+        for module in PACKAGE_DIR.glob("*.py"):
+            if not module.name.startswith("test_"):
+                shutil.copy2(module, self.package)
+        # Only the private copy can accept this synthetic System.sav.
+        with (self.package / "build_manifest.py").open("a", encoding="utf-8", newline="") as f:
+            f.write(f"\nRETAIL_SYSTEM = {hashlib.sha256(SYNTHETIC_SYSTEM).hexdigest()!r}\n")
 
     def _clean_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -136,6 +156,8 @@ class PackageShellAndroidTests(unittest.TestCase):
             "JAVA17_HOME",
         ):
             env.pop(key, None)
+        env["PYTHON_BIN"] = Path(sys.executable).as_posix()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 
     def _add_fake_signing_env(self, env: dict[str, str], *, name: str = "fake-release.jks") -> Path:
@@ -186,7 +208,7 @@ class PackageShellAndroidTests(unittest.TestCase):
 
         clean_sys = self.root / "retail_saves" / "System.sav"
         clean_sys.parent.mkdir(parents=True, exist_ok=True)
-        clean_sys.write_bytes(b"CLEAN-RETAIL-SYSTEM-SAVE-BYTES")
+        clean_sys.write_bytes(SYNTHETIC_SYSTEM)
 
         media_pak = self.root / "media.pak"
         media_pak.write_bytes(media_payload)
@@ -201,8 +223,8 @@ class PackageShellAndroidTests(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         bash = _require_bash()
         return subprocess.run(
-            [bash, str(SCRIPT_PATH), *args],
-            cwd=REPO_ROOT,
+            [bash, str(self.script), *args],
+            cwd=self.repo,
             env=env if env is not None else self._clean_env(),
             capture_output=True,
             text=True,
@@ -211,6 +233,8 @@ class PackageShellAndroidTests(unittest.TestCase):
             check=False,
         )
 
+
+class PackageShellAndroidTests(AndroidPackageFixture):
     def test_help_exits_zero_and_documents_options(self) -> None:
         for flag in ("--help", "-h"):
             result = self._run_script([flag])
@@ -276,7 +300,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         self.assertIn("--debug", stderr_lower)
         self.assertIn("release-only", stderr_lower)
         self.assertIn(":app:assemblerelease", stderr_lower)
-        self.assertFalse(ASSETS_DATA_DIR.exists())
+        self.assertFalse(self.assets_data.exists())
 
     def test_no_predictable_temp_filenames_in_script(self) -> None:
         script_text = SCRIPT_PATH.read_text(encoding="utf-8")
@@ -298,8 +322,8 @@ class PackageShellAndroidTests(unittest.TestCase):
         mock_data, clean_sys, media_pak, dummy_so = self._create_synthetic_inputs()
         out_dir = self.root / "dry_out"
         stage_out = self.root / "dry_stage"
-        assets_existed_before = ASSETS_DIR.exists()
-        self.assertFalse(ASSETS_DATA_DIR.exists())
+        assets_existed_before = self.assets.exists()
+        self.assertFalse(self.assets_data.exists())
         env = self._clean_env()
         self._add_fake_signing_env(env)
 
@@ -340,8 +364,8 @@ class PackageShellAndroidTests(unittest.TestCase):
         self.assertIn("ImoutoLife-0.2.0-dry-shell-android-arm64.apk", result.stdout)
         self.assertIn("--platform android-shell", result.stdout)
         self.assertNotIn("fake-release-pass", result.stdout)
-        self.assertFalse(ASSETS_DATA_DIR.exists())
-        self.assertEqual(ASSETS_DIR.exists(), assets_existed_before)
+        self.assertFalse(self.assets_data.exists())
+        self.assertEqual(self.assets.exists(), assets_existed_before)
         self.assertFalse(out_dir.exists())
         self.assertFalse(stage_out.exists())
 
@@ -381,8 +405,8 @@ class PackageShellAndroidTests(unittest.TestCase):
 
         # Cleanup trap must never leave assets/Data behind after exit.
         self.assertFalse(
-            ASSETS_DATA_DIR.exists(),
-            msg=f"cleanup trap left behind: {ASSETS_DATA_DIR}",
+            self.assets_data.exists(),
+            msg=f"cleanup trap left behind: {self.assets_data}",
         )
 
         staged_data = stage_out_1 / "Data"
@@ -479,7 +503,7 @@ class PackageShellAndroidTests(unittest.TestCase):
         # Second identical run must yield an identical stamp and manifest (deterministic).
         run2 = self._run_script([*common_args, "--stage-out", str(stage_out_2)])
         self.assertEqual(run2.returncode, 0, msg=run2.stderr)
-        self.assertFalse(ASSETS_DATA_DIR.exists())
+        self.assertFalse(self.assets_data.exists())
         self.assertEqual(
             (stage_out_2 / "Data" / "staging_manifest.txt").read_bytes(),
             raw_manifest,
@@ -514,7 +538,7 @@ class PackageShellAndroidTests(unittest.TestCase):
             ]
         )
         self.assertEqual(run3.returncode, 0, msg=run3.stderr)
-        self.assertFalse(ASSETS_DATA_DIR.exists())
+        self.assertFalse(self.assets_data.exists())
         alt_stamp = (stage_out_3 / "Data" / ".staging_stamp").read_text("utf-8").strip()
         self.assertTrue(alt_stamp.startswith(f"{version}-"))
         self.assertNotEqual(alt_stamp, stamp_text)
@@ -617,8 +641,8 @@ class PackageShellAndroidTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(
-            ASSETS_DATA_DIR.exists(),
-            msg=f"assets/Data was left behind after failure: {ASSETS_DATA_DIR}",
+            self.assets_data.exists(),
+            msg=f"assets/Data was left behind after failure: {self.assets_data}",
         )
 
     def test_android_manifest_declares_adaptive_launcher_icons(self) -> None:
@@ -742,8 +766,8 @@ class PackageShellAndroidTests(unittest.TestCase):
             holder_dir,               # parent of --data-root (holder/Data == data_root!)
             holder_data,              # equal to --data-root
             holder_data / "sub",      # child of --data-root
-            REPO_ROOT / "work",       # would target repo work/Data!
-            REPO_ROOT / "work" / "Data",
+            self.repo / "work",       # would target repo work/Data!
+            self.repo / "work" / "Data",
         ]
         for bad_stage_out in dangerous_targets:
             res = self._run_script([*base_args, "--stage-out", str(bad_stage_out)])
@@ -1057,9 +1081,9 @@ class PackageShellAndroidTests(unittest.TestCase):
     @contextmanager
     def _preserve_android_shell_outputs(self):
         """Back up and restore android-shell jniLibs/build APK paths mutated by mock-Gradle tests."""
-        jnilibs_dir = ANDROID_MAIN_DIR / "jniLibs"
+        jnilibs_dir = self.app / "src" / "main" / "jniLibs"
         jnilibs_so = jnilibs_dir / "arm64-v8a" / "libwolf_shell.so"
-        apk_outputs_dir = ANDROID_APP_DIR / "build" / "outputs" / "apk"
+        apk_outputs_dir = self.app / "build" / "outputs" / "apk"
         tracked = [
             jnilibs_so,
             apk_outputs_dir / "release" / "app-release.apk",
@@ -1098,7 +1122,7 @@ class PackageShellAndroidTests(unittest.TestCase):
     @contextmanager
     def _preserve_default_media_pak(self):
         """Back up and restore work/out/android/media.pak when exercising build-pack."""
-        default_pak = REPO_ROOT / "work" / "out" / "android" / "media.pak"
+        default_pak = self.repo / "work" / "out" / "android" / "media.pak"
         backup_pak = self.root / "backup-default-media.pak"
         had_pak = default_pak.is_file()
         if had_pak:
@@ -1782,6 +1806,27 @@ exit "${MOCK_ZIPALIGN_EXIT:-0}"
             self.assertIn("forbidden save artifact", res_slot.stdout)
             self.assertFalse((out_slot / "SHA256SUMS.txt").exists())
 
+            # A changed stage can still compare equal to the APK built from it.
+            changed = self._make_mock_gradle(self.root / "gradle-changed-stage")
+            changed.write_bytes(changed.read_bytes().replace(
+                b"with zipfile.ZipFile(out_apk",
+                b'save = data_dir / "Save/System.sav"\n'
+                b'save.write_bytes(b"x" * save.stat().st_size)\n'
+                b"with zipfile.ZipFile(out_apk",
+            ))
+            out_changed = self.root / "dist-changed"
+            result = run_with(changed, out_changed)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("System.sav SHA-256", result.stderr, result.stdout)
+            self.assertFalse(out_changed.exists())
+            previous = {p.name: p.read_bytes() for p in out_ok.iterdir() if p.is_file()}
+            self.assertIn("SHA256SUMS.txt", previous)
+            self.assertIn(apk_ok.name, previous)
+            result = run_with(changed, out_ok)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("System.sav SHA-256", result.stderr, result.stdout)
+            self.assertEqual({p.name: p.read_bytes() for p in out_ok.iterdir() if p.is_file()}, previous)
+
     def test_media_pack_bin_env_override_and_invalid_error(self) -> None:
         mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
         stub_payload = b"WOLFPAK-from-MEDIA_PACK_BIN-override-v1"
@@ -2056,7 +2101,7 @@ else:
     def test_delta_dry_run_default_plan_and_no_delta(self) -> None:
         mock_data, clean_sys, _, _ = self._create_synthetic_inputs(include_media=True)
         version = "0.2.0-deltadry"
-        expected_delta_dir = REPO_ROOT / "work" / "out" / "delta" / f"shell-{version}"
+        expected_delta_dir = self.repo / "work" / "out" / "delta" / f"shell-{version}"
         self.assertFalse(expected_delta_dir.exists())
 
         res_default = self._run_script(
@@ -2106,7 +2151,7 @@ else:
         self.assertIn("would pack raw media prefixes", res_no_delta.stdout)
 
         # --delta-src in --dry-run plans --verify-only reuse.
-        existing_delta = self.root / "reused_delta" / "media-src"
+        existing_delta = self.repo / "work/out/reused_delta/media-src"
         existing_delta.mkdir(parents=True, exist_ok=True)
         res_reuse = self._run_script(
             [
@@ -2326,7 +2371,7 @@ else:
                 call_log.unlink()
 
         unique_ver = f"0.2.0-e2e-{os.getpid()}"
-        default_delta_parent = REPO_ROOT / "work" / "out" / "delta" / f"shell-{unique_ver}"
+        default_delta_parent = self.repo / "work" / "out" / "delta" / f"shell-{unique_ver}"
         default_delta_dest = default_delta_parent / "media-src"
         default_delta_report = default_delta_parent / "delta-report.json"
 
@@ -2362,7 +2407,7 @@ else:
                 )
                 delta_call, pack_call = calls_a
                 self.assertEqual(Path(str(delta_call["root"])), mock_data.resolve())
-                self.assertEqual(Path(str(delta_call["manifest"])), MANIFEST_PATH.resolve())
+                self.assertEqual(Path(str(delta_call["manifest"])), self.package / MANIFEST_PATH.name)
                 self.assertEqual(Path(str(delta_call["dest"])), default_delta_dest.resolve())
                 self.assertEqual(
                     Path(str(delta_call["report_json"])), default_delta_report.resolve()

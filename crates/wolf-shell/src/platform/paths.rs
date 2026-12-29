@@ -132,6 +132,8 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 const MIGRATION_MARKER: &str = ".imouto-save-migration-v1";
 const MIGRATION_PENDING: &str = ".imouto-migration-pending";
+// A v1 record for the stock template alone must not suppress a later upgrade.
+const TEMPLATE_ONLY_V1: &[u8] = b"System.sav 155615 0c5ac986\n";
 
 /// The caller holds the destination lease until startup finishes. A pending
 /// inventory may only be resumed with the same source and identical copied files.
@@ -156,11 +158,20 @@ fn migrate_with_writer(
     let marker = save_dir.join(MIGRATION_MARKER);
     let pending = save_dir.join(MIGRATION_PENDING);
     let interrupted = pending.try_exists().map_err(|e| e.to_string())?;
-    if marker.is_file() {
+    let template_marker = marker.is_file();
+    if template_marker {
         if interrupted {
-            fs::remove_file(&pending).map_err(|e| e.to_string())?;
+            return Err(format!(
+                "同时发现已完成和中断的迁移记录，请先备份并核对 {}。",
+                save_dir.display()
+            ));
         }
-        return Ok(SaveMigration::None);
+        let size = fs::metadata(&marker).map_err(|e| e.to_string())?.len();
+        if size != TEMPLATE_ONLY_V1.len() as u64
+            || fs::read(&marker).map_err(|e| e.to_string())? != TEMPLATE_ONLY_V1
+        {
+            return Ok(SaveMigration::None);
+        }
     }
     if source == save_dir || !source.try_exists().map_err(|e| e.to_string())? {
         return if interrupted {
@@ -171,6 +182,16 @@ fn migrate_with_writer(
         } else {
             Ok(SaveMigration::None)
         };
+    }
+    if source
+        .join(MIGRATION_PENDING)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "旧目录 {} 有未完成的迁移，请先备份并核对存档。",
+            source.display()
+        ));
     }
     if save_transfer::recovery_pending(&source)? {
         return Err(format!(
@@ -194,8 +215,15 @@ fn migrate_with_writer(
         ));
     }
 
+    let template_only = matches!(entries.as_slice(), [entry] if entry.is_retail_system());
+    if template_only && !interrupted && save_dir.join(&entries[0].name).is_file() {
+        return Ok(SaveMigration::None);
+    }
     let mut expected: Vec<_> = entries.iter().map(|e| e.canonical()).collect();
     let current = save_transfer::save_inventory(save_dir)?;
+    if template_only && !interrupted && !current.is_empty() {
+        return Ok(SaveMigration::None);
+    }
     // A slot-only source must keep the destination's pristine system template.
     let seed = current
         .iter()
@@ -220,10 +248,6 @@ fn migrate_with_writer(
                 save_dir.display()
             ));
         }
-        // A stock System.sav alone is a seed, never a competing profile.
-        if entries.len() == 1 && entries[0].is_retail_system() {
-            return Ok(SaveMigration::None);
-        }
         return Ok(conflict());
     }
     for entry in &entries {
@@ -241,7 +265,12 @@ fn migrate_with_writer(
         }
     }
     fs::create_dir_all(save_dir).map_err(|e| e.to_string())?;
-    if !interrupted {
+    // A single atomic seed write needs no migration journal or completion marker.
+    if !interrupted && !template_only {
+        // Retire only a verified seed record before starting a resumable migration.
+        if template_marker {
+            fs::remove_file(&marker).map_err(|e| e.to_string())?;
+        }
         write_bytes_atomic(&pending, plan.as_bytes())?;
     }
     let mut copied = 0;
@@ -267,6 +296,12 @@ fn migrate_with_writer(
         || save_transfer::save_inventory(save_dir)? != expected
     {
         return Err("迁移期间存档发生变化，请核对旧目录与新目录。".into());
+    }
+    if template_only {
+        if interrupted {
+            fs::remove_file(&pending).map_err(|e| e.to_string())?;
+        }
+        return Ok(SaveMigration::None);
     }
     fs::rename(&pending, &marker)
         .map_err(|e| format!("无法记录存档迁移状态 {}：{e}", marker.display()))?;

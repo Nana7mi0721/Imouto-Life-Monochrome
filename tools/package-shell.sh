@@ -144,8 +144,9 @@ XPStyle on
 Name "${APP_NAME}"
 Caption "${APP_NAME} 安装程序"
 OutFile "${OUTPUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
-InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
+; An empty initial path distinguishes an explicit /D= from the computed default.
+InstallDir ""
+Var LegacyDir
 RequestExecutionLevel user
 BrandingText "${APP_NAME}"
 Icon "${SETUP_ICON}"
@@ -167,7 +168,7 @@ VIAddVersionKey /LANG=2052 "Comments" "${IMOUTO_PACKAGE_ID} ${IMOUTO_ZIP_SHA256}
 !define MUI_UNICON "${SETUP_ICON}"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME}"
 !define MUI_WELCOMEPAGE_TEXT "安装程序将把游戏安装到您选择的文件夹。$\r$\n$\r$\n游戏存档保存在当前用户的本地应用数据目录中。"
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择安装位置。安装程序会在所选位置下建立「${APP_NAME}」游戏文件夹；若所选文件夹本身已使用该名称，则直接安装到其中。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "检测到旧版时，请保留原安装目录，首次启动将校验并迁移存档。全新安装会在所选位置下建立「${APP_NAME}」文件夹。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Imouto Life.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
 
@@ -183,28 +184,130 @@ VIAddVersionKey /LANG=2052 "Comments" "${IMOUTO_PACKAGE_ID} ${IMOUTO_ZIP_SHA256}
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; Every ancestor must stay on the selected volume and outside directory junctions.
+!macro CheckInstallPath path failure
+    ClearErrors
+    ; The NSIS GetFullPathName instruction can fail on paths that do not yet exist.
+    StrCpy $R0 "${path}"
+    System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R1, p 0) i .R3'
+    StrCmp $R3 0 ${failure}
+    IntCmp $R3 ${NSIS_MAX_STRLEN} ${failure} 0 ${failure}
+    StrCmp $R1 "${path}" 0 ${failure}
+    ${GetRoot} "$R1" $R2
+    StrCmp $R2 "" ${failure}
+    StrCmp $R1 "$R2" ${failure}
+    StrCmp $R1 "$R2\" ${failure}
+    check_parent:
+    ${GetFileAttributes} "$R1" "REPARSE_POINT" $3
+    StrCmp $3 1 ${failure}
+    ClearErrors
+    ${GetParent} "$R1" $R1
+    StrCmp $R1 "" ${failure}
+    StrCmp $R1 "$R2" 0 check_parent
+    ClearErrors
+!macroend
+
+Function CheckLegacyDir
+    StrCmp $0 "" done
+    !insertmacro CheckInstallPath "$0" invalid_path
+    IfFileExists "$0\Imouto Life.exe" 0 check_saves
+    IfFileExists "$0\bin\wolf_gdext.dll" found
+    IfFileExists "$0\Data\BasicData\Game.dat" found
+    check_saves:
+    IfFileExists "$0\Data\Save\*.sav*" found
+    IfFileExists "$0\Data\Save\.imouto-*" found
+    IfFileExists "$0\Data\Save-backup-*" found
+    IfFileExists "$0\.save-keep" 0 done
+    found:
+    ; A stale registry path with only generic WOLF data is unsafe to overwrite.
+    IfFileExists "$0\Imouto Life.exe" identified
+    ${GetFileName} "$0" $1
+    StrCmp $1 "${APP_NAME} Godot" identified
+    MessageBox MB_OK|MB_ICONSTOP "旧版安装记录指向 $0。该目录仍有存档或恢复文件，但缺少游戏程序。请先备份并核对目录，再重试安装。" /SD IDOK
+    Abort
+    identified:
+    StrCpy $LegacyDir "$0"
+    Goto done
+    invalid_path:
+    MessageBox MB_OK|MB_ICONSTOP "旧版安装路径无效，或经过目录联接点。请先核对 $0，已停止安装。" /SD IDOK
+    Abort
+    done:
+FunctionEnd
+
+Function CheckUpgradePath
+    StrCmp $LegacyDir "" done
+    StrCmp $INSTDIR $LegacyDir done
+    MessageBox MB_OK|MB_ICONSTOP "检测到旧版存档目录 $LegacyDir\Data\Save。请保留原安装目录完成升级，首次启动会校验并迁移存档。请勿运行旧版卸载程序。" /SD IDOK
+    Abort
+    done:
+FunctionEnd
+
+Function RetireLegacyRegistration
+    ; Retire only records that still point to this successfully upgraded directory.
+    ReadRegStr $0 HKCU "Software\Imouto Life\Godot" "InstallDir"
+    StrCmp $0 $INSTDIR 0 check_uninstall_record
+    ClearErrors
+    DeleteRegKey HKCU "Software\Imouto Life\Godot"
+    IfErrors failed
+    check_uninstall_record:
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot" "InstallLocation"
+    StrCmp $0 $INSTDIR 0 done
+    ClearErrors
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot"
+    IfErrors failed
+    done:
+    ClearErrors
+    Return
+    failed:
+    SetErrors
+FunctionEnd
+
+Function .onInit
+    ReadRegStr $0 HKCU "Software\Imouto Life\Godot" "InstallDir"
+    Call CheckLegacyDir
+    StrCmp $LegacyDir "" 0 selected
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Imouto Life Godot" "InstallLocation"
+    Call CheckLegacyDir
+    StrCmp $LegacyDir "" 0 selected
+    StrCpy $0 "$LOCALAPPDATA\Programs\${APP_NAME} Godot"
+    Call CheckLegacyDir
+    selected:
+    StrCmp $INSTDIR "" 0 check_path
+    StrCpy $INSTDIR "$LegacyDir"
+    StrCmp $INSTDIR "" 0 check_path
+    ReadRegStr $INSTDIR HKCU "${APP_REG_KEY}" "InstallDir"
+    StrCmp $INSTDIR "" 0 check_path
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${APP_NAME}"
+    check_path:
+    Call CheckUpgradePath
+    ClearErrors
+FunctionEnd
+
 Function EnsureGameFolder
-    ; Keep the game in its own subfolder without appending the name twice.
-    ${GetFileName} $R0 "$INSTDIR"
-    StrCmp $R0 "${APP_NAME}" ensure_game_folder_done
+    Call CheckUpgradePath
+    StrCmp $LegacyDir "" 0 done
+    ${GetFileName} "$INSTDIR" $R0
+    StrCmp $R0 "${APP_NAME}" done
     StrCpy $R1 "$INSTDIR" 1 -1
-    StrCmp $R1 "\" 0 ensure_game_folder_append
+    StrCmp $R1 "\" 0 append
     StrCpy $INSTDIR "$INSTDIR" -1
-    ensure_game_folder_append:
+    append:
     StrCpy $INSTDIR "$INSTDIR\${APP_NAME}"
-    ensure_game_folder_done:
+    done:
 FunctionEnd
 
 Section "游戏文件" SEC_GAME
     SectionIn RO
     SetShellVarContext current
     SetOverwrite try
+    !insertmacro CheckInstallPath "$INSTDIR" install_failed
     @CHECK_INSTALL_DIRS@
 
     ; An interrupted legacy install may have left the only system save elsewhere.
     IfFileExists "$INSTDIR\Data\Save\System.sav\*.*" install_failed
     IfFileExists "$INSTDIR\Data\Save\System.sav" system_ready
     IfFileExists "$INSTDIR\.save-keep" recovery_required
+    IfFileExists "$INSTDIR\Data\Save-backup-*" recovery_required
     IfFileExists "$INSTDIR\Data\Save\System.sav.*" recovery_required
     IfFileExists "$INSTDIR\Data\Save\.imouto-import-*" recovery_required
     IfFileExists "$INSTDIR\Data\Save\.imouto-migration-pending" recovery_required
@@ -224,6 +327,15 @@ Section "游戏文件" SEC_GAME
     ClearErrors
     SetOutPath "$INSTDIR"
     IfErrors install_failed
+    ; Both generations' uninstall entries point here. Never publish a partial uninstaller.
+    GetTempFileName $1 "$INSTDIR"
+    IfErrors install_failed
+    WriteUninstaller "$1"
+    IfErrors uninstaller_failed
+    StrCpy $2 "$INSTDIR\uninstall.exe"
+    System::Call 'kernel32::MoveFileExW(w r1, w r2, i 1) i .r3'
+    StrCmp $3 0 uninstaller_failed
+
     FileOpen $0 "$INSTDIR\.imouto-installed" w
     IfErrors install_failed
     FileClose $0
@@ -231,8 +343,6 @@ Section "游戏文件" SEC_GAME
     SetOutPath "$INSTDIR"
     IfErrors install_failed
 
-    WriteUninstaller "$INSTDIR\uninstall.exe"
-    IfErrors install_failed
     WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -244,10 +354,14 @@ Section "游戏文件" SEC_GAME
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
     IfErrors install_failed
+    Call RetireLegacyRegistration
+    IfErrors install_failed
     Goto install_done
 
     recovery_required:
-        Abort "旧版系统档缺失。请先备份并核对 $INSTDIR\.save-keep 和 $INSTDIR\Data\Save 中的待恢复文件，再重试安装。"
+        Abort "旧版系统档缺失。请先备份并核对 $INSTDIR\.save-keep、Data\Save 和 Data\Save-backup-* 中的待恢复文件，再重试安装。"
+    uninstaller_failed:
+        Delete "$1"
     install_failed:
         Abort "安装未完成。请关闭游戏，检查 $INSTDIR 的写入权限和剩余空间后重试。旧存档和备份保留在原处。"
     install_done:
@@ -279,6 +393,7 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    !insertmacro CheckInstallPath "$INSTDIR" uninstall_failed
     @CHECK_UNINSTALL_DIRS@
     ClearErrors
     @UNINSTALL_PAYLOAD@
@@ -411,6 +526,20 @@ py_path() {
     else
         printf '%s\n' "$1"
     fi
+}
+
+verify_retail_system() {
+    "$PYTHON_BIN" -I -B -S - "$(py_path "$1")" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("tools/package").resolve()))
+from build_manifest import RETAIL_SYSTEM, hash_file
+
+system = Path(sys.argv[1])
+if not system.is_file() or hash_file(system) != RETAIL_SYSTEM:
+    raise SystemExit("error: System.sav SHA-256 does not match the retail template")
+PY
 }
 
 is_windows_host() {
@@ -587,7 +716,7 @@ if [ -n "${IMOUTO_PACKAGE_ID:-}" ]; then
 fi
 
 PYTHON_BIN="$(find_python)" || die "Python 3 was not found; set PYTHON_BIN."
-"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || \
+"$PYTHON_BIN" -I -B -S -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || \
     die "Python 3.8 or newer is required: $PYTHON_BIN"
 
 DATA_ROOT="$(abs_path "$DATA_ROOT")"
@@ -646,6 +775,8 @@ fi
 [ -s "$SYSTEM_SAVE" ] || die "System.sav template is empty: $SYSTEM_SAVE"
 [ "$(basename "$SYSTEM_SAVE" | tr '[:upper:]' '[:lower:]')" = "system.sav" ] || \
     die "System.sav template must be named System.sav: $SYSTEM_SAVE"
+
+verify_retail_system "$SYSTEM_SAVE"
 
 DATA_MODE="unpacked-manifest"
 if [ -f "$DATA_ROOT/media.pak" ]; then
@@ -1007,6 +1138,8 @@ if save_entries != ["System.sav"]:
         print(name, file=sys.stderr)
     raise SystemExit(1)
 PY
+
+verify_retail_system "$STAGE_DIR/Data/Save/System.sav"
 
 for doc in "${DOC_FILES[@]}"; do
     cp -- "$REPO/$doc" "$STAGE_DIR/$doc"
