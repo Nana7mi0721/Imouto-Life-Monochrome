@@ -2,7 +2,7 @@
 
 `tools/package_tui.py` 是纯 Rust `wolf-shell` 五端打包脚本的统一入口。控制台核心只用 Python 3.9+ 标准库（若已安装 `rich` 则自动启用彩色仪表盘，缺失时降级为纯文本）；真正的构建、媒体打包、NSIS 与签名仍由底层脚本完成。`windows` / `android` / `media-stage` 的统一无损媒体流程（VP8L + WOLFDLT1 v2）会调用 Pillow，因此这些 profile 要求当前 Python 解释器已安装 Pillow。
 
-当前暂停候选构建与平台验收。以下实际构建命令用于恢复构建后的操作说明；开发阶段仅运行 `--dry-run`、合成测试及已有产物的只读审计。M16 没有冻结候选包或给出最低系统、设备恢复及性能验收结论。
+当前按用户安排，先完成 M12–M17 的开发、检查和复核，再统一准备候选包与整体验收，各阶段不单独询问打包。以下实际构建命令用于统一验收阶段的操作说明；开发阶段仅运行 `--dry-run`、合成测试及已有产物的只读审计。M16 没有冻结候选包或给出最低系统、设备恢复及性能验收结论。
 
 iOS 的 engine-only IPA 由 GitHub Actions 的 `.github/workflows/ios-shell-unsigned.yml` 在 `macos-15` 上构建，TUI 只负责触发/下载并在本地通过 `tools/package/ios_inject_data.py` 注入 Data；本机不需要安装 macOS、Xcode 或 iOS 工具链。
 

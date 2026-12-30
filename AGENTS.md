@@ -53,6 +53,7 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 
 ## 5. 代码与提交
 
+- **M12–M17 统一验收安排（用户约定）**：先连续完成各阶段的实现、开发检查、代码复核及 M17 可行性结论，再统一准备候选包和整体验收；不要在每个里程碑结束时询问是否打包、构建候选或开始验收。阶段内继续必要的开发编译、单元测试、合成打包测试和 dry-run，真实候选构建、设备及玩家验收统一后置。汇总未完成项与外部阻塞，不以开发测试代替验收结果。统一验收与发布授权分别处理，仍遵守下文发布闸门。
 - 仓库是 Cargo workspace，**9 个 crate**：`wolf-format` / `wolf-save` / `wolf-vm` / `wolf-render` / `wolf-audio` / `wolf-game` / `wolf-cli` / `wolf-launcher` / `wolf-shell`。`crates/wolf-shell/src/platform/` 是编译期单态化平台抽象层（`PlatformServices`：`desktop` / `windows` / `macos` / `linux` / `mobile` / `android` / `ios`）。
 - `unsafe` 边界（硬性）：`wolf-render`、`wolf-save`、`wolf-audio` 保持 `#![forbid(unsafe_code)]`；`wolf-shell` 保持 `#![deny(unsafe_code)]`（`platform_dialog.rs` 与 `gamepad.rs` 零 `unsafe`）。
 - `android-shell/`（Gradle，`GameActivity` + `shortEdges` 刘海屏主题）与 `ios-shell/`（XcodeGen + ObjC 薄宿主，链接 `wolf-shell` staticlib，禁提交 `.xcodeproj`，已开启 `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`）分别是两端纯 Rust `wolf-shell` 宿主工程。Android 打包脚本 `tools/package-shell-android.sh` 为 **release-only**（`:app:assembleRelease`，必须正式签名，拒绝 `--debug`）；iOS 宿主契约见 `docs/IOS_METAL_SHELL.md`，`main.m` 只调 `wolf_shell_ios_main()`，绝不自行调用 `UIApplicationMain`。
