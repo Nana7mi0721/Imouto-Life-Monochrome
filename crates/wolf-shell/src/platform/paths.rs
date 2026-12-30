@@ -19,6 +19,7 @@ pub enum PathLayout {
     Xdg,
     Android,
     Ios,
+    Harmony,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,7 +341,11 @@ impl RuntimePaths {
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn choose_legacy(source: &Path, target: &Path) -> Result<bool, String> {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
     let description = format!(
@@ -365,7 +370,11 @@ fn choose_legacy(source: &Path, target: &Path) -> Result<bool, String> {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 fn choose_legacy(_: &Path, _: &Path) -> Result<bool, String> {
     Err("移动端存档目录冲突，未改动进度。".into())
 }
@@ -458,7 +467,7 @@ impl PathEnvironment {
                 .clone()
                 .or_else(|| self.home.as_ref().map(|dir| dir.join(".local/share")))
                 .map(|dir| dir.join(APP_CONFIG_DIR_NAME)),
-            PathLayout::Android | PathLayout::Ios => {
+            PathLayout::Android | PathLayout::Ios | PathLayout::Harmony => {
                 return Err("移动端宿主未提供存档目录".to_owned())
             }
         };
@@ -498,6 +507,7 @@ impl PathEnvironment {
                     .parent()
                     .map(|documents| documents.join(CONFIG_FILENAME)),
             ),
+            PathLayout::Harmony => (None, None),
         }
     }
 
@@ -506,6 +516,9 @@ impl PathEnvironment {
         layout: PathLayout,
         opts: &LaunchOptions,
     ) -> Result<RuntimePaths, String> {
+        if layout == PathLayout::Harmony {
+            return Err("HarmonyOS 原生宿主与应用沙箱尚未接入，当前无法启动。".to_owned());
+        }
         let data_root = self.data_root(layout, opts);
         let basic = data_root.join("BasicData");
         let events = if basic.is_dir() { &basic } else { &data_root }.join("CommonEvent.dat");
@@ -528,6 +541,7 @@ impl PathEnvironment {
         let cache_dir = match layout {
             PathLayout::Android => config_dir.parent().map(|base| base.join("cache")),
             PathLayout::Ios => self.home.as_ref().map(|dir| dir.join("Library/Caches")),
+            PathLayout::Harmony => None,
             _ if opts.config_dir.is_some() => None,
             PathLayout::Windows => self
                 .local_app_data

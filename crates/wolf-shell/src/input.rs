@@ -4,6 +4,7 @@
 //! live `Sys52..57` key-config translation, inter-frame click/key latching, 6-branch
 //! Escape routing, clean-view toggle, and 15-second orphan touch contact self-healing.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use winit::event::{MouseButton, WindowEvent};
@@ -552,11 +553,21 @@ struct TouchContact {
     last_seen: Instant,
 }
 
+const MAX_DEFERRED_CLICKS: usize = 16;
+
+#[derive(Debug)]
+struct DeferredClick {
+    buttons: u32,
+    pos: [i32; 2],
+}
+
 /// Stateful host input router with inter-frame edge latching and touch self-healing.
 #[derive(Debug)]
 pub struct InputRouter {
     gamepad_keys: u32,
     gamepad_mouse: u32,
+    handoff_buttons: u32,
+    deferred_clicks: VecDeque<DeferredClick>,
     gamepad_pos: Option<[i32; 2]>,
     held_keys: Vec<KeyCode>,
     latched_keys: Vec<KeyCode>,
@@ -596,6 +607,8 @@ impl InputRouter {
         Self {
             gamepad_keys: 0,
             gamepad_mouse: 0,
+            handoff_buttons: 0,
+            deferred_clicks: VecDeque::new(),
             gamepad_pos: None,
             held_keys: Vec::new(),
             latched_keys: Vec::new(),
@@ -653,18 +666,26 @@ impl InputRouter {
         mouse_released: u32,
     ) {
         self.gamepad_keys = (self.gamepad_keys & held) | pressed;
-        self.gamepad_pos = pos;
-        self.gamepad_mouse &= !mouse_released;
+        if pos.is_some() {
+            self.gamepad_pos = pos;
+            self.gamepad_mouse &= !mouse_released;
+        } else {
+            self.clear_gamepad_pointer();
+        }
     }
 
     pub(crate) fn press_gamepad_mouse(&mut self, button: u32) {
         self.gamepad_mouse |= button;
     }
 
-    pub(crate) fn clear_gamepad(&mut self) {
-        self.gamepad_keys = 0;
+    pub(crate) fn clear_gamepad_pointer(&mut self) {
         self.gamepad_mouse = 0;
         self.gamepad_pos = None;
+    }
+
+    pub(crate) fn clear_gamepad(&mut self) {
+        self.gamepad_keys = 0;
+        self.clear_gamepad_pointer();
     }
 
     /// Updates the current pointer position in `1024x576` logical coordinates.
@@ -679,9 +700,28 @@ impl InputRouter {
             return;
         }
         self.mouse_pos = pos;
-        self.mouse_held |= button_mask;
-        self.mouse_latched |= button_mask;
-        self.mouse_latched_pos = Some(pos);
+        if self.latch_pointer_edge(button_mask, Some(pos)) {
+            self.mouse_held |= button_mask;
+        }
+    }
+
+    fn latch_pointer_edge(&mut self, buttons: u32, pos: Option<[i32; 2]>) -> bool {
+        if self.handoff_buttons & buttons == 0 && self.deferred_clicks.is_empty() {
+            self.mouse_latched |= buttons;
+            if pos.is_some() {
+                self.mouse_latched_pos = pos;
+            }
+            return true;
+        }
+        // Reject excess presses before they can leak into an older click as held bits.
+        if self.deferred_clicks.len() >= MAX_DEFERRED_CLICKS {
+            return false;
+        }
+        self.deferred_clicks.push_back(DeferredClick {
+            buttons,
+            pos: pos.unwrap_or(self.mouse_pos),
+        });
+        true
     }
 
     /// Releases a held mouse button while keeping any unconsumed frame-edge latch intact.
@@ -712,11 +752,28 @@ impl InputRouter {
             }
         }
 
-        let mouse_buttons = self.mouse_held | self.mouse_latched | self.gamepad_mouse;
-        let mouse_pos = self
+        let physical = self.mouse_held | self.mouse_latched;
+        let mut mouse_buttons = physical | self.gamepad_mouse;
+        let mut mouse_pos = self
             .mouse_latched_pos
             .or(self.gamepad_pos)
             .unwrap_or(self.mouse_pos);
+        let mut handoff = self.gamepad_mouse & !physical;
+        if let Some(next) = self.deferred_clicks.front() {
+            // A frame has one pointer position. Later held presses must not appear
+            // at the head click's coordinates, even if the OS already reports them down.
+            for click in &self.deferred_clicks {
+                mouse_buttons &= !click.buttons;
+            }
+            // The VM needs a released frame before another edge on the same bit.
+            if self.handoff_buttons & next.buttons == 0 {
+                mouse_buttons |= next.buttons;
+                mouse_pos = next.pos;
+                handoff |= next.buttons;
+                self.deferred_clicks.pop_front();
+            }
+        }
+        self.handoff_buttons = handoff | (self.handoff_buttons & self.mouse_held & mouse_buttons);
         let wheel_delta = self.wheel_delta;
 
         // The VM spends confirm/cancel inside a choice before recording its
@@ -741,6 +798,8 @@ impl InputRouter {
     /// loss or background suspension.
     pub fn clear_on_focus_loss(&mut self) {
         self.clear_gamepad();
+        self.handoff_buttons = 0;
+        self.deferred_clicks.clear();
         self.held_keys.clear();
         self.latched_keys.clear();
         self.mouse_held = 0;
@@ -755,6 +814,10 @@ impl InputRouter {
     /// Clears recorded single-tap history so the next tap cannot complete a double-tap.
     pub fn clear_double_tap_history(&mut self) {
         self.last_single_tap = None;
+    }
+
+    pub(crate) fn owns_touch(&self, id: u64) -> bool {
+        self.touches.iter().any(|contact| contact.id == id)
     }
 
     /// Records a new touch contact at `pos` (in logical pixels).
@@ -854,7 +917,7 @@ impl InputRouter {
         }
         if max_fingers >= 2 && max_move < TOUCH_TWO_FINGER_MAX_MOVE {
             self.clear_double_tap_history();
-            self.mouse_latched |= MOUSE_RIGHT;
+            self.latch_pointer_edge(MOUSE_RIGHT, None);
             return TouchGesture::TwoFingerCancel;
         }
         if max_fingers == 1 && max_move < TOUCH_TAP_MAX_MOVE {
@@ -865,7 +928,7 @@ impl InputRouter {
                             <= TOUCH_DOUBLE_TAP_MAX_DIST
                     {
                         self.clear_double_tap_history();
-                        self.mouse_latched |= MOUSE_RIGHT;
+                        self.latch_pointer_edge(MOUSE_RIGHT, None);
                         return TouchGesture::DoubleTapCancel;
                     }
                 }
@@ -878,8 +941,7 @@ impl InputRouter {
                 (pos[1].round() as i32).clamp(0, 575),
             ];
             self.mouse_pos = tap;
-            self.mouse_latched |= MOUSE_LEFT;
-            self.mouse_latched_pos = Some(tap);
+            self.latch_pointer_edge(MOUSE_LEFT, Some(tap));
             return TouchGesture::SingleTap(tap);
         }
         self.clear_double_tap_history();
@@ -892,8 +954,7 @@ impl InputRouter {
     /// a partially cancelled gesture can never emit a click, right-click cancel,
     /// or double-tap cancel.
     pub fn on_touch_cancel(&mut self, id: u64) {
-        let removed = self.touches.iter().any(|c| c.id == id);
-        if removed {
+        if self.owns_touch(id) {
             self.touches.retain(|c| c.id != id);
             self.gesture_cancelled = true;
             self.stop_touch_hold_skip();
@@ -1209,6 +1270,33 @@ mod tests {
         assert!(frame2.raw_keys.is_empty());
         assert_eq!(frame2.mouse_buttons, 0);
         assert_eq!(frame2.mouse_pos, [900, 500]);
+    }
+
+    #[test]
+    fn deferred_click_overflow_preserves_accepted_positions_and_held_buttons() {
+        let mut input = InputRouter::new();
+        input.press_gamepad_mouse(MOUSE_LEFT);
+        assert_eq!(input.consume_logic_frame_input().mouse_buttons, MOUSE_LEFT);
+        input.clear_gamepad_pointer();
+        for x in 0..MAX_DEFERRED_CLICKS {
+            input.latch_mouse_click(MOUSE_LEFT, [x as i32, 30]);
+            input.release_mouse_button(MOUSE_LEFT);
+        }
+        input.latch_mouse_click(MOUSE_RIGHT, [500, 30]);
+        assert_eq!(input.deferred_clicks.len(), MAX_DEFERRED_CLICKS);
+        for x in 0..MAX_DEFERRED_CLICKS {
+            assert_eq!(input.consume_logic_frame_input().mouse_buttons, 0);
+            let frame = input.consume_logic_frame_input();
+            assert_eq!(
+                (frame.mouse_buttons, frame.mouse_pos),
+                (MOUSE_LEFT, [x as i32, 30])
+            );
+        }
+        assert_eq!(input.consume_logic_frame_input().mouse_buttons, 0);
+        input.release_mouse_button(MOUSE_RIGHT);
+        input.latch_mouse_click(MOUSE_RIGHT, [600, 30]);
+        assert_eq!(input.consume_logic_frame_input().mouse_buttons, MOUSE_RIGHT);
+        assert_eq!(input.consume_logic_frame_input().mouse_buttons, MOUSE_RIGHT);
     }
 
     #[test]

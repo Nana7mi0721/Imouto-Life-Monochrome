@@ -1031,7 +1031,11 @@ pub trait GamepadPoller {
     fn poll(&mut self) -> GamepadSnapshot;
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 mod native_gamepad {
     use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs};
 
@@ -1330,7 +1334,11 @@ mod native_gamepad {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 mod native_gamepad {
     use super::{GamepadPoller, GamepadSnapshot};
 

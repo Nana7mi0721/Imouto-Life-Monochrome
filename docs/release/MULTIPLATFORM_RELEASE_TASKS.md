@@ -1,6 +1,6 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12 开发检查通过，M13、M14 代码复审通过，M15 开发检查通过但最终独立复核待补，M16 实现与开发检查收尾，M17 待执行；候选构建及验收暂停　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -202,13 +202,15 @@
 
 ## 7. M17 · HarmonyOS NEXT 预研（P2）
 
-- [ ] **M17-01 · P2 · 平台负责人 · 隔离 OHOS 与桌面 Linux**
+- [x] **M17-01 · P2 · 平台负责人 · 隔离 OHOS 与桌面 Linux**
   - `blocked_by` M12-02、M15-02　`write_scopes` `crates/wolf-shell/Cargo.toml`、`S/platform/{mod,linux,harmony}.rs`、`S/{gamepad,platform_dialog}.rs`
+  - 2026-12-30 完成源码隔离、六目标实际依赖比较与独立复核，补齐 `S/platform/paths.rs` 迁移对话框条件及原生沙箱未接入前拒绝启动；5 项平台回归无跳过。勾选仅表示本项目边界检查通过，第三方窗口及音频依赖仍阻塞 OHOS。[完整结果](../milestones/M17_OHOS_FEASIBILITY.md)。
   - 对 `aarch64-unknown-linux-ohos` 先检查 `rustc --print cfg` 和 `cargo tree`。该目标同时匹配 `target_os = "linux"` 与 `target_env = "ohos"`。核对平台选择、桌面依赖和调用点，列出 ALSA、libudev、X11、Wayland 等传递依赖的来源。
   - 验收时比较改动前后依赖树，确认本项目的桌面对话框、手柄依赖不再误选，普通 Linux 和移动端无回归。尚未解决的第三方窗口、图形或音频限制单列，避免用空实现宣告可用。
 
 - [ ] **M17-02 · P2 · 原型负责人 · 验证最小可运行宿主**
   - `blocked_by` M17-01　`write_scopes` `harmony-shell/`、`tools/build-shell-ohos.sh`、`docs/milestones/M17_OHOS_FEASIBILITY.md`
+  - 预研与离线探针已交付，8 项合成回归通过。实际首个阻塞为未安装 OHOS 目标标准库，另缺完整 SDK / hvigor，winit 与 cpal 尚未接入 OHOS 原生后端。建议暂缓完整移植，后续先做独立 GLES 首帧；最小可运行宿主和六项设备验证未完成，保持未勾选，本批不纳入 OHOS 候选。
   - 评估 ArkTS 与 Rust 桥接、原生 Surface、触控、音频、资源读取、沙箱、文件选择器和 HAP 打包。先用自有测试图形和合成数据验证。
   - 记录工具链版本及设备。依次验证安装、首帧、触摸响应、音频、持久化、后台恢复。无法完成时记录首个失败步骤与依赖，给出继续或暂缓的建议。
 

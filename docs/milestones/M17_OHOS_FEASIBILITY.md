@@ -1,0 +1,67 @@
+# M17 HarmonyOS NEXT 可行性
+
+2026-12-30，从 `6aabdf9` 接续[五端任务书](../release/MULTIPLATFORM_RELEASE_TASKS.md)。本项目的 OHOS 平台隔离及开发检查完成，可行性结论为**暂缓完整宿主移植，后续先验证独立 GLES 首帧**。当前没有 ArkTS 入口、可运行的原生宿主或 HAP。M17-01 的源码隔离可以关闭，M17-02 的可运行验证受工具链和第三方后端阻塞，安装、首帧、触摸、音频、持久化及后台恢复均未验证。
+
+本轮同时补齐 M15 最终独立复核与 M16 字体、布局、呈现统计及诊断的补充复核。真实候选构建、设备、性能及干净账户验证依用户约定集中到[统一验收](../release/COMBINED_ACCEPTANCE.md)，不再逐阶段询问打包。
+
+## 平台隔离
+
+实际执行 `rustc --print cfg --target aarch64-unknown-linux-ohos`，结果为 `target_os="linux"`、`target_env="ohos"`、`target_family="unix"`。Cargo 与全部桌面后端直接引用统一限定 Windows、macOS 或非 OHOS 的 Linux。
+
+| 检查 | 改动前 | 改动后 |
+|---|---|---|
+| rfd 0.17.2 | OHOS 误选桌面对话框 | 不在 OHOS 普通依赖树 |
+| gilrs 0.11.2 / gilrs-core 0.6.8 / libudev-sys 0.1.4 | OHOS 误选桌面手柄 | 不在 OHOS 普通依赖树 |
+| 平台能力 | Linux 桌面能力 | Harmony 移动能力，禁桌面图标、窗口几何持久化和同步原生对话框 |
+| 运行路径 | Linux XDG 默认布局 | 原生宿主未接入前明确拒绝解析，显式路径覆盖也不能绕过 |
+| 旧档冲突选择 | 迁移函数直接引用 rfd | 桌面条件与移动回退互补 |
+| 普通 Windows、macOS、Linux | 使用 rfd / gilrs | 保留，真实依赖树已核对 |
+| Android / iOS | 无桌面依赖 | 保持，真实依赖树已核对 |
+
+独立复核发现迁移对话框 cfg 仍可能使 OHOS 引用已移除的 rfd，确认为一项 P1，主代理修复后经原线程关闭。回归按三个目标实际 cfg 在本机编译生产函数体，不提供 rfd，并引用所选函数以检查存在性。复核在内存中恢复旧条件，OHOS 明确触发 E0432；修复后三端通过。此检查不等于 OHOS 目标编译或链接。
+
+## 首个失败与第三方限制
+
+[开发探针](../../tools/build-shell-ohos.sh)不安装或下载工具，不构建候选，不执行 hvigor 或设备工具。帮助和预览只用 Bash 内建命令；检查使用本地工具链和 `cargo tree --offline --frozen`，输出经过限制。用法及退出码见 [harmony-shell/README.md](../../harmony-shell/README.md)。
+
+本机 Windows x86_64，活动 rustc / Cargo 为 1.100.1。rustc 识别 OHOS arm64 目标，但没有安装该目标的标准库。实际探针退出 1，第一项为 `BLOCKED rust-std missing for aarch64-unknown-linux-ohos`。有限已知路径及环境入口也未找到完整 SDK、hvigor、DevEco 启动器或 hdc；没有实测版本，不宣称整台机器绝对不存在。未执行 OHOS 全栈编译，因此没有把推断的第三方失败顺序写成编译实测。
+
+| 当前依赖 | 缓存源码与依赖树结论 | 后续工作 |
+|---|---|---|
+| winit 0.30.13 | OHOS 落入 Linux 窗口分支，仍有 X11 / Wayland；缺 ArkUI 事件循环 | UIAbility / XComponent 生命周期、触控与受控原生接口；适配渲染器当前 Arc<Window> 接口 |
+| cpal 0.18.2 | 经 wolf-audio 选择 ALSA / alsa-sys，无 OHAudio host | 隔离设备层，以合成 PCM 验证 OHAudio |
+| wgpu-hal 30.0.1 | GLES/EGL 识别 OhosNdk；Vulkan 窗口表面分派缺对应路径 | 先显式 GL 验证原生窗口生存期、尺寸变化、呈现与销毁 |
+| ArkTS / N-API / 原生桥接 | 尚无可编译宿主工程 | 明确实例、线程、所有权、错误码和 panic 边界，保留现有 unsafe 限制 |
+| 资源 / 沙箱 / 文件选择 | 尚未接入系统服务 | ResourceManager、应用私有目录原子写入、授予 URI 读写与取消、权限失效 |
+| HAP 与设备 | 无候选、无安装记录 | 工具链补齐后先完成最小原生链接，再进入统一设备验证 |
+
+第三方 X11、Wayland 和 ALSA 仍留在树中，不能把本项目桌面依赖移除解读为 OHOS 可用。无新增外部依赖，Cargo.lock 未改。
+
+## M15 与 M16 复核收尾
+
+M15 初轮独立复核发现两个 P2：实体鼠标接管后残留虚拟按钮，以及 Linux 打包与审计的可信程序路径不一致。路径选择现统一处理环境变量及显式参数，失效路径在打包前停止。输入第一轮修复又暴露相邻点击坐标覆盖，后续使用最多 16 项的有界交接队列，每次点击保留独立按钮及坐标、同键之间插入释放帧，失焦清空。原线程独立验证短按、持续按住及三次同键点击，全部关闭；普通同帧合并行为不变，交接积压可增加等待帧数。
+
+M16 补充复核关闭被忽略的输入污染延迟样本、版本字段中的标识符进入场景 JSON 两项 P2。事件在映射、归属及目标检查后才提交入口时间。Rust 身份、Cargo 版本回退及 Python 报告统一使用数字三段版本和可选 `-rcN`；非法场景报告拒绝并移除。离屏显式限帧完成记 `frames_limit`，默认完成记 `clean_exit`，提前退出优先 `quit_requested`；正常进程分类仍是 `clean_exit`。字体、布局及呈现统计经限定补充复核，未外推到设备显示或真实帧率。
+
+最终报告分别为本地 `work/out/m17-checks/review-m15/final-closeout.md`、`review-m16/closeout.md`、`host/final-handoff.md`。各自限定范围内无尚存确定 P0/P1/P2；这不代表整仓或设备验收结论。
+
+## 开发检查
+
+| 检查 | 最终结果 |
+|---|---|
+| Rust 离线工作区 | 170 套件，2,174 passed |
+| 真实数据模式 shell / render | 31 套件，555 passed，存档前后摘要一致 |
+| Python tools | 162 总数，161 passed / 1 既有 Windows 权限语义 skip |
+| Python tools/package | 230 passed |
+| 格式 / Clippy / 桌面和 macOS 全目标 / iOS lib / Android NDK check-only | 通过 |
+| 六目标依赖与 OHOS cfg / 迁移函数编译回归 | 5 passed，无跳过 |
+| OHOS 探针合成回归 | 8 passed，无跳过 |
+| Python 编译 / Shell 语法 / 三端 dry-run / 仓库隐私扫描 | 通过 |
+| wolf-cli verify | 64 PASS / 1 既有 dxarchive.header SKIP |
+| OHOS 实际开发探针 | 预期退出 1，缺标准库、SDK 及窗口/音频适配 |
+
+集成命令及完整结果在本地 `work/out/m17-checks/integration/`。真实数据检查仅在隔离存档会话运行，`work/Data/Save/` 仍仅有零售 System.sav，SHA-256 为 `aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`。未测试真实休眠、GPU/音频设备丢失或性能长测。
+
+六个官方 Codex CLI 线程固定 `firten/gpt-6.3-astra` / `xhigh`，禁递归、禁压缩。保守累计：platform 76、host 63、review-m15 73、review-m16 68、input-fix 73；diagnostics-fix 在 11 轮被服务端内容检查拦截，主代理接手，未重试该上下文。平台初轮到 72 轮停止后同线程交接。计数为命令类调用乘二加助手消息，不代表服务端精确轮数；账本仅留本地。
+
+本轮临时编译缓存 `work/out/m17-target` 的删除被自动执行策略拒绝，返回 `blocked by policy`，未重试或绕过。缓存、证据及旧包保留，`du -sh .` 为 18G。未冻结最终候选、未发布。

@@ -39,7 +39,7 @@ crc32fast = "1.5.3"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+[target.'cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 # Desktop-only native file dialogs (Linux uses xdg-portal without gtk3 to avoid SteamOS/AppImage conflicts)
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # Desktop-only cross-platform gamepad polling (Windows / macOS / Linux / Steam Deck)

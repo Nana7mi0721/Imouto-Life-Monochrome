@@ -826,9 +826,11 @@ impl BenchReport {
         let mut out = String::with_capacity(640);
         out.push_str("{\n");
         let identity = diagnostic_build_identity(option_env!("IMOUTO_BUILD_ID"));
-        let version = identity.map_or(env!("CARGO_PKG_VERSION"), |(_, version)| version);
+        let version = identity
+            .map(|(_, version)| version)
+            .or_else(|| diagnostic_version(env!("CARGO_PKG_VERSION")));
         let _ = writeln!(out, "  \"diagnostics\": {{");
-        let _ = writeln!(out, "    \"version\": {},", json_option(Some(version)));
+        let _ = writeln!(out, "    \"version\": {},", json_option(version));
         let _ = writeln!(
             out,
             "    \"source_commit\": {},",
@@ -967,6 +969,32 @@ fn percentile_sorted(sorted: &[u64], percentile: u32) -> u64 {
     sorted[idx]
 }
 
+/// Public versions use the release numeric/rc grammar; arbitrary labels are private.
+pub fn diagnostic_version(value: &str) -> Option<&str> {
+    let number = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 5
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    let core = if let Some((core, prerelease)) = value.split_once('-') {
+        let candidate = prerelease.strip_prefix("rc")?;
+        if !number(candidate) || candidate == "0" {
+            return None;
+        }
+        core
+    } else {
+        value
+    };
+    let mut components = core.split('.');
+    for _ in 0..3 {
+        if !number(components.next()?) {
+            return None;
+        }
+    }
+    components.next().is_none().then_some(value)
+}
+
 pub fn diagnostic_build_identity(value: Option<&str>) -> Option<(&str, &str)> {
     let mut parts = value?.split('/');
     if parts.next()? != "imouto" {
@@ -978,11 +1006,7 @@ pub fn diagnostic_build_identity(value: Option<&str>) -> Option<(&str, &str)> {
         || !sha
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || version.len() > 64
-        || !version.starts_with(|c: char| c.is_ascii_digit())
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || diagnostic_version(version).is_none()
         || !parts.next()?.is_empty()
         || parts.next().is_some()
     {

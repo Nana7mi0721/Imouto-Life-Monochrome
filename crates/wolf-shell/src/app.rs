@@ -1778,6 +1778,7 @@ impl DesktopApp {
                 self.session.input.set_mouse_pos([512, 288]);
             }
         }
+        self.edge_swipe.reset();
         self.session.input.on_touch_cancel(touch_id);
         self.session.input.clear_double_tap_history();
     }
@@ -2381,18 +2382,97 @@ impl ApplicationHandler for DesktopApp {
                     }
                 }
             }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_) => {
+                self.route_pointer_event(event, Instant::now(), &|| event_loop.exit(), |app, p| {
+                    app.renderer.as_ref().map(|r| r.window_to_game(p.x, p.y))
+                });
+            }
+            WindowEvent::RedrawRequested if self.surface_attached && !self.rendering_suspended => {
+                #[cfg(target_os = "ios")]
+                {
+                    let (bridge_app_suspended, bridge_activity_paused) = {
+                        let bridge = crate::mobile_host::lock_host_bridge();
+                        (bridge.is_app_suspended(), bridge.is_activity_paused())
+                    };
+                    if CurrentPlatform::should_block_gpu_work(
+                        self.rendering_suspended,
+                        bridge_app_suspended,
+                        bridge_activity_paused,
+                    ) {
+                        self.enter_ios_rendering_suspension();
+                        return;
+                    }
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    if !renderer.is_device_lost() {
+                        renderer.present();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drive_frame_loop(event_loop);
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        self.session.trim_memory_caches();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.trim_text_atlas();
+        }
+        self.session.flight.record("memory_warning");
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") {
+            if !self.session.is_shutdown() && self.exit_error.is_none() {
+                self.record_current_window_rect();
+            }
+            finish_macos_exit(
+                &mut self.session,
+                &mut self.renderer,
+                self.exit_error.as_ref(),
+            );
+            // AppKit dispatches LoopExiting without setting winit's exit request flag.
+            if !event_loop.exiting() && self.exit_error.is_none() {
+                let reason = ExitReason::CleanExit;
+                crate::lifecycle::record_exit_reason(reason, reason.default_exit_code(), "");
+            }
+        }
+        #[cfg(target_os = "ios")]
+        crate::ios_entry::cancel_picker();
+    }
+}
+
+impl DesktopApp {
+    fn clear_gamepad_pointer(&mut self) {
+        // Keep the router's physical button history until the controller reports release.
+        self.session.input.clear_gamepad_pointer();
+        self.session.set_gamepad_cursor_overlay(None);
+    }
+
+    fn route_pointer_event(
+        &mut self,
+        event: WindowEvent,
+        received_at: Instant,
+        exit: &dyn Fn(),
+        to_logical: impl Fn(&Self, PhysicalPosition<f64>) -> Option<[i32; 2]>,
+    ) {
+        match event {
             WindowEvent::CursorMoved { position, .. } => {
-                let Some(renderer) = self.renderer.as_ref() else {
-                    return;
-                };
                 if !position.x.is_finite() || !position.y.is_finite() {
                     return;
                 }
-                let logical = renderer.window_to_game(position.x, position.y);
-                let in_game_area = logical[0] >= 0
-                    && logical[0] < LOGICAL_W as i32
-                    && logical[1] >= 0
-                    && logical[1] < LOGICAL_H as i32;
+                let Some(logical) = to_logical(self, position) else {
+                    return;
+                };
+                let in_game_area = valid_pointer_position(logical);
                 let moved = logical != self.last_cursor;
                 let delta_px = if self.last_cursor[0] >= 0 && self.last_cursor[1] >= 0 {
                     let dx = logical[0] as f32 - self.last_cursor[0] as f32;
@@ -2404,7 +2484,7 @@ impl ApplicationHandler for DesktopApp {
                 self.last_cursor = logical;
                 let (lx, ly) = (logical[0] as f32, logical[1] as f32);
                 if moved && in_game_area {
-                    self.session.note_input_received(Instant::now());
+                    self.session.note_input_received(received_at);
                     self.had_input_since_step = true;
                 }
                 if self
@@ -2412,7 +2492,7 @@ impl ApplicationHandler for DesktopApp {
                     .cursor_mut()
                     .on_mouse_motion([lx, ly], delta_px)
                 {
-                    self.session.set_gamepad_cursor_overlay(None);
+                    self.clear_gamepad_pointer();
                     self.had_input_since_step = true;
                 }
                 self.session.input.set_mouse_pos(logical);
@@ -2436,6 +2516,10 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let mask = mouse_button_mask(button);
+                if mask == 0 {
+                    return;
+                }
                 self.had_input_since_step = true;
                 match state {
                     ElementState::Pressed => {
@@ -2450,9 +2534,9 @@ impl ApplicationHandler for DesktopApp {
                             }
                             self.left_mouse_held = true;
                         }
-                        self.session.note_input_received(Instant::now());
+                        self.session.note_input_received(received_at);
                         self.gamepad_router.cursor_mut().hide();
-                        self.session.set_gamepad_cursor_overlay(None);
+                        self.clear_gamepad_pointer();
                         if is_clean_view_mouse(button) {
                             if !self.session.overlay.any_blocking_overlay() {
                                 self.session.toggle_clean_view();
@@ -2461,38 +2545,33 @@ impl ApplicationHandler for DesktopApp {
                         }
                         if button == MouseButton::Left && {
                             let pos = self.last_cursor;
-                            self.shell_input(&|| event_loop.exit())
-                                .handle_shell_left_click(pos)
+                            self.shell_input(exit).handle_shell_left_click(pos)
                         } {
                             return;
                         }
                         if button == MouseButton::Right
-                            && self
-                                .shell_input(&|| event_loop.exit())
-                                .handle_overlay_right_click()
+                            && self.shell_input(exit).handle_overlay_right_click()
                         {
                             return;
                         }
-                        let mask = mouse_button_mask(button);
                         self.session.input.latch_mouse_click(mask, self.last_cursor);
                         if button == MouseButton::Left
                             && !self.session.overlay.any_blocking_overlay()
                         {
                             self.session.input.on_mouse_left_down(
                                 [self.last_cursor[0] as f32, self.last_cursor[1] as f32],
-                                Instant::now(),
+                                received_at,
                             );
                         }
                     }
                     ElementState::Released => {
                         if valid_pointer_position(self.last_cursor) {
-                            self.session.note_input_received(Instant::now());
+                            self.session.note_input_received(received_at);
                         }
                         if button == MouseButton::Left {
                             self.left_mouse_held = false;
                             self.session.input.on_mouse_left_up();
                         }
-                        let mask = mouse_button_mask(button);
                         self.session.input.release_mouse_button(mask);
                         self.session
                             .update_release_guard(self.any_confirm_or_left_held());
@@ -2507,7 +2586,7 @@ impl ApplicationHandler for DesktopApp {
                 }
                 let action = route_wheel(notches, self.session.wheel_context());
                 if action != WheelAction::None {
-                    self.session.note_input_received(Instant::now());
+                    self.session.note_input_received(received_at);
                 }
                 match action {
                     WheelAction::BacklogScroll(d) => {
@@ -2523,9 +2602,6 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             WindowEvent::Touch(touch) => {
-                self.had_input_since_step = true;
-                self.gamepad_router.cursor_mut().on_touch_event();
-                self.session.set_gamepad_cursor_overlay(None);
                 if !touch.location.x.is_finite() || !touch.location.y.is_finite() {
                     self.session.quick_dock.on_touch_cancel(touch.id);
                     self.session.input.on_touch_cancel(touch.id);
@@ -2544,19 +2620,36 @@ impl ApplicationHandler for DesktopApp {
                         }
                     }
                 }
-                let Some(renderer) = self.renderer.as_ref() else {
+                let Some(logical) = to_logical(self, touch.location) else {
                     return;
                 };
-                let logical = renderer.window_to_game(touch.location.x, touch.location.y);
-                if valid_pointer_position(logical) {
-                    self.session.note_input_received(Instant::now());
+                let now = received_at;
+                let mut phase = touch.phase;
+                if phase != TouchPhase::Started {
+                    self.session.quick_dock.prune_orphan_touch(now);
+                    self.session.input.prune_orphan_touches(now);
+                    if !self.session.quick_dock.owns_touch(touch.id) {
+                        if !self.session.input.owns_touch(touch.id) {
+                            return;
+                        }
+                        if self.touch_target != TouchTarget::current(&self.session) {
+                            phase = TouchPhase::Cancelled;
+                        }
+                    }
+                }
+                if phase != TouchPhase::Cancelled {
+                    self.had_input_since_step = true;
+                    self.gamepad_router.cursor_mut().on_touch_event();
+                    self.clear_gamepad_pointer();
+                    if valid_pointer_position(logical) {
+                        self.session.note_input_received(received_at);
+                    }
                 }
                 let pos = [logical[0] as f32, logical[1] as f32];
-                let now = Instant::now();
                 let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
                     && !self.session.overlay.clean_view;
                 let sidebar_open = allow_edge_swipe && self.session.game.any_side_panel_open();
-                match touch.phase {
+                match phase {
                     TouchPhase::Started => {
                         self.maybe_resume_audio_after_noisy_input();
                         let dock_outcome = if self.session.overlay.any_blocking_overlay() {
@@ -2660,7 +2753,7 @@ impl ApplicationHandler for DesktopApp {
                         }
                         let allow_double_tap = self.allow_touch_double_tap_back();
                         let target = self.touch_target;
-                        self.shell_input(&|| event_loop.exit()).handle_touch_end(
+                        self.shell_input(exit).handle_touch_end(
                             target,
                             touch.id,
                             pos,
@@ -2687,33 +2780,11 @@ impl ApplicationHandler for DesktopApp {
                     }
                 }
             }
-            WindowEvent::RedrawRequested if self.surface_attached && !self.rendering_suspended => {
-                #[cfg(target_os = "ios")]
-                {
-                    let (bridge_app_suspended, bridge_activity_paused) = {
-                        let bridge = crate::mobile_host::lock_host_bridge();
-                        (bridge.is_app_suspended(), bridge.is_activity_paused())
-                    };
-                    if CurrentPlatform::should_block_gpu_work(
-                        self.rendering_suspended,
-                        bridge_app_suspended,
-                        bridge_activity_paused,
-                    ) {
-                        self.enter_ios_rendering_suspension();
-                        return;
-                    }
-                }
-                if let Some(renderer) = self.renderer.as_mut() {
-                    if !renderer.is_device_lost() {
-                        renderer.present();
-                    }
-                }
-            }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn drive_frame_loop(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "ios")]
         if self.poll_ios_host_bridge(event_loop) {
             return;
@@ -3059,39 +3130,420 @@ impl ApplicationHandler for DesktopApp {
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
-
-    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
-        self.session.trim_memory_caches();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.trim_text_atlas();
-        }
-        self.session.flight.record("memory_warning");
-    }
-
-    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        if cfg!(target_os = "macos") {
-            if !self.session.is_shutdown() && self.exit_error.is_none() {
-                self.record_current_window_rect();
-            }
-            finish_macos_exit(
-                &mut self.session,
-                &mut self.renderer,
-                self.exit_error.as_ref(),
-            );
-            // AppKit dispatches LoopExiting without setting winit's exit request flag.
-            if !event_loop.exiting() && self.exit_error.is_none() {
-                let reason = ExitReason::CleanExit;
-                crate::lifecycle::record_exit_reason(reason, reason.default_exit_code(), "");
-            }
-        }
-        #[cfg(target_os = "ios")]
-        crate::ios_entry::cancel_picker();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::gamepad::{GamepadPoller, GamepadSnapshot as Pad};
+    use crate::input::{DesktopInputMode, MOUSE_LEFT, MOUSE_RIGHT};
+    use winit::event::{DeviceId, Touch};
+
+    fn with_pointer_app(label: &str, run: impl FnOnce(&mut DesktopApp)) {
+        let root = crate::session::create_synthetic_bootable_data_root_for_tests(label);
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            no_audio: true,
+            input_mode: DesktopInputMode::KeyboardMouse,
+            ..LaunchOptions::default()
+        };
+        let mut app = DesktopApp::new(ShellSession::open(&opts, false).expect("session"));
+        app.session.opts.input_mode = DesktopInputMode::Mixed;
+        app.window_focused = true;
+        run(&mut app);
+        app.session.shutdown_clean();
+        drop(app);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    fn pointer(app: &mut DesktopApp, event: WindowEvent, at: Instant) {
+        app.route_pointer_event(event, at, &|| panic!("unexpected exit"), |_, p| {
+            Some([p.x as i32, p.y as i32])
+        });
+    }
+
+    fn mouse(button: MouseButton, state: ElementState) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            button,
+            state,
+        }
+    }
+
+    fn motion(x: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, 30.0),
+        }
+    }
+
+    fn touch(id: u64, phase: TouchPhase) -> WindowEvent {
+        WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: PhysicalPosition::new(512.0, 288.0),
+            force: None,
+            id,
+        })
+    }
+
+    struct TestPoller(Pad);
+
+    impl GamepadPoller for TestPoller {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn poll(&mut self) -> Pad {
+            self.0
+        }
+    }
+
+    fn pad_frame(app: &mut DesktopApp, pad: Pad) -> crate::input::FrameInputSnapshot {
+        app.gamepad_router.tick(
+            &mut ShellInput {
+                session: &mut app.session,
+                renderer: None,
+                owner_hwnd: None,
+                exit: &|| panic!("unexpected exit"),
+            },
+            &mut TestPoller(pad),
+            app.window_focused,
+            app.left_mouse_held,
+            Instant::now(),
+        );
+        let frame = app.session.input.consume_logic_frame_input();
+        assert_eq!(frame.key_bits, 0, "a held cursor press confirmed twice");
+        frame
+    }
+
+    #[test]
+    fn mixed_pointer_takeover_releases_virtual_buttons_until_lift() {
+        use wolf_game::key;
+        with_pointer_app("mixed_pointer", |app| {
+            let idle = Pad {
+                connected: true,
+                ..Pad::default()
+            };
+            let at = Instant::now();
+            for (held, button, mask, edge) in [
+                (
+                    Pad { a: true, ..idle },
+                    MouseButton::Left,
+                    MOUSE_LEFT,
+                    key::OK,
+                ),
+                (
+                    Pad { rb: true, ..idle },
+                    MouseButton::Left,
+                    MOUSE_LEFT,
+                    key::OK,
+                ),
+                (
+                    Pad { lt: 1.0, ..idle },
+                    MouseButton::Right,
+                    MOUSE_RIGHT,
+                    key::CANCEL,
+                ),
+            ] {
+                let aim = Pad {
+                    right_stick: [1.0, 0.0],
+                    ..held
+                };
+                pointer(app, motion(55.0), at);
+                assert_eq!(pad_frame(app, aim).mouse_buttons, mask);
+                assert_eq!(pad_frame(app, held).mouse_buttons, mask);
+                pointer(app, motion(70.0), at);
+                let released = pad_frame(app, held);
+                assert!(!app.gamepad_router.cursor().is_visible());
+                assert_eq!(released.mouse_pos, [70, 30]);
+                assert_eq!(released.mouse_buttons, 0);
+                pointer(app, mouse(button, ElementState::Pressed), at);
+                let click = pad_frame(app, held);
+                assert_eq!(click.mouse_pos, [70, 30]);
+                assert_eq!(
+                    key::mouse_bits(click.mouse_buttons, released.mouse_buttons),
+                    edge
+                );
+                pointer(app, mouse(button, ElementState::Released), at);
+                assert_eq!(pad_frame(app, held).mouse_buttons, 0);
+                assert_eq!(pad_frame(app, idle).mouse_buttons, 0);
+
+                assert_eq!(pad_frame(app, aim).mouse_buttons, mask);
+                pointer(app, mouse(button, ElementState::Pressed), at);
+                assert!(!app.gamepad_router.cursor().is_visible());
+                pointer(app, mouse(button, ElementState::Released), at);
+                pointer(app, motion(90.0), at);
+                let released = pad_frame(app, held);
+                assert_eq!(released.mouse_buttons, 0);
+                let click = pad_frame(app, held);
+                assert_eq!(click.mouse_pos, [70, 30]);
+                assert_eq!(
+                    key::mouse_bits(click.mouse_buttons, released.mouse_buttons),
+                    edge
+                );
+                assert_eq!(pad_frame(app, held).mouse_buttons, 0);
+                assert_eq!(pad_frame(app, idle).mouse_buttons, 0);
+
+                assert_eq!(pad_frame(app, aim).mouse_buttons, mask);
+                pointer(app, touch(1, TouchPhase::Started), at);
+                assert!(!app.gamepad_router.cursor().is_visible());
+                assert_eq!(pad_frame(app, held).mouse_buttons, 0);
+                pointer(app, touch(1, TouchPhase::Ended), at);
+                let tap = pad_frame(app, held);
+                assert_eq!(tap.mouse_buttons, MOUSE_LEFT);
+                assert_eq!(tap.mouse_pos, [512, 288]);
+                assert_eq!(pad_frame(app, idle).mouse_buttons, 0);
+            }
+        });
+    }
+
+    fn begin_deferred_left(app: &mut DesktopApp, at: Instant, keep_held: bool) -> Pad {
+        let held = Pad {
+            connected: true,
+            rb: true,
+            ..Pad::default()
+        };
+        pointer(app, motion(55.0), at);
+        let aim = Pad {
+            right_stick: [1.0, 0.0],
+            ..held
+        };
+        assert_eq!(pad_frame(app, aim).mouse_buttons, MOUSE_LEFT);
+        pointer(app, motion(70.0), at);
+        pointer(app, mouse(MouseButton::Left, ElementState::Pressed), at);
+        if !keep_held {
+            pointer(app, mouse(MouseButton::Left, ElementState::Released), at);
+        }
+        let gap = pad_frame(app, held);
+        assert_eq!((gap.mouse_buttons, gap.mouse_pos), (0, [70, 30]));
+        held
+    }
+
+    #[test]
+    fn mixed_deferred_clicks_preserve_adjacent_button_positions() {
+        use wolf_game::key;
+        with_pointer_app("ordered_takeover", |app| {
+            for keep_held in [false, true] {
+                let at = Instant::now();
+                let held = begin_deferred_left(app, at, keep_held);
+                let at = at + Duration::from_millis(17);
+                pointer(app, motion(90.0), at);
+                pointer(app, mouse(MouseButton::Right, ElementState::Pressed), at);
+                if !keep_held {
+                    pointer(app, mouse(MouseButton::Right, ElementState::Released), at);
+                }
+                let left = pad_frame(app, held);
+                assert_eq!((left.mouse_buttons, left.mouse_pos), (MOUSE_LEFT, [70, 30]));
+                assert_eq!(key::mouse_bits(left.mouse_buttons, 0), key::OK);
+                pointer(app, motion(110.0), at);
+                let right = pad_frame(app, held);
+                let buttons = if keep_held {
+                    MOUSE_LEFT | MOUSE_RIGHT
+                } else {
+                    MOUSE_RIGHT
+                };
+                assert_eq!((right.mouse_buttons, right.mouse_pos), (buttons, [90, 30]));
+                assert_eq!(
+                    key::mouse_bits(right.mouse_buttons, left.mouse_buttons),
+                    key::CANCEL
+                );
+                if keep_held {
+                    assert_eq!(pad_frame(app, held).mouse_buttons, buttons);
+                    pointer(app, mouse(MouseButton::Left, ElementState::Released), at);
+                    assert_eq!(pad_frame(app, held).mouse_buttons, MOUSE_RIGHT);
+                    pointer(app, mouse(MouseButton::Right, ElementState::Released), at);
+                }
+                pointer(app, mouse(MouseButton::Right, ElementState::Pressed), at);
+                pointer(app, mouse(MouseButton::Right, ElementState::Released), at);
+                let gap = pad_frame(app, held);
+                assert_eq!(gap.mouse_buttons, 0);
+                let again = pad_frame(app, held);
+                assert_eq!(
+                    (again.mouse_buttons, again.mouse_pos),
+                    (MOUSE_RIGHT, [110, 30])
+                );
+                assert_eq!(
+                    key::mouse_bits(again.mouse_buttons, gap.mouse_buttons),
+                    key::CANCEL
+                );
+                assert_eq!(pad_frame(app, Pad { rb: false, ..held }).mouse_buttons, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_deferred_clicks_separate_repeated_presses_and_reset_on_focus_loss() {
+        with_pointer_app("repeat_takeover", |app| {
+            let at = Instant::now();
+            let held = begin_deferred_left(app, at, false);
+            for x in [90.0, 110.0] {
+                pointer(app, motion(x), at);
+                pointer(app, mouse(MouseButton::Left, ElementState::Pressed), at);
+                pointer(app, mouse(MouseButton::Left, ElementState::Released), at);
+            }
+            let first = pad_frame(app, held);
+            assert_eq!(
+                (first.mouse_buttons, first.mouse_pos),
+                (MOUSE_LEFT, [70, 30])
+            );
+            assert_eq!(pad_frame(app, held).mouse_buttons, 0);
+            let second = pad_frame(app, held);
+            assert_eq!(
+                (second.mouse_buttons, second.mouse_pos),
+                (MOUSE_LEFT, [90, 30])
+            );
+            app.reset_window_input();
+            for _ in 0..3 {
+                assert_eq!(pad_frame(app, Pad { rb: false, ..held }).mouse_buttons, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_pointer_takeover_preserves_real_held_and_latched_clicks() {
+        with_pointer_app("mixed_clicks", |app| {
+            let at = Instant::now();
+            let pad = Pad {
+                connected: true,
+                right_stick: [1.0, 0.0],
+                rb: true,
+                ..Pad::default()
+            };
+            pointer(app, motion(55.0), at);
+            pointer(app, mouse(MouseButton::Left, ElementState::Pressed), at);
+            assert_eq!(pad_frame(app, pad).mouse_buttons, MOUSE_LEFT);
+            pointer(app, mouse(MouseButton::Right, ElementState::Pressed), at);
+            pointer(app, mouse(MouseButton::Right, ElementState::Released), at);
+            pointer(app, motion(70.0), at);
+            let held = Pad {
+                right_stick: [0.0; 2],
+                ..pad
+            };
+            let frame = pad_frame(app, held);
+            assert_eq!(frame.mouse_buttons, MOUSE_LEFT | MOUSE_RIGHT);
+            assert_eq!(frame.mouse_pos, [55, 30]);
+            let frame = pad_frame(app, Pad { rb: false, ..held });
+            assert_eq!(frame.mouse_buttons, MOUSE_LEFT);
+            assert_eq!(frame.mouse_pos, [70, 30]);
+            pointer(app, mouse(MouseButton::Left, ElementState::Released), at);
+            assert_eq!(pad_frame(app, Pad::default()).mouse_buttons, 0);
+        });
+    }
+
+    fn logic_wake(app: &mut DesktopApp) -> crate::perf_stats::InputWakeReport {
+        app.session
+            .step_logic_only(std::mem::take(&mut app.had_input_since_step));
+        app.session.build_bench_report().input_wake
+    }
+
+    #[test]
+    fn ignored_mouse_buttons_do_not_start_or_backdate_input_latency() {
+        with_pointer_app("mouse_latency", |app| {
+            app.last_cursor = [55, 30];
+            let now = Instant::now();
+            let old = now - Duration::from_secs(60);
+            for button in [
+                MouseButton::Back,
+                MouseButton::Forward,
+                MouseButton::Other(6),
+            ] {
+                for state in [ElementState::Pressed, ElementState::Released] {
+                    pointer(app, mouse(button, state), old);
+                    assert_eq!(logic_wake(app).samples, 0);
+                }
+            }
+            pointer(app, mouse(MouseButton::Back, ElementState::Pressed), old);
+            pointer(
+                app,
+                mouse(MouseButton::Left, ElementState::Pressed),
+                now - Duration::from_secs(1),
+            );
+            let report = logic_wake(app);
+            assert_eq!(report.samples, 1);
+            assert!((1_000_000..60_000_000).contains(&report.max_us.unwrap()));
+            pointer(app, mouse(MouseButton::Left, ElementState::Released), now);
+            assert_eq!(logic_wake(app).samples, 2);
+        });
+    }
+
+    #[test]
+    fn orphan_and_replaced_touches_do_not_start_or_backdate_input_latency() {
+        with_pointer_app("touch_latency", |app| {
+            let now = Instant::now();
+            let old = now - Duration::from_secs(60);
+            pointer(app, touch(1, TouchPhase::Started), old);
+            app.reset_window_input();
+            for phase in [TouchPhase::Moved, TouchPhase::Ended] {
+                pointer(app, touch(1, phase), old);
+                assert_eq!(logic_wake(app).samples, 0);
+            }
+            pointer(app, touch(7, TouchPhase::Moved), old);
+            pointer(
+                app,
+                touch(2, TouchPhase::Started),
+                now - Duration::from_secs(1),
+            );
+            let report = logic_wake(app);
+            assert_eq!(report.samples, 1);
+            assert!((1_000_000..60_000_000).contains(&report.max_us.unwrap()));
+            for phase in [TouchPhase::Moved, TouchPhase::Ended] {
+                pointer(app, touch(3, phase), now);
+                assert_eq!(logic_wake(app).samples, 1);
+            }
+            pointer(app, touch(2, TouchPhase::Moved), now);
+            assert_eq!(logic_wake(app).samples, 2);
+            app.session.overlay.quick_settings.open = true;
+            pointer(app, touch(2, TouchPhase::Ended), now);
+            assert_eq!(logic_wake(app).samples, 2);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+            assert!(app.session.overlay.quick_settings.open);
+            pointer(app, touch(4, TouchPhase::Started), now);
+            assert_eq!(logic_wake(app).samples, 3);
+            pointer(app, touch(4, TouchPhase::Ended), now);
+            assert_eq!(logic_wake(app).samples, 4);
+        });
+    }
+
+    #[test]
+    fn touch_latency_tracks_current_dock_or_game_contacts_only() {
+        with_pointer_app("touch_ownership", |app| {
+            let now = Instant::now();
+            let expired = now - crate::input::ORPHAN_TOUCH_TIMEOUT - Duration::from_secs(1);
+            pointer(app, touch(1, TouchPhase::Started), expired);
+            assert_eq!(logic_wake(app).samples, 1);
+            pointer(app, touch(1, TouchPhase::Ended), now);
+            assert_eq!(logic_wake(app).samples, 1);
+
+            pointer(app, touch(2, TouchPhase::Started), now);
+            assert_eq!(logic_wake(app).samples, 2);
+            app.session.overlay.quick_settings.open = true;
+            pointer(app, touch(2, TouchPhase::Moved), now);
+            pointer(app, touch(2, TouchPhase::Ended), now);
+            assert_eq!(logic_wake(app).samples, 2);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+
+            app.session.overlay.quick_settings.open = false;
+            app.session.quick_dock.visible = true;
+            for (phase, count) in [
+                (TouchPhase::Started, 3),
+                (TouchPhase::Moved, 4),
+                (TouchPhase::Ended, 5),
+            ] {
+                let WindowEvent::Touch(mut contact) = touch(3, phase) else {
+                    unreachable!()
+                };
+                contact.location = PhysicalPosition::new(970.0, 130.0);
+                pointer(app, WindowEvent::Touch(contact), now);
+                assert_eq!(logic_wake(app).samples, count);
+                assert_eq!(app.session.input.active_touch_count(), 0);
+            }
+            assert!(!app.session.quick_dock.owns_touch(3));
+        });
+    }
 
     #[test]
     fn reset_pointer_cannot_cancel_background_progress_recovery() {

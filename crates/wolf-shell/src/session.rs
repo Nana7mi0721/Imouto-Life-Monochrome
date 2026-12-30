@@ -2692,11 +2692,14 @@ impl ShellSession {
         session
             .perf_collector
             .note_render_backend(renderer.adapter_info().backend.to_str());
-        session.perf_collector.note_exit_reason(if quit_requested {
+        let completion_reason = if quit_requested {
             "quit_requested"
+        } else if opts.frames.is_some() {
+            "frames_limit"
         } else {
             "clean_exit"
-        });
+        };
+        session.perf_collector.note_exit_reason(completion_reason);
         let (bench, bench_json_path) = match session.finish_bench_report_and_write() {
             Ok(res) => res,
             Err(err) => {
@@ -2705,11 +2708,7 @@ impl ShellSession {
             }
         };
 
-        session.shutdown_clean_with_reason(if quit_requested {
-            "quit_requested"
-        } else {
-            "clean_exit"
-        });
+        session.shutdown_clean_with_reason(completion_reason);
 
         Ok(HeadlessReport {
             frames_run: bench.frames_run,
@@ -4491,6 +4490,33 @@ mod tests {
         next.shutdown_clean_with_reason("device_lost_exhausted");
         drop(next);
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn offscreen_reports_distinguish_explicit_frame_limits_from_default_completion() {
+        for (frames, expected_frames, reason) in
+            [(None, 120, "clean_exit"), (Some(2), 2, "frames_limit")]
+        {
+            let root = create_synthetic_bootable_data_root("offscreen_completion");
+            let report = root.join("bench.json");
+            let opts = LaunchOptions {
+                data_root: Some(root.clone()),
+                save_dir: Some(root.join("Save")),
+                config_dir: Some(root.join("cfg")),
+                bench_json: Some(report.clone()),
+                frames,
+                no_audio: true,
+                ..LaunchOptions::default()
+            };
+            let result = ShellSession::run_headless_detailed(&opts).expect("offscreen completion");
+            assert_eq!(result.frames_run, expected_frames);
+            let json = fs::read_to_string(report).expect("final report");
+            assert!(json.contains(&format!(r#""exit_reason": "{reason}""#)));
+            let flight =
+                fs::read_to_string(root.join("cfg/flight_recorder.log")).expect("flight log");
+            assert!(flight.contains(&format!("shutdown reason={reason}")));
+            fs::remove_dir_all(root).expect("cleanup synthetic root");
+        }
     }
 
     #[test]

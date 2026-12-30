@@ -4,7 +4,9 @@ use wolf_shell::frame_pacing::{
     LOGIC_FRAME_DURATION, MAX_LOGIC_CATCHUP_TICKS,
 };
 use wolf_shell::lifecycle::ExitReason;
-use wolf_shell::perf_stats::{diagnostic_build_identity, PerfCollector, INTERACTIVE_MAX_SAMPLES};
+use wolf_shell::perf_stats::{
+    diagnostic_build_identity, diagnostic_version, PerfCollector, INTERACTIVE_MAX_SAMPLES,
+};
 
 #[test]
 fn two_hour_render_schedules_preserve_the_same_logic_clock() {
@@ -99,6 +101,26 @@ fn diagnostic_context_only_accepts_known_identity_backend_and_exit_values() {
     assert!(!json.contains("private-"));
     assert!(json.contains("\"render_backend\": null"));
     assert!(json.contains("\"exit_reason\": null"));
+}
+
+#[test]
+fn diagnostic_versions_reject_identifiers_and_keep_release_candidates() {
+    for valid in ["0.1.5", "0.2.0-rc2", "12.34.56-rc789"] {
+        assert_eq!(diagnostic_version(valid), Some(valid));
+    }
+    let identifier = ["00000000", "0000", "0000", "0000", "000000000000"].join("-");
+    let version = format!("1.2.3-{identifier}");
+    for invalid in [
+        version.as_str(),
+        "1.2.3-device-label",
+        "1.2",
+        "1.2.3-rc0",
+        "01.2.3",
+    ] {
+        assert_eq!(diagnostic_version(invalid), None);
+        let identity = format!("imouto/{}/{invalid}/", "a".repeat(40));
+        assert_eq!(diagnostic_build_identity(Some(&identity)), None);
+    }
 }
 
 #[test]

@@ -177,7 +177,10 @@ impl CrashFlightRecorder {
 
     fn record_boot(&mut self) {
         let identity = crate::perf_stats::diagnostic_build_identity(option_env!("IMOUTO_BUILD_ID"));
-        let version = identity.map_or(env!("CARGO_PKG_VERSION"), |(_, version)| version);
+        let version = identity
+            .map(|(_, version)| version)
+            .or_else(|| crate::perf_stats::diagnostic_version(env!("CARGO_PKG_VERSION")))
+            .unwrap_or("unknown");
         let commit = identity.map_or("unknown", |(commit, _)| commit);
         self.record(&format!(
             "[boot] session started version={version} commit={commit} platform={}",

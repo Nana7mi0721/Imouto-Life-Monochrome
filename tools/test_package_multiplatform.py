@@ -193,7 +193,8 @@ class MultiplatformTests(unittest.TestCase):
         self.run.side_effect = lambda *_: self.bundle("linux") and 0
         self.audit.side_effect = None
         self.audit.return_value = subprocess.CompletedProcess([], 0, "OK")
-        self.assertEqual(tui.main(["--profile", "linux", *self.cli, *self.native, "--yes"]), 0)
+        with mock.patch.dict(os.environ, IMOUTO_LINUX_BINARY=str(self.root / "stale-program")):
+            self.assertEqual(tui.main(["--profile", "linux", *self.cli, *self.native, "--yes"]), 0)
         self.run.assert_called_once()
         package = self.run.call_args.args[0]
         self.assertEqual(package.argv[1], "tools/package-shell-linux.sh")
@@ -214,6 +215,39 @@ class MultiplatformTests(unittest.TestCase):
         self.assertNotIn("sensitive", self.out.getvalue())
         self.assertNotIn("linux", tui.CONFIG_PATH.read_text(encoding="utf-8"))
         self.manifest.assert_not_called()
+
+    def test_linux_environment_binary_is_shared_by_package_and_audit(self):
+        self.inputs()
+        self.system.return_value = "Linux"
+        self.patch(tui.linux_bundle, "native_host", return_value="2.35")
+        self.run.side_effect = lambda *_: self.bundle("linux") and 0
+        self.audit.side_effect = None
+        self.audit.return_value = subprocess.CompletedProcess([], 0, "OK")
+        with mock.patch.dict(os.environ, IMOUTO_LINUX_BINARY=str(self.bin)):
+            self.assertEqual(tui.main(["--profile", "linux", *self.cli, *self.native[:4], "--yes"]), 0)
+        self.run.assert_called_once()
+        command = self.run.call_args.args[0]
+        self.assertEqual(command.argv[1], "tools/package-shell-linux.sh")
+        self.assertEqual(arg(command.argv, "--bin"), tui.shell_path(self.bin))
+        self.audit.assert_called_once()
+        self.assertEqual(arg(self.audit.call_args.args[0], "--linux-binary"), str(self.bin))
+        self.assertNotIn("sensitive", self.out.getvalue())
+
+    def test_stale_environment_binary_stops_before_package_despite_default_binary(self):
+        self.inputs()
+        self.system.return_value = "Linux"
+        self.patch(tui.linux_bundle, "native_host", return_value="2.35")
+        binary = self.work / "linux-shell" / SHA / VERSION / "wolf-shell"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"synthetic-program")
+        binary.with_name("build.json").write_bytes(b"synthetic-build")
+        with mock.patch.dict(os.environ, IMOUTO_LINUX_BINARY=str(self.root / "stale-program")):
+            self.assertEqual(tui.main(["--profile", "linux", *self.cli, *self.native[:4],
+                                       "--skip-build", "--yes"]), 2)
+        self.assertIn("可信 wolf-shell", self.out.getvalue())
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
+        self.assertFalse((self.work / "dist").exists())
 
     def test_linux_default_build_and_environment_runtime_and_tool(self):
         self.system.return_value = "Linux"

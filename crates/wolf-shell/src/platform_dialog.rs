@@ -171,7 +171,12 @@ pub fn pick_file_with_owner(
     platform_impl::pick_file(kind, initial_dir, owner_hwnd)
 }
 
-#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn with_linux_portal<T>(
     available: Option<bool>,
     select: impl FnOnce() -> Option<T>,
@@ -182,7 +187,11 @@ fn with_linux_portal<T>(
     Ok(select())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn linux_portal_available() -> Option<bool> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -279,7 +288,11 @@ fn capture_cwd_guard() -> RestoreGuard<impl FnOnce()> {
     })
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 mod platform_impl {
     use std::path::{Path, PathBuf};
 
@@ -293,7 +306,7 @@ mod platform_impl {
         initial_dir: Option<&Path>,
         _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
             super::with_linux_portal(super::linux_portal_available(), || {
                 select_file(kind, initial_dir)
             })
@@ -330,7 +343,11 @@ mod platform_impl {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 mod platform_impl {
     use std::path::{Path, PathBuf};
 

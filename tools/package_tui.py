@@ -1039,16 +1039,18 @@ def _candidate_path(platform_name: str, opts: Options) -> Path:
 
 
 def _desktop_binary(name: str, opts: Options) -> Path:
-    if name == "linux" and opts.linux_binary is not None:
-        if not opts.linux_binary or any(ord(c) < 32 for c in str(opts.linux_binary)):
-            raise ValueError("无效的 --linux-binary")
-        return linux_bundle.absolute(REPO_ROOT / opts.linux_binary)
+    if name == "linux":
+        binary = artifact_verify.linux_input(opts, "binary", REPO_ROOT)
+        if binary is not None:
+            return binary
     sha = artifact_verify.source_sha(opts, REPO_ROOT)
     return REPO_ROOT / f"work/out/{name}-shell" / sha / opts.version / "wolf-shell"
 
 
 def _reuse_binary(name: str, opts: Options) -> bool:
-    return opts.skip_build or (name == "linux" and opts.linux_binary is not None)
+    return opts.skip_build or (
+        name == "linux" and artifact_verify.linux_input(opts, "binary", REPO_ROOT) is not None
+    )
 
 
 def _desktop_commands(name: str, opts: Options, bash: str) -> list[Command]:

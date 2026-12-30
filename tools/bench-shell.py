@@ -487,7 +487,8 @@ def parse_bench_json(path: Path) -> dict[str, Any]:
             raise ValueError("invalid diagnostic context")
         clean: dict[str, Any] = {}
         patterns = {
-            "version": r"[0-9]+(?:\.[0-9]+){2}(?:-[0-9A-Za-z.-]+)?",
+            "version": (r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
+                        r"(?:-rc[1-9][0-9]{0,4})?"),
             "source_commit": r"[0-9a-f]{40}",
             "platform": r"windows|macos|linux|android|ios|unknown",
             "architecture": r"x86_64|aarch64|x86|arm|wasm32",

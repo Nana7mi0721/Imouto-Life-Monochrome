@@ -8,6 +8,7 @@
 
 pub mod android;
 pub mod desktop;
+pub mod harmony;
 pub mod ios;
 pub mod linux;
 pub mod macos;
@@ -131,8 +132,10 @@ pub struct CurrentPlatform;
 type ActivePlatform = windows::WindowsPlatform;
 #[cfg(target_os = "macos")]
 type ActivePlatform = macos::MacosPlatform;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 type ActivePlatform = linux::LinuxPlatform;
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+type ActivePlatform = harmony::HarmonyPlatform;
 #[cfg(target_os = "android")]
 type ActivePlatform = android::AndroidPlatform;
 #[cfg(target_os = "ios")]
@@ -269,13 +272,22 @@ mod tests {
             assert!(!CurrentPlatform::supports_desktop_high_res_timer());
             assert!(CurrentPlatform::supports_title_quit());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             assert_eq!(CurrentPlatform::NAME, "linux");
             const { assert!(!CurrentPlatform::IS_MOBILE) };
             assert_eq!(CurrentPlatform::REFRESH_PLATFORM, RefreshPlatform::Desktop);
             assert!(!CurrentPlatform::supports_desktop_high_res_timer());
             assert!(CurrentPlatform::supports_title_quit());
+        }
+        #[cfg(all(target_os = "linux", target_env = "ohos"))]
+        {
+            assert_eq!(CurrentPlatform::NAME, "harmony");
+            const { assert!(CurrentPlatform::IS_MOBILE) };
+            assert_eq!(CurrentPlatform::REFRESH_PLATFORM, RefreshPlatform::Android);
+            assert!(!CurrentPlatform::uses_native_desktop_dialog());
+            assert!(!CurrentPlatform::supports_window_icon());
+            assert!(!CurrentPlatform::persists_window_rect());
         }
         #[cfg(target_os = "android")]
         {
@@ -421,6 +433,9 @@ mod tests {
 
         assert!(!android::AndroidPlatform::cjk_font_candidates().is_empty());
         assert!(!ios::IosPlatform::cjk_font_candidates().is_empty());
+        assert!(harmony::HarmonyPlatform::cjk_font_candidates()
+            .iter()
+            .any(|path| path.contains("HarmonyOS")));
         assert!(ios::IosPlatform::should_block_gpu_work(false, true, false));
         assert!(ios::IosPlatform::should_block_gpu_work(false, false, true));
         assert!(ios::IosPlatform::should_block_gpu_work(true, false, false));

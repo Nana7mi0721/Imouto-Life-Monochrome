@@ -161,7 +161,7 @@ fn headless_capture_records_full_flight_stages_exit_reason_and_bench_state() {
         "renderer_init_begin",
         "renderer_init_done backend=",
         "first_frame_done",
-        "shutdown reason=clean_exit",
+        "shutdown reason=frames_limit",
         CLEAN_EXIT_MARKER,
     ] {
         assert!(

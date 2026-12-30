@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -192,6 +193,36 @@ class BenchShellUnitTests(unittest.TestCase):
         report = self.root / "synthetic.json"
         report.write_text(json.dumps({**metrics, **fields}), encoding="utf-8")
         return bench_shell.parse_bench_json(report)
+
+    def test_identifier_versions_are_rejected_before_scenario_reports_are_persisted(self) -> None:
+        identifier = "-".join(("0" * 8, "0" * 4, "0" * 4, "0" * 4, "0" * 12))
+        version = "1.2.3-" + identifier
+        metrics = dict(frames_run=1, startup_ms=1.0, avg_frame_us=2, p99_frame_us=3,
+                       one_percent_low_fps=60.0, perf_spike_count=0, atlas_pages=0, atlas_uploads=0,
+                       diagnostics={"version": version, "exit_reason": "frames_limit"})
+
+        def child(command, **_):
+            path = Path(command[command.index("--bench-json") + 1])
+            path.write_text(json.dumps(metrics), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        scenario = bench_shell.select_scenarios(quick=True)[0]
+        out = self.root / "out"
+        with mock.patch.object(bench_shell.subprocess, "run", side_effect=child):
+            result = bench_shell.run_scenario(
+                scenario, bin_path=self.root / "synthetic.exe", data_root=self.root / "Data",
+                out_dir=out, scratch_base=self.root / "scratch", keep_capture=False,
+                timeout_sec=1, retail_save=None,
+            )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIsNone(result["metrics"])
+        self.assertFalse((out / "scenarios" / (scenario.name + ".json")).exists())
+        summary = {"scenarios": [result]}
+        self.assertNotIn(identifier, json.dumps(bench_shell.shareable_summary(summary)))
+        self.assertNotIn(identifier, bench_shell.format_markdown_report(summary))
+        for valid in ("0.1.5", "0.2.0-rc2"):
+            parsed = self._parse_report(diagnostics={"version": valid})
+            self.assertEqual(parsed["diagnostics"]["version"], valid)
 
     def test_zero_frame_percentiles_are_missing_in_current_and_legacy_reports(self) -> None:
         keys = ("p50_frame_us", "p95_frame_us", "p99_frame_us", "p95_step_us", "p99_step_us")

@@ -78,6 +78,8 @@ py -3 tools/package_tui.py --list
 
 `macos`、`linux` 分别在对应原生主机调用独立打包脚本。macOS 使用 `--macos-build-number N`、`--macos-sign unsigned|ad-hoc|developer-id`；`--macos-notarize` 要求 `developer-id`，实际执行时会向 Apple 提交。Linux 使用 `--linux-appimagetool TOOL`、`--linux-runtime-file FILE`，也接受 `--appimagetool`、`--runtime-file`。复用二进制用 `--linux-binary FILE`（或 `--linux-bin`），必须保留相邻可信 `build.json`。工具和 runtime 也可由 `APPIMAGETOOL`、`APPIMAGETOOL_RUNTIME_FILE` 指定。
 
+Linux 也接受 `IMOUTO_LINUX_BINARY` 指定可信程序；显式 `--linux-binary` 优先。预检、打包及严格审计使用同一路径，指定可信程序时复用该程序并跳过本地编译。路径失效会在打包前停止；程序必须保留相邻的可信 `build.json`。
+
 `release`、`all` 继续使用原三端语义。`release-all` 实际执行限定 Windows；请先将其他两台主机生成的完整候选目录和所需可信输入同步到本机。预检显示拟构建、拟复用、缺失和校验状态。已有桌面包的严格预审失败会在三端构建之前停止；末尾再核对五端。该宏不会替代原生主机的构建、签名或运行测试。
 
 `--verify-only` 必须与具体产物 profile 或宏同用，严格复验所选平台，不申请构建号、不构建、不派发 Actions，不能与 `--dry-run` 同用。它与兼容保留的 `--profile verify` 行为不同：后者按旧入口检查已有产物。Linux 严格审计需要外部可信 runtime、二进制及来源、Data 和固定零售种子；仅有包自身的校验和不够。macOS 审计同时约束预期版本、完整来源、构建号、签名模式和回执。
