@@ -267,6 +267,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-30）
 
+* **2026-12-30 离屏测试与三端候选**　[原 CI](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/actions/runs/52757149436) 的 Windows 和 Linux 均在同一退出原因测试遇到无可用 GL 适配器。离屏帧循环与报告收尾现由渲染入口和合成逻辑会话共用，无 GPU 仍执行七组帧数、首帧、退出原因和报告断言及写入失败回归。独立渲染集成仅在探测返回 `NoAdapter` 时跳过。本地工作区 2,176 项通过，远端以修复提交的 CI 为准。
+  - [本批验收](release/COMBINED_ACCEPTANCE.md)使用 `0.2.0-rc2` 和 `release`，六项 CI 通过后准备 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 APK、iOS arm64 full IPA。macOS、Linux/SteamOS、HarmonyOS NEXT 未纳入本批，实机保持待测。M16 旧证据已归档校验，指定缓存目录清理受到本机策略限制。
+
 * **用户最新安排：M12–M17 开发完成后统一验收**　先连续推进实现、开发检查、代码复核和 M17 可行性结论，补齐既有复核待办；每个阶段结束时不再询问打包或验收。真实候选构建、设备、性能及干净账户验收集中后置，开发编译、单元测试、合成打包与 dry-run 继续按需执行。全部开发工作完成后统一准备候选包和验收清单，未测项不提前勾选；发布仍需单独授权。此安排优先于下方历史记录中的逐阶段构建或验收排期。
 
 * **2026-12-30 M17 平台隔离及预研收尾，M15/M16 复核待办已补齐**　[OHOS 专题](milestones/M17_OHOS_FEASIBILITY.md)记录实际目标为 Linux OS + OHOS 环境，rfd / gilrs / libudev 已从目标依赖移除；原生沙箱未接入前明确拒绝启动，迁移对话框 cfg 遗漏经独立复核发现并关闭。缺目标标准库、完整 SDK / hvigor，第三方 winit 的 X11/Wayland 与 cpal 的 ALSA 路径仍阻塞，建议暂缓完整宿主移植，先做独立 GLES 首帧。M17-01 可勾选，M17-02 的真实宿主和六项设备验证未完成，未交付 HAP。

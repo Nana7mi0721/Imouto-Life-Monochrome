@@ -2642,23 +2642,10 @@ impl ShellSession {
         ));
         session.install_renderer_font(&mut renderer);
 
-        let target_frames = opts.frames.unwrap_or(120);
         let viewport = ViewportTransform::identity();
-        let mut first_frame_logged = false;
-        let mut quit_requested = false;
-
-        for _ in 0..target_frames {
-            let summary = session.step_and_render(&mut renderer, false, viewport, None);
-            if !first_frame_logged {
-                first_frame_logged = true;
-                crate::lifecycle::set_stage("first_frame_done");
-                session.flight.record("first_frame_done");
-            }
-            if summary.quit_requested {
-                quit_requested = true;
-                break;
-            }
-        }
+        let completion_reason = session.run_headless_frames(|session| {
+            session.step_and_render(&mut renderer, false, viewport, None)
+        });
 
         let captured_path = if let Some(path) = opts.capture.clone() {
             let capture_res: Result<PathBuf, String> = (|| {
@@ -2688,27 +2675,53 @@ impl ShellSession {
             None
         };
 
-        let atlas_pages = renderer.atlas_page_count();
         session
             .perf_collector
             .note_render_backend(renderer.adapter_info().backend.to_str());
-        let completion_reason = if quit_requested {
-            "quit_requested"
-        } else if opts.frames.is_some() {
+        session.finish_headless(
+            completion_reason,
+            renderer.atlas_page_count(),
+            captured_path,
+        )
+    }
+
+    fn run_headless_frames(
+        &mut self,
+        mut step: impl FnMut(&mut Self) -> StepSummary,
+    ) -> &'static str {
+        for frame in 0..self.opts.frames.unwrap_or(120) {
+            let summary = step(self);
+            if frame == 0 {
+                crate::lifecycle::set_stage("first_frame_done");
+                self.flight.record("first_frame_done");
+            }
+            if summary.quit_requested {
+                return "quit_requested";
+            }
+        }
+        if self.opts.frames.is_some() {
             "frames_limit"
         } else {
             "clean_exit"
-        };
-        session.perf_collector.note_exit_reason(completion_reason);
-        let (bench, bench_json_path) = match session.finish_bench_report_and_write() {
+        }
+    }
+
+    fn finish_headless(
+        &mut self,
+        completion_reason: &str,
+        atlas_pages: usize,
+        captured_path: Option<PathBuf>,
+    ) -> Result<HeadlessReport, (crate::lifecycle::ExitReason, String)> {
+        self.perf_collector.note_exit_reason(completion_reason);
+        let (bench, bench_json_path) = match self.finish_bench_report_and_write() {
             Ok(res) => res,
             Err(err) => {
-                session.shutdown_clean_with_reason("event_loop_error");
+                self.shutdown_clean_with_reason("event_loop_error");
                 return Err((crate::lifecycle::ExitReason::EventLoopError, err));
             }
         };
 
-        session.shutdown_clean_with_reason(completion_reason);
+        self.shutdown_clean_with_reason(completion_reason);
 
         Ok(HeadlessReport {
             frames_run: bench.frames_run,
@@ -4492,30 +4505,133 @@ mod tests {
         fs::remove_dir_all(root).expect("cleanup");
     }
 
+    fn assert_offscreen_completion(
+        tag: &str,
+        frames: Option<u64>,
+        expected_frames: u64,
+        reason: &str,
+        run: impl FnOnce(&LaunchOptions) -> HeadlessReport,
+    ) {
+        let root = create_synthetic_bootable_data_root(tag);
+        let report = root.join("bench.json");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            bench_json: Some(report.clone()),
+            frames,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let result = run(&opts);
+        assert_eq!(result.frames_run, expected_frames);
+        assert_eq!(result.bench_json_path.as_ref(), Some(&report));
+        let json = fs::read_to_string(report).expect("final report");
+        assert!(json.contains(&format!(r#""frames_run": {expected_frames},"#)));
+        assert!(json.contains(&format!(r#""exit_reason": "{reason}""#)));
+        let flight = fs::read_to_string(root.join("cfg/flight_recorder.log")).expect("flight log");
+        assert_eq!(
+            flight.matches("first_frame_done").count(),
+            usize::from(expected_frames > 0)
+        );
+        let reasons: Vec<_> = flight
+            .lines()
+            .filter_map(|line| line.split_once("shutdown reason=").map(|(_, value)| value))
+            .collect();
+        assert_eq!(reasons, [reason]);
+        assert!(flight.lines().last().unwrap().contains("[clean_exit]"));
+        fs::remove_dir_all(root).expect("cleanup synthetic root");
+    }
+
     #[test]
     fn offscreen_reports_distinguish_explicit_frame_limits_from_default_completion() {
+        for (frames, quit_at, expected_frames, reason) in [
+            (None, None, 120, "clean_exit"),
+            (None, Some(1), 1, "quit_requested"),
+            (Some(0), None, 0, "frames_limit"),
+            (Some(2), None, 2, "frames_limit"),
+            (Some(120), None, 120, "frames_limit"),
+            (Some(5), Some(2), 2, "quit_requested"),
+            (Some(2), Some(2), 2, "quit_requested"),
+        ] {
+            assert_offscreen_completion(
+                "offscreen_completion",
+                frames,
+                expected_frames,
+                reason,
+                |opts| {
+                    let mut session = ShellSession::open(opts, true).expect("synthetic session");
+                    let completion_reason = session.run_headless_frames(|session| {
+                        assert_eq!(
+                            session
+                                .flight
+                                .entries()
+                                .iter()
+                                .any(|line| line.ends_with(" first_frame_done")),
+                            session.frame_index > 0
+                        );
+                        if quit_at == Some(session.frame_index + 1) {
+                            session.game.quit_requested = true;
+                        }
+                        session.step_logic_only(false)
+                    });
+                    session
+                        .finish_headless(completion_reason, 0, None)
+                        .expect("offscreen completion")
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_bench_write_failure_shuts_down_with_event_loop_error() {
+        let root = create_synthetic_bootable_data_root("offscreen_bench_failure");
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"file").expect("block report directory");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            bench_json: Some(blocked.join("bench.json")),
+            frames: Some(1),
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("synthetic session");
+        let reason = session.run_headless_frames(|session| session.step_logic_only(false));
+        let (error, _) = session
+            .finish_headless(reason, 0, None)
+            .expect_err("unwritable report must fail");
+        assert_eq!(error, crate::lifecycle::ExitReason::EventLoopError);
+        let flight = fs::read_to_string(root.join("cfg/flight_recorder.log")).expect("flight log");
+        let unavailable = flight.find("diagnostic report unavailable").unwrap();
+        let shutdown = flight.find("shutdown reason=event_loop_error").unwrap();
+        assert!(unavailable < shutdown && shutdown < flight.find("[clean_exit]").unwrap());
+        assert_eq!(flight.matches("shutdown reason=").count(), 1);
+        drop(session);
+        fs::remove_dir_all(root).expect("cleanup synthetic root");
+    }
+
+    #[test]
+    fn offscreen_renderer_reports_completion_when_available() {
+        match Renderer::new_offscreen() {
+            Ok(_) => {}
+            Err(wolf_render::RenderError::NoAdapter { .. }) => {
+                eprintln!("skipping offscreen renderer integration: no compatible GPU adapter");
+                return;
+            }
+            Err(err) => panic!("offscreen renderer probe failed: {err}"),
+        }
         for (frames, expected_frames, reason) in
             [(None, 120, "clean_exit"), (Some(2), 2, "frames_limit")]
         {
-            let root = create_synthetic_bootable_data_root("offscreen_completion");
-            let report = root.join("bench.json");
-            let opts = LaunchOptions {
-                data_root: Some(root.clone()),
-                save_dir: Some(root.join("Save")),
-                config_dir: Some(root.join("cfg")),
-                bench_json: Some(report.clone()),
+            assert_offscreen_completion(
+                "offscreen_renderer",
                 frames,
-                no_audio: true,
-                ..LaunchOptions::default()
-            };
-            let result = ShellSession::run_headless_detailed(&opts).expect("offscreen completion");
-            assert_eq!(result.frames_run, expected_frames);
-            let json = fs::read_to_string(report).expect("final report");
-            assert!(json.contains(&format!(r#""exit_reason": "{reason}""#)));
-            let flight =
-                fs::read_to_string(root.join("cfg/flight_recorder.log")).expect("flight log");
-            assert!(flight.contains(&format!("shutdown reason={reason}")));
-            fs::remove_dir_all(root).expect("cleanup synthetic root");
+                expected_frames,
+                reason,
+                |opts| ShellSession::run_headless_detailed(opts).expect("offscreen completion"),
+            );
         }
     }
 
