@@ -12,6 +12,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+/// 原始错误可能包含沙箱路径或资源文件名，只允许固定文案进入启动页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileStartupError {
+    Storage,
+    Preparation,
+    GameData,
+    Session,
+}
+
+impl MobileStartupError {
+    pub fn session(error: &str) -> Self {
+        if error.starts_with("无法加载游戏资源") || error.starts_with("cannot load game data from ")
+        {
+            Self::GameData
+        } else {
+            Self::Session
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Storage => "无法访问应用存储。请检查设备存储空间后重试。",
+            Self::Preparation => "游戏资源准备失败。请检查可用空间和安装包完整性。",
+            Self::GameData => "无法加载游戏资源。请确认已安装包含完整数据的版本。",
+            Self::Session => "游戏初始化失败。请检查可用空间后重启应用。",
+        }
+    }
+}
+
 /// iOS `wolf_ios_notify_lifecycle` states (mirrors `UIApplication` notifications).
 pub const IOS_LIFECYCLE_WILL_RESIGN_ACTIVE: i32 = 0;
 pub const IOS_LIFECYCLE_DID_ENTER_BACKGROUND: i32 = 1;

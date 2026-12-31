@@ -30,6 +30,8 @@ use crate::input::{
     valid_pointer_position, TouchGesture, WheelAction,
 };
 use crate::lifecycle::ExitReason;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use crate::mobile_host::MobileStartupError;
 use crate::platform::macos::{command_for_press, DesktopCommand};
 use crate::platform::{CurrentPlatform, PlatformServices};
 use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
@@ -37,8 +39,8 @@ use crate::recovery::{redraw_after_resume, restore_renderer, DisplayRecovery, Re
 use crate::session::{ShellSession, StepSummary};
 use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
 use crate::ui_state::{
-    ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT,
-    SAVE_RETURN_RECT,
+    BacklogPointer, ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT,
+    SAVE_IMPORT_RECT, SAVE_RETURN_RECT,
 };
 #[cfg(not(target_os = "ios"))]
 use crate::window_polish::{
@@ -353,14 +355,34 @@ pub fn finish_macos_exit(
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn open_mobile_session(
+    opts: &LaunchOptions,
+    media_pack: Option<wolf_format::media_pack::MediaPack>,
+    audio_pack_source: Option<(String, Box<dyn wolf_format::media_pack::PackSource + Send>)>,
+) -> Result<ShellSession, MobileStartupError> {
+    let session =
+        ShellSession::open_with_media_and_audio_pack(opts, false, media_pack, audio_pack_source)
+            .map_err(|err| MobileStartupError::session(&err));
+    // JNI can queue Back while the native thread is blocked opening the session.
+    // Neither the first game frame nor a newly opened error page owns those presses.
+    #[cfg(target_os = "android")]
+    let _ = crate::mobile_host::lock_host_bridge().take_back_presses();
+    session
+}
+
 /// Runs the interactive `winit` event loop on iOS on the main thread.
 ///
 /// `winit` owns `UIApplicationMain` inside `EventLoop::run_app`; neither
 /// `wolf_shell_ios_main` nor `main.m` may call `UIApplicationMain` beforehand.
 #[cfg(target_os = "ios")]
 pub fn run_ios(opts: LaunchOptions) -> Result<(), String> {
-    let session = ShellSession::open(&opts, false)
-        .map_err(|err| format!("cannot open iOS session: {err}"))?;
+    let session = match open_mobile_session(&opts, None, None) {
+        Ok(session) => session,
+        Err(error) => {
+            return crate::ios_entry::show_startup_error(error, opts.config_dir.as_deref())
+        }
+    };
     let event_loop =
         EventLoop::new().map_err(|err| format!("cannot create iOS winit event loop: {err}"))?;
     let mut app = DesktopApp::new(session);
@@ -408,8 +430,10 @@ pub fn run_android_with_media_and_audio(
 ) -> Result<(), String> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    let mut session =
-        ShellSession::open_with_media_and_audio_pack(&opts, false, media_pack, audio_pack_source)?;
+    let mut session = match open_mobile_session(&opts, media_pack, audio_pack_source) {
+        Ok(session) => session,
+        Err(error) => return run_android_startup_error(android_app, error),
+    };
     let event_loop = match EventLoop::builder()
         .with_android_app(android_app.clone())
         .build()
@@ -442,6 +466,29 @@ pub fn run_android_with_staging(
     opts: LaunchOptions,
     worker: crate::android_staging::StagingWorker,
 ) -> Result<(), String> {
+    run_android_startup(
+        android_app,
+        AndroidStartup::Preparing {
+            opts: Box::new(opts),
+            worker,
+            progress: Default::default(),
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn run_android_startup_error(
+    android_app: android_activity::AndroidApp,
+    error: MobileStartupError,
+) -> Result<(), String> {
+    run_android_startup(android_app, AndroidStartup::failed(error))
+}
+
+#[cfg(target_os = "android")]
+fn run_android_startup(
+    android_app: android_activity::AndroidApp,
+    startup: AndroidStartup,
+) -> Result<(), String> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     let event_loop = EventLoop::builder()
@@ -450,13 +497,10 @@ pub fn run_android_with_staging(
         .map_err(|err| format!("cannot create android winit event loop: {err}"))?;
     let mut host = AndroidHost::Staging(Box::new(AndroidStagingState {
         android_app,
-        opts,
-        worker,
+        startup,
         window: None,
         renderer: None,
         next_poll: Instant::now(),
-        staging_font_loaded: false,
-        startup_error: None,
         window_focused: false,
         surface_attached: false,
         recovery: DisplayRecovery::default(),
@@ -478,16 +522,110 @@ pub fn run_android_with_staging(
     Ok(())
 }
 
+#[cfg(any(target_os = "android", test))]
+enum AndroidStartup {
+    Preparing {
+        opts: Box<LaunchOptions>,
+        worker: crate::android_staging::StagingWorker,
+        progress: crate::android_staging::StagingProgress,
+    },
+    Failed {
+        error: MobileStartupError,
+        pressed: Option<u64>,
+    },
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidStartup {
+    fn failed(error: MobileStartupError) -> Self {
+        Self::Failed {
+            error,
+            pressed: None,
+        }
+    }
+
+    fn poll<T>(
+        &mut self,
+        open: impl FnOnce(&LaunchOptions) -> Result<T, MobileStartupError>,
+    ) -> Option<T> {
+        let Self::Preparing {
+            opts,
+            worker,
+            progress,
+        } = self
+        else {
+            return None;
+        };
+        *progress = worker.poll();
+        if progress.error.is_some() {
+            *self = Self::failed(MobileStartupError::Preparation);
+        } else if progress.is_ok() {
+            match open(opts) {
+                Ok(session) => return Some(session),
+                Err(error) => *self = Self::failed(error),
+            }
+        }
+        None
+    }
+
+    fn overlay(&self, viewport: ViewportTransform) -> crate::ui_render::UiOverlayFrame {
+        match self {
+            Self::Preparing { progress, .. } => {
+                quick_dock::build_staging_overlay_sdf(progress, viewport)
+            }
+            Self::Failed { error, .. } => quick_dock::build_startup_error_sdf(*error, viewport),
+        }
+    }
+
+    fn take_back(&self, bridge: &mut crate::mobile_host::MobileHostBridge) -> bool {
+        // Back during copying must neither interrupt the worker nor reach the next session.
+        bridge.take_back_presses() > 0 && matches!(self, Self::Failed { .. })
+    }
+
+    fn exit_key(&self, logical: &Key, physical: PhysicalKey) -> bool {
+        matches!(self, Self::Failed { .. })
+            && (matches!(
+                logical,
+                Key::Named(
+                    NamedKey::BrowserBack | NamedKey::GoBack | NamedKey::Escape | NamedKey::Enter
+                )
+            ) || physical == PhysicalKey::Code(KeyCode::BrowserBack))
+    }
+
+    fn cancel_press(&mut self) {
+        if let Self::Failed { pressed, .. } = self {
+            *pressed = None;
+        }
+    }
+
+    fn touch(&mut self, touch: &winit::event::Touch, viewport: ViewportTransform) -> bool {
+        let Self::Failed { pressed, .. } = self else {
+            return false;
+        };
+        let [x, y, w, h] = viewport.map_rect(quick_dock::STARTUP_EXIT_RECT);
+        let inside = crate::ui_state::Rect::new(x, y, w, h)
+            .contains(touch.location.x as f32, touch.location.y as f32);
+        match touch.phase {
+            TouchPhase::Started if pressed.is_none() && inside => *pressed = Some(touch.id),
+            TouchPhase::Ended if *pressed == Some(touch.id) => {
+                *pressed = None;
+                return inside;
+            }
+            TouchPhase::Cancelled if *pressed == Some(touch.id) => *pressed = None,
+            TouchPhase::Moved if *pressed == Some(touch.id) && !inside => *pressed = None,
+            _ => {}
+        }
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 struct AndroidStagingState {
     android_app: android_activity::AndroidApp,
-    opts: LaunchOptions,
-    worker: crate::android_staging::StagingWorker,
+    startup: AndroidStartup,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     next_poll: Instant,
-    staging_font_loaded: bool,
-    startup_error: Option<String>,
     window_focused: bool,
     surface_attached: bool,
     recovery: DisplayRecovery,
@@ -594,7 +732,6 @@ impl ApplicationHandler for AndroidHost {
                     {
                         let _ = r.set_font_source(src);
                     }
-                    state.staging_font_loaded = true;
                     state.renderer = Some(r);
                 }
                 let activity_paused = crate::android_entry::host_bridge()
@@ -617,6 +754,7 @@ impl ApplicationHandler for AndroidHost {
                     r.detach_surface();
                 }
                 state.window = None;
+                state.startup.cancel_press();
                 state.surface_attached = false;
                 state.window_focused = false;
             }
@@ -631,8 +769,31 @@ impl ApplicationHandler for AndroidHost {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Focused(focused) => {
                     state.window_focused = focused;
+                    if !focused {
+                        state.startup.cancel_press();
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && state
+                            .startup
+                            .exit_key(&event.logical_key, event.physical_key) =>
+                {
+                    event_loop.exit();
+                }
+                WindowEvent::Touch(touch) if state.surface_attached && state.window_focused => {
+                    if let Some(r) = state.renderer.as_ref() {
+                        if state
+                            .startup
+                            .touch(&touch, DesktopApp::viewport_for_renderer(r))
+                        {
+                            event_loop.exit();
+                        }
+                    }
                 }
                 WindowEvent::Resized(size) => {
+                    state.startup.cancel_press();
                     if let Some(r) = state.renderer.as_mut() {
                         r.resize(size);
                     }
@@ -659,6 +820,13 @@ impl ApplicationHandler for AndroidHost {
         match self {
             Self::Running(app) => app.about_to_wait(event_loop),
             Self::Staging(state) => {
+                if state
+                    .startup
+                    .take_back(&mut crate::mobile_host::lock_host_bridge())
+                {
+                    event_loop.exit();
+                    return;
+                }
                 let now = Instant::now();
                 if state.surface_attached
                     && state.window_focused
@@ -670,71 +838,51 @@ impl ApplicationHandler for AndroidHost {
                 {
                     return;
                 }
-                let mut progress = state.worker.poll();
-                if let Some(err) = state.startup_error.as_ref() {
-                    progress.completed = true;
-                    progress.error = Some(err.clone());
-                }
-
-                if progress.is_ok() {
+                if let Some(mut session) = state.startup.poll(|opts| {
                     let (media_pack, audio_pack_source) =
                         crate::android_entry::platform::open_apk_media_and_audio(
                             &state.android_app,
                         );
-                    match ShellSession::open_with_media_and_audio_pack(
-                        &state.opts,
-                        false,
-                        media_pack,
-                        audio_pack_source,
-                    ) {
-                        Ok(mut session) => {
-                            let activity_paused = crate::android_entry::host_bridge()
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .is_activity_paused();
-                            let in_foreground =
-                                state.surface_attached && state.window_focused && !activity_paused;
+                    open_mobile_session(opts, media_pack, audio_pack_source)
+                }) {
+                    let activity_paused = crate::android_entry::host_bridge()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_activity_paused();
+                    let in_foreground =
+                        state.surface_attached && state.window_focused && !activity_paused;
 
-                            let existing_window = state.window.take();
-                            let mut existing_renderer = state.renderer.take();
-                            if let Some(r) = existing_renderer.as_mut() {
-                                session.install_renderer_font(r);
-                                if in_foreground && !r.is_device_lost() {
-                                    let viewport = DesktopApp::viewport_for_renderer(r);
-                                    let _ = session.step_and_render(r, false, viewport, None);
-                                }
-                            }
-                            if !in_foreground {
-                                session.audio_bridge.pause();
-                            }
-                            let mut app = DesktopApp::new_with_android_surface(
-                                session,
-                                state.android_app.clone(),
-                                existing_window,
-                                existing_renderer,
-                                state.surface_attached,
-                                state.window_focused && !activity_paused,
-                            );
-                            app.sync_safe_area_to_touch_controllers();
-                            app.sync_audio_lifecycle();
-                            *self = Self::Running(Box::new(app));
-                            if in_foreground {
-                                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                                    Instant::now() + LOGIC_FRAME_TIME,
-                                ));
-                            } else {
-                                event_loop.set_control_flow(ControlFlow::Wait);
-                            }
-                            return;
-                        }
-                        Err(err) => {
-                            eprintln!("[wolf-shell] post-staging session init failed: {err}");
-                            state.startup_error = Some(err.clone());
-                            progress.completed = true;
-                            progress.error = Some(err);
-                            state.next_poll = now;
+                    let existing_window = state.window.take();
+                    let mut existing_renderer = state.renderer.take();
+                    if let Some(r) = existing_renderer.as_mut() {
+                        session.install_renderer_font(r);
+                        if in_foreground && !r.is_device_lost() {
+                            let viewport = DesktopApp::viewport_for_renderer(r);
+                            let _ = session.step_and_render(r, false, viewport, None);
                         }
                     }
+                    if !in_foreground {
+                        session.audio_bridge.pause();
+                    }
+                    let mut app = DesktopApp::new_with_android_surface(
+                        session,
+                        state.android_app.clone(),
+                        existing_window,
+                        existing_renderer,
+                        state.surface_attached,
+                        state.window_focused && !activity_paused,
+                    );
+                    app.sync_safe_area_to_touch_controllers();
+                    app.sync_audio_lifecycle();
+                    *self = Self::Running(Box::new(app));
+                    if in_foreground {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(
+                            Instant::now() + LOGIC_FRAME_TIME,
+                        ));
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::Wait);
+                    }
+                    return;
                 }
 
                 if now >= state.next_poll {
@@ -742,9 +890,7 @@ impl ApplicationHandler for AndroidHost {
                         if let Some(r) = state.renderer.as_mut() {
                             if !r.is_device_lost() && !r.needs_surface_recreation() {
                                 let viewport = DesktopApp::viewport_for_renderer(r);
-                                let ui = crate::quick_dock::build_staging_overlay_sdf(
-                                    &progress, viewport,
-                                );
+                                let ui = state.startup.overlay(viewport);
                                 ui.submit_to_renderer(r);
                                 r.present();
                                 if r.last_present_succeeded() {
@@ -764,6 +910,40 @@ impl ApplicationHandler for AndroidHost {
 struct TouchRipple {
     pos: [f32; 2],
     started_at: Instant,
+}
+
+struct TitleFps {
+    since: Instant,
+    start_presented: u64,
+    start_logic: u64,
+    screen: u32,
+    inner: u32,
+}
+
+impl TitleFps {
+    fn new(now: Instant, session: &ShellSession) -> Self {
+        Self {
+            since: now,
+            start_presented: session.presented_frames,
+            start_logic: session.frame_index,
+            screen: 0,
+            inner: 0,
+        }
+    }
+
+    fn update(&mut self, now: Instant, session: &ShellSession) -> bool {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < Duration::from_millis(500) {
+            return false;
+        }
+        let rate = |frames: u64| (frames as f64 / elapsed.as_secs_f64()).round() as u32;
+        self.screen = rate(session.presented_frames - self.start_presented);
+        self.inner = rate(session.frame_index - self.start_logic);
+        self.since = now;
+        self.start_presented = session.presented_frames;
+        self.start_logic = session.frame_index;
+        true
+    }
 }
 
 struct DesktopApp {
@@ -796,14 +976,16 @@ struct DesktopApp {
     wheel_pixel_accum: f64,
     touch_ripple: Option<TouchRipple>,
     touch_target: TouchTarget,
+    touch_modal_focus: Option<(TouchTarget, usize)>,
     edge_swipe: EdgeSwipeTracker,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
+    wake_key: Option<KeyCode>,
+    wake_button: Option<MouseButton>,
+    wake_touches: Vec<(u64, Instant)>,
     gamepad_poller: Option<NativeGamepadPoller>,
     gamepad_router: GamepadRouter,
-    fps_frames: u32,
-    fps_since: Instant,
-    current_fps: u32,
+    title_fps: TitleFps,
     pace_spin_lead: Duration,
     _timer_guard: HighResTimerGuard,
     last_back_handled_at: Option<Instant>,
@@ -818,6 +1000,7 @@ impl DesktopApp {
             .accepts_gamepad()
             .then(NativeGamepadPoller::new);
         Self {
+            title_fps: TitleFps::new(now, &session),
             session,
             #[cfg(target_os = "android")]
             android_app: None,
@@ -847,14 +1030,15 @@ impl DesktopApp {
             wheel_pixel_accum: 0.0,
             touch_ripple: None,
             touch_target: TouchTarget::Game,
+            touch_modal_focus: None,
             edge_swipe: EdgeSwipeTracker::new(),
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
+            wake_key: None,
+            wake_button: None,
+            wake_touches: Vec::new(),
             gamepad_poller,
             gamepad_router: GamepadRouter::new(),
-            fps_frames: 0,
-            fps_since: now,
-            current_fps: 0,
             pace_spin_lead: pace_spin_duration_from_env(),
             _timer_guard: HighResTimerGuard::new(),
             last_back_handled_at: None,
@@ -1283,6 +1467,10 @@ impl DesktopApp {
         }
         self.applied_frame_rate_generation = generation;
         self.next_render = Instant::now();
+        self.title_fps = TitleFps::new(self.next_render, &self.session);
+        if self.session.config.show_fps_title {
+            self.refresh_window_title();
+        }
 
         #[cfg(target_os = "android")]
         {
@@ -1365,7 +1553,6 @@ impl DesktopApp {
                 if !summary.device_lost && renderer.last_present_succeeded() {
                     self.recovery.presented(now);
                     self.frames_since_render = 0;
-                    self.fps_frames += 1;
                     self.record_first_frame_if_needed();
                 }
                 self.renderer = Some(renderer);
@@ -1394,7 +1581,6 @@ impl DesktopApp {
         if !summary.device_lost && renderer.last_present_succeeded() {
             self.recovery.presented(now);
             self.frames_since_render = 0;
-            self.fps_frames += 1;
             self.record_first_frame_if_needed();
         }
         self.renderer = Some(renderer);
@@ -1446,14 +1632,25 @@ impl DesktopApp {
         );
     }
 
-    fn refresh_window_title(&self) {
-        let Some(window) = self.window.as_ref() else {
-            return;
+    fn window_title_text(&self) -> String {
+        if !self.session.config.show_fps_title {
+            return format!("{BASE_WINDOW_TITLE}    F4:Change Display / F8:Change Info");
+        }
+        let target = self.session.effective_target_fps;
+        let spec = match target {
+            15 => "Low Spec/Rough",
+            30 => "Med Spec/Normal",
+            _ => "High Spec/Smooth",
         };
-        if self.session.config.show_fps_title {
-            window.set_title(&format!("{BASE_WINDOW_TITLE} | {} FPS", self.current_fps));
-        } else {
-            window.set_title(BASE_WINDOW_TITLE);
+        format!(
+            "[ScreenFPS{}/InnerFPS{}] [{spec}(Change w/ F5)] [{target} FPS]  F8:Change Info",
+            self.title_fps.screen, self.title_fps.inner
+        )
+    }
+
+    fn refresh_window_title(&self) {
+        if let Some(window) = &self.window {
+            window.set_title(&self.window_title_text());
         }
     }
 
@@ -1462,25 +1659,70 @@ impl DesktopApp {
         ViewportTransform::from_surface_and_mode([size.width, size.height], renderer.scale_mode())
     }
 
+    fn handle_system_back(&mut self, now: Instant) {
+        if should_handle_back_press(&mut self.last_back_handled_at, now) {
+            self.session.handle_android_back();
+            self.had_input_since_step = true;
+        }
+    }
+
+    fn restore_hidden_ui(&mut self) -> bool {
+        if !self.session.restore_clean_view() {
+            return false;
+        }
+        self.gamepad_router.cursor_mut().hide();
+        self.wheel_pixel_accum = 0.0;
+        self.edge_swipe.reset();
+        self.touch_ripple = None;
+        true
+    }
+
     fn handle_key_press(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        exit: &dyn Fn(),
         code: KeyCode,
         repeat: bool,
         modifiers: ModifiersState,
     ) {
+        if self.wake_key == Some(code) {
+            return;
+        }
+        if repeat
+            && matches!(
+                self.session.overlay.modal.as_ref().map(|m| &m.kind),
+                Some(ModalKind::ConfirmReturnToTitle)
+            )
+        {
+            return;
+        }
         // Non-repeating shell hotkeys (guarded by modifier state).
         let can_toggle_backlog =
             self.session.overlay.modal.is_none() && !self.session.overlay.quick_settings.open;
-        let can_toggle_clean_view = !self.session.overlay.any_blocking_overlay();
-        if let Some(hotkey) = classify_shell_hotkey(
+        let hotkey = classify_shell_hotkey(
             code,
             modifiers,
             repeat,
             self.session.config.show_fps_title,
             can_toggle_backlog,
-            can_toggle_clean_view,
-        ) {
+            is_clean_view_key(code) && self.session.can_hide_ui(),
+        );
+        if self.session.overlay.clean_view
+            && !matches!(
+                hotkey,
+                Some(
+                    ShellHotkey::ToggleFullscreen
+                        | ShellHotkey::CycleWindowSize
+                        | ShellHotkey::CycleFpsTier
+                        | ShellHotkey::ToggleFpsTitle
+                )
+            )
+        {
+            if !repeat && self.restore_hidden_ui() {
+                self.wake_key = Some(code);
+            }
+            return;
+        }
+        if let Some(hotkey) = hotkey {
             match hotkey {
                 ShellHotkey::ToggleQuickSettings => {
                     self.session.toggle_quick_settings();
@@ -1504,12 +1746,10 @@ impl DesktopApp {
                 ShellHotkey::ToggleFullscreen => {
                     self.toggle_fullscreen();
                 }
-                ShellHotkey::AndroidBack => {
-                    let _ = self.session.handle_android_back();
-                }
+                ShellHotkey::AndroidBack => self.handle_system_back(Instant::now()),
                 ShellHotkey::Escape => {
                     if self.session.opts.touch_mode {
-                        let _ = self.session.handle_android_back();
+                        self.handle_system_back(Instant::now());
                     } else {
                         self.session.handle_escape();
                     }
@@ -1525,15 +1765,26 @@ impl DesktopApp {
         }
 
         if self.session.overlay.any_blocking_overlay() {
-            self.shell_input(&|| event_loop.exit())
-                .handle_overlay_key(code);
+            self.shell_input(exit).handle_overlay_key(code);
             return;
         }
         if !repeat && self.is_confirm_key(code) && self.session.try_intercept_save_confirm() {
             return;
         }
 
-        self.session.input.latch_key_press(code);
+        if !repeat || self.session.input.key_held(code) {
+            self.session.input.latch_key_press(code);
+        }
+    }
+
+    fn handle_key_release(&mut self, code: KeyCode) {
+        if self.wake_key == Some(code) {
+            self.wake_key = None;
+        }
+        self.held_confirm_keys.retain(|&held| held != code);
+        self.session.input.release_key(code);
+        self.session
+            .update_release_guard(self.any_confirm_or_left_held());
     }
 
     fn shell_input<'a>(&'a mut self, exit: &'a dyn Fn()) -> ShellInput<'a> {
@@ -1580,39 +1831,20 @@ pub struct ShellInput<'a> {
 impl ShellInput<'_> {
     pub(crate) fn handle_overlay_key(&mut self, code: KeyCode) {
         // Route navigation keys to the active blocking overlay (modal > quick settings > backlog).
-        if self.session.overlay.modal.is_some() {
-            let is_target_select = matches!(
-                self.session.overlay.modal.as_ref().map(|m| &m.kind),
-                Some(ModalKind::SelectSavImportTarget { .. })
-            );
+        if let Some(modal) = self.session.overlay.modal.as_mut() {
             match code {
-                KeyCode::ArrowUp if is_target_select => {
-                    if let Some(modal) = self.session.overlay.modal.as_mut() {
-                        modal.cycle_import_target(-1);
+                KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                    let step = if code == KeyCode::ArrowUp { -1 } else { 1 };
+                    if matches!(modal.kind, ModalKind::SelectSavImportTarget { .. }) {
+                        modal.cycle_import_target(step);
+                    } else if modal.button_count() > 2 {
+                        modal.move_selection(step);
                     }
                 }
-                KeyCode::ArrowDown if is_target_select => {
-                    if let Some(modal) = self.session.overlay.modal.as_mut() {
-                        modal.cycle_import_target(1);
-                    }
-                }
-                KeyCode::ArrowLeft | KeyCode::ArrowUp => {
-                    if let Some(modal) = self.session.overlay.modal.as_mut() {
-                        modal.move_selection(-1);
-                    }
-                }
-                KeyCode::ArrowRight | KeyCode::ArrowDown | KeyCode::Tab => {
-                    if let Some(modal) = self.session.overlay.modal.as_mut() {
-                        modal.move_selection(1);
-                    }
-                }
+                KeyCode::ArrowLeft | KeyCode::KeyA => modal.move_selection(-1),
+                KeyCode::ArrowRight | KeyCode::KeyD | KeyCode::Tab => modal.move_selection(1),
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::KeyZ => {
-                    let decision = self
-                        .session
-                        .overlay
-                        .modal
-                        .as_ref()
-                        .map_or(ModalDecision::Cancel, |m| m.confirm_selected());
+                    let decision = modal.confirm_selected();
                     if self.session.handle_modal_decision(decision) {
                         (self.exit)();
                     }
@@ -1630,7 +1862,9 @@ impl ShellInput<'_> {
         if self.session.overlay.quick_settings.open {
             match code {
                 KeyCode::ArrowUp => self.session.overlay.quick_settings.move_cursor(-1),
-                KeyCode::ArrowDown => self.session.overlay.quick_settings.move_cursor(1),
+                KeyCode::ArrowDown | KeyCode::Tab => {
+                    self.session.overlay.quick_settings.move_cursor(1)
+                }
                 KeyCode::ArrowLeft => {
                     if let Some(change) = self.session.overlay.quick_settings.step_current(-1) {
                         self.session
@@ -1761,6 +1995,8 @@ impl DesktopApp {
         let Some(poller) = self.gamepad_poller.as_mut() else {
             return false;
         };
+        let cursor = self.gamepad_router.cursor();
+        let previous = cursor.is_visible().then(|| cursor.position());
         let active = self.gamepad_router.tick(
             &mut ShellInput {
                 session: &mut self.session,
@@ -1773,8 +2009,9 @@ impl DesktopApp {
             self.left_mouse_held || !self.held_confirm_keys.is_empty(),
             now,
         );
-        if self.gamepad_router.cursor().is_visible() {
-            let [x, y] = self.gamepad_router.cursor().position();
+        let cursor = self.gamepad_router.cursor();
+        if cursor.is_visible() && previous != Some(cursor.position()) {
+            let [x, y] = cursor.position();
             self.update_pointer_hover(x, y);
         }
         active
@@ -1785,9 +2022,13 @@ impl DesktopApp {
         self.modifiers = ModifiersState::empty();
         self.held_confirm_keys.clear();
         self.left_mouse_held = false;
+        self.wake_key = None;
+        self.wake_button = None;
+        self.wake_touches.clear();
         self.wheel_pixel_accum = 0.0;
         self.last_cursor = [-1, -1];
         self.touch_ripple = None;
+        self.touch_modal_focus = None;
         self.edge_swipe.reset();
         self.gamepad_router.clear_session(&mut self.session);
         self.session.quick_dock.reset_input();
@@ -1795,6 +2036,7 @@ impl DesktopApp {
         self.session.set_save_return_hovered(false);
         self.session.set_save_transfer_hover(false, false);
         self.session.overlay.quick_settings.clear_hover();
+        self.session.overlay.backlog.reset_input();
         if let Some(modal) = self.session.overlay.modal.as_mut() {
             modal.hover_button = None;
         }
@@ -1856,11 +2098,11 @@ impl ShellInput<'_> {
         pos: [f32; 2],
         now: Instant,
         allow_double_tap: bool,
-    ) {
+    ) -> TouchGesture {
         // An in-flight finger cannot confirm a replacement modal or tap through a dismissed panel.
         if target != TouchTarget::current(self.session) {
             self.session.input.on_touch_cancel(id);
-            return;
+            return TouchGesture::None;
         }
         let gesture = self
             .session
@@ -1879,10 +2121,11 @@ impl ShellInput<'_> {
             }
             TouchGesture::None => {}
         }
+        gesture
     }
 
     pub fn handle_shell_left_click(&mut self, logical: [i32; 2]) -> bool {
-        if !crate::input::valid_pointer_position(logical) {
+        if !valid_pointer_position(logical) || self.session.restore_clean_view() {
             return true;
         }
         let (lx, ly) = (logical[0] as f32, logical[1] as f32);
@@ -2384,16 +2627,17 @@ impl ApplicationHandler for DesktopApp {
                     }
                 }
                 if matches!(event.logical_key, Key::Named(NamedKey::GoBack)) {
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && should_handle_back_press(&mut self.last_back_handled_at, Instant::now())
-                    {
-                        self.session.note_input_received(Instant::now());
-                        let _ = self.session.handle_android_back();
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        let now = Instant::now();
+                        self.session.note_input_received(now);
+                        self.handle_system_back(now);
                     }
                     return;
                 }
                 let PhysicalKey::Code(code) = event.physical_key else {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        self.restore_hidden_ui();
+                    }
                     return;
                 };
                 match event.state {
@@ -2409,16 +2653,18 @@ impl ApplicationHandler for DesktopApp {
                             self.held_confirm_keys.push(code);
                         }
                         self.session.note_input_received(Instant::now());
-                        self.handle_key_press(event_loop, code, event.repeat, self.modifiers);
+                        self.handle_key_press(
+                            &|| event_loop.exit(),
+                            code,
+                            event.repeat,
+                            self.modifiers,
+                        );
                     }
                     ElementState::Released => {
                         if !is_synthetic {
                             self.session.note_input_received(Instant::now());
                         }
-                        self.held_confirm_keys.retain(|&held| held != code);
-                        self.session.input.release_key(code);
-                        self.session
-                            .update_release_guard(self.any_confirm_or_left_held());
+                        self.handle_key_release(code);
                     }
                 }
             }
@@ -2449,7 +2695,7 @@ impl ApplicationHandler for DesktopApp {
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     if !renderer.is_device_lost() {
-                        renderer.present();
+                        self.session.present(renderer);
                     }
                 }
             }
@@ -2492,10 +2738,49 @@ impl ApplicationHandler for DesktopApp {
 }
 
 impl DesktopApp {
+    fn prune_pointer_contacts(&mut self, now: Instant) {
+        let removed = self.session.input.prune_orphan_touches(now);
+        if removed > 0 {
+            self.restore_touch_modal_focus();
+        }
+        if self.touch_target == TouchTarget::Backlog {
+            if removed > 0 {
+                self.session.overlay.backlog.reset_input();
+            }
+            // A held finger cannot become a game hold or confirm a replacement panel.
+            if self.session.input.active_touch_count() > 0
+                && TouchTarget::current(&self.session) != TouchTarget::Backlog
+            {
+                self.session.input.clear_on_focus_loss();
+                self.session.overlay.backlog.reset_input();
+            }
+        }
+        self.session.quick_dock.prune_orphan_touch(now);
+    }
+
     fn clear_gamepad_pointer(&mut self) {
         // Keep the router's physical button history until the controller reports release.
         self.session.input.clear_gamepad_pointer();
         self.session.set_gamepad_cursor_overlay(None);
+    }
+
+    fn remember_touch_modal_focus(&mut self) {
+        self.touch_modal_focus = match (self.touch_target, self.session.overlay.modal.as_ref()) {
+            (TouchTarget::Modal(_), Some(modal)) => Some((self.touch_target, modal.selected)),
+            _ => None,
+        };
+    }
+
+    fn restore_touch_modal_focus(&mut self) {
+        let Some((target, selected)) = self.touch_modal_focus.take() else {
+            return;
+        };
+        if target != self.touch_target || target != TouchTarget::current(&self.session) {
+            return;
+        }
+        if let Some(modal) = self.session.overlay.modal.as_mut() {
+            modal.restore_focus(selected);
+        }
     }
 
     fn route_pointer_event(
@@ -2523,6 +2808,9 @@ impl DesktopApp {
                     0.0
                 };
                 self.last_cursor = logical;
+                if self.session.overlay.clean_view || self.wake_button.is_some() {
+                    return;
+                }
                 let (lx, ly) = (logical[0] as f32, logical[1] as f32);
                 if moved && in_game_area {
                     self.session.note_input_received(received_at);
@@ -2536,13 +2824,29 @@ impl DesktopApp {
                     self.clear_gamepad_pointer();
                     self.had_input_since_step = true;
                 }
+                if TouchTarget::current(&self.session) == TouchTarget::Backlog {
+                    if in_game_area {
+                        let [_, y] = panel_point(&self.session, lx, ly);
+                        self.session
+                            .overlay
+                            .backlog
+                            .drag_to(BacklogPointer::Mouse, y, received_at);
+                    }
+                    return;
+                }
                 self.session.input.set_mouse_pos(logical);
                 self.session.input.on_mouse_move([lx, ly]);
-                if self.update_pointer_hover(lx, ly) {
+                // A duplicate position must not override the modal default or keyboard focus.
+                if (moved || self.session.overlay.modal.is_none())
+                    && self.update_pointer_hover(lx, ly)
+                {
                     self.had_input_since_step = true;
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                if self.left_mouse_held {
+                    self.session.overlay.backlog.reset_input();
+                }
                 self.last_cursor = [-1, -1];
                 self.session.input.set_mouse_pos([-1, -1]);
                 self.session.input.on_mouse_move([-1.0, -1.0]);
@@ -2557,6 +2861,26 @@ impl DesktopApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.wake_button == Some(button) {
+                    if state == ElementState::Released {
+                        self.wake_button = None;
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed {
+                    if !valid_pointer_position(self.last_cursor)
+                        && (self.session.overlay.clean_view || self.session.overlay.modal.is_some())
+                    {
+                        return;
+                    }
+                    if self.restore_hidden_ui() {
+                        self.wake_button = Some(button);
+                        self.had_input_since_step = true;
+                        self.session.note_input_received(received_at);
+                        self.maybe_resume_audio_after_noisy_input();
+                        return;
+                    }
+                }
                 let mask = mouse_button_mask(button);
                 if mask == 0 {
                     return;
@@ -2586,6 +2910,15 @@ impl DesktopApp {
                         }
                         if button == MouseButton::Left && {
                             let pos = self.last_cursor;
+                            if TouchTarget::current(&self.session) == TouchTarget::Backlog {
+                                let point =
+                                    panel_point(&self.session, pos[0] as f32, pos[1] as f32);
+                                self.session.overlay.backlog.begin_drag(
+                                    BacklogPointer::Mouse,
+                                    point,
+                                    received_at,
+                                );
+                            }
                             self.shell_input(exit).handle_shell_left_click(pos)
                         } {
                             return;
@@ -2611,6 +2944,10 @@ impl DesktopApp {
                         }
                         if button == MouseButton::Left {
                             self.left_mouse_held = false;
+                            self.session
+                                .overlay
+                                .backlog
+                                .end_drag(BacklogPointer::Mouse, received_at);
                             self.session.input.on_mouse_left_up();
                         }
                         self.session.input.release_mouse_button(mask);
@@ -2619,10 +2956,21 @@ impl DesktopApp {
                     }
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                if phase == TouchPhase::Cancelled
+                    && TouchTarget::current(&self.session) == TouchTarget::Backlog
+                {
+                    self.wheel_pixel_accum = 0.0;
+                    self.session.overlay.backlog.reset_input();
+                    return;
+                }
                 self.had_input_since_step = true;
                 let notches = self.wheel_notches_from_delta(delta);
                 if notches == 0 {
+                    return;
+                }
+                if self.restore_hidden_ui() {
+                    self.session.note_input_received(received_at);
                     return;
                 }
                 let action = route_wheel(notches, self.session.wheel_context());
@@ -2632,6 +2980,10 @@ impl DesktopApp {
                 match action {
                     WheelAction::BacklogScroll(d) => {
                         self.session.overlay.backlog.scroll_wheel(d);
+                        if !self.session.overlay.backlog.open {
+                            self.wheel_pixel_accum = 0.0;
+                            self.session.input.clear_on_focus_loss();
+                        }
                     }
                     WheelAction::OpenBacklog => {
                         self.session.open_backlog();
@@ -2643,7 +2995,24 @@ impl DesktopApp {
                 }
             }
             WindowEvent::Touch(touch) => {
+                self.wake_touches.retain(|&(_, last)| {
+                    received_at.saturating_duration_since(last)
+                        <= crate::input::ORPHAN_TOUCH_TIMEOUT
+                });
+                if let Some(index) = self.wake_touches.iter().position(|&(id, _)| id == touch.id) {
+                    if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                        self.wake_touches.swap_remove(index);
+                    } else {
+                        self.wake_touches[index].1 = received_at;
+                    }
+                    return;
+                }
                 if !touch.location.x.is_finite() || !touch.location.y.is_finite() {
+                    if self.touch_target == TouchTarget::Backlog
+                        && self.session.input.owns_touch(touch.id)
+                    {
+                        self.session.overlay.backlog.reset_input();
+                    }
                     self.session.quick_dock.on_touch_cancel(touch.id);
                     self.session.input.on_touch_cancel(touch.id);
                     self.edge_swipe.reset();
@@ -2661,21 +3030,39 @@ impl DesktopApp {
                         }
                     }
                 }
-                let Some(logical) = to_logical(self, touch.location) else {
-                    return;
+                let logical = match to_logical(self, touch.location) {
+                    Some(logical) => logical,
+                    None if touch.phase == TouchPhase::Cancelled => [-1, -1],
+                    None => return,
                 };
                 let now = received_at;
                 let mut phase = touch.phase;
-                if phase != TouchPhase::Started {
-                    self.session.quick_dock.prune_orphan_touch(now);
-                    self.session.input.prune_orphan_touches(now);
-                    if !self.session.quick_dock.owns_touch(touch.id) {
-                        if !self.session.input.owns_touch(touch.id) {
-                            return;
-                        }
-                        if self.touch_target != TouchTarget::current(&self.session) {
-                            phase = TouchPhase::Cancelled;
-                        }
+                if phase == TouchPhase::Started {
+                    if !valid_pointer_position(logical) {
+                        return;
+                    }
+                    if !self.wake_touches.is_empty() || self.restore_hidden_ui() {
+                        self.wake_touches.push((touch.id, now));
+                        self.had_input_since_step = true;
+                        self.session.note_input_received(received_at);
+                        self.maybe_resume_audio_after_noisy_input();
+                        return;
+                    }
+                } else if phase == TouchPhase::Ended && !valid_pointer_position(logical) {
+                    phase = TouchPhase::Cancelled;
+                }
+                if phase != TouchPhase::Started
+                    || (self.touch_target == TouchTarget::Backlog
+                        && self.session.input.active_touch_count() > 0)
+                {
+                    self.prune_pointer_contacts(now);
+                }
+                if phase != TouchPhase::Started && !self.session.quick_dock.owns_touch(touch.id) {
+                    if !self.session.input.owns_touch(touch.id) {
+                        return;
+                    }
+                    if self.touch_target != TouchTarget::current(&self.session) {
+                        phase = TouchPhase::Cancelled;
                     }
                 }
                 if phase != TouchPhase::Cancelled {
@@ -2690,9 +3077,22 @@ impl DesktopApp {
                 let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
                     && !self.session.overlay.clean_view;
                 let sidebar_open = allow_edge_swipe && self.session.game.any_side_panel_open();
+                let allow_choice_drag = allow_edge_swipe
+                    && self.session.game.choices_active()
+                    && !self.session.game.is_on_root_title_menu()
+                    && !self.session.game.blocking_system_menu_active();
+                if !allow_choice_drag || self.session.quick_dock.expanded {
+                    self.session.input.cancel_choice_drag();
+                }
                 match phase {
                     TouchPhase::Started => {
                         self.maybe_resume_audio_after_noisy_input();
+                        self.session.input.prune_orphan_touches(now);
+                        let first_contact = self.session.input.active_touch_count() == 0;
+                        if !first_contact {
+                            self.edge_swipe.reset();
+                            self.session.input.cancel_choice_drag();
+                        }
                         let dock_outcome = if self.session.overlay.any_blocking_overlay() {
                             self.session.quick_dock.reset_input();
                             DockTouchOutcome::Ignored
@@ -2712,7 +3112,7 @@ impl DesktopApp {
                         if !self.allow_touch_double_tap_back() {
                             self.session.input.clear_double_tap_history();
                         }
-                        if allow_edge_swipe {
+                        if first_contact && allow_edge_swipe {
                             self.edge_swipe.on_touch_down(
                                 touch.id,
                                 pos[0],
@@ -2723,10 +3123,27 @@ impl DesktopApp {
                         } else {
                             self.edge_swipe.reset();
                         }
-                        if self.session.input.active_touch_count() == 0 {
+                        if first_contact {
                             self.touch_target = TouchTarget::current(&self.session);
+                            self.remember_touch_modal_focus();
+                            if self.session.overlay.modal.is_some() {
+                                self.update_pointer_hover(pos[0], pos[1]);
+                            }
+                            if self.touch_target == TouchTarget::Backlog {
+                                let point = panel_point(&self.session, pos[0], pos[1]);
+                                self.session.overlay.backlog.begin_drag(
+                                    BacklogPointer::Touch(touch.id),
+                                    point,
+                                    now,
+                                );
+                            }
                         }
-                        self.session.input.on_touch_start(touch.id, pos, now);
+                        self.session.input.on_touch_start_with_context(
+                            touch.id,
+                            pos,
+                            now,
+                            allow_choice_drag && valid_pointer_position(logical),
+                        );
                         self.touch_ripple = Some(TouchRipple {
                             pos,
                             started_at: now,
@@ -2754,6 +3171,19 @@ impl DesktopApp {
                             self.edge_swipe.reset();
                         }
                         self.session.input.on_touch_move(touch.id, pos, now);
+                        if self.touch_target == TouchTarget::Backlog
+                            && valid_pointer_position(logical)
+                        {
+                            let [_, y] = panel_point(&self.session, pos[0], pos[1]);
+                            self.session.overlay.backlog.drag_to(
+                                BacklogPointer::Touch(touch.id),
+                                y,
+                                now,
+                            );
+                        }
+                        if self.session.input.choice_scrolling() {
+                            self.edge_swipe.reset();
+                        }
                     }
                     TouchPhase::Ended => {
                         let dock_outcome = self
@@ -2794,13 +3224,24 @@ impl DesktopApp {
                         }
                         let allow_double_tap = self.allow_touch_double_tap_back();
                         let target = self.touch_target;
-                        self.shell_input(exit).handle_touch_end(
+                        if target == TouchTarget::Backlog {
+                            self.session
+                                .overlay
+                                .backlog
+                                .end_drag(BacklogPointer::Touch(touch.id), now);
+                        }
+                        let gesture = self.shell_input(exit).handle_touch_end(
                             target,
                             touch.id,
                             pos,
                             now,
                             allow_double_tap,
                         );
+                        if matches!(gesture, TouchGesture::None) {
+                            self.restore_touch_modal_focus();
+                        } else {
+                            self.touch_modal_focus = None;
+                        }
                         if !self.session.overlay.any_blocking_overlay()
                             && !self.session.has_pending_saf_action()
                         {
@@ -2809,9 +3250,13 @@ impl DesktopApp {
                         }
                     }
                     TouchPhase::Cancelled => {
+                        if self.touch_target == TouchTarget::Backlog {
+                            self.session.overlay.backlog.reset_input();
+                        }
                         self.session.quick_dock.on_touch_cancel(touch.id);
                         self.edge_swipe.reset();
                         self.session.input.on_touch_cancel(touch.id);
+                        self.restore_touch_modal_focus();
                         if !self.session.overlay.any_blocking_overlay()
                             && !self.session.has_pending_saf_action()
                         {
@@ -2831,8 +3276,7 @@ impl DesktopApp {
             return;
         }
         let now = Instant::now();
-        self.session.input.prune_orphan_touches(now);
-        self.session.quick_dock.prune_orphan_touch(now);
+        self.prune_pointer_contacts(now);
         self.edge_swipe.prune_orphan(now);
         let touch_overlay_open =
             self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
@@ -2934,12 +3378,7 @@ impl DesktopApp {
                     .record(&format!("android trim_memory level={level}"));
             }
             if back_presses > 0 {
-                for _ in 0..back_presses {
-                    if should_handle_back_press(&mut self.last_back_handled_at, Instant::now()) {
-                        let _ = self.session.handle_android_back();
-                        self.had_input_since_step = true;
-                    }
-                }
+                self.handle_system_back(Instant::now());
             }
 
             if noisy_notice {
@@ -3039,10 +3478,11 @@ impl DesktopApp {
                 logic_ticks_due_ns(now_ns, next_logic_ns, idle_catchup_all);
             self.next_frame = epoch + Duration::from_nanos(new_next_logic_ns);
 
-            // `render_due` is suppressed while idle-throttled until input or the
-            // IDLE_THROTTLE_WAIT wake arrives, preserving idle power savings.
+            // Static scenes still need a frame when the dock folds or changes opacity.
+            let dock_changed = self.session.quick_dock.tick(now);
             let render_due = if stride == 1 {
-                now >= self.next_render && (!self.last_idle_throttled || self.had_input_since_step)
+                now >= self.next_render
+                    && (!self.last_idle_throttled || self.had_input_since_step || dock_changed)
             } else {
                 true
             };
@@ -3072,6 +3512,7 @@ impl DesktopApp {
                         let cadence_hit = self.frames_since_render >= stride;
                         let ripple_active = self.current_ripple(now).is_some();
                         let force_render = had_input
+                            || dock_changed
                             || self.session.overlay.any_blocking_overlay()
                             || self.session.overlay.toast.is_some()
                             || ripple_active
@@ -3142,15 +3583,8 @@ impl DesktopApp {
                 };
             }
 
-            let fps_elapsed = now.saturating_duration_since(self.fps_since);
-            if fps_elapsed >= Duration::from_secs(1) {
-                let secs = fps_elapsed.as_secs_f64().max(f64::EPSILON);
-                self.current_fps = (f64::from(self.fps_frames) / secs).round() as u32;
-                self.fps_frames = 0;
-                self.fps_since = now;
-                if self.session.config.show_fps_title {
-                    self.refresh_window_title();
-                }
+            if self.title_fps.update(now, &self.session) && self.session.config.show_fps_title {
+                self.refresh_window_title();
             }
         }
 
@@ -3222,13 +3656,326 @@ mod tests {
     }
 
     fn touch(id: u64, phase: TouchPhase) -> WindowEvent {
+        touch_at(id, phase, 512.0, 288.0)
+    }
+
+    fn touch_at(id: u64, phase: TouchPhase, x: impl Into<f64>, y: impl Into<f64>) -> WindowEvent {
         WindowEvent::Touch(Touch {
             device_id: DeviceId::dummy(),
             phase,
-            location: PhysicalPosition::new(512.0, 288.0),
+            location: PhysicalPosition::new(x.into(), y.into()),
             force: None,
             id,
         })
+    }
+
+    #[test]
+    fn startup_exit_requires_matching_tap_in_rendered_button() {
+        use TouchPhase::*;
+        let mut state = AndroidStartup::failed(MobileStartupError::Storage);
+        let unrelated = PhysicalKey::Code(KeyCode::Space);
+        assert!(state.exit_key(&Key::Named(NamedKey::BrowserBack), unrelated));
+        assert!(state.exit_key(&Key::Named(NamedKey::GoBack), unrelated));
+        assert!(!state.exit_key(&Key::Named(NamedKey::Space), unrelated));
+        let viewport = ViewportTransform::new([2400, 1080], [240.0, 0.0], 1.875);
+        let frame = state.overlay(viewport);
+        let [x, y, w, h] = frame.sdf_batches[0].primitives.last().unwrap().rect;
+        let inside = PhysicalPosition::new((x + w / 2.0) as f64, (y + h / 2.0) as f64);
+        let outside = PhysicalPosition::new(512.0, 346.0);
+        let send = |state: &mut AndroidStartup, id, phase, location| {
+            let WindowEvent::Touch(mut event) = touch(id, phase) else {
+                unreachable!()
+            };
+            event.location = location;
+            state.touch(&event, viewport)
+        };
+        for (id, phase, pos) in [
+            (1, Started, outside),
+            (1, Ended, outside),
+            (2, Started, outside),
+            (2, Ended, inside),
+            (3, Started, inside),
+            (3, Ended, outside),
+            (4, Started, inside),
+            (4, Moved, outside),
+            (4, Ended, inside),
+            (5, Started, inside),
+            (5, Cancelled, inside),
+            (5, Ended, inside),
+            (6, Started, inside),
+            (7, Ended, inside),
+        ] {
+            assert!(!send(&mut state, id, phase, pos));
+        }
+        state.cancel_press();
+        assert!(!send(&mut state, 6, Ended, inside));
+        assert!(!send(&mut state, 8, Started, inside));
+        assert!(send(&mut state, 8, Ended, inside));
+        assert!(!send(&mut state, 8, Ended, inside));
+    }
+
+    #[test]
+    fn startup_staging_and_cached_session_failures_stay_visible_and_consume_back_once() {
+        use crate::android_staging::{AndroidUserPaths, DirAssetSource, StagingPlan};
+        use crate::mobile_host::MobileHostBridge;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("wolf_startup_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = AndroidUserPaths::from_files_dir(dir.join("files"));
+        let assets = dir.join("assets");
+        fs::create_dir_all(assets.join("BasicData")).unwrap();
+        let plan = || {
+            StagingPlan::new(
+                paths.clone(),
+                "test",
+                Arc::new(DirAssetSource::new(&assets)),
+            )
+        };
+        let opts = crate::android_entry::android_launch_options(&paths);
+        let mut bridge = MobileHostBridge::default();
+        let viewport = ViewportTransform::identity();
+        for expected in [
+            MobileStartupError::Preparation,
+            MobileStartupError::GameData,
+        ] {
+            if expected == MobileStartupError::GameData {
+                fs::write(assets.join("BasicData/Game.dat"), b"fixture").unwrap();
+                fs::create_dir_all(assets.join("Save")).unwrap();
+                fs::write(assets.join("Save/System.sav"), b"fixture").unwrap();
+            }
+            let mut state = AndroidStartup::Preparing {
+                opts: Box::new(opts.clone()),
+                worker: plan().start(),
+                progress: Default::default(),
+            };
+            bridge.push_back_press();
+            assert!(!state.take_back(&mut bridge));
+            assert!(!state.exit_key(
+                &Key::Named(NamedKey::BrowserBack),
+                PhysicalKey::Code(KeyCode::BrowserBack)
+            ));
+            assert_eq!(bridge.take_back_presses(), 0);
+            assert!(!state
+                .overlay(viewport)
+                .text_items
+                .iter()
+                .any(|t| t.text == "退出"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut opened = 0;
+            while matches!(state, AndroidStartup::Preparing { .. }) {
+                assert!(Instant::now() < deadline);
+                assert!(state
+                    .poll(|opts| {
+                        opened += 1;
+                        open_mobile_session(opts, None, None)
+                    })
+                    .is_none());
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                opened,
+                usize::from(expected == MobileStartupError::GameData)
+            );
+            assert!(state
+                .poll::<()>(|_| panic!("retried after failure"))
+                .is_none());
+            let page = state.overlay(viewport);
+            assert_eq!(page.text_items[1].text, expected.message());
+            assert_eq!(page.text_items[2].text, "退出");
+            assert!(!state.take_back(&mut bridge));
+            bridge.push_back_press();
+            bridge.push_back_press();
+            assert!(state.take_back(&mut bridge));
+            assert!(!state.take_back(&mut bridge));
+        }
+        assert!(!plan().needs_staging());
+        let error = open_mobile_session(&opts, None, None).err().unwrap();
+        assert_eq!(error, MobileStartupError::GameData);
+        let cached = AndroidStartup::failed(error);
+        assert_eq!(cached.overlay(viewport).text_items[1].text, error.message());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn open_long_backlog(app: &mut DesktopApp) {
+        let lines: Vec<_> = (0..24).map(|i| format!("line {i}")).collect();
+        app.session.overlay.backlog.open_with(&lines);
+        assert_eq!(app.session.overlay.backlog.scroll_offset, 12);
+    }
+
+    fn backlog_touch(id: u64, phase: TouchPhase, y: f64) -> WindowEvent {
+        let mut event = touch(id, phase);
+        if let WindowEvent::Touch(contact) = &mut event {
+            contact.location = PhysicalPosition::new(420.0, y);
+        }
+        event
+    }
+
+    fn backlog_mouse(y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(420.0, y),
+        }
+    }
+
+    fn backlog_wheel(lines: f32) -> WindowEvent {
+        WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, lines),
+            phase: TouchPhase::Moved,
+        }
+    }
+
+    #[test]
+    fn backlog_primary_touch_drags_and_coasts_without_forwarding_gestures() {
+        with_pointer_app("backlog_touch", |app| {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            open_long_backlog(app);
+            pointer(app, backlog_touch(7, TouchPhase::Started, 200.0), at(0));
+            pointer(app, backlog_touch(9, TouchPhase::Started, 200.0), at(1));
+            pointer(app, backlog_touch(9, TouchPhase::Moved, 380.0), at(5));
+            assert_eq!(app.session.overlay.backlog.scroll_offset, 12);
+            pointer(app, backlog_touch(7, TouchPhase::Moved, 300.0), at(20));
+            let offset = app.session.overlay.backlog.scroll_offset;
+            assert_eq!(offset, 9);
+            app.session.step_logic_only(false);
+            assert_eq!(app.session.overlay.backlog.scroll_offset, offset);
+            pointer(app, backlog_touch(7, TouchPhase::Ended, 300.0), at(21));
+            pointer(app, backlog_touch(9, TouchPhase::Moved, 100.0), at(22));
+            pointer(app, backlog_touch(9, TouchPhase::Ended, 100.0), at(23));
+            assert_eq!(app.session.overlay.backlog.scroll_offset, offset);
+            app.session.step_logic_only(false);
+            assert!(app.session.overlay.backlog.scroll_offset < offset);
+            assert!(app.session.overlay.backlog.open);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+            assert_eq!(
+                app.session.input.consume_logic_frame_input().mouse_buttons,
+                0
+            );
+            for phase in [TouchPhase::Cancelled, TouchPhase::Ended] {
+                open_long_backlog(app);
+                pointer(app, backlog_touch(7, TouchPhase::Started, 200.0), at(100));
+                pointer(app, backlog_touch(7, TouchPhase::Moved, 300.0), at(110));
+                pointer(
+                    app,
+                    backlog_touch(7, phase, 300.0),
+                    at(if phase == TouchPhase::Ended { 211 } else { 111 }),
+                );
+                pointer(app, backlog_touch(7, TouchPhase::Ended, 300.0), at(220));
+                app.session.step_logic_only(false);
+                assert_eq!(app.session.overlay.backlog.scroll_offset, offset);
+                assert!(app.session.overlay.backlog.open);
+            }
+        });
+    }
+
+    #[test]
+    fn backlog_mouse_capture_inertia_and_focus_reset_stay_inside_panel() {
+        with_pointer_app("backlog_mouse", |app| {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            for pause in [0, 101] {
+                open_long_backlog(app);
+                pointer(app, backlog_mouse(200.0), at(0));
+                pointer(app, mouse(MouseButton::Left, ElementState::Pressed), at(0));
+                pointer(app, backlog_mouse(300.0), at(20));
+                assert_eq!(app.session.overlay.backlog.scroll_offset, 9);
+                pointer(
+                    app,
+                    mouse(MouseButton::Left, ElementState::Released),
+                    at(20 + pause),
+                );
+                app.session.step_logic_only(false);
+                if pause == 0 {
+                    assert!(app.session.overlay.backlog.scroll_offset < 9);
+                } else {
+                    assert_eq!(app.session.overlay.backlog.scroll_offset, 9);
+                }
+                assert_eq!(
+                    app.session.input.consume_logic_frame_input().mouse_buttons,
+                    0
+                );
+            }
+            open_long_backlog(app);
+            pointer(app, backlog_mouse(80.0), at(200));
+            pointer(
+                app,
+                mouse(MouseButton::Left, ElementState::Pressed),
+                at(201),
+            );
+            pointer(app, backlog_mouse(200.0), at(202));
+            assert_eq!(app.session.overlay.backlog.scroll_offset, 12);
+            pointer(
+                app,
+                mouse(MouseButton::Left, ElementState::Released),
+                at(203),
+            );
+            pointer(
+                app,
+                mouse(MouseButton::Left, ElementState::Pressed),
+                at(204),
+            );
+            pointer(app, backlog_mouse(300.0), at(205));
+            app.reset_window_input();
+            pointer(app, backlog_mouse(420.0), at(206));
+            pointer(
+                app,
+                mouse(MouseButton::Left, ElementState::Released),
+                at(207),
+            );
+            app.session.step_logic_only(false);
+            assert_eq!(app.session.overlay.backlog.scroll_offset, 9);
+            assert!(app.session.overlay.backlog.open);
+        });
+    }
+
+    #[test]
+    fn backlog_wheel_cancel_breaks_the_streak_over_clean_view() {
+        with_pointer_app("backlog_cancel", |app| {
+            let now = Instant::now();
+            app.session.overlay.clean_view = true;
+            open_long_backlog(app);
+            pointer(app, backlog_wheel(1.0), now);
+            assert_eq!(app.session.overlay.backlog.scroll_offset, 9);
+            pointer(app, backlog_wheel(-1.0), now);
+            pointer(app, backlog_wheel(-1.0), now);
+            let mut cancelled = backlog_wheel(-1.0);
+            if let WindowEvent::MouseWheel { phase, .. } = &mut cancelled {
+                *phase = TouchPhase::Cancelled;
+            }
+            pointer(app, cancelled, now);
+            pointer(app, backlog_wheel(-1.0), now);
+            assert!(app.session.overlay.backlog.open);
+            pointer(app, backlog_wheel(-1.0), now);
+            assert!(!app.session.overlay.backlog.open);
+            assert!(app.session.overlay.clean_view);
+            assert_eq!(app.session.input.consume_logic_frame_input().wheel_delta, 0);
+        });
+    }
+
+    #[test]
+    fn backlog_two_extra_down_events_close_and_swallow_the_pending_touch() {
+        with_pointer_app("backlog_wheel", |app| {
+            let now = Instant::now();
+            open_long_backlog(app);
+            for lines in [-1.0, 1.0, -1.0, -3.0] {
+                pointer(app, backlog_wheel(lines), now);
+                assert!(app.session.overlay.backlog.open);
+            }
+            app.reset_window_input();
+            pointer(app, backlog_wheel(-1.0), now);
+            assert!(app.session.overlay.backlog.open);
+            pointer(app, touch(1, TouchPhase::Started), now);
+            pointer(app, backlog_wheel(-1.0), now);
+            assert!(app.session.overlay.backlog.open);
+            pointer(app, backlog_wheel(-1.0), now);
+            assert!(!app.session.overlay.backlog.open);
+            pointer(app, touch(1, TouchPhase::Ended), now);
+            let input = app.session.input.consume_logic_frame_input();
+            assert_eq!((input.mouse_buttons, input.wheel_delta), (0, 0));
+            assert_eq!(app.session.input.active_touch_count(), 0);
+        });
     }
 
     struct TestPoller(Pad);
@@ -3259,6 +4006,442 @@ mod tests {
         let frame = app.session.input.consume_logic_frame_input();
         assert_eq!(frame.key_bits, 0, "a held cursor press confirmed twice");
         frame
+    }
+
+    fn with_map(label: &str, run: impl FnOnce(&mut DesktopApp)) {
+        with_pointer_app(label, |app| {
+            let map = app.session.game.current_map.clone().unwrap();
+            app.session.game.start_pages(&map, None);
+            assert!(!app.session.game.on_title_screen());
+            run(app);
+        });
+    }
+
+    fn press(app: &mut DesktopApp, code: KeyCode) {
+        app.handle_key_press(
+            &|| panic!("unexpected exit"),
+            code,
+            false,
+            ModifiersState::empty(),
+        );
+    }
+
+    fn tap_key(app: &mut DesktopApp, code: KeyCode) {
+        press(app, code);
+        app.handle_key_release(code);
+    }
+
+    fn assert_quiet_tick(app: &mut DesktopApp) {
+        app.session.step_logic_only(true);
+        let game = &app.session.game;
+        assert_eq!((game.key_bits, game.mouse_buttons, game.wheel), (0, 0, 0));
+        assert!(game.raw_keys.is_empty());
+        assert!(!app.session.input.is_hold_skip_active());
+    }
+
+    #[test]
+    fn guard_hidden_key_release_before_tick_and_direction_repeats() {
+        with_map("guard_keys", |app| {
+            press(app, KeyCode::ArrowLeft);
+            app.session.input.accumulate_wheel(2);
+            tap_key(app, KeyCode::KeyH);
+            assert!(app.session.overlay.clean_view);
+            app.handle_key_press(&|| {}, KeyCode::ArrowLeft, true, ModifiersState::empty());
+            assert!(app.session.overlay.clean_view);
+            app.handle_key_release(KeyCode::ArrowLeft);
+            tap_key(app, KeyCode::Enter);
+            assert!(!app.session.overlay.clean_view);
+            assert_quiet_tick(app);
+            assert_quiet_tick(app);
+
+            tap_key(app, KeyCode::KeyH);
+            press(app, KeyCode::ArrowRight);
+            assert!(!app.session.overlay.clean_view);
+            for _ in 0..3 {
+                app.handle_key_press(&|| {}, KeyCode::ArrowRight, true, ModifiersState::empty());
+                assert_quiet_tick(app);
+            }
+            app.handle_key_release(KeyCode::ArrowRight);
+            tap_key(app, KeyCode::ArrowRight);
+            let frame = app.session.input.consume_logic_frame_input();
+            assert_eq!(frame.key_bits, wolf_game::key::RIGHT);
+            assert_eq!(frame.raw_keys.len(), 1);
+        });
+    }
+
+    #[test]
+    fn guard_hidden_mouse_drops_deferred_click_and_drag_until_release() {
+        with_map("guard_mouse", |app| {
+            let now = Instant::now();
+            begin_deferred_left(app, now, false);
+            pointer(app, mouse(MouseButton::Middle, ElementState::Pressed), now);
+            pointer(app, mouse(MouseButton::Middle, ElementState::Released), now);
+            pointer(app, motion(420.0), now);
+            assert!(app.session.overlay.clean_view);
+            assert_quiet_tick(app);
+            assert_eq!(app.session.game.mouse, [-1, -1]);
+            pointer(app, mouse(MouseButton::Left, ElementState::Pressed), now);
+            assert!(!app.session.overlay.clean_view);
+            pointer(app, motion(430.0), now);
+            let later = now + Duration::from_secs(1);
+            assert!(!app
+                .session
+                .input
+                .update_mouse_hold(later, false, true, false));
+            assert_quiet_tick(app);
+            assert_eq!(app.session.game.mouse, [-1, -1]);
+            pointer(app, mouse(MouseButton::Left, ElementState::Released), later);
+            assert_quiet_tick(app);
+            pointer(app, mouse(MouseButton::Left, ElementState::Pressed), later);
+            pointer(app, mouse(MouseButton::Left, ElementState::Released), later);
+            let click = app.session.input.consume_logic_frame_input();
+            assert_eq!(
+                (click.mouse_buttons, click.mouse_pos),
+                (MOUSE_LEFT, [430, 30])
+            );
+            for button in [MouseButton::Right, MouseButton::Middle, MouseButton::Back] {
+                tap_key(app, KeyCode::KeyH);
+                pointer(app, mouse(button, ElementState::Pressed), later);
+                pointer(app, mouse(button, ElementState::Released), later);
+                assert!(!app.session.overlay.clean_view);
+                assert_quiet_tick(app);
+            }
+        });
+    }
+
+    #[test]
+    fn guard_hidden_touch_consumes_entire_gesture_even_across_dialogue_start() {
+        with_map("guard_touch", |app| {
+            let now = Instant::now();
+            app.session.opts.touch_mode = true;
+            app.session.config.dock_visible = true;
+            app.session
+                .handle_quick_dock_button(quick_dock::QuickDockButton::HideUi);
+            assert!(app.session.overlay.clean_view);
+            assert!(!app.session.quick_dock.visible);
+            pointer(app, touch_at(1, TouchPhase::Started, -64, 288), now);
+            pointer(app, touch(1, TouchPhase::Ended), now);
+            assert!(app.session.overlay.clean_view);
+            app.session.game.messages.push(wolf_game::Message {
+                text: "still here".into(),
+                face: None,
+                frames: 0,
+            });
+            pointer(app, touch_at(2, TouchPhase::Started, 420, 210), now);
+            assert!(!app.session.overlay.clean_view);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+            assert!(app.session.quick_dock.visible);
+            let later = now + Duration::from_secs(1);
+            assert!(!app
+                .session
+                .input
+                .update_touch_hold(later, false, true, false));
+            pointer(app, touch_at(2, TouchPhase::Moved, -64, 210), later);
+            pointer(app, touch(3, TouchPhase::Started), later);
+            assert_quiet_tick(app);
+            pointer(app, touch_at(2, TouchPhase::Ended, -64, 210), later);
+            pointer(app, touch(3, TouchPhase::Ended), later);
+            assert!(app.wake_touches.is_empty());
+            assert!(!app.session.game.any_side_panel_open());
+            assert_quiet_tick(app);
+            assert!(app.session.game.message_active());
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                pointer(app, touch_at(2, phase, 420, 210), later);
+            }
+            let click = app.session.input.consume_logic_frame_input();
+            assert_eq!(
+                (click.mouse_buttons, click.mouse_pos),
+                (MOUSE_LEFT, [420, 210])
+            );
+        });
+    }
+
+    #[test]
+    fn guard_hidden_pad_requires_a_new_button_and_releases_skip_before_rearming() {
+        with_map("guard_pad", |app| {
+            let idle = Pad {
+                connected: true,
+                ..Pad::default()
+            };
+            let y = Pad { y: true, ..idle };
+            pad_frame(app, y);
+            pad_frame(app, y);
+            let axes = Pad {
+                right_stick: [1.0, 0.0],
+                rt: 1.0,
+                lt: 1.0,
+                ..idle
+            };
+            pad_frame(app, axes);
+            assert!(app.session.overlay.clean_view);
+            assert!(!app.gamepad_router.cursor().is_visible());
+            let chord = Pad {
+                a: true,
+                dpad_left: true,
+                start: true,
+                rb: true,
+                ..axes
+            };
+            for pad in [chord, chord, axes, idle] {
+                let frame = pad_frame(app, pad);
+                assert_eq!(frame.mouse_buttons, 0);
+                assert!(!app.session.overlay.clean_view);
+                assert!(!app.session.overlay.any_blocking_overlay());
+                assert!(!app.session.quick_dock.skip_active);
+                assert!(!app.gamepad_router.cursor().is_visible());
+                assert_quiet_tick(app);
+            }
+            pad_frame(app, y);
+            pad_frame(app, Pad { x: true, ..idle });
+            assert!(!app.session.overlay.clean_view);
+            pad_frame(app, Pad { rt: 1.0, ..idle });
+            assert!(app.session.quick_dock.skip_active);
+        });
+    }
+
+    #[test]
+    fn guard_stationary_mouse_cannot_select_yes_on_open_or_after_navigation() {
+        with_map("guard_still", |app| {
+            let over_yes = || WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(417.0, 370.0),
+            };
+            let now = Instant::now();
+            pointer(app, over_yes(), now);
+            app.session.open_return_to_title_modal();
+            pointer(app, over_yes(), now);
+            tap_key(app, KeyCode::Enter);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(
+                !app.session.game.on_title_screen(),
+                "mouse already over yes"
+            );
+
+            app.session.open_return_to_title_modal();
+            pointer(app, motion(100.0), now);
+            pointer(app, over_yes(), now);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 0);
+            tap_key(app, KeyCode::ArrowRight);
+            pointer(app, over_yes(), now);
+            tap_key(app, KeyCode::Enter);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(!app.session.game.on_title_screen(), "keyboard chose no");
+        });
+    }
+
+    #[test]
+    fn guard_held_direction_cannot_reselect_yes_but_settings_still_repeat() {
+        with_map("guard_repeat", |app| {
+            app.session.overlay.quick_settings.open();
+            press(app, KeyCode::ArrowDown);
+            let row = app.session.overlay.quick_settings.cursor;
+            app.handle_key_press(&|| {}, KeyCode::ArrowDown, true, ModifiersState::empty());
+            assert_ne!(app.session.overlay.quick_settings.cursor, row);
+            app.handle_key_release(KeyCode::ArrowDown);
+            app.session.overlay.quick_settings.close();
+
+            app.session.open_return_to_title_modal();
+            tap_key(app, KeyCode::ArrowLeft);
+            press(app, KeyCode::ArrowRight);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 1);
+            app.handle_key_press(&|| {}, KeyCode::ArrowRight, true, ModifiersState::empty());
+            tap_key(app, KeyCode::Enter);
+            app.handle_key_release(KeyCode::ArrowRight);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(!app.session.game.on_title_screen());
+        });
+    }
+
+    #[test]
+    fn guard_existing_pad_cursor_waits_for_center_before_modal_navigation() {
+        with_map("guard_pad_modal", |app| {
+            let idle = Pad {
+                connected: true,
+                ..Pad::default()
+            };
+            let aim = Pad {
+                right_stick: [1.0, 0.0],
+                ..idle
+            };
+            app.gamepad_router
+                .cursor_mut()
+                .seed_position([405.0, 370.0]);
+            pad_frame(app, aim);
+            let cursor = app.gamepad_router.cursor();
+            let [x, y] = cursor.position();
+            assert!(cursor.is_visible());
+            app.session.open_return_to_title_modal();
+            assert!(app.session.overlay.modal.as_ref().unwrap().button_rects()[0].contains(x, y));
+            for pad in [aim, aim, idle] {
+                pad_frame(app, pad);
+                assert!(!app.gamepad_router.cursor().is_visible());
+                assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 1);
+            }
+            let left = Pad {
+                dpad_left: true,
+                ..idle
+            };
+            pad_frame(app, left);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 0);
+            let right = Pad {
+                dpad_right: true,
+                ..idle
+            };
+            pad_frame(app, right);
+            tap_key(app, KeyCode::Enter);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(!app.session.game.on_title_screen());
+        });
+    }
+
+    #[test]
+    fn guard_return_to_title_hover_no_then_enter_stays_on_map() {
+        with_map("guard_modal", |app| {
+            app.session.open_return_to_title_modal();
+            for code in [KeyCode::ArrowUp, KeyCode::ArrowDown] {
+                tap_key(app, code);
+                assert_eq!(
+                    app.session
+                        .overlay
+                        .modal
+                        .as_ref()
+                        .unwrap()
+                        .confirm_selected(),
+                    ModalDecision::Cancel
+                );
+            }
+            tap_key(app, KeyCode::ArrowLeft);
+            assert_eq!(
+                app.session
+                    .overlay
+                    .modal
+                    .as_ref()
+                    .unwrap()
+                    .confirm_selected(),
+                ModalDecision::Confirm
+            );
+            pointer(
+                app,
+                WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(607.0, 370.0),
+                },
+                Instant::now(),
+            );
+            assert_eq!(
+                app.session
+                    .overlay
+                    .modal
+                    .as_ref()
+                    .unwrap()
+                    .confirm_selected(),
+                ModalDecision::Cancel
+            );
+            tap_key(app, KeyCode::Enter);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(!app.session.game.on_title_screen());
+            app.session.open_return_to_title_modal();
+            tap_key(app, KeyCode::ArrowRight);
+            tap_key(app, KeyCode::Enter);
+            app.session.step_logic_only(true);
+            assert!(app.session.game.on_title_screen());
+        });
+    }
+
+    #[test]
+    fn guard_modal_ignores_black_bars_and_activates_touch_only_on_valid_tap() {
+        with_map("guard_modal_touch", |app| {
+            let now = Instant::now();
+            app.session.open_return_to_title_modal();
+            for (x, y) in [(-64, 288), (1024, 288), (512, -1), (512, 576)] {
+                pointer(app, touch_at(1, TouchPhase::Started, x, y), now);
+                pointer(app, touch_at(1, TouchPhase::Ended, x, y), now);
+                assert!(app.session.overlay.modal.is_some());
+                assert_eq!(app.session.input.active_touch_count(), 0);
+            }
+            pointer(app, touch_at(1, TouchPhase::Started, 0, 20), now);
+            pointer(app, touch_at(1, TouchPhase::Ended, -2, 20), now);
+            pointer(app, touch_at(2, TouchPhase::Started, 417, 370), now);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 0);
+            pointer(app, touch_at(2, TouchPhase::Moved, 510, 370), now);
+            pointer(app, touch_at(2, TouchPhase::Ended, 417, 370), now);
+            assert!(app.session.overlay.modal.is_some());
+            pointer(app, touch_at(3, TouchPhase::Started, 607, 370), now);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 1);
+            pointer(app, touch_at(3, TouchPhase::Ended, 607, 370), now);
+            assert!(app.session.overlay.modal.is_none());
+            assert_quiet_tick(app);
+            assert!(!app.session.game.on_title_screen());
+        });
+    }
+
+    #[test]
+    fn cancelled_or_dragged_modal_touch_restores_keyboard_focus() {
+        with_map("guard_modal_touch_focus", |app| {
+            let now = Instant::now();
+            app.session.open_return_to_title_modal();
+            pointer(app, touch_at(1, TouchPhase::Started, 417, 370), now);
+            assert_eq!(app.session.overlay.modal.as_ref().unwrap().selected, 0);
+            pointer(app, touch_at(1, TouchPhase::Cancelled, 417, 370), now);
+            let modal = app.session.overlay.modal.as_ref().unwrap();
+            assert_eq!(modal.selected, 1);
+            assert_eq!(modal.hover_button, Some(0));
+            assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+
+            pointer(app, touch_at(2, TouchPhase::Started, 417, 370), now);
+            pointer(app, touch_at(2, TouchPhase::Moved, 700, 370), now);
+            pointer(app, touch_at(2, TouchPhase::Ended, 700, 370), now);
+            let modal = app.session.overlay.modal.as_ref().unwrap();
+            assert_eq!(modal.selected, 1);
+            assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+        });
+    }
+
+    #[test]
+    fn guard_modal_keeps_three_button_navigation_and_target_selection() {
+        use crate::ui_state::ModalState;
+        with_pointer_app("guard_more_buttons", |app| {
+            app.session.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 1 }));
+            tap_key(app, KeyCode::ArrowUp);
+            assert_eq!(
+                app.session
+                    .overlay
+                    .modal
+                    .as_ref()
+                    .unwrap()
+                    .confirm_selected(),
+                ModalDecision::Secondary
+            );
+            tap_key(app, KeyCode::ArrowRight);
+            assert_eq!(
+                app.session
+                    .overlay
+                    .modal
+                    .as_ref()
+                    .unwrap()
+                    .confirm_selected(),
+                ModalDecision::Cancel
+            );
+            app.session.overlay.modal = Some(ModalState::new(ModalKind::SelectSavImportTarget {
+                source_path: "test.sav".into(),
+                target_index: 0,
+            }));
+            tap_key(app, KeyCode::ArrowDown);
+            let modal = app.session.overlay.modal.as_ref().unwrap();
+            assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+            assert!(matches!(
+                modal.kind,
+                ModalKind::SelectSavImportTarget {
+                    target_index: 1,
+                    ..
+                }
+            ));
+        });
     }
 
     #[test]
@@ -3550,6 +4733,178 @@ mod tests {
     }
 
     #[test]
+    fn touch_quick_dock_timeout_passes_next_map_tap_and_respects_visibility() {
+        use TouchPhase::{Ended, Started};
+        with_pointer_app("touch_dock_timeout", |app| {
+            let now = Instant::now();
+            app.session.opts.touch_mode = true;
+            let map = app.session.game.current_map.clone().expect("boot map");
+            let _ = app.session.game.start_pages(&map, None);
+            app.session.sync_quick_dock_state();
+            assert!(app.session.quick_dock.visible);
+            for phase in [Started, Ended] {
+                pointer(app, touch_at(1, phase, 970.0, 130.0), now);
+            }
+            assert!(app.session.quick_dock.expanded);
+            assert_eq!(
+                app.session.input.consume_logic_frame_input().mouse_buttons,
+                0
+            );
+            let later = now + Duration::from_secs(7);
+            for phase in [Started, Ended] {
+                pointer(app, touch(2, phase), later);
+            }
+            assert!(!app.session.quick_dock.expanded);
+            let tap = app.session.input.consume_logic_frame_input();
+            assert_eq!((tap.mouse_buttons, tap.mouse_pos), (MOUSE_LEFT, [512, 288]));
+            app.session.config.dock_visible = false;
+            app.session.sync_quick_dock_state();
+            for phase in [Started, Ended] {
+                pointer(app, touch_at(3, phase, 970.0, 130.0), later);
+            }
+            assert!(!app.session.quick_dock.expanded);
+            let tap = app.session.input.consume_logic_frame_input();
+            assert_eq!((tap.mouse_buttons, tap.mouse_pos), (MOUSE_LEFT, [970, 130]));
+        });
+    }
+
+    #[test]
+    fn touch_choice_drag_reaches_wolf_cursor_with_full_signed_notches() {
+        use wolf_format::command::{Command, Slot, Tail};
+        use wolf_vm::program::Program;
+        use TouchPhase::{Ended, Moved, Started};
+
+        with_pointer_app("touch_choice_wheel", |app| {
+            let now = Instant::now();
+            // Game::frame removes orphan prompts without a waiting opcode 102.
+            let cmd = |opcode, arg: Option<i32>, strings| {
+                Slot::Command(Box::new(Command {
+                    param_count: 1 + u8::from(arg.is_some()),
+                    opcode,
+                    params: arg.into_iter().flat_map(i32::to_le_bytes).collect(),
+                    branch_depth: 0,
+                    strings,
+                    tail: Tail::None,
+                }))
+            };
+            let options = (1..=5).map(|i| i.to_string()).collect();
+            let mut slots = vec![cmd(102, Some(5), options)];
+            slots.extend((2..=6).map(|case| cmd(401, Some(case), vec![])));
+            slots.push(cmd(499, None, vec![]));
+            let program = Program::from_slots(1, "choices", slots);
+            app.session
+                .game
+                .vm
+                .start_program(Arc::new(program))
+                .unwrap();
+            app.session.step_logic_only(false);
+            assert!(app.session.game.choices_active());
+            assert_eq!(app.session.game.choice_cursor(), 0);
+            pointer(app, touch_at(1, Started, 512.0, 200.0), now);
+            pointer(app, touch_at(1, Moved, 514.0, 250.0), now);
+            pointer(app, touch_at(1, Moved, 514.0, 300.0), now);
+            pointer(app, touch_at(1, Ended, 514.0, 300.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 2);
+            assert_eq!(app.session.game.mouse_buttons, 0);
+            assert!(app.session.game.choices_active());
+
+            pointer(app, touch_at(2, Started, 512.0, 300.0), now);
+            pointer(app, touch_at(2, Moved, 512.0, 253.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 2);
+            pointer(app, touch_at(2, Moved, 512.0, 250.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 1);
+            pointer(app, touch_at(2, Moved, 512.0, 204.0), now);
+            pointer(app, touch_at(2, Ended, 512.0, 300.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 0);
+            assert_eq!(app.session.game.mouse_buttons, 0);
+            assert!(app.session.game.choices_active());
+        });
+    }
+
+    #[test]
+    fn touch_choice_drag_cancellation_and_edge_swipe_are_exclusive() {
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+        with_pointer_app("touch_choice_cancel", |app| {
+            let now = Instant::now();
+            app.session.game.choices = Some(wolf_game::Choices {
+                options: vec!["A".into(), "B".into()],
+                sources: vec![0, 1],
+                frames: 1,
+            });
+            pointer(app, touch_at(1, Started, 20.0, 200.0), now);
+            assert!(app.edge_swipe.is_tracking());
+            pointer(app, touch_at(1, Moved, 20.0, 300.0), now);
+            assert!(!app.edge_swipe.is_tracking());
+            pointer(app, touch_at(1, Moved, 240.0, 300.0), now);
+            let snap = app.session.input.consume_logic_frame_input();
+            assert_eq!((snap.wheel_delta, snap.mouse_buttons), (-2, 0));
+            pointer(app, touch_at(1, Ended, 240.0, 300.0), now);
+
+            for (x1, x2) in [(20.0, 512.0), (512.0, 20.0)] {
+                pointer(app, touch_at(1, Started, x1, 200.0), now);
+                pointer(app, touch_at(2, Started, x2, 200.0), now);
+                assert!(!app.edge_swipe.is_tracking());
+                pointer(app, touch_at(2, Ended, x2, 200.0), now);
+                pointer(app, touch_at(1, Moved, x1, 300.0), now);
+                pointer(app, touch_at(1, Ended, x1, 300.0), now);
+                let snap = app.session.input.consume_logic_frame_input();
+                assert_eq!((snap.wheel_delta, snap.mouse_buttons), (0, 0));
+            }
+
+            app.session.input.accumulate_wheel(1);
+            pointer(app, touch(1, Started), now);
+            pointer(app, touch_at(1, Moved, 512.0, 388.0), now);
+            app.route_pointer_event(touch(1, Cancelled), now, &|| unreachable!(), |_, _| None);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+            assert_eq!(app.session.input.consume_logic_frame_input().wheel_delta, 1);
+            pointer(app, touch(1, Started), now);
+            pointer(app, touch_at(1, Moved, 512.0, 388.0), now);
+            app.reset_window_input();
+            pointer(app, touch(1, Ended), now);
+            let snap = app.session.input.consume_logic_frame_input();
+            assert_eq!((snap.wheel_delta, snap.mouse_buttons), (0, 0));
+        });
+    }
+
+    #[test]
+    fn touch_choice_drag_respects_dock_dialogue_and_overlay_ownership() {
+        use TouchPhase::{Ended, Moved, Started};
+        with_pointer_app("touch_choice_ownership", |app| {
+            let now = Instant::now();
+            app.session.game.choices = None;
+            app.session.game.messages.push(wolf_game::Message {
+                text: "A".into(),
+                face: None,
+                frames: 1,
+            });
+            let drag = |app: &mut DesktopApp, x: f64| {
+                pointer(app, touch_at(1, Started, x, 130.0), now);
+                pointer(app, touch_at(1, Moved, x, 230.0), now);
+                pointer(app, touch_at(1, Ended, x, 230.0), now);
+                let snap = app.session.input.consume_logic_frame_input();
+                assert_eq!((snap.wheel_delta, snap.mouse_buttons), (0, 0));
+            };
+            drag(app, 512.0);
+            app.session.game.choices = Some(wolf_game::Choices {
+                options: vec!["A".into(), "B".into()],
+                sources: vec![0, 1],
+                frames: 1,
+            });
+            app.session.quick_dock.visible = true;
+            drag(app, 970.0);
+            assert!(app.session.quick_dock.expanded);
+            app.session.quick_dock.reset_input();
+            app.session.overlay.backlog.open = true;
+            drag(app, 512.0);
+            assert!(app.session.overlay.backlog.open);
+        });
+    }
+
+    #[test]
     fn touch_latency_tracks_current_dock_or_game_contacts_only() {
         with_pointer_app("touch_ownership", |app| {
             let now = Instant::now();
@@ -3644,6 +4999,111 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn desktop_parity_quick_settings_tab_steps_the_next_row_and_wraps() {
+        use crate::ui_state::QuickSettingsRow;
+
+        with_pointer_app("quick_settings_tab", |app| {
+            assert!(app.session.toggle_quick_settings());
+            let eye_care = app.session.config.eye_care;
+            let scale = app.session.config.scale_mode;
+            let mut input = app.shell_input(&|| panic!("unexpected exit"));
+            input.handle_overlay_key(KeyCode::Tab);
+            assert_eq!(input.session.overlay.quick_settings.cursor, 1);
+            input.handle_overlay_key(KeyCode::ArrowRight);
+            assert_eq!(input.session.config.scale_mode, scale.next());
+            assert_eq!(input.session.config.eye_care, eye_care);
+            for _ in 1..QuickSettingsRow::COUNT {
+                input.handle_overlay_key(KeyCode::Tab);
+            }
+            assert_eq!(input.session.overlay.quick_settings.cursor, 0);
+            assert!(!accept_key_press(
+                PhysicalKey::Code(KeyCode::Tab),
+                false,
+                true
+            ));
+        });
+    }
+
+    #[test]
+    fn desktop_parity_title_samples_logic_and_presents_independently() {
+        with_pointer_app("title_fps", |app| {
+            assert_eq!(
+                app.window_title_text(),
+                format!("{BASE_WINDOW_TITLE}    F4:Change Display / F8:Change Info")
+            );
+            let start = app.title_fps.since;
+            for _ in 0..30 {
+                app.session.step_logic_only(false);
+            }
+            app.session.presented_frames += 60;
+            assert!(!app
+                .title_fps
+                .update(start + Duration::from_millis(499), &app.session));
+            assert!(app
+                .title_fps
+                .update(start + Duration::from_millis(500), &app.session));
+
+            app.session.config.show_fps_title = true;
+            app.session.set_available_fps_tiers(vec![60, 120]);
+            if app.session.effective_target_fps == 60 {
+                app.session.cycle_fps_tier();
+            }
+            let info = app.window_title_text();
+            assert!(info.contains("[ScreenFPS120/InnerFPS60]"));
+            assert!(info.contains("High Spec/Smooth(Change w/ F5)"));
+            assert!(info.contains("[120 FPS]"));
+            assert!(info.contains("F8:Change Info"));
+            app.session.cycle_fps_tier();
+            assert!(app.window_title_text().contains("[60 FPS]"));
+
+            app.session.effective_target_fps = 30;
+            for _ in 0..30 {
+                app.session.step_logic_only(false);
+            }
+            app.session.presented_frames += 15;
+            assert!(app
+                .title_fps
+                .update(start + Duration::from_millis(1500), &app.session));
+            let info = app.window_title_text();
+            assert!(info.contains("[ScreenFPS15/InnerFPS30]"));
+            assert!(info.contains("Med Spec/Normal"));
+            app.session.effective_target_fps = 15;
+            assert!(app.window_title_text().contains("Low Spec/Rough"));
+        });
+    }
+
+    #[test]
+    fn desktop_parity_title_excludes_suspension_and_previous_refresh_tier() {
+        with_pointer_app("title_fps_resume", |app| {
+            app.session.set_available_fps_tiers(vec![60, 120]);
+            app.sync_target_fps_application(true);
+            app.session.step_logic_only(false);
+            app.session.presented_frames += 3;
+            app.title_fps.since -= Duration::from_secs(30);
+
+            app.sync_target_fps_application(true);
+            let end = app.next_render + Duration::from_millis(500);
+            for _ in 0..30 {
+                app.session.step_logic_only(false);
+            }
+            app.sync_target_fps_application(false);
+            assert!(app.title_fps.update(end, &app.session));
+            assert_eq!((app.title_fps.screen, app.title_fps.inner), (0, 60));
+
+            app.session.presented_frames += 10;
+            let previous = app.session.effective_target_fps;
+            app.session.cycle_fps_tier();
+            assert_ne!(app.session.effective_target_fps, previous);
+            app.sync_target_fps_application(false);
+            assert_eq!((app.title_fps.screen, app.title_fps.inner), (0, 0));
+            app.session.presented_frames += 4;
+            let end = app.next_render + Duration::from_millis(500);
+            assert!(app.title_fps.update(end, &app.session));
+            assert_eq!((app.title_fps.screen, app.title_fps.inner), (8, 0));
+        });
     }
 
     #[test]
@@ -3847,6 +5307,24 @@ mod tests {
         // Returning to a previous size after a change records again.
         assert!(should_record_resize(&mut last, 1024, 576));
         assert_eq!(last, Some((1024, 576)));
+    }
+
+    #[test]
+    fn duplicate_system_back_cannot_dismiss_a_new_return_prompt() {
+        with_pointer_app("back_dedup", |app| {
+            let map = app.session.game.current_map.clone().expect("boot map");
+            app.session.game.start_pages(&map, None);
+            let at = Instant::now();
+            app.handle_system_back(at);
+            app.handle_system_back(at + Duration::from_millis(10));
+            assert!(matches!(
+                app.session.overlay.modal.as_ref().map(|m| &m.kind),
+                Some(crate::ui_state::ModalKind::ConfirmReturnToTitle)
+            ));
+            app.handle_system_back(at + BACK_DEDUP_WINDOW);
+            assert!(!app.session.overlay.any_blocking_overlay());
+            assert_eq!(app.session.input.consume_logic_frame_input().key_bits, 0);
+        });
     }
 
     #[test]

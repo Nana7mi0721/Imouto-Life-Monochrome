@@ -11,7 +11,7 @@ use winit::keyboard::KeyCode;
 use wolf_game::key;
 
 use crate::app::ShellInput;
-use crate::input::{route_escape_with_root_title, EscapeAction, MOUSE_LEFT, MOUSE_RIGHT};
+use crate::input::{MOUSE_LEFT, MOUSE_RIGHT};
 use crate::session::ShellSession;
 use crate::ui_state::ModalKind;
 
@@ -454,6 +454,8 @@ pub enum GamepadAction {
 /// Per-frame output produced by [`GamepadRouter::update`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GamepadFrameDelta {
+    /// Physical button edge, including unmapped buttons but excluding analog axes.
+    pub button_pressed: bool,
     /// Only D-pad and confirm are levels. Cancel must be routed once via the B edge.
     pub wolf_keys: u32,
     /// True while `RT` is latched pressed (caller routes this through
@@ -528,9 +530,11 @@ pub struct GamepadRouter {
     awaiting_neutral: bool,
     modal_kind: Option<std::mem::Discriminant<ModalKind>>,
     awaiting_center: bool,
+    suppress_rt: bool,
     held_keys: u32,
     prev_a: bool,
     prev_b: bool,
+    prev_x: bool,
     prev_y: bool,
     prev_lb: bool,
     prev_rb: bool,
@@ -561,9 +565,11 @@ impl GamepadRouter {
             awaiting_neutral: false,
             modal_kind: None,
             awaiting_center: false,
+            suppress_rt: false,
             held_keys: 0,
             prev_a: false,
             prev_b: false,
+            prev_x: false,
             prev_y: false,
             prev_lb: false,
             prev_rb: false,
@@ -618,6 +624,11 @@ impl GamepadRouter {
         }
 
         self.sync_modal(shell.session);
+        let hidden = shell.session.overlay.clean_view;
+        if hidden {
+            self.cursor.hide();
+            self.awaiting_center = true;
+        }
         if self.awaiting_center {
             self.awaiting_center = compute_velocity(snap.right_stick, 1.0) != [0.0, 0.0];
             snap.right_stick = [0.0, 0.0];
@@ -632,21 +643,18 @@ impl GamepadRouter {
 
         // One destination per tick: a chord cannot dismiss a panel and then
         // activate a button underneath it, or move and confirm a modal at once.
-        if delta.toggle_quick_settings {
+        if hidden {
+            if delta.button_pressed {
+                shell.session.restore_clean_view();
+            }
+        } else if delta.toggle_quick_settings {
             shell.session.toggle_quick_settings();
         } else if delta.cancel_pressed {
             let session = &mut shell.session;
-            let ctx = session.overlay.escape_context(
-                session.game.in_submenu(),
-                session.game.save_grid_open(),
-                session.game.on_title_screen(),
-            );
-            if route_escape_with_root_title(ctx, session.game.is_on_root_title_menu())
-                == EscapeAction::ForwardCancelToGame
-            {
-                forward = key::CANCEL;
-            } else {
+            if blocking || session.overlay.clean_view {
                 session.handle_escape();
+            } else {
+                forward = key::CANCEL;
             }
         } else if delta.toggle_backlog {
             if snap.back && shell.session.overlay.quick_settings.open {
@@ -683,6 +691,23 @@ impl GamepadRouter {
 
         let session = &mut shell.session;
         let blocked_now = session.overlay.any_blocking_overlay();
+        // Keep physical edge history while swallowing a wake chord. A held trigger
+        // is a level, so it must return to rest before it can request skip again.
+        if hidden || session.overlay.clean_view {
+            self.cursor.hide();
+            if !hidden {
+                self.awaiting_center = compute_velocity(snap.right_stick, 1.0) != [0.0, 0.0];
+            }
+            self.suppress_rt = delta.raw_skip_held;
+            session.input.clear_gamepad();
+            session.set_gamepad_cursor_overlay(None);
+            session.set_gamepad_skip_held(false);
+            if was_held {
+                session.update_release_guard(physical_confirm_held || self.confirm_or_left_held());
+            }
+            return delta.button_pressed || was_visible;
+        }
+        self.suppress_rt &= delta.raw_skip_held;
         if blocking || blocked_now {
             session.input.clear_gamepad();
         }
@@ -702,7 +727,7 @@ impl GamepadRouter {
             self.cursor.alpha(),
             self.cursor.pressed(),
         )));
-        session.set_gamepad_skip_held(delta.raw_skip_held && !blocked_now);
+        session.set_gamepad_skip_held(delta.raw_skip_held && !blocked_now && !self.suppress_rt);
         if was_held || (blocking && !blocked_now) {
             session.update_release_guard(physical_confirm_held || self.confirm_or_left_held());
         }
@@ -834,6 +859,15 @@ impl GamepadRouter {
         if snap.a && !self.a_cursor_held {
             wolf_keys |= key::OK;
         }
+        let button_pressed = wolf_keys & !self.held_keys != 0
+            || a_down
+            || b_down
+            || (snap.x && !self.prev_x)
+            || y_down
+            || lb_down
+            || rb_down
+            || back_down
+            || start_down;
         self.held_keys = wolf_keys;
 
         let toggle_backlog = if lb_down || back_down {
@@ -887,6 +921,7 @@ impl GamepadRouter {
 
         self.prev_a = snap.a;
         self.prev_b = snap.b;
+        self.prev_x = snap.x;
         self.prev_y = snap.y;
         self.prev_lb = snap.lb;
         self.prev_rb = snap.rb;
@@ -894,6 +929,7 @@ impl GamepadRouter {
         self.prev_start = snap.start;
 
         GamepadFrameDelta {
+            button_pressed,
             wolf_keys,
             raw_skip_held: rt_now,
             cursor_left_down,

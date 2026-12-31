@@ -250,7 +250,7 @@ struct CentralEntryRecord<'a> {
 /// Packs `(name, payload)` pairs into a standard RFC-compliant ZIP archive.
 ///
 /// Uses Deflate (method 8) with [`Compression::default()`] when compression shrinks
-/// the payload, and falls back to Stored (method 0) otherwise. Sets UTF-8 bit 11
+/// the payload within the import ratio limit, or Stored (method 0). Sets UTF-8 bit 11
 /// (`0x0800`) on all headers and writes accurate CRC-32 values and sizes.
 pub fn write_zip_entries(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     if entries.len() > MAX_ZIP_ENTRIES {
@@ -359,7 +359,15 @@ fn compress_zip_payload(data: &[u8], name: &str) -> Result<(u16, Vec<u8>), Strin
     let deflated = encoder
         .finish()
         .map_err(|err| format!("failed to finalize compression for {name:?}: {err}"))?;
-    if deflated.len() < data.len() {
+    if deflated.len() < data.len()
+        && check_compression_ratio(
+            ZIP_METHOD_DEFLATE,
+            deflated.len() as u64,
+            data.len() as u64,
+            name,
+        )
+        .is_ok()
+    {
         Ok((ZIP_METHOD_DEFLATE, deflated))
     } else {
         Ok((ZIP_METHOD_STORED, data.to_vec()))
@@ -996,6 +1004,28 @@ pub fn export_save_zip(save_dir: &Path, dest_zip: &Path) -> Result<TransferRepor
     export_save_zip_bounded(save_dir, dest_zip, MAX_ARCHIVE_BYTES)
 }
 
+fn check_zip_destination(dest: &Path) -> Result<(), String> {
+    // Existing Windows short names can refer to a long slot or backup filename.
+    let resolved = match dest.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => dest.to_owned(),
+        Err(err) => return Err(format!("无法确认导出位置：{err}")),
+    };
+    let name = resolved
+        .file_name()
+        .ok_or("未选择导出文件。")?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let base = name
+        .strip_suffix(".prev")
+        .or_else(|| name.strip_suffix(".tmp"))
+        .unwrap_or(&name);
+    if is_transferable_save_name(base) || base == BG_RESUME_FILENAME {
+        return Err("不能将 ZIP 导出到存档或其备份文件，请另选位置。".into());
+    }
+    Ok(())
+}
+
 /// Exports all transferable `.sav` files (`System.sav` and `SaveDataNN.sav`) from
 /// `save_dir` into a standard ZIP archive written atomically to `dest_zip`, rejecting
 /// archives larger than `max_bytes` before touching `dest_zip`.
@@ -1011,6 +1041,7 @@ pub fn export_save_zip_bounded(
         ));
     }
 
+    check_zip_destination(dest_zip)?;
     let saves = collect_transferable_saves(save_dir)?;
     if saves.is_empty() {
         return Err(format!(
@@ -1021,20 +1052,25 @@ pub fn export_save_zip_bounded(
 
     let mut entries = Vec::with_capacity(saves.len());
     let mut written_files = Vec::with_capacity(saves.len());
+    let mut remaining = MAX_ARCHIVE_BYTES;
     for (canonical_name, path) in saves {
-        let bytes = read_file_bounded(&path, MAX_SAV_BYTES, &canonical_name)?;
+        let bytes = read_file_bounded(&path, MAX_SAV_BYTES.min(remaining), &canonical_name)?;
+        remaining -= bytes.len();
+        validate_save_bytes(&bytes, &canonical_name)?;
         written_files.push(canonical_name.clone());
         entries.push((canonical_name, bytes));
     }
 
     let zip_bytes = write_zip_entries(&entries)?;
+    let max_bytes = max_bytes.min(MAX_ARCHIVE_BYTES);
     if zip_bytes.len() > max_bytes {
         return Err(format!(
             "exported zip archive exceeds maximum allowed size of {max_bytes} bytes ({} bytes)",
             zip_bytes.len()
         ));
     }
-    write_bytes_atomic(dest_zip, &zip_bytes)?;
+    // A failed rename must leave the player's previous archive at its original path.
+    write_bytes_with_swap_fallback(dest_zip, &zip_bytes, false)?;
 
     Ok(TransferReport {
         written_files,
@@ -1523,9 +1559,10 @@ fn collect_transferable_saves(save_dir: &Path) -> Result<Vec<(String, PathBuf)>,
         let Some(canonical) = canonical_transferable_save_name(&file_name) else {
             continue;
         };
-        if seen.insert(canonical.clone()) {
-            out.push((canonical, entry.path()));
+        if !seen.insert(canonical.clone()) {
+            return Err(format!("存档有同名文件，请先核对 {canonical}。"));
         }
+        out.push((canonical, entry.path()));
     }
 
     out.sort_by(|a, b| compare_save_names(&a.0, &b.0));
@@ -1628,6 +1665,14 @@ fn is_symlink_path(path: &Path) -> bool {
 /// Atomically writes raw bytes to `target` via a unique `create_new` sibling `.tmp`
 /// file, `sync_all`, rename, and best-effort parent directory fsync. Rejects symlinks.
 pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_with_swap_fallback(target, bytes, true)
+}
+
+fn write_bytes_with_swap_fallback(
+    target: &Path,
+    bytes: &[u8],
+    allow_swap: bool,
+) -> Result<(), String> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             format!(
@@ -1681,7 +1726,7 @@ pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), Stri
 
     let rename_res = match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
-        Err(_) if !is_symlink_path(target) && target.is_file() => {
+        Err(_) if allow_swap && !is_symlink_path(target) && target.is_file() => {
             let swap_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
@@ -2049,6 +2094,228 @@ mod tests {
         assert!(backup_dirs.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn current_save_pair() -> (Vec<u8>, Vec<u8>) {
+        let mut save = SaveFile::parse(&synthetic_valid_save("system")).unwrap();
+        save.file_version = SAVE_VERSION;
+        save.part1.auto_tiles.resize(15, vec![]);
+        save.part1.tail_vars = vec![0; 11];
+        save.part3.var3 = 3;
+        save.part3.row_counts = vec![302, 4, 7];
+        save.part3.row_words = vec![0; 313];
+        let system = save.to_bytes_rebuilt().unwrap();
+
+        save.part1.map_width = 64;
+        save.part1.map_height = 36;
+        save.part1.objects.push(save.part4.lead.clone());
+        save.vardb.type_count = SLOT_SCHEMA.len() as u32;
+        save.vardb.types = SLOT_SCHEMA
+            .into_iter()
+            .map(|field_count| wolf_save::vardb::VariableType {
+                unknown: -2,
+                dis: 0,
+                field_count,
+                config: vec![0; field_count as usize],
+                row_count: 0,
+                rows: vec![],
+            })
+            .collect();
+        (system, save.to_bytes_rebuilt().unwrap())
+    }
+
+    #[test]
+    fn zip_export_checks_and_reimports_current_system_and_slot_verbatim() {
+        let root = unique_temp_dir("export_current");
+        let save = root.join("Save");
+        let restored = root.join("Restored");
+        fs::create_dir(&save).unwrap();
+        let (system, slot) = current_save_pair();
+        fs::write(save.join("system.SAV"), &system).unwrap();
+        fs::write(save.join("savedata01.sav"), &slot).unwrap();
+        let dest = save.join("backup.zip");
+        fs::write(&dest, b"old backup").unwrap();
+        let report = export_save_zip(&save, &dest).unwrap();
+        assert_eq!(report.written_files, ["System.sav", "SaveData01.sav"]);
+        assert_eq!(inspect_save_zip(&dest), Ok(2));
+        assert!(
+            !preview_save_zip(&restored, &dest)
+                .unwrap()
+                .compatibility_warning
+        );
+        import_save_zip(&restored, &dest).unwrap();
+        assert_eq!(fs::read(restored.join("System.sav")).unwrap(), system);
+        assert_eq!(fs::read(restored.join("SaveData01.sav")).unwrap(), slot);
+
+        let mut warned = slot;
+        warned[2] ^= 1;
+        fs::write(save.join("savedata01.sav"), &warned).unwrap();
+        export_save_zip(&save, &dest).unwrap();
+        let preview = preview_save_zip(&restored, &dest).unwrap();
+        assert_eq!(preview.checksum_warning_files, ["SaveData01.sav"]);
+        assert_eq!(
+            read_zip_entries(&fs::read(&dest).unwrap()).unwrap()[1].1,
+            warned
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zip_export_rejects_bad_saves_without_touching_sources_or_previous_archive() {
+        let root = unique_temp_dir("export_bad");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        let (system, slot) = current_save_pair();
+        let dest = root.join("existing.zip");
+        fs::write(save.join("System.sav"), &system).unwrap();
+        fs::write(save.join("SaveData01.sav"), &slot).unwrap();
+        export_save_zip(&save, &dest).unwrap();
+        let original = fs::read(&dest).unwrap();
+        let mut foreign = SaveFile::parse(&system).unwrap();
+        foreign.name = "Other game".into();
+        let mut wrong_map = SaveFile::parse(&slot).unwrap();
+        wrong_map.part1.map_width = 1;
+
+        for (name, bytes) in [
+            ("SaveData02.sav", vec![]),
+            ("SaveData02.sav", b"not-a-sav".to_vec()),
+            ("SaveData02.sav", slot[..slot.len() - 1].to_vec()),
+            ("SaveData02.sav", system.clone()),
+            ("SaveData02.sav", wrong_map.to_bytes_rebuilt().unwrap()),
+            ("System.sav", system[..50].to_vec()),
+            ("System.sav", foreign.to_bytes().unwrap()),
+            ("System.sav", slot.clone()),
+            ("SaveData02.sav", vec![0; MAX_SAV_BYTES + 1]),
+        ] {
+            let path = save.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let err = export_save_zip(&save, &dest).expect_err(name);
+            assert!(err.contains(name), "{err}");
+            if bytes.len() > MAX_SAV_BYTES {
+                assert!(err.contains("exceeds maximum allowed size"), "{err}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read(&dest).unwrap(), original);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+            if name == "System.sav" {
+                fs::write(&path, &system).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(fs::read(save.join("System.sav")).unwrap(), system);
+            assert_eq!(fs::read(save.join("SaveData01.sav")).unwrap(), slot);
+            assert_eq!(fs::read_dir(&save).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zip_export_stores_payloads_that_would_exceed_the_import_ratio_limit() {
+        let entries = vec![("SaveData01.sav".into(), vec![0; 256 * 1024])];
+        let zip = write_zip_entries(&entries).unwrap();
+        assert_eq!(read_u16_le(&zip, 8), Some(ZIP_METHOD_STORED));
+        assert_eq!(read_zip_entries(&zip).unwrap(), entries);
+    }
+
+    #[test]
+    fn zip_export_enforces_the_archive_limit_before_replacement() {
+        let root = unique_temp_dir("export_limit");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        let bytes = synthetic_valid_save("source");
+        fs::write(save.join("System.sav"), &bytes).unwrap();
+        let dest = root.join("backup.zip");
+        fs::write(&dest, b"previous backup").unwrap();
+        let size = write_zip_entries(&[("System.sav".into(), bytes.clone())])
+            .unwrap()
+            .len();
+        let err = export_save_zip_bounded(&save, &dest, size - 1).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
+        assert_eq!(fs::read(save.join("System.sav")).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        export_save_zip_bounded(&save, &dest, size).unwrap();
+        assert_eq!(inspect_save_zip(&dest), Ok(1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zip_export_preserves_read_only_backup_on_rename_failure() {
+        let root = unique_temp_dir("export_readonly");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        fs::write(save.join("System.sav"), synthetic_valid_save("source")).unwrap();
+        let dest = root.join("backup.zip");
+        fs::write(&dest, b"previous backup").unwrap();
+        let original = fs::metadata(&dest).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&dest, read_only).unwrap();
+        let result = export_save_zip(&save, &dest);
+        fs::set_permissions(&dest, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zip_export_never_replaces_saves_or_recovery_files() {
+        let root = unique_temp_dir("export_target");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        let (system, slot) = current_save_pair();
+        fs::write(save.join("System.sav"), &system).unwrap();
+        fs::write(save.join("SaveData01.sav"), &slot).unwrap();
+        let backup = create_save_backup(&save).unwrap().unwrap();
+        fs::write(save.join("SaveData01.sav.prev"), b"previous").unwrap();
+        fs::write(save.join("SaveData01.sav.tmp"), b"pending").unwrap();
+        fs::write(save.join("SYSTEM.SAV.PREV"), b"previous system").unwrap();
+        fs::write(save.join(BG_RESUME_FILENAME), b"resume").unwrap();
+        for path in [
+            save.join("System.sav"),
+            save.join("..").join("Save").join("SaveData01.sav"),
+            save.join("SaveData01.sav.prev"),
+            save.join("SaveData01.sav.tmp"),
+            save.join("SYSTEM.SAV.PREV"),
+            save.join(BG_RESUME_FILENAME),
+            backup.join("SaveData01.sav"),
+        ] {
+            let before = fs::read(&path).unwrap();
+            assert!(export_save_zip(&save, &path).is_err(), "{}", path.display());
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+        assert_eq!(fs::read_dir(&save).unwrap().count(), 6);
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_export_rejects_case_variant_duplicate_saves_and_preserves_backup() {
+        let root = unique_temp_dir("export_case_duplicate");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        let (_, slot) = current_save_pair();
+        let canonical_path = save.join("SaveData01.sav");
+        let case_variant_path = save.join("savedata01.sav");
+        fs::write(&canonical_path, &slot).unwrap();
+        fs::write(&case_variant_path, &slot).unwrap();
+
+        let dest = root.join("backup.zip");
+        fs::write(&dest, b"previous backup").unwrap();
+        let err = export_save_zip(&save, &dest).expect_err("duplicate save names must fail");
+        assert!(
+            err.contains("存档有同名文件") && err.contains("SaveData01.sav"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"previous backup");
+        assert_eq!(fs::read(&canonical_path).unwrap(), slot);
+        assert_eq!(fs::read(&case_variant_path).unwrap(), slot);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

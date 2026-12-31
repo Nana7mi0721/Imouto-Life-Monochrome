@@ -172,6 +172,20 @@ impl FrontendConfig {
     /// keys (`filter_mode`, `touch_dock`, `window_position`) are also accepted.
     #[must_use]
     pub fn parse(text: &str) -> Self {
+        Self::parse_with_scale(text, ScalePreset::parse)
+    }
+
+    fn parse_godot(text: &str) -> Self {
+        let mut cfg = Self::parse_with_scale(text, |value| match value {
+            "0" => Some(ScalePreset::FitNearest),
+            "1" => Some(ScalePreset::FitLinear),
+            _ => ScalePreset::parse(value),
+        });
+        cfg.migrated_from_godot = true;
+        cfg
+    }
+
+    fn parse_with_scale(text: &str, parse_scale: fn(&str) -> Option<ScalePreset>) -> Self {
         let mut cfg = Self::default();
         let mut in_frontend_section = true;
 
@@ -201,7 +215,7 @@ impl FrontendConfig {
                     }
                 }
                 "scale_mode" => {
-                    if let Some(scale) = ScalePreset::parse(val) {
+                    if let Some(scale) = parse_scale(val) {
                         cfg.scale_mode = scale;
                     }
                 }
@@ -330,6 +344,24 @@ impl FrontendConfig {
         Self::load(path).unwrap_or_default()
     }
 
+    pub(crate) fn load_or_migrate(
+        path: &Path,
+        legacy_godot: Option<&Path>,
+        headless: bool,
+    ) -> Self {
+        if path.is_file() {
+            return Self::load_or_default(path);
+        }
+        let Some(text) = legacy_godot.and_then(|legacy| fs::read_to_string(legacy).ok()) else {
+            return Self::default();
+        };
+        let migrated = Self::parse_godot(&text);
+        if !headless {
+            let _ = migrated.save_atomic(path);
+        }
+        migrated
+    }
+
     /// Atomically writes `frontend.cfg` via a sibling `.tmp` file and rename.
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
         write_text_atomic(path, &self.serialize())
@@ -448,7 +480,7 @@ pub fn legacy_godot_config_in_appdata(appdata: &Path) -> PathBuf {
     appdata
         .join("Godot")
         .join("app_userdata")
-        .join("妹！生活 ～单色～")
+        .join(crate::platform::LEGACY_GODOT_APP_NAME)
         .join(CONFIG_FILENAME)
 }
 
@@ -653,9 +685,9 @@ touch_dock=1
 remember_window=1
 window_position=\"100,200,1024,576\"
 ";
-        let parsed = FrontendConfig::parse(legacy);
+        let parsed = FrontendConfig::parse_godot(legacy);
         assert_eq!(parsed.eye_care, EyeCarePreset::Night);
-        assert_eq!(parsed.scale_mode, ScalePreset::FitNearest);
+        assert_eq!(parsed.scale_mode, ScalePreset::FitLinear);
         assert_eq!(parsed.auto_save_slot, None);
         assert!(!parsed.dock_visible);
         assert!(parsed.remember_window);
@@ -910,6 +942,64 @@ window_position=\"vector2i(-50, 40)\"
             ..FrontendConfig::default()
         };
         assert!(overflow.serialize().contains("auto_save_slot=20\n"));
+    }
+
+    #[test]
+    fn desktop_parity_godot_scale_migrates_only_from_the_discovered_file() {
+        use crate::platform::paths::{PathEnvironment, PathLayout};
+
+        let dir = unique_temp_dir("godot_scale");
+        let env = PathEnvironment {
+            cwd: dir.clone(),
+            exe_dir: dir.clone(),
+            app_data: Some(dir.join("Roaming")),
+            local_app_data: Some(dir.join("Local")),
+            ..Default::default()
+        };
+        fs::write(dir.join("CommonEvent.dat"), []).unwrap();
+        let mut opts = LaunchOptions {
+            data_root: Some(dir.clone()),
+            ..Default::default()
+        };
+        let paths = env.resolve(PathLayout::Windows, &opts).unwrap();
+        let legacy = dir.join("Roaming/Godot/app_userdata/妹！生活 ～单色～/frontend.cfg");
+        assert_eq!(paths.legacy_config.as_deref(), Some(legacy.as_path()));
+        let current = paths.config_dir.join(CONFIG_FILENAME);
+        let load = |headless| {
+            FrontendConfig::load_or_migrate(&current, paths.legacy_config.as_deref(), headless)
+        };
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "[frontend]\nscale_mode=0\n").unwrap();
+        assert_eq!(load(true).scale_mode, ScalePreset::FitNearest);
+        assert!(!current.exists());
+
+        let old_text = "[frontend]\nscale_mode=1\n[other]\nscale_mode=0\n";
+        fs::write(&legacy, old_text).unwrap();
+        let migrated = load(false);
+        assert!(migrated.migrated_from_godot);
+        assert_eq!(migrated.scale_mode, ScalePreset::FitLinear);
+        assert_eq!(FrontendConfig::load(&current).unwrap(), migrated);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), old_text);
+
+        for (value, expected) in [
+            ("0", ScalePreset::Integer),
+            ("1", ScalePreset::FitNearest),
+            ("2", ScalePreset::FitLinear),
+        ] {
+            let text = format!("[frontend]\nmigrated_from_godot=true\nscale_mode={value}\n");
+            fs::write(&current, text).unwrap();
+            assert_eq!(load(false).scale_mode, expected);
+            let cli = crate::cli::parse_args([format!("--scale={value}")]).unwrap();
+            assert_eq!(cli.scale, Some(expected));
+            let overrides = CliConfigOverrides::from_launch_options(&cli);
+            let runtime = overrides.apply(&migrated);
+            assert_eq!(runtime.scale_mode, expected);
+            assert_eq!(overrides.merge_for_save(&migrated, &runtime), migrated);
+        }
+        opts.config_dir = Some(dir.join("explicit"));
+        let explicit = env.resolve(PathLayout::Windows, &opts).unwrap();
+        assert!(explicit.legacy_config.is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -41,10 +41,12 @@ DATA = "usr/share/ImoutoLifeMonochrome/Data"
 DESKTOP = "ImoutoLife.desktop"
 ICON = "ImoutoLife.png"
 EXECUTABLES = {"AppRun", DESKTOP, EXE}
+SQUASHFS_NO_XATTRS = 0x0200
+GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
 INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "linux-shell", MANIFEST,
           "tools/build-shell-linux.sh", "tools/package-shell-linux.sh",
           "tools/package/linux_bundle.py", "tools/package/release_data.py")
-TOOLS = {"git", "cargo", "readelf", "desktop-file-validate", "unsquashfs"}
+TOOLS = {"git", "cargo", "readelf", "desktop-file-validate", "unsquashfs", "docker"}
 
 
 class Invalid(ValueError):
@@ -295,6 +297,8 @@ def elf_layout(raw: bytes, *, runtime=False):
     require(max(sh + ss * sn, sum(sections[-1][4:6])) == len(raw), "unexpected ELF trailer")
     for tag, perm, off, addr, _, length, mem, align in segments:
         require(off + length <= len(raw), "truncated ELF segment")
+        if tag == 2:
+            require(length % 16 == 0, "invalid ELF dynamic table")
         if tag == 1:
             # Linux maps x86_64 loads on 4 KiB boundaries even for smaller p_align.
             require(length <= mem and addr + mem < 1 << 64 and addr % 4096 == off % 4096
@@ -467,7 +471,7 @@ def tar_entries(stem: str, payload: dict[str, bytes]):
 
 
 def make_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
-    with path.open("xb") as out, gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as gz:
+    with path.open("xb") as out, gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tar:
             for item, body in tar_entries(stem, payload):
                 tar.addfile(item, io.BytesIO(body))
@@ -476,7 +480,11 @@ def make_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
 
 def verify_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
     # Compare canonical PAX headers as well as contents, including otherwise hidden records.
-    mode(checked(path), 0o644)
+    before = checked(path)
+    mode(before, 0o644)
+    with path.open("rb") as source:
+        require(os.path.samestat(before, os.fstat(source.fileno())), "archive replaced")
+        require(source.read(len(GZIP_HEADER)) == GZIP_HEADER, "unexpected gzip header")
     with gzip.open(path, "rb") as gz:
         for item, body in tar_entries(stem, payload):
             header = item.tobuf(tarfile.PAX_FORMAT, encoding="utf-8")
@@ -485,6 +493,7 @@ def verify_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
                     and gz.read(len(padding)) == padding, "unexpected tar member, mode or content")
         end = 1024 + (-(gz.tell() + 1024) % tarfile.RECORDSIZE)
         require(gz.read(end + 1) == bytes(end), "unexpected tar trailer")
+    require(os.path.samestat(before, checked(path)), "archive replaced")
 
 
 def runtime_slot(runtime: bytes) -> int:
@@ -502,23 +511,22 @@ def image_header(path: Path, runtime: bytes, count: int) -> None:
         prefix = stream.read(len(runtime))
         require(prefix[:slot] == runtime[:slot] and prefix[slot + 16:] == runtime[slot + 16:],
                 "AppImage does not contain the selected runtime")
-        # appimagetool fills .digest_md5 after appending SquashFS. SHA-256 pins the whole file.
-        checksum = hashlib.md5(runtime, usedforsecurity=False)
+        # The legacy embedded MD5 follows libappimage-specific section rules.
+        # The package receipt pins the complete file with SHA-256.
+        require(any(prefix[slot:slot + 16]), "missing AppImage digest")
         start = stream.read(96)
         fields = struct.unpack("<5I6H8Q", start)
         used = fields[12]
         size = path.stat().st_size - len(runtime)
         require(start[:4] == b"hsqs" and fields[1] == count and fields[9:11] == (4, 0)
                 and fields[5] in (1, 2, 3, 4, 5, 6) and 12 <= fields[6] <= 20
-                and fields[3] == 1 << fields[6] and 96 <= fields[15] < fields[16] < used
+                and fields[3] == 1 << fields[6] and fields[7] & SQUASHFS_NO_XATTRS
+                and fields[14] == 0xffffffffffffffff
+                and 96 <= fields[15] < fields[16] < used
                 and used <= size and size in (used, (used + 4095) & ~4095),
                 "invalid SquashFS at Type 2 ELF boundary")
-        checksum.update(start)
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            checksum.update(block)
         stream.seek(len(runtime) + used)
-        require(not any(stream.read()) and checksum.digest() == prefix[slot:slot + 16],
-                "AppImage digest or SquashFS padding mismatch")
+        require(not any(stream.read()), "nonzero SquashFS padding")
 
 
 def verify_pseudo(raw: bytes, payload: dict[str, bytes]) -> None:
@@ -536,7 +544,9 @@ def verify_pseudo(raw: bytes, payload: dict[str, bytes]) -> None:
         if name in payload:
             body = payload[name]
             offset = cursor - start - len(marker)
-            require(match[2] == "R" and match[4] in (f" {len(body)} {offset} 0", f" {len(body)} {offset} 1")
+            # Squashfs-tools 4.5 omits the sparse flag introduced in later pseudo files.
+            fields = f" {len(body)} {offset}"
+            require(match[2] == "R" and match[4] in (fields, fields + " 0", fields + " 1")
                     and raw.startswith(body, cursor), "SquashFS payload differs from inputs")
             cursor += len(body)
         else:
@@ -544,12 +554,30 @@ def verify_pseudo(raw: bytes, payload: dict[str, bytes]) -> None:
     require(not remaining and cursor == len(raw), "incomplete or extra SquashFS data")
 
 
+def audit_image() -> str:
+    image = os.environ.get("IMOUTO_LINUX_AUDIT_IMAGE", "")
+    require(not image or re.fullmatch(r"[a-z0-9][a-z0-9._:/@-]{0,254}", image),
+            "invalid IMOUTO_LINUX_AUDIT_IMAGE")
+    return image
+
+
+def squashfs_listing(path: Path, offset: int) -> bytes:
+    image = audit_image()
+    # On Debian 12, '-pf -' creates a file named '-' in the audited directory.
+    flags = ("-quiet", "-no-progress", "-strict-errors", "-offset", str(offset), "-pf", "/dev/stdout")
+    if image:
+        require("," not in str(path), "comma in Docker mount path")
+        return run("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+                   "--cap-drop=ALL", "--security-opt=no-new-privileges", "--entrypoint=unsquashfs",
+                   "--mount", f"type=bind,src={path},dst=/input.AppImage,readonly",
+                   "--env", "LC_ALL=C", image, *flags, "/input.AppImage")
+    return run("unsquashfs", *flags, path, cwd=path.parent, env=dict(os.environ, LC_ALL="C"))
+
+
 def inspect_image(path: Path, runtime: bytes, payload: dict[str, bytes]) -> str:
     pinned = digest(path)
     image_header(path, runtime, len(layout(payload)))
-    output = run("unsquashfs", "-quiet", "-no-progress", "-strict-errors",
-                 "-offset", str(len(runtime)), "-pf", "-", path,
-                 cwd=path.parent, env=dict(os.environ, LC_ALL="C"))
+    output = squashfs_listing(path, len(runtime))
     verify_pseudo(output, payload)
     require(digest(path) == pinned, "AppImage changed during inspection")
     return pinned

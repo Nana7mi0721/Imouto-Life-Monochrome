@@ -111,6 +111,17 @@ pub fn cancel_picker() {
     imp::cancel_native_picker();
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn startup_message(error: crate::mobile_host::MobileStartupError) -> String {
+    format!(
+        "启动失败\n\n{}\n\n请从应用切换器关闭本应用后重新打开。",
+        error.message()
+    )
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) use imp::show_startup_error;
+
 #[cfg(target_os = "ios")]
 mod imp {
     #![allow(unsafe_code)]
@@ -119,6 +130,10 @@ mod imp {
     use crate::mobile_host::{deliver_ios_picker_callback, lock_host_bridge, MobilePickerKind};
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::path::PathBuf;
+    use winit::application::ApplicationHandler;
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::{Window, WindowId};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -136,6 +151,7 @@ mod imp {
     }
 
     extern "C" {
+        fn wolf_ios_show_startup_error(view: *mut c_void, message: *const c_char);
         fn wolf_ios_present_import_picker(request_id: u64);
         fn wolf_ios_present_export_picker(
             source_path: *const c_char,
@@ -143,6 +159,53 @@ mod imp {
             request_id: u64,
         );
         fn wolf_ios_cancel_picker();
+    }
+
+    struct StartupPage {
+        window: Option<Window>,
+        message: CString,
+    }
+
+    impl ApplicationHandler for StartupPage {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.window.is_some() {
+                return;
+            }
+            let Ok(window) = event_loop.create_window(Window::default_attributes()) else {
+                eprintln!("[wolf-shell] iOS startup window unavailable");
+                return;
+            };
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::UiKit(view) = handle.as_raw() {
+                    // SAFETY: resumed runs on the UIKit main thread. The window owns the
+                    // UIView and UIKit copies the NUL-terminated message synchronously.
+                    unsafe {
+                        wolf_ios_show_startup_error(view.ui_view.as_ptr(), self.message.as_ptr());
+                    }
+                }
+            }
+            self.window = Some(window);
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: winit::event::WindowEvent) {
+        }
+    }
+
+    pub(crate) fn show_startup_error(
+        error: crate::mobile_host::MobileStartupError,
+        config_dir: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let message = super::startup_message(error);
+        if let Some(dir) = config_dir {
+            let _ = std::fs::write(dir.join("ios_last_error.txt"), &message);
+        }
+        let mut page = StartupPage {
+            window: None,
+            message: CString::new(message).expect("static startup text has no NUL"),
+        };
+        EventLoop::new()
+            .and_then(|events| events.run_app(&mut page))
+            .map_err(|err| format!("iOS startup display failed: {err}"))
     }
 
     fn sel(name: &[u8]) -> Sel {
@@ -335,6 +398,23 @@ mod imp {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn startup_page_explains_session_failure_without_exposing_sandbox_or_offering_quit() {
+        use crate::mobile_host::MobileStartupError;
+        for (raw, expected) in [
+            (
+                "cannot load game data from /private/sandbox/Data: corrupt",
+                "游戏资源",
+            ),
+            ("boot failed: /private/sandbox/config", "初始化失败"),
+        ] {
+            let text = startup_message(MobileStartupError::session(raw));
+            assert!(text.contains("启动失败") && text.contains(expected));
+            assert!(text.contains("应用切换器"));
+            assert!(!text.contains('/') && !text.contains("退出"));
+        }
+    }
 
     fn scratch_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

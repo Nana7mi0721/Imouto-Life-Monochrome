@@ -22,8 +22,7 @@ use crate::ui_state::{
 
 /// Backlog panel bounding rectangle in `1024x576` logical coordinates.
 pub const BACKLOG_PANEL_RECT: Rect = Rect::new(84.0, 40.0, 856.0, 496.0);
-/// Backlog scissor-clipped message list viewport in `1024x576` logical coordinates.
-pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
+pub use crate::ui_state::BACKLOG_CONTENT_RECT;
 /// Backlog header close button rectangle in `1024x576` logical coordinates.
 pub const BACKLOG_CLOSE_RECT: Rect = Rect::new(856.0, 50.0, 68.0, 28.0);
 /// Backlog vertical scrollbar track rectangle in `1024x576` logical coordinates.
@@ -1166,7 +1165,7 @@ fn resolve_backlog_lines<'a>(
     let rows = backlog.visible_rows.max(1);
     let max_scroll = all.len().saturating_sub(rows);
     let start = backlog.scroll_offset.min(max_scroll);
-    let end = (start + rows).min(all.len());
+    let end = (start + rows + usize::from(backlog.row_fraction > 0.0)).min(all.len());
     (all, start, end, max_scroll)
 }
 
@@ -1235,14 +1234,14 @@ fn build_backlog(
         [0.0; 4],
     ));
     if total > 0 {
-        let visible_count = (end - start).max(1);
+        let visible_count = backlog.visible_rows.max(1).min(total);
         let thumb_frac = (visible_count as f32 / total as f32).clamp(0.08, 1.0);
         let thumb_h = (track.h * thumb_frac).clamp(24.0, track.h);
         let travel = (track.h - thumb_h).max(0.0);
         let scroll_frac = if max_scroll == 0 {
             1.0
         } else {
-            (start as f32 / max_scroll as f32).clamp(0.0, 1.0)
+            ((start as f32 + backlog.row_fraction) / max_scroll as f32).clamp(0.0, 1.0)
         };
         let thumb_rect = Rect::new(track.x, track.y + travel * scroll_frac, track.w, thumb_h);
         chrome.push(SdfPrimitive::rounded_rect(
@@ -1344,8 +1343,8 @@ fn build_backlog(
         let content_bottom = safe_content.y + safe_content.h;
 
         for (idx, entry) in visible.iter().enumerate() {
-            let row_y = safe_content.y + idx as f32 * row_stride;
-            if idx % 2 == 1 {
+            let row_y = safe_content.y + (idx as f32 - backlog.row_fraction) * row_stride;
+            if (start + idx) % 2 == 1 {
                 clipped_prims.push(SdfPrimitive::rounded_rect(
                     viewport.map_rect(Rect::new(
                         safe_content.x + 2.0,
@@ -1372,9 +1371,16 @@ fn build_backlog(
                 [0.0; 4],
             ));
 
-            let compact = truncate_tail_ellipsis(entry, max_line_units);
             let row_top = (row_y + 2.0).clamp(safe_content.y, content_bottom);
             let row_bottom = (row_y + row_stride - 2.0).clamp(row_top, content_bottom);
+            // Only the SDF batch has a scissor. Keep glyphs out of the header and footer.
+            if backlog.row_fraction > 0.0
+                && (idx == 0 || idx + 1 == visible.len())
+                && row_bottom - row_top < 16.0 * LINE_HEIGHT_FACTOR
+            {
+                continue;
+            }
+            let compact = truncate_tail_ellipsis(entry, max_line_units);
             let text_rect = Rect::new(text_x, row_top, text_w, (row_bottom - row_top).max(1.0));
             frame.push_base_text(centered_text(
                 compact,
@@ -2253,6 +2259,54 @@ mod tests {
     }
 
     #[test]
+    fn backlog_partial_drag_moves_text_and_scrollbar_together() {
+        use crate::ui_state::BacklogPointer;
+        use std::time::{Duration, Instant};
+
+        let history = sample_history(24);
+        let mut overlay = OverlayState::new();
+        overlay
+            .backlog
+            .open_lines(history.iter().map(|msg| &msg.text));
+        let positions = |state: &OverlayState| {
+            let frame = build_ui_overlay(
+                state,
+                &FrontendConfig::default(),
+                &history,
+                false,
+                ViewportTransform::identity(),
+                None,
+            );
+            let text = frame
+                .text_items
+                .iter()
+                .find(|item| item.text == "对话内容 #18")
+                .unwrap();
+            let thumb = frame.sdf_batches[0]
+                .primitives
+                .iter()
+                .find(|p| p.fill_color == INK_SCROLL_THUMB)
+                .unwrap();
+            (text.rect[1], thumb.rect)
+        };
+        let (y, thumb) = positions(&overlay);
+        let now = Instant::now();
+        overlay
+            .backlog
+            .begin_drag(BacklogPointer::Mouse, [420.0, 200.0], now);
+        overlay.backlog.drag_to(
+            BacklogPointer::Mouse,
+            207.0,
+            now + Duration::from_millis(10),
+        );
+        let (moved_y, moved_thumb) = positions(&overlay);
+        assert!((moved_y - y - 7.0).abs() < 0.01);
+        assert!(moved_thumb[1] < thumb[1]);
+        assert_eq!(moved_thumb[3], thumb[3]);
+        assert_eq!(overlay.backlog.visible_range(), 11..24);
+    }
+
+    #[test]
     fn backlog_renders_clipped_batch_scrollbar_messages_and_clamps_scissor() {
         let history = sample_history(25);
         let mut overlay = OverlayState::new();
@@ -2347,6 +2401,7 @@ mod tests {
                 label: "Day 4".to_owned(),
             },
             ModalKind::TitleLoadSlot { slot: 1 },
+            ModalKind::RecoverSaveSlot { slot: 20 },
             ModalKind::ConfirmDeleteSave { slot: 1 },
             ModalKind::RecoverBgResume {
                 path: PathBuf::from("_bg_resume.sav"),

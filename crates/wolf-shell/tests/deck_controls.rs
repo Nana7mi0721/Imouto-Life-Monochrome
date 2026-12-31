@@ -504,6 +504,19 @@ fn synthetic_title_story_save_return_load_and_settings_use_the_session_route() {
 }
 
 #[test]
+fn gamepad_cancel_on_free_map_does_not_open_a_keyboard_dialog() {
+    let mut d = Deck::open("free-map-cancel");
+    d.enter_room();
+    assert!(!d.session.game.on_title_screen() && !d.session.game.in_submenu());
+    d.route(B, true);
+    let frame = d.session.input.consume_logic_frame_input();
+    assert_ne!(frame.key_bits & key::CANCEL, 0);
+    assert!(!d.session.overlay.any_blocking_overlay());
+    d.route(B, true);
+    assert_eq!(d.session.input.consume_logic_frame_input().key_bits, 0);
+}
+
+#[test]
 fn hold_confirm_does_not_skip_the_next_line_and_b_is_a_single_vm_edge() {
     let mut d = Deck::open("deck-edges");
     for _ in 0..12 {

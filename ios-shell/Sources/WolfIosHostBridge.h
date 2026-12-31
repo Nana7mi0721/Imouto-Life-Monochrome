@@ -7,6 +7,7 @@ extern "C" {
 #endif
 
 int wolf_shell_ios_main(void);
+void wolf_ios_show_startup_error(void *view, const char *message);
 void wolf_ios_set_safe_area_insets(int left, int top, int right, int bottom);
 void wolf_ios_notify_lifecycle(int state);
 void wolf_ios_notify_audio_interruption(bool began, bool should_resume);

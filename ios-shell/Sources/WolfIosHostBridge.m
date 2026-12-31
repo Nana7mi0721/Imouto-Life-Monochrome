@@ -15,6 +15,28 @@ static BOOL g_winitClassSwizzled = NO;
 static BOOL g_audioSessionNeedsRetry = NO;
 static const NSUInteger kWolfPolicyTimerMaxRetries = 20;
 
+void wolf_ios_show_startup_error(void *view, const char *message) {
+    UIView *parent = (__bridge UIView *)view;
+    parent.backgroundColor = UIColor.systemBackgroundColor;
+    UILabel *label = [[UILabel alloc] init];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.text = [NSString stringWithUTF8String:message];
+    label.textColor = UIColor.labelColor;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.numberOfLines = 0;
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.6;
+    [parent addSubview:label];
+    UILayoutGuide *safe = parent.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [label.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [label.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [label.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+    ]];
+}
+
 static int WolfClampedInsetPx(CGFloat points, CGFloat scale) {
     CGFloat physical = points * scale;
     long value = lround(physical);

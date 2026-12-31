@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "imouto-launcher"
-version = "0.1.5"
+version = "0.2.0"
 
 [[package]]
 name = "indexmap"
@@ -3258,7 +3258,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wolf-audio"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "symphonia",
@@ -3267,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "wolf-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "image",
  "winit",
@@ -3280,14 +3280,14 @@ dependencies = [
 
 [[package]]
 name = "wolf-format"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "rusty_zstd",
 ]
 
 [[package]]
 name = "wolf-game"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "image",
  "ttf-parser",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "wolf-render"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -3311,14 +3311,14 @@ dependencies = [
 
 [[package]]
 name = "wolf-save"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "wolf-format",
 ]
 
 [[package]]
 name = "wolf-shell"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "android-activity",
  "crc32fast",
@@ -3341,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "wolf-vm"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "wolf-format",
 ]

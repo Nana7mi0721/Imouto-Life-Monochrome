@@ -1,14 +1,18 @@
 # 五端发行准备任务书（M12–M17）
 
-**状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+> **本轮 0.2.0 状态（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA 三端；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。真实包仍在构建，设备验收尚未完成，发布闸门尚未获得授权。
+>
+> Windows 上三端使用 `release`；`release-four` 保留用于后续补齐四端，它先严格复验本地同源 Linux，再执行三端 `release`，最后严格复验四端。Linux 可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。工具只读审计，不下载，也不启动 Linux 构建。交互主菜单按 `5` 进入四端，回车进入三端。
+
+**状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，三端真实候选仍在构建，Linux 暂缓，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
-`0.2.0` 仅为候选版本号。本文不改版本、不触发构建或发布。勾选任务时附上提交、验证结果和证据路径。尚未取得的实机结果一律填“待测”。
+`0.2.0` 是本轮候选版本。本文不改版本、不触发构建或发布。勾选任务时附上提交、验证结果和证据路径。尚未取得的实机结果一律填“待测”。
 
 **统一验收安排（用户约定）**　先连续完成 M12–M17 的实现、开发检查和代码复核，包括已有复核待办与 M17 可行性结论；各阶段结束时不再询问是否打包或开展平台验收。开发编译、单元测试、合成打包与 dry-run 随阶段执行。全部开发工作完成后，汇总同一批候选包、缺测平台和外部条件，统一准备打包与整体验收。下文分平台验收项目统一后置，保持待测，不反过来阻塞 M17 的开发或预研。验收完成后仍按发布闸门单独取得发布授权。
 
-**本批范围（用户最新安排）**　Windows x64（ZIP + NSIS）、Android arm64-v8a（正式签名 Release APK）、iOS arm64（注入 Data/字体的 full IPA）。使用 `--profile release --version 0.2.0-rc2`，同提交六项 CI 通过后构建，再做只读复验与 Windows 隔离基准。macOS、Linux/SteamOS、HarmonyOS NEXT 未纳入本批 / 待测，保留 macos-check 与 linux-check；不要求为本批补出未经设备验证的包。此安排取代下文历史段落中暂停候选构建的排期，验收勾选仍以实际证据为准。
+**本轮范围（用户最新安排）**　先行 Windows x64（ZIP + NSIS）、Android arm64-v8a（正式签名 Release APK）、iOS arm64（注入 Data/字体的 full IPA），使用 `--profile release --version 0.2.0`。Linux x86_64（AppImage + `tar.gz`）因本机 Docker Desktop 暂不可用暂缓，`--profile release-four` 保留待恢复后补齐四端。macOS、SteamOS、HarmonyOS NEXT 未纳入本轮，保持待测。真实包仍在构建，设备验收保持待测，发布仍受发布闸门约束。
 
 ## 1. 先做什么
 
@@ -85,7 +89,7 @@
 
 ## 3. M13 · Windows、Android 与 iOS
 
-2026-12-29 接续已有改动，分平台执行并通过 Codex CLI 完成独立代码审查及修复后复核。已关闭审查范围内的确定 P0/P1/P2 缺陷，[开发检查与候选包记录](../milestones/M13_PLATFORM_CANDIDATES.md)区分合成测试、真实数据、正式包和设备验收。`883d792` 的旧 `0.2.0-rc1` 已生成 Windows ZIP/NSIS 和正式签名 APK；iOS Metal 集成 20 项执行、0 跳过，静态库编译后因架构校验参数顺序失败，未生成完整 IPA。旧候选不含本轮修复。按用户最新要求，暂停后续候选构建与验收，六项任务保持未勾选；代码复审通过不等于设备验收通过。
+历史记录（2026-12-29）。接续已有改动，分平台执行并通过 Codex CLI 完成独立代码审查及修复后复核。已关闭审查范围内的确定 P0/P1/P2 缺陷，[开发检查与候选包记录](../milestones/M13_PLATFORM_CANDIDATES.md)区分合成测试、真实数据、正式包和设备验收。`883d792` 的旧 `0.2.0-rc1` 已生成 Windows ZIP/NSIS 和正式签名 APK；iOS Metal 集成 20 项执行、0 跳过，静态库编译后因架构校验参数顺序失败，未生成完整 IPA。旧候选不含本轮修复。当时按用户安排暂停后续候选构建与验收，六项任务保持未勾选。当前已接续本文开头的三端候选构建，代码复审通过仍不等于设备验收通过。
 
 - [ ] **M13-01 · P0 · Windows 打包负责人 · 修复升级和卸载保档**
   - `blocked_by` —　`write_scopes` `tools/package-shell.sh`、`tools/package/test_package_shell.py`、`tools/package/test_nsis_preservation.py`
@@ -134,11 +138,12 @@
 
 ## 5. M15 · Linux x86_64 与 SteamOS
 
-2026-12-29 从本地 `c5c8c5a` 开始，[专题记录](../milestones/M15_LINUX_STEAMOS.md)登记打包、手柄输入、路径回归及开发检查。初轮独立审查曾因服务端 403 中断；2026-12-30 已补齐最终独立复核，关闭虚拟按钮接管残留、相邻延后点击坐标覆盖及 Linux 可信程序路径不一致，限定范围内无尚存确定 P0/P1/P2。Linux/SteamOS 未纳入本批三端候选，三项平台实机验收保持未勾选，不以代码复核代替实机结果。
+2026-12-29 从本地 `c5c8c5a` 开始，[专题记录](../milestones/M15_LINUX_STEAMOS.md)登记打包、手柄输入、路径回归及开发检查。初轮独立审查曾因服务端 403 中断；2026-12-30 已补齐最终独立复核，关闭虚拟按钮接管残留、相邻延后点击坐标覆盖及 Linux 可信程序路径不一致，限定范围内无尚存确定 P0/P1/P2。Linux 原计划纳入本轮四端候选，因本机 Docker Desktop 暂不可用而暂缓；SteamOS 仍未纳入本轮。Linux、SteamOS 的实机验收保持未勾选，不以代码复核代替实机结果。
 
 - [ ] **M15-01 · P1 · Linux 打包负责人 · AppImage 与便携包**
   - `blocked_by` M12-01、M12-05　`write_scopes` `linux-shell/`、`tools/{build-shell-linux,package-shell-linux}.sh`、`tools/package/{linux_bundle,test_package_shell_linux}.py`、`S/platform_dialog.rs`、`T/linux_desktop.rs`
   - 产出 AppImage 与 `tar.gz`，提供图标、`.desktop` 入口和可执行权限。记录最低验证过的 glibc、动态库依赖和启动参数。保留 xdg-portal 文件选择，检查缺少门户时有可理解的提示和退出方式。
+  - Linux 审计可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。镜像需在运行前准备，工具只读审计，不下载，也不启动构建。
   - 在干净用户环境分别从文件管理器、任意目录及 Steam 游戏库启动。覆盖 X11、Wayland 和只读挂载。确认 XDG 路径、中文字体、音频和存档正常。记录缺依赖或 AppImage 无法挂载时便携包能否运行。
 
 - [ ] **M15-02 · P1 · 输入负责人 · 掌机全手柄流程**
@@ -169,8 +174,8 @@
 
 - [ ] **M16-03 · P1 · 工具负责人 · 扩展打包入口与最终审计**
   - `blocked_by` M12-05、M13-01、M13-03、M13-05、M14-01、M15-01　`write_scopes` `tools/{package_tui,release_audit,test_package_tui,test_release_audit,test_package_multiplatform,test_release_audit_linux}.py`、`tools/package/{artifact_verify,test_artifact_verify}.py`
-  - macOS/Linux 独立入口、Windows 五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审；真实候选与签名审计待恢复构建后执行。
-  - 在 [现有三端入口](../../tools/package_tui.py#L156) 增加 macOS、Linux 独立选项和五端组合，保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
+  - macOS/Linux 独立入口、Windows 四端组合、五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审。三端真实候选与签名审计仍在构建阶段，Linux 补齐待 Docker Desktop 恢复。
+  - 在 [现有三端入口](../../tools/package_tui.py#L156) 增加 macOS、Linux 独立选项、四端组合和五端组合，保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
   - 严格校验结构、架构、来源提交、资源清单、签名状态及逐包 SHA-256。缺件、错版、调试 APK、内部 IPA、个人存档、密钥或用户日志混入均须失败。测试中使用合成夹具，禁止将真实游戏数据和签名材料放入仓库。
 
 - [ ] **M16-04 · P1 · CI 负责人 · 扩大持续验证范围**
@@ -232,6 +237,8 @@ bash tools/build-shell-android.sh --check-only
 PYTHONUTF8=1 python -m unittest discover -s tools -p "test_*.py"
 PYTHONUTF8=1 python -m unittest discover -s tools/package -p "test_*.py"
 python tools/package_tui.py --profile release --dry-run
+python tools/package_tui.py --profile release --version 0.2.0 --dry-run
+python tools/package_tui.py --profile release-four --version 0.2.0 --dry-run
 python tools/release_audit.py --repo-scan
 ```
 
@@ -244,13 +251,13 @@ WOLF_DATA_ROOT="$PWD/work/Data" WOLF_GAME_DIR="$PWD/work/out/no-such-game" WOLF_
 python tools/bench-shell.py --bin "${CANDIDATE_EXE:?请指定待验收程序的绝对路径}" --data-root "$PWD/work/Data" --capture --strict
 ```
 
-运行前将 `CANDIDATE_EXE` 设为待验收 Windows 程序的绝对路径，确认已构建本次 `wolf-cli`。基线 `verify` 为 64 项通过、1 项跳过，记录实际跳过原因。不得抢前台或模拟按键截图。检查完成后复核 `work/Data/Save/` 与运行前一致。打包预检只验证计划，当前 `release` 宏覆盖 Windows、Android、iOS。
+运行前将 `CANDIDATE_EXE` 设为待验收 Windows 程序的绝对路径，确认已构建本次 `wolf-cli`。基线 `verify` 为 64 项通过、1 项跳过，记录实际跳过原因。不得抢前台或模拟按键截图。检查完成后复核 `work/Data/Save/` 与运行前一致。打包预检只验证计划，本轮先跑 `release` 三端宏；`release-four` 宏保留覆盖 Windows、Android、iOS、Linux，`release-all` 五端宏继续保留。
 
 ### 候选包实机检查
 
 1. **安装和启动**　从各系统默认入口启动，核对版本、资源、图标、分辨率、字体和音频。记录安装、首次资源准备和再次冷启动的独立耗时。
 2. **游玩与升级**　从标题开始，推进对话并执行一次选择，保存四槽，退出重启逐槽读取。已有发行版的平台加测覆盖升级。模拟错误配置、写入失败和强制中断，验证恢复提示与可用进度。
-3. **跨端传档**　本批用隔离样本完成 Windows → Android → iOS → Windows 的 ZIP 往返，每跳再导入一个单槽 `.sav`；以后扩展 macOS、Linux/SteamOS 时补测对应链路。核对四槽、游戏进度与系统设置。未经过重新保存的文件逐字节比较，重存后比较语义。保存原始副本用于定位差异。
+3. **跨端传档**　本轮用隔离样本完成 Windows → Android → iOS → Linux → Windows 的 ZIP 往返，每跳再导入一个单槽 `.sav`；以后扩展 macOS、SteamOS 时补测对应链路。核对四槽、游戏进度与系统设置。未经过重新保存的文件逐字节比较，重存后比较语义。保存原始副本用于定位差异。
 4. **稳定性**　建议每端连续运行 2 小时，覆盖返回标题 100 次、存读档 100 次、菜单开关 500 次、密集图片切换、低内存回收及输入设备重连。可用离屏测试覆盖重复操作，真机另测休眠和设备切换。记录实际完成次数与失败轮次。
 5. **性能**　相同设备、分辨率、刷新率与场景下对比。建议桌面和移动端冷启动到标题分别以 2 秒和 3 秒为初始目标，标题内存 120/160 MiB，常规游玩 180/220 MiB。分开记录 RSS、工作集或物理占用。以上数值待样机校准，不能替代现有脚本预算或直接用于跨系统排名。
 
@@ -264,7 +271,7 @@ python tools/bench-shell.py --bin "${CANDIDATE_EXE:?请指定待验收程序的�
 | Android arm64-v8a | 正式签名 Release APK | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
 | iOS arm64 | full IPA，iPhone 与 iPad | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
 | macOS arm64 | 未纳入本批 / 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| Linux x86_64 | 未纳入本批 / 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
+| Linux x86_64 | AppImage、`tar.gz` | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
 | SteamOS | 未纳入本批 / 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
 | HarmonyOS NEXT | 未纳入本批 / 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
 

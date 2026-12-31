@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -37,6 +38,8 @@ MARKER = "private-must-never-appear"
 ENTRIES = ["BasicData/CommonEvent.dat", "Picture/中文 空格.png", "Test/empty-title.dat"]
 STEM, IMAGE, ARCHIVE = linux.names(BUILD)
 PREFIX = 'cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1 && '
+SYNTHETIC_NO_XATTRS = 0x0200
+SYNTHETIC_NO_XATTR_TABLE = 0xffffffffffffffff
 
 
 def elf(stamp=BUILD, runtime=False, versions=(b"GLIBC_2.9", b"GLIBC_2.34")):
@@ -98,8 +101,9 @@ def pseudo(app: Path):
 
 
 def synthetic_image(runtime: bytes, count: int, stream: bytes) -> bytes:
-    header = struct.pack("<5I6H8Q", 0x73717368, count, 1, 131072, 0, 6, 17, 0, 1, 4, 0,
-                         0, 96 + len(stream), 0, 0, 97, 99, 0, 0)
+    header = struct.pack("<5I6H8Q", 0x73717368, count, 1, 131072, 0, 6, 17,
+                         SYNTHETIC_NO_XATTRS, 1, 4, 0,
+                         0, 96 + len(stream), 0, SYNTHETIC_NO_XATTR_TABLE, 97, 99, 0, 0)
     raw = bytearray(runtime + header + stream)
     raw[0x400:0x410] = hashlib.md5(raw, usedforsecurity=False).digest()
     return bytes(raw)
@@ -196,6 +200,8 @@ class LinuxTests(unittest.TestCase):
         elif label == "appimagetool":
             self.assertEqual(env["ARCH"], "x86_64")
             self.assertNotIn("VERSION", env)
+            self.assertIn("--no-appstream", args)
+            self.assertIn("--mksquashfs-opt=-no-xattrs", args)
             self.assertEqual(Path(args[args.index("--runtime-file") + 1]), self.runtime)
             app, out = argv[-2:]
             if self.fault == "empty":
@@ -227,7 +233,9 @@ class LinuxTests(unittest.TestCase):
             out.write_bytes(image)
             out.chmod(0o755)
         elif label == "unsquashfs":
-            self.assertEqual(args[args.index("-pf") + 1], "-")
+            for option in ("-quiet", "-no-progress", "-strict-errors", "-offset", "-pf"):
+                self.assertIn(option, args)
+            self.assertEqual(args[args.index("-pf") + 1], "/dev/stdout")
             offset = int(args[args.index("-offset") + 1])
             self.assertEqual(offset, len(elf(runtime=True)))
             response = argv[-1].read_bytes()[offset + 96:]
@@ -307,6 +315,10 @@ class LinuxTests(unittest.TestCase):
         off[0x450:0x450 + len(BUILD)] = BUILD.encode()
         with self.assertRaises(linux.Invalid):
             linux.inspect_elf(bytes(off), BUILD)
+        raw = bytearray(elf())
+        struct.pack_into("<Q", raw, 64 + 56 * 2 + 32, 7 * 16 + 1)
+        with self.assertRaises(linux.Invalid):
+            linux.inspect_elf(bytes(raw), BUILD)
 
     def test_relr_sets_glibc_floor_in_receipt(self):
         for version, floor in (("2.34", "2.36"), ("2.38", "2.38")):
@@ -316,6 +328,22 @@ class LinuxTests(unittest.TestCase):
             self.assertEqual(record["glibc_required"], floor)
         with self.assertRaises(linux.Invalid):
             linux.inspect_elf(elf(versions=(b"GLIBC_2.34", b"GLIBC_ABI_UNKNOWN")), BUILD)
+
+    def test_readonly_container_and_squashfs_45_stream(self):
+        path = self.root / "Linux candidate.AppImage"
+        data = b"/ D 0 755 0 0\nAppRun R 1 755 0 0 3 0\n#\n# START OF DATA - DO NOT MODIFY\n#\nabc"
+        with mock.patch.dict(os.environ, IMOUTO_LINUX_AUDIT_IMAGE="local:checked"), \
+                mock.patch.object(linux, "run", return_value=data) as run:
+            linux.verify_pseudo(linux.squashfs_listing(path, 42), {"AppRun": b"abc"})
+            argv = run.call_args.args
+            for item in ("--pull=never", "--read-only", "--network=none", "--entrypoint=unsquashfs",
+                         f"type=bind,src={path},dst=/input.AppImage,readonly", "local:checked", "/dev/stdout"):
+                self.assertIn(item, argv)
+            self.assertEqual(argv[argv.index("-offset") + 1], "42")
+            os.environ["IMOUTO_LINUX_AUDIT_IMAGE"] = "--privileged"
+            with self.assertRaises(linux.Invalid):
+                linux.squashfs_listing(path, 42)
+            run.assert_called_once()
 
     def test_runtime_must_be_static(self):
         for tag, data in [(3, b"/other/loader\0"), (3, b"/lib64/ld-linux-x86-64.so.2\0"),
@@ -485,20 +513,53 @@ class LinuxTests(unittest.TestCase):
         with tarfile.open(archive, "r:gz") as source:
             members = [(m, source.extractfile(m).read() if m.isfile() else b"") for m in source]
         for change in ("mode", "payload", "link"):
-            with tarfile.open(archive, "w:gz") as out:
-                for original, body in members:
-                    item = tarfile.TarInfo(original.name)
-                    item.type, item.size, item.mode = original.type, original.size, original.mode
-                    if item.name == f"{STEM}/AppRun":
-                        if change == "mode":
-                            item.mode = 0o644
-                        if change == "payload":
-                            body = bytes(len(body))
-                        if change == "link":
-                            item.type, item.linkname, item.size = tarfile.SYMTYPE, "/other", 0
-                    out.addfile(item, io.BytesIO(body))
+            with archive.open("wb") as raw, gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9
+            ) as gz:
+                with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as out:
+                    for original, body in members:
+                        item = tarfile.TarInfo(original.name)
+                        item.type, item.size, item.mode = original.type, original.size, original.mode
+                        if item.name == f"{STEM}/AppRun":
+                            if change == "mode":
+                                item.mode = 0o644
+                            if change == "payload":
+                                body = bytes(len(body))
+                            if change == "link":
+                                item.type, item.linkname, item.size = tarfile.SYMTYPE, "/other", 0
+                        out.addfile(item, io.BytesIO(body))
             self.forge(self.out)
             self.assertTrue(self.audit())
+
+    def test_recomputed_receipts_do_not_hide_noncanonical_gzip_header(self):
+        self.build()
+        self.package()
+        archive = self.out / ARCHIVE
+        raw = bytearray(archive.read_bytes())
+        raw[8] = 0
+        archive.write_bytes(raw)
+        self.forge(self.out)
+        self.assertTrue(self.audit())
+
+    def test_rejects_squashfs_xattrs_even_with_recomputed_receipts(self):
+        self.build()
+        self.package()
+        image = self.out / IMAGE
+        raw = bytearray(image.read_bytes())
+        struct.pack_into("<H", raw, len(self.runtime.read_bytes()) + 24, 0x0080)
+        image.write_bytes(raw)
+        self.forge(self.out)
+        self.assertTrue(self.audit())
+
+    def test_rejects_squashfs_xattr_table_even_with_recomputed_receipts(self):
+        self.build()
+        self.package()
+        image = self.out / IMAGE
+        raw = bytearray(image.read_bytes())
+        struct.pack_into("<Q", raw, len(self.runtime.read_bytes()) + 56, 128)
+        image.write_bytes(raw)
+        self.forge(self.out)
+        self.assertTrue(self.audit())
 
     def test_resealed_image_must_match_source_bytes_and_type2_offset(self):
         self.build()

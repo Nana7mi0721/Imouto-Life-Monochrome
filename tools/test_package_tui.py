@@ -1349,6 +1349,88 @@ class PackageTuiTests(unittest.TestCase):
         self.assertEqual(platforms, ["windows-archive", "android-shell", "ios"])
         self.assertIn(str(ios_ipa), calls[2])
 
+    def test_cancel_returns_cancelled_and_menus_skip_saving(self) -> None:
+        opts = package_tui.Options(version="0.2.0", data_root=str(self.root), yes=False)
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        cmd = package_tui.Command("windows", "Windows", ["bash", "package-shell.sh"], False)
+        with (
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "print_environment"),
+            mock.patch.object(package_tui, "_print_candidate_plan"),
+            mock.patch.object(package_tui, "build_commands", return_value=[cmd]),
+            mock.patch.object(package_tui, "preflight", return_value=([], [])),
+            mock.patch.object(package_tui, "find_reusable_media_pak", return_value=None),
+            mock.patch.object(package_tui, "save_config") as save,
+            mock.patch.object(package_tui.sys, "stdin", fake_stdin),
+            mock.patch("builtins.input", return_value="n"),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = package_tui._run_profile("windows", opts)
+        self.assertEqual(rc, package_tui.CANCELLED)
+        save.assert_not_called()
+
+        with (
+            mock.patch.object(package_tui, "collect_environment", return_value={}),
+            mock.patch.object(package_tui, "load_config", return_value={}),
+            mock.patch.object(package_tui, "print_menu"),
+            mock.patch.object(package_tui, "run_profile", return_value=package_tui.CANCELLED),
+            mock.patch.object(package_tui, "save_config") as save,
+            mock.patch("builtins.input", side_effect=["", "", "0"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = package_tui.interactive_loop(package_tui.Options(version="0.2.0"))
+        self.assertEqual(rc, 0)
+        save.assert_not_called()
+
+    def test_preflight_blocks_existing_outputs_and_player_saves(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        work = self.root / "work/out"
+        win_base = work / "dist/shell/0.2.0"
+        stage = win_base / "ImoutoLife-0.2.0-shell-windows-amd64"
+        (stage / "Data/Save").mkdir(parents=True)
+        (stage / "Data/Save/System.sav").write_bytes(b"retail")
+        (win_base / "ImoutoLife-0.2.0-shell-windows-amd64.zip").write_bytes(b"PK")
+        and_dir = work / "dist/shell-android/0.2.0"
+        and_dir.mkdir(parents=True)
+        (and_dir / "ImoutoLife-0.2.0-shell-android-arm64.apk").write_bytes(b"PK")
+        opts = package_tui.Options(version="0.2.0", data_root=str(data))
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui, "WORK_OUT", work),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "pillow_version", return_value="12"),
+            mock.patch.object(package_tui, "find_makensis", return_value=None),
+            mock.patch.object(package_tui, "inspect_delta_status", return_value={"state": "missing"}),
+            mock.patch.object(package_tui, "find_jdk", return_value=Path("jdk")),
+            mock.patch.object(package_tui, "find_android_ndk", return_value=(None, "")),
+            mock.patch.object(package_tui, "find_android_sdk", return_value=Path("sdk")),
+            mock.patch.object(package_tui, "rust_target_installed", return_value=True),
+            mock.patch.object(package_tui, "load_android_release_signing", return_value={"path": "ks"}),
+            redirect_stdout(io.StringIO()),
+        ):
+            errors, _ = package_tui.preflight(["windows", "android"], opts, for_dry_run=False)
+        self.assertTrue(any("Windows 输出已存在" in e for e in errors), errors)
+        self.assertTrue(any("Android 输出已存在" in e for e in errors), errors)
+
+        (stage / "Data/Save/SaveData01.sav").write_bytes(b"player")
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", self.root),
+            mock.patch.object(package_tui, "WORK_OUT", work),
+            mock.patch.object(package_tui, "find_bash", return_value="bash"),
+            mock.patch.object(package_tui, "pillow_version", return_value="12"),
+            mock.patch.object(package_tui, "find_makensis", return_value=None),
+            mock.patch.object(package_tui, "inspect_delta_status", return_value={"state": "missing"}),
+            redirect_stdout(io.StringIO()),
+        ):
+            errors, _ = package_tui.preflight(
+                ["windows"],
+                package_tui.Options(version="0.2.0", data_root=str(data), force=True),
+                for_dry_run=False,
+            )
+        self.assertTrue(any("玩家存档" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

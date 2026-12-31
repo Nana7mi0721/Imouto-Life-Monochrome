@@ -15,11 +15,14 @@ use wolf_render::{
 use crate::android_entry::SafeAreaInsets;
 use crate::android_staging::StagingProgress;
 use crate::input::EscapeContext;
+use crate::mobile_host::MobileStartupError;
 use crate::ui_render::{UiOverlayFrame, ViewportTransform};
 use crate::ui_state::Rect;
 
 /// Timeout after which an unfinished dock touch without move/up events is pruned (15 s).
 pub const TOUCH_ORPHAN_TIMEOUT: Duration = Duration::from_secs(15);
+const EXPANDED_IDLE: Duration = Duration::from_secs(6);
+const COLLAPSED_IDLE: Duration = Duration::from_secs(3);
 
 /// Collapsed floating pill rectangle in `1024x576` logical coordinates.
 ///
@@ -47,6 +50,8 @@ pub const STAGING_CARD_RECT: Rect = Rect::new(212.0, 176.0, 600.0, 224.0);
 
 /// Progress bar track rectangle inside [`STAGING_CARD_RECT`] (`1024x576`).
 pub const STAGING_BAR_RECT: Rect = Rect::new(252.0, 276.0, 520.0, 18.0);
+
+pub(crate) const STARTUP_EXIT_RECT: Rect = Rect::new(414.0, 316.0, 196.0, 60.0);
 
 /// Internal layout metrics for [`EXPANDED_PANEL_RECT`].
 const DOCK_PADDING: f32 = 6.0;
@@ -121,10 +126,8 @@ const INK_DIVIDER: [f32; 4] = [0.82, 0.84, 0.88, 0.22];
 const INK_PROGRESS_TRACK: [f32; 4] = [0.18, 0.19, 0.23, 0.96];
 /// Staging progress bar active fill.
 const INK_PROGRESS_FILL: [f32; 4] = [0.90, 0.92, 0.96, 0.98];
-/// Staging error-state card and track border.
+/// Staging error-state card border.
 const INK_ERROR_BORDER: [f32; 4] = [0.92, 0.34, 0.34, 0.96];
-/// Staging error-state progress fill.
-const INK_ERROR_FILL: [f32; 4] = [0.86, 0.28, 0.28, 0.95];
 
 /// Primary light ink for labels.
 const TEXT_PRIMARY: [u8; 3] = [242, 243, 247];
@@ -243,6 +246,9 @@ pub struct QuickDockState {
     tracked_touch_id: Option<u64>,
     /// Last timestamp observed for `tracked_touch_id` (for 15 s orphan pruning).
     tracked_touch_last: Option<Instant>,
+    idle_since: Option<Instant>,
+    last_tick: Option<Instant>,
+    alpha: f32,
 }
 
 impl Default for QuickDockState {
@@ -274,6 +280,9 @@ impl QuickDockState {
             bottom_inset_logical: 0.0,
             tracked_touch_id: None,
             tracked_touch_last: None,
+            idle_since: None,
+            last_tick: None,
+            alpha: 1.0,
         }
     }
 
@@ -501,12 +510,46 @@ impl QuickDockState {
     /// Collapses the expanded action bar.
     pub fn collapse(&mut self) {
         self.expanded = false;
+        self.idle_since = None;
     }
 
     /// Clears tracked touch ownership on focus loss or platform suspend.
     pub fn reset_input(&mut self) {
+        self.collapse();
         self.tracked_touch_id = None;
         self.tracked_touch_last = None;
+        self.last_tick = None;
+        self.alpha = 1.0;
+    }
+
+    /// Returns whether an idle scene needs to repaint the dock.
+    pub(crate) fn tick(&mut self, now: Instant) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let since = self.idle_since.get_or_insert(now);
+        let collapsed = self.expanded && now.saturating_duration_since(*since) >= EXPANDED_IDLE;
+        if collapsed {
+            self.expanded = false;
+            *since += EXPANDED_IDLE;
+        }
+        let target = if self.expanded {
+            1.0
+        } else if self.auto_active || self.skip_active {
+            0.65
+        } else if now.saturating_duration_since(*since) >= COLLAPSED_IDLE {
+            0.28
+        } else {
+            1.0
+        };
+        let last = self.last_tick.replace(now).unwrap_or(now);
+        let blend = (now.saturating_duration_since(last).as_secs_f32() * 8.0).min(1.0);
+        let prev = self.alpha;
+        self.alpha += (target - prev) * blend;
+        if (target - self.alpha).abs() < 0.002 {
+            self.alpha = target;
+        }
+        collapsed || self.alpha != prev
     }
 
     /// Prunes a stuck tracked touch if more than [`TOUCH_ORPHAN_TIMEOUT`] has elapsed
@@ -536,12 +579,19 @@ impl QuickDockState {
             self.tracked_touch_last = Some(now);
         }
 
+        // A press can arrive before the next scheduled idle repaint.
+        self.tick(now);
+        self.idle_since = Some(now);
         if !self.expanded {
             if self.collapsed_rect().contains(x, y) {
                 self.expanded = true;
+                self.alpha = 1.0;
                 self.tracked_touch_id = Some(id);
                 self.tracked_touch_last = Some(now);
                 return DockTouchOutcome::SwallowedToggleExpand;
+            }
+            if !self.auto_active && !self.skip_active {
+                self.alpha = 1.0;
             }
             return DockTouchOutcome::Ignored;
         }
@@ -586,8 +636,7 @@ impl QuickDockState {
     /// Releases QuickDock touch capture cleanly if `id` is the currently tracked contact.
     pub fn on_touch_cancel(&mut self, id: u64) {
         if self.tracked_touch_id == Some(id) {
-            self.tracked_touch_id = None;
-            self.tracked_touch_last = None;
+            self.reset_input();
         }
     }
 }
@@ -699,7 +748,10 @@ impl EdgeSwipeTracker {
     /// swiping left to close it).
     pub fn on_touch_down(&mut self, id: u64, x: f32, y: f32, sidebar_open: bool, now: Instant) {
         self.prune_orphan(now);
-        if self.active.is_some() {
+        if let Some(active) = self.active {
+            if active.id != id {
+                self.reset();
+            }
             return;
         }
         let started_at_edge = x <= self.left_inset_logical + Self::EDGE_ZONE_WIDTH;
@@ -842,8 +894,7 @@ pub const fn route_android_back(ctx: AndroidBackContext) -> AndroidBackAction {
     }
 }
 
-/// Fully resolved action returned by [`route_android_back_with_title`], distinguishing
-/// root-title quit confirmation from cancelling a real submenu or in-game screen.
+/// A single destination for the Android system Back event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AndroidBackOutcome {
     /// Dismiss the active modal dialog.
@@ -856,7 +907,11 @@ pub enum AndroidBackOutcome {
     ExitCleanView,
     /// Show `ModalKind::ConfirmQuit` on the root title menu.
     ConfirmQuit,
-    /// Forward a cancel input to the WOLF runtime (load grid, submenus, or in-game).
+    /// Close the open status or inventory panel before changing screens.
+    CloseSidePanel,
+    /// Ask before returning to the title from a free map.
+    ConfirmReturnToTitle,
+    /// Forward a cancel input to the WOLF runtime (load grid or submenus).
     ForwardCancelToGame,
 }
 
@@ -937,6 +992,10 @@ pub fn append_quick_dock_sdf(
             ));
         }
 
+        for prim in &mut prims {
+            prim.fill_color[3] *= dock.alpha;
+            prim.border_color[3] *= dock.alpha;
+        }
         frame.sdf_batches.push(SdfBatch::new(prims));
         frame.text_items.push(centered_text(
             "工具",
@@ -945,7 +1004,7 @@ pub fn append_quick_dock_sdf(
             TextAlign::Center,
             TEXT_PRIMARY,
             700,
-            1.0,
+            dock.alpha,
             viewport,
         ));
         return;
@@ -1031,28 +1090,98 @@ pub fn build_staging_overlay_sdf(
     progress: &StagingProgress,
     viewport: ViewportTransform,
 ) -> UiOverlayFrame {
-    let mut frame = UiOverlayFrame::default();
+    if progress.error.is_some() {
+        return build_startup_error_sdf(MobileStartupError::Preparation, viewport);
+    }
+    let mut frame = staging_card(viewport, INK_BORDER_MAIN);
     let card = STAGING_CARD_RECT;
     let bar = STAGING_BAR_RECT;
-    let has_error = progress.error.is_some();
     let frac = progress.fraction().clamp(0.0, 1.0);
+    let prims = &mut frame.sdf_batches[0].primitives;
+    prims.push(SdfPrimitive::rounded_rect(
+        viewport.map_rect(bar),
+        viewport.map_len(bar.h * 0.5),
+        INK_PROGRESS_TRACK,
+        stroke_px(viewport, 1.0),
+        INK_BORDER_SUB,
+    ));
+    if frac > 0.0 {
+        let fill_w = bar.w * frac;
+        let fill_rect = Rect::new(bar.x, bar.y, fill_w, bar.h);
+        let fill_radius = (bar.h * 0.5).min(fill_w * 0.5);
+        prims.push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(fill_rect),
+            viewport.map_len(fill_radius),
+            INK_PROGRESS_FILL,
+            0.0,
+            [0.0; 4],
+        ));
+    }
 
-    let card_border = if has_error {
-        INK_ERROR_BORDER
+    frame.text_items.push(centered_text(
+        "正在准备游戏数据...",
+        Rect::new(card.x + 24.0, card.y + 16.0, card.w - 48.0, 38.0),
+        21.0,
+        TextAlign::Center,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+
+    let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+    let file_label = if !progress.current_file.is_empty() {
+        progress.current_file.clone()
+    } else if progress.completed {
+        "准备完成".to_owned()
     } else {
-        INK_BORDER_MAIN
+        "正在扫描游戏数据...".to_owned()
     };
-    let track_border = if has_error {
-        INK_ERROR_BORDER
+    frame.text_items.push(centered_text(
+        file_label,
+        Rect::new(bar.x, card.y + 72.0, bar.w - 76.0, 24.0),
+        14.0,
+        TextAlign::Left,
+        TEXT_MUTED,
+        400,
+        1.0,
+        viewport,
+    ));
+    frame.text_items.push(centered_text(
+        format!("{pct}%"),
+        Rect::new(bar.x + bar.w - 72.0, card.y + 72.0, 72.0, 24.0),
+        15.0,
+        TextAlign::Right,
+        TEXT_PRIMARY,
+        700,
+        1.0,
+        viewport,
+    ));
+
+    let footer_text = if progress.total_files > 0 {
+        format!(
+            "已完成 {} / {} 个文件",
+            progress.done_files, progress.total_files
+        )
     } else {
-        INK_BORDER_SUB
+        "首次启动需准备基础数据，请稍候".to_owned()
     };
-    let fill_color = if has_error {
-        INK_ERROR_FILL
-    } else {
-        INK_PROGRESS_FILL
-    };
-    let title_color = if has_error { TEXT_ERROR } else { TEXT_PRIMARY };
+    frame.text_items.push(centered_text(
+        footer_text,
+        Rect::new(bar.x, bar.y + bar.h + 22.0, bar.w, 32.0),
+        14.0,
+        TextAlign::Center,
+        TEXT_MUTED,
+        400,
+        1.0,
+        viewport,
+    ));
+    frame
+}
+
+fn staging_card(viewport: ViewportTransform, card_border: [f32; 4]) -> UiOverlayFrame {
+    let mut frame = UiOverlayFrame::default();
+    let card = STAGING_CARD_RECT;
 
     let mut prims = Vec::with_capacity(5);
     // Full-surface dark backdrop.
@@ -1079,93 +1208,53 @@ pub fn build_staging_overlay_sdf(
         0.0,
         [0.0; 4],
     ));
-    // Progress bar track.
-    prims.push(SdfPrimitive::rounded_rect(
-        viewport.map_rect(bar),
-        viewport.map_len(bar.h * 0.5),
-        INK_PROGRESS_TRACK,
-        stroke_px(viewport, 1.0),
-        track_border,
-    ));
-    // Proportional progress bar fill.
-    if frac > 0.0 {
-        let fill_w = bar.w * frac;
-        let fill_rect = Rect::new(bar.x, bar.y, fill_w, bar.h);
-        let fill_radius = (bar.h * 0.5).min(fill_w * 0.5);
-        prims.push(SdfPrimitive::rounded_rect(
-            viewport.map_rect(fill_rect),
-            viewport.map_len(fill_radius),
-            fill_color,
-            0.0,
-            [0.0; 4],
-        ));
-    }
     frame.sdf_batches.push(SdfBatch::new(prims));
+    frame
+}
 
-    // Title label.
+pub(crate) fn build_startup_error_sdf(
+    error: MobileStartupError,
+    viewport: ViewportTransform,
+) -> UiOverlayFrame {
+    let mut frame = staging_card(viewport, INK_ERROR_BORDER);
+    let card = STAGING_CARD_RECT;
+    frame.sdf_batches[0]
+        .primitives
+        .push(SdfPrimitive::rounded_rect(
+            viewport.map_rect(STARTUP_EXIT_RECT),
+            viewport.map_len(10.0),
+            INK_CTRL_ACTIVE_BG,
+            stroke_px(viewport, 1.5),
+            INK_BORDER_MAIN,
+        ));
     frame.text_items.push(centered_text(
-        "正在准备游戏数据...",
+        "启动失败",
         Rect::new(card.x + 24.0, card.y + 16.0, card.w - 48.0, 38.0),
         21.0,
         TextAlign::Center,
-        title_color,
+        TEXT_ERROR,
         700,
         1.0,
         viewport,
     ));
 
-    // File / status label (left) and percentage readout (right) directly above bar.
-    let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
-    let file_label = if let Some(err) = progress.error.as_deref() {
-        format!("准备失败：{err}")
-    } else if !progress.current_file.is_empty() {
-        progress.current_file.clone()
-    } else if progress.completed {
-        "准备完成".to_owned()
-    } else {
-        "正在扫描游戏数据...".to_owned()
-    };
-    let file_color = if has_error { TEXT_ERROR } else { TEXT_MUTED };
-
     frame.text_items.push(centered_text(
-        file_label,
-        Rect::new(bar.x, card.y + 72.0, bar.w - 76.0, 24.0),
-        14.0,
-        TextAlign::Left,
-        file_color,
-        400,
-        1.0,
-        viewport,
-    ));
-    frame.text_items.push(centered_text(
-        format!("{pct}%"),
-        Rect::new(bar.x + bar.w - 72.0, card.y + 72.0, 72.0, 24.0),
-        15.0,
-        TextAlign::Right,
-        title_color,
-        700,
-        1.0,
-        viewport,
-    ));
-
-    // Footer detail line below progress bar.
-    let footer_text = if has_error {
-        "请检查设备存储空间后重新启动应用".to_owned()
-    } else if progress.total_files > 0 {
-        format!(
-            "已完成 {} / {} 个文件",
-            progress.done_files, progress.total_files
-        )
-    } else {
-        "首次启动需准备基础数据，请稍候".to_owned()
-    };
-    frame.text_items.push(centered_text(
-        footer_text,
-        Rect::new(bar.x, bar.y + bar.h + 22.0, bar.w, 32.0),
-        14.0,
+        error.message(),
+        Rect::new(card.x + 16.0, card.y + 74.0, card.w - 32.0, 48.0),
+        18.0,
         TextAlign::Center,
-        file_color,
+        TEXT_PRIMARY,
         400,
+        1.0,
+        viewport,
+    ));
+    frame.text_items.push(centered_text(
+        "退出",
+        STARTUP_EXIT_RECT,
+        21.0,
+        TextAlign::Center,
+        TEXT_ACTIVE_DARK,
+        700,
         1.0,
         viewport,
     ));
@@ -1406,6 +1495,90 @@ mod tests {
     }
 
     #[test]
+    fn quick_dock_idle_fold_restarts_after_action_and_precedes_hit_testing() {
+        let mut dock = QuickDockState::new();
+        let start = Instant::now();
+        let (x, y) = rect_center(dock.collapsed_rect());
+        dock.on_touch_down(1, x, y, start);
+        dock.on_touch_up(1, x, y, start);
+        let action = start + Duration::from_secs(5);
+        let (bx, by) = rect_center(dock.button_rect_shifted(QuickDockButton::Auto.index()));
+        assert_eq!(
+            dock.on_touch_down(2, bx, by, action),
+            DockTouchOutcome::Triggered(QuickDockButton::Auto)
+        );
+        dock.on_touch_up(2, bx, by, action);
+        let fold = action + Duration::from_secs(6);
+        assert!(!dock.tick(fold - Duration::from_millis(1)));
+        assert!(dock.expanded);
+        assert!(dock.tick(fold));
+        assert!(!dock.expanded);
+        assert!(!dock.tick(fold + Duration::from_millis(2999)));
+        assert_eq!(dock.alpha, 1.0);
+        assert!(dock.tick(fold + Duration::from_secs(3)));
+        assert!((0.28..1.0).contains(&dock.alpha));
+
+        dock.on_touch_down(3, x, y, fold + Duration::from_secs(4));
+        dock.on_touch_up(3, x, y, fold + Duration::from_secs(4));
+        assert!(dock.expanded);
+        assert_eq!(
+            dock.on_touch_down(4, 512.0, 288.0, fold + Duration::from_secs(11)),
+            DockTouchOutcome::Ignored
+        );
+        assert!(!dock.expanded);
+    }
+
+    #[test]
+    fn quick_dock_idle_alpha_applies_to_pill_border_dot_and_text_without_losing_hits() {
+        let mut dock = QuickDockState::new();
+        let start = Instant::now();
+        dock.tick(start);
+        let faded = start + Duration::from_secs(4);
+        assert!(dock.tick(faded));
+        assert_eq!(dock.alpha, 0.28);
+        assert!(!dock.tick(faded));
+        let viewport = ViewportTransform::identity();
+        let mut frame = UiOverlayFrame::default();
+        append_quick_dock_sdf(&mut frame, &dock, viewport);
+        let pill = &frame.sdf_batches[0].primitives[0];
+        assert_eq!(pill.fill_color[3], INK_PANEL_BG[3] * 0.28);
+        assert_eq!(pill.border_color[3], INK_BORDER_SUB[3] * 0.28);
+        assert_eq!(frame.text_items[0].alpha, 0.28);
+        assert_eq!(
+            dock.on_touch_down(1, 512.0, 288.0, faded),
+            DockTouchOutcome::Ignored
+        );
+        assert_eq!(dock.alpha, 1.0);
+        dock.auto_active = true;
+        dock.tick(faded + Duration::from_secs(1));
+        let mut active = UiOverlayFrame::default();
+        append_quick_dock_sdf(&mut active, &dock, viewport);
+        assert_eq!(active.text_items[0].alpha, 0.65);
+        assert_eq!(
+            active.sdf_batches[0].primitives[1].fill_color[3],
+            INK_CTRL_ACTIVE_BG[3] * 0.65
+        );
+        dock.auto_active = false;
+        dock.skip_active = true;
+        dock.tick(faded + Duration::from_secs(5));
+        assert_eq!(dock.alpha, 0.65);
+        dock.skip_active = false;
+        let later = faded + Duration::from_secs(6);
+        dock.tick(later);
+        assert_eq!(dock.alpha, 0.28);
+        let (x, y) = rect_center(dock.collapsed_rect());
+        assert_eq!(
+            dock.on_touch_down(2, x, y, later),
+            DockTouchOutcome::SwallowedToggleExpand
+        );
+        assert_eq!(dock.alpha, 1.0);
+        dock.reset_input();
+        dock.tick(later + Duration::from_secs(20));
+        assert!(!dock.expanded && !dock.owns_touch(2));
+        assert_eq!(dock.alpha, 1.0);
+    }
+
+    #[test]
     fn quick_dock_orphan_touch_prune_and_move_refresh() {
         let mut dock = QuickDockState::new();
         let t0 = Instant::now();
@@ -1486,6 +1659,23 @@ mod tests {
         assert!(!tracker.is_tracking());
         assert_eq!(
             tracker.on_touch_move(3, 120.0, 120.0, false, t0 + Duration::from_millis(230)),
+            EdgeSwipeAction::None
+        );
+    }
+
+    #[test]
+    fn edge_swipe_second_contact_disarms_move_and_release() {
+        let mut tracker = EdgeSwipeTracker::new();
+        let now = Instant::now();
+        tracker.on_touch_down(1, 12.0, 100.0, false, now);
+        tracker.on_touch_down(2, 500.0, 200.0, false, now);
+        assert!(!tracker.is_tracking());
+        assert_eq!(
+            tracker.on_touch_move(1, 100.0, 100.0, false, now),
+            EdgeSwipeAction::None
+        );
+        assert_eq!(
+            tracker.on_touch_up(1, 120.0, 100.0, false, now),
             EdgeSwipeAction::None
         );
     }
@@ -1836,31 +2026,31 @@ mod tests {
     }
 
     #[test]
-    fn staging_overlay_sdf_error_state_applies_error_styling() {
+    fn startup_staging_error_replaces_progress_and_hides_private_paths() {
         let viewport = ViewportTransform::identity();
         let progress = StagingProgress {
             done_files: 1,
             total_files: 4,
             done_bytes: 250,
             total_bytes: 1000,
-            current_file: String::new(),
+            current_file: "private/file".to_owned(),
             completed: true,
             skipped_up_to_date: false,
-            error: Some("disk full".to_owned()),
+            error: Some("disk full: /data/user/0/private/file".to_owned()),
         };
 
         let frame = build_staging_overlay_sdf(&progress, viewport);
         let prims = &frame.sdf_batches[0].primitives;
         assert_eq!(prims[1].border_color, INK_ERROR_BORDER);
-        assert_eq!(prims[3].border_color, INK_ERROR_BORDER);
-        assert_eq!(prims[4].fill_color, INK_ERROR_FILL);
-
+        approx_rect(prims[3].rect, viewport.map_rect(STARTUP_EXIT_RECT));
+        assert_eq!(frame.text_items[0].text, "启动失败");
+        assert_eq!(frame.text_items[0].colour, TEXT_ERROR);
+        assert!(frame.text_items[1].text.contains("准备失败"));
+        assert_eq!(frame.text_items[2].text, "退出");
         assert!(frame
             .text_items
             .iter()
-            .any(|t| t.text.contains("disk full") && t.colour == TEXT_ERROR));
-        assert_eq!(frame.text_items[0].text, "正在准备游戏数据...");
-        assert_eq!(frame.text_items[0].colour, TEXT_ERROR);
+            .all(|t| !t.text.contains('/') && !t.text.contains('%')));
     }
 
     #[test]

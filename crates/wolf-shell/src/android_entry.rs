@@ -651,7 +651,12 @@ pub mod platform {
     #[allow(unsafe_code)]
     pub fn android_main(app: AndroidApp) {
         let Some(files_dir) = app.internal_data_path() else {
-            eprintln!("[wolf-shell] AndroidApp::internal_data_path() returned None");
+            if let Err(err) = crate::app::run_android_startup_error(
+                app,
+                crate::mobile_host::MobileStartupError::Storage,
+            ) {
+                eprintln!("[wolf-shell] Android startup display failed: {err}");
+            }
             return;
         };
 

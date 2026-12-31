@@ -78,6 +78,7 @@ DEFAULT_DATA_ROOT = "work/Data"
 MB = 1024.0 * 1024.0
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
 DELTA_REPORT_SCHEMA = "wolf-lossless-media-v2"
+CANCELLED = 130
 MEDIA_PREFIXES: tuple[str, ...] = (
     "Picture/",
     "cg/",
@@ -221,10 +222,12 @@ PROFILES: dict[str, Profile] = {
     ),
 }
 
+RELEASE = ("windows", "android", "ios")
 MACROS: dict[str, tuple[str, ...]] = {
-    "release": ("windows", "android", "ios"),
-    "all": ("cli", "windows", "android", "ios"),
-    "release-all": ("windows", "android", "ios", *artifact_verify.DESKTOP),
+    "release": RELEASE,
+    "all": ("cli", *RELEASE),
+    "release-four": (*RELEASE, "linux"),
+    "release-all": (*RELEASE, *artifact_verify.DESKTOP),
 }
 
 ALL_PROFILE_CHOICES = tuple(PROFILES) + tuple(MACROS) + ("verify",)
@@ -956,6 +959,7 @@ def print_profile_table() -> None:
         print()
     print("宏与检查：")
     print("  release       windows + android + ios（一键三端，自动复用 media.pak 并跑 release_audit）")
+    print("  release-four  Windows 上核验并复用同提交 Linux 双包，再构建三端并严格校验四端（含 NSIS）")
     print("  all           cli + windows + android + ios")
     print("  release-all   Windows 上先校验并复用 macos + linux，再执行 release，最终严格校验五端")
     print("  --verify-only 仅严格校验所选 profile，不构建、不派发 Actions")
@@ -968,6 +972,43 @@ def expand_profile(name: str) -> list[str]:
     if name == "verify":
         return []
     return [name]
+
+
+def reused_desktops(names: Sequence[str]) -> tuple[str, ...]:
+    if "windows" not in names:
+        return ()
+    return tuple(name for name in names if name in artifact_verify.DESKTOP)
+
+
+def _scan_player_saves(root: Path) -> list[str]:
+    """Return player save/backup files under root that packaging must not delete."""
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            lower = name.casefold()
+            reason = None
+            if lower.startswith("savedata") and ".sav" in lower:
+                reason = "player save slot"
+            elif lower == "_bg_resume.sav":
+                reason = "background resume save"
+            elif lower.endswith(".sav.prev") or ".sav." in lower:
+                reason = "save backup"
+            elif lower.endswith(".sav"):
+                if lower == "system.sav":
+                    try:
+                        if build_manifest.hash_file(path) != build_manifest.RETAIL_SYSTEM:
+                            reason = "non-retail System.sav"
+                    except OSError:
+                        reason = "unreadable System.sav"
+                else:
+                    reason = "player save"
+            if reason:
+                found.append(f"{path.relative_to(root).as_posix()} ({reason})")
+    return found
 
 
 def append_option(args: list[str], flag: str, value: str | None = None) -> None:
@@ -1178,6 +1219,8 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             args.append("--nsis")
         if opts.skip_build:
             args.append("--skip-build")
+        if opts.force:
+            args.append("--force")
         if opts.dry_run:
             args.append("--dry-run")
         commands.append(
@@ -1388,7 +1431,7 @@ def _desktop_preflight(
             elif tool in (binary, artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)):
                 problems.append("appimagetool、runtime 与 wolf-shell 必须使用不同文件")
     if name == "linux":
-        required.add("unsquashfs")
+        required.add("docker" if linux_bundle.audit_image() else "unsquashfs")
         runtime = artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)
         if not runtime or not runtime.is_file() or runtime.is_symlink():
             problems.append("缺少可信 --linux-runtime-file 或 APPIMAGETOOL_RUNTIME_FILE")
@@ -1407,13 +1450,14 @@ def _desktop_preflight(
 
 def _print_candidate_plan(names: Sequence[str], opts: Options, *, reuse: Sequence[str]) -> None:
     print("候选产物（存在性检查，完整校验另行执行）")
+    required = {spec.path for spec in specs_for_profiles(names, opts) if spec.required}
     for name in names:
         for spec in specs_for_profiles([name], opts):
             state = "拟复用" if name in reuse else "拟构建"
             if spec.path.is_symlink():
                 state = "校验失败，链接"
             elif not spec.path.exists():
-                state += "，缺失" if spec.required else "，可选未生成"
+                state += "，缺失" if spec.path in required else "，可选未生成"
             elif spec.path.is_dir() != (spec.kind == "app"):
                 state = "校验失败，类型错误"
             else:
@@ -1443,10 +1487,10 @@ def preflight(
 
     profiles = [PROFILES[name] for name in profile_names if name in PROFILES]
     desktop = [p.name for p in profiles if p.name in artifact_verify.DESKTOP]
-    reuse = "windows" in profile_names
+    reuse = bool(reused_desktops(profile_names))
     if desktop and reuse and platform.system() != "Windows":
         (warnings if for_dry_run else errors).append(
-            "release-all 在 Windows 上执行三端构建，macOS 和 Linux 包须在各自原生主机生成"
+            f"组合构建须在 Windows 执行，先在原生环境生成 {' / '.join(desktop)} 产物"
         )
     for name in desktop:
         try:
@@ -1489,18 +1533,41 @@ def preflight(
 
     if "windows" in profile_names:
         makensis = find_makensis()
-        if makensis:
-            nsis_ok, nsis_detail = check_nsis_health(makensis)
-            if nsis_ok:
-                print("NSIS: OK")
-            else:
-                warnings.append("NSIS 环境异常（将跳过安装包）")
+        if makensis and check_nsis_health(makensis)[0]:
+            print("NSIS: OK")
+        elif tuple(profile_names) == MACROS["release-four"]:
+            errors.append("四端候选需要 NSIS 安装器，请检查 makensis 和插件")
+        elif makensis:
+            warnings.append("NSIS 环境异常（将跳过安装包）")
         else:
             warnings.append("未找到 makensis.exe；windows 将只生成便携目录和 zip。")
         if not (WORK_OUT / "retail_saves/System.sav").is_file() and not (
             resolve_data_root(opts.data_root) / "Save/System.sav"
         ).is_file():
             warnings.append("未找到干净 System.sav；打包脚本会失败或回退到本地模板。")
+        win_zip = next(
+            (spec.path for spec in specs_for_profiles(["windows"], opts) if spec.path.suffix == ".zip"),
+            None,
+        )
+        if win_zip is not None:
+            win_base = win_zip.parent
+            win_stage = win_base / f"ImoutoLife-{opts.version}-shell-windows-amd64"
+            existing = [
+                path for path in (
+                    win_stage,
+                    win_zip,
+                    win_base / f"{win_stage.name}-setup.exe",
+                    win_base / "SHA256SUMS.txt",
+                )
+                if path.exists()
+            ]
+            if existing and not opts.force:
+                errors.append(f"Windows 输出已存在且未加 --force: {rel(existing[0])}")
+            saves = _scan_player_saves(win_base)
+            if saves:
+                errors.append(
+                    "Windows 输出目录含玩家存档或备份，拒绝覆盖: " + ", ".join(saves[:5])
+                )
 
     if "android" in profile_names:
         jdk = find_jdk()
@@ -1540,6 +1607,15 @@ def preflight(
                 "或设置 IMOUTO_KEYSTORE_FILE / IMOUTO_KEY_ALIAS / IMOUTO_KEYSTORE_PASSWORD。"
             )
             errors.append(msg)
+        android_dir = WORK_OUT / "dist/shell-android" / opts.version
+        android_apk = android_dir / f"ImoutoLife-{opts.version}-shell-android-arm64.apk"
+        if android_apk.exists() and not opts.force:
+            errors.append(f"Android 输出已存在且未加 --force: {rel(android_apk)}")
+        saves = _scan_player_saves(android_dir)
+        if saves:
+            errors.append(
+                "Android 输出目录含玩家存档或备份，拒绝覆盖: " + ", ".join(saves[:5])
+            )
 
     def check_injection_data(
         data: Path, label: str, *, windows_will_build: bool
@@ -1866,6 +1942,7 @@ def _check_desktop_options(names: Sequence[str], opts: Options) -> None:
             raise ValueError("--macos-build-number 必须是 1 到 2100000000 的整数")
         artifact_verify.macos_options(opts)
     if "linux" in names:
+        linux_bundle.audit_image()
         if not re.fullmatch(linux_bundle.VERSION, opts.version):
             raise ValueError("Linux 版本须为 X.Y.Z 或 X.Y.Z-rcN")
         artifact_verify.linux_input(opts, "runtime_file", REPO_ROOT)
@@ -1912,7 +1989,7 @@ def run_profile(name: str, opts: Options) -> int:
 
 def _run_profile(name: str, opts: Options) -> int:
     selected = expand_profile(name)
-    reuse = artifact_verify.DESKTOP if name == "release-all" else ()
+    reuse = reused_desktops(selected)
     profile_names = [p for p in selected if p not in reuse]
     if not profile_names:
         print(f"unknown profile: {name}")
@@ -1955,7 +2032,7 @@ def _run_profile(name: str, opts: Options) -> int:
         return 0
 
     if reuse and verify_many(reuse, opts, strict=True):
-        print("macOS / Linux 复用校验失败，未触发 Actions 或构建。")
+        print(f"{' / '.join(reuse)} 复用校验失败，未触发 Actions 或构建。")
         return 1
 
     if not opts.yes:
@@ -1971,7 +2048,7 @@ def _run_profile(name: str, opts: Options) -> int:
             return 2
         if answer not in ("y", "yes"):
             print("已取消。")
-            return 0
+            return CANCELLED
 
     save_config(opts)
     session = time.strftime("%Y%m%d-%H%M%S")
@@ -2080,13 +2157,18 @@ def archive_specs(profile_name: str, version: str) -> list[Artifact]:
 def specs_for_profiles(
     profile_names: Iterable[str], opts: Options, ios_output: Path | None = None
 ) -> list[Artifact]:
-    return artifact_verify.specs_for_profiles(
-        profile_names,
+    names = tuple(profile_names)
+    specs = artifact_verify.specs_for_profiles(
+        names,
         opts,
         ios_output=ios_output,
         repo_root=REPO_ROOT,
         expected_ios_output_fn=expected_ios_output,
     )
+    if names == MACROS["release-four"]:
+        return [replace(spec, required=True) if spec.path.name.endswith("-setup.exe") else spec
+                for spec in specs]
+    return specs
 
 
 def verify_checksums(path: Path, summary: CheckSummary) -> bool:
@@ -2357,8 +2439,8 @@ def interactive_options(
         profile_name in PROFILES and PROFILES[profile_name].needs_data
     ):
         opts.data_root = prompt("数据根", default_data) or default_data
-    desktop = profile_name in artifact_verify.DESKTOP or profile_name == "release-all"
-    if desktop:
+    names = expand_profile(profile_name)
+    if any(name in artifact_verify.DESKTOP for name in names):
         opts.verify_only = prompt_yes("仅严格校验已有产物（--verify-only）？", opts.verify_only)
     if profile_name in PROFILES or profile_name in MACROS:
         if profile_name != "ios-inject" and not opts.verify_only:
@@ -2366,17 +2448,17 @@ def interactive_options(
                 "复用已有编译产物（--skip-build）？",
                 bool(config.get("skip_build", False)),
             )
-    if profile_name in {"macos", "release-all"}:
+    if "macos" in names:
         opts.macos_sign = prompt("macOS 签名模式 unsigned / ad-hoc / developer-id", opts.macos_sign)
         opts.macos_build_number = prompt("macOS 构建号（留空按脚本推导）", opts.macos_build_number)
         opts.macos_notarize = opts.macos_sign == "developer-id" and prompt_yes(
             "要求 Apple 公证（原生打包时将提交 app 和 DMG）？", opts.macos_notarize
         )
-    if profile_name in {"linux", "release-all"}:
+    if "linux" in names:
         opts.linux_runtime_file = prompt("可信 Linux runtime 路径（留空沿用参数或环境变量）") or opts.linux_runtime_file
         if profile_name == "linux" and not opts.verify_only:
             opts.linux_appimagetool = prompt("本地 appimagetool 路径（留空沿用参数或环境变量）") or opts.linux_appimagetool
-        if profile_name == "release-all" or opts.skip_build or opts.verify_only:
+        if "windows" in names or opts.skip_build or opts.verify_only:
             opts.linux_binary = prompt("可信 wolf-shell 路径（旁需 build.json，留空沿用默认）") or opts.linux_binary
     if opts.verify_only:
         return opts
@@ -2440,9 +2522,10 @@ def _print_menu_items(ui: UI, items: Sequence[tuple[str, str, str]]) -> None:
 def print_menu(ui: UI, opts: Options, env_info: dict[str, Any]) -> None:
     render_dashboard(ui, opts, env_info)
     items = [
-        ("1", "一键三端发包（windows + android + 并行 ios CI + 自动验真，回车默认）", "bold green"),
+        ("1", "构建三端候选  Windows / Android / iOS（回车默认）", "green"),
+        ("5", "四端候选      加入 Linux AppImage 和 tar.gz（预检 / 构建 / 只读复验）", "bold green"),
         ("2", "修改版本号（直接输入新版本号并保存）", "yellow"),
-        ("3", "校验已有 dist/ 产物", "cyan"),
+        ("3", "检查 dist/ 已有产物（清点模式）", "cyan"),
         ("4", "高级菜单（单端 / 手动 iOS 注入 / CLI / 媒体缓存 / 体检 / 权限修复 / 配置）", "white"),
         ("0", "退出", "dim"),
     ]
@@ -2461,6 +2544,7 @@ def _print_advanced_menu(ui: UI) -> None:
         ("6", "macos         Apple Silicon .app + DMG", "green"),
         ("7", "linux         Linux / SteamOS AppImage + tar.gz", "green"),
         ("8", "release-all   Windows 上复用已核验 macos + linux，执行三端并严格校验五端", "bold green"),
+        ("9", "release-four  Windows ZIP 与 NSIS、Android、iOS、Linux 双包", "bold green"),
         ("a", "all           cli + windows + android + ios", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
@@ -2493,6 +2577,7 @@ def _advanced_menu_loop(
         "6": "macos",
         "7": "linux",
         "8": "release-all",
+        "9": "release-four",
         "a": "all",
         "m": "media-stage",
     }
@@ -2528,7 +2613,7 @@ def _advanced_menu_loop(
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-8、a、m、d、n、r、c、l 或 0。")
+            print("无效选择，请输入 1-9、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:
@@ -2537,7 +2622,9 @@ def _advanced_menu_loop(
             print()
             print(f"{profile_name} 选择平台: {', '.join(expand_profile(profile_name))}")
         code = run_profile(profile_name, local)
-        if code == 0 and (local.dry_run or local.verify_only):
+        if code == CANCELLED:
+            print("已取消，未保存配置。")
+        elif code == 0 and (local.dry_run or local.verify_only):
             print("预览完成。" if local.dry_run else "校验通过。")
         elif code == 0:
             print("完成。")
@@ -2606,26 +2693,25 @@ def interactive_loop(base: Options) -> int:
         if choice == "4":
             opts, config = _advanced_menu_loop(ui, base, opts, config)
             continue
-        if choice != "1":
-            print("无效选择，请输入 1（默认）、2、3、4 或 0。")
+        if choice not in {"1", "5"}:
+            print("无效选择，请输入 1（默认）、2、3、4、5 或 0。")
             continue
-        local = replace(
-            opts,
-            force=True,
-            dry_run=opts.dry_run,
-            verify=True,
-            yes=False,
-        )
+        profile_name = "release-four" if choice == "5" else "release"
+        if choice == "5":
+            local = interactive_options(profile_name, opts, config)
+            if local is None:
+                continue
+        else:
+            local = replace(opts, force=True, verify=True, yes=False)
         print()
-        print(
-            f"即将一键三端发包 v{local.version}: {', '.join(expand_profile('release'))}"
-            "（提前并行触发 iOS CI，完成后自动验真）"
-        )
-        code = run_profile("release", local)
-        if code == 0 and local.dry_run:
-            print("三端预览完成。")
+        print(f"{profile_name} v{local.version}  {' / '.join(expand_profile(profile_name))}")
+        code = run_profile(profile_name, local)
+        if code == CANCELLED:
+            print("已取消，未保存配置。")
+        elif code == 0 and (local.dry_run or local.verify_only):
+            print("预览完成。" if local.dry_run else "校验通过。")
         elif code == 0:
-            print("三端发包与自动验真完成。")
+            print("本地候选构建和校验完成，尚未公开发布。")
             config = {
                 "version": local.version,
                 "data_root": local.data_root,
@@ -2657,6 +2743,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "示例:\n"
             "  python tools/package_tui.py --list\n"
             "  python tools/package_tui.py --profile release --dry-run\n"
+            "  python tools/package_tui.py --profile release-four --linux-runtime-file FILE --dry-run\n"
             "  python tools/package_tui.py --profile release-all --dry-run\n"
             "  python tools/package_tui.py --profile macos --macos-sign ad-hoc --dry-run\n"
             "  python tools/package_tui.py --profile linux --linux-appimagetool TOOL --linux-runtime-file FILE --dry-run\n"

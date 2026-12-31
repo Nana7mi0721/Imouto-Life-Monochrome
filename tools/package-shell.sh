@@ -18,7 +18,7 @@
 #                               [--system-save FILE] [--exe FILE] [--pack-media]
 #                               [--delta-src DIR] [--no-delta] [--media-raw FILE]
 #                               [--media-pack FILE] [--nsis] [--makensis FILE]
-#                               [--skip-build] [--dry-run] [-h|--help]
+#                               [--force] [--skip-build] [--dry-run] [-h|--help]
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +54,7 @@ APP_PUBLISHER="Inusuku"
 APP_COPYRIGHT="Copyright (c) 2026 Inusuku"
 SKIP_BUILD=0
 DRY_RUN=0
+FORCE=0
 
 MEDIA_PREFIXES=(
     "Picture"
@@ -97,6 +98,8 @@ Usage: tools/package-shell.sh [options]
   --nsis                Also build Windows NSIS installer
                         (ImoutoLife-<ver>-shell-windows-amd64-setup.exe)
   --makensis <path>     NSIS compiler path (default: MAKENSIS_BIN, bundled NSIS, or PATH)
+  --force               Replace an existing staging directory after confirming it has no
+                        player saves, backups or non-retail System.sav
   --skip-build          Reuse existing target/release-dist/wolf-shell.exe without rebuilding
   --dry-run             Print planned build/stage/zip/nsis/audit steps without writing files
   -h, --help            Show this help message
@@ -692,6 +695,7 @@ while [ "$#" -gt 0 ]; do
         --nsis)          MAKE_NSIS=1; shift ;;
         --makensis=*)    MAKENSIS_OPT="${1#*=}"; [ -n "$MAKENSIS_OPT" ] || die "--makensis requires a value"; shift ;;
         --makensis)      need_arg "$@"; MAKENSIS_OPT="$2"; shift 2 ;;
+        --force)         FORCE=1; shift ;;
         --skip-build)    SKIP_BUILD=1; shift ;;
         --dry-run)       DRY_RUN=1; shift ;;
         -h|--help)       usage; exit 0 ;;
@@ -964,6 +968,50 @@ fi
 
 if [ "$MAKE_NSIS" -eq 1 ]; then
     check_makensis || exit 1
+fi
+
+if [ -e "$STAGE_DIR" ]; then
+    "$PYTHON_BIN" -I -B -S - "$(py_path "$STAGE_DIR")" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("tools/package").resolve()))
+from build_manifest import RETAIL_SYSTEM, hash_file
+
+root = Path(sys.argv[1]).resolve()
+savedata_re = re.compile(r"^savedata.*\.sav(?:\..*)?$", re.IGNORECASE)
+found: list[str] = []
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    for name in sorted(filenames):
+        path = Path(dirpath) / name
+        lower = name.casefold()
+        reason = None
+        if savedata_re.match(name) or lower == "_bg_resume.sav" or lower.endswith(".prev") or ".sav." in lower:
+            reason = "player save or backup"
+        elif lower == "system.sav":
+            try:
+                if hash_file(path) != RETAIL_SYSTEM:
+                    reason = "non-retail System.sav"
+            except OSError:
+                reason = "unreadable System.sav"
+        elif lower.endswith(".sav"):
+            reason = "player save"
+        if reason:
+            found.append(f"{path.relative_to(root).as_posix()} ({reason})")
+
+if found:
+    print("error: refusing to delete staging directory containing player saves or backups:", file=sys.stderr)
+    for item in found:
+        print(f"  {item}", file=sys.stderr)
+    print(f"back up or move these files before packaging: {root}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+    if [ "$FORCE" -ne 1 ]; then
+        die "staging directory already exists (pass --force to replace): $STAGE_DIR"
+    fi
 fi
 
 # Step 1: Build single-executable wolf-shell binary.

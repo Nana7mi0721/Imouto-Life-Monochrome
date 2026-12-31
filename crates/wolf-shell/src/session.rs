@@ -43,9 +43,7 @@ use crate::platform::{
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform_dialog::{self, FileDialogKind};
-use crate::quick_dock::{
-    self, AndroidBackContext, AndroidBackOutcome, QuickDockButton, QuickDockState,
-};
+use crate::quick_dock::{self, AndroidBackOutcome, QuickDockButton, QuickDockState};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
 use crate::save_transfer::{self, SaveTarget};
 use crate::ui_render::{self, ChromeContext, ViewportTransform};
@@ -373,6 +371,7 @@ pub struct ShellSession {
     installed_font_paths: Vec<PathBuf>,
     /// Total 60 Hz logic frames completed so far.
     pub frame_index: u64,
+    pub(crate) presented_frames: u64,
     /// Consecutive static frames eligible for idle throttling.
     pub idle_frames: u64,
     /// Whether `--auto-new-game` has already locked in the title new-game selection.
@@ -384,6 +383,8 @@ pub struct ShellSession {
     pending_saf_action: PickerRequestQueue,
     active_saf_import_path: Option<PathBuf>,
     prepared_import: Option<save_transfer::PreparedImport>,
+    slot_recovery: Option<SlotRecovery>,
+    retrying_slot: Option<PathBuf>,
     pending_save_import: Option<PendingSaveImport>,
     // Fields drop in declaration order: join the worker before releasing the lease.
     save_lock: Option<SaveDirLock>,
@@ -452,22 +453,8 @@ impl ShellSession {
             && fs::read_to_string(&cfg_path)
                 .ok()
                 .is_some_and(|text| config_text_has_frontend_key(&text, "fps_tier"));
-        let persisted_config = if cfg_path.is_file() {
-            FrontendConfig::load_or_default(&cfg_path)
-        } else if let Some(legacy) = paths.legacy_config {
-            match FrontendConfig::load(&legacy).ok() {
-                Some(mut migrated) => {
-                    migrated.migrated_from_godot = true;
-                    if !headless {
-                        let _ = migrated.save_atomic(&cfg_path);
-                    }
-                    migrated
-                }
-                None => FrontendConfig::default(),
-            }
-        } else {
-            FrontendConfig::default()
-        };
+        let persisted_config =
+            FrontendConfig::load_or_migrate(&cfg_path, paths.legacy_config.as_deref(), headless);
 
         let cli_overrides = CliConfigOverrides::from_launch_options(opts);
         let config = cli_overrides.apply(&persisted_config);
@@ -513,6 +500,7 @@ impl ShellSession {
         flight.record("game_data_loaded");
 
         apply_session_memory_profile(&mut game, opts);
+        game.previous_history = Some(Vec::new());
         if opts.touch_mode {
             game.set_touch_mode(true);
         }
@@ -620,6 +608,8 @@ impl ShellSession {
             config_dir,
             save_lock,
             prepared_import: None,
+            slot_recovery: None,
+            retrying_slot: None,
             restart_required: false,
             config,
             persisted_config,
@@ -642,6 +632,7 @@ impl ShellSession {
             fallback_font_sources: Vec::new(),
             installed_font_paths,
             frame_index: 0,
+            presented_frames: 0,
             idle_frames: 0,
             auto_new_game_done: false,
             headless,
@@ -807,13 +798,13 @@ impl ShellSession {
     pub fn sync_quick_dock_state(&mut self) {
         let visible = self.opts.touch_mode
             && self.config.dock_visible
+            && !self.overlay.clean_view
             && !self.overlay.any_blocking_overlay()
             && !self.game.on_title_screen()
             && !self.game.blocking_system_menu_active()
             && !self.game.save_grid_open();
         self.quick_dock.visible = visible;
         if !visible {
-            self.quick_dock.collapse();
             self.quick_dock.reset_input();
         }
         self.quick_dock.auto_active = self.game.auto_advance;
@@ -1166,7 +1157,6 @@ impl ShellSession {
         self.save_import_hovered = false;
         self.save_return_hovered = false;
         self.touch_skip_active = false;
-        self.quick_dock.collapse();
         self.quick_dock.suppress_skip();
         self.quick_dock.reset_input();
         self.overwrite_guard.release_guard = true;
@@ -1210,6 +1200,8 @@ impl ShellSession {
                 self.audio_bridge.stop_all();
 
                 self.restart_required = false;
+                self.game.clear_message_history();
+                fresh_game.previous_history = self.game.previous_history.take();
                 self.game = fresh_game;
                 self.render_bridge = RenderBridge::new();
                 self.render_bridge.on_renderer_rebuilt();
@@ -1404,6 +1396,13 @@ impl ShellSession {
         self.render_frame(renderer, viewport, touch_ripple, 0, false, false)
     }
 
+    pub(crate) fn present(&mut self, renderer: &mut Renderer) {
+        renderer.present();
+        if renderer.last_present_succeeded() {
+            self.presented_frames += 1;
+        }
+    }
+
     fn render_frame(
         &mut self,
         renderer: &mut Renderer,
@@ -1470,7 +1469,7 @@ impl ShellSession {
         ui.submit_to_renderer(renderer);
 
         let present_started = Instant::now();
-        renderer.present();
+        self.present(renderer);
         let mut present_us = present_started.elapsed().as_micros() as u64;
 
         if (!self.cjk_fallback_attempted || !self.symbol_fallback_attempted)
@@ -1601,7 +1600,7 @@ impl ShellSession {
                 );
                 ui.submit_to_renderer(renderer);
                 let retry_started = Instant::now();
-                renderer.present();
+                self.present(renderer);
                 retry_started.elapsed().as_micros() as u64
             }
             Ok(false) => 0,
@@ -1704,6 +1703,11 @@ impl ShellSession {
 
         self.frame_index = self.frame_index.saturating_add(1);
 
+        let retry = if blocking_overlay {
+            None
+        } else {
+            self.retrying_slot.take()
+        };
         let mut load_failed_this_frame = false;
         if let Some(failed_path) = self.game.take_load_failure() {
             load_failed_this_frame = true;
@@ -1717,14 +1721,24 @@ impl ShellSession {
             if is_bg_resume {
                 self.overlay
                     .show_toast("恢复上次进度失败：存档可能已损坏", 3.5);
-            } else if wolf_game::savegame::has_valid_previous_save(&failed_path) {
-                self.overlay.show_toast(
-                    format!("读取 {file_name} 失败：存档已损坏（存在 .prev 备份）"),
-                    4.0,
-                );
+            } else if retry.as_ref() == Some(&failed_path) {
+                self.overlay
+                    .show_toast("已恢复备份，但重新读取存档失败", 4.0);
+            } else if let Some(recovery) = SlotRecovery::prepare(
+                &self.save_dir,
+                &failed_path,
+                self.overlay.bg_resume.pending_delete,
+            ) {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                self.touch_skip_active = false;
+                self.overlay.modal = Some(ModalState::new(ModalKind::RecoverSaveSlot {
+                    slot: recovery.slot,
+                }));
+                self.slot_recovery = Some(recovery);
             } else {
                 self.overlay
-                    .show_toast(format!("读取 {file_name} 失败：存档可能已损坏"), 3.5);
+                    .show_toast(format!("读取 {file_name} 失败，没有可用备份"), 3.5);
             }
         }
 
@@ -1767,11 +1781,7 @@ impl ShellSession {
             probe_bg_resume_with_validation(&mut self.overlay, &mut self.flight, &self.save_dir);
         }
 
-        if let Some(toast) = self.overlay.toast.as_mut() {
-            if !toast.tick_frame() {
-                self.overlay.toast = None;
-            }
-        }
+        self.overlay.tick(1.0 / 60.0);
 
         self.maybe_write_bench_state();
 
@@ -1823,22 +1833,51 @@ impl ShellSession {
     /// Executes the Android Back router with root-title distinction and applies the
     /// resulting shell or game action.
     pub fn handle_android_back(&mut self) -> AndroidBackOutcome {
-        let on_root_title = self.game.is_on_root_title_menu();
-        let outcome = dispatch_android_back_core(
-            &mut self.overlay,
-            &mut self.input,
-            &mut self.overwrite_guard,
-            on_root_title,
-        );
-        if outcome == AndroidBackOutcome::CloseModal {
-            let _ = self.handle_modal_decision(ModalDecision::Cancel);
+        self.dispatch_android_back(self.game.is_on_root_title_menu())
+    }
+
+    fn dispatch_android_back(&mut self, on_root_title: bool) -> AndroidBackOutcome {
+        use AndroidBackOutcome::*;
+        let ctx = self.overlay.android_back_context();
+        let outcome = match quick_dock::route_android_back_with_title(ctx, on_root_title) {
+            ForwardCancelToGame if self.game.any_side_panel_open() => CloseSidePanel,
+            ForwardCancelToGame
+                if !self.game.on_title_screen()
+                    && !self.game.save_grid_open()
+                    && !self.game.in_submenu() =>
+            {
+                ConfirmReturnToTitle
+            }
+            action => action,
+        };
+        match outcome {
+            CloseModal => {
+                let _ = self.handle_modal_decision(ModalDecision::Cancel);
+            }
+            CloseQuickSettings => self.overlay.quick_settings.close(),
+            CloseBacklog => self.overlay.backlog.close(),
+            ExitCleanView => {
+                self.restore_clean_view();
+            }
+            CloseSidePanel => {
+                self.game.close_side_panels();
+            }
+            ConfirmReturnToTitle => self.open_return_to_title_modal(),
+            ConfirmQuit => {
+                self.overwrite_guard.release_guard = true;
+                self.input.clear_on_focus_loss();
+                self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
+            }
+            ForwardCancelToGame => {
+                self.input.latch_key_press(KeyCode::Escape);
+                self.input.release_key(KeyCode::Escape);
+            }
         }
         self.sync_quick_dock_state();
         outcome
     }
 
-    /// Executes the 6-branch Escape key router with root-title distinction and applies
-    /// the resulting shell or game action.
+    /// Only a free map may request a return to the title via Escape.
     pub fn handle_escape(&mut self) -> EscapeAction {
         let on_root_title = self.game.is_on_root_title_menu();
         let ctx = self.overlay.escape_context(
@@ -1859,25 +1898,16 @@ impl ShellSession {
                 self.overlay.backlog.close();
             }
             EscapeAction::ExitCleanView => {
-                self.overlay.clean_view = false;
+                self.restore_clean_view();
             }
             EscapeAction::ForwardCancelToGame => {
                 self.input.latch_key_press(KeyCode::Escape);
                 self.input.release_key(KeyCode::Escape);
             }
             EscapeAction::OpenQuickSettings => {
-                self.overlay.quick_settings = QuickSettingsState::from_config_for_mode(
-                    &self.config,
-                    self.idle_throttle_effective,
-                    self.opts.touch_mode,
-                );
-                self.overlay
-                    .quick_settings
-                    .set_fps_cap_state(self.target_fps_tiers.clone(), self.effective_target_fps);
-                self.overlay.quick_settings.open();
-                self.sync_quick_dock_state();
-                self.input.clear_on_focus_loss();
+                self.toggle_quick_settings();
             }
+            EscapeAction::ConfirmReturnToTitle => self.open_return_to_title_modal(),
         }
         action
     }
@@ -1947,12 +1977,14 @@ impl ShellSession {
         let Some(modal) = self.overlay.modal.take() else {
             return false;
         };
+        let recovery = self.slot_recovery.take();
         // A headless session can still be driven through the modal API by a host.
         if self.save_lock.is_none()
             && decision == ModalDecision::Confirm
             && matches!(
                 modal.kind,
                 ModalKind::OverwriteSave { .. }
+                    | ModalKind::RecoverSaveSlot { .. }
                     | ModalKind::ConfirmDeleteSave { .. }
                     | ModalKind::ConfirmSaveImport { .. }
             )
@@ -1975,6 +2007,31 @@ impl ShellSession {
             }
         }
         match (modal.kind, decision) {
+            (ModalKind::RecoverSaveSlot { slot }, decision) => {
+                self.overwrite_guard.cancel();
+                self.input.clear_on_focus_loss();
+                if decision != ModalDecision::Confirm {
+                    return false;
+                }
+                let Some(plan) = recovery.filter(|p| p.slot == slot) else {
+                    self.overlay.show_toast("恢复请求已失效，请重新读档", 4.0);
+                    return false;
+                };
+                if let Err(err) = plan.restore(&self.save_dir) {
+                    self.overlay.show_toast(format!("恢复存档失败：{err}"), 4.0);
+                    return false;
+                }
+                self.game.invalidate_save_summaries();
+                self.flight.record(&format!("load recover_slot={slot:02}"));
+                if self.game.request_load(&plan.path).is_ok() {
+                    self.overlay.bg_resume.pending_delete = plan.delete_bg_on_success;
+                    self.retrying_slot = Some(plan.path);
+                } else {
+                    self.overlay
+                        .show_toast("已恢复备份，但无法重新读取存档", 4.0);
+                }
+                false
+            }
             (ModalKind::RecoverBgResume { path }, ModalDecision::Confirm) => {
                 if let Err(err) = validate_bg_resume_file(&path) {
                     self.overlay.bg_resume.pending_delete = false;
@@ -2197,31 +2254,65 @@ impl ShellSession {
         }
     }
 
-    /// Toggles clean-view (UI-hidden) mode when no blocking overlay is open.
-    pub fn toggle_clean_view(&mut self) -> bool {
-        if self.overlay.any_blocking_overlay() {
-            return self.overlay.clean_view;
-        }
-        let active = self.overlay.toggle_clean_view();
-        if active {
-            self.overlay
-                .show_toast("隐藏界面（按 H / 中键 / Esc 恢复）", 1.8);
-        }
-        active
+    const CLEAN_VIEW_HINT: &'static str = "隐藏界面（按键或点击恢复）";
+
+    pub(crate) fn can_hide_ui(&self) -> bool {
+        !self.overlay.any_blocking_overlay()
+            && !self.game.on_title_screen()
+            && !self.game.save_grid_open()
+            && !self.game.in_submenu()
     }
 
-    /// Opens the dialogue backlog populated from `Game::message_history()`.
+    pub(crate) fn restore_clean_view(&mut self) -> bool {
+        if !self.overlay.clean_view || self.overlay.any_blocking_overlay() {
+            return false;
+        }
+        self.overlay.clean_view = false;
+        self.reset_clean_view_input();
+        true
+    }
+
+    fn reset_clean_view_input(&mut self) {
+        // A queued pointer handoff can outlive both edges of the restoring press.
+        self.input.clear_on_focus_loss();
+        self.input.set_mouse_pos([-1, -1]);
+        self.set_gamepad_skip_held(false);
+        self.set_gamepad_cursor_overlay(None);
+        if self
+            .overlay
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.message == Self::CLEAN_VIEW_HINT)
+        {
+            self.overlay.toast = None;
+        }
+        self.sync_quick_dock_state();
+    }
+
+    /// Returns whether clean view is active after the request.
+    pub fn toggle_clean_view(&mut self) -> bool {
+        if self.overlay.clean_view {
+            self.restore_clean_view();
+        } else if self.can_hide_ui() {
+            self.overlay.clean_view = true;
+            self.reset_clean_view_input();
+            self.overlay.show_toast(Self::CLEAN_VIEW_HINT, 1.8);
+        }
+        self.overlay.clean_view
+    }
+
+    /// Opens the current session's dialogue backlog, including completed scenes.
     pub fn open_backlog(&mut self) {
         if self.overlay.modal.is_some() || self.overlay.quick_settings.open {
             return;
         }
-        let lines: Vec<String> = self
+        let lines = self
             .game
-            .message_history()
+            .previous_history
             .iter()
-            .map(|msg| msg.text.clone())
-            .collect();
-        self.overlay.backlog.open_with(&lines);
+            .flatten()
+            .chain(self.game.message_history().iter().map(|msg| &msg.text));
+        self.overlay.backlog.open_lines(lines);
         self.input.clear_on_focus_loss();
     }
 
@@ -2543,10 +2634,19 @@ impl ShellSession {
     pub(crate) fn save_bg_resume_snapshot(&mut self) {
         if self.save_io_blocked()
             || self.headless
-            || self.overlay.modal.is_some()
             || self.game.on_title_screen()
             || self.game.save_grid_open()
         {
+            return;
+        }
+        // The save grid shares the return prompt. Only a free map with no queued I/O is safe.
+        if self.overlay.modal.as_ref().is_some_and(|modal| {
+            !matches!(modal.kind, ModalKind::ConfirmReturnToTitle)
+                || self.game.in_submenu()
+                || self.overlay.bg_resume.pending_delete
+                || self.retrying_slot.is_some()
+                || self.overwrite_guard.confirmed_overwrite_click.is_some()
+        }) {
             return;
         }
         if fs::create_dir_all(&self.save_dir).is_err() {
@@ -2904,6 +3004,120 @@ fn apply_saf_export_result(overlay: &mut OverlayState, result: SafExportResult) 
     }
 }
 
+struct SlotRecovery {
+    slot: u32,
+    path: PathBuf,
+    damaged: Vec<u8>,
+    backup: Vec<u8>,
+    delete_bg_on_success: bool,
+}
+
+impl SlotRecovery {
+    fn prepare(save_dir: &Path, path: &Path, delete_bg_on_success: bool) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        let slot = name
+            .strip_prefix("SaveData")?
+            .strip_suffix(".sav")?
+            .parse::<u32>()
+            .ok()?;
+        if !(1..=99).contains(&slot) || path != save_dir.join(format!("SaveData{slot:02}.sav")) {
+            return None;
+        }
+        let backup = read_slot_file(&wolf_game::savegame::previous_save_path(path))?;
+        let validation = save_transfer::check_import(&backup, name, Some(name)).ok()?;
+        if validation.checksum_warning || validation.uncertain {
+            return None;
+        }
+        let damaged = read_slot_file(path)?;
+        // The runtime accepts parseable saves even with a checksum warning.
+        if wolf_save::SaveFile::parse(&damaged).is_ok() {
+            return None;
+        }
+        Some(Self {
+            slot,
+            path: path.to_owned(),
+            damaged,
+            backup,
+            delete_bg_on_success,
+        })
+    }
+
+    fn restore(&self, save_dir: &Path) -> Result<(), &'static str> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        if self.path.parent() != Some(save_dir) || save_dir.is_symlink() {
+            return Err("存档目录已变化");
+        }
+        let temp = self.path.with_extension(format!(
+            "sav.recover.{}.{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::File::create_new(&temp).map_err(|_| "无法创建临时文件")?;
+        let result = (|| {
+            let staged = file.write_all(&self.backup).and_then(|()| file.sync_all());
+            drop(file);
+            staged.map_err(|_| "无法写入备份")?;
+            // Neither a new save nor a different backup is covered by this confirmation.
+            let previous = wolf_game::savegame::previous_save_path(&self.path);
+            if read_slot_file(&previous).as_ref() != Some(&self.backup)
+                || read_slot_file(&self.path).as_ref() != Some(&self.damaged)
+            {
+                return Err("存档或备份已变化，请重新读档");
+            }
+            // Never rotate the damaged file into .prev or remove it before commit.
+            fs::rename(&temp, &self.path).map_err(|_| "无法替换当前存档")
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        #[cfg(unix)]
+        if result.is_ok() {
+            let _ = fs::File::open(save_dir).and_then(|dir| dir.sync_all());
+        }
+        result
+    }
+}
+
+fn read_slot_file(path: &Path) -> Option<Vec<u8>> {
+    const LIMIT: u64 = save_transfer::MAX_SAV_BYTES as u64;
+    if path.parent()?.is_symlink() || !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
+}
+
 /// Removes `_bg_resume.sav`, `_bg_resume.sav.tmp`, and `_bg_resume.sav.prev` if present.
 fn delete_bg_resume_files_in(save_dir: &Path) {
     for name in [
@@ -2976,48 +3190,6 @@ fn probe_bg_resume_with_validation(
             }
         }
     }
-}
-
-/// Pure Android Back dispatch over `overlay`, `input`, and `overwrite_guard` with
-/// root-title vs submenu distinction.
-///
-/// For `AndroidBackOutcome::CloseModal`, the caller finishes dismissal via
-/// `ShellSession::handle_modal_decision(ModalDecision::Cancel)`.
-fn dispatch_android_back_core(
-    overlay: &mut OverlayState,
-    input: &mut InputRouter,
-    overwrite_guard: &mut OverwriteGuard,
-    on_root_title: bool,
-) -> AndroidBackOutcome {
-    let ctx = AndroidBackContext {
-        modal_open: overlay.modal.is_some(),
-        quick_settings_open: overlay.quick_settings.open,
-        backlog_open: overlay.backlog.open,
-        clean_view: overlay.clean_view,
-    };
-    let outcome = quick_dock::route_android_back_with_title(ctx, on_root_title);
-    match outcome {
-        AndroidBackOutcome::CloseModal => {}
-        AndroidBackOutcome::CloseQuickSettings => {
-            overlay.quick_settings.close();
-        }
-        AndroidBackOutcome::CloseBacklog => {
-            overlay.backlog.close();
-        }
-        AndroidBackOutcome::ExitCleanView => {
-            overlay.clean_view = false;
-        }
-        AndroidBackOutcome::ConfirmQuit => {
-            overwrite_guard.release_guard = true;
-            input.clear_on_focus_loss();
-            overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
-        }
-        AndroidBackOutcome::ForwardCancelToGame => {
-            input.latch_key_press(KeyCode::Escape);
-            input.release_key(KeyCode::Escape);
-        }
-    }
-    outcome
 }
 
 /// Resolves the platform-appropriate lazy system CJK fallback font path.
@@ -3556,6 +3728,16 @@ mod tests {
             "failed oversized export must not leave stale staged file behind"
         );
 
+        for damaged in [b"".as_slice(), b"not-a-sav"] {
+            fs::write(&staged_path, b"stale export").unwrap();
+            let slot = save_dir.join("SaveData02.sav");
+            fs::write(&slot, damaged).unwrap();
+            let err = stage_export_save_zip_in(&save_dir, &cfg_dir).unwrap_err();
+            assert!(err.contains("SaveData02.sav"), "{err}");
+            assert_eq!(fs::read(slot).unwrap(), damaged);
+            assert_eq!(fs::read_dir(&cfg_dir).unwrap().count(), 0);
+        }
+
         // Success opens SaveTransferDone modal.
         let mut overlay = OverlayState::new();
         assert!(apply_saf_export_result(
@@ -3604,64 +3786,133 @@ mod tests {
     }
 
     #[test]
-    fn android_back_core_routes_all_five_branches_and_title_confirm_quit() {
-        let mut overlay = OverlayState::new();
-        let mut input = InputRouter::new();
-        let mut guard = OverwriteGuard::default();
-
-        // Branch 1: modal highest priority.
-        overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
-        overlay.quick_settings.open();
-        overlay.backlog.open_with(&["line".to_owned()]);
-        overlay.clean_view = true;
+    fn android_back_and_escape_handle_one_layer_without_leaking_input() {
+        let root = create_synthetic_bootable_data_root("back_navigation");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+        session.overlay.modal = Some(ModalState::new(ModalKind::ConfirmReturnToTitle));
+        session.overlay.quick_settings.open();
+        session.overlay.backlog.open_with(&["line".to_owned()]);
+        session.overlay.clean_view = true;
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            session.dispatch_android_back(true),
             AndroidBackOutcome::CloseModal
         );
 
-        // Branch 2: quick settings next.
-        overlay.modal = None;
+        assert!(session.overlay.modal.is_none());
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            session.dispatch_android_back(true),
             AndroidBackOutcome::CloseQuickSettings
         );
-        assert!(!overlay.quick_settings.open);
+        assert!(!session.overlay.quick_settings.open);
 
-        // Branch 3: backlog next.
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            session.dispatch_android_back(true),
             AndroidBackOutcome::CloseBacklog
         );
-        assert!(!overlay.backlog.open);
+        assert!(!session.overlay.backlog.open);
 
-        // Branch 4: clean-view next.
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            session.dispatch_android_back(true),
             AndroidBackOutcome::ExitCleanView
         );
-        assert!(!overlay.clean_view);
+        assert!(!session.overlay.clean_view);
 
-        // Branch 5a: root title opens ConfirmQuit modal and arms release_guard.
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, true),
+            session.dispatch_android_back(true),
             AndroidBackOutcome::ConfirmQuit
         );
         assert!(matches!(
-            overlay.modal.as_ref().map(|m| &m.kind),
+            session.overlay.modal.as_ref().map(|m| &m.kind),
             Some(ModalKind::ConfirmQuit)
         ));
-        assert!(guard.release_guard);
+        assert!(session.overwrite_guard.release_guard);
 
-        // Branch 5b: non-root / in-game forwards cancel key press to InputRouter.
-        overlay.modal = None;
-        guard.release_guard = false;
         assert_eq!(
-            dispatch_android_back_core(&mut overlay, &mut input, &mut guard, false),
+            session.handle_android_back(),
+            AndroidBackOutcome::CloseModal
+        );
+        session.overwrite_guard.release_guard = false;
+        assert_eq!(
+            session.dispatch_android_back(false),
             AndroidBackOutcome::ForwardCancelToGame
         );
-        assert!(overlay.modal.is_none());
-        let snap = input.consume_logic_frame_input();
+        assert!(session.overlay.modal.is_none());
+        let snap = session.input.consume_logic_frame_input();
         assert_ne!(snap.key_bits & key::CANCEL, 0);
+
+        let map = session.game.current_map.clone().expect("boot map");
+        let _ = session.game.start_pages(&map, None);
+        assert!(!session.game.in_submenu() && !session.game.on_title_screen());
+        let mut panel = wolf_game::Picture::new(320);
+        panel.opacity = 255;
+        session.game.screen.insert(panel);
+        assert!(session.game.any_side_panel_open());
+        session.overlay.quick_settings.open();
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::CloseQuickSettings
+        );
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::CloseSidePanel
+        );
+        assert!(session.overlay.modal.is_none());
+        session.game.screen.get_mut(320).unwrap().x = -305;
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::ConfirmReturnToTitle
+        );
+        let modal = session.overlay.modal.as_ref().unwrap();
+        assert!(matches!(modal.kind, ModalKind::ConfirmReturnToTitle));
+        assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::CloseModal
+        );
+        assert!(!session.game.on_title_screen());
+        assert_eq!(session.handle_escape(), EscapeAction::ConfirmReturnToTitle);
+        assert_eq!(
+            session.overlay.modal.as_ref().unwrap().confirm_selected(),
+            ModalDecision::Cancel
+        );
+        assert_eq!(session.handle_escape(), EscapeAction::CloseModal);
+        assert!(!session.overlay.any_blocking_overlay());
+        let frame = session.input.consume_logic_frame_input();
+        assert_eq!((frame.key_bits, frame.mouse_buttons), (0, 0));
+        assert!(frame.raw_keys.is_empty());
+
+        let mut grid = wolf_vm::program::Program::from_slots(131, "grid", Vec::new());
+        grid.self_base = wolf_vm::program::COMMON_SELF_BASE;
+        session
+            .game
+            .vm
+            .start_program(Arc::new(grid))
+            .expect("open grid");
+        assert!(session.game.save_grid_open());
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::ForwardCancelToGame
+        );
+        assert_ne!(
+            session.input.consume_logic_frame_input().key_bits & key::CANCEL,
+            0
+        );
+        assert_eq!(session.handle_escape(), EscapeAction::ForwardCancelToGame);
+        assert_ne!(
+            session.input.consume_logic_frame_input().key_bits & key::CANCEL,
+            0
+        );
+        assert!(!session.overlay.any_blocking_overlay());
+        drop(session);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3950,6 +4201,93 @@ mod tests {
         fs::write(dir.join("MapData").join("TitleMap.mps"), &mps).expect("write TitleMap.mps");
 
         dir
+    }
+
+    #[test]
+    fn backlog_keeps_message_events_across_load_title_and_game_rebuild_only_in_session() {
+        use wolf_format::command::{Command, Slot, Tail};
+        use wolf_vm::program::Program;
+
+        fn say(session: &mut ShellSession, text: &str) {
+            let slot = Slot::Command(Box::new(Command {
+                param_count: 1,
+                opcode: 101,
+                params: vec![],
+                branch_depth: 0,
+                strings: vec![text.to_owned()],
+                tail: Tail::None,
+            }));
+            let program = Program::from_slots(800, "dialogue", vec![slot]);
+            let id = session.game.vm.start_program(Arc::new(program)).unwrap();
+            session.step_logic_only(false);
+            assert_eq!(session.game.message_history().last().unwrap().text, text);
+            session.game.vm.stop_instance(id);
+            session.game.messages.clear();
+        }
+
+        let root = create_synthetic_bootable_data_root("backlog_reload");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let slot = root.join("Save/SaveData01.sav");
+        fs::write(&slot, synthetic_valid_save("backlog")).unwrap();
+        let mut session = ShellSession::open(&opts, true).unwrap();
+        say(&mut session, "before");
+        say(&mut session, "same");
+        session.game.request_load(&slot).unwrap();
+        session.step_logic_only(false);
+        assert!(session.game.message_history().is_empty());
+        assert!(session.game.take_load_failure().is_none());
+        say(&mut session, "same");
+        say(&mut session, "same");
+        session.game.reset_to_title();
+        assert!(session.game.message_history().is_empty());
+        let map = session.game.current_map.clone().unwrap();
+        session.game.start_pages(&map, None);
+        say(&mut session, "after");
+        for _ in 0..2 {
+            session.open_backlog();
+            assert_eq!(
+                session.overlay.backlog.entries,
+                ["before", "same", "same", "same", "after"]
+            );
+            session.overlay.backlog.close();
+        }
+        session.reload_after_save_transfer();
+        session.open_backlog();
+        assert_eq!(
+            session.overlay.backlog.entries,
+            ["before", "same", "same", "same", "after"]
+        );
+        session.overlay.backlog.close();
+        for index in 0..=200 {
+            say(&mut session, &format!("line {index}"));
+        }
+        session.open_backlog();
+        assert_eq!(session.overlay.backlog.entries.len(), 200);
+        assert_eq!(session.overlay.backlog.entries[0], "line 1");
+        assert_eq!(session.overlay.backlog.entries[199], "line 200");
+        session.overlay.backlog.close();
+        session.game.reset_to_title();
+        say(&mut session, "line 200");
+        session.open_backlog();
+        assert_eq!(session.overlay.backlog.entries.len(), 200);
+        assert_eq!(session.overlay.backlog.entries[0], "line 2");
+        assert_eq!(
+            session.overlay.backlog.entries[198..],
+            ["line 200", "line 200"]
+        );
+        drop(session);
+        let mut restarted = ShellSession::open(&opts, true).unwrap();
+        restarted.game.load_save(&slot).unwrap();
+        restarted.open_backlog();
+        assert!(restarted.overlay.backlog.entries.is_empty());
+        drop(restarted);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4467,6 +4805,128 @@ mod tests {
         );
     }
 
+    fn free_map_snapshot_session(tag: &str) -> (PathBuf, ShellSession) {
+        let root = create_synthetic_bootable_data_root(tag);
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, false).unwrap();
+        let map = session.game.current_map.clone().unwrap();
+        session.game.start_pages(&map, None);
+        let mut template = wolf_save::SaveFile::parse(&recovery_slot_bytes(0)).unwrap();
+        // An empty object table makes save_to capture this map instead of the fixture's map.
+        template.part1.objects.clear();
+        session.game.base_save = Some(template);
+        (root, session)
+    }
+
+    #[test]
+    fn free_map_return_prompt_preserves_progress_across_background_kill() {
+        let (root, mut session) = free_map_snapshot_session("return_prompt_resume");
+        let snapshot = session.save_dir.join(BG_RESUME_FILENAME);
+        session.game.vm.vars.set(1, 12345);
+        assert_eq!(
+            session.handle_android_back(),
+            AndroidBackOutcome::ConfirmReturnToTitle
+        );
+        session.on_focus_lost(true);
+        assert!(snapshot.is_file());
+        session.on_focus_gained();
+        assert!(!snapshot.exists());
+        let modal = session.overlay.modal.as_ref().unwrap();
+        assert_eq!(modal.kind, ModalKind::ConfirmReturnToTitle);
+        assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+
+        session.on_focus_lost(true);
+        let opts = session.opts.clone();
+        drop(session);
+        let mut resumed = ShellSession::open(&opts, false).unwrap();
+        assert!(matches!(
+            resumed.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::RecoverBgResume { path }) if path == &snapshot
+        ));
+        assert!(!resumed.handle_modal_decision(ModalDecision::Confirm));
+        assert!(snapshot.is_file());
+        resumed.step_logic_only(false);
+        assert_eq!(resumed.game.vm.vars.get(1), 12345);
+        assert!(!resumed.game.on_title_screen());
+        assert!(resumed.overlay.modal.is_none());
+        assert!(!snapshot.exists());
+
+        assert_eq!(resumed.handle_escape(), EscapeAction::ConfirmReturnToTitle);
+        resumed.on_focus_lost(true);
+        assert!(snapshot.is_file());
+        assert!(!resumed.handle_modal_decision(ModalDecision::Confirm));
+        assert!(!snapshot.exists());
+        drop(resumed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_modals_pending_operations_and_save_grid_keep_existing_snapshot() {
+        let (root, mut session) = free_map_snapshot_session("return_prompt_guards");
+        let snapshot = session.save_dir.join(BG_RESUME_FILENAME);
+        session.on_focus_lost(true);
+        let original = fs::read(&snapshot).unwrap();
+        session.game.vm.vars.set(1, 9876);
+        let assert_preserved = |session: &mut ShellSession| {
+            session.on_focus_lost(true);
+            assert_eq!(fs::read(&snapshot).unwrap(), original);
+        };
+        for kind in [
+            ModalKind::RecoverBgResume {
+                path: snapshot.clone(),
+            },
+            ModalKind::RecoverSaveSlot { slot: 1 },
+            ModalKind::OverwriteSave {
+                slot: 1,
+                label: String::new(),
+            },
+            ModalKind::ConfirmDeleteSave { slot: 1 },
+            ModalKind::ConfirmSaveImport {
+                source_path: root.join("import.zip"),
+                checksum_warning: false,
+                file_count: 1,
+                summary: String::new(),
+            },
+        ] {
+            session.overlay.modal = Some(ModalState::new(kind));
+            assert_preserved(&mut session);
+        }
+
+        session.overlay.modal = None;
+        assert_eq!(session.handle_escape(), EscapeAction::ConfirmReturnToTitle);
+        session.overlay.bg_resume.pending_delete = true;
+        assert_preserved(&mut session);
+        session.overlay.bg_resume.pending_delete = false;
+        session.retrying_slot = Some(session.save_dir.join("SaveData01.sav"));
+        assert_preserved(&mut session);
+        session.retrying_slot = None;
+        session.overwrite_guard.confirmed_overwrite_click = Some([100, 100]);
+        assert_preserved(&mut session);
+        session.overwrite_guard.confirmed_overwrite_click = None;
+        assert_eq!(session.handle_escape(), EscapeAction::CloseModal);
+
+        for event in [131, 132] {
+            let mut menu = wolf_vm::program::Program::from_slots(event, "menu", Vec::new());
+            menu.self_base = wolf_vm::program::COMMON_SELF_BASE;
+            let id = session.game.vm.start_program(Arc::new(menu)).unwrap();
+            assert!(session.game.in_submenu());
+            assert_eq!(session.save_return_button_visible(), event == 131);
+            session.open_return_to_title_modal();
+            assert_preserved(&mut session);
+            assert_eq!(session.handle_escape(), EscapeAction::CloseModal);
+            session.game.vm.stop_instance(id);
+        }
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unprobed_boot_focus_keeps_snapshot_available_for_title_validation() {
         let root = create_synthetic_bootable_data_root("boot_snapshot_probe");
@@ -4933,6 +5393,344 @@ mod tests {
         assert!(session.release_guard_active());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn recovery_slot_bytes(marker: u32) -> Vec<u8> {
+        let mut save = wolf_save::SaveFile::parse(&synthetic_valid_save("slot")).unwrap();
+        save.file_version = 0x80;
+        save.part1.auto_tiles.resize(15, vec![0]);
+        save.part1.tail_vars.resize(11, 0);
+        save.part1.map_width = 64;
+        save.part1.map_height = 36;
+        save.part1.objects.push(save.part4.lead.clone());
+        save.part3.var3 = 3;
+        save.part3.row_counts = vec![302, 4, 7];
+        save.part3.row_words.resize(313, 0);
+        save.part3.row_words[1] = marker;
+        let fields = [
+            60, 100, 48, 100, 100, 100, 7, 1, 1, 1, 78, 100, 100, 100, 4, 60, 14, 21, 2, 11, 6, 0,
+            1, 1, 1, 9, 18, 6, 1, 1,
+        ];
+        save.vardb.type_count = fields.len() as u32;
+        save.vardb.types = fields
+            .into_iter()
+            .map(|field_count| wolf_save::vardb::VariableType {
+                unknown: -1,
+                dis: 0,
+                field_count,
+                config: vec![0; field_count as usize],
+                row_count: 0,
+                rows: Vec::new(),
+            })
+            .collect();
+        save.to_bytes_rebuilt().unwrap()
+    }
+
+    fn recovery_session(tag: &str) -> (PathBuf, ShellSession, PathBuf, PathBuf) {
+        let root = create_synthetic_bootable_data_root(tag);
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(root.join("cfg")),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let session = ShellSession::open(&opts, true).unwrap();
+        let path = session.save_dir.join("SaveData20.sav");
+        let previous = wolf_game::savegame::previous_save_path(&path);
+        fs::write(&path, b"damaged").unwrap();
+        fs::write(&previous, recovery_slot_bytes(12345)).unwrap();
+        (root, session, path, previous)
+    }
+
+    #[test]
+    fn slot_recovery_title_cancel_then_confirm_retries_through_game_frame() {
+        let (root, mut session, path, previous) = recovery_session("recover_title");
+        let backup = fs::read(&previous).unwrap();
+        let bg = session.save_dir.join(BG_RESUME_FILENAME);
+        fs::write(&bg, b"resume").unwrap();
+        let hit = SaveSlotHit {
+            slot: 20,
+            occupied: true,
+            loading: true,
+            path: path.clone(),
+            center: [366, 140],
+        };
+        for confirm in [false, true] {
+            assert!(session.intercept_save_slot_hit(hit.clone()));
+            session.handle_modal_decision(ModalDecision::Confirm);
+            assert!(session.overlay.modal.is_none());
+            assert!(session.overlay.bg_resume.pending_delete);
+            session.step_logic_only(false);
+            assert!(!session.overlay.bg_resume.pending_delete);
+            assert!(session.game.on_title_screen());
+            assert!(session.release_guard_active());
+            let modal = session.overlay.modal.as_mut().unwrap();
+            assert_eq!(modal.kind, ModalKind::RecoverSaveSlot { slot: 20 });
+            assert_eq!(modal.button_labels(), ["从备份恢复", "取消"]);
+            let button = modal.button_rects()[0];
+            modal.on_mouse_move(button.x + 2.0, button.y + 2.0);
+            assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
+            let decision = if confirm {
+                modal
+                    .on_mouse_click(button.x + 2.0, button.y + 2.0)
+                    .unwrap()
+            } else {
+                modal.confirm_selected()
+            };
+            assert_eq!(fs::read(&path).unwrap(), b"damaged");
+            session.handle_modal_decision(decision);
+            assert!(session.overlay.modal.is_none());
+            assert_eq!(session.overlay.bg_resume.pending_delete, confirm);
+            assert!(bg.is_file());
+            assert_eq!(fs::read(&previous).unwrap(), backup);
+            session.step_logic_only(false);
+            if !confirm {
+                assert!(session.game.on_title_screen());
+                assert!(session.save_lock.is_none());
+                assert_eq!(fs::read(&path).unwrap(), b"damaged");
+                assert!(bg.is_file());
+            }
+        }
+        assert_eq!(fs::read(&path).unwrap(), backup);
+        assert_eq!(fs::read(&previous).unwrap(), backup);
+        assert!(!bg.exists());
+        assert!(!session.game.on_title_screen());
+        assert_eq!(session.game.vm.vars.get(1), 12345);
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_recovery_in_game_read_of_auto_save_slot_never_replays_overwrite() {
+        let (root, mut session, path, previous) = recovery_session("recover_play");
+        let other = session.save_dir.join("SaveData01.sav");
+        fs::write(&other, recovery_slot_bytes(789)).unwrap();
+        session.game.request_load(&other).unwrap();
+        session.step_logic_only(false);
+        assert!(!session.game.on_title_screen());
+        session.game.set_auto_save_slot(Some(20));
+        session.config.auto_save_slot = Some(20);
+        assert!(session.intercept_save_slot_hit(SaveSlotHit {
+            slot: 20,
+            occupied: true,
+            loading: false,
+            path: path.clone(),
+            center: [366, 140],
+        }));
+        session.handle_modal_decision(ModalDecision::Secondary);
+        session.step_logic_only(false);
+        assert_eq!(session.game.vm.vars.get(1), 789);
+        let modal = session.overlay.modal.as_mut().unwrap();
+        assert_eq!(modal.kind, ModalKind::RecoverSaveSlot { slot: 20 });
+        modal.move_selection(-1);
+        let confirm = modal.confirm_selected();
+        session.handle_modal_decision(confirm);
+        assert!(!session.overlay.bg_resume.pending_delete);
+        assert_eq!(session.overwrite_guard.take_confirmed_click(), None);
+        session.step_logic_only(false);
+        assert_eq!(session.game.vm.vars.get(1), 12345);
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&previous).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), recovery_slot_bytes(789));
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_recovery_rejects_missing_corrupt_incompatible_and_non_file_backups() {
+        let (root, mut session, path, previous) = recovery_session("recover_invalid");
+        let mut invalid_checksum = fs::read(&previous).unwrap();
+        invalid_checksum[2] ^= 1;
+        let mut system = wolf_save::SaveFile::parse(&invalid_checksum).unwrap();
+        system.part1.objects.clear();
+        system.vardb.types.clear();
+        system.vardb.type_count = 0;
+        fs::remove_file(&previous).unwrap();
+        let mut reject = || {
+            session.overlay.toast = None;
+            session.game.request_load(&path).unwrap();
+            session.step_logic_only(false);
+            assert!(session.overlay.modal.is_none());
+            assert!(session
+                .overlay
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("失败"));
+            assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        };
+        reject();
+        for bytes in [
+            vec![],
+            b"broken".to_vec(),
+            invalid_checksum,
+            synthetic_valid_save("unknown"),
+            system.to_bytes_rebuilt().unwrap(),
+        ] {
+            fs::write(&previous, &bytes).unwrap();
+            reject();
+            assert_eq!(fs::read(&previous).unwrap(), bytes);
+        }
+        fs::File::create(&previous)
+            .unwrap()
+            .set_len(save_transfer::MAX_SAV_BYTES as u64 + 1)
+            .unwrap();
+        reject();
+        fs::remove_file(&previous).unwrap();
+        fs::create_dir(&previous).unwrap();
+        reject();
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&previous).unwrap();
+            let outside = root.join("outside.sav");
+            fs::write(&outside, recovery_slot_bytes(100)).unwrap();
+            std::os::unix::fs::symlink(&outside, &previous).unwrap();
+            reject();
+        }
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_recovery_only_handles_failed_numbered_loads_in_current_save_dir() {
+        let (root, mut session, path, _) = recovery_session("recover_paths");
+        for name in [
+            "System.sav",
+            BG_RESUME_FILENAME,
+            "SaveData00.sav",
+            "SaveData1.sav",
+            "SaveData100.sav",
+            "SaveData01.sav.tmp",
+            "../SaveData20.sav",
+        ] {
+            let other = session.save_dir.join(name);
+            fs::write(&other, b"broken").unwrap();
+            fs::write(
+                wolf_game::savegame::previous_save_path(&other),
+                recovery_slot_bytes(33),
+            )
+            .unwrap();
+            session.game.request_load(&other).unwrap();
+            session.step_logic_only(false);
+            assert!(session.overlay.modal.is_none(), "{name}");
+            assert_eq!(fs::read(other).unwrap(), b"broken");
+        }
+        let mut readable = recovery_slot_bytes(88);
+        readable[2] ^= 1;
+        fs::write(&path, &readable).unwrap();
+        session.game.request_load(&path).unwrap();
+        session.step_logic_only(false);
+        assert!(session.overlay.modal.is_none());
+        assert_eq!(session.game.vm.vars.get(1), 88);
+        assert_eq!(fs::read(path).unwrap(), readable);
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_recovery_rechecks_both_files_under_lock_and_preserves_changed_bytes() {
+        let (root, mut session, path, previous) = recovery_session("recover_changes");
+        for change_backup in [true, false] {
+            session.game.request_load(&path).unwrap();
+            session.step_logic_only(false);
+            assert!(matches!(
+                session.overlay.modal.as_ref().map(|m| &m.kind),
+                Some(ModalKind::RecoverSaveSlot { slot: 20 })
+            ));
+            fs::write(
+                if change_backup { &previous } else { &path },
+                recovery_slot_bytes(42),
+            )
+            .unwrap();
+            let before = (fs::read(&path).unwrap(), fs::read(&previous).unwrap());
+            session.overlay.toast = None;
+            session.handle_modal_decision(ModalDecision::Confirm);
+            assert!(session
+                .overlay
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("失败"));
+            session.step_logic_only(false);
+            assert!(session.game.on_title_screen());
+            assert_eq!(
+                before,
+                (fs::read(&path).unwrap(), fs::read(&previous).unwrap())
+            );
+            assert!(!fs::read_dir(&session.save_dir).unwrap().any(|f| f
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+        }
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slot_recovery_failed_atomic_replace_leaves_both_files_untouched() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (root, mut session, path, previous) = recovery_session("recover_rename");
+        let backup = fs::read(&previous).unwrap();
+        session.game.request_load(&path).unwrap();
+        session.step_logic_only(false);
+        // FILE_SHARE_READ permits revalidation while denying rename.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        session.handle_modal_decision(ModalDecision::Confirm);
+        drop(held);
+        assert!(session
+            .overlay
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("无法替换"));
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        assert_eq!(fs::read(&previous).unwrap(), backup);
+        assert!(session.retrying_slot.is_none());
+        assert!(!fs::read_dir(&session.save_dir).unwrap().any(|f| f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_recovery_failed_retry_keeps_background_and_never_loops() {
+        let (root, mut session, path, previous) = recovery_session("recover_retry");
+        let bg = session.save_dir.join(BG_RESUME_FILENAME);
+        fs::write(&bg, b"resume").unwrap();
+        session.overlay.modal = Some(ModalState::new(ModalKind::TitleLoadSlot { slot: 20 }));
+        session.handle_modal_decision(ModalDecision::Confirm);
+        session.step_logic_only(false);
+        session.handle_modal_decision(ModalDecision::Confirm);
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&previous).unwrap());
+        fs::write(&path, b"new damage").unwrap();
+        session.step_logic_only(false);
+        assert!(session.overlay.modal.is_none());
+        assert!(session
+            .overlay
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("重新读取存档失败"));
+        assert!(session.game.on_title_screen());
+        assert!(bg.is_file());
+        assert_eq!(fs::read(&previous).unwrap(), recovery_slot_bytes(12345));
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5433,6 +6231,7 @@ mod frame_rate_session_tests {
         session.step_logic_only(false);
         let idx = session.frame_index;
         let playtime = session.game.playtime_frames();
+        assert_eq!(session.presented_frames, 0);
 
         // Ten intermediate high-refresh presents between 60 Hz ticks never step logic.
         for _ in 0..10 {
@@ -5440,6 +6239,7 @@ mod frame_rate_session_tests {
             assert_eq!(summary.frame_index, idx);
         }
         assert_eq!(session.frame_index, idx);
+        assert_eq!(session.presented_frames, 10);
         assert_eq!(session.game.playtime_frames(), playtime);
         let timings = session.build_bench_report();
         assert_eq!(timings.presentation_step.samples, 10);
@@ -5448,6 +6248,7 @@ mod frame_rate_session_tests {
 
         session.step_logic_only(false);
         assert_eq!(session.frame_index, idx + 1);
+        assert_eq!(session.presented_frames, 10);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -131,6 +131,68 @@ fn count_non_black_pixels(rgba: &[u8]) -> usize {
 }
 
 #[test]
+fn damaged_day_one_slot_preserves_last_export_and_recovers_into_a_reloadable_zip() {
+    use wolf_shell::save_transfer::{export_save_zip, import_save_zip, inspect_save_zip};
+
+    let Some(data_root) = data_root_or_skip() else {
+        return;
+    };
+    let env = IsolatedEnv::new("day1_restore", &data_root);
+    let opts = LaunchOptions {
+        data_root: Some(data_root),
+        save_dir: Some(env.save_dir.clone()),
+        config_dir: Some(env.config_dir.clone()),
+        entry: EntryMode::MenuPrimed,
+        auto_new_game: true,
+        no_audio: true,
+        ..LaunchOptions::default()
+    };
+    let mut session = ShellSession::open(&opts, true).unwrap();
+    advance_to_day1_room(&mut session, MAX_DAY1_ADVANCE_FRAMES);
+    let slot = env.save_dir.join("SaveData01.sav");
+    let previous = slot.with_extension("sav.prev");
+    let archive = env.root.join("backup.zip");
+    session.game.save_to(&slot).unwrap();
+    let original = fs::read(&slot).unwrap();
+    session.step_logic_only(false);
+    session.game.save_to(&slot).unwrap();
+    assert_eq!(fs::read(&previous).unwrap(), original);
+    export_save_zip(&env.save_dir, &archive).unwrap();
+    let good_zip = fs::read(&archive).unwrap();
+    fs::write(&slot, b"truncated").unwrap();
+    assert!(export_save_zip(&env.save_dir, &archive).is_err());
+    assert_eq!(fs::read(&archive).unwrap(), good_zip);
+    for confirm in [false, true] {
+        session.game.request_load(&slot).unwrap();
+        session.step_logic_only(false);
+        let prompt = session.overlay.modal.as_ref().expect("recovery prompt");
+        assert_eq!(prompt.kind, ModalKind::RecoverSaveSlot { slot: 1 });
+        assert_eq!(prompt.confirm_selected(), ModalDecision::Cancel);
+        if confirm {
+            session.handle_modal_decision(ModalDecision::Confirm);
+        } else {
+            assert_eq!(session.handle_escape(), EscapeAction::CloseModal);
+            assert_eq!(fs::read(&slot).unwrap(), b"truncated");
+        }
+        assert_eq!(fs::read(&previous).unwrap(), original);
+    }
+    session.step_logic_only(false);
+    assert!(!session.overlay.any_blocking_overlay());
+    assert_eq!(fs::read(&slot).unwrap(), original);
+    assert!(session.game.hud_action_points().is_some());
+    export_save_zip(&env.save_dir, &archive).unwrap();
+    let dest = env.root.join("restored");
+    assert_eq!(inspect_save_zip(&archive).unwrap(), 2);
+    import_save_zip(&dest, &archive).unwrap();
+    assert_eq!(fs::read(dest.join("SaveData01.sav")).unwrap(), original);
+    assert_eq!(
+        fs::read(dest.join("System.sav")).unwrap(),
+        fs::read(env.save_dir.join("System.sav")).unwrap()
+    );
+    session.shutdown_clean();
+}
+
+#[test]
 fn parity_title_to_day1_save_and_load_roundtrip() {
     let Some(data_root) = data_root_or_skip() else {
         return;

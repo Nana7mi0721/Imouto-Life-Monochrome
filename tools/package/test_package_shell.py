@@ -255,6 +255,7 @@ class PackageShellTests(unittest.TestCase):
             "--no-delta",
             "--media-pack",
             "--nsis",
+            "--force",
             "--skip-build",
             "--dry-run",
         ):
@@ -1493,6 +1494,46 @@ class PackageShellTests(unittest.TestCase):
                 zf.read(f"{package_name}/Data/BasicData/Game.dat"),
                 (mock_data / "BasicData" / "Game.dat").read_bytes(),
             )
+
+    def test_existing_output_requires_force_and_never_deletes_player_saves(self) -> None:
+        bash = _require_bash()
+        mock_exe, mock_data, clean_sys = self._create_mock_media_pak_data()
+        version = "9.9.9-overwrite"
+        package_name = f"ImoutoLife-{version}-shell-windows-amd64"
+        out_dir = self.root / "dist-overwrite"
+        stage = out_dir / package_name
+        (stage / "Data" / "Save").mkdir(parents=True)
+        player_save = stage / "Data" / "Save" / "SaveData01.sav"
+        player_save.write_bytes(b"PLAYER-SAVE")
+
+        def run(*extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    bash, str(self.script), "--version", version, "--skip-build",
+                    "--exe", str(mock_exe), "--data-root", str(mock_data),
+                    "--system-save", str(clean_sys), "--out-dir", str(out_dir), *extra,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        refused = run("--force")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("player saves", refused.stderr)
+        self.assertTrue(player_save.is_file())
+
+        player_save.unlink()
+        (stage / "Data" / "Save" / "System.sav").write_bytes(TEST_SYSTEM)
+        blocked = run()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("--force", blocked.stderr)
+        self.assertTrue(stage.is_dir())
+
+        replaced = run("--force")
+        self.assertEqual(replaced.returncode, 0, msg=replaced.stderr)
+        self.assertTrue((out_dir / f"{package_name}.zip").is_file())
 
 
 if __name__ == "__main__":

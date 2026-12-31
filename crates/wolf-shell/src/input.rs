@@ -91,6 +91,8 @@ pub const ORPHAN_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum travel in logical pixels for a single-finger tap or hold-to-skip.
 pub const TOUCH_TAP_MAX_MOVE: f32 = 24.0;
 
+const CHOICE_WHEEL_STEP: f32 = 48.0;
+
 /// Maximum travel in logical pixels for a two-finger cancel tap.
 pub const TOUCH_TWO_FINGER_MAX_MOVE: f32 = 36.0;
 
@@ -100,7 +102,7 @@ pub const TOUCH_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(300);
 /// Maximum distance in logical pixels between two taps to register a double-tap back gesture.
 pub const TOUCH_DOUBLE_TAP_MAX_DIST: f32 = 48.0;
 
-/// Context evaluated by the 6-branch Escape key router.
+/// Context evaluated by the Escape key router.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EscapeContext {
     /// A frontend confirmation/recovery modal is open.
@@ -132,35 +134,17 @@ pub enum EscapeAction {
     ExitCleanView,
     /// Forward a cancel input to the WOLF runtime (submenus / save grid).
     ForwardCancelToGame,
-    /// Open the quick-settings overlay from the free map or title screen.
+    /// Open the quick-settings overlay on the root title screen.
     OpenQuickSettings,
+    /// Ask before discarding progress on the free map.
+    ConfirmReturnToTitle,
 }
 
-/// Routes an `Escape` press across the 6 frontend/runtime precedence branches.
-///
-/// On the title screen (`at_title == true`), the 3-row title menu is an
-/// un-cancellable opcode-102 choice that makes `Game::in_submenu()` return `true`.
-/// Only an active 12xxx load-game grid (`save_ui_active`) forwards Cancel; the
-/// root title menu opens QuickSettings directly (matching `GameView.gd`).
+/// Callers with a title submenu should use [`route_escape_with_root_title`]:
+/// the root title choice itself also sets `in_submenu`.
 #[must_use]
 pub const fn route_escape(ctx: EscapeContext) -> EscapeAction {
-    if ctx.modal_open {
-        EscapeAction::CloseModal
-    } else if ctx.quick_settings_open {
-        EscapeAction::CloseQuickSettings
-    } else if ctx.backlog_open {
-        EscapeAction::CloseBacklog
-    } else if ctx.clean_view {
-        EscapeAction::ExitCleanView
-    } else if ctx.save_ui_active {
-        EscapeAction::ForwardCancelToGame
-    } else if ctx.at_title {
-        EscapeAction::OpenQuickSettings
-    } else if ctx.in_submenu {
-        EscapeAction::ForwardCancelToGame
-    } else {
-        EscapeAction::OpenQuickSettings
-    }
+    route_escape_with_root_title(ctx, ctx.at_title)
 }
 
 /// Routes an `Escape` press when the caller has explicitly resolved whether the
@@ -180,10 +164,10 @@ pub const fn route_escape_with_root_title(ctx: EscapeContext, on_root_title: boo
         EscapeAction::ForwardCancelToGame
     } else if on_root_title {
         EscapeAction::OpenQuickSettings
-    } else if ctx.in_submenu {
+    } else if ctx.in_submenu || ctx.at_title {
         EscapeAction::ForwardCancelToGame
     } else {
-        EscapeAction::OpenQuickSettings
+        EscapeAction::ConfirmReturnToTitle
     }
 }
 
@@ -448,10 +432,10 @@ pub const fn keycode_to_raw_wolf_code(code: KeyCode) -> Option<i32> {
 pub const fn fixed_wolf_bit(code: KeyCode) -> u32 {
     use KeyCode as K;
     match code {
-        K::ArrowUp => key::UP,
-        K::ArrowDown => key::DOWN,
-        K::ArrowLeft => key::LEFT,
-        K::ArrowRight => key::RIGHT,
+        K::ArrowUp | K::Numpad8 => key::UP,
+        K::ArrowDown | K::Numpad2 => key::DOWN,
+        K::ArrowLeft | K::Numpad4 => key::LEFT,
+        K::ArrowRight | K::Numpad6 => key::RIGHT,
         K::Enter | K::NumpadEnter => key::OK,
         K::Backspace | K::Escape => key::CANCEL,
         _ => 0,
@@ -553,6 +537,28 @@ struct TouchContact {
     last_seen: Instant,
 }
 
+#[derive(Debug)]
+struct ChoiceDrag {
+    anchor_y: f32,
+    scrolling: bool,
+    pending: i32,
+}
+
+impl ChoiceDrag {
+    fn update(&mut self, start: [f32; 2], pos: [f32; 2]) {
+        if !self.scrolling && (pos[1] - start[1]).abs() < (pos[0] - start[0]).abs() {
+            return;
+        }
+        // WOLF uses positive notches for up. Keep sub-step travel across logic frames.
+        let notches = ((self.anchor_y - pos[1]) / CHOICE_WHEEL_STEP) as i32;
+        if notches != 0 {
+            self.scrolling = true;
+            self.anchor_y -= notches as f32 * CHOICE_WHEEL_STEP;
+            self.pending = self.pending.saturating_add(notches);
+        }
+    }
+}
+
 const MAX_DEFERRED_CLICKS: usize = 16;
 
 #[derive(Debug)]
@@ -578,6 +584,7 @@ pub struct InputRouter {
     wheel_delta: i32,
     key_config: [u32; 6],
     touches: Vec<TouchContact>,
+    choice_drag: Option<ChoiceDrag>,
     touch_max_fingers: usize,
     touch_max_move: f32,
     gesture_cancelled: bool,
@@ -619,6 +626,7 @@ impl InputRouter {
             wheel_delta: 0,
             key_config: DEFAULT_KEY_CONFIG,
             touches: Vec::new(),
+            choice_drag: None,
             touch_max_fingers: 0,
             touch_max_move: 0.0,
             gesture_cancelled: false,
@@ -650,6 +658,10 @@ impl InputRouter {
         if !self.latched_keys.contains(&code) {
             self.latched_keys.push(code);
         }
+    }
+
+    pub(crate) fn key_held(&self, code: KeyCode) -> bool {
+        self.held_keys.contains(&code)
     }
 
     /// Releases a held physical key while keeping any unconsumed frame-edge latch intact.
@@ -774,7 +786,10 @@ impl InputRouter {
             }
         }
         self.handoff_buttons = handoff | (self.handoff_buttons & self.mouse_held & mouse_buttons);
-        let wheel_delta = self.wheel_delta;
+        let mut wheel_delta = self.wheel_delta;
+        if let Some(drag) = &mut self.choice_drag {
+            wheel_delta = wheel_delta.saturating_add(std::mem::take(&mut drag.pending));
+        }
 
         // The VM spends confirm/cancel inside a choice before recording its
         // previous keys. Replaying a held confirm would dismiss the next line.
@@ -822,11 +837,28 @@ impl InputRouter {
 
     /// Records a new touch contact at `pos` (in logical pixels).
     pub fn on_touch_start(&mut self, id: u64, pos: [f32; 2], now: Instant) {
-        if !is_finite_pos(pos) {
+        self.on_touch_start_with_context(id, pos, now, false);
+    }
+
+    pub(crate) fn on_touch_start_with_context(
+        &mut self,
+        id: u64,
+        pos: [f32; 2],
+        now: Instant,
+        allow_choice_drag: bool,
+    ) {
+        if !valid_touch_position(pos) {
             return;
         }
         if self.touches.is_empty() {
             self.reset_touch_state();
+            if allow_choice_drag {
+                self.choice_drag = Some(ChoiceDrag {
+                    anchor_y: pos[1],
+                    scrolling: false,
+                    pending: 0,
+                });
+            }
         }
         if let Some(existing) = self.touches.iter_mut().find(|c| c.id == id) {
             existing.last_seen = now;
@@ -840,9 +872,18 @@ impl InputRouter {
         }
         self.touch_max_fingers = self.touch_max_fingers.max(self.touches.len());
         if self.touch_max_fingers >= 2 {
+            self.cancel_choice_drag();
             self.stop_touch_hold_skip();
             self.clear_double_tap_history();
         }
+    }
+
+    pub(crate) fn cancel_choice_drag(&mut self) {
+        self.choice_drag = None;
+    }
+
+    pub(crate) fn choice_scrolling(&self) -> bool {
+        self.choice_drag.as_ref().is_some_and(|drag| drag.scrolling)
     }
 
     /// Updates an active touch contact position and travel distance.
@@ -852,6 +893,9 @@ impl InputRouter {
         }
         if let Some(contact) = self.touches.iter_mut().find(|c| c.id == id) {
             contact.last_seen = now;
+            if let Some(drag) = &mut self.choice_drag {
+                drag.update(contact.start, pos);
+            }
             let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
             if dist > self.touch_max_move {
                 self.touch_max_move = dist;
@@ -885,7 +929,7 @@ impl InputRouter {
             return TouchGesture::None;
         };
         let contact = self.touches.remove(idx);
-        if !is_finite_pos(pos) {
+        if !valid_touch_position(pos) {
             self.gesture_cancelled = true;
             self.stop_touch_hold_skip();
             self.clear_double_tap_history();
@@ -909,10 +953,15 @@ impl InputRouter {
         let max_move = self.touch_max_move;
         let hold_consumed = self.touch_hold_skip_active || self.touch_hold_fired;
         let cancelled = self.gesture_cancelled;
+        let drag = self.choice_drag.take();
         self.reset_touch_state();
 
         if cancelled || hold_consumed {
             self.clear_double_tap_history();
+            return TouchGesture::None;
+        }
+        if let Some(drag) = drag.filter(|drag| drag.scrolling) {
+            self.accumulate_wheel(drag.pending);
             return TouchGesture::None;
         }
         if max_fingers >= 2 && max_move < TOUCH_TWO_FINGER_MAX_MOVE {
@@ -1170,6 +1219,7 @@ impl InputRouter {
 
     fn reset_touch_state(&mut self) {
         self.touches.clear();
+        self.choice_drag = None;
         self.touch_max_fingers = 0;
         self.touch_max_move = 0.0;
         self.gesture_cancelled = false;
@@ -1192,6 +1242,10 @@ impl InputRouter {
 
 fn is_finite_pos(pos: [f32; 2]) -> bool {
     pos[0].is_finite() && pos[1].is_finite()
+}
+
+fn valid_touch_position([x, y]: [f32; 2]) -> bool {
+    (0.0..1024.0).contains(&x) && (0.0..576.0).contains(&y)
 }
 
 fn hypot(dx: f32, dy: f32) -> f32 {
@@ -1246,6 +1300,36 @@ mod tests {
         assert_eq!(keycode_to_wolf_bit(KeyCode::KeyZ, &custom), 0);
         // Enter remains a fixed decide alias.
         assert_eq!(keycode_to_wolf_bit(KeyCode::Enter, &custom), key::OK);
+    }
+
+    #[test]
+    fn desktop_parity_numpad_directions_keep_raw_codes_and_live_bindings() {
+        use KeyCode as K;
+        for (pad, arrow, raw, direction) in [
+            (K::Numpad8, K::ArrowUp, 172, key::UP),
+            (K::Numpad2, K::ArrowDown, 180, key::DOWN),
+            (K::Numpad4, K::ArrowLeft, 175, key::LEFT),
+            (K::Numpad6, K::ArrowRight, 177, key::RIGHT),
+        ] {
+            let mut router = InputRouter::new();
+            router.latch_key_press(pad);
+            router.release_key(pad);
+            let tap = router.consume_logic_frame_input();
+            assert_eq!(tap.raw_keys, [raw]);
+            assert_eq!(tap.key_bits, direction, "{pad:?}");
+            assert_eq!(router.consume_logic_frame_input().key_bits, 0);
+
+            let mut bindings = DEFAULT_KEY_CONFIG;
+            bindings[4] = raw as u32;
+            router.set_key_config(bindings);
+            router.latch_key_press(pad);
+            router.latch_key_press(arrow);
+            assert_eq!(router.consume_logic_frame_input().raw_keys, [raw]);
+            router.release_key(arrow);
+            let held = router.consume_logic_frame_input();
+            assert_eq!(held.raw_keys, [raw]);
+            assert_eq!(held.key_bits, direction | key::SUB);
+        }
     }
 
     #[test]
@@ -1322,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_router_covers_all_six_branches_in_priority_order() {
+    fn escape_router_prioritizes_overlays_before_game_screens() {
         assert_eq!(
             route_escape(EscapeContext {
                 modal_open: true,
@@ -1375,7 +1459,7 @@ mod tests {
         );
         assert_eq!(
             route_escape(EscapeContext::default()),
-            EscapeAction::OpenQuickSettings
+            EscapeAction::ConfirmReturnToTitle
         );
     }
 

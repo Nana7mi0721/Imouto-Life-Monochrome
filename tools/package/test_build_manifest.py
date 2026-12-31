@@ -141,6 +141,30 @@ class BuildManifestTests(unittest.TestCase):
         self.assertEqual(identity.git_sha, "b" * 40)
         self.assertEqual(identity.numbers, {"android": 123, "ios": 200})
 
+    def test_release_advances_each_platform_from_its_rc2_build(self) -> None:
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value="b" * 40),
+            mock.patch.object(os, "environ", {}),
+        ):
+            root = Path(directory)
+            previous = {"windows": 201, "android": 201, "ios": 200}
+            build_manifest._write_atomic(
+                root / "work/out/build-manifests/0.2.0-rc2/batch.json",
+                {
+                    "schema": build_manifest.SCHEMA,
+                    "version": "0.2.0-rc2",
+                    "git_sha": "a" * 40,
+                    "platforms": {p: {"build_number": n} for p, n in previous.items()},
+                },
+            )
+            plan = build_manifest.plan(root, "0.2.0", previous, dry_run=True)
+            self.assertEqual(plan.numbers, {"windows": 202, "android": 202, "ios": 201})
+            for platform, key in (("android", "IMOUTO_VERSION_CODE"), ("ios", "IMOUTO_IOS_BUILD_NUMBER")):
+                with self.subTest(platform=platform), mock.patch.dict(os.environ, {key: str(previous[platform])}):
+                    with self.assertRaisesRegex(build_manifest.ManifestError, "必须大于"):
+                        build_manifest.plan(root, "0.2.0", [platform], dry_run=True)
+
     def test_plan_rejects_non_incrementing_override(self) -> None:
         with scratch() as directory:
             root = Path(directory)

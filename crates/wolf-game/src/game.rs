@@ -1246,6 +1246,8 @@ pub struct Game {
     pub messages: Vec<Message>,
     /// Message transcript: every message shown since the current title/load, oldest first.
     pub history: Vec<Message>,
+    /// Opt-in, runtime-only backlog of completed scenes. Never serialized into saves.
+    pub previous_history: Option<Vec<String>>,
     /// Monotonically incremented whenever `history` changes.
     transcript_revision: u64,
     /// Pending choice prompt.
@@ -1602,6 +1604,7 @@ impl Game {
             audio: None,
             messages: Vec::new(),
             history: Vec::new(),
+            previous_history: None,
             transcript_revision: 0,
             choices: None,
             choice_touch_layout: false,
@@ -4064,12 +4067,20 @@ impl Game {
         self.transcript_revision
     }
 
-    /// Forgets the transcript.
-    ///
-    /// Called when the title screen or a load replaces the conversation, so the
-    /// overlay never mixes two unrelated scenes.
+    /// Ends the current scene's transcript, including when a load follows a message
+    /// in the same frame. Equal lines are distinct message events.
     pub fn clear_message_history(&mut self) {
-        self.history.clear();
+        if let Some(previous) = &mut self.previous_history {
+            previous.extend(
+                self.history
+                    .drain(..)
+                    .map(|message| message.text)
+                    .filter(|text| !text.trim().is_empty()),
+            );
+            previous.drain(..previous.len().saturating_sub(HISTORY_LIMIT));
+        } else {
+            self.history.clear();
+        }
         self.transcript_revision = self.transcript_revision.wrapping_add(1);
     }
 

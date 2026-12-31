@@ -6,6 +6,7 @@
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::cli::{EyeCarePreset, ScalePreset};
 use crate::config::{FrontendConfig, AUTO_SAVE_SLOT_MAX, AUTO_SAVE_SLOT_MIN};
@@ -637,8 +638,24 @@ impl QuickSettingsState {
     }
 }
 
+/// Scissor-clipped message list in panel coordinates, excluding the scrollbar.
+pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BacklogPointer {
+    Mouse,
+    Touch(u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BacklogDrag {
+    pointer: BacklogPointer,
+    y: f32,
+    last_motion: Instant,
+}
+
 /// State and visible-window logic for the dialogue backlog overlay (`L` / wheel up).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BacklogState {
     /// Whether the backlog overlay is open.
     pub open: bool,
@@ -648,6 +665,10 @@ pub struct BacklogState {
     pub scroll_offset: usize,
     /// Maximum number of entries displayed simultaneously.
     pub visible_rows: usize,
+    pub(crate) row_fraction: f32,
+    drag: Option<BacklogDrag>,
+    velocity: f32,
+    bottom_notch: bool,
 }
 
 impl Default for BacklogState {
@@ -658,7 +679,7 @@ impl Default for BacklogState {
 
 impl BacklogState {
     /// Maximum number of transcript lines retained in the backlog overlay.
-    pub const MAX_ENTRIES: usize = 200;
+    pub const MAX_ENTRIES: usize = wolf_game::game::HISTORY_LIMIT;
     /// Default number of visible rows per page.
     pub const DEFAULT_VISIBLE_ROWS: usize = 12;
     /// Lines scrolled per wheel notch.
@@ -672,22 +693,35 @@ impl BacklogState {
             entries: Vec::new(),
             scroll_offset: 0,
             visible_rows: Self::DEFAULT_VISIBLE_ROWS,
+            row_fraction: 0.0,
+            drag: None,
+            velocity: 0.0,
+            bottom_notch: false,
         }
     }
 
     /// Opens the backlog populated with the newest non-empty entries from `history`
     /// and scrolls to the bottom (most recent dialogue).
     pub fn open_with(&mut self, history: &[String]) {
-        let non_empty: Vec<&String> = history.iter().filter(|s| !s.trim().is_empty()).collect();
-        let start = non_empty.len().saturating_sub(Self::MAX_ENTRIES);
-        self.entries = non_empty[start..].iter().map(|s| (*s).clone()).collect();
+        self.open_lines(history.iter());
+    }
+
+    pub(crate) fn open_lines<'a>(&mut self, lines: impl DoubleEndedIterator<Item = &'a String>) {
+        self.entries = lines
+            .rev()
+            .filter(|s| !s.trim().is_empty())
+            .take(Self::MAX_ENTRIES)
+            .cloned()
+            .collect();
+        self.entries.reverse();
         self.open = true;
-        self.scroll_offset = self.max_scroll();
+        self.scroll_to_bottom();
     }
 
     /// Closes the backlog overlay and releases cloned transcript entries.
     pub fn close(&mut self) {
         self.open = false;
+        self.scroll_to_top();
         self.entries.clear();
         self.entries.shrink_to_fit();
     }
@@ -700,6 +734,8 @@ impl BacklogState {
 
     /// Adjusts `scroll_offset` by `delta` (`<0` toward older entries, `>0` toward newer).
     pub fn scroll_lines(&mut self, delta: i32) {
+        self.reset_input();
+        self.row_fraction = 0.0;
         let max = self.max_scroll() as i64;
         let next = (self.scroll_offset as i64 + i64::from(delta)).clamp(0, max);
         self.scroll_offset = next as usize;
@@ -707,7 +743,87 @@ impl BacklogState {
 
     /// Applies mouse wheel input (`wheel_delta > 0` scrolls UP toward older entries).
     pub fn scroll_wheel(&mut self, wheel_delta: i32) {
-        self.scroll_lines(-wheel_delta.saturating_mul(Self::WHEEL_STEP_ROWS));
+        if wheel_delta == 0 || !self.open {
+            return;
+        }
+        if wheel_delta < 0 && self.scroll_offset == self.max_scroll() {
+            if self.bottom_notch {
+                self.close();
+            } else {
+                self.reset_input();
+                self.bottom_notch = true;
+            }
+            return;
+        }
+        self.scroll_lines(wheel_delta.saturating_mul(-Self::WHEEL_STEP_ROWS));
+    }
+
+    pub(crate) fn reset_input(&mut self) {
+        self.drag = None;
+        self.velocity = 0.0;
+        self.bottom_notch = false;
+    }
+
+    pub(crate) fn begin_drag(&mut self, pointer: BacklogPointer, [x, y]: [f32; 2], now: Instant) {
+        if !self.open || self.drag.is_some() {
+            return;
+        }
+        self.reset_input();
+        if BACKLOG_CONTENT_RECT.contains(x, y) {
+            self.drag = Some(BacklogDrag {
+                pointer,
+                y,
+                last_motion: now,
+            });
+        }
+    }
+
+    pub(crate) fn drag_to(&mut self, pointer: BacklogPointer, y: f32, now: Instant) {
+        let Some(drag) = &mut self.drag else { return };
+        if drag.pointer != pointer || !y.is_finite() || y == drag.y {
+            return;
+        }
+        let distance = drag.y - y;
+        let dt = now
+            .saturating_duration_since(drag.last_motion)
+            .as_secs_f32();
+        drag.y = y;
+        drag.last_motion = now;
+        self.velocity = (distance / dt.max(0.001)).clamp(-2400.0, 2400.0);
+        self.scroll_pixels(distance);
+    }
+
+    pub(crate) fn end_drag(&mut self, pointer: BacklogPointer, now: Instant) {
+        let Some(drag) = &self.drag else { return };
+        if drag.pointer != pointer {
+            return;
+        }
+        if now.saturating_duration_since(drag.last_motion) > Duration::from_millis(100) {
+            self.velocity = 0.0;
+        }
+        self.drag = None;
+    }
+
+    fn scroll_pixels(&mut self, distance: f32) {
+        let stride = BACKLOG_CONTENT_RECT.h / self.visible_rows.max(1) as f32;
+        let next = self.scroll_offset as f32 + self.row_fraction + distance / stride;
+        let max = self.max_scroll() as f32;
+        if next <= 0.0 || next >= max {
+            self.velocity = 0.0;
+        }
+        let offset = next.clamp(0.0, max);
+        self.scroll_offset = offset as usize;
+        self.row_fraction = offset.fract();
+    }
+
+    fn tick(&mut self, dt: f32) {
+        if self.drag.is_none() && self.velocity != 0.0 {
+            self.scroll_pixels(self.velocity * dt);
+            self.velocity *= 0.88_f32.powf(dt * 60.0);
+            if self.velocity.abs() < 2.0 {
+                self.velocity = 0.0;
+            }
+        }
     }
 
     /// Scrolls up by one full page toward older entries.
@@ -724,11 +840,15 @@ impl BacklogState {
 
     /// Jumps to the oldest entry.
     pub fn scroll_to_top(&mut self) {
+        self.reset_input();
+        self.row_fraction = 0.0;
         self.scroll_offset = 0;
     }
 
     /// Jumps to the newest entries.
     pub fn scroll_to_bottom(&mut self) {
+        self.reset_input();
+        self.row_fraction = 0.0;
         self.scroll_offset = self.max_scroll();
     }
 
@@ -737,7 +857,7 @@ impl BacklogState {
     pub fn visible_range(&self) -> Range<usize> {
         let rows = self.visible_rows.max(1);
         let start = self.scroll_offset.min(self.max_scroll());
-        let end = (start + rows).min(self.entries.len());
+        let end = (start + rows + usize::from(self.row_fraction > 0.0)).min(self.entries.len());
         start..end
     }
 
@@ -762,6 +882,10 @@ pub enum ModalKind {
     /// Title load-grid action selector for an occupied save slot.
     TitleLoadSlot {
         /// 1-based save slot number.
+        slot: u32,
+    },
+    /// Retry a failed numbered load with its validated previous save.
+    RecoverSaveSlot {
         slot: u32,
     },
     /// Confirmation before permanently deleting a save slot file.
@@ -846,7 +970,8 @@ impl ModalState {
     pub fn new(kind: ModalKind) -> Self {
         let selected = match &kind {
             ModalKind::OverwriteSave { .. } | ModalKind::TitleLoadSlot { .. } => 2,
-            ModalKind::ConfirmDeleteSave { .. }
+            ModalKind::RecoverSaveSlot { .. }
+            | ModalKind::ConfirmDeleteSave { .. }
             | ModalKind::ConfirmReturnToTitle
             | ModalKind::ConfirmQuit
             | ModalKind::RestartRequired { .. }
@@ -868,6 +993,7 @@ impl ModalState {
             ModalKind::OverwriteSave { slot, .. } | ModalKind::TitleLoadSlot { slot } => {
                 format!("存档槽 {slot}")
             }
+            ModalKind::RecoverSaveSlot { slot } => format!("存档槽 {slot:02} 读取失败"),
             ModalKind::ConfirmDeleteSave { slot } => format!("删除存档槽 {slot}？"),
             ModalKind::RecoverBgResume { .. } => "恢复上次进度".to_owned(),
             ModalKind::ConfirmReturnToTitle => "返回标题画面？".to_owned(),
@@ -885,6 +1011,9 @@ impl ModalState {
         match &self.kind {
             ModalKind::OverwriteSave { .. } | ModalKind::TitleLoadSlot { .. } => {
                 "该槽位已有存档。".to_owned()
+            }
+            ModalKind::RecoverSaveSlot { .. } => {
+                "检测到上一次完好的备份。\n是否用备份替换当前存档并重新读取？".to_owned()
             }
             ModalKind::ConfirmDeleteSave { .. } => "删除后将无法恢复。".to_owned(),
             ModalKind::RecoverBgResume { .. } => {
@@ -917,6 +1046,7 @@ impl ModalState {
         match &self.kind {
             ModalKind::OverwriteSave { .. } => &["保存到此槽", "读取此存档", "取消"],
             ModalKind::TitleLoadSlot { .. } => &["读取存档", "删除存档", "取消"],
+            ModalKind::RecoverSaveSlot { .. } => &["从备份恢复", "取消"],
             ModalKind::ConfirmDeleteSave { .. } => &["是", "否"],
             ModalKind::RecoverBgResume { .. } => &["继续上次进度", "回到标题"],
             ModalKind::ConfirmReturnToTitle => &["是", "否"],
@@ -1017,10 +1147,22 @@ impl ModalState {
         self.decision_for_index(self.selected)
     }
 
+    /// Restores a previously focused button without changing pointer hover.
+    pub fn restore_focus(&mut self, selected: usize) {
+        self.selected = selected.min(self.button_count().saturating_sub(1));
+    }
+
     /// Updates button hover state from logical coordinates `(x, y)`.
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
         let rects = self.button_rects();
         self.hover_button = rects.iter().position(|r| r.contains(x, y));
+        // A pointer passing over a restore, overwrite or delete button must
+        // not arm it for a subsequent keyboard confirmation.
+        if matches!(self.kind, ModalKind::ConfirmReturnToTitle) {
+            if let Some(index) = self.hover_button {
+                self.selected = index;
+            }
+        }
     }
 
     /// Handles a left mouse click at `(x, y)`.
@@ -1277,7 +1419,7 @@ impl OverlayState {
             modal_open: self.modal.is_some(),
             quick_settings_open: self.quick_settings.open,
             backlog_open: self.backlog.open,
-            clean_view: self.clean_view,
+            clean_view: self.clean_view && !self.backlog.open,
             choices_active,
             save_ui_active,
             message_active,
@@ -1289,8 +1431,11 @@ impl OverlayState {
         self.toast = Some(ToastState::new(message, duration_secs));
     }
 
-    /// Advances time-based overlay animations (toast expiration).
+    /// Advances time-based overlay animations.
     pub fn tick(&mut self, dt_secs: f32) {
+        if self.backlog.open && self.modal.is_none() && !self.quick_settings.open {
+            self.backlog.tick(dt_secs);
+        }
         if let Some(toast) = self.toast.as_mut() {
             if !toast.tick(dt_secs) {
                 self.toast = None;
@@ -1754,6 +1899,20 @@ mod tests {
         });
         assert_eq!(done.selected, 0);
         assert_eq!(done.confirm_selected(), ModalDecision::Confirm);
+    }
+
+    #[test]
+    fn modal_touch_focus_restores_without_clearing_hover() {
+        let mut modal = ModalState::new(ModalKind::ConfirmReturnToTitle);
+        let yes = modal.button_rects()[0];
+        modal.on_mouse_move(yes.x + 1.0, yes.y + 1.0);
+        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.hover_button, Some(0));
+
+        modal.restore_focus(1);
+        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.hover_button, Some(0));
+        assert_eq!(modal.confirm_selected(), ModalDecision::Cancel);
     }
 
     #[test]

@@ -450,10 +450,14 @@ impl StagingWorker {
     /// Returns a point-in-time snapshot of staging progress.
     #[must_use]
     pub fn poll(&self) -> StagingProgress {
-        match self.progress.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        // The foreground polls without joining. A worker that unwound before publishing
+        // its terminal snapshot must not leave the progress panel waiting forever.
+        if !progress.completed && self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            progress.completed = true;
+            progress.error = Some("staging worker thread panicked".to_owned());
         }
+        progress.clone()
     }
 
     /// Returns true once staging has completed (either succeeded or failed).
@@ -1135,6 +1139,21 @@ mod tests {
             paths.system_save_path(),
             base.join("Save").join("System.sav")
         );
+    }
+
+    #[test]
+    fn startup_poll_detects_worker_that_exited_without_a_terminal_snapshot() {
+        let worker = StagingWorker {
+            progress: Arc::new(Mutex::new(StagingProgress::default())),
+            handle: Some(thread::spawn(|| panic!("simulated worker failure"))),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !worker.is_done() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(worker.poll().error.is_some());
+        assert!(!worker.poll().is_ok());
     }
 
     #[test]

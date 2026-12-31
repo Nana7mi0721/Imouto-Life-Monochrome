@@ -632,7 +632,6 @@ fn offline_config_flight_recorder_and_bg_resume_lifecycle() {
 
 #[test]
 fn offline_input_router_escape_and_touch_orphan_contract() {
-    // 1. All 6 branches of route_escape in exact priority order:
     //    Modal -> QuickSettings -> Backlog -> CleanView -> ForwardCancelToGame -> OpenQuickSettings.
     assert_eq!(
         route_escape(EscapeContext {
@@ -698,7 +697,7 @@ fn offline_input_router_escape_and_touch_orphan_contract() {
     );
     assert_eq!(
         route_escape(EscapeContext::default()),
-        EscapeAction::OpenQuickSettings
+        EscapeAction::ConfirmReturnToTitle
     );
     assert_eq!(
         route_escape(EscapeContext {
