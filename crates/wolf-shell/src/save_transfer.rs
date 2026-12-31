@@ -2295,6 +2295,16 @@ mod tests {
     #[test]
     fn zip_export_rejects_case_variant_duplicate_saves_and_preserves_backup() {
         let root = unique_temp_dir("export_case_duplicate");
+        let probe_lower = root.join("case_probe.tmp");
+        let probe_upper = root.join("CASE_PROBE.TMP");
+        fs::write(&probe_lower, b"probe").unwrap();
+        let case_sensitive = !probe_upper.exists();
+        fs::remove_file(&probe_lower).unwrap();
+        if !case_sensitive {
+            eprintln!("skipping case-variant duplicate save test: filesystem is case-insensitive");
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
         let save = root.join("Save");
         fs::create_dir(&save).unwrap();
         let (_, slot) = current_save_pair();

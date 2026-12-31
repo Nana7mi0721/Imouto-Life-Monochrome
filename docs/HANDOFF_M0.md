@@ -267,6 +267,8 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-31）
 
+* **2026-12-31 macOS CI 大小写测试修复与对照文档状态收口**　修复 `zip_export_rejects_case_variant_duplicate_saves_and_preserves_backup` 在大小写不敏感 APFS 上的必败问题（探测后跳过，Linux 保留断言）；`wolf_ios_show_startup_error` 补空指针防护；`GODOT_015_PARITY.md` 状态同步到 `2d68ffe`。macOS 目标 check、`fmt`、`save_transfer` 27 项、离线工作区与仓库扫描通过。
+
 * **2026-12-31 0.2.0 三端候选构建、严格复验与旧包清理**　从 `2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b` 使用 `release` 构建 Windows x64 ZIP/NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA。`release --verify-only` 通过，Windows 隔离离屏基准 5/5 场景 PASS。三端产物在 `work/out/dist/`，证据归档在 `work/out/acceptance/2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b/`，iOS Actions run 为 `52941180782`。
   - 旧 RC2 三端目录与 `work/out/dist-archive-20261230/` 已清理，旧包中的 15 个存档已备份至 `work/out/player_saves_backup/20261231/` 并逐文件校验 SHA-256。`dist` 仅保留 0.2.0 三端，仓库体积约 23.47 GiB。`work/Data/Save` 仍仅零售 `System.sav`（`aaf62fc5…`）。Linux 因 Docker Desktop 暂不可用暂缓，设备验收未完成，未创建 tag 或 Release，未上传发布资产。
 
