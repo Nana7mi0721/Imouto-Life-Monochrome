@@ -11,6 +11,43 @@ use crate::platform::{desktop, PlatformServices, APP_CONFIG_DIR_NAME};
 /// Read-only Windows system font prefix (lowercase normalized with forward slashes).
 pub const READONLY_FONT_PREFIXES: &[&str] = &["c:/windows/fonts/"];
 
+#[cfg(target_os = "windows")]
+pub(crate) fn monitor_work_area(
+    monitor: &winit::monitor::MonitorHandle,
+) -> Option<crate::window_polish::MonitorBounds> {
+    use winit::platform::windows::MonitorHandleExtWindows;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: [i32; 4],
+        work: [i32; 4],
+        flags: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+    }
+
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    // SAFETY: winit owns the HMONITOR. MONITORINFO uses two RECTs of four
+    // 32-bit LONGs; Windows writes only during this call, bounded by cbSize.
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetMonitorInfoW(monitor.hmonitor(), &mut info) };
+    let [x, y, right, bottom] = info.work;
+    (ok != 0 && right > x && bottom > y).then(|| crate::window_polish::MonitorBounds {
+        x,
+        y,
+        width: right.abs_diff(x),
+        height: bottom.abs_diff(y),
+    })
+}
+
 /// Resolves the Windows config directory from an optional `APPDATA` value.
 #[must_use]
 pub fn config_dir_from_appdata(appdata: Option<&OsStr>) -> Option<PathBuf> {

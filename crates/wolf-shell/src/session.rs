@@ -745,13 +745,11 @@ impl ShellSession {
         self.shutdown_done
     }
 
-    /// Toggles fullscreen preference interactively, clearing any one-shot `--fullscreen`
-    /// CLI override and persisting the updated config. Returns the new fullscreen state.
-    pub fn toggle_fullscreen_config(&mut self) -> bool {
-        self.config.fullscreen = !self.config.fullscreen;
+    /// The OS can change the native fullscreen state independently of the saved preference.
+    pub(crate) fn set_fullscreen_config(&mut self, fullscreen: bool) {
+        self.config.fullscreen = fullscreen;
         self.cli_overrides.clear_fullscreen();
         self.save_config_best_effort();
-        self.config.fullscreen
     }
 
     /// Builds a [`WheelContext`] from the current overlay and WOLF runtime state.

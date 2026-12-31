@@ -94,6 +94,7 @@ graph LR
 纯 Rust `wolf-shell`（9-crate workspace，`crates/wolf-shell/src/platform/` 覆盖桌面 `rfd`/`gilrs` 与移动零依赖适配）与原生宿主契约；历史 Godot 4.7.2 文档（`GODOT_MIGRATION.md`、`GODOT_DEBUGGING.md`）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
 
 - [frontend/README.md](frontend/README.md) — 前端架构总览、平台适配层与快速构建
+- [v0.1.5 与 Rust 前端行为对照](frontend/GODOT_015_PARITY.md) — F4 恢复、其他已复现操作与待核实的差异
 - [frontend/rust_shell_rfc.md](frontend/rust_shell_rfc.md) — **纯 Rust `wolf-shell` 架构 RFC**（桌面单文件 / Android `GameActivity` / iOS Metal 壳）
 - [IOS_METAL_SHELL.md](IOS_METAL_SHELL.md) — iOS Metal 壳宿主与 ProMotion `CADisplayLink` 契约
 - [../android-shell/README.md](../android-shell/README.md) — Android `GameActivity` 宿主、纯 release 正式签名与 `shortEdges` 刘海屏适配

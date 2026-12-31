@@ -60,7 +60,7 @@ Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgp
   - Built-in TSV-based streaming localization pipeline supporting dynamic language switching (via `wolf-cli --translation` / `--mod`).
   - Record-level binary database patches and hot audio asset overrides without repacking archives.
 - **🔍 Runtime Overlays & Developer Tools**
-  - **`wolf-shell` frontend**: `F2` quick settings, `L` backlog, `H` hide UI, `F4` scale mode, `F5` FPS tier, `F8` titlebar stats, `F11` fullscreen.
+  - **`wolf-shell` frontend**: `F2` quick settings (including image scaling), `L` backlog, `H` hide UI, `F4` cycle window sizes (100% → larger integer multiples that fit → borderless fullscreen → 100%), `F5` FPS tier, `F8` titlebar stats, `F11` / `Alt+Enter` toggle fullscreen and restore the previous window.
   - **`wolf-cli play` debugger**: `F2` statistics monitor, `F3` picture/VM inspector, `F4` message history, `F9` scale, `F11` fullscreen.
 
 ---

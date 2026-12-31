@@ -5,6 +5,7 @@
 //! [`WindowRect`] coordinates against disconnected or rearranged monitors.
 
 use winit::window::Icon;
+use wolf_render::{LOGICAL_H, LOGICAL_W};
 
 use crate::config::WindowRect;
 
@@ -55,6 +56,62 @@ pub struct MonitorBounds {
     pub width: u32,
     /// Monitor height in physical pixels.
     pub height: u32,
+}
+
+pub(crate) fn usable_bounds(monitor: &winit::monitor::MonitorHandle) -> MonitorBounds {
+    #[cfg(target_os = "windows")]
+    if let Some(work) = crate::platform::windows::monitor_work_area(monitor) {
+        return work;
+    }
+    let pos = monitor.position();
+    let size = monitor.size();
+    MonitorBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayStep {
+    Fullscreen,
+    Windowed(WindowRect),
+}
+
+pub(crate) fn next_display_step(
+    fullscreen: bool,
+    inner: winit::dpi::PhysicalSize<u32>,
+    work: MonitorBounds,
+) -> DisplayStep {
+    // Arbitrarily resized windows advance to the next whole game-sized step.
+    let scale = if fullscreen {
+        1
+    } else {
+        (inner.width / LOGICAL_W)
+            .min(inner.height / LOGICAL_H)
+            .max(1)
+            + 1
+    };
+    // Preserve room for the window frame and caption in physical pixels.
+    if !fullscreen
+        && (scale > work.width.saturating_sub(32) / LOGICAL_W
+            || scale > work.height.saturating_sub(80) / LOGICAL_H)
+    {
+        return DisplayStep::Fullscreen;
+    }
+    let width = scale * LOGICAL_W;
+    let height = scale * LOGICAL_H;
+    DisplayStep::Windowed(WindowRect {
+        x: work
+            .x
+            .saturating_add_unsigned(work.width.saturating_sub(width) / 2),
+        y: work
+            .y
+            .saturating_add_unsigned(work.height.saturating_sub(height) / 2),
+        width,
+        height,
+    })
 }
 
 /// Selects the crispest embedded titlebar PNG bytes for a given display scale factor.
@@ -252,6 +309,77 @@ pub fn clamp_window_rect_to_monitors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn display_cycle_uses_every_fitting_window_then_fullscreen_then_native() {
+        for (width, height, last) in [(1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 3)] {
+            let work = MonitorBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let mut size = crate::app::window_size_for(Some(PhysicalSize::new(width, height)));
+            assert_eq!(size, PhysicalSize::new(1024, 576));
+            for scale in 2..=last {
+                let DisplayStep::Windowed(rect) = next_display_step(false, size, work) else {
+                    panic!("{width}: missed window scale {scale}");
+                };
+                size = PhysicalSize::new(rect.width, rect.height);
+                assert_eq!(size, PhysicalSize::new(scale * 1024, scale * 576));
+            }
+            assert_eq!(
+                next_display_step(false, size, work),
+                DisplayStep::Fullscreen
+            );
+            let fullscreen = PhysicalSize::new(width, height);
+            assert_eq!(
+                next_display_step(true, fullscreen, work),
+                DisplayStep::Windowed(WindowRect {
+                    x: ((width - 1024) / 2) as i32,
+                    y: ((height - 576) / 2) as i32,
+                    width: 1024,
+                    height: 576,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn display_cycle_reserves_frame_space_and_centers_on_the_current_work_area() {
+        let work = MonitorBounds {
+            x: -2200,
+            y: -200,
+            width: 2080,
+            height: 1232,
+        };
+        let size = PhysicalSize::new(1536, 864);
+        assert_eq!(
+            next_display_step(false, size, work),
+            DisplayStep::Windowed(WindowRect {
+                x: -2184,
+                y: -160,
+                width: 2048,
+                height: 1152,
+            })
+        );
+        for smaller in [
+            MonitorBounds {
+                width: 2079,
+                ..work
+            },
+            MonitorBounds {
+                height: 1231,
+                ..work
+            },
+        ] {
+            assert_eq!(
+                next_display_step(false, size, smaller),
+                DisplayStep::Fullscreen
+            );
+        }
+    }
 
     fn decode_dimensions(png_bytes: &[u8]) -> (u32, u32) {
         let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)

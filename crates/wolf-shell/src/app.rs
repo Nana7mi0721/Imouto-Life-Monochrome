@@ -44,6 +44,7 @@ use crate::ui_state::{
 use crate::window_polish::{
     clamp_window_rect_to_monitors, load_embedded_platform_window_icon, MonitorBounds,
 };
+use crate::window_polish::{next_display_step, usable_bounds, DisplayStep};
 
 /// Base window title matching the retail game.
 const BASE_WINDOW_TITLE: &str = "妹！生活 ～単色～";
@@ -77,27 +78,22 @@ fn should_handle_back_press(last: &mut Option<Instant>, now: Instant) -> bool {
     true
 }
 
-/// Computes the largest integer multiple of `1024x576` fitting within 94% width and
-/// 90% height of the primary monitor (leaving room for title bar and taskbar).
+/// A fresh desktop window starts at the first display step (100%).
 #[must_use]
 pub fn window_size_for(monitor: Option<PhysicalSize<u32>>) -> PhysicalSize<u32> {
-    let Some(size) = monitor else {
-        return PhysicalSize::new(LOGICAL_W, LOGICAL_H);
-    };
-    let max_w = (f64::from(size.width) * 0.94) as u32;
-    let max_h = (f64::from(size.height) * 0.90) as u32;
-    let mut scale = 1u32;
-    while (scale + 1) * LOGICAL_W <= max_w && (scale + 1) * LOGICAL_H <= max_h {
-        scale += 1;
-    }
-    PhysicalSize::new(LOGICAL_W * scale, LOGICAL_H * scale)
+    let base = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
+    monitor
+        .filter(|s| s.width > 0 && s.height > 0)
+        .map_or(base, |s| {
+            PhysicalSize::new(s.width.min(LOGICAL_W), s.height.min(LOGICAL_H))
+        })
 }
 
 /// Host shell hotkey actions intercepted before forwarding keys to the WOLF runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShellHotkey {
     ToggleQuickSettings,
-    CycleScaleMode,
+    CycleWindowSize,
     CycleFpsTier,
     ToggleFpsTitle,
     ToggleFullscreen,
@@ -155,7 +151,7 @@ fn classify_shell_hotkey(
 
     match code {
         KeyCode::F2 => Some(ShellHotkey::ToggleQuickSettings),
-        KeyCode::F4 => Some(ShellHotkey::CycleScaleMode),
+        KeyCode::F4 if !IS_MOBILE => Some(ShellHotkey::CycleWindowSize),
         KeyCode::F5 => Some(ShellHotkey::CycleFpsTier),
         KeyCode::KeyW if show_fps_title => Some(ShellHotkey::CycleFpsTier),
         KeyCode::F8 => Some(ShellHotkey::ToggleFpsTitle),
@@ -777,6 +773,7 @@ struct DesktopApp {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     next_frame: Instant,
+    pending_display_rect: Option<WindowRect>,
     next_wake: Instant,
     next_render: Instant,
     pacing_epoch: Instant,
@@ -827,6 +824,7 @@ impl DesktopApp {
             window: None,
             renderer: None,
             next_frame: now,
+            pending_display_rect: None,
             next_wake: now,
             next_render: now,
             pacing_epoch: now,
@@ -1487,9 +1485,7 @@ impl DesktopApp {
                 ShellHotkey::ToggleQuickSettings => {
                     self.session.toggle_quick_settings();
                 }
-                ShellHotkey::CycleScaleMode => {
-                    self.session.cycle_scale_mode(self.renderer.as_mut());
-                }
+                ShellHotkey::CycleWindowSize => self.cycle_window_size(),
                 ShellHotkey::CycleFpsTier => {
                     self.session.cycle_fps_tier();
                 }
@@ -1678,18 +1674,62 @@ impl ShellInput<'_> {
 }
 
 impl DesktopApp {
+    fn cycle_window_size(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let fullscreen = window.fullscreen().is_some();
+        let work = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .as_ref()
+            .map(usable_bounds)
+            .unwrap_or(crate::window_polish::MonitorBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            });
+        match next_display_step(fullscreen, window.inner_size(), work) {
+            DisplayStep::Fullscreen => self.toggle_fullscreen(),
+            DisplayStep::Windowed(rect) => {
+                if fullscreen {
+                    self.toggle_fullscreen();
+                }
+                self.pending_display_rect = Some(rect);
+                self.apply_pending_display_rect();
+            }
+        }
+    }
+
+    fn apply_pending_display_rect(&mut self) {
+        let (Some(rect), Some(window)) = (self.pending_display_rect, self.window.as_ref()) else {
+            return;
+        };
+        // Some window managers restore the previous placement asynchronously.
+        if window.fullscreen().is_some() {
+            return;
+        }
+        self.pending_display_rect = None;
+        if window.is_maximized() {
+            window.set_maximized(false);
+        }
+        let _ = window.request_inner_size(PhysicalSize::new(rect.width, rect.height));
+        window.set_outer_position(PhysicalPosition::new(rect.x, rect.y));
+        window.request_redraw();
+    }
+
     fn toggle_fullscreen(&mut self) {
-        if !self.session.config.fullscreen {
+        self.pending_display_rect = None;
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let entering = window.fullscreen().is_none();
+        if entering {
             self.record_current_window_rect();
         }
-        let next_fullscreen = self.session.toggle_fullscreen_config();
-        if let Some(window) = self.window.as_ref() {
-            window.set_fullscreen(if next_fullscreen {
-                Some(Fullscreen::Borderless(None))
-            } else {
-                None
-            });
-        }
+        self.session.set_fullscreen_config(entering);
+        window.set_fullscreen(entering.then_some(Fullscreen::Borderless(None)));
     }
 
     fn update_pointer_hover(&mut self, lx: f32, ly: f32) -> bool {
@@ -2418,6 +2458,7 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.apply_pending_display_rect();
         self.drive_frame_loop(event_loop);
     }
 
@@ -3643,6 +3684,8 @@ mod tests {
         for (code, mods) in [
             (KeyCode::KeyW, ModifiersState::CONTROL),
             (KeyCode::F4, ModifiersState::ALT),
+            (KeyCode::F4, ModifiersState::CONTROL),
+            (KeyCode::F4, ModifiersState::SUPER),
             (KeyCode::KeyL, ModifiersState::CONTROL),
             (KeyCode::F5, ModifiersState::CONTROL),
             (KeyCode::F11, ModifiersState::ALT),
@@ -3666,7 +3709,11 @@ mod tests {
         );
         assert_eq!(
             classify_shell_hotkey(KeyCode::F4, none, false, false, true, true),
-            Some(ShellHotkey::CycleScaleMode)
+            (!IS_MOBILE).then_some(ShellHotkey::CycleWindowSize)
+        );
+        assert_eq!(
+            classify_shell_hotkey(KeyCode::F4, none, true, false, true, true),
+            None
         );
         assert_eq!(
             classify_shell_hotkey(KeyCode::F8, none, false, false, true, true),

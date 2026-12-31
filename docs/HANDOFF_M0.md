@@ -267,6 +267,9 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2026-12-30）
 
+* **2026-12-30 F4 与 Godot 操作对照**　桌面 F4 恢复窗口整数档 → 无边框全屏 → 100%，F2 管画面缩放，F11 和 Alt+Enter 恢复原窗口。[对照报告](frontend/GODOT_015_PARITY.md)另列输入、存档、触控等未修复差异。优先复核坏档导出、备份恢复、隐藏后输入及返回标题确认。
+  - 三端 RC2 已从 `714e4d1` 构建、只读复验通过，设备验收未完成，未发布。RC2 不含本次 F4 修复，勿原地覆盖；本地 `work/out/f4-preview/Test-F4.cmd` 使用独立存档和配置。旧包已从 dist 移至本地归档，仓库约 16G。
+
 * **2026-12-30 离屏测试与三端候选**　[原 CI](https://github.com/Nana7mi0721/Imouto-Life-Monochrome/actions/runs/52757149436) 的 Windows 和 Linux 均在同一退出原因测试遇到无可用 GL 适配器。离屏帧循环与报告收尾现由渲染入口和合成逻辑会话共用，无 GPU 仍执行七组帧数、首帧、退出原因和报告断言及写入失败回归。独立渲染集成仅在探测返回 `NoAdapter` 时跳过。本地工作区 2,176 项通过，远端以修复提交的 CI 为准。
   - [本批验收](release/COMBINED_ACCEPTANCE.md)使用 `0.2.0-rc2` 和 `release`，六项 CI 通过后准备 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 APK、iOS arm64 full IPA。macOS、Linux/SteamOS、HarmonyOS NEXT 未纳入本批，实机保持待测。M16 旧证据已归档校验，指定缓存目录清理受到本机策略限制。
 

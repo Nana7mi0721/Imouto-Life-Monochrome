@@ -13,7 +13,8 @@
 //! - [`ios_display`] (iOS-only `UIScreen` / `CADisplayLink` `objc_msgSend` FFI bridge),
 //! - [`ios_entry`] (iOS-only bundle/home path lookup, `wolf_shell_ios_main` and `wolf_ios_*` FFI),
 //! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
-//! - [`perf_stats`] (Windows `K32GetProcessMemoryInfo` / macOS/iOS `task_info(TASK_VM_INFO)` queries).
+//! - [`perf_stats`] (Windows `K32GetProcessMemoryInfo` / macOS/iOS `task_info(TASK_VM_INFO)` queries),
+//! - [`platform::windows`] (Windows `GetMonitorInfoW` for the current monitor's work area).
 
 #![deny(unsafe_code)]
 
