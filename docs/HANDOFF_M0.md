@@ -265,7 +265,10 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 > **[HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md)**。本节只保留**当前状态摘要**；
 > 新会话判断“现在是什么状态”以本节 + 各专题文档为准，查历史细节再翻日志。
 
-### 11.1 当前状态（2026-12-30）
+### 11.1 当前状态（2026-12-31）
+
+* **2026-12-31 0.2.0 三端候选构建、严格复验与旧包清理**　从 `2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b` 使用 `release` 构建 Windows x64 ZIP/NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA。`release --verify-only` 通过，Windows 隔离离屏基准 5/5 场景 PASS。三端产物在 `work/out/dist/`，证据归档在 `work/out/acceptance/2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b/`，iOS Actions run 为 `52941180782`。
+  - 旧 RC2 三端目录与 `work/out/dist-archive-20261230/` 已清理，旧包中的 15 个存档已备份至 `work/out/player_saves_backup/20261231/` 并逐文件校验 SHA-256。`dist` 仅保留 0.2.0 三端，仓库体积约 23.47 GiB。`work/Data/Save` 仍仅零售 `System.sav`（`aaf62fc5…`）。Linux 因 Docker Desktop 暂不可用暂缓，设备验收未完成，未创建 tag 或 Release，未上传发布资产。
 
 * **2026-12-30 F4 与 Godot 操作对照**　桌面 F4 恢复窗口整数档 → 无边框全屏 → 100%，F2 管画面缩放，F11 和 Alt+Enter 恢复原窗口。[对照报告](frontend/GODOT_015_PARITY.md)另列输入、存档、触控等未修复差异。优先复核坏档导出、备份恢复、隐藏后输入及返回标题确认。
   - 三端 RC2 已从 `714e4d1` 构建、只读复验通过，设备验收未完成，未发布。RC2 不含本次 F4 修复，勿原地覆盖；本地 `work/out/f4-preview/Test-F4.cmd` 使用独立存档和配置。旧包已从 dist 移至本地归档，仓库约 16G。

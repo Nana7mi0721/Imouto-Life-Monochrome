@@ -1,6 +1,6 @@
 # 打包控制台（TUI / CLI）
 
-> **本轮 0.2.0 范围（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 注入 Data 后的 full IPA；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。真实包仍在构建，设备验收尚未完成，发布闸门尚未获得授权。
+> **本轮 0.2.0 范围（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 注入 Data 后的 full IPA；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。三端真实候选已构建并通过只读复验，设备验收尚未完成，发布闸门尚未获得授权。
 >
 > `release` 保留 Windows、Android、iOS 三端流程，`release-all` 保留五端组合。新增 `release-four` 作为四端流程（Linux 恢复后使用）。它在 Windows 上先严格复验本地同源 Linux，再执行三端流程，最后严格复验四端。交互主菜单按 `5` 进入四端流程，直接回车仍进入三端流程。
 

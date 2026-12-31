@@ -1,10 +1,10 @@
 # 五端发行准备任务书（M12–M17）
 
-> **本轮 0.2.0 状态（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA 三端；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。真实包仍在构建，设备验收尚未完成，发布闸门尚未获得授权。
+> **本轮 0.2.0 状态（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA 三端；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。三端真实候选已从 `2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b` 构建，`release --verify-only` 与 Windows 隔离离屏基准均通过，设备验收尚未完成，发布闸门尚未获得授权。
 >
 > Windows 上三端使用 `release`；`release-four` 保留用于后续补齐四端，它先严格复验本地同源 Linux，再执行三端 `release`，最后严格复验四端。Linux 可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。工具只读审计，不下载，也不启动 Linux 构建。交互主菜单按 `5` 进入四端，回车进入三端。
 
-**状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，三端真实候选仍在构建，Linux 暂缓，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
+**状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，三端真实候选已构建并通过只读复验，Linux 暂缓，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
 目标是让玩家从系统入口启动游戏，保留旧进度，正常完成一轮游玩，并在中断后继续。Windows x64、Android arm64-v8a、iOS arm64、macOS Apple Silicon、Linux x86_64 各自验收。Steam Deck 另测 SteamOS 游戏模式。HarmonyOS NEXT 单独预研。
 
@@ -12,7 +12,7 @@
 
 **统一验收安排（用户约定）**　先连续完成 M12–M17 的实现、开发检查和代码复核，包括已有复核待办与 M17 可行性结论；各阶段结束时不再询问是否打包或开展平台验收。开发编译、单元测试、合成打包与 dry-run 随阶段执行。全部开发工作完成后，汇总同一批候选包、缺测平台和外部条件，统一准备打包与整体验收。下文分平台验收项目统一后置，保持待测，不反过来阻塞 M17 的开发或预研。验收完成后仍按发布闸门单独取得发布授权。
 
-**本轮范围（用户最新安排）**　先行 Windows x64（ZIP + NSIS）、Android arm64-v8a（正式签名 Release APK）、iOS arm64（注入 Data/字体的 full IPA），使用 `--profile release --version 0.2.0`。Linux x86_64（AppImage + `tar.gz`）因本机 Docker Desktop 暂不可用暂缓，`--profile release-four` 保留待恢复后补齐四端。macOS、SteamOS、HarmonyOS NEXT 未纳入本轮，保持待测。真实包仍在构建，设备验收保持待测，发布仍受发布闸门约束。
+**本轮范围（用户最新安排）**　先行 Windows x64（ZIP + NSIS）、Android arm64-v8a（正式签名 Release APK）、iOS arm64（注入 Data/字体的 full IPA），使用 `--profile release --version 0.2.0`。Linux x86_64（AppImage + `tar.gz`）因本机 Docker Desktop 暂不可用暂缓，`--profile release-four` 保留待恢复后补齐四端。macOS、SteamOS、HarmonyOS NEXT 未纳入本轮，保持待测。三端真实候选已构建并通过只读复验，设备验收保持待测，发布仍受发布闸门约束。
 
 ## 1. 先做什么
 
@@ -174,7 +174,7 @@
 
 - [ ] **M16-03 · P1 · 工具负责人 · 扩展打包入口与最终审计**
   - `blocked_by` M12-05、M13-01、M13-03、M13-05、M14-01、M15-01　`write_scopes` `tools/{package_tui,release_audit,test_package_tui,test_release_audit,test_package_multiplatform,test_release_audit_linux}.py`、`tools/package/{artifact_verify,test_artifact_verify}.py`
-  - macOS/Linux 独立入口、Windows 四端组合、五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审。三端真实候选与签名审计仍在构建阶段，Linux 补齐待 Docker Desktop 恢复。
+- macOS/Linux 独立入口、Windows 四端组合、五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审。三端真实候选已构建并通过签名审计，Linux 补齐待 Docker Desktop 恢复。
   - 在 [现有三端入口](../../tools/package_tui.py#L156) 增加 macOS、Linux 独立选项、四端组合和五端组合，保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
   - 严格校验结构、架构、来源提交、资源清单、签名状态及逐包 SHA-256。缺件、错版、调试 APK、内部 IPA、个人存档、密钥或用户日志混入均须失败。测试中使用合成夹具，禁止将真实游戏数据和签名材料放入仓库。
 
