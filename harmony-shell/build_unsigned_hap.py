@@ -528,6 +528,43 @@ def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
     return candidates[0]
 
 
+def read_workspace_version(cargo_toml: Path = ROOT / "Cargo.toml") -> str:
+    in_workspace_pkg = False
+    for raw_line in cargo_toml.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_workspace_pkg = line == "[workspace.package]"
+            continue
+        if in_workspace_pkg:
+            match = re.match(r'^version\s*=\s*"([0-9A-Za-z][0-9A-Za-z._+-]*)"\s*$', line)
+            if match:
+                return match.group(1)
+    raise RuntimeError(f"Could not locate [workspace.package].version in {cargo_toml}")
+
+
+def publish_to_dist(
+    hap_path: Path,
+    *,
+    is_full: bool,
+    version: str | None = None,
+    dist_root: Path = ROOT / "work/out/dist/shell-ohos",
+) -> tuple[Path, Path, str]:
+    ver = version if version is not None else read_workspace_version()
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", ver):
+        raise RuntimeError(f"Invalid package version: {ver!r}")
+    suffix = "full-unsigned" if is_full else "unsigned"
+    name = f"ImoutoLife-{ver}-shell-ohos-arm64-{suffix}.hap"
+    out_dir = dist_root / ver
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / name
+    shutil.copy2(hap_path, dst)
+    digest = sha256_file(dst)
+    sums_path = out_dir / "SHA256SUMS.txt"
+    with sums_path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"{digest}  {name}\n")
+    return dst, sums_path, digest
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build unsigned OHOS HAP")
     parser.add_argument("--profile", choices=("debug", "release"), default="release")
@@ -622,6 +659,9 @@ def main() -> int:
         print(f"==> Unsigned HAP: {hap_path}")
         print(f"==> Size: {hap_path.stat().st_size:,} bytes")
         print(f"==> SHA-256: {sha256_file(hap_path)}")
+        dist_hap, sums_path, dist_sha = publish_to_dist(hap_path, is_full=staged)
+        print(f"==> Dist HAP: {dist_hap}")
+        print(f"==> SHA256SUMS: {sums_path} ({dist_sha})")
     finally:
         if staged and not args.keep_staged_rawfile:
             clear_staged_rawfile()

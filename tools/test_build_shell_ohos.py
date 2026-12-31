@@ -333,3 +333,30 @@ class UnsignedHapBuilderTests(unittest.TestCase):
         self.assertFalse((dest_dir / "◆GenJyuuGothicX-P-Bold.ttf").exists())
         self.assertFalse((dest_dir / "07やさしさゴシックボールド.ttf").exists())
         self.assertEqual((dest_dir / "media.pak").read_bytes(), b"FAKEPAKDATA")
+
+    def test_publish_to_dist_writes_canonical_name_and_sha256sums(self):
+        fake_hap = self.root / "entry-default-unsigned.hap"
+        fake_hap.write_bytes(b"OHOS-HAP-PAYLOAD")
+        dist_root = self.root / "dist/shell-ohos"
+
+        dst_full, sums_full, sha_full = build_unsigned_hap.publish_to_dist(
+            fake_hap,
+            is_full=True,
+            version="0.2.0",
+            dist_root=dist_root,
+        )
+        self.assertEqual(dst_full.name, "ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap")
+        self.assertEqual(dst_full.parent, dist_root / "0.2.0")
+        self.assertEqual(
+            sums_full.read_text(encoding="utf-8"),
+            f"{sha_full}  ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap\n",
+        )
+
+        dst_empty, _, _ = build_unsigned_hap.publish_to_dist(
+            fake_hap,
+            is_full=False,
+            version="0.2.0",
+            dist_root=dist_root,
+        )
+        self.assertEqual(dst_empty.name, "ImoutoLife-0.2.0-shell-ohos-arm64-unsigned.hap")
+        self.assertRegex(build_unsigned_hap.read_workspace_version(), r"^[0-9]+\.[0-9]+\.[0-9]+")
