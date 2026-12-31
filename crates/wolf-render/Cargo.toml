@@ -12,13 +12,18 @@ description = "wgpu renderer for the 1024x576 framebuffer"
 # inheriting whatever the workspace resolves to for the other crates.
 [dependencies]
 wgpu = { version = "30.0.1", default-features = false, features = ["wgsl"] }
-winit = "0.30.13"
+raw-window-handle = "0.6.2"
+winit = { version = "0.30.13", optional = true }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.34.1"
 # Text pass. glyphon 0.12.0 pulls cosmic-text 0.19 + swash + fontdb and depends on
 # wgpu 30.0.0, i.e. the same wgpu minor this crate already pins, so the graph keeps
 # exactly one copy of wgpu instead of two incompatible ones.
 glyphon = "0.12.0"
+
+[features]
+default = ["winit"]
+winit = ["dep:winit"]
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
@@ -32,8 +37,15 @@ wgpu = { version = "30.0.1", default-features = false, features = ["gles", "vulk
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 wgpu = { version = "30.0.1", default-features = false, features = ["metal"] }
 
-[target.'cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))'.dependencies]
+[target.'cfg(all(target_os = "linux", target_env = "ohos"))'.dependencies]
+wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
+
+[target.'cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios", target_env = "ohos"))))'.dependencies]
 wgpu = { version = "30.0.1", default-features = false, features = ["gles", "vulkan"] }
+
+[[example]]
+name = "title_blit"
+required-features = ["winit"]
 
 # Examples/tests only: the library itself never decodes an image (assets are
 # uploaded as raw RGBA by the caller). Keeping `image` out of [dependencies] means

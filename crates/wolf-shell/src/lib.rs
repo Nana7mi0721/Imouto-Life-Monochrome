@@ -20,6 +20,7 @@
 
 pub mod android_entry;
 pub mod android_staging;
+#[cfg(not(target_env = "ohos"))]
 pub mod app;
 pub mod audio_bridge;
 pub mod cli;
@@ -27,6 +28,7 @@ pub mod config;
 pub mod flight_recorder;
 pub mod font_loader;
 pub mod frame_pacing;
+#[cfg(not(target_env = "ohos"))]
 pub mod gamepad;
 pub mod input;
 pub mod ios_display;
@@ -44,4 +46,5 @@ pub mod save_transfer;
 pub mod session;
 pub mod ui_render;
 pub mod ui_state;
+#[cfg(not(target_env = "ohos"))]
 pub mod window_polish;

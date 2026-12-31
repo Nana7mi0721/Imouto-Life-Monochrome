@@ -22,11 +22,15 @@ symphonia = { version = "0.6.1", default-features = false, features = [
     "wav",
 ] }
 # Output. cpal gives one portable audio-device API (WASAPI on Windows). On a
-# machine without an output device the engine silently falls back to a null
-# backend instead of failing.
-cpal = "0.18.2"
+# machine without an output device (or when `backend-cpal` is disabled) the
+# engine silently falls back to a null backend instead of failing.
+cpal = { version = "0.18.2", optional = true }
 # Only for the `SoundCmd` -> play/stop adapter (`Engine::apply_sound_cmd`).
 wolf-vm = { workspace = true }
+
+[features]
+default = ["backend-cpal"]
+backend-cpal = ["dep:cpal"]
 
 [lib]
 doctest = false

@@ -4,8 +4,9 @@
 //! * [`decode`] — decode ogg-vorbis / mp3 / wav / flac files or byte buffers into interleaved f32 PCM.
 //! * [`stream`] — bounded-memory (< 2 MiB/track) background streaming decoder for BGM/BGS.
 //! * [`mixer`] — offline-testable software mixer (BGM + BGS + N SE, resampling, pitch, fades, pause).
-//! * [`engine`] — output engine backed by cpal with null fallback, byte-source loader, SE LRU cache,
-//!   pause/resume, and stream recovery.
+//! * [`engine`] — output engine backed by an [`AudioOutputBackend`] (cpal when `backend-cpal`
+//!   is enabled) with null fallback, byte-source loader, SE LRU cache, pause/resume, and stream
+//!   recovery.
 
 #![forbid(unsafe_code)]
 
@@ -15,7 +16,10 @@ pub mod mixer;
 pub mod stream;
 
 pub use decode::{decode_bytes, decode_bytes_with_hint, decode_file, AudioSource, DecodedAudio};
-pub use engine::{AudioLoader, Engine, SE_CACHE_MAX_BYTES, SE_CACHE_MAX_ENTRIES};
+pub use engine::{
+    AudioLoader, AudioOutputBackend, AudioOutputStream, Engine, SE_CACHE_MAX_BYTES,
+    SE_CACHE_MAX_ENTRIES,
+};
 pub use mixer::{Mixer, MAX_MASTER_VOLUME, MAX_SE_VOICES};
 pub use stream::{StreamLoop, StreamVoiceSource, StreamingAudio, STREAM_RING_CAPACITY_SAMPLES};
 

@@ -7,7 +7,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_env = "ohos"))]
 use winit::event::{MouseButton, WindowEvent};
+#[cfg(not(target_env = "ohos"))]
 use winit::keyboard::KeyCode;
 use wolf_game::key;
 
@@ -26,6 +28,7 @@ impl DesktopInputMode {
         !matches!(self, Self::KeyboardMouse)
     }
 
+    #[cfg(not(target_env = "ohos"))]
     #[must_use]
     pub fn accepts_window_event(self, event: &WindowEvent) -> bool {
         self != Self::Gamepad
@@ -71,6 +74,10 @@ pub const WOLF_LEFT: u32 = 175;
 pub const WOLF_RIGHT: u32 = 177;
 /// WOLF raw key code for Down Arrow (`0x50 + 100`).
 pub const WOLF_DOWN: u32 = 180;
+/// WOLF raw key code for `Z` (`0x2C + 100`).
+pub const WOLF_KEY_Z: i32 = 144;
+/// WOLF raw key code for `Space` (`0x39 + 100`).
+pub const WOLF_KEY_SPACE: i32 = 157;
 /// WOLF raw key code for Left/Right Ctrl (`0x1D + 100`).
 ///
 /// Reserved for physical Ctrl key reporting only; fast-forward skip is routed via
@@ -308,18 +315,21 @@ pub const fn route_wheel(delta: i32, ctx: WheelContext) -> WheelAction {
 }
 
 /// Returns true if `code` toggles clean-view mode (`H`).
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn is_clean_view_key(code: KeyCode) -> bool {
     matches!(code, KeyCode::KeyH)
 }
 
 /// Returns true if `button` toggles clean-view mode (middle mouse button).
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn is_clean_view_mouse(button: MouseButton) -> bool {
     matches!(button, MouseButton::Middle)
 }
 
 /// Translates a `winit` mouse button to the WOLF button bitmask (`1` left, `2` right, `4` middle).
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn mouse_button_mask(button: MouseButton) -> u32 {
     match button {
@@ -332,6 +342,7 @@ pub const fn mouse_button_mask(button: MouseButton) -> u32 {
 
 /// Maps a physical `winit::keyboard::KeyCode` to WOLF's raw keyboard code
 /// (DirectInput set-1 scancode + 100), matching `wolf-cli/src/play.rs` and `WolfKeys.gd`.
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn keycode_to_raw_wolf_code(code: KeyCode) -> Option<i32> {
     use KeyCode as K;
@@ -428,6 +439,7 @@ pub const fn keycode_to_raw_wolf_code(code: KeyCode) -> Option<i32> {
 
 /// Maps a physical `winit::keyboard::KeyCode` to fixed `wolf_game::key::*` bits
 /// (arrows, Enter, Backspace, Escape).
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn fixed_wolf_bit(code: KeyCode) -> u32 {
     use KeyCode as K;
@@ -444,6 +456,7 @@ pub const fn fixed_wolf_bit(code: KeyCode) -> u32 {
 
 /// Translates a `winit::keyboard::KeyCode` to the full `wolf_game::key::*` bitmask
 /// using live `Sys52..57` bindings (`key_config[0/2/4]` = decide/cancel/sub).
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub const fn keycode_to_wolf_bit(code: KeyCode, key_config: &[u32; 6]) -> u32 {
     let mut bits = fixed_wolf_bit(code);
@@ -632,8 +645,12 @@ pub struct InputRouter {
     handoff_buttons: u32,
     deferred_clicks: VecDeque<DeferredClick>,
     gamepad_pos: Option<[i32; 2]>,
+    #[cfg(not(target_env = "ohos"))]
     held_keys: Vec<KeyCode>,
+    #[cfg(not(target_env = "ohos"))]
     latched_keys: Vec<KeyCode>,
+    #[cfg(target_env = "ohos")]
+    latched_raw_keys: Vec<i32>,
     mouse_pos: [i32; 2],
     mouse_held: u32,
     mouse_latched: u32,
@@ -675,8 +692,12 @@ impl InputRouter {
             handoff_buttons: 0,
             deferred_clicks: VecDeque::new(),
             gamepad_pos: None,
+            #[cfg(not(target_env = "ohos"))]
             held_keys: Vec::new(),
+            #[cfg(not(target_env = "ohos"))]
             latched_keys: Vec::new(),
+            #[cfg(target_env = "ohos")]
+            latched_raw_keys: Vec::new(),
             mouse_pos: [-1, -1],
             mouse_held: 0,
             mouse_latched: 0,
@@ -710,6 +731,7 @@ impl InputRouter {
 
     /// Latches a physical key press so even a sub-16.67 ms press+release is seen by
     /// the next logic frame.
+    #[cfg(not(target_env = "ohos"))]
     pub fn latch_key_press(&mut self, code: KeyCode) {
         if !self.held_keys.contains(&code) {
             self.held_keys.push(code);
@@ -719,13 +741,31 @@ impl InputRouter {
         }
     }
 
+    #[cfg(not(target_env = "ohos"))]
     pub(crate) fn key_held(&self, code: KeyCode) -> bool {
         self.held_keys.contains(&code)
     }
 
     /// Releases a held physical key while keeping any unconsumed frame-edge latch intact.
+    #[cfg(not(target_env = "ohos"))]
     pub fn release_key(&mut self, code: KeyCode) {
         self.held_keys.retain(|&held| held != code);
+    }
+
+    /// Latches a single-frame Escape/cancel edge without requiring `winit::keyboard::KeyCode`.
+    pub(crate) fn latch_escape_cancel(&mut self) {
+        #[cfg(not(target_env = "ohos"))]
+        {
+            self.latch_key_press(KeyCode::Escape);
+            self.release_key(KeyCode::Escape);
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            let raw = WOLF_ESCAPE as i32;
+            if !self.latched_raw_keys.contains(&raw) {
+                self.latched_raw_keys.push(raw);
+            }
+        }
     }
 
     // A virtual release must never release a physical key or mouse button.
@@ -811,12 +851,25 @@ impl InputRouter {
     /// `raw_keys` carries strictly physical keyboard scancodes (`scancode + 100`) and
     /// never injects synthetic fast-forward codes so CE132 `0x101` key capture remains clean.
     pub fn consume_logic_frame_input(&mut self) -> FrameInputSnapshot {
+        #[cfg(not(target_env = "ohos"))]
         let mut raw_keys = Vec::with_capacity(self.held_keys.len() + self.latched_keys.len());
+        #[cfg(target_env = "ohos")]
+        let mut raw_keys = Vec::with_capacity(self.latched_raw_keys.len());
         let mut key_bits = self.gamepad_keys;
 
+        #[cfg(not(target_env = "ohos"))]
         for &code in self.held_keys.iter().chain(self.latched_keys.iter()) {
             key_bits |= keycode_to_wolf_bit(code, &self.key_config);
             if let Some(raw) = keycode_to_raw_wolf_code(code) {
+                if !raw_keys.contains(&raw) {
+                    raw_keys.push(raw);
+                }
+            }
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            key_bits |= bits_for_raw_codes(&self.latched_raw_keys, &self.key_config);
+            for &raw in &self.latched_raw_keys {
                 if !raw_keys.contains(&raw) {
                     raw_keys.push(raw);
                 }
@@ -853,7 +906,10 @@ impl InputRouter {
         // The VM spends confirm/cancel inside a choice before recording its
         // previous keys. Replaying a held confirm would dismiss the next line.
         self.gamepad_keys &= !(key::OK | key::CANCEL);
+        #[cfg(not(target_env = "ohos"))]
         self.latched_keys.clear();
+        #[cfg(target_env = "ohos")]
+        self.latched_raw_keys.clear();
         self.mouse_latched = 0;
         self.mouse_latched_pos = None;
         self.wheel_delta = 0;
@@ -874,8 +930,13 @@ impl InputRouter {
         self.clear_gamepad();
         self.handoff_buttons = 0;
         self.deferred_clicks.clear();
-        self.held_keys.clear();
-        self.latched_keys.clear();
+        #[cfg(not(target_env = "ohos"))]
+        {
+            self.held_keys.clear();
+            self.latched_keys.clear();
+        }
+        #[cfg(target_env = "ohos")]
+        self.latched_raw_keys.clear();
         self.mouse_held = 0;
         self.mouse_latched = 0;
         self.mouse_latched_pos = None;

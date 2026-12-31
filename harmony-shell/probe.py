@@ -136,6 +136,26 @@ def check_sdk():
     return issues
 
 
+def only_pulled_by_wgpu_hal(cargo, crate):
+    """Return True iff every direct dependent of `crate` in the OHOS graph is `wgpu-hal`."""
+    inv = cargo and run(
+        cargo, "tree", "--offline", "--frozen", "--target", TARGET,
+        "-p", "wolf-shell", "--edges", "normal", "-i", crate, "--color", "never",
+    )
+    if not inv:
+        return False
+    lines = inv.splitlines()
+    if not lines or not lines[0].startswith(crate + " "):
+        return False
+    parents = set()
+    for line in lines[1:]:
+        if line.startswith(("├── ", "└── ")):
+            match = re.match(r"^[├└]── ([a-zA-Z0-9_-]+) v", line)
+            if match:
+                parents.add(match[1])
+    return parents == {"wgpu-hal"}
+
+
 def check_tree(cargo):
     tree = cargo and run(cargo, "tree", "--offline", "--frozen", "--target", TARGET,
                          "-p", "wolf-shell", "--edges", "normal", "--prefix", "none",
@@ -154,6 +174,10 @@ def check_tree(cargo):
     for name, version in sorted(packages):
         if name in DESKTOP or name in STACK:
             print("dependency", name, version)
+        if name == "wayland-sys" and only_pulled_by_wgpu_hal(cargo, name):
+            print("note wayland-sys", version,
+                  "pulled solely by wgpu-hal (cfg(unix) gles dlopen-only, matches Android)")
+            continue
         if name in DESKTOP:
             issues.append("desktop dependency " + name)
         if name == "winit":
@@ -162,6 +186,10 @@ def check_tree(cargo):
         if name == "cpal":
             issues.append("cpal 0.18.2 lacks an OHAudio host" if version == "0.18.2"
                           else "review new cpal version for OHOS support")
+    if not issues:
+        has_wgpu_hal = any(name == "wgpu-hal" for name, _ in packages)
+        suffix = "; wgpu-hal present for Phase 2 GLES host" if has_wgpu_hal else ""
+        print("dependency check passed (no desktop/winit/cpal crates" + suffix + ")")
     return issues
 
 

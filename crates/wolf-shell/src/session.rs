@@ -11,6 +11,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg(all(test, not(target_env = "ohos")))]
 use winit::keyboard::KeyCode;
 use wolf_format::media_pack::{MediaPack, PackSource};
 use wolf_game::{key, Game, SaveSlotHit};
@@ -31,9 +32,9 @@ use crate::frame_pacing::{
     available_fps_tiers, host_refresh_platform, next_fps_in_tiers, resolve_frame_rate, RefreshCap,
 };
 use crate::input::{
-    effective_auto_advance, evaluate_fast_forward, keycode_to_raw_wolf_code,
-    route_escape_with_root_title, EscapeAction, FastForwardContext, FrameInputSnapshot,
-    InputRouter, WheelContext, MOUSE_LEFT, WOLF_ENTER,
+    effective_auto_advance, evaluate_fast_forward, route_escape_with_root_title, EscapeAction,
+    FastForwardContext, FrameInputSnapshot, InputRouter, WheelContext, MOUSE_LEFT, WOLF_ENTER,
+    WOLF_KEY_SPACE, WOLF_KEY_Z,
 };
 use crate::mobile_host::{PickerRequestQueue, SafExportResult, SafImportResult, SafeAreaInsets};
 use crate::perf_stats::{BenchReport, PerfCollector, PERF_SPIKE_THRESHOLD_US};
@@ -284,8 +285,8 @@ impl OverwriteGuard {
         }
         let confirm_raw = key_config[0] as i32;
         let enter_raw = WOLF_ENTER as i32;
-        let space_raw = keycode_to_raw_wolf_code(KeyCode::Space).unwrap_or(-1);
-        let z_raw = keycode_to_raw_wolf_code(KeyCode::KeyZ).unwrap_or(-1);
+        let space_raw = WOLF_KEY_SPACE;
+        let z_raw = WOLF_KEY_Z;
         let key_bits = snap.key_bits & !key::OK;
         let raw_keys = snap
             .raw_keys
@@ -1869,8 +1870,7 @@ impl ShellSession {
                 self.overlay.modal = Some(ModalState::new(ModalKind::ConfirmQuit));
             }
             ForwardCancelToGame => {
-                self.input.latch_key_press(KeyCode::Escape);
-                self.input.release_key(KeyCode::Escape);
+                self.input.latch_escape_cancel();
             }
         }
         self.sync_quick_dock_state();
@@ -1901,8 +1901,7 @@ impl ShellSession {
                 self.restore_clean_view();
             }
             EscapeAction::ForwardCancelToGame => {
-                self.input.latch_key_press(KeyCode::Escape);
-                self.input.release_key(KeyCode::Escape);
+                self.input.latch_escape_cancel();
             }
             EscapeAction::OpenQuickSettings => {
                 self.toggle_quick_settings();

@@ -35,7 +35,25 @@
 | 资源 / 沙箱 / 文件选择 | 尚未接入系统服务 | ResourceManager、应用私有目录原子写入、授予 URI 读写与取消、权限失效 |
 | HAP 与设备 | 无候选、无安装记录 | 工具链补齐后先完成最小原生链接，再进入统一设备验证 |
 
-第三方 X11、Wayland 和 ALSA 仍留在树中，不能把本项目桌面依赖移除解读为 OHOS 可用。无新增外部依赖，Cargo.lock 未改。
+第三方 X11、Wayland 和 ALSA 仍留在上述基线依赖树中，不能把本项目桌面依赖移除解读为 OHOS 可用。无新增外部依赖，Cargo.lock 未改。
+
+## Phase 1 纯 Rust 架构解耦与开发环境（2026-12-31）
+
+按“不采用 `ohos-rs/winit-ohos`，在 `wolf-render` 解耦 `winit`、在 `wolf-audio` 抽离 `cpal`、Phase 2 自建薄 ArkTS/`OH_NativeXComponent` 宿主并锁定 `wgpu` GLES/EGL”路线完成 Wave 0.1/0.3 与 Wave 1 全部代码解耦与校验：
+
+- **开发环境（Wave 0）**：已安装 `aarch64-unknown-linux-ohos` 的 `rust-std`（`libstd-*.rlib`）；`tools/env.sh` 补齐非侵入式可选 `DEVECO_HOME`、`DEVECO_SDK_HOME`、`OHOS_SDK_HOME`、`HVIGOR_HOME` 探测与 `cygpath -u` 去重 `PATH` 追加（未安装时不报错、不写死私有路径）。**外部阻塞**：OHOS SDK / NDK / `hvigor` / `hdc` 仍待宿主机安装 DevEco Studio 或 Command Line Tools。
+- **`wolf-render` 解耦 `winit`（WO-1.1）**：新增 `raw-window-handle = "0.6.2"`（复用锁文件），将 `winit` 改为可选特性 `winit`（`default = ["winit"]`），为 `all(target_os = "linux", target_env = "ohos")` 锁定 `wgpu` 仅启用 `["wgsl", "gles"]`（无 `vulkan`），`default_backend_order()` 同步返回 `&[wgpu::Backends::GL]`；新增 `new_with_surface_target`、`attach_surface_target`、`resize_surface`、`surface_size` 并在 `#[cfg(feature = "winit")]` 下保留全部既有签名；`#![forbid(unsafe_code)]` 保持不变。
+- **`wolf-audio` 抽离 `cpal`（WO-1.2）**：将 `cpal` 改为可选特性 `backend-cpal`（`default = ["backend-cpal"]`），抽象 `AudioOutputStream` / `AudioOutputBackend` trait 与 `Engine::with_backend` 注入入口（保留输出流先于 `mixer` drop 的顺序），关闭 `backend-cpal` 时干净回退 silent null 后端；新增 `custom_output_backend_lifecycle_and_drop_ordering` 回归用例；`#![forbid(unsafe_code)]` 保持不变。
+- **`wolf-shell` / `wolf-game` / `wolf-cli` 依赖隔离（WO-1.3）**：因 Rust 2021 忽略 `workspace = true` 上的 `default-features = false`，`wolf-shell` 与 `wolf-game` 改为显式 `path` + `default-features = false`，`wolf-shell` 仅在 `cfg(not(target_env = "ohos"))` 启用 `winit`、`wolf-render/winit` 与 `wolf-audio/backend-cpal`，`wolf-cli` 显式启用 `wolf-audio/backend-cpal`。`wolf-shell` 内 `app`、`gamepad`、`window_polish` 及 `macos::DesktopCommand` 均在 OHOS 下门控，保留 `platform/harmony.rs` 拒绝桌面路径防线，`main.rs` 非桌面分支显式返回 Phase 2 未接入错误；`input.rs` 保留 `DesktopInputMode` 与无 `winit` 的 `latch_escape_cancel()`，`recovery.rs` 改调 `renderer.surface_size()`。
+- **依赖清零实测与 `wayland-sys` 归因**：原先 8 项阻塞依赖中的 **7 项（`alsa`、`alsa-sys`、`cpal`、`wayland-client`、`winit`、`x11-dl`、`x11rb`）与 4 项桌面后端（`rfd`、`gilrs`、`gilrs-core`、`libudev-sys`）已全部从 OHOS 依赖树清零**。唯一保留的 `wayland-sys 0.31.11` 来自上游 `wgpu-hal 30.0.1` 的 `cfg(unix)` + `gles` 固定 `dlopen`-only 依赖（与已发布的 `aarch64-linux-android` 依赖树完全一致，无链接期 `libwayland` 依赖）。`harmony-shell/probe.py` 与 `tools/test_ohos_platform.py` 已加严校验：仅当 `wayland-sys` 唯一直接父节点为 `wgpu-hal` 时放行，否则阻断。
+- **实测结果**：
+  - `cargo check --target aarch64-unknown-linux-ohos -p wolf-render --no-default-features`：PASS（0 警告）
+  - `cargo check --target aarch64-unknown-linux-ohos -p wolf-audio --no-default-features`：PASS（0 警告）
+  - `cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib`：PASS（5 条 Phase 2 接线前预期的 `dead_code` 警告）
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check -p wolf-render --no-default-features`、`cargo test -q -p wolf-audio --no-default-features`（55+65）、离线 `cargo test -q --workspace`（2,234 passed / 0 failed）、`aarch64-apple-ios` check、`bash tools/build-shell-android.sh --check-only`：全部 PASS
+  - `bash tools/build-shell-ohos.sh --check-only`：`rust-std present`、`dependency check passed (no desktop/winit/cpal crates; wgpu-hal present for Phase 2 GLES host)`，仅剩外部 `BLOCKED OHOS SDK` 与 `BLOCKED hvigor/hvigorw`（预期退出 1）
+  - `test_build_shell_ohos.py` 9/9 OK、`test_ohos_platform.py` 5/5 OK、`tools` 177 tests OK（1 既有 Windows 权限语义 skip）、`tools/package` 236 tests OK、`release_audit.py --repo-scan` `REPO_AUDIT_OK leaks=0`
+  - `Cargo.lock` 仅新增 2 条工作区内部边（`wolf-cli -> wolf-audio`、`wolf-render -> raw-window-handle`），零新外部 crate、零版本升级；`work/Data/Save/System.sav` 哈希不变（`aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`）。
 
 ## M15 与 M16 复核收尾
 

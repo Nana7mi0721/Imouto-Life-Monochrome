@@ -156,10 +156,10 @@ fn wait_idle_and_reconfigure_surface_are_safe_offscreen_and_repeated() {
     assert!(!r.has_surface());
     assert!(!r.is_device_lost());
 
-    r.resize(winit::dpi::PhysicalSize::new(0, 0));
+    r.resize_surface([0, 0]);
     r.reconfigure_surface();
     r.wait_idle().expect("wait_idle");
-    r.resize(winit::dpi::PhysicalSize::new(640, 360));
+    r.resize_surface([640, 360]);
     r.reconfigure_surface();
     r.wait_idle().expect("wait_idle");
     let resized = r.capture_swapchain_rgba().expect("capture after resize");
@@ -250,7 +250,7 @@ fn all_four_wgsl_shaders_render_offscreen_with_pixel_verification() {
         [0.0, 0.0, LOGICAL_W as f32, LOGICAL_H as f32],
         [0.0, 0.0, 1.0, 1.0],
     )]);
-    r.resize(winit::dpi::PhysicalSize::new(2048, 1152));
+    r.resize_surface([2048, 1152]);
     r.set_scale_mode(ScaleMode::FitNearest);
     r.set_ui_overlay(
         &[SdfBatch::new(vec![SdfPrimitive::rounded_rect(
@@ -279,7 +279,7 @@ fn all_four_wgsl_shaders_render_offscreen_with_pixel_verification() {
     // Letterbox bars from blit.wgsl viewport quad stay black.
     r.set_eye_care(EyeCareMode::Off);
     r.clear_ui_overlay();
-    r.resize(winit::dpi::PhysicalSize::new(2560, 1152));
+    r.resize_surface([2560, 1152]);
     let wide = r.capture_swapchain_rgba().expect("letterbox capture");
     assert_eq!(
         pixel_at(&wide, 2560, 10, 10),
@@ -298,7 +298,7 @@ fn pass2_5_glyphon_hidpi_text_renders_and_survives_idle_lifecycle_calls() {
         return;
     };
     r.set_font(&font).expect("install font");
-    r.resize(winit::dpi::PhysicalSize::new(2048, 1152));
+    r.resize_surface([2048, 1152]);
     r.set_scale_mode(ScaleMode::FitNearest);
     r.set_eye_care(EyeCareMode::Off);
 

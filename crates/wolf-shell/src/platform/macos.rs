@@ -3,13 +3,16 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_env = "ohos"))]
 use winit::keyboard::{Key, ModifiersState};
 
 use crate::config::legacy_godot_config_in_appdata;
 use crate::frame_pacing::RefreshPlatform;
 use crate::platform::{desktop, PlatformServices, APP_CONFIG_DIR_NAME};
+#[cfg(not(target_env = "ohos"))]
 use crate::ui_state::OverlayState;
 
+#[cfg(not(target_env = "ohos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopCommand {
     OpenSettings,
@@ -19,6 +22,7 @@ pub enum DesktopCommand {
 
 // Commands follow the active layout. Even a blocked command must be consumed
 // before the game can capture a remapped confirm key.
+#[cfg(not(target_env = "ohos"))]
 #[must_use]
 pub fn command_for_press(
     key: &Key,

@@ -133,7 +133,7 @@ fn pass2_5_scale2_text_renders_crisp_and_receives_pass3_eyecare_tint_and_logical
         return;
     };
     r.set_font(&font).expect("install font");
-    r.resize(winit::dpi::PhysicalSize::new(2048, 1152));
+    r.resize_surface([2048, 1152]);
     r.set_scale_mode(ScaleMode::FitNearest);
     r.set_eye_care(EyeCareMode::Off);
     r.draw_paged_scene(&[], &[scene_text(100, [255, 255, 255])]);
@@ -195,7 +195,7 @@ fn pass2_5_scale2_text_renders_crisp_and_receives_pass3_eyecare_tint_and_logical
     // Letterbox scissor: 2560x1152 gives a 2048x1152 game viewport offset by x=256;
     // text near the left/right edges must never bleed into the black bars.
     r.set_eye_care(EyeCareMode::Off);
-    r.resize(winit::dpi::PhysicalSize::new(2560, 1152));
+    r.resize_surface([2560, 1152]);
     let edge_text = LayeredText {
         z: 100,
         item: TextItem::new("Edge", [0.0, 100.0, 200.0, 40.0], 28.0),
@@ -211,7 +211,7 @@ fn pass2_5_scale2_text_renders_crisp_and_receives_pass3_eyecare_tint_and_logical
 
     // scale <= 1.0 falls back to Pass 1 with zero Pass 2.5 overhead and still renders text.
     r.set_scale_mode(ScaleMode::Integer);
-    r.resize(winit::dpi::PhysicalSize::new(1024, 576));
+    r.resize_surface([1024, 576]);
     r.draw_paged_scene(&[], &[scene_text(100, [255, 255, 255])]);
     let one_x = r.capture_swapchain_rgba().expect("1x capture");
     assert!(!r.game_hidpi_text_active());
@@ -232,7 +232,7 @@ fn high_z_sprite_covering_text_falls_back_to_pass1_and_occludes_it() {
         return;
     };
     r.set_font(&font).expect("install font");
-    r.resize(winit::dpi::PhysicalSize::new(2048, 1152));
+    r.resize_surface([2048, 1152]);
     r.set_scale_mode(ScaleMode::FitNearest);
     r.set_atlas_page(0, &solid_atlas(64, 64, [0, 220, 0, 255]), 64, 64)
         .expect("upload green atlas");
@@ -290,7 +290,7 @@ fn overlays_freeze_and_capture_pending_guard_force_pass1_without_losing_text() {
         return;
     };
     r.set_font(&font).expect("install font");
-    r.resize(winit::dpi::PhysicalSize::new(2048, 1152));
+    r.resize_surface([2048, 1152]);
     r.set_scale_mode(ScaleMode::FitNearest);
     let text = scene_text(100, [255, 255, 255]);
     r.draw_paged_scene(&[], std::slice::from_ref(&text));

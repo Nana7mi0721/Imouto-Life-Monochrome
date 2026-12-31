@@ -3271,6 +3271,7 @@ version = "0.2.0"
 dependencies = [
  "image",
  "winit",
+ "wolf-audio",
  "wolf-format",
  "wolf-game",
  "wolf-render",
@@ -3305,6 +3306,7 @@ dependencies = [
  "glam",
  "glyphon",
  "image",
+ "raw-window-handle",
  "wgpu",
  "winit",
 ]

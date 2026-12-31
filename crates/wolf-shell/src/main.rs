@@ -16,6 +16,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+#[cfg(not(target_env = "ohos"))]
 use wolf_shell::app;
 use wolf_shell::cli;
 use wolf_shell::lifecycle::{self, ExitReason};
@@ -252,6 +253,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
+        #[cfg(not(target_env = "ohos"))]
         match app::run_windowed_detailed(opts) {
             Ok(()) => {
                 lifecycle::record_exit_reason(
@@ -271,6 +273,18 @@ fn main() -> ExitCode {
                 report_startup_error(&raw_args, &stderr_text, &err.message);
                 ExitCode::FAILURE
             }
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            let _ = opts;
+            let err = "OHOS native ArkTS host entry is not implemented yet (Phase 2)";
+            lifecycle::record_exit_reason(
+                ExitReason::StartupError,
+                ExitReason::StartupError.default_exit_code(),
+                err,
+            );
+            report_startup_error(&raw_args, &format!("wolf-shell: {err}"), err);
+            ExitCode::FAILURE
         }
     }
 }

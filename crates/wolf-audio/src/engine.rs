@@ -1,5 +1,6 @@
-//! Output engine: owns a cpal output stream (or a silent null backend), a [`Mixer`],
-//! a bounded SE LRU cache, and optional byte-source loader fallback (`media.pak`).
+//! Output engine: owns an [`AudioOutputStream`] (cpal when `backend-cpal` is enabled, or a
+//! silent null backend), a [`Mixer`], a bounded SE LRU cache, and optional byte-source loader
+//! fallback (`media.pak`).
 //!
 //! `Engine::new()` never fails. If no audio device is available it logs a line and falls back to
 //! a null backend whose [`Engine::render_offline`] still produces mixed samples, so a headless CI
@@ -11,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "backend-cpal")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "backend-cpal")]
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
 use wolf_vm::{SoundAction, SoundChannel, SoundCmd};
@@ -30,6 +33,29 @@ use crate::AudioError;
 /// `asset_root` (`overlays > loose files > loader`).
 pub type AudioLoader = Arc<dyn Fn(&str) -> Result<Vec<u8>, AudioError> + Send + Sync>;
 
+/// Handle to a live platform audio output stream. Dropping the handle stops the stream.
+pub trait AudioOutputStream: Send {
+    /// Pause stream playback without discarding mixer state.
+    fn pause(&self) -> Result<(), String>;
+    /// Start or resume stream playback.
+    fn play(&self) -> Result<(), String>;
+}
+
+/// Platform audio output backend factory used by [`Engine`] to open and recover live streams.
+pub trait AudioOutputBackend: Send + Sync {
+    /// Open a live output stream fed from `mixer`.
+    ///
+    /// Implementations should call `set_output_format(sample_rate, channels)` on `mixer` and
+    /// respect `paused` before starting playback. On success, returns `(stream, sample_rate, channels)`.
+    fn open(
+        &self,
+        mixer: &Arc<Mutex<Mixer>>,
+        error_flag: Arc<AtomicBool>,
+        error_count: Arc<AtomicU64>,
+        paused: bool,
+    ) -> Result<(Box<dyn AudioOutputStream>, u32, u16), String>;
+}
+
 /// Maximum number of decoded SE entries retained in the engine's LRU cache.
 pub const SE_CACHE_MAX_ENTRIES: usize = 64;
 
@@ -37,7 +63,7 @@ pub const SE_CACHE_MAX_ENTRIES: usize = 64;
 pub const SE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 enum Backend {
-    Cpal,
+    Live,
     Null,
 }
 
@@ -160,13 +186,14 @@ fn decoded_audio_bytes(audio: &DecodedAudio) -> usize {
 
 /// The audio engine.
 pub struct Engine {
-    // Declared before `mixer` so the cpal output stream stops and drops its callback's
+    // Declared before `mixer` so the output stream stops and drops its callback's
     // `Arc<Mutex<Mixer>>` clone before the engine releases the mixer and active streams.
-    stream: Option<Stream>,
+    stream: Option<Box<dyn AudioOutputStream>>,
     mixer: Arc<Mutex<Mixer>>,
     sample_rate: u32,
     channels: u16,
     backend: Backend,
+    output_backend: Option<Arc<dyn AudioOutputBackend>>,
     asset_root: PathBuf,
     /// Optional mod roots, highest priority last (a later overlay wins a name clash).
     overlays: Vec<PathBuf>,
@@ -227,18 +254,50 @@ impl Engine {
         Self::with_optional_loader(root.into(), overlays, Some(loader))
     }
 
+    /// Create an engine rooted at `root` with mod overlays, an optional byte-source fallback
+    /// loader, and a host-supplied [`AudioOutputBackend`] (e.g. a platform OHAudio bridge).
+    ///
+    /// Lookup priority is `overlays > loose files under asset_root > loader`. If opening the
+    /// backend fails, the engine logs the error and falls back to the silent null backend while
+    /// retaining `backend` so [`Engine::poll_recovery`] can retry on route change or resume.
+    pub fn with_backend(
+        root: impl Into<PathBuf>,
+        overlays: Vec<PathBuf>,
+        loader: Option<AudioLoader>,
+        backend: Arc<dyn AudioOutputBackend>,
+    ) -> Self {
+        Self::with_optional_backend(root.into(), overlays, loader, Some(backend))
+    }
+
     fn with_optional_loader(
         root: PathBuf,
         overlays: Vec<PathBuf>,
         loader: Option<AudioLoader>,
     ) -> Self {
-        match Self::try_cpal(root.clone(), overlays.clone(), loader.clone()) {
+        Self::with_optional_backend(root, overlays, loader, default_output_backend())
+    }
+
+    fn with_optional_backend(
+        root: PathBuf,
+        overlays: Vec<PathBuf>,
+        loader: Option<AudioLoader>,
+        backend: Option<Arc<dyn AudioOutputBackend>>,
+    ) -> Self {
+        let Some(backend) = backend else {
+            return Self::null_with_root_and(48_000, 2, root, overlays, loader, None);
+        };
+        match Self::try_backend(
+            root.clone(),
+            overlays.clone(),
+            loader.clone(),
+            Arc::clone(&backend),
+        ) {
             Ok(engine) => engine,
             Err(err) => {
                 eprintln!(
                     "[wolf-audio] audio output unavailable ({err}); using silent null backend"
                 );
-                Self::null_with_root_and(48_000, 2, root, overlays, loader)
+                Self::null_with_root_and(48_000, 2, root, overlays, loader, Some(backend))
             }
         }
     }
@@ -249,12 +308,19 @@ impl Engine {
     }
 
     pub fn null_with(sample_rate: u32, channels: u16) -> Self {
-        Self::null_with_root_and(sample_rate, channels, PathBuf::from("."), Vec::new(), None)
+        Self::null_with_root_and(
+            sample_rate,
+            channels,
+            PathBuf::from("."),
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     /// A silent engine rooted at `root` with mod overlays; deterministic for tests.
     pub fn null_with_overlays(root: impl Into<PathBuf>, overlays: Vec<PathBuf>) -> Self {
-        Self::null_with_root_and(48_000, 2, root.into(), overlays, None)
+        Self::null_with_root_and(48_000, 2, root.into(), overlays, None, None)
     }
 
     /// A silent engine backed by a byte-source loader; deterministic for tests and headless runs.
@@ -265,6 +331,7 @@ impl Engine {
             PathBuf::from("."),
             Vec::new(),
             Some(loader),
+            None,
         )
     }
 
@@ -274,6 +341,7 @@ impl Engine {
         root: PathBuf,
         overlays: Vec<PathBuf>,
         loader: Option<AudioLoader>,
+        output_backend: Option<Arc<dyn AudioOutputBackend>>,
     ) -> Self {
         let has_retired = Arc::new(AtomicBool::new(false));
         let retired_overflow_count = Arc::new(AtomicU64::new(0));
@@ -288,6 +356,7 @@ impl Engine {
             sample_rate,
             channels,
             backend: Backend::Null,
+            output_backend,
             asset_root: root,
             overlays,
             loader,
@@ -311,10 +380,11 @@ impl Engine {
         }
     }
 
-    fn try_cpal(
+    fn try_backend(
         root: PathBuf,
         overlays: Vec<PathBuf>,
         loader: Option<AudioLoader>,
+        output_backend: Arc<dyn AudioOutputBackend>,
     ) -> Result<Self, String> {
         let stream_error = Arc::new(AtomicBool::new(false));
         let stream_error_count = Arc::new(AtomicU64::new(0));
@@ -326,19 +396,21 @@ impl Engine {
             Arc::clone(&has_retired),
             Arc::clone(&retired_overflow_count),
         )));
-        let (stream, sample_rate, channels) = open_cpal_stream(
+        let (stream, sample_rate, channels) = output_backend.open(
             &mixer,
             Arc::clone(&stream_error),
             Arc::clone(&stream_error_count),
             false,
         )?;
+        validate_output_config(sample_rate, channels)?;
 
         Ok(Engine {
             stream: Some(stream),
             mixer,
             sample_rate,
             channels,
-            backend: Backend::Cpal,
+            backend: Backend::Live,
+            output_backend: Some(output_backend),
             asset_root: root,
             overlays,
             loader,
@@ -413,7 +485,7 @@ impl Engine {
         self.paused = true;
         let retired = self.lock().set_paused_detached(true);
         drop(retired);
-        if matches!(self.backend, Backend::Cpal) {
+        if matches!(self.backend, Backend::Live) {
             if let Some(stream) = &self.stream {
                 if let Err(err) = stream.pause() {
                     eprintln!("[wolf-audio] pause stream error: {err}");
@@ -442,7 +514,7 @@ impl Engine {
             self.next_recovery_at = None;
             self.last_recovery_ok = None;
         }
-        if matches!(self.backend, Backend::Cpal)
+        if matches!(self.backend, Backend::Live)
             && !self.rebuild_requested
             && !self.stream_error.load(Ordering::Acquire)
         {
@@ -466,7 +538,7 @@ impl Engine {
         self.resume();
     }
 
-    /// Explicitly request rebuilding the cpal output stream on the next [`Engine::poll_recovery`]
+    /// Explicitly request rebuilding the output stream on the next [`Engine::poll_recovery`]
     /// call (e.g. after an OS audio route change). Resets any recovery backoff or exhaustion state.
     pub fn request_stream_rebuild(&mut self) {
         self.recovery_exhausted = false;
@@ -489,7 +561,7 @@ impl Engine {
     }
 
     /// Enable or disable master audio focus ducking (smoothly attenuates output toward
-    /// [`crate::mixer::DUCK_GAIN`]). Works on both live cpal and silent null engines.
+    /// [`crate::mixer::DUCK_GAIN`]). Works on both live and silent null engines.
     pub fn set_ducked(&self, ducked: bool) {
         let retired = self.lock().set_ducked_detached(ducked);
         drop(retired);
@@ -516,21 +588,25 @@ impl Engine {
         self.retired_overflow_count.load(Ordering::Acquire)
     }
 
-    /// True when the underlying cpal stream reported an error or an explicit rebuild is pending.
+    /// True when the underlying output stream reported an error or an explicit rebuild is pending.
     pub fn needs_recovery(&self) -> bool {
         self.rebuild_requested || self.stream_error.load(Ordering::Acquire)
     }
 
-    /// Attempt to rebuild the cpal output stream after a stream error or route change, using
+    /// Attempt to rebuild the output stream after a stream error or route change, using
     /// exponential backoff (`500 ms -> 1 s -> 2 s -> 4 s`, up to 8 attempts) so transient device
     /// switches (e.g. plugging/unplugging headphones) recover automatically without permanently
     /// muting or spinning at 60 Hz.
     ///
-    /// Returns `true` if a live cpal output stream was successfully rebuilt on this call.
+    /// Returns `true` if a live output stream was successfully rebuilt on this call.
     pub fn poll_recovery(&mut self) -> bool {
+        let Some(backend) = self.output_backend.as_ref().map(Arc::clone) else {
+            return false;
+        };
         let error_count = Arc::clone(&self.stream_error_count);
         self.poll_recovery_with(Instant::now(), |mixer, err_flag, paused| {
-            open_cpal_stream(mixer, err_flag, error_count, paused)
+            backend
+                .open(mixer, err_flag, error_count, paused)
                 .map(|(stream, rate, ch)| (Some(stream), rate, ch))
         })
     }
@@ -541,7 +617,7 @@ impl Engine {
             &Arc<Mutex<Mixer>>,
             Arc<AtomicBool>,
             bool,
-        ) -> Result<(Option<Stream>, u32, u16), String>,
+        ) -> Result<(Option<Box<dyn AudioOutputStream>>, u32, u16), String>,
     {
         let callback_error = self.stream_error.load(Ordering::Acquire);
         let explicit_rebuild = self.rebuild_requested;
@@ -549,13 +625,13 @@ impl Engine {
             return false;
         }
         // Deferred control-thread logging for errors recorded in the lock-free/I/O-free
-        // cpal RT error callback.
+        // RT error callback.
         let observed_errors = self.stream_error_count.load(Ordering::Acquire);
         if observed_errors > self.logged_stream_errors {
             let delta = observed_errors - self.logged_stream_errors;
             self.logged_stream_errors = observed_errors;
             eprintln!(
-                "[wolf-audio] cpal stream error callback fired {delta} time(s) (total {observed_errors}); recovering"
+                "[wolf-audio] output stream error callback fired {delta} time(s) (total {observed_errors}); recovering"
             );
         }
         // If a previously recovered stream ran cleanly beyond the stability window,
@@ -588,12 +664,17 @@ impl Engine {
         self.stream_error.store(false, Ordering::Release);
         self.rebuild_requested = false;
 
-        match open_fn(&self.mixer, Arc::clone(&self.stream_error), self.paused) {
+        let open_result = open_fn(&self.mixer, Arc::clone(&self.stream_error), self.paused)
+            .and_then(|(stream, sample_rate, channels)| {
+                validate_output_config(sample_rate, channels)
+                    .map(|()| (stream, sample_rate, channels))
+            });
+        match open_result {
             Ok((stream, sample_rate, channels)) => {
                 self.stream = stream;
                 self.sample_rate = sample_rate;
                 self.channels = channels;
-                self.backend = Backend::Cpal;
+                self.backend = Backend::Live;
                 self.recovery_exhausted = false;
                 self.last_recovery_ok = Some(now);
                 // Keep a short backoff scheduled in case a flapping device errors again
@@ -1191,6 +1272,53 @@ fn validate_output_config(sample_rate: u32, channels: u16) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(feature = "backend-cpal")]
+fn default_output_backend() -> Option<Arc<dyn AudioOutputBackend>> {
+    Some(Arc::new(CpalBackend))
+}
+
+#[cfg(not(feature = "backend-cpal"))]
+fn default_output_backend() -> Option<Arc<dyn AudioOutputBackend>> {
+    None
+}
+
+#[cfg(feature = "backend-cpal")]
+struct CpalOutputStream(Stream);
+
+#[cfg(feature = "backend-cpal")]
+impl AudioOutputStream for CpalOutputStream {
+    fn pause(&self) -> Result<(), String> {
+        self.0.pause().map_err(|e| e.to_string())
+    }
+
+    fn play(&self) -> Result<(), String> {
+        self.0.play().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(feature = "backend-cpal")]
+struct CpalBackend;
+
+#[cfg(feature = "backend-cpal")]
+impl AudioOutputBackend for CpalBackend {
+    fn open(
+        &self,
+        mixer: &Arc<Mutex<Mixer>>,
+        error_flag: Arc<AtomicBool>,
+        error_count: Arc<AtomicU64>,
+        paused: bool,
+    ) -> Result<(Box<dyn AudioOutputStream>, u32, u16), String> {
+        open_cpal_stream(mixer, error_flag, error_count, paused).map(|(stream, rate, ch)| {
+            (
+                Box::new(CpalOutputStream(stream)) as Box<dyn AudioOutputStream>,
+                rate,
+                ch,
+            )
+        })
+    }
+}
+
+#[cfg(feature = "backend-cpal")]
 fn open_cpal_stream(
     mixer: &Arc<Mutex<Mixer>>,
     stream_error: Arc<AtomicBool>,
@@ -1233,6 +1361,7 @@ fn open_cpal_stream(
     Ok((stream, sample_rate, channels))
 }
 
+#[cfg(feature = "backend-cpal")]
 fn build_stream(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -1270,6 +1399,7 @@ fn build_stream(
     }
 }
 
+#[cfg(feature = "backend-cpal")]
 fn build_generic<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -1317,6 +1447,7 @@ where
 /// `scratch` is pre-allocated on the control thread; if a callback buffer exceeds
 /// `scratch.capacity()`, output is rendered in channel-aligned chunks within the
 /// existing capacity so the RT thread never reallocates.
+#[cfg(feature = "backend-cpal")]
 fn fill_output<T>(mixer: &Mutex<Mixer>, scratch: &mut Vec<f32>, channels: usize, data: &mut [T])
 where
     T: SizedSample + FromSample<f32>,
@@ -1391,6 +1522,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-cpal")]
     #[test]
     fn a_busy_mixer_lock_emits_silence_without_blocking() {
         let mixer = Mutex::new(Mixer::new(48_000, 1));
@@ -1408,6 +1540,7 @@ mod tests {
         drop(guard);
     }
 
+    #[cfg(feature = "backend-cpal")]
     #[test]
     fn an_unlocked_mixer_fills_the_callback_and_zeroes_partial_frames() {
         let mut mixer = Mixer::new(48_000, 2);
@@ -1424,6 +1557,7 @@ mod tests {
         assert_eq!(scratch.capacity(), cap_before);
     }
 
+    #[cfg(feature = "backend-cpal")]
     #[test]
     fn fill_output_chunks_large_buffers_without_reallocating_scratch() {
         let make_audio = |rate: u32, channels: u16, frames: usize, phase: f32| DecodedAudio {
@@ -1695,7 +1829,7 @@ mod tests {
         );
         assert_eq!(calls, 2);
 
-        // At +1000 ms -> Attempt 3 succeeds -> Cpal restored, needs_recovery cleared.
+        // At +1000 ms -> Attempt 3 succeeds -> Live backend restored, needs_recovery cleared.
         let t2 = t1 + Duration::from_millis(1000);
         assert!(engine.poll_recovery_with(t2, |_, _, _| {
             calls += 1;
@@ -2172,6 +2306,7 @@ mod tests {
         assert_eq!(engine.sample_rate(), 44_100);
     }
 
+    #[cfg(feature = "backend-cpal")]
     #[test]
     fn cpal_rt_callbacks_contain_no_io_or_blocking_locks() {
         let src = include_str!("engine.rs");
@@ -2215,6 +2350,160 @@ mod tests {
         assert!(
             !fill_body.contains(".lock("),
             "fill_output must only use try_lock(), never blocking lock()"
+        );
+    }
+
+    #[test]
+    fn custom_output_backend_lifecycle_and_drop_ordering() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug, Default)]
+        struct MockState {
+            events: Vec<String>,
+            error_flag: Option<Arc<AtomicBool>>,
+            error_count: Option<Arc<AtomicU64>>,
+            last_mixer: Option<std::sync::Weak<Mutex<Mixer>>>,
+        }
+
+        struct MockStream {
+            id: usize,
+            state: Arc<Mutex<MockState>>,
+            mixer_weak: std::sync::Weak<Mutex<Mixer>>,
+        }
+
+        impl AudioOutputStream for MockStream {
+            fn pause(&self) -> Result<(), String> {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("pause:{id}", id = self.id));
+                Ok(())
+            }
+
+            fn play(&self) -> Result<(), String> {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("play:{id}", id = self.id));
+                Ok(())
+            }
+        }
+
+        impl Drop for MockStream {
+            fn drop(&mut self) {
+                let mixer_alive = self.mixer_weak.strong_count() > 0;
+                self.state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("drop:{id}:mixer_alive={mixer_alive}", id = self.id));
+            }
+        }
+
+        struct MockBackend {
+            next_id: AtomicUsize,
+            state: Arc<Mutex<MockState>>,
+        }
+
+        impl AudioOutputBackend for MockBackend {
+            fn open(
+                &self,
+                mixer: &Arc<Mutex<Mixer>>,
+                error_flag: Arc<AtomicBool>,
+                error_count: Arc<AtomicU64>,
+                paused: bool,
+            ) -> Result<(Box<dyn AudioOutputStream>, u32, u16), String> {
+                let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                let rate = if id == 0 { 48_000 } else { 44_100 };
+                let channels = 2;
+                let retired = {
+                    let mut guard = mixer.lock().unwrap();
+                    guard.set_output_format(rate, channels);
+                    guard.set_paused_detached(paused)
+                };
+                drop(retired);
+
+                let mixer_weak = Arc::downgrade(mixer);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.events
+                        .push(format!("open:{id}:paused={paused}:rate={rate}"));
+                    st.error_flag = Some(error_flag);
+                    st.error_count = Some(error_count);
+                    st.last_mixer = Some(mixer_weak.clone());
+                }
+
+                Ok((
+                    Box::new(MockStream {
+                        id,
+                        state: Arc::clone(&self.state),
+                        mixer_weak,
+                    }),
+                    rate,
+                    channels,
+                ))
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let backend: Arc<dyn AudioOutputBackend> = Arc::new(MockBackend {
+            next_id: AtomicUsize::new(0),
+            state: Arc::clone(&state),
+        });
+
+        let mut engine = Engine::with_backend(".", Vec::new(), None, backend);
+        assert!(!engine.is_silent());
+        assert_eq!(engine.sample_rate(), 48_000);
+        assert_eq!(engine.channels(), 2);
+
+        engine.pause();
+        assert!(engine.is_paused());
+        engine.resume();
+        assert!(!engine.is_paused());
+
+        // Simulate a stream error from the audio thread and verify poll_recovery rebuilds via the
+        // injected backend (dropping stream 0 before opening stream 1).
+        {
+            let st = state.lock().unwrap();
+            st.error_count
+                .as_ref()
+                .unwrap()
+                .fetch_add(1, Ordering::Relaxed);
+            st.error_flag
+                .as_ref()
+                .unwrap()
+                .store(true, Ordering::Release);
+        }
+        assert!(engine.needs_recovery());
+        assert!(engine.poll_recovery());
+        assert!(!engine.needs_recovery());
+        assert!(!engine.is_silent());
+        assert_eq!(engine.sample_rate(), 44_100);
+
+        let mixer_weak = state
+            .lock()
+            .unwrap()
+            .last_mixer
+            .clone()
+            .expect("mock recorded mixer weak ref");
+        assert_eq!(mixer_weak.strong_count(), 1);
+
+        drop(engine);
+        assert_eq!(mixer_weak.strong_count(), 0);
+
+        let events = state.lock().unwrap().events.clone();
+        assert_eq!(
+            events,
+            vec![
+                "open:0:paused=false:rate=48000",
+                "pause:0",
+                "play:0",
+                "drop:0:mixer_alive=true",
+                "open:1:paused=false:rate=44100",
+                "drop:1:mixer_alive=true",
+            ]
         );
     }
 }

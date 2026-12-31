@@ -28,9 +28,8 @@ wolf-format = { workspace = true }
 wolf-save = { workspace = true }
 wolf-vm = { workspace = true }
 wolf-game = { workspace = true }
-wolf-render = { workspace = true }
-wolf-audio = { workspace = true }
-winit = "0.30.13"
+wolf-render = { path = "../wolf-render", default-features = false }
+wolf-audio = { path = "../wolf-audio", default-features = false }
 memmap2 = "0.9.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 flate2 = "1.1.10"
@@ -39,6 +38,11 @@ crc32fast = "1.5.3"
 # Rust 1.87 predates std::fs::File::try_lock.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+winit = "0.30.13"
+wolf-render = { path = "../wolf-render", default-features = false, features = ["winit"] }
+wolf-audio = { path = "../wolf-audio", default-features = false, features = ["backend-cpal"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 # Desktop-only native file dialogs (Linux uses xdg-portal without gtk3 to avoid SteamOS/AppImage conflicts)

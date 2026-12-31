@@ -14,7 +14,7 @@ audio = ["dep:wolf-audio"]
 wolf-format = { workspace = true }
 wolf-vm = { workspace = true }
 wolf-save = { workspace = true }
-wolf-audio = { workspace = true, optional = true }
+wolf-audio = { path = "../wolf-audio", optional = true, default-features = false }
 # Only what the WOLF asset set actually ships: every picture in this game is a PNG or a
 # JPEG (SystemGraphic/TitleGraphic.jpg, MapChip/*.png ...). Enabling the other decoders
 # triples the cold build and buys nothing.

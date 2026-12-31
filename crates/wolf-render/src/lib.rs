@@ -10,11 +10,13 @@
 //! Typical frame:
 //!
 //! ```no_run
-//! use std::sync::Arc;
 //! use wolf_render::{Renderer, SpriteInstance};
 //!
-//! fn frame(window: Arc<winit::window::Window>) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut renderer = Renderer::new(window)?;
+//! fn frame(
+//!     target: wgpu::SurfaceTarget<'static>,
+//!     size: [u32; 2],
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut renderer = Renderer::new_with_surface_target(target, size)?;
 //!     renderer.set_atlas(&vec![0u8; 2048 * 2048 * 4], 2048, 2048)?;
 //!     renderer.draw(&[SpriteInstance::new(
 //!         [0.0, 0.0, 1024.0, 576.0],
@@ -46,7 +48,9 @@ pub use overlay::{
     overlay_instances, OverlayKind, ScreenOverlay, INITIAL_OVERLAY_CAPACITY, OVERLAY_RECT,
     OVERLAY_UV,
 };
-pub use renderer::{window_surface_size, EyeCareMode, Renderer, FRAME_FORMAT, MAX_ATLAS_PAGES};
+#[cfg(feature = "winit")]
+pub use renderer::window_surface_size;
+pub use renderer::{EyeCareMode, Renderer, FRAME_FORMAT, MAX_ATLAS_PAGES};
 pub use scaler::{fit_scale, integer_scale, FitScaler, ScaleMode, Scaler, LOGICAL_H, LOGICAL_W};
 pub use sdf::{clamp_scissor, SdfBatch, SdfPrimitive};
 pub use sprite::{BlendMode, PagedSprite, SpriteInstance};

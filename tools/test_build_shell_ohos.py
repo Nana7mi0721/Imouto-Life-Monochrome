@@ -97,6 +97,18 @@ class HostProbeTests(unittest.TestCase):
         with mock.patch.object(probe, "run", return_value="wolf-shell v1.0.0\nwinit v0.40.0"):
             self.assertIn("review", probe.check_tree("cargo")[0])
 
+    def test_wayland_sys_allowed_only_when_sole_parent_is_wgpu_hal(self):
+        tree = "wolf-shell v1.0.0\nwgpu-hal v30.0.1\nwayland-sys v0.31.11"
+        only_hal = "wayland-sys v0.31.11\n└── wgpu-hal v30.0.1\n    └── wgpu v30.0.1"
+        with_other = (
+            "wayland-sys v0.31.11\n├── wayland-client v0.31.15\n└── wgpu-hal v30.0.1"
+        )
+        with mock.patch.object(probe, "run", side_effect=[tree, only_hal]):
+            self.assertEqual(probe.check_tree("cargo"), [])
+        self.assertIn("pulled solely by wgpu-hal", self.output.getvalue())
+        with mock.patch.object(probe, "run", side_effect=[tree, with_other]):
+            self.assertEqual(probe.check_tree("cargo"), ["desktop dependency wayland-sys"])
+
     def test_probe_accumulates_independent_blockers(self):
         with (mock.patch.dict(os.environ), mock.patch.object(probe, "rust_tools", return_value=("", "")),
               mock.patch.object(probe, "local_roots", return_value=([], [])),
@@ -128,6 +140,7 @@ class HostProbeTests(unittest.TestCase):
               mock.patch.object(probe, "run", side_effect=lambda *args: responses.pop(args))):
             self.assertEqual(probe.main(), 0)
         self.assertFalse(responses)
+        self.assertIn("dependency check passed (no desktop/winit/cpal crates)", self.output.getvalue())
         self.assertIn("checks passed (no build, HAP or device test)", self.output.getvalue())
         self.assertNotIn("private", self.output.getvalue())
 

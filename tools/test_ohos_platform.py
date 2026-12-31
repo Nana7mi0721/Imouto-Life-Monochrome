@@ -14,6 +14,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-ohos"
 DESKTOP_PACKAGES = {"rfd", "gilrs", "gilrs-core", "libudev-sys"}
+OHOS_BLOCKED_PACKAGES = DESKTOP_PACKAGES | {
+    "alsa", "alsa-sys", "cpal", "wayland-client", "winit", "x11-dl", "x11rb",
+}
 
 
 class OhosPlatformContractTests(unittest.TestCase):
@@ -27,7 +30,7 @@ class OhosPlatformContractTests(unittest.TestCase):
             encoding="utf-8", errors="replace", timeout=60, check=False,
         )
 
-    def packages(self, target: str) -> set[str]:
+    def packages(self, target: str, *, expect_winit: bool = True) -> set[str]:
         result = self.invoke(
             "cargo", "tree", "--offline", "--frozen", "--target", target,
             "-p", "wolf-shell", "--edges", "normal", "--prefix", "none", "--color", "never",
@@ -40,13 +43,14 @@ class OhosPlatformContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, "locked target dependency resolution failed")
         packages = set(re.findall(r"^([A-Za-z0-9_-]+) v[^\s]+", result.stdout, re.MULTILINE))
         self.assertIn("wolf-shell", packages)
-        self.assertIn("winit", packages)
+        if expect_winit:
+            self.assertIn("winit", packages)
         return packages
 
     def test_desktop_targets_retain_native_dialogs_and_gamepads(self) -> None:
         for target in ("x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
             with self.subTest(target=target):
-                self.assertTrue({"rfd", "gilrs"}.issubset(self.packages(target)))
+                self.assertTrue({"rfd", "gilrs", "winit"}.issubset(self.packages(target)))
 
     def test_rust_target_reports_linux_with_the_ohos_environment(self) -> None:
         result = self.invoke("rustc", "--print", "cfg", "--target", TARGET)
@@ -61,7 +65,26 @@ class OhosPlatformContractTests(unittest.TestCase):
                 self.assertTrue(DESKTOP_PACKAGES.isdisjoint(self.packages(target)))
 
     def test_ohos_tree_has_no_project_desktop_backends(self) -> None:
-        self.assertTrue(DESKTOP_PACKAGES.isdisjoint(self.packages(TARGET)))
+        packages = self.packages(TARGET, expect_winit=False)
+        self.assertTrue(
+            OHOS_BLOCKED_PACKAGES.isdisjoint(packages),
+            sorted(OHOS_BLOCKED_PACKAGES & packages),
+        )
+        if "wayland-sys" in packages:
+            # Upstream wgpu-hal 30.0.1 unconditionally attaches dlopen-only wayland-sys
+            # under cfg(unix) + gles (identical to Android). Guard that nothing else pulls it.
+            inv = self.invoke(
+                "cargo", "tree", "--offline", "--frozen", "--target", TARGET,
+                "-p", "wolf-shell", "--edges", "normal", "-i", "wayland-sys", "--color", "never",
+            )
+            self.assertEqual(inv.returncode, 0, "failed to inspect wayland-sys parents")
+            parents = {
+                m.group(1)
+                for line in inv.stdout.splitlines()[1:]
+                if line.startswith(("├── ", "└── "))
+                and (m := re.match(r"^[├└]── ([A-Za-z0-9_-]+) v", line))
+            }
+            self.assertEqual(parents, {"wgpu-hal"}, sorted(parents))
 
     def test_mobile_migration_picker_compiles_without_desktop_crates(self) -> None:
         text = (ROOT / "crates/wolf-shell/src/platform/paths.rs").read_text(encoding="utf-8")

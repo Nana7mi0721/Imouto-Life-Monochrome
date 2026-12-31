@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "winit")]
 use winit::dpi::PhysicalSize;
+#[cfg(feature = "winit")]
 use winit::window::Window;
 
 use crate::error::RenderError;
@@ -294,8 +296,8 @@ pub struct Renderer {
     /// Whether the adapter supports `DownlevelFlags::VIEW_FORMATS` (false on GLES3/OpenGL).
     supports_view_formats: bool,
 
-    /// Current window size in physical pixels. Only affects the blit and HiDPI UI pass.
-    size: PhysicalSize<u32>,
+    /// Current window/surface size in physical pixels. Only affects the blit and HiDPI UI pass.
+    size: [u32; 2],
     scaler: Scaler,
     /// Integer by default; the interactive player can switch to a fractional fit.
     scale_mode: ScaleMode,
@@ -443,6 +445,7 @@ pub struct Renderer {
 /// On iOS, `outer_size()` reflects the full Metal layer backing dimensions while
 /// `inner_size()` can lag or report safe-area/zero metrics during lifecycle transitions;
 /// falls back to `inner_size()` if either dimension is zero.
+#[cfg(feature = "winit")]
 pub fn window_surface_size(window: &Window) -> PhysicalSize<u32> {
     #[cfg(target_os = "ios")]
     {
@@ -459,16 +462,43 @@ impl Renderer {
     ///
     /// The `Arc<Window>` is moved into the surface; callers that need to keep
     /// touching the window should clone the `Arc` first.
+    #[cfg(feature = "winit")]
     pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window_surface_size(&window);
+        Self::new_with_surface_factory(
+            || Some(wgpu::SurfaceTarget::from(Arc::clone(&window))),
+            [size.width, size.height],
+        )
+    }
+
+    /// Build a renderer that presents to a winit-independent surface target.
+    ///
+    /// Because `wgpu::SurfaceTarget` is not cloneable, `target` is consumed by
+    /// the first backend candidate. Targets with a single compiled backend
+    /// (Windows, macOS, iOS, OHOS) are unaffected.
+    pub fn new_with_surface_target(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: [u32; 2],
+    ) -> Result<Self, RenderError> {
+        let mut pending = Some(target.into());
+        Self::new_with_surface_factory(|| pending.take(), size)
+    }
+
+    fn new_with_surface_factory(
+        mut make_target: impl FnMut() -> Option<wgpu::SurfaceTarget<'static>>,
+        size: [u32; 2],
+    ) -> Result<Self, RenderError> {
         let candidates = candidate_backends()?;
         let renderer = probe_backends_with_deadline(
             &candidates,
             init_timeout(),
             |backends, deadline, total_budget| {
                 let instance = new_instance(backends);
+                let target = make_target().ok_or_else(|| {
+                    RenderError::CreateSurface("surface target already consumed".to_string())
+                })?;
                 let surface: wgpu::Surface<'static> = instance
-                    .create_surface(Arc::clone(&window))
+                    .create_surface(target)
                     .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
 
                 let adapter =
@@ -518,7 +548,7 @@ impl Renderer {
                 // Any non-zero size works: the scaler is only consulted for the blit,
                 // which never runs offscreen. Using the logical size makes the example's
                 // printed scaler read "1x, offset 0,0" instead of a confusing 0x0.
-                let size = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
+                let size = [LOGICAL_W, LOGICAL_H];
                 Self::build(
                     instance,
                     adapter,
@@ -548,7 +578,7 @@ impl Renderer {
         validation_errors: Arc<AtomicU64>,
         surface: Option<wgpu::Surface<'static>>,
         config: Option<wgpu::SurfaceConfiguration>,
-        size: PhysicalSize<u32>,
+        size: [u32; 2],
     ) -> Result<Self, RenderError> {
         use wgpu::util::DeviceExt as _;
 
@@ -884,7 +914,7 @@ impl Renderer {
         let ui_screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("wolf-render ui screen uniform"),
             contents: bytemuck::bytes_of(&ScreenUniform {
-                size: [size.width.max(1) as f32, size.height.max(1) as f32],
+                size: [size[0].max(1) as f32, size[1].max(1) as f32],
                 _pad: [0.0; 2],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -937,7 +967,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let scaler = Scaler::new(size.width, size.height);
+        let scaler = Scaler::new(size[0], size[1]);
 
         Ok(Self {
             instance,
@@ -1047,10 +1077,17 @@ impl Renderer {
         &self.adapter_info
     }
 
+    /// Current surface size in physical pixels.
+    #[must_use]
+    pub fn surface_size(&self) -> [u32; 2] {
+        self.size
+    }
+
     /// Current window size in physical pixels.
+    #[cfg(feature = "winit")]
     #[must_use]
     pub fn size(&self) -> PhysicalSize<u32> {
-        self.size
+        PhysicalSize::new(self.size[0], self.size[1])
     }
 
     /// Integer scale factor and letterbox offset currently in use.
@@ -1073,7 +1110,7 @@ impl Renderer {
     /// The fractional fit for the current window (meaningful when the mode is a fit).
     #[must_use]
     pub fn fit_scaler(&self) -> FitScaler {
-        fit_scale(self.size.width.max(1), self.size.height.max(1))
+        fit_scale(self.size[0].max(1), self.size[1].max(1))
     }
 
     /// Effective magnification, integer or fractional depending on the mode.
@@ -1522,23 +1559,26 @@ impl Renderer {
         self.clear_frozen_frame();
     }
 
-    /// Attach a fresh window surface to the existing GPU device without
-    /// discarding uploaded atlas pages or logical pipelines (e.g. on Android `Resumed`).
-    pub fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
+    /// Attach a fresh surface target to the existing GPU device without
+    /// discarding uploaded atlas pages or logical pipelines (e.g. on mobile `Resumed`).
+    pub fn attach_surface_target(
+        &mut self,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: [u32; 2],
+    ) -> Result<(), RenderError> {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let size = window_surface_size(&window);
         let surface: wgpu::Surface<'static> = self
             .instance
-            .create_surface(window)
+            .create_surface(target)
             .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
         let config = configure_surface_for_adapter(&surface, &self.adapter, &self.device, size)?;
         let format = config.format;
         let clamped_target = [config.width, config.height];
 
         self.size = size;
-        self.scaler = Scaler::new(size.width, size.height);
+        self.scaler = Scaler::new(size[0], size[1]);
         self.surface = Some(surface);
         self.config = Some(config);
         self.surface_lost = false;
@@ -1552,6 +1592,14 @@ impl Renderer {
         }
 
         Ok(())
+    }
+
+    /// Attach a fresh window surface to the existing GPU device without
+    /// discarding uploaded atlas pages or logical pipelines (e.g. on Android `Resumed`).
+    #[cfg(feature = "winit")]
+    pub fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
+        let size = window_surface_size(&window);
+        self.attach_surface_target(window, [size.width, size.height])
     }
 
     fn update_text_screen_size(&mut self, target: [u32; 2]) {
@@ -1604,7 +1652,7 @@ impl Renderer {
         self.game_hidpi_text_active = false;
     }
 
-    /// React to a window resize.
+    /// React to a surface resize.
     ///
     /// Only the blit and HiDPI shell UI change: the logical framebuffer is always
     /// 1024x576. Sizes of zero (minimised windows on Windows) leave the swapchain
@@ -1613,26 +1661,28 @@ impl Renderer {
     /// Same-size notifications whose active surface configuration already matches
     /// are short-circuited so redundant `surface.configure` calls do not race with
     /// initial WGL/OpenGL driver setup.
-    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+    pub fn resize_surface(&mut self, size: [u32; 2]) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if should_skip_resize(self.size, self.config.as_ref(), size, max_dim) {
             return;
         }
         self.size = size;
-        self.scaler = Scaler::new(size.width, size.height);
+        self.scaler = Scaler::new(size[0], size[1]);
         self.reconfigure();
-        if !self.is_device_lost() && size.width > 0 && size.height > 0 {
+        if !self.is_device_lost() && size[0] > 0 && size[1] > 0 {
             let (clamped_w, clamped_h) = clamp_surface_dimensions(size, max_dim);
             self.update_text_screen_size([clamped_w, clamped_h]);
         }
     }
 
+    /// React to a window resize.
+    #[cfg(feature = "winit")]
+    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.resize_surface([size.width, size.height]);
+    }
+
     fn reconfigure(&mut self) {
-        if self.is_device_lost()
-            || self.surface_lost
-            || self.size.width == 0
-            || self.size.height == 0
-        {
+        if self.is_device_lost() || self.surface_lost || self.size[0] == 0 || self.size[1] == 0 {
             return;
         }
         let max_dim = self.device.limits().max_texture_dimension_2d;
@@ -1667,11 +1717,7 @@ impl Renderer {
 
     /// A lost surface must be recreated before configuring it again.
     pub fn reconfigure_surface(&mut self) {
-        if self.is_device_lost()
-            || self.surface_lost
-            || self.size.width == 0
-            || self.size.height == 0
-        {
+        if self.is_device_lost() || self.surface_lost || self.size[0] == 0 || self.size[1] == 0 {
             return;
         }
         let Some(surface) = self.surface.as_ref() else {
@@ -2351,7 +2397,7 @@ impl Renderer {
         if self.is_device_lost() || self.surface_lost {
             return;
         }
-        if self.surface.is_some() && (self.size.width == 0 || self.size.height == 0) {
+        if self.surface.is_some() && (self.size[0] == 0 || self.size[1] == 0) {
             self.freeze_pending_guard = false;
             return;
         }
@@ -2375,7 +2421,7 @@ impl Renderer {
             self.write_blit_quad_for_target([surf_w, surf_h]);
             [surf_w, surf_h]
         } else {
-            [self.size.width.max(1), self.size.height.max(1)]
+            [self.size[0].max(1), self.size[1].max(1)]
         };
 
         self.prepare_frame_text_and_swapchain_resources(ui_target, frame.is_some());
@@ -3280,7 +3326,7 @@ impl Renderer {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let ui_target = [self.size.width.max(1), self.size.height.max(1)];
+        let ui_target = [self.size[0].max(1), self.size[1].max(1)];
         self.write_blit_quad_for_target(ui_target);
         self.prepare_frame_text_and_swapchain_resources(ui_target, true);
         self.prepare_shell_ui_for_swapchain(ui_target);
@@ -3654,7 +3700,7 @@ fn backends_override() -> Option<wgpu::Backends> {
 /// Each candidate creates its own `wgpu::Instance` with only that backend enabled so an
 /// unselected driver's DLLs are not loaded into the process. Compiled backends are narrowed
 /// per target in `Cargo.toml` (Windows x86_64: GL only; Windows aarch64: DX12 only;
-/// macOS/iOS: Metal only; Android/other Unix: Vulkan then GL).
+/// macOS/iOS: Metal only; OHOS: GL only; Android/other Unix: Vulkan then GL).
 fn default_backend_order() -> &'static [wgpu::Backends] {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::GL];
@@ -3664,12 +3710,15 @@ fn default_backend_order() -> &'static [wgpu::Backends] {
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::METAL];
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::GL];
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "windows", target_arch = "aarch64"),
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        all(target_os = "linux", target_env = "ohos")
     )))]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
     ORDER
@@ -3888,9 +3937,9 @@ fn register_device_lost_callback(device: &wgpu::Device) -> (Arc<AtomicBool>, Arc
 }
 
 #[must_use]
-fn clamp_surface_dimensions(size: PhysicalSize<u32>, max_dim: u32) -> (u32, u32) {
+fn clamp_surface_dimensions(size: [u32; 2], max_dim: u32) -> (u32, u32) {
     let max_dim = max_dim.max(1);
-    (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim))
+    (size[0].clamp(1, max_dim), size[1].clamp(1, max_dim))
 }
 
 #[must_use]
@@ -3916,7 +3965,7 @@ fn resolve_frame_latency(env_value: Option<&str>) -> u32 {
 
 fn build_surface_configuration(
     caps: &wgpu::SurfaceCapabilities,
-    size: PhysicalSize<u32>,
+    size: [u32; 2],
     max_dim: u32,
 ) -> Result<wgpu::SurfaceConfiguration, RenderError> {
     let format = select_surface_format(&caps.formats).ok_or(RenderError::UnsupportedSurface)?;
@@ -3947,7 +3996,7 @@ fn build_surface_configuration(
 fn reconcile_surface_config(
     config: &mut wgpu::SurfaceConfiguration,
     caps: &wgpu::SurfaceCapabilities,
-    size: PhysicalSize<u32>,
+    size: [u32; 2],
     max_dim: u32,
 ) -> bool {
     let Some(fallback_format) = select_surface_format(&caps.formats) else {
@@ -3967,10 +4016,10 @@ fn reconcile_surface_config(
     {
         config.present_mode = wgpu::PresentMode::AutoVsync;
     }
-    let effective_size = if size.width > 0 && size.height > 0 {
+    let effective_size = if size[0] > 0 && size[1] > 0 {
         size
     } else {
-        PhysicalSize::new(config.width, config.height)
+        [config.width, config.height]
     };
     let (width, height) = clamp_surface_dimensions(effective_size, max_dim);
     config.width = width;
@@ -3982,7 +4031,7 @@ fn configure_surface_for_adapter(
     surface: &wgpu::Surface<'static>,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
-    size: PhysicalSize<u32>,
+    size: [u32; 2],
 ) -> Result<wgpu::SurfaceConfiguration, RenderError> {
     let caps = surface.get_capabilities(adapter);
     let max_dim = device.limits().max_texture_dimension_2d;
@@ -3993,12 +4042,12 @@ fn configure_surface_for_adapter(
 
 #[must_use]
 fn should_skip_resize(
-    current_size: PhysicalSize<u32>,
+    current_size: [u32; 2],
     config: Option<&wgpu::SurfaceConfiguration>,
-    new_size: PhysicalSize<u32>,
+    new_size: [u32; 2],
     max_dim: u32,
 ) -> bool {
-    if new_size.width == 0 || new_size.height == 0 {
+    if new_size[0] == 0 || new_size[1] == 0 {
         return false;
     }
     let (clamped_w, clamped_h) = clamp_surface_dimensions(new_size, max_dim);
@@ -4942,12 +4991,15 @@ mod tests {
         assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         assert_eq!(order, &[wgpu::Backends::METAL]);
+        #[cfg(all(target_os = "linux", target_env = "ohos"))]
+        assert_eq!(order, &[wgpu::Backends::GL]);
         #[cfg(not(any(
             all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "windows", target_arch = "aarch64"),
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            all(target_os = "linux", target_env = "ohos")
         )))]
         assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
     }
@@ -5124,7 +5176,7 @@ mod tests {
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
             ..Default::default()
         };
-        let mut cfg = build_surface_configuration(&caps, PhysicalSize::new(1170, 2532), 4096)
+        let mut cfg = build_surface_configuration(&caps, [1170, 2532], 4096)
             .expect("non-empty Metal formats build a config");
         assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!(cfg.present_mode, wgpu::PresentMode::AutoVsync);
@@ -5144,7 +5196,7 @@ mod tests {
         assert!(reconcile_surface_config(
             &mut cfg,
             &caps,
-            PhysicalSize::new(1170, 2532),
+            [1170, 2532],
             4096
         ));
         assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
@@ -5491,9 +5543,9 @@ mod tests {
 
     #[test]
     fn resize_short_circuits_only_when_size_and_surface_config_match() {
-        let base = PhysicalSize::new(1024, 576);
-        let other = PhysicalSize::new(1280, 720);
-        let zero = PhysicalSize::new(0, 0);
+        let base = [1024, 576];
+        let other = [1280, 720];
+        let zero = [0, 0];
         let max_dim = 8192;
         let cfg_base = test_surface_config(1024, 576);
         let cfg_other = test_surface_config(800, 600);
@@ -5518,7 +5570,7 @@ mod tests {
         assert!(!should_skip_resize(zero, Some(&cfg_base), base, max_dim));
 
         // (f) Oversized window whose config is already clamped to max_dim -> skip.
-        let huge = PhysicalSize::new(16_384, 12_000);
+        let huge = [16_384, 12_000];
         let cfg_clamped = test_surface_config(max_dim, max_dim);
         assert!(should_skip_resize(huge, Some(&cfg_clamped), huge, max_dim));
     }
@@ -5532,7 +5584,7 @@ mod tests {
         renderer.device_lost.store(true, Ordering::Release);
         assert!(renderer.is_device_lost());
 
-        renderer.resize(PhysicalSize::new(1280, 720));
+        renderer.resize_surface([1280, 720]);
         renderer.reconfigure();
         let cfg = renderer.config.as_ref().expect("synthetic config kept");
         assert_eq!(
@@ -5558,18 +5610,12 @@ mod tests {
 
     #[test]
     fn surface_dimensions_are_clamped_to_max_texture_dimension_2d() {
+        assert_eq!(clamp_surface_dimensions([0, 0], 4096), (1, 1));
         assert_eq!(
-            clamp_surface_dimensions(PhysicalSize::new(0, 0), 4096),
-            (1, 1)
-        );
-        assert_eq!(
-            clamp_surface_dimensions(PhysicalSize::new(99_999, 50_000), 4096),
+            clamp_surface_dimensions([99_999, 50_000], 4096),
             (4096, 4096)
         );
-        assert_eq!(
-            clamp_surface_dimensions(PhysicalSize::new(1920, 1080), 4096),
-            (1920, 1080)
-        );
+        assert_eq!(clamp_surface_dimensions([1920, 1080], 4096), (1920, 1080));
 
         let caps = wgpu::SurfaceCapabilities {
             formats: vec![
@@ -5581,8 +5627,7 @@ mod tests {
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
             ..Default::default()
         };
-        let built =
-            build_surface_configuration(&caps, PhysicalSize::new(12_000, 9_000), 4096).unwrap();
+        let built = build_surface_configuration(&caps, [12_000, 9_000], 4096).unwrap();
         assert_eq!(built.format, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!((built.width, built.height), (4096, 4096));
 
@@ -5595,7 +5640,7 @@ mod tests {
         assert!(reconcile_surface_config(
             &mut cfg,
             &caps,
-            PhysicalSize::new(10_000, 8_000),
+            [10_000, 8_000],
             4096
         ));
         assert_eq!(cfg.format, wgpu::TextureFormat::Bgra8Unorm);
@@ -5614,7 +5659,7 @@ mod tests {
         assert!(!reconcile_surface_config(
             &mut cfg,
             &empty_caps,
-            PhysicalSize::new(1024, 576),
+            [1024, 576],
             4096
         ));
 
@@ -5623,10 +5668,7 @@ mod tests {
         };
         let max_dim = renderer.max_texture_dimension_2d();
         renderer.config = Some(test_surface_config(1024, 576));
-        renderer.resize(PhysicalSize::new(
-            max_dim.saturating_add(1024),
-            max_dim.saturating_add(2048),
-        ));
+        renderer.resize_surface([max_dim.saturating_add(1024), max_dim.saturating_add(2048)]);
         let cfg = renderer.config.as_ref().expect("synthetic config kept");
         assert!(cfg.width <= max_dim);
         assert!(cfg.height <= max_dim);
@@ -5767,28 +5809,28 @@ mod tests {
         let Some(mut renderer) = offscreen_or_skip() else {
             return;
         };
-        assert_eq!(renderer.size(), PhysicalSize::new(LOGICAL_W, LOGICAL_H));
+        assert_eq!(renderer.surface_size(), [LOGICAL_W, LOGICAL_H]);
 
-        let resized = PhysicalSize::new(2048, 1152);
-        renderer.resize(resized);
-        assert_eq!(renderer.size(), resized);
+        let resized = [2048, 1152];
+        renderer.resize_surface(resized);
+        assert_eq!(renderer.surface_size(), resized);
         assert_eq!(renderer.scaler(), Scaler::new(2048, 1152));
 
         // Repeating the same size keeps state intact.
-        renderer.resize(resized);
-        assert_eq!(renderer.size(), resized);
+        renderer.resize_surface(resized);
+        assert_eq!(renderer.surface_size(), resized);
         assert_eq!(renderer.scaler(), Scaler::new(2048, 1152));
 
         // Minimizing to (0, 0) updates size/scaler without panicking or validating a 0x0 surface.
-        let zero = PhysicalSize::new(0, 0);
-        renderer.resize(zero);
-        assert_eq!(renderer.size(), zero);
+        let zero = [0, 0];
+        renderer.resize_surface(zero);
+        assert_eq!(renderer.surface_size(), zero);
         assert_eq!(renderer.scaler(), Scaler::new(0, 0));
 
         // Restoring back to a valid size updates size/scaler and keeps rendering operational.
-        let restored = PhysicalSize::new(LOGICAL_W, LOGICAL_H);
-        renderer.resize(restored);
-        assert_eq!(renderer.size(), restored);
+        let restored = [LOGICAL_W, LOGICAL_H];
+        renderer.resize_surface(restored);
+        assert_eq!(renderer.surface_size(), restored);
         assert_eq!(renderer.scaler(), Scaler::new(LOGICAL_W, LOGICAL_H));
         renderer.present();
         assert_eq!(renderer.validation_error_count(), 0);

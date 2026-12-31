@@ -97,9 +97,8 @@ pub fn redraw_after_resume(
     renderer: &mut Renderer,
 ) -> Result<(), RenderError> {
     // A window lifetime is independent of the fixed logic clock and sound queue.
-    let size = renderer.size();
-    let viewport =
-        ViewportTransform::from_surface_and_mode([size.width, size.height], renderer.scale_mode());
+    let size = renderer.surface_size();
+    let viewport = ViewportTransform::from_surface_and_mode(size, renderer.scale_mode());
     session.render_only(renderer, viewport, None);
     if renderer.last_present_succeeded() && !renderer.needs_surface_recreation() {
         Ok(())

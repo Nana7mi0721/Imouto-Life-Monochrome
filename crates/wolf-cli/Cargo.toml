@@ -15,6 +15,7 @@ wolf-format = { workspace = true }
 wolf-vm = { workspace = true }
 wolf-game = { workspace = true }
 wolf-render = { workspace = true }
+wolf-audio = { workspace = true, features = ["backend-cpal"] }
 wolf-save = { workspace = true }
 # PNG only: captures are the artifact compared against the original game, and every
 # other codec would be dead weight inside a diagnostic binary.
