@@ -82,8 +82,35 @@ mod platform {
 
     use wolf_game::LocalDateTime;
 
-    /// POSIX `time_t` representation matching libc/Bionic/Darwin ABIs.
+    /// POSIX `time_t` aligned with target libc ABIs (prefer adding `libc::time_t`
+    /// if `libc` is ever added as a dependency):
+    /// - 64-bit Unix, Linux x32, `riscv32`, musl >= 1.2, OHOS, NetBSD, OpenBSD: `i64`
+    /// - Other 32-bit Unix (e.g. 32-bit Android Bionic, 32-bit Linux glibc x86/arm): `c_long`
+    #[cfg(any(
+        target_pointer_width = "64",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_env = "musl",
+        target_env = "ohos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    type TimeT = i64;
+    #[cfg(not(any(
+        target_pointer_width = "64",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_env = "musl",
+        target_env = "ohos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )))]
     type TimeT = c_long;
+
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+    type TmGmtoff = i64;
+    #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
+    type TmGmtoff = c_long;
 
     /// POSIX `struct tm` layout including the BSD/glibc/Bionic/musl `tm_gmtoff` and
     /// `tm_zone` trailing fields so `localtime_r` never writes past the buffer.
@@ -98,7 +125,7 @@ mod platform {
         tm_wday: c_int,
         tm_yday: c_int,
         tm_isdst: c_int,
-        tm_gmtoff: c_long,
+        tm_gmtoff: TmGmtoff,
         tm_zone: *const c_char,
     }
 

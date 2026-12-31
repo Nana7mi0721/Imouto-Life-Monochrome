@@ -19,6 +19,9 @@ from pathlib import Path, PurePosixPath
 
 
 SYSTEM_SAVE_REL = "Save/System.sav"
+MAX_PCK_ENTRIES = 100_000
+MAX_PCK_DIRECTORY_BYTES = 64 * 1024 * 1024
+SCAN_CHUNK_SIZE = 1024 * 1024
 MEDIA_PREFIXES = (
     "Picture",
     "cg",
@@ -427,6 +430,18 @@ def verify_manifest_only(root: Path, entries: list[str]) -> None:
     print(f"verified manifest sources: {len(entries)} files")
 
 
+def _read_exact(handle, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = handle.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def verify_pck(
     exe: Path | None,
     forbidden_prefixes: list[str],
@@ -439,83 +454,128 @@ def verify_pck(
         fail("verify-pck requires exactly one of --exe or --pck")
     source = pck if pck is not None else exe
     assert source is not None
-    data = source.read_bytes()
-    if pck is not None:
-        if len(data) < 40 or data[:4] != b"GDPC":
-            fail(f"standalone PCK header not found: {pck}")
-        start = 0
-    else:
-        if len(data) < 16 or data[-4:] != b"GDPC":
-            fail(f"embedded PCK footer not found: {exe}")
-        packed_size = struct.unpack_from("<Q", data, len(data) - 12)[0]
-        start = len(data) - packed_size - 12
-        if start < 0 or start + 40 > len(data) or data[start : start + 4] != b"GDPC":
-            fail(f"embedded PCK header not found: {exe}")
+    file_size = source.stat().st_size
+    with source.open("rb") as handle:
+        if pck is not None:
+            if file_size < 40:
+                fail(f"standalone PCK header not found: {pck}")
+            header = _read_exact(handle, 40)
+            if len(header) != 40 or header[:4] != b"GDPC":
+                fail(f"standalone PCK header not found: {pck}")
+            start = 0
+        else:
+            if file_size < 16:
+                fail(f"embedded PCK footer not found: {exe}")
+            handle.seek(file_size - 12)
+            footer = _read_exact(handle, 12)
+            if len(footer) != 12 or footer[-4:] != b"GDPC":
+                fail(f"embedded PCK footer not found: {exe}")
+            packed_size = struct.unpack_from("<Q", footer, 0)[0]
+            start = file_size - packed_size - 12
+            if start < 0 or start + 40 > file_size:
+                fail(f"embedded PCK header not found: {exe}")
+            handle.seek(start)
+            header = _read_exact(handle, 40)
+            if len(header) != 40 or header[:4] != b"GDPC":
+                fail(f"embedded PCK header not found: {exe}")
 
-    pack_version = struct.unpack_from("<I", data, start + 4)[0]
-    if pack_version not in (2, 3, 4):
-        fail(f"unsupported PCK format version {pack_version}: {source}")
-    flags = struct.unpack_from("<I", data, start + 20)[0]
-    if flags & 1:
-        fail("encrypted PCK directories are not supported by the release verifier")
-    if pack_version < 3:
-        fail(f"legacy PCK format {pack_version} is not supported by the release verifier")
+        pack_version = struct.unpack_from("<I", header, 4)[0]
+        if pack_version not in (2, 3, 4):
+            fail(f"unsupported PCK format version {pack_version}: {source}")
+        flags = struct.unpack_from("<I", header, 20)[0]
+        if flags & 1:
+            fail("encrypted PCK directories are not supported by the release verifier")
+        if pack_version < 3:
+            fail(f"legacy PCK format {pack_version} is not supported by the release verifier")
 
-    file_base = start + struct.unpack_from("<Q", data, start + 24)[0]
-    directory = start + struct.unpack_from("<Q", data, start + 32)[0]
-    if directory + 4 > len(data):
-        fail(f"PCK directory offset is outside the executable: {directory}")
+        file_base = start + struct.unpack_from("<Q", header, 24)[0]
+        directory = start + struct.unpack_from("<Q", header, 32)[0]
+        if directory + 4 > file_size:
+            fail(f"PCK directory offset is outside the executable: {directory}")
 
-    count = struct.unpack_from("<I", data, directory)[0]
-    position = directory + 4
-    entries: list[str] = []
-    for _ in range(count):
-        if position + 4 > len(data):
+        handle.seek(directory)
+        count_raw = _read_exact(handle, 4)
+        if len(count_raw) != 4:
             fail("truncated PCK directory")
-        path_len = struct.unpack_from("<I", data, position)[0]
-        position += 4
-        if path_len == 0 or path_len > 4096 or position + path_len + 36 > len(data):
-            fail("invalid PCK directory entry")
-        raw_name = data[position : position + path_len].rstrip(b"\x00")
-        position += path_len
-        try:
-            name = raw_name.decode("utf-8")
-        except UnicodeDecodeError as error:
-            fail(f"PCK entry path is not UTF-8: {error}")
-        offset, size = struct.unpack_from("<QQ", data, position)
-        position += 16
-        position += 16  # MD5
-        entry_flags = struct.unpack_from("<I", data, position)[0]
-        position += 4
-        if entry_flags & 1:
-            fail(f"encrypted PCK entries are not supported by the verifier: {name}")
-        if file_base + offset + size > len(data):
-            fail(f"PCK entry extends past the executable: {name}")
-        entries.append(name)
+        count = struct.unpack_from("<I", count_raw, 0)[0]
+        if count > MAX_PCK_ENTRIES:
+            fail(f"PCK entry count {count} exceeds limit ({MAX_PCK_ENTRIES}): {source}")
+        position = directory + 4
+        if count * 41 > file_size - position:
+            fail("truncated PCK directory")
+        dir_bytes_read = 4
+        entries: list[str] = []
+        for _ in range(count):
+            if position + 4 > file_size:
+                fail("truncated PCK directory")
+            dir_bytes_read += 4
+            if dir_bytes_read > MAX_PCK_DIRECTORY_BYTES:
+                fail(f"PCK directory exceeds size limit ({MAX_PCK_DIRECTORY_BYTES} bytes): {source}")
+            path_len_raw = _read_exact(handle, 4)
+            if len(path_len_raw) != 4:
+                fail("truncated PCK directory")
+            path_len = struct.unpack_from("<I", path_len_raw, 0)[0]
+            position += 4
+            if path_len == 0 or path_len > 4096 or position + path_len + 36 > file_size:
+                fail("invalid PCK directory entry")
+            dir_bytes_read += path_len + 36
+            if dir_bytes_read > MAX_PCK_DIRECTORY_BYTES:
+                fail(f"PCK directory exceeds size limit ({MAX_PCK_DIRECTORY_BYTES} bytes): {source}")
+            raw_name = _read_exact(handle, path_len)
+            if len(raw_name) != path_len:
+                fail("truncated PCK directory")
+            meta = _read_exact(handle, 36)
+            if len(meta) != 36:
+                fail("truncated PCK directory")
+            position += path_len + 36
+            try:
+                name = raw_name.rstrip(b"\x00").decode("utf-8")
+            except UnicodeDecodeError as error:
+                fail(f"PCK entry path is not UTF-8: {error}")
+            offset, size = struct.unpack_from("<QQ", meta, 0)
+            entry_flags = struct.unpack_from("<I", meta, 32)[0]
+            if entry_flags & 1:
+                fail(f"encrypted PCK entries are not supported by the verifier: {name}")
+            if file_base + offset + size > file_size:
+                fail(f"PCK entry extends past the executable: {name}")
+            entries.append(name)
 
-    if len(entries) != len(set(entries)):
-        fail("PCK contains duplicate paths")
-    actual = set(entries)
-    missing = sorted(set(required) - actual)
-    forbidden = sorted(
-        name
-        for name in actual
-        if name in forbidden_exact or any(name.startswith(prefix) for prefix in forbidden_prefixes)
-    )
-    if missing or forbidden:
-        lines = []
-        if missing:
-            lines.append("missing required PCK files:\n  " + "\n  ".join(missing))
-        if forbidden:
-            lines.append("forbidden PCK files:\n  " + "\n  ".join(forbidden))
-        fail("\n".join(lines))
+        if len(entries) != len(set(entries)):
+            fail("PCK contains duplicate paths")
+        actual = set(entries)
+        missing = sorted(set(required) - actual)
+        forbidden = sorted(
+            name
+            for name in actual
+            if name in forbidden_exact or any(name.startswith(prefix) for prefix in forbidden_prefixes)
+        )
+        if missing or forbidden:
+            lines = []
+            if missing:
+                lines.append("missing required PCK files:\n  " + "\n  ".join(missing))
+            if forbidden:
+                lines.append("forbidden PCK files:\n  " + "\n  ".join(forbidden))
+            fail("\n".join(lines))
 
-    for raw_text in forbidden_bytes or []:
-        if not raw_text:
-            fail("--forbid-bytes must not be empty")
-        needle = raw_text.encode("utf-8")
-        if needle in data:
-            fail(f"forbidden byte sequence found ({raw_text}): {source}")
+        needles: list[tuple[str, bytes]] = []
+        for raw_text in forbidden_bytes or []:
+            if not raw_text:
+                fail("--forbid-bytes must not be empty")
+            needles.append((raw_text, raw_text.encode("utf-8")))
+        if needles:
+            overlap = max(len(needle) for _, needle in needles) - 1
+            tail = b""
+            handle.seek(0)
+            while True:
+                chunk = handle.read(SCAN_CHUNK_SIZE)
+                if not chunk:
+                    break
+                window = tail + chunk
+                for raw_text, needle in needles:
+                    if needle in window:
+                        fail(f"forbidden byte sequence found ({raw_text}): {source}")
+                if overlap:
+                    tail = window[-overlap:]
 
     print(f"verified PCK: {len(actual)} files, no development/test payload")
     for name in sorted(actual):

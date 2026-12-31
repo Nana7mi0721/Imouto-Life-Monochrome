@@ -494,15 +494,51 @@ pub fn discover_legacy_godot_config() -> Option<PathBuf> {
     CurrentPlatform::legacy_godot_config()
 }
 
+/// Returns `true` when `meta` describes a symlink (or, on Windows, any reparse point).
+pub(crate) fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn check_target_not_symlink(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite symlink or reparse point: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Writes UTF-8 text atomically using a unique PID/sequence sibling `.tmp` file followed
 /// by rename, cleaning up the temporary file on any write or rename failure.
 ///
+/// Fails closed if `target` is a symlink or (on Windows) a reparse point.
 /// Shared by `config` and `flight_recorder` to guarantee crash-safe persistence on
 /// Windows and POSIX filesystems alike without concurrent `.tmp` collisions.
 pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+
+    check_target_not_symlink(target)?;
 
     let pid = std::process::id();
     let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -523,9 +559,18 @@ pub(crate) fn write_text_atomic(target: &Path, content: &str) -> io::Result<()> 
         return Err(err);
     }
 
+    if let Err(err) = check_target_not_symlink(target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
     let rename_res = match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
         Err(_) if target.exists() => {
+            if let Err(err) = check_target_not_symlink(target) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
             // Fallback swap when the target cannot be overwritten directly by rename.
             let swap_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
@@ -1052,6 +1097,45 @@ window_position=\"vector2i(-50, 40)\"
         assert!(to_save.fullscreen);
         assert_eq!(to_save.window_rect, Some(saved_rect));
         assert!(to_save.show_fps_title);
+    }
+
+    #[test]
+    fn write_text_atomic_rejects_symlink_target() {
+        let dir = unique_temp_dir("atomic_symlink");
+        let real_target = dir.join("real.cfg");
+        let link_target = dir.join("link.cfg");
+        fs::write(&real_target, "original").expect("write real target");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&real_target, &link_target);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&real_target, &link_target);
+        #[cfg(not(any(unix, windows)))]
+        let created: io::Result<()> = Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on target",
+        ));
+
+        if let Err(err) = created {
+            eprintln!("skipping symlink test: {err}");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let err = write_text_atomic(&link_target, "overwritten")
+            .expect_err("symlink target must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&real_target).expect("read real target"),
+            "original"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

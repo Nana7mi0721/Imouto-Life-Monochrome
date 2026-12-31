@@ -457,8 +457,12 @@ pub mod platform {
                 continue;
             };
             let file = File::from(ofd.fd);
-            let offset = u64::try_from(ofd.offset).ok()?;
-            let size = u64::try_from(ofd.size).ok()?;
+            let Ok(offset) = u64::try_from(ofd.offset) else {
+                continue;
+            };
+            let Ok(size) = u64::try_from(ofd.size) else {
+                continue;
+            };
             if let Ok(source) = OffsetReadPackSource::checked(file, offset, size) {
                 return Some(source);
             }

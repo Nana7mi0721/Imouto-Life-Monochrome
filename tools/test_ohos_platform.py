@@ -180,5 +180,69 @@ class OhosPlatformContractTests(unittest.TestCase):
                     self.assertFalse(has_trns, "unexpected tRNS transparency chunk")
 
 
+class OhosArkTsHostContractTests(unittest.TestCase):
+    INDEX_ETS = ROOT / "harmony-shell/entry/src/main/ets/pages/Index.ets"
+    SAVE_TRANSFER_RS = ROOT / "crates/wolf-shell/src/save_transfer.rs"
+
+    def setUp(self) -> None:
+        self.text = self.INDEX_ETS.read_text(encoding="utf-8")
+
+    def test_document_picker_does_not_use_bare_suffix_filters(self) -> None:
+        self.assertIn("selectMode: picker.DocumentSelectMode.FILE", self.text)
+        self.assertIn("maxSelectNumber: 1", self.text)
+        self.assertNotIn("fileSuffixFilters: ['.sav'", self.text)
+        self.assertNotIn("fileSuffixFilters: ['.zip'", self.text)
+        self.assertNotRegex(self.text, r"fileSuffixFilters\s*:")
+
+    def test_import_copy_enforces_rust_max_archive_bytes(self) -> None:
+        rs = self.SAVE_TRANSFER_RS.read_text(encoding="utf-8")
+        m_rs = re.search(
+            r"pub\s+const\s+MAX_ARCHIVE_BYTES\s*:\s*usize\s*=\s*(\d+)\s*\*\s*(\d+)\s*\*\s*(\d+)\s*;",
+            rs,
+        )
+        self.assertIsNotNone(m_rs, "MAX_ARCHIVE_BYTES not found in save_transfer.rs")
+        rs_limit = int(m_rs.group(1)) * int(m_rs.group(2)) * int(m_rs.group(3))
+
+        m_ets = re.search(
+            r"const\s+MAX_ARCHIVE_BYTES\s*:\s*number\s*=\s*(\d+)\s*\*\s*(\d+)\s*\*\s*(\d+)\s*;",
+            self.text,
+        )
+        self.assertIsNotNone(m_ets, "MAX_ARCHIVE_BYTES not found in Index.ets")
+        ets_limit = int(m_ets.group(1)) * int(m_ets.group(2)) * int(m_ets.group(3))
+
+        self.assertEqual(ets_limit, rs_limit)
+        self.assertIn("totalBytes > maxBytes", self.text)
+        self.assertIn("ERR_FILE_TOO_LARGE", self.text)
+        self.assertIn("copyFileDescriptors(srcFile.fd, dstFile.fd, MAX_ARCHIVE_BYTES)", self.text)
+
+    def test_status_polling_stops_on_error(self) -> None:
+        self.assertRegex(
+            self.text,
+            r"currentStage\s*===\s*'error'[\s\S]{0,80}this\.clearPollTimer\(\)",
+        )
+        self.assertRegex(
+            self.text,
+            r"this\.stage\s*===\s*'error'[\s\S]{0,80}this\.clearPollTimer\(\)",
+        )
+        self.assertIn("if (currentStage !== 'error')", self.text)
+
+    def test_import_and_export_guard_paths_and_symlinks(self) -> None:
+        self.assertIn("ensureDirectoryNoSymlink(importDir)", self.text)
+        self.assertIn("assertNoSymlinkForCreate(candidatePath)", self.text)
+        self.assertIn("fileIo.OpenMode.NOFOLLOW", self.text)
+        self.assertIn("fileIo.lstatSync", self.text)
+        self.assertIn("isSymbolicLink()", self.text)
+        self.assertIn("isValidExportStagedPath(stagedPath, abilityContext.cacheDir, abilityContext.filesDir)", self.text)
+        self.assertIn("export_tmp/", self.text)
+        self.assertIn("saf_export_pending.tmp", self.text)
+        self.assertIn("part === '..'", self.text)
+        self.assertIn("if (stagedPathValid)", self.text)
+        self.assertIn("assertRegularFileNoSymlink(stagedPath)", self.text)
+        self.assertNotRegex(
+            self.text,
+            r"Missing UIAbilityContext[\s\S]{0,200}unlinkBestEffort",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

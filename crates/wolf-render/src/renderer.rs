@@ -225,18 +225,142 @@ struct ScreenUniform {
 
 /// Matches `Quad` in `shaders/blit.wgsl`.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadUniform {
     centre: [f32; 2],
     half: [f32; 2],
+    /// `flags[0] != 0` requests manual sRGB -> linear decode in `blit.wgsl`.
+    flags: [u32; 4],
 }
 
 /// Matches `Tint` in `shaders/eyecare.wgsl`.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct TintUniform {
     rgb: [f32; 3],
-    _pad: f32,
+    /// Non-zero when targeting an sRGB attachment so `eyecare.wgsl` decodes `rgb` to linear.
+    to_linear: u32,
+}
+
+#[must_use]
+fn blit_needs_manual_srgb_decode(
+    target_format: wgpu::TextureFormat,
+    supports_view_formats: bool,
+) -> bool {
+    target_format.is_srgb() && !supports_view_formats
+}
+
+#[must_use]
+fn quad_uniform(
+    centre: [f32; 2],
+    half: [f32; 2],
+    target_format: wgpu::TextureFormat,
+    supports_view_formats: bool,
+) -> QuadUniform {
+    QuadUniform {
+        centre,
+        half,
+        flags: [
+            u32::from(blit_needs_manual_srgb_decode(
+                target_format,
+                supports_view_formats,
+            )),
+            0,
+            0,
+            0,
+        ],
+    }
+}
+
+#[must_use]
+fn tint_uniform_for_format(rgb: [f32; 3], target_format: wgpu::TextureFormat) -> TintUniform {
+    TintUniform {
+        rgb,
+        to_linear: u32::from(target_format.is_srgb()),
+    }
+}
+
+#[must_use]
+fn can_update_surface_config(device_lost: bool, surface_lost: bool, size: [u32; 2]) -> bool {
+    !device_lost && !surface_lost && size[0] > 0 && size[1] > 0
+}
+
+#[must_use]
+fn can_configure_surface(
+    device_lost: bool,
+    surface_lost: bool,
+    has_surface: bool,
+    size: [u32; 2],
+) -> bool {
+    has_surface && can_update_surface_config(device_lost, surface_lost, size)
+}
+
+#[must_use]
+fn surface_caps_support_configure(caps: &wgpu::SurfaceCapabilities) -> bool {
+    !caps.formats.is_empty()
+        && (caps.usages.is_empty() || caps.usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+}
+
+struct SharedDisplayAndWindowHandle(Arc<dyn wgpu::DisplayAndWindowHandle + 'static>);
+
+impl raw_window_handle::HasWindowHandle for SharedDisplayAndWindowHandle {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        self.0.window_handle()
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for SharedDisplayAndWindowHandle {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        self.0.display_handle()
+    }
+}
+
+struct SharedWindowHandle(Arc<dyn wgpu::WindowHandle + 'static>);
+
+impl raw_window_handle::HasWindowHandle for SharedWindowHandle {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        self.0.window_handle()
+    }
+}
+
+/// Shareable wrapper around a single `wgpu::SurfaceTarget<'static>` so multi-backend
+/// probing can hand every candidate backend a fresh surface target instead of
+/// exhausting `pending.take()` on the first failed attempt.
+enum ReusableSurfaceTarget {
+    DisplayAndWindow(Arc<dyn wgpu::DisplayAndWindowHandle + 'static>),
+    Window(Arc<dyn wgpu::WindowHandle + 'static>),
+    /// Fallback for future non-exhaustive `SurfaceTarget` variants (e.g. web canvases).
+    SingleShot(Option<wgpu::SurfaceTarget<'static>>),
+}
+
+impl ReusableSurfaceTarget {
+    fn from_surface_target(target: wgpu::SurfaceTarget<'static>) -> Self {
+        match target {
+            wgpu::SurfaceTarget::DisplayAndWindow(handle) => {
+                Self::DisplayAndWindow(Arc::from(handle))
+            }
+            wgpu::SurfaceTarget::Window(handle) => Self::Window(Arc::from(handle)),
+            other => Self::SingleShot(Some(other)),
+        }
+    }
+
+    fn next_surface_target(&mut self) -> Option<wgpu::SurfaceTarget<'static>> {
+        match self {
+            Self::DisplayAndWindow(handle) => Some(wgpu::SurfaceTarget::DisplayAndWindow(
+                Box::new(SharedDisplayAndWindowHandle(Arc::clone(handle))),
+            )),
+            Self::Window(handle) => Some(wgpu::SurfaceTarget::Window(Box::new(
+                SharedWindowHandle(Arc::clone(handle)),
+            ))),
+            Self::SingleShot(pending) => pending.take(),
+        }
+    }
 }
 
 /// One uploaded atlas page in the GPU pool.
@@ -473,15 +597,16 @@ impl Renderer {
 
     /// Build a renderer that presents to a winit-independent surface target.
     ///
-    /// Because `wgpu::SurfaceTarget` is not cloneable, `target` is consumed by
-    /// the first backend candidate. Targets with a single compiled backend
-    /// (Windows, macOS, iOS, OHOS) are unaffected.
+    /// The target handle is wrapped in an `Arc` so multi-backend fallback
+    /// (e.g. Windows `GL -> DX12` or Android `Vulkan -> GL`) can create a fresh
+    /// surface for each candidate backend instead of exhausting it on the first
+    /// failed attempt.
     pub fn new_with_surface_target(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         size: [u32; 2],
     ) -> Result<Self, RenderError> {
-        let mut pending = Some(target.into());
-        Self::new_with_surface_factory(|| pending.take(), size)
+        let mut reusable = ReusableSurfaceTarget::from_surface_target(target.into());
+        Self::new_with_surface_factory(|| reusable.next_surface_target(), size)
     }
 
     fn new_with_surface_factory(
@@ -761,10 +886,12 @@ impl Renderer {
 
         let blit_quad_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("wolf-render blit quad uniform"),
-            contents: bytemuck::bytes_of(&QuadUniform {
-                centre: [0.0; 2],
-                half: [1.0; 2],
-            }),
+            contents: bytemuck::bytes_of(&quad_uniform(
+                [0.0; 2],
+                [1.0; 2],
+                swapchain_format,
+                supports_view_formats,
+            )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -794,7 +921,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -864,10 +991,10 @@ impl Renderer {
         });
         let eyecare_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("wolf-render eyecare tint uniform"),
-            contents: bytemuck::bytes_of(&TintUniform {
-                rgb: [1.0, 1.0, 1.0],
-                _pad: 0.0,
-            }),
+            contents: bytemuck::bytes_of(&tint_uniform_for_format(
+                [1.0, 1.0, 1.0],
+                swapchain_format,
+            )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let eyecare_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1640,6 +1767,7 @@ impl Renderer {
             &self.eyecare_shader,
             format,
         );
+        self.write_blit_quad_for_target([self.size[0].max(1), self.size[1].max(1)]);
         self.sdf_ui_pipeline = build_sdf_pipeline(
             &self.device,
             &self.sdf_pipeline_layout,
@@ -1682,16 +1810,26 @@ impl Renderer {
     }
 
     fn reconfigure(&mut self) {
-        if self.is_device_lost() || self.surface_lost || self.size[0] == 0 || self.size[1] == 0 {
+        let device_lost = self.is_device_lost();
+        let surface_lost = self.surface_lost;
+        if !can_update_surface_config(device_lost, surface_lost, self.size) {
             return;
         }
+        let has_surface = self.surface.is_some();
         let max_dim = self.device.limits().max_texture_dimension_2d;
         let (width, height) = clamp_surface_dimensions(self.size, max_dim);
         if let Some(config) = self.config.as_mut() {
             config.width = width;
             config.height = height;
-            if let Some(surface) = self.surface.as_ref() {
-                surface.configure(&self.device, config);
+            if can_configure_surface(
+                device_lost,
+                surface_lost,
+                has_surface,
+                [config.width, config.height],
+            ) {
+                if let Some(surface) = self.surface.as_ref() {
+                    surface.configure(&self.device, config);
+                }
             }
         }
     }
@@ -1717,7 +1855,12 @@ impl Renderer {
 
     /// A lost surface must be recreated before configuring it again.
     pub fn reconfigure_surface(&mut self) {
-        if self.is_device_lost() || self.surface_lost || self.size[0] == 0 || self.size[1] == 0 {
+        if !can_configure_surface(
+            self.is_device_lost(),
+            self.surface_lost,
+            self.surface.is_some(),
+            self.size,
+        ) {
             return;
         }
         let Some(surface) = self.surface.as_ref() else {
@@ -1725,6 +1868,10 @@ impl Renderer {
         };
         let max_dim = self.device.limits().max_texture_dimension_2d;
         let caps = surface.get_capabilities(&self.adapter);
+        if !surface_caps_support_configure(&caps) {
+            self.surface_lost = true;
+            return;
+        }
         let config = match self.config.take() {
             Some(mut config) => {
                 if reconcile_surface_config(&mut config, &caps, self.size, max_dim) {
@@ -1745,6 +1892,11 @@ impl Renderer {
                 }
             },
         };
+        if config.width == 0 || config.height == 0 {
+            self.config = Some(config);
+            self.surface_lost = true;
+            return;
+        }
         surface.configure(&self.device, &config);
         let format = config.format;
         let clamped_target = [config.width, config.height];
@@ -2519,7 +2671,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.eyecare_buffer,
             0,
-            bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
+            bytemuck::bytes_of(&tint_uniform_for_format(rgb, FRAME_FORMAT)),
         );
 
         let mut encoder = self
@@ -2752,10 +2904,12 @@ impl Renderer {
         self.queue.write_buffer(
             &self.blit_quad_buffer,
             0,
-            bytemuck::bytes_of(&QuadUniform {
-                centre: centre.to_array(),
-                half: half.to_array(),
-            }),
+            bytemuck::bytes_of(&quad_uniform(
+                centre.to_array(),
+                half.to_array(),
+                self.swapchain_format,
+                self.supports_view_formats,
+            )),
         );
     }
 
@@ -2942,7 +3096,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.eyecare_buffer,
                 0,
-                bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
+                bytemuck::bytes_of(&tint_uniform_for_format(rgb, self.swapchain_format)),
             );
         }
         if !self.ui_sdf_ranges.is_empty() {
@@ -3243,7 +3397,7 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.eyecare_buffer,
                 0,
-                bytemuck::bytes_of(&TintUniform { rgb, _pad: 0.0 }),
+                bytemuck::bytes_of(&tint_uniform_for_format(rgb, FRAME_FORMAT)),
             );
         }
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3695,17 +3849,22 @@ fn backends_override() -> Option<wgpu::Backends> {
         .and_then(|raw| parse_backends(&raw))
 }
 
-/// Default single-backend probe order when `WOLF_RENDER_BACKEND` is unset or unparseable.
+/// Default backend probe order when `WOLF_RENDER_BACKEND` is unset or unparseable.
 ///
 /// Each candidate creates its own `wgpu::Instance` with only that backend enabled so an
-/// unselected driver's DLLs are not loaded into the process. Compiled backends are narrowed
-/// per target in `Cargo.toml` (Windows x86_64: GL only; Windows aarch64: DX12 only;
-/// macOS/iOS: Metal only; OHOS: GL only; Android/other Unix: Vulkan then GL).
+/// unselected driver's DLLs are not loaded into the process unless fallback is needed.
+/// Compiled backends per target in `Cargo.toml`:
+/// - Windows x86_64: GL first (saves ~20 MiB RSS on desktops), falling back to DX12 when
+///   WGL/OpenGL ICD is unavailable or fails initialization.
+/// - Windows aarch64: DX12 first (native driver), falling back to GL.
+/// - macOS/iOS: Metal only.
+/// - OHOS: GL only.
+/// - Android/other Unix: Vulkan then GL.
 fn default_backend_order() -> &'static [wgpu::Backends] {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::GL];
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::GL, wgpu::Backends::DX12];
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::DX12];
+    const ORDER: &[wgpu::Backends] = &[wgpu::Backends::DX12, wgpu::Backends::GL];
     #[cfg(target_os = "android")]
     const ORDER: &[wgpu::Backends] = &[wgpu::Backends::VULKAN, wgpu::Backends::GL];
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -4984,9 +5143,9 @@ mod tests {
         assert!(!order.is_empty());
         assert!(order.iter().all(|b| b.bits().count_ones() == 1));
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        assert_eq!(order, &[wgpu::Backends::GL]);
+        assert_eq!(order, &[wgpu::Backends::GL, wgpu::Backends::DX12]);
         #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        assert_eq!(order, &[wgpu::Backends::DX12]);
+        assert_eq!(order, &[wgpu::Backends::DX12, wgpu::Backends::GL]);
         #[cfg(target_os = "android")]
         assert_eq!(order, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -5709,6 +5868,257 @@ mod tests {
         );
         assert_eq!(px[2], 255);
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn blit_srgb_decode_flag_and_eyecare_tint_uniform_contracts() {
+        assert_eq!(std::mem::size_of::<QuadUniform>(), 32);
+        assert_eq!(std::mem::size_of::<TintUniform>(), 16);
+
+        // Only sRGB targets without VIEW_FORMATS need manual sRGB decode in blit.wgsl.
+        assert!(blit_needs_manual_srgb_decode(
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            false
+        ));
+        assert!(blit_needs_manual_srgb_decode(
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            false
+        ));
+        assert!(!blit_needs_manual_srgb_decode(
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            true
+        ));
+        assert!(!blit_needs_manual_srgb_decode(
+            wgpu::TextureFormat::Rgba8Unorm,
+            false
+        ));
+        assert!(!blit_needs_manual_srgb_decode(
+            wgpu::TextureFormat::Bgra8Unorm,
+            true
+        ));
+
+        let q_manual = quad_uniform(
+            [0.0; 2],
+            [1.0; 2],
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            false,
+        );
+        assert_eq!(q_manual.flags, [1, 0, 0, 0]);
+        let q_hw = quad_uniform(
+            [0.0; 2],
+            [1.0; 2],
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            true,
+        );
+        assert_eq!(q_hw.flags, [0, 0, 0, 0]);
+
+        let warm = EyeCareMode::WarmPaper.sanitized_tint().unwrap();
+        assert_eq!(
+            tint_uniform_for_format(warm, wgpu::TextureFormat::Rgba8Unorm).to_linear,
+            0
+        );
+        assert_eq!(
+            tint_uniform_for_format(warm, wgpu::TextureFormat::Rgba8UnormSrgb).to_linear,
+            1
+        );
+        assert_eq!(
+            tint_uniform_for_format(warm, wgpu::TextureFormat::Bgra8UnormSrgb).to_linear,
+            1
+        );
+    }
+
+    #[test]
+    fn eyecare_and_blit_srgb_swapchain_match_non_srgb_readback() {
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.size = [LOGICAL_W, LOGICAL_H];
+        renderer.draw(&[]);
+        renderer.set_overlays(&[ScreenOverlay::colour([200, 128, 64], 1.0)]);
+        renderer.present();
+
+        // Exercise both VIEW_FORMATS=true and VIEW_FORMATS=false on an sRGB swapchain
+        // with EyeCare Off, WarmPaper, and Night.
+        let original_view_formats = renderer.supports_view_formats;
+        for mode in [EyeCareMode::Off, EyeCareMode::WarmPaper, EyeCareMode::Night] {
+            renderer.set_eye_care(mode);
+            let ref_px = renderer
+                .capture_rgba_filtered()
+                .expect("non-sRGB reference readback");
+            let ref_c = frame_pixel(&ref_px, 512, 288);
+
+            for supports_view_formats in [original_view_formats, false] {
+                renderer.supports_view_formats = supports_view_formats;
+                // Force a full rebuild of blit bind groups when toggling supports_view_formats.
+                renderer.sync_swapchain_format(FRAME_FORMAT);
+                renderer.sync_swapchain_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+                let srgb_px = renderer
+                    .capture_swapchain_rgba()
+                    .expect("sRGB swapchain capture");
+                let srgb_c = frame_pixel(&srgb_px, 512, 288);
+                // On midtones, multiplying in linear space vs gamma space differs slightly
+                // when tinted, so allow a tight tolerance while catching double-gamma or
+                // unlinearized tint (which shifts channels by 25-60+).
+                let tol = if mode == EyeCareMode::Off { 2 } else { 10 };
+                for ch in 0..3 {
+                    assert!(
+                        ref_c[ch].abs_diff(srgb_c[ch]) <= tol,
+                        "mode={mode:?} supports_view_formats={supports_view_formats} ch={ch}: ref={ref_c:?} vs srgb={srgb_c:?}"
+                    );
+                }
+                assert_eq!(srgb_c[3], 255);
+            }
+            renderer.supports_view_formats = original_view_formats;
+            renderer.sync_swapchain_format(FRAME_FORMAT);
+        }
+
+        // White pixel must match within +-1 LSB even when tinted on sRGB vs non-sRGB.
+        renderer.set_overlays(&[ScreenOverlay::colour([255, 255, 255], 1.0)]);
+        renderer.present();
+        for mode in [EyeCareMode::WarmPaper, EyeCareMode::Night] {
+            renderer.set_eye_care(mode);
+            let ref_c = frame_pixel(
+                &renderer
+                    .capture_rgba_filtered()
+                    .expect("non-sRGB white ref"),
+                512,
+                288,
+            );
+            renderer.supports_view_formats = false;
+            renderer.sync_swapchain_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+            let srgb_c = frame_pixel(
+                &renderer
+                    .capture_swapchain_rgba()
+                    .expect("sRGB white capture"),
+                512,
+                288,
+            );
+            for ch in 0..3 {
+                assert!(
+                    ref_c[ch].abs_diff(srgb_c[ch]) <= 1,
+                    "white mode={mode:?} ch={ch}: ref={ref_c:?} vs srgb={srgb_c:?}"
+                );
+            }
+            renderer.supports_view_formats = original_view_formats;
+            renderer.sync_swapchain_format(FRAME_FORMAT);
+        }
+    }
+
+    #[test]
+    fn surface_reconfigure_guards_block_detached_lost_and_zero_surfaces() {
+        assert!(can_configure_surface(false, false, true, [1024, 576]));
+        assert!(!can_configure_surface(true, false, true, [1024, 576]));
+        assert!(!can_configure_surface(false, true, true, [1024, 576]));
+        assert!(!can_configure_surface(false, false, false, [1024, 576]));
+        assert!(!can_configure_surface(false, false, true, [0, 576]));
+        assert!(!can_configure_surface(false, false, true, [1024, 0]));
+        assert!(!can_configure_surface(false, false, true, [0, 0]));
+
+        let empty_caps = wgpu::SurfaceCapabilities {
+            formats: vec![],
+            present_modes: vec![],
+            alpha_modes: vec![],
+            usages: wgpu::TextureUsages::empty(),
+            ..Default::default()
+        };
+        assert!(!surface_caps_support_configure(&empty_caps));
+
+        let no_rt_caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::COPY_DST,
+            ..Default::default()
+        };
+        assert!(!surface_caps_support_configure(&no_rt_caps));
+
+        let valid_caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        };
+        assert!(surface_caps_support_configure(&valid_caps));
+
+        let Some(mut renderer) = offscreen_or_skip() else {
+            return;
+        };
+        renderer.config = Some(test_surface_config(1024, 576));
+        renderer.size = [0, 0];
+        renderer.reconfigure();
+        renderer.reconfigure_surface();
+        let cfg = renderer.config.as_ref().expect("config preserved");
+        assert_eq!((cfg.width, cfg.height), (1024, 576));
+
+        renderer.size = [1280, 720];
+        renderer.surface_lost = true;
+        renderer.reconfigure();
+        renderer.reconfigure_surface();
+        let cfg = renderer.config.as_ref().expect("config preserved");
+        assert_eq!((cfg.width, cfg.height), (1024, 576));
+
+        // Detached surface (surface == None) must never panic in reconfigure_surface.
+        renderer.surface_lost = false;
+        renderer.detach_surface();
+        renderer.reconfigure();
+        renderer.reconfigure_surface();
+    }
+
+    #[test]
+    fn reusable_surface_target_clones_across_multiple_backend_attempts() {
+        struct DummyHandle(Arc<AtomicU64>);
+        impl raw_window_handle::HasWindowHandle for DummyHandle {
+            fn window_handle(
+                &self,
+            ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(raw_window_handle::HandleError::NotSupported)
+            }
+        }
+        impl raw_window_handle::HasDisplayHandle for DummyHandle {
+            fn display_handle(
+                &self,
+            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+            {
+                Err(raw_window_handle::HandleError::NotSupported)
+            }
+        }
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut reusable = ReusableSurfaceTarget::from_surface_target(
+            wgpu::SurfaceTarget::DisplayAndWindow(Box::new(DummyHandle(Arc::clone(&calls)))),
+        );
+        for _ in 0..3 {
+            let target = reusable
+                .next_surface_target()
+                .expect("reusable DisplayAndWindow target");
+            match target {
+                wgpu::SurfaceTarget::DisplayAndWindow(h) => {
+                    let _ = h.window_handle();
+                }
+                _ => panic!("expected DisplayAndWindow"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let win_calls = Arc::new(AtomicU64::new(0));
+        let mut reusable_win = ReusableSurfaceTarget::from_surface_target(
+            wgpu::SurfaceTarget::Window(Box::new(DummyHandle(Arc::clone(&win_calls)))),
+        );
+        for _ in 0..2 {
+            let target = reusable_win
+                .next_surface_target()
+                .expect("reusable Window target");
+            match target {
+                wgpu::SurfaceTarget::Window(h) => {
+                    let _ = h.window_handle();
+                }
+                _ => panic!("expected Window"),
+            }
+        }
+        assert_eq!(win_calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

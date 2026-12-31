@@ -24,10 +24,14 @@ pub const PAGE_SIZE: u32 = 1024;
 /// Maximum number of live pages before LRU eviction or a next-frame reset.
 pub const MAX_PAGES: usize = 16;
 
-/// Resident page limit for mobile low-memory profiles (24 pages gives
-/// transition headroom matching desktop while exact-sized dedicated pages keep
-/// per-page cost tight and pixels drop immediately after GPU upload).
-pub const MOBILE_LOW_MEMORY_MAX_PAGES: usize = 24;
+/// Resident page limit for mobile low-memory profiles (strictly below [`MAX_PAGES`]).
+pub const MOBILE_LOW_MEMORY_MAX_PAGES: usize = 8;
+
+/// Default maximum resident GPU VRAM bytes across all live atlas pages (128 MiB).
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum resident GPU VRAM bytes for mobile low-memory profiles (64 MiB).
+pub const MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Largest dimension allowed for a dedicated oversized page.
 pub const MAX_OVERSIZED_DIM: u32 = ATLAS_SIZE;
@@ -120,6 +124,12 @@ fn parse_region_key(key: &str) -> Option<(&str, [u32; 4])> {
     Some((name, [x, y, w, h]))
 }
 
+fn page_gpu_bytes(size: [u32; 2]) -> usize {
+    (size[0] as usize)
+        .saturating_mul(size[1] as usize)
+        .saturating_mul(4)
+}
+
 /// Read-only memory usage snapshot for a [`PagedAtlas`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PagedAtlasMemoryStats {
@@ -135,6 +145,7 @@ pub struct PagedAtlasMemoryStats {
 pub struct PagedAtlas {
     page_size: u32,
     max_pages: usize,
+    max_total_bytes: usize,
     max_oversized_dim: u32,
     pages: Vec<PageSlot>,
     full_index: HashMap<String, (usize, AtlasRect, [u32; 2])>,
@@ -166,6 +177,7 @@ impl PagedAtlas {
         Self {
             page_size,
             max_pages,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             max_oversized_dim,
             pages: Vec::new(),
             full_index: HashMap::new(),
@@ -186,6 +198,23 @@ impl PagedAtlas {
         self.max_pages
     }
 
+    /// Current maximum resident GPU byte budget across all active pages.
+    #[must_use]
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    /// Estimated resident GPU VRAM bytes across all active (non-empty) pages.
+    #[must_use]
+    pub fn resident_gpu_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|slot| !slot.atlas.is_empty())
+            .fold(0usize, |acc, slot| {
+                acc.saturating_add(page_gpu_bytes(slot.atlas.size()))
+            })
+    }
+
     /// Updates the resident page limit, clamping it to at least 4.
     ///
     /// Growing is lazy and leaves resident pages untouched. Shrinking below the
@@ -202,9 +231,27 @@ impl PagedAtlas {
         }
     }
 
-    /// Applies the mobile low-memory page limit ([`MOBILE_LOW_MEMORY_MAX_PAGES`]).
+    /// Updates the resident GPU byte budget, clamping it to at least one standard page.
+    ///
+    /// Growing leaves resident pages untouched. Shrinking below the currently
+    /// resident byte total clears pages while advancing revisions.
+    pub fn set_max_total_bytes(&mut self, max_total_bytes: usize) {
+        let min_bytes = page_gpu_bytes([self.page_size, self.page_size]).max(1);
+        let max_total_bytes = max_total_bytes.max(min_bytes);
+        if self.max_total_bytes == max_total_bytes {
+            return;
+        }
+        self.max_total_bytes = max_total_bytes;
+        if self.resident_gpu_bytes() > self.max_total_bytes {
+            self.clear_preserving_revision();
+        }
+    }
+
+    /// Applies the mobile low-memory page count and resident GPU byte budgets
+    /// ([`MOBILE_LOW_MEMORY_MAX_PAGES`] and [`MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES`]).
     pub fn apply_mobile_low_memory_profile(&mut self) {
         self.set_max_pages(MOBILE_LOW_MEMORY_MAX_PAGES);
+        self.set_max_total_bytes(MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES);
     }
 
     /// Advances the frame clock, drops all pages when a reset is pending, auto-seals
@@ -665,55 +712,73 @@ impl PagedAtlas {
             }
         }
 
-        if let Some(slot) = self.allocate_new_page(w, h, dedicated, false, &req) {
-            return Some(slot);
-        }
-
         let target_size = if dedicated {
             [w, h]
         } else {
             [self.page_size, self.page_size]
         };
-        if let Some(victim_idx) = self.find_eviction_victim(target_size) {
-            self.remove_page_entries(victim_idx);
-            let victim = &mut self.pages[victim_idx];
-            if victim.atlas.size() == target_size {
-                victim.atlas.clear_page_reusing_buffer();
-            } else {
-                victim.atlas = Atlas::with_size(target_size[0], target_size[1]);
-            }
-            victim.oversized = dedicated;
-            victim.pinned = false;
-            victim.sealed = dedicated;
-            victim.last_used_frame = self.frame_counter;
-            victim.last_pack_frame = self.frame_counter;
-            victim.uploaded_revision = 0;
-            let packed = req.pack_into(&mut victim.atlas);
-            let Some(rect) = packed else {
-                victim.atlas.clear_to_empty();
-                victim.oversized = false;
+        let needed_bytes = page_gpu_bytes(target_size);
+        if needed_bytes > self.max_total_bytes {
+            self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
+            return None;
+        }
+
+        if let Some(slot) = self.allocate_new_page(w, h, dedicated, false, &req) {
+            return Some(slot);
+        }
+
+        let has_free_slot = self
+            .pages
+            .iter()
+            .any(|slot| !slot.pinned && slot.atlas.is_empty())
+            || self.pages.len() < self.max_pages;
+        if let Some(victims) =
+            self.select_eviction_victims(target_size, needed_bytes, !has_free_slot)
+        {
+            if let Some((&victim_idx, extra_victims)) = victims.split_first() {
+                for &extra_idx in extra_victims {
+                    self.clear_slot_to_empty(extra_idx);
+                }
+                self.remove_page_entries(victim_idx);
+                let victim = &mut self.pages[victim_idx];
+                if victim.atlas.size() == target_size {
+                    victim.atlas.clear_page_reusing_buffer();
+                } else {
+                    victim.atlas = Atlas::with_size(target_size[0], target_size[1]);
+                }
+                victim.oversized = dedicated;
                 victim.pinned = false;
-                victim.sealed = false;
-                victim.last_used_frame = 0;
-                victim.last_pack_frame = 0;
+                victim.sealed = dedicated;
+                victim.last_used_frame = self.frame_counter;
+                victim.last_pack_frame = self.frame_counter;
                 victim.uploaded_revision = 0;
+                let packed = req.pack_into(&mut victim.atlas);
+                let Some(rect) = packed else {
+                    victim.atlas.clear_to_empty();
+                    victim.oversized = false;
+                    victim.pinned = false;
+                    victim.sealed = false;
+                    victim.last_used_frame = 0;
+                    victim.last_pack_frame = 0;
+                    victim.uploaded_revision = 0;
+                    let rev = self.bump_revision();
+                    self.pages[victim_idx].revision = rev;
+                    self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
+                    return None;
+                };
+                let page_size = victim.atlas.size();
+                if victim.atlas.is_nearly_full() {
+                    victim.sealed = true;
+                }
                 let rev = self.bump_revision();
                 self.pages[victim_idx].revision = rev;
-                self.miss(req.miss_key(), [w, h], AtlasMissReason::TooLarge);
-                return None;
-            };
-            let page_size = victim.atlas.size();
-            if victim.atlas.is_nearly_full() {
-                victim.sealed = true;
+                self.record_in_index(victim_idx, rect, &req);
+                return Some(AtlasSlot {
+                    page: victim_idx as u32,
+                    page_size,
+                    rect,
+                });
             }
-            let rev = self.bump_revision();
-            self.pages[victim_idx].revision = rev;
-            self.record_in_index(victim_idx, rect, &req);
-            return Some(AtlasSlot {
-                page: victim_idx as u32,
-                page_size,
-                rect,
-            });
         }
 
         // Every non-pinned page was already drawn on this frame; evicting one now
@@ -778,6 +843,10 @@ impl PagedAtlas {
             (self.page_size, self.page_size)
         };
         let page_size = [pw, ph];
+        let needed_bytes = page_gpu_bytes(page_size);
+        if self.resident_gpu_bytes().saturating_add(needed_bytes) > self.max_total_bytes {
+            return None;
+        }
         let page_idx = if let Some(idx) = reuse_idx {
             let slot = &mut self.pages[idx];
             if slot.atlas.size() == page_size {
@@ -847,27 +916,50 @@ impl PagedAtlas {
         })
     }
 
-    /// Selects the least-recently-used non-pinned page from an earlier frame,
-    /// tie-breaking in favour of matching `target_size` so pages reuse their
-    /// existing backing buffer in place when still resident.
-    fn find_eviction_victim(&self, target_size: [u32; 2]) -> Option<usize> {
-        let mut best: Option<(usize, u64, bool)> = None;
-        for (idx, slot) in self.pages.iter().enumerate() {
-            if slot.pinned || slot.last_used_frame >= self.frame_counter {
-                continue;
-            }
-            let mismatch = slot.atlas.size() != target_size;
-            let better = match best {
-                None => true,
-                Some((_, best_frame, best_mismatch)) => {
-                    (slot.last_used_frame, mismatch) < (best_frame, best_mismatch)
-                }
-            };
-            if better {
-                best = Some((idx, slot.last_used_frame, mismatch));
+    /// Selects the least-recently-used non-pinned pages from earlier frames
+    /// until both `need_slot` (at least one victim) and `max_total_bytes` (with
+    /// `needed_bytes` added) are satisfied. Tie-breaks in favour of matching
+    /// `target_size` so reused pages keep their existing backing buffer.
+    fn select_eviction_victims(
+        &self,
+        target_size: [u32; 2],
+        needed_bytes: usize,
+        need_slot: bool,
+    ) -> Option<Vec<usize>> {
+        let current_bytes = self.resident_gpu_bytes();
+        let need_bytes = current_bytes.saturating_add(needed_bytes) > self.max_total_bytes;
+        if !need_bytes && !need_slot {
+            return Some(Vec::new());
+        }
+        let mut candidates: Vec<(usize, u64, bool, usize)> = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                !slot.pinned && !slot.atlas.is_empty() && slot.last_used_frame < self.frame_counter
+            })
+            .map(|(idx, slot)| {
+                let size = slot.atlas.size();
+                (
+                    idx,
+                    slot.last_used_frame,
+                    size != target_size,
+                    page_gpu_bytes(size),
+                )
+            })
+            .collect();
+        candidates.sort_by_key(|&(_, last_used, mismatch, _)| (last_used, mismatch));
+
+        let mut victims = Vec::new();
+        let mut remaining_bytes = current_bytes;
+        for (idx, _, _, bytes) in candidates {
+            victims.push(idx);
+            remaining_bytes = remaining_bytes.saturating_sub(bytes);
+            if remaining_bytes.saturating_add(needed_bytes) <= self.max_total_bytes {
+                return Some(victims);
             }
         }
-        best.map(|(idx, _, _)| idx)
+        None
     }
 
     fn clear_slot_to_empty(&mut self, page_idx: usize) {
@@ -1885,8 +1977,20 @@ mod tests {
 
     #[test]
     fn mobile_low_memory_profile_shrinks_and_caps_resident_pages() {
+        const {
+            assert!(
+                MOBILE_LOW_MEMORY_MAX_PAGES < MAX_PAGES,
+                "mobile page limit must be strictly below desktop default"
+            );
+            assert!(
+                MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES < DEFAULT_MAX_TOTAL_BYTES,
+                "mobile byte budget must be strictly below desktop default"
+            );
+        }
+
         let mut atlas = PagedAtlas::new();
         assert_eq!(atlas.max_pages(), 16, "desktop default must stay 16");
+        assert_eq!(atlas.max_total_bytes(), DEFAULT_MAX_TOTAL_BYTES);
         for index in 0..10 {
             atlas.begin_frame();
             atlas
@@ -1900,7 +2004,9 @@ mod tests {
 
         atlas.apply_mobile_low_memory_profile();
         assert_eq!(atlas.max_pages(), MOBILE_LOW_MEMORY_MAX_PAGES);
-        assert!(atlas.page_count() <= MOBILE_LOW_MEMORY_MAX_PAGES);
+        assert_eq!(atlas.max_total_bytes(), MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES);
+        assert_eq!(atlas.page_count(), 0);
+        assert!(atlas.resident_gpu_bytes() <= MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES);
 
         for index in 0..12 {
             atlas.begin_frame();
@@ -1911,7 +2017,92 @@ mod tests {
                 )
                 .expect("mobile upload");
             assert!(atlas.page_count() <= MOBILE_LOW_MEMORY_MAX_PAGES);
+            assert!(atlas.resident_gpu_bytes() <= MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES);
         }
+    }
+
+    #[test]
+    fn mobile_low_memory_profile_enforces_lower_byte_budget_and_evicts_oversized_pages() {
+        let mut atlas = PagedAtlas::new();
+        let page_bytes = 4096usize * 4096usize * 4;
+        assert_eq!(page_bytes, 64 * 1024 * 1024);
+
+        // Desktop budget (128 MiB) fits two 4096x4096 pages.
+        let d0 = atlas
+            .add("desk_4k_0", &solid_image(4096, 4096, 0x11))
+            .expect("desk 4k 0");
+        assert_eq!(d0.page, 0);
+        atlas.begin_frame();
+        let d1 = atlas
+            .add("desk_4k_1", &solid_image(4096, 4096, 0x22))
+            .expect("desk 4k 1");
+        assert_eq!(d1.page, 1);
+        assert_eq!(atlas.resident_gpu_bytes(), page_bytes * 2);
+
+        // Applying mobile profile clears pages because 128 MiB > 64 MiB.
+        let rev_before = atlas.total_revision();
+        atlas.apply_mobile_low_memory_profile();
+        assert_eq!(atlas.resident_gpu_bytes(), 0);
+        assert_eq!(atlas.page_count(), 0);
+        assert!(atlas.total_revision() > rev_before);
+
+        // Inserting three 4096x4096 pages across frames strictly evicts each
+        // previous page so resident GPU bytes never exceed 64 MiB.
+        for index in 0..3 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(
+                    &format!("mob_4k_{index}"),
+                    &solid_image(4096, 4096, (index + 1) as u8),
+                )
+                .expect("mobile 4k fits via eviction");
+            assert_eq!(slot.page, 0);
+            assert_eq!(atlas.resident_gpu_bytes(), page_bytes);
+            assert!(atlas.resident_gpu_bytes() <= MOBILE_LOW_MEMORY_MAX_TOTAL_BYTES);
+            if index > 0 {
+                assert!(atlas.entry(&format!("mob_4k_{}", index - 1)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn byte_budget_evicts_multiple_pages_and_rejects_page_above_budget() {
+        let mut atlas = PagedAtlas::with_limits(64, 8, 512);
+        let budget = 256 * 256 * 4;
+        atlas.set_max_total_bytes(budget);
+        assert_eq!(atlas.max_total_bytes(), budget);
+
+        // Four 128x128 dedicated pages = 256 KiB total (exactly at budget).
+        for index in 0..4 {
+            atlas.begin_frame();
+            let slot = atlas
+                .add(&format!("p_{index}"), &solid_image(128, 128, index as u8))
+                .expect("fits within budget");
+            assert_eq!(slot.page as usize, index);
+        }
+        assert_eq!(atlas.resident_gpu_bytes(), budget);
+
+        // Single page strictly larger than the entire budget is TooLarge without
+        // evicting resident pages or arming a reset.
+        atlas.begin_frame();
+        assert!(atlas.add("too_big", &solid_image(257, 256, 0xFF)).is_none());
+        assert_eq!(atlas.misses()[0].reason, AtlasMissReason::TooLarge);
+        assert_eq!(atlas.resident_gpu_bytes(), budget);
+        assert!(atlas.entry("p_0").is_some());
+        atlas.begin_frame();
+        assert!(atlas.entry("p_0").is_some(), "no reset must be armed");
+
+        // Inserting a 192x192 page (144 KiB) requires evicting at least three
+        // 128x128 pages (64 KiB each) so resident bytes stay <= 256 KiB.
+        let big = atlas
+            .add("big_192", &solid_image(192, 192, 0xAA))
+            .expect("evicts enough older pages to fit");
+        assert!(atlas.resident_gpu_bytes() <= budget);
+        assert_eq!(atlas.entry("big_192"), Some(big));
+        assert!(atlas.entry("p_0").is_none());
+        assert!(atlas.entry("p_1").is_none());
+        assert!(atlas.entry("p_2").is_none());
+        assert!(atlas.entry("p_3").is_some());
     }
 
     #[test]

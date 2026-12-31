@@ -4,12 +4,15 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: tools/build-shell-ohos.sh [--check-only] [--dry-run]' \
-        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--game-data <path>] [--allow-empty-data] [--keep-staged-rawfile] [--dry-run]' \
+        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--game-data <path>] [--media-pak <file>] [--no-media-pak] [--keep-extra-fonts] [--allow-empty-data] [--keep-staged-rawfile] [--dry-run]' \
         '       tools/build-shell-ohos.sh -h | --help' \
         '  --check-only          Offline development probe for aarch64-unknown-linux-ohos (default).' \
         '  --build-unsigned-hap  Build libwolf_shell.so and package entry-default-unsigned.hap.' \
         '  --profile <p>         Rust profile for --build-unsigned-hap (debug or release, default release).' \
         '  --game-data <path>    Stage read-only game data directory into HAP rawfile/wolf_data/.' \
+        '  --media-pak <file>    Embed pruned media.pak (default: work/out/android/media.pak when present).' \
+        '  --no-media-pak        Stage loose media files instead of pruned media.pak.' \
+        '  --keep-extra-fonts    Keep secondary bundled Japanese fonts instead of matching Android/iOS.' \
         '  --allow-empty-data    Allow building an empty-shell HAP when no game data is found.' \
         '  --keep-staged-rawfile Keep rawfile/wolf_data/ after packaging.' \
         '  --dry-run             Print the plan without running tools or writing files.' \
@@ -23,10 +26,14 @@ show_help=0
 build_hap=0
 profile="release"
 game_data=""
+media_pak=""
+no_media_pak=0
+keep_extra_fonts=0
 allow_empty_data=0
 keep_staged_rawfile=0
 expect_profile=0
 expect_game_data=0
+expect_media_pak=0
 
 for arg in "$@"; do
     if (( expect_profile )); then
@@ -47,6 +54,16 @@ for arg in "$@"; do
         expect_game_data=0
         continue
     fi
+    if (( expect_media_pak )); then
+        if [[ -z "$arg" ]]; then
+            printf '%s\n' 'error: --media-pak expects a non-empty path' >&2
+            usage >&2
+            exit 2
+        fi
+        media_pak="$arg"
+        expect_media_pak=0
+        continue
+    fi
     case "$arg" in
         --check-only) ;;
         --build-unsigned-hap) build_hap=1 ;;
@@ -54,7 +71,25 @@ for arg in "$@"; do
         --profile=debug) profile="debug" ;;
         --profile=release) profile="release" ;;
         --game-data) expect_game_data=1 ;;
-        --game-data=*) game_data="${arg#--game-data=}" ;;
+        --game-data=*)
+            game_data="${arg#--game-data=}"
+            if [[ -z "$game_data" ]]; then
+                printf '%s\n' 'error: --game-data expects a non-empty path' >&2
+                usage >&2
+                exit 2
+            fi
+            ;;
+        --media-pak) expect_media_pak=1 ;;
+        --media-pak=*)
+            media_pak="${arg#--media-pak=}"
+            if [[ -z "$media_pak" ]]; then
+                printf '%s\n' 'error: --media-pak expects a non-empty path' >&2
+                usage >&2
+                exit 2
+            fi
+            ;;
+        --no-media-pak) no_media_pak=1 ;;
+        --keep-extra-fonts) keep_extra_fonts=1 ;;
         --allow-empty-data) allow_empty_data=1 ;;
         --keep-staged-rawfile) keep_staged_rawfile=1 ;;
         --dry-run) dry_run=1 ;;
@@ -71,6 +106,12 @@ fi
 
 if (( expect_game_data )); then
     printf '%s\n' 'error: missing value for --game-data' >&2
+    usage >&2
+    exit 2
+fi
+
+if (( expect_media_pak )); then
+    printf '%s\n' 'error: missing value for --media-pak' >&2
     usage >&2
     exit 2
 fi
@@ -119,6 +160,15 @@ if (( build_hap )); then
     py_args=(--profile "$profile")
     if [[ -n "$game_data" ]]; then
         py_args+=(--game-data "$game_data")
+    fi
+    if [[ -n "$media_pak" ]]; then
+        py_args+=(--media-pak "$media_pak")
+    fi
+    if (( no_media_pak )); then
+        py_args+=(--no-media-pak)
+    fi
+    if (( keep_extra_fonts )); then
+        py_args+=(--keep-extra-fonts)
     fi
     if (( allow_empty_data )); then
         py_args+=(--allow-empty-data)

@@ -1004,7 +1004,13 @@ pub fn export_save_zip(save_dir: &Path, dest_zip: &Path) -> Result<TransferRepor
     export_save_zip_bounded(save_dir, dest_zip, MAX_ARCHIVE_BYTES)
 }
 
-fn check_zip_destination(dest: &Path) -> Result<(), String> {
+fn check_export_destination(dest: &Path, label: &str) -> Result<(), String> {
+    if is_symlink_path(dest) {
+        return Err(format!(
+            "destination path {} is a symlink, refusing to overwrite",
+            dest.display()
+        ));
+    }
     // Existing Windows short names can refer to a long slot or backup filename.
     let resolved = match dest.canonicalize() {
         Ok(path) => path,
@@ -1021,9 +1027,15 @@ fn check_zip_destination(dest: &Path) -> Result<(), String> {
         .or_else(|| name.strip_suffix(".tmp"))
         .unwrap_or(&name);
     if is_transferable_save_name(base) || base == BG_RESUME_FILENAME {
-        return Err("不能将 ZIP 导出到存档或其备份文件，请另选位置。".into());
+        return Err(format!(
+            "不能将 {label} 导出到存档或其备份文件，请另选位置。"
+        ));
     }
     Ok(())
+}
+
+fn check_zip_destination(dest: &Path) -> Result<(), String> {
+    check_export_destination(dest, "ZIP")
 }
 
 /// Exports all transferable `.sav` files (`System.sav` and `SaveDataNN.sav`) from
@@ -1465,12 +1477,20 @@ pub fn export_single_sav(
 ) -> Result<TransferReport, String> {
     let filename = target.filename()?;
     let src_path = save_dir.join(&filename);
+    if is_symlink_path(&src_path) {
+        return Err(format!(
+            "save file path {} is a symlink, refusing to export",
+            src_path.display()
+        ));
+    }
     if !src_path.is_file() {
         return Err(format!("save file not found: {}", src_path.display()));
     }
+    check_export_destination(dest_path, "存档")?;
     let bytes = read_file_bounded(&src_path, MAX_SAV_BYTES, &filename)?;
     validate_save_bytes(&bytes, &filename)?;
-    write_bytes_atomic(dest_path, &bytes)?;
+    // A failed rename must leave any existing file at `dest_path` untouched.
+    write_bytes_with_swap_fallback(dest_path, &bytes, false)?;
 
     Ok(TransferReport {
         written_files: vec![filename],
@@ -1659,7 +1679,7 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
 }
 
 fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|meta| crate::config::is_symlink_or_reparse_meta(&meta))
 }
 
 /// Atomically writes raw bytes to `target` via a unique `create_new` sibling `.tmp`
@@ -2938,6 +2958,84 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_single_sav_rejects_save_and_backup_destinations() {
+        let root = unique_temp_dir("single_export_dest");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).unwrap();
+        let valid = synthetic_valid_save("src");
+        fs::write(save_dir.join("SaveData01.sav"), &valid).unwrap();
+
+        for name in [
+            "System.sav",
+            "SaveData02.sav",
+            "SaveData02.sav.prev",
+            "SaveData02.sav.tmp",
+            BG_RESUME_FILENAME,
+        ] {
+            let dest = save_dir.join(name);
+            let sentinel = format!("existing-{name}");
+            fs::write(&dest, sentinel.as_bytes()).unwrap();
+            let err = export_single_sav(&save_dir, SaveTarget::Slot(1), &dest)
+                .expect_err("export must refuse save/backup destination");
+            assert!(err.contains("不能将 存档 导出到存档或其备份文件"), "{err}");
+            assert_eq!(fs::read_to_string(&dest).unwrap(), sentinel);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_single_sav_rejects_symlink_source_and_destination() {
+        let root = unique_temp_dir("single_export_symlink");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).unwrap();
+        let real_src = root.join("outside.sav");
+        let valid = synthetic_valid_save("outside");
+        fs::write(&real_src, &valid).unwrap();
+        let link_src = save_dir.join("SaveData01.sav");
+
+        #[cfg(unix)]
+        let src_link_res = std::os::unix::fs::symlink(&real_src, &link_src);
+        #[cfg(windows)]
+        let src_link_res = std::os::windows::fs::symlink_file(&real_src, &link_src);
+        #[cfg(not(any(unix, windows)))]
+        let src_link_res: io::Result<()> = Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on target",
+        ));
+
+        if let Err(err) = src_link_res {
+            eprintln!("skipping symlink test: {err}");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let dest = root.join("exported.sav");
+        let err_src = export_single_sav(&save_dir, SaveTarget::Slot(1), &dest)
+            .expect_err("symlink source must be rejected");
+        assert!(err_src.contains("symlink"), "{err_src}");
+        assert!(!dest.exists());
+
+        // Replace source with a regular file and verify symlink destination is rejected.
+        fs::remove_file(&link_src).unwrap();
+        fs::write(&link_src, &valid).unwrap();
+        let victim = root.join("victim.dat");
+        fs::write(&victim, b"keep-me").unwrap();
+        let link_dest = root.join("link_export.sav");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &link_dest).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&victim, &link_dest).unwrap();
+
+        let err_dest = export_single_sav(&save_dir, SaveTarget::Slot(1), &link_dest)
+            .expect_err("symlink destination must be rejected");
+        assert!(err_dest.contains("symlink"), "{err_dest}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -31,22 +31,33 @@ pub fn clamp_ios_target_fps(target_fps: u32) -> u32 {
     best
 }
 
-/// Clamps `target_fps` to an iOS-supported tier, records it for [`last_ios_target_fps`],
-/// and applies `min == max == preferred == fps` on the `CADisplayLink` on iOS.
+/// Clamps `target_fps` to an iOS-supported tier and applies
+/// `min == max == preferred == fps` on the `CADisplayLink` on iOS.
 ///
-/// Returns the clamped fps that was applied.
+/// On iOS, [`last_ios_target_fps`] is updated only after `setPreferredFrameRateRange:`
+/// executes on the main thread; off-main-thread calls are dispatched asynchronously to
+/// the main queue via `dispatch_async_f`.
+///
+/// Returns [`last_ios_target_fps`] on iOS (so callers never observe an unapplied tier)
+/// and the clamped fps on non-iOS hosts.
 pub fn apply_ios_target_fps(target_fps: u32) -> u32 {
     let fps = clamp_ios_target_fps(target_fps);
-    IOS_LAST_TARGET_FPS.store(fps, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
-    imp::apply_preferred_frame_rate(fps);
-    fps
+    {
+        imp::apply_preferred_frame_rate(fps);
+        last_ios_target_fps()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        IOS_LAST_TARGET_FPS.store(fps, Ordering::Relaxed);
+        fps
+    }
 }
 
 /// Returns the last clamped fps applied by [`apply_ios_target_fps`] (initially `60`).
 #[must_use]
 pub fn last_ios_target_fps() -> u32 {
-    IOS_LAST_TARGET_FPS.load(Ordering::Relaxed)
+    IOS_LAST_TARGET_FPS.load(Ordering::Acquire)
 }
 
 /// Pauses or resumes the shared `CADisplayLink` on iOS (no-op on other targets).
@@ -104,9 +115,24 @@ mod imp {
         fn objc_msgSend();
     }
 
+    #[repr(C)]
+    struct DispatchQueueS {
+        _private: [u8; 0],
+    }
+
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {
         static NSRunLoopCommonModes: Id;
+    }
+
+    // Standard libdispatch symbols provided by libSystem on every Apple target.
+    extern "C" {
+        static _dispatch_main_q: DispatchQueueS;
+        fn dispatch_async_f(
+            queue: *const DispatchQueueS,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
     }
 
     static DISPLAY_LINK: OnceLock<usize> = OnceLock::new();
@@ -264,10 +290,7 @@ mod imp {
         raw as Id
     }
 
-    pub(super) fn apply_preferred_frame_rate(fps: u32) {
-        if !is_main_thread() {
-            return;
-        }
+    fn apply_preferred_frame_rate_on_main(fps: u32) {
         let link = shared_display_link();
         if link.is_null() {
             return;
@@ -279,12 +302,32 @@ mod imp {
             preferred: value,
         };
         send_void_range(link, sel(b"setPreferredFrameRateRange:\0"), range);
+        super::IOS_LAST_TARGET_FPS.store(fps, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn set_display_link_paused(paused: bool) {
+    extern "C" fn apply_fps_on_main_trampoline(ctx: *mut c_void) {
+        let fps = (ctx as usize) as u32;
+        apply_preferred_frame_rate_on_main(fps);
+    }
+
+    pub(super) fn apply_preferred_frame_rate(fps: u32) {
         if !is_main_thread() {
+            // SAFETY: `_dispatch_main_q` is the process-lifetime serial main queue in
+            // libSystem, and `fps` is packed directly into the context pointer with no
+            // heap allocation or borrowing.
+            unsafe {
+                dispatch_async_f(
+                    std::ptr::addr_of!(_dispatch_main_q),
+                    (fps as usize) as *mut c_void,
+                    apply_fps_on_main_trampoline,
+                );
+            }
             return;
         }
+        apply_preferred_frame_rate_on_main(fps);
+    }
+
+    fn set_display_link_paused_on_main(paused: bool) {
         let link = if paused {
             match DISPLAY_LINK.get() {
                 Some(&raw) => raw as Id,
@@ -297,6 +340,26 @@ mod imp {
             return;
         }
         send_void_bool(link, sel(b"setPaused:\0"), paused);
+    }
+
+    extern "C" fn set_paused_on_main_trampoline(ctx: *mut c_void) {
+        set_display_link_paused_on_main((ctx as usize) != 0);
+    }
+
+    pub(super) fn set_display_link_paused(paused: bool) {
+        if !is_main_thread() {
+            // SAFETY: `_dispatch_main_q` is the process-lifetime serial main queue in
+            // libSystem, and `paused` is encoded as 0/1 in the context pointer.
+            unsafe {
+                dispatch_async_f(
+                    std::ptr::addr_of!(_dispatch_main_q),
+                    usize::from(paused) as *mut c_void,
+                    set_paused_on_main_trampoline,
+                );
+            }
+            return;
+        }
+        set_display_link_paused_on_main(paused);
     }
 
     pub(super) fn query_max_refresh_hz() -> f32 {

@@ -35,11 +35,98 @@ use super::staging::{self, NativeResMgr};
 use super::vsync::OhosVsync;
 
 const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const LOGIC_STEP_MIN_INTERVAL: Duration = Duration::from_nanos(14_000_000);
+const LOGIC_STEP_NS: u64 = 16_666_667;
+const VSYNC_SNAP_NS: u64 = 500_000;
+const MAX_VSYNC_DELTA_NS: u64 = 250_000_000;
 const VSYNC_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(100);
 const DESTROY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SAFE_AREA_PX: f32 = 8192.0;
+const MAX_SAFE_AREA_DPI: f32 = 2048.0;
+
+fn sanitize_safe_area_px(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, MAX_SAFE_AREA_PX)
+    } else {
+        0.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
+struct FrameStepClock {
+    acc_ns: u64,
+    last_vsync_ts: Option<i64>,
+    last_wall: Option<Instant>,
+    initialized: bool,
+}
+
+impl FrameStepClock {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advances the fixed 60 Hz logic accumulator using hardware VSync timestamp
+    /// deltas when valid (falling back to monotonic `Instant` deltas) and returns
+    /// the number of logic ticks due for this display frame (`0..=MAX_LOGIC_CATCHUP_TICKS`).
+    ///
+    /// Returning `0` signals the caller to invoke `render_only` rather than dropping
+    /// the frame, preserving smooth 90/120 Hz presentation while keeping game logic at 60 Hz.
+    fn advance_and_due_ticks(&mut self, now: Instant, vsync_ts_ns: Option<i64>) -> u32 {
+        let valid_ts = vsync_ts_ns.filter(|&ts| ts > 0);
+        if !self.initialized {
+            self.initialized = true;
+            self.last_vsync_ts = valid_ts;
+            self.last_wall = Some(now);
+            self.acc_ns = 0;
+            return 1;
+        }
+
+        let wall_delta = self.last_wall.map_or(0, |prev| {
+            now.saturating_duration_since(prev)
+                .as_nanos()
+                .min(u128::from(MAX_VSYNC_DELTA_NS)) as u64
+        });
+        let delta_ns = if let (Some(prev_ts), Some(ts)) = (self.last_vsync_ts, valid_ts) {
+            let d = ts.saturating_sub(prev_ts);
+            if d > 0 && (d as u64) <= MAX_VSYNC_DELTA_NS {
+                d as u64
+            } else {
+                wall_delta
+            }
+        } else {
+            wall_delta
+        };
+
+        if valid_ts.is_some() {
+            self.last_vsync_ts = valid_ts;
+        }
+        self.last_wall = Some(now);
+        self.acc_ns = self.acc_ns.saturating_add(delta_ns);
+
+        let max_ticks = crate::frame_pacing::MAX_LOGIC_CATCHUP_TICKS;
+        let max_acc = LOGIC_STEP_NS * u64::from(max_ticks);
+        if self.acc_ns > max_acc {
+            self.acc_ns = 0;
+            return max_ticks;
+        }
+
+        let mut ticks = 0u32;
+        while self.acc_ns >= LOGIC_STEP_NS && ticks < max_ticks {
+            self.acc_ns -= LOGIC_STEP_NS;
+            ticks += 1;
+        }
+        // Snap sub-0.5 ms phase jitter so exact 60.000 Hz panels never alternate 0/2 ticks.
+        if ticks < max_ticks
+            && self.acc_ns > 0
+            && self.acc_ns.saturating_add(VSYNC_SNAP_NS) >= LOGIC_STEP_NS
+        {
+            self.acc_ns = 0;
+            ticks += 1;
+        }
+        ticks
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SafeAreaPixels {
     pub left: f32,
     pub top: f32,
@@ -49,12 +136,27 @@ pub struct SafeAreaPixels {
 }
 
 impl SafeAreaPixels {
-    fn to_insets(self) -> SafeAreaInsets {
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            left: sanitize_safe_area_px(self.left),
+            top: sanitize_safe_area_px(self.top),
+            right: sanitize_safe_area_px(self.right),
+            bottom: sanitize_safe_area_px(self.bottom),
+            dpi: if self.dpi.is_finite() {
+                self.dpi.clamp(0.0, MAX_SAFE_AREA_DPI)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    pub(crate) fn to_insets(self) -> SafeAreaInsets {
+        let s = self.sanitized();
         SafeAreaInsets {
-            left: self.left.max(0.0).round() as i32,
-            top: self.top.max(0.0).round() as i32,
-            right: self.right.max(0.0).round() as i32,
-            bottom: self.bottom.max(0.0).round() as i32,
+            left: s.left.round() as i32,
+            top: s.top.round() as i32,
+            right: s.right.round() as i32,
+            bottom: s.bottom.round() as i32,
         }
     }
 }
@@ -85,7 +187,10 @@ enum HostCommand {
     },
     SafeArea(SafeAreaPixels),
     Foreground(bool),
-    Vsync,
+    Vsync {
+        timestamp_ns: i64,
+        generation: u64,
+    },
     Wake,
 }
 
@@ -286,8 +391,11 @@ impl OhosHostRuntime {
         let _ = self.tx.send(HostCommand::Foreground(active));
     }
 
-    pub fn on_vsync(&self, _timestamp_ns: i64) {
-        let _ = self.tx.send(HostCommand::Vsync);
+    pub fn on_vsync(&self, timestamp_ns: i64, generation: u64) {
+        let _ = self.tx.send(HostCommand::Vsync {
+            timestamp_ns,
+            generation,
+        });
     }
 
     pub fn start_staging_and_game(
@@ -417,7 +525,8 @@ fn render_thread_main(
     let mut fps = 0.0_f32;
     let mut had_input = false;
     let mut pending_vsync = false;
-    let mut last_step_at: Option<Instant> = None;
+    let mut pending_vsync_ts: Option<i64> = None;
+    let mut step_clock = FrameStepClock::default();
 
     let mut vsync = OhosVsync::new();
     let mut vsync_fallback = vsync.is_none();
@@ -489,12 +598,14 @@ fn render_thread_main(
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => {
                     if !vsync_fallback {
-                        if let Some(v) = vsync.as_mut() {
-                            v.disarm();
+                        let should_rearm =
+                            vsync.as_mut().is_some_and(OhosVsync::on_watchdog_timeout);
+                        if should_rearm {
+                            arm_vsync(&mut vsync, &mut vsync_fallback);
                         }
-                        arm_vsync(&mut vsync, &mut vsync_fallback);
                     }
                     pending_vsync = true;
+                    pending_vsync_ts = None;
                     None
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -583,6 +694,8 @@ fn render_thread_main(
                         v.disarm();
                     }
                     pending_vsync = false;
+                    pending_vsync_ts = None;
+                    step_clock.reset();
                     if let Some(s) = session.as_mut() {
                         s.audio_bridge.pause();
                         s.save_config_best_effort();
@@ -707,8 +820,9 @@ fn render_thread_main(
                     }
                 }
                 HostCommand::SafeArea(sa) => {
-                    safe_area = sa;
-                    let insets = sa.to_insets();
+                    let sanitized = sa.sanitized();
+                    safe_area = sanitized;
+                    let insets = sanitized.to_insets();
                     safe_insets = insets;
                     mobile_host::lock_host_bridge().set_safe_area_insets(insets);
                     if let Some(s) = session.as_mut() {
@@ -739,22 +853,32 @@ fn render_thread_main(
                     }
                     if is_fg {
                         if active_window.is_some() && width > 0 && height > 0 && session.is_some() {
+                            step_clock.reset();
                             arm_vsync(&mut vsync, &mut vsync_fallback);
                             pending_vsync = true;
+                            pending_vsync_ts = None;
                         }
                     } else {
                         if let Some(v) = vsync.as_mut() {
                             v.disarm();
                         }
                         pending_vsync = false;
+                        pending_vsync_ts = None;
+                        step_clock.reset();
                     }
                 }
-                HostCommand::Vsync => {
-                    if let Some(v) = vsync.as_mut() {
-                        v.mark_fired();
-                    }
-                    if foreground && active_window.is_some() && session.is_some() {
+                HostCommand::Vsync {
+                    timestamp_ns,
+                    generation,
+                } => {
+                    let accepted = if vsync_fallback {
+                        false
+                    } else {
+                        vsync.as_mut().is_some_and(|v| v.mark_fired(generation))
+                    };
+                    if accepted && foreground && active_window.is_some() && session.is_some() {
                         pending_vsync = true;
+                        pending_vsync_ts = Some(timestamp_ns);
                     }
                 }
                 HostCommand::Wake => {}
@@ -798,50 +922,56 @@ fn render_thread_main(
                 }
                 if r.has_surface() && !r.is_device_lost() {
                     let now = Instant::now();
-                    // Cap logic stepping near 60 Hz so 90/120 Hz displays never speed up gameplay.
-                    let ready_to_step = last_step_at.is_none_or(|prev| {
-                        now.saturating_duration_since(prev) >= LOGIC_STEP_MIN_INTERVAL
-                    });
-                    if ready_to_step {
-                        last_step_at = Some(now);
-                        let mode = s.config.scale_mode.to_render_mode();
-                        let viewport =
-                            ViewportTransform::from_surface_and_mode([width, height], mode);
-                        let key = (width, height, mode, safe_insets);
-                        if last_viewport_key != Some(key) {
-                            touch.sync_safe_area(s, viewport);
-                            last_viewport_key = Some(key);
-                        }
-                        touch.prune_orphan_contacts(s, now);
-                        touch.edge_swipe.prune_orphan(now);
-                        let touch_overlay_open =
-                            s.overlay.any_blocking_overlay() || s.quick_dock.expanded;
-                        let dialogue_or_transition = s.game.dialogue_or_transition_active();
-                        s.input.update_touch_hold(
-                            now,
-                            s.game.choices_active(),
-                            dialogue_or_transition,
-                            touch_overlay_open,
-                        );
-                        if !mobile_touch::allow_touch_double_tap_back(s) {
-                            s.input.clear_double_tap_history();
-                        }
-                        s.sync_quick_dock_state();
-                        let ripple = touch.current_ripple(now);
-                        let _summary = s.step_and_render(r, had_input, viewport, ripple);
-                        had_input = false;
-                        if let Some(action) = s.take_pending_saf_action() {
-                            queue_picker_action(s, &picker_queue, action);
-                        }
-                        if r.last_present_succeeded() {
-                            frame = frame.wrapping_add(1);
-                            fps_frames += 1;
-                            let elapsed = fps_window_start.elapsed();
-                            if elapsed >= Duration::from_secs(1) {
-                                fps = fps_frames as f32 / elapsed.as_secs_f32();
-                                fps_frames = 0;
-                                fps_window_start = Instant::now();
+                    let due_ticks = step_clock.advance_and_due_ticks(now, pending_vsync_ts.take());
+                    let mode = s.config.scale_mode.to_render_mode();
+                    let viewport = ViewportTransform::from_surface_and_mode([width, height], mode);
+                    let key = (width, height, mode, safe_insets);
+                    if last_viewport_key != Some(key) {
+                        touch.sync_safe_area(s, viewport);
+                        last_viewport_key = Some(key);
+                    }
+                    touch.prune_orphan_contacts(s, now);
+                    touch.edge_swipe.prune_orphan(now);
+                    let touch_overlay_open =
+                        s.overlay.any_blocking_overlay() || s.quick_dock.expanded;
+                    let dialogue_or_transition = s.game.dialogue_or_transition_active();
+                    s.input.update_touch_hold(
+                        now,
+                        s.game.choices_active(),
+                        dialogue_or_transition,
+                        touch_overlay_open,
+                    );
+                    if !mobile_touch::allow_touch_double_tap_back(s) {
+                        s.input.clear_double_tap_history();
+                    }
+                    s.sync_quick_dock_state();
+                    let ripple = touch.current_ripple(now);
+                    if due_ticks == 0 {
+                        // Present intermediate high-refresh frames (e.g. 90/120 Hz) without
+                        // advancing 60 Hz gameplay logic or dropping frames.
+                        let _summary = s.render_only(r, viewport, ripple);
+                    } else {
+                        for tick in 0..due_ticks {
+                            let tick_input = had_input && tick == 0;
+                            if tick + 1 < due_ticks {
+                                let _summary = s.step_logic_only(tick_input);
+                            } else {
+                                let _summary = s.step_and_render(r, tick_input, viewport, ripple);
                             }
+                        }
+                        had_input = false;
+                    }
+                    if let Some(action) = s.take_pending_saf_action() {
+                        queue_picker_action(s, &picker_queue, action);
+                    }
+                    if r.last_present_succeeded() {
+                        frame = frame.wrapping_add(1);
+                        fps_frames += 1;
+                        let elapsed = fps_window_start.elapsed();
+                        if elapsed >= Duration::from_secs(1) {
+                            fps = fps_frames as f32 / elapsed.as_secs_f32();
+                            fps_frames = 0;
+                            fps_window_start = Instant::now();
                         }
                     }
                     pending_vsync = false;
@@ -879,4 +1009,110 @@ fn render_thread_main(
     drop(active_window);
     drop(renderer);
     drop(session);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_area_sanitizes_non_finite_negative_and_oversized_values() {
+        let sa = SafeAreaPixels {
+            left: f32::NAN,
+            top: f32::INFINITY,
+            right: f32::NEG_INFINITY,
+            bottom: -42.5,
+            dpi: f32::INFINITY,
+        };
+        let sanitized = sa.sanitized();
+        assert_eq!(sanitized.left, 0.0);
+        assert_eq!(sanitized.top, 0.0);
+        assert_eq!(sanitized.right, 0.0);
+        assert_eq!(sanitized.bottom, 0.0);
+        assert_eq!(sanitized.dpi, 0.0);
+        assert_eq!(
+            sa.to_insets(),
+            SafeAreaInsets {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        );
+
+        let oversized = SafeAreaPixels {
+            left: 1e20,
+            top: 99_999.0,
+            right: 48.6,
+            bottom: 32.4,
+            dpi: 9999.0,
+        };
+        assert_eq!(oversized.sanitized().dpi, MAX_SAFE_AREA_DPI);
+        assert_eq!(
+            oversized.to_insets(),
+            SafeAreaInsets {
+                left: MAX_SAFE_AREA_PX as i32,
+                top: MAX_SAFE_AREA_PX as i32,
+                right: 49,
+                bottom: 32,
+            }
+        );
+    }
+
+    #[test]
+    fn frame_step_clock_keeps_60hz_logic_without_dropping_90_or_120hz_frames() {
+        let base = Instant::now();
+
+        // 60.000 Hz: 1 tick every VSync, zero 0/2 alternation.
+        let mut c60 = FrameStepClock::default();
+        let mut total_60 = 0u32;
+        for i in 0..60 {
+            let ts = 1_000_000_000i64 + i * 16_666_667;
+            let ticks = c60.advance_and_due_ticks(base + Duration::from_nanos(ts as u64), Some(ts));
+            assert_eq!(ticks, 1);
+            total_60 += ticks;
+        }
+        assert_eq!(total_60, 60);
+
+        // 90 Hz: 90 frames rendered, ~60 logic ticks (no drop to 45 Hz).
+        let mut c90 = FrameStepClock::default();
+        let mut total_90 = 0u32;
+        let mut zero_tick_frames_90 = 0u32;
+        for i in 0..91 {
+            let ts = 1_000_000_000i64 + i * 11_111_111;
+            let ticks = c90.advance_and_due_ticks(base + Duration::from_nanos(ts as u64), Some(ts));
+            assert!(ticks <= 1);
+            if ticks == 0 {
+                zero_tick_frames_90 += 1;
+            }
+            total_90 += ticks;
+        }
+        assert_eq!(total_90, 61);
+        assert_eq!(zero_tick_frames_90, 30);
+
+        // 120 Hz: 120 frames rendered, ~60 logic ticks.
+        let mut c120 = FrameStepClock::default();
+        let mut total_120 = 0u32;
+        let mut zero_tick_frames_120 = 0u32;
+        for i in 0..121 {
+            let ts = 1_000_000_000i64 + i * 8_333_333;
+            let ticks =
+                c120.advance_and_due_ticks(base + Duration::from_nanos(ts as u64), Some(ts));
+            assert!(ticks <= 1);
+            if ticks == 0 {
+                zero_tick_frames_120 += 1;
+            }
+            total_120 += ticks;
+        }
+        assert_eq!(total_120, 61);
+        assert_eq!(zero_tick_frames_120, 60);
+
+        // Stall is capped at MAX_LOGIC_CATCHUP_TICKS.
+        let ticks = c60.advance_and_due_ticks(base + Duration::from_secs(3), Some(3_000_000_000));
+        assert_eq!(ticks, crate::frame_pacing::MAX_LOGIC_CATCHUP_TICKS);
+
+        // Reset starts cleanly with 1 tick.
+        c60.reset();
+        assert_eq!(c60.advance_and_due_ticks(base, Some(5_000_000_000)), 1);
+    }
 }

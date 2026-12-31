@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+from dataclasses import dataclass
 import gzip
 import hashlib
 import io
@@ -43,6 +44,10 @@ ICON = "ImoutoLife.png"
 EXECUTABLES = {"AppRun", DESKTOP, EXE}
 SQUASHFS_NO_XATTRS = 0x0200
 GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+CHUNK_SIZE = 1024 * 1024
+MAX_BINARY_BYTES = 256 * 1024 * 1024
+MAX_RUNTIME_BYTES = 32 * 1024 * 1024
+MAX_METADATA_BYTES = 4 * 1024 * 1024
 INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "linux-shell", MANIFEST,
           "tools/build-shell-linux.sh", "tools/package-shell-linux.sh",
           "tools/package/linux_bundle.py", "tools/package/release_data.py")
@@ -103,14 +108,62 @@ def mode(info: os.stat_result, wanted: int) -> None:
         require(stat.S_IMODE(info.st_mode) == wanted, "incorrect Linux permissions")
 
 
-def read(path: Path, *, cargo=False) -> bytes:
+@dataclass(frozen=True)
+class Asset:
+    """Streaming descriptor for a Data/ file hashed in fixed-size chunks."""
+
+    path: Path
+    size: int
+    sha256: str
+
+
+def _entry_size(entry: bytes | Asset) -> int:
+    return entry.size if isinstance(entry, Asset) else len(entry)
+
+
+def _entry_sha(entry: bytes | Asset) -> str:
+    return entry.sha256 if isinstance(entry, Asset) else sha(entry)
+
+
+def _entry_matches_path(entry: bytes | Asset, path: Path) -> bool:
+    if isinstance(entry, Asset):
+        info = checked(path)
+        return info.st_size == entry.size and digest(path) == entry.sha256
+    return read(path, max_bytes=MAX_BINARY_BYTES) == entry
+
+
+def read(path: Path, *, cargo=False, max_bytes: int = MAX_BINARY_BYTES) -> bytes:
     before = checked(path, cargo=cargo)
+    require(before.st_size <= max_bytes, "input file exceeds size limit")
+    chunks: list[bytes] = []
+    total = 0
     with path.open("rb") as stream:
         require(os.path.samestat(before, os.fstat(stream.fileno())), "input replaced")
-        data = stream.read()
+        while True:
+            block = stream.read(min(CHUNK_SIZE, max_bytes - total + 1))
+            if not block:
+                break
+            total += len(block)
+            require(total <= max_bytes, "input file exceeds size limit")
+            chunks.append(block)
+    data = b"".join(chunks)
     require(data and len(data) == before.st_size and
             os.path.samestat(before, checked(path, cargo=cargo)), "empty or replaced input file")
     return data
+
+
+def asset(path: Path) -> Asset:
+    before = checked(path)
+    value = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        require(os.path.samestat(before, os.fstat(stream.fileno())), "input replaced")
+        for block in iter(lambda: stream.read(CHUNK_SIZE), b""):
+            total += len(block)
+            value.update(block)
+    require(total and total == before.st_size and
+            os.path.samestat(before, checked(path)), "empty or replaced input file")
+    return Asset(path, total, value.hexdigest())
 
 
 def digest(path: Path) -> str:
@@ -118,7 +171,7 @@ def digest(path: Path) -> str:
     value = hashlib.sha256()
     with path.open("rb") as stream:
         require(os.path.samestat(before, os.fstat(stream.fileno())), "artifact replaced")
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
+        for block in iter(lambda: stream.read(CHUNK_SIZE), b""):
             value.update(block)
     require(before.st_size and os.path.samestat(before, checked(path)), "empty or replaced artifact")
     return value.hexdigest()
@@ -129,6 +182,45 @@ def write(path: Path, data: bytes, permissions=0o644) -> None:
     with path.open("xb") as stream:
         stream.write(data)
     path.chmod(permissions)
+
+
+def copy_asset(entry: Asset, path: Path, permissions=0o644) -> None:
+    checked(path.parent, directory=True)
+    before = checked(entry.path)
+    require(before.st_size == entry.size, "asset size changed")
+    value = hashlib.sha256()
+    copied = 0
+    with entry.path.open("rb") as src, path.open("xb") as dst:
+        require(os.path.samestat(before, os.fstat(src.fileno())), "asset replaced")
+        for block in iter(lambda: src.read(CHUNK_SIZE), b""):
+            value.update(block)
+            copied += len(block)
+            dst.write(block)
+    require(copied == entry.size and value.hexdigest() == entry.sha256 and
+            os.path.samestat(before, checked(entry.path)), "asset changed during copy")
+    path.chmod(permissions)
+
+
+class _HashingStream:
+    """Wrap a binary reader to verify byte count and SHA-256 while streaming."""
+
+    def __init__(self, stream, expected_size: int, expected_sha: str):
+        self._stream = stream
+        self._expected_size = expected_size
+        self._expected_sha = expected_sha
+        self._digest = hashlib.sha256()
+        self.total = 0
+
+    def read(self, size: int = -1) -> bytes:
+        block = self._stream.read(CHUNK_SIZE if size is None or size < 0 else size)
+        if block:
+            self._digest.update(block)
+            self.total += len(block)
+        return block
+
+    def verify(self) -> None:
+        require(self.total == self._expected_size and self._digest.hexdigest() == self._expected_sha,
+                "asset changed while archiving")
 
 
 def inventory(root: Path) -> tuple[set[str], set[str]]:
@@ -161,7 +253,7 @@ def private(name: str) -> bool:
     return False
 
 
-def resources(data: Path, system_save: Path | None) -> dict[str, bytes]:
+def resources(data: Path, system_save: Path | None) -> dict[str, bytes | Asset]:
     manifest = ROOT / MANIFEST
     checked(manifest)
     with contextlib.redirect_stderr(io.StringIO()):
@@ -179,17 +271,17 @@ def resources(data: Path, system_save: Path | None) -> dict[str, bytes]:
         require(digest(data / SAVE) == RETAIL_SYSTEM, "non-retail System.sav in Data")
     retail = WORK / "retail_saves/System.sav"
     template = system_save or (retail if os.path.lexists(retail) else data / SAVE)
-    seed = read(template)
+    seed = read(template, max_bytes=MAX_METADATA_BYTES)
     require(template.name == "System.sav" and sha(seed) == RETAIL_SYSTEM,
             "expected the pinned retail System.sav")
-    icon = read(ROOT / "crates/wolf-shell/assets/icons/icon_taskbar_48.png")
+    icon = read(ROOT / "crates/wolf-shell/assets/icons/icon_taskbar_48.png", max_bytes=MAX_METADATA_BYTES)
     require(icon.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 48, 48))
             and icon.endswith(b"IEND\xaeB\x60\x82"), "invalid taskbar PNG")
-    payload = {ICON: icon, ".DirIcon": icon, f"{DATA}/{SAVE}": seed}
+    payload: dict[str, bytes | Asset] = {ICON: icon, ".DirIcon": icon, f"{DATA}/{SAVE}": seed}
     for name in ("AppRun", DESKTOP):
-        payload[name] = read(ROOT / "linux-shell" / name)
+        payload[name] = read(ROOT / "linux-shell" / name, max_bytes=MAX_METADATA_BYTES)
     for name in names:
-        payload[f"{DATA}/{name}"] = read(data / name)
+        payload[f"{DATA}/{name}"] = asset(data / name)
     return payload
 
 
@@ -420,8 +512,8 @@ def build_record(raw: bytes, build_id: str, host: str) -> dict:
 
 def binary_input(path: Path, build_id: str) -> tuple[bytes, dict]:
     mode(checked(path), 0o755)
-    raw = read(path)
-    receipt = read(path.with_name("build.json"))
+    raw = read(path, max_bytes=MAX_BINARY_BYTES)
+    receipt = read(path.with_name("build.json"), max_bytes=MAX_METADATA_BYTES)
     record = json.loads(receipt)
     require(isinstance(record, dict), "expected build.json")
     expected = build_record(raw, build_id, record.get("build_host_glibc"))
@@ -429,7 +521,7 @@ def binary_input(path: Path, build_id: str) -> tuple[bytes, dict]:
     return raw, expected
 
 
-def layout(payload: dict[str, bytes]) -> dict[str, int]:
+def layout(payload: dict[str, bytes | Asset]) -> dict[str, int]:
     modes = {"/": 0o755}
     for name in sorted(payload):
         for parent in reversed(PurePosixPath(name).parents[:-1]):
@@ -438,17 +530,21 @@ def layout(payload: dict[str, bytes]) -> dict[str, int]:
     return modes
 
 
-def stage(app: Path, payload: dict[str, bytes]) -> None:
+def stage(app: Path, payload: dict[str, bytes | Asset]) -> None:
     for name, permissions in layout(payload).items():
         if name in payload:
-            write(app / name, payload[name], permissions)
+            entry = payload[name]
+            if isinstance(entry, Asset):
+                copy_asset(entry, app / name, permissions)
+            else:
+                write(app / name, entry, permissions)
         else:
             directory = app if name == "/" else app / name
             directory.mkdir()
             directory.chmod(permissions)
 
 
-def verify_stage(app: Path, payload: dict[str, bytes]) -> None:
+def verify_stage(app: Path, payload: dict[str, bytes | Asset]) -> None:
     files, dirs = inventory(app)
     modes = layout(payload)
     require(files == payload.keys() and dirs == modes.keys() - files - {"/"}, "AppDir inventory changed")
@@ -456,29 +552,39 @@ def verify_stage(app: Path, payload: dict[str, bytes]) -> None:
         path = app if name == "/" else app / name
         mode(checked(path, directory=name not in files), permissions)
         if name in files:
-            require(read(path) == payload[name], "AppDir bytes changed")
+            require(_entry_matches_path(payload[name], path), "AppDir bytes changed")
 
 
-def tar_entries(stem: str, payload: dict[str, bytes]):
+def tar_entries(stem: str, payload: dict[str, bytes | Asset]):
     for name, permissions in layout(payload).items():
         item = tarfile.TarInfo(stem if name == "/" else f"{stem}/{name}")
         item.mode = permissions
         body = payload.get(name, b"")
-        item.size = len(body)
+        item.size = _entry_size(body)
         if name not in payload:
             item.type = tarfile.DIRTYPE
         yield item, body
 
 
-def make_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
+def make_tar(path: Path, stem: str, payload: dict[str, bytes | Asset]) -> None:
     with path.open("xb") as out, gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tar:
             for item, body in tar_entries(stem, payload):
-                tar.addfile(item, io.BytesIO(body))
+                if isinstance(body, Asset):
+                    before = checked(body.path)
+                    require(before.st_size == body.size, "asset size changed")
+                    with body.path.open("rb") as src:
+                        require(os.path.samestat(before, os.fstat(src.fileno())), "asset replaced")
+                        wrapped = _HashingStream(src, body.size, body.sha256)
+                        tar.addfile(item, wrapped)
+                        wrapped.verify()
+                    require(os.path.samestat(before, checked(body.path)), "asset replaced")
+                else:
+                    tar.addfile(item, io.BytesIO(body))
     path.chmod(0o644)
 
 
-def verify_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
+def verify_tar(path: Path, stem: str, payload: dict[str, bytes | Asset]) -> None:
     # Compare canonical PAX headers as well as contents, including otherwise hidden records.
     before = checked(path)
     mode(before, 0o644)
@@ -488,9 +594,21 @@ def verify_tar(path: Path, stem: str, payload: dict[str, bytes]) -> None:
     with gzip.open(path, "rb") as gz:
         for item, body in tar_entries(stem, payload):
             header = item.tobuf(tarfile.PAX_FORMAT, encoding="utf-8")
-            padding = bytes(-len(body) % tarfile.BLOCKSIZE)
-            require(gz.read(len(header)) == header and gz.read(len(body)) == body
-                    and gz.read(len(padding)) == padding, "unexpected tar member, mode or content")
+            size = _entry_size(body)
+            padding = bytes(-size % tarfile.BLOCKSIZE)
+            require(gz.read(len(header)) == header, "unexpected tar member, mode or content")
+            if isinstance(body, Asset):
+                value = hashlib.sha256()
+                remaining = size
+                while remaining > 0:
+                    block = gz.read(min(CHUNK_SIZE, remaining))
+                    require(block, "unexpected tar member, mode or content")
+                    value.update(block)
+                    remaining -= len(block)
+                require(value.hexdigest() == body.sha256, "unexpected tar member, mode or content")
+            else:
+                require(gz.read(size) == body, "unexpected tar member, mode or content")
+            require(gz.read(len(padding)) == padding, "unexpected tar member, mode or content")
         end = 1024 + (-(gz.tell() + 1024) % tarfile.RECORDSIZE)
         require(gz.read(end + 1) == bytes(end), "unexpected tar trailer")
     require(os.path.samestat(before, checked(path)), "archive replaced")
@@ -526,16 +644,18 @@ def image_header(path: Path, runtime: bytes, count: int) -> None:
                 and used <= size and size in (used, (used + 4095) & ~4095),
                 "invalid SquashFS at Type 2 ELF boundary")
         stream.seek(len(runtime) + used)
-        require(not any(stream.read()), "nonzero SquashFS padding")
+        for block in iter(lambda: stream.read(CHUNK_SIZE), b""):
+            require(not any(block), "nonzero SquashFS padding")
 
 
-def verify_pseudo(raw: bytes, payload: dict[str, bytes]) -> None:
+def verify_pseudo(raw: bytes, payload: dict[str, bytes | Asset]) -> None:
     # unsquashfs -pf streams escaped names and regular file data without extracting any paths.
     marker = b"#\n# START OF DATA - DO NOT MODIFY\n#\n"
     start = raw.find(marker)
     require(0 < start < 4 * 1024 * 1024, "missing SquashFS pseudo listing")
     remaining = layout(payload)
     cursor = start + len(marker)
+    view = memoryview(raw)
     for line in raw[:start].decode("utf-8").splitlines():
         match = re.fullmatch(r"((?:\\ |[^\\ ])+) ([DR]) [0-9]+ ([0-7]+) 0 0(.*)", line)
         require(match, "unexpected SquashFS member or ownership")
@@ -543,12 +663,24 @@ def verify_pseudo(raw: bytes, payload: dict[str, bytes]) -> None:
         require(remaining.pop(name, None) == int(match[3], 8), "unexpected SquashFS path or mode")
         if name in payload:
             body = payload[name]
+            size = _entry_size(body)
             offset = cursor - start - len(marker)
             # Squashfs-tools 4.5 omits the sparse flag introduced in later pseudo files.
-            fields = f" {len(body)} {offset}"
+            fields = f" {size} {offset}"
             require(match[2] == "R" and match[4] in (fields, fields + " 0", fields + " 1")
-                    and raw.startswith(body, cursor), "SquashFS payload differs from inputs")
-            cursor += len(body)
+                    and cursor + size <= len(raw), "SquashFS payload differs from inputs")
+            if isinstance(body, Asset):
+                value = hashlib.sha256()
+                pos = cursor
+                end = cursor + size
+                while pos < end:
+                    step = min(CHUNK_SIZE, end - pos)
+                    value.update(view[pos:pos + step])
+                    pos += step
+                require(value.hexdigest() == body.sha256, "SquashFS payload differs from inputs")
+            else:
+                require(raw.startswith(body, cursor), "SquashFS payload differs from inputs")
+            cursor += size
         else:
             require(match[2] == "D" and not match[4], "expected SquashFS directory")
     require(not remaining and cursor == len(raw), "incomplete or extra SquashFS data")
@@ -574,7 +706,7 @@ def squashfs_listing(path: Path, offset: int) -> bytes:
     return run("unsquashfs", *flags, path, cwd=path.parent, env=dict(os.environ, LC_ALL="C"))
 
 
-def inspect_image(path: Path, runtime: bytes, payload: dict[str, bytes]) -> str:
+def inspect_image(path: Path, runtime: bytes, payload: dict[str, bytes | Asset]) -> str:
     pinned = digest(path)
     image_header(path, runtime, len(layout(payload)))
     output = squashfs_listing(path, len(runtime))
@@ -583,9 +715,9 @@ def inspect_image(path: Path, runtime: bytes, payload: dict[str, bytes]) -> str:
     return pinned
 
 
-def package_record(build: dict, payload: dict[str, bytes], runtime: bytes,
+def package_record(build: dict, payload: dict[str, bytes | Asset], runtime: bytes,
                    image: str, archive: str) -> dict:
-    members = {name: sha(body) for name, body in payload.items()}
+    members = {name: _entry_sha(body) for name, body in payload.items()}
     return dict(schema="imouto-linux-package-v1", build=build,
                 launch={"entry": "AppRun", "desktop": DESKTOP, "executable": EXE,
                         "default_args": [], "forward_arguments": True, "data": DATA,
@@ -611,7 +743,7 @@ def receipts(record: dict) -> dict[str, bytes]:
     return {"package.json": raw, "SHA256SUMS.txt": sums.encode()}
 
 
-def verify_output(folder: Path, payload: dict[str, bytes], runtime: bytes,
+def verify_output(folder: Path, payload: dict[str, bytes | Asset], runtime: bytes,
                   build: dict, pinned: dict) -> None:
     stem, image, archive = names(build["build_id"])
     require(inventory(folder) == ({image, archive, "package.json", "SHA256SUMS.txt"}, set()),
@@ -622,7 +754,7 @@ def verify_output(folder: Path, payload: dict[str, bytes], runtime: bytes,
     require(current == pinned, "container or source changed after verification")
     for name, body in receipts(current).items():
         mode(checked(folder / name), 0o644)
-        require(read(folder / name) == body, "invalid package receipt or checksums")
+        require(read(folder / name, max_bytes=MAX_METADATA_BYTES) == body, "invalid package receipt or checksums")
 
 
 def default_binary(build_id: str) -> Path:
@@ -641,7 +773,7 @@ def audit_package(folder: Path, *, expected_build_id: str, runtime_file: Path,
         exe = absolute(binary) if binary is not None else default_binary(expected_build_id)
         data = absolute(data_root) if data_root is not None else ROOT / "work/Data"
         template = absolute(system_save) if system_save is not None else None
-        runtime = read(absolute(runtime_file))
+        runtime = read(absolute(runtime_file), max_bytes=MAX_RUNTIME_BYTES)
         raw, build = binary_input(exe, expected_build_id)
         payload = resources(data, template)
         payload[EXE] = raw
@@ -725,7 +857,7 @@ def build(args, build_id: str, dest: Path, host: str | None) -> None:
     source = target_dir / TARGET / "release-dist/wolf-shell"
     require(os.name == "nt" or checked(source, cargo=True).st_mode & stat.S_IXUSR,
             "Cargo output is not executable")
-    raw = read(source, cargo=True)
+    raw = read(source, cargo=True, max_bytes=MAX_BINARY_BYTES)
     record = build_record(raw, build_id, host)
     cross_check(source, record)
     unchanged(temp, original)
@@ -734,7 +866,7 @@ def build(args, build_id: str, dest: Path, host: str | None) -> None:
     folder_id = checked(folder, directory=True)
     write(folder / "wolf-shell", raw, 0o755)
     write(folder / "build.json", encoded(record))
-    require(identity(args.version) == build_id and read(source, cargo=True) == raw,
+    require(identity(args.version) == build_id and read(source, cargo=True, max_bytes=MAX_BINARY_BYTES) == raw,
             "source or executable changed during build")
     require(inventory(temp) == ({"output/wolf-shell", "output/build.json"}, {"output"})
             and binary_input(folder / "wolf-shell", build_id) == (raw, record), "modified build output")
@@ -761,7 +893,7 @@ def package(args, build_id: str) -> None:
     require(tool not in (binary, args.runtime_file) and os.access(tool, os.X_OK),
             "expected an explicit executable appimagetool")
     tool_hash = digest(tool)
-    runtime = read(args.runtime_file)
+    runtime = read(args.runtime_file, max_bytes=MAX_RUNTIME_BYTES)
     runtime_slot(runtime)
     raw, record = binary_input(binary, build_id)
     payload = resources(args.data_root, args.system_save)
@@ -778,7 +910,7 @@ def package(args, build_id: str) -> None:
     unchanged(temp, original)
     unchanged(folder, folder_id)
     verify_stage(app, payload)
-    require(digest(tool) == tool_hash and read(args.runtime_file) == runtime
+    require(digest(tool) == tool_hash and read(args.runtime_file, max_bytes=MAX_RUNTIME_BYTES) == runtime
             and inventory(folder) == (set(), set()), "changed tool, runtime or output before packaging")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
     env.update(ARCH="x86_64", TMPDIR=str(temp))
@@ -800,7 +932,7 @@ def package(args, build_id: str) -> None:
     unchanged(app, app_id)
     unchanged(folder, folder_id)
     require(set(temp.iterdir()) == {app, folder} and digest(tool) == tool_hash
-            and read(args.runtime_file) == runtime and binary_input(binary, build_id) == (raw, record),
+            and read(args.runtime_file, max_bytes=MAX_RUNTIME_BYTES) == runtime and binary_input(binary, build_id) == (raw, record),
             "unexpected staging contents or changed build inputs")
     verify_stage(app, payload)
     require(resources(args.data_root, args.system_save) == {k: v for k, v in payload.items() if k != EXE},
@@ -813,7 +945,7 @@ def package(args, build_id: str) -> None:
     for name in reversed(layout(payload)):
         path = app if name == "/" else app / name
         if name in payload:
-            require(read(path) == payload[name], "leaving changed scratch files intact")
+            require(_entry_matches_path(payload[name], path), "leaving changed scratch files intact")
             path.unlink()
         else:
             checked(path, directory=True)
@@ -857,7 +989,7 @@ def arguments(argv: list[str]):
         if inherited:
             args.version = inherited[2]
         else:
-            cargo = read(ROOT / "Cargo.toml").decode("utf-8")
+            cargo = read(ROOT / "Cargo.toml", max_bytes=MAX_METADATA_BYTES).decode("utf-8")
             section = cargo.partition("[workspace.package]")[2].partition("\n[")[0]
             found = re.search(r'^version\s*=\s*"([^"]+)"', section, re.M)
             require(found, "missing workspace version")

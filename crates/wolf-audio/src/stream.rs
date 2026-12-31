@@ -528,6 +528,8 @@ impl DecoderState {
     }
 
     fn reopen(&mut self, target_frame: u64) -> Result<(), AudioError> {
+        // File-backed non-standard PCM WAVs reopen via `PatchedWavMediaSource<File>`,
+        // patching only header bytes on the fly without re-reading the file into RAM.
         let probed = probe_stream(&self.origin)?;
         self.format = probed.format;
         self.decoder = probed.decoder;
@@ -1433,6 +1435,65 @@ mod tests {
         for exited in &exited_handles {
             wait_for_decoder_exit(exited, "drained stream decoder thread must exit within 2 s");
         }
+    }
+
+    #[test]
+    fn file_origin_nonstandard_wav_reopens_and_loops_streaming() {
+        let frames = 1_024usize;
+        let channels = 2u16;
+        let rate = 44_100u32;
+        let samples: Vec<i16> = (0..frames * usize::from(channels))
+            .map(|i| (((i * 2503 + 131) % 65_536) as i32 - 32_768) as i16)
+            .collect();
+        let wav16 = wav_bytes_with_fmt_size(&samples, rate, channels, 16);
+        let wav26 = wav_bytes_with_fmt_size(&samples, rate, channels, 26);
+        let expected = crate::decode::decode_bytes_with_hint(wav16, Some("wav"))
+            .expect("standard 16B fmt wav reference");
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-scratch/stream_nonstandard_wav_reopen")
+            .join(format!("{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let wav_path = scratch.join("loop26.wav");
+        std::fs::write(&wav_path, &wav26).expect("write loop26.wav");
+
+        let origin = StreamOrigin::File(wav_path.clone());
+        let probed = probe_stream(&origin).expect("initial probe_stream on file");
+        let mut state = DecoderState::new(origin, probed, true, None);
+        for _ in 0..3 {
+            state.reopen(128).expect("streaming file reopen succeeds");
+        }
+        drop(state);
+
+        let stream = StreamingAudio::open_file_with_loop(
+            wav_path,
+            true,
+            Some(StreamLoop {
+                start: 128,
+                end: Some(512),
+            }),
+            501,
+        )
+        .expect("open_file_with_loop on 26B fmt wav");
+        let exited = stream.decoder_thread_exited_handle();
+        let mut mixer = Mixer::new(rate, channels);
+        mixer.play_bgm_stream(stream, 1.0, 0, 1.0);
+        let rendered = mixer.render(1_200);
+        let ch = usize::from(channels);
+        assert_eq!(&rendered[..512 * ch], &expected.samples[..512 * ch]);
+        assert_eq!(
+            &rendered[512 * ch..(512 + 384) * ch],
+            &expected.samples[128 * ch..512 * ch]
+        );
+        drop(mixer);
+        let _ = std::fs::remove_dir_all(&scratch);
+        wait_for_decoder_exit(
+            &exited,
+            "looping file 26B fmt wav decoder must exit after drop",
+        );
     }
 
     #[test]

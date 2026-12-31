@@ -6,14 +6,19 @@
 //! `flight_recorder.log`.
 
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::write_text_atomic;
-use crate::flight_recorder::{detect_sensitive_env_paths, sanitize_line_with_env_paths};
+use crate::config::{is_symlink_or_reparse_meta, write_text_atomic};
+use crate::flight_recorder::{
+    detect_sensitive_env_paths, sanitize_line_with_env_paths, MAX_BYTES, MAX_ENTRIES,
+    MAX_STARTUP_LOG_READ_BYTES,
+};
 
 const INITIAL_STAGE: &str = "startup";
 
@@ -355,6 +360,122 @@ pub fn append_panic_to_flight_log(
     append_panic_to_flight_log_with_env(path, detail, username, &env_paths)
 }
 
+fn open_flight_log_nofollow(path: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("flight log path is a symlink: {}", path.display()),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("flight log path is not a regular file: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?;
+        File::from(fd)
+    };
+
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)?;
+
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse_meta(&meta) || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "flight log path is not a regular non-symlink file: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_existing_tail_lossy(file: &mut File, max_bytes: usize) -> io::Result<(String, bool)> {
+    let file_len = file.metadata()?.len();
+    let max_u64 = max_bytes as u64;
+    let truncated_head = file_len > max_u64;
+    if truncated_head {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut buf = Vec::with_capacity(file_len.min(max_u64) as usize);
+    std::io::Read::by_ref(file)
+        .take(max_u64)
+        .read_to_end(&mut buf)?;
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated_head))
+}
+
+fn cap_flight_lines(lines: &[&str]) -> String {
+    if MAX_BYTES <= 1 || lines.is_empty() {
+        return String::new();
+    }
+    let slice = if lines.len() > MAX_ENTRIES {
+        &lines[lines.len() - MAX_ENTRIES..]
+    } else {
+        lines
+    };
+    let mut start = 0usize;
+    let mut total: usize = slice.iter().map(|l| l.len() + 1).sum();
+    while total > MAX_BYTES && start + 1 < slice.len() {
+        total -= slice[start].len() + 1;
+        start += 1;
+    }
+    if start + 1 == slice.len() && total > MAX_BYTES {
+        let mut single = slice[start].to_owned();
+        let mut end = MAX_BYTES - 1;
+        while end > 0 && !single.is_char_boundary(end) {
+            end -= 1;
+        }
+        single.truncate(end);
+        if single.is_empty() {
+            return String::new();
+        }
+        single.push('\n');
+        return single;
+    }
+    let mut out = String::with_capacity(total);
+    for line in &slice[start..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Variant of [`append_panic_to_flight_log`] accepting precomputed environment path
 /// redactions (safe to call from panic hooks without reading process environment).
 pub fn append_panic_to_flight_log_with_env(
@@ -367,32 +488,33 @@ pub fn append_panic_to_flight_log_with_env(
         fs::create_dir_all(parent)?;
     }
 
-    let needs_leading_newline = match File::open(path) {
-        Ok(mut file) => match file.seek(SeekFrom::End(-1)) {
-            Ok(_) => {
-                let mut last = [0u8; 1];
-                matches!(file.read_exact(&mut last), Ok(()) if last[0] != b'\n')
-            }
-            Err(_) => false,
-        },
-        Err(_) => false,
+    let mut file = open_flight_log_nofollow(path)?;
+    let (existing_raw, truncated_head) =
+        read_existing_tail_lossy(&mut file, MAX_STARTUP_LOG_READ_BYTES)?;
+    let existing = if truncated_head {
+        existing_raw
+            .find('\n')
+            .map_or("", |idx| &existing_raw[idx + 1..])
+    } else {
+        existing_raw.as_str()
     };
 
     let sanitized = sanitize_line_with_env_paths(detail, username, env_paths);
     let utc = format_utc_now();
     let uptime_secs = elapsed_ms() as f64 / 1_000.0;
-    let mut line = String::with_capacity(sanitized.len() + 48);
-    if needs_leading_newline {
-        line.push('\n');
-    }
-    if sanitized.is_empty() {
-        let _ = writeln!(line, "{utc} +{uptime_secs:.1}s panic");
+    let panic_line = if sanitized.is_empty() {
+        format!("{utc} +{uptime_secs:.1}s panic")
     } else {
-        let _ = writeln!(line, "{utc} +{uptime_secs:.1}s panic {sanitized}");
-    }
+        format!("{utc} +{uptime_secs:.1}s panic {sanitized}")
+    };
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())?;
+    let mut lines: Vec<&str> = existing.lines().filter(|l| !l.is_empty()).collect();
+    lines.push(panic_line.as_str());
+    let capped = cap_flight_lines(&lines);
+
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(capped.as_bytes())?;
     file.flush()
 }
 
@@ -765,6 +887,76 @@ mod tests {
         );
         assert!(!log.contains("PrivateUser"));
         assert!(!log.contains("/opt/custom/sandbox/app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_panic_to_flight_log_rejects_symlink() {
+        let dir = unique_temp_dir("flight_symlink");
+        let real_log = dir.join("real.log");
+        let link_log = dir.join("flight_recorder.log");
+        fs::write(&real_log, "untouched\n").expect("seed real log");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&real_log, &link_log);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&real_log, &link_log);
+        #[cfg(not(any(unix, windows)))]
+        let created: io::Result<()> = Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on target",
+        ));
+
+        if let Err(err) = created {
+            eprintln!("skipping symlink test: {err}");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let err = append_panic_to_flight_log_with_env(&link_log, "boom", None, &[])
+            .expect_err("symlink flight log must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&real_log).expect("read real log"),
+            "untouched\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_panic_to_flight_log_enforces_entry_and_byte_bounds() {
+        let dir = unique_temp_dir("flight_bounds");
+        let log_path = dir.join("flight_recorder.log");
+
+        let mut seed = String::new();
+        for i in 0..40 {
+            let _ = writeln!(seed, "2026-12-25T00:00:{i:02}Z +{i}.0s line-{i}");
+        }
+        fs::write(&log_path, &seed).expect("seed 40 lines");
+
+        append_panic_to_flight_log_with_env(&log_path, "final panic", None, &[])
+            .expect("append panic within line cap");
+        let contents = fs::read_to_string(&log_path).expect("read bounded log");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), MAX_ENTRIES);
+        assert!(contents.len() <= MAX_BYTES);
+        assert!(
+            lines[0].contains("line-9"),
+            "oldest lines should be dropped: {}",
+            lines[0]
+        );
+        assert!(lines.last().unwrap().contains("panic final panic"));
+
+        let oversized_path = dir.join("oversized.log");
+        let detail = "中".repeat(5000);
+        append_panic_to_flight_log_with_env(&oversized_path, &detail, None, &[])
+            .expect("append oversized panic");
+        let oversized = fs::read_to_string(&oversized_path).expect("read valid utf8 bounded log");
+        assert!(oversized.len() <= MAX_BYTES);
+        assert!(oversized.ends_with('\n'));
+        assert_eq!(oversized.lines().count(), 1);
+        assert!(oversized.contains(" panic "));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

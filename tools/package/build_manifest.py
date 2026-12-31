@@ -37,7 +37,76 @@ SUFFIX = {"windows": "windows-amd64.zip", "android": "android-arm64.apk", "ios":
 RETAIL_SYSTEM = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
 SCHEMA = "imouto-build-manifest-v1"
 FONT = "NotoSansCJKsc-Bold.otf"
+MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+MAX_INSTALLER_BYTES = 256 * 1024 * 1024
+MAX_PLIST_BYTES = 1024 * 1024
+MAX_MANIFEST_JSON_BYTES = 4 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 hash_file = artifact_verify.hash_file
+
+
+def _read_zip_bounded(zf: zipfile.ZipFile, name: str, limit: int, label: str) -> bytes:
+    """Read a ZIP member with central-directory and streaming byte caps."""
+    info = zf.getinfo(name)
+    require(info.file_size <= limit, f"{label} 超出大小上限（{limit} 字节）")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info) as stream:
+        while True:
+            chunk = stream.read(min(CHUNK_SIZE, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= limit, f"{label} 实际解压大小超出上限（{limit} 字节）")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_file_bounded(path: Path, limit: int, label: str) -> bytes:
+    """Read a regular file with stat and streaming byte caps."""
+    require(path.stat().st_size <= limit, f"{label} 超出大小上限（{limit} 字节）")
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(min(CHUNK_SIZE, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= limit, f"{label} 实际大小超出上限（{limit} 字节）")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _stream_zip_elf_hash_and_search(
+    zf: zipfile.ZipFile, name: str, limit: int, label: str, needle: bytes
+) -> tuple[bytes, str, bool]:
+    """Stream a ZIP ELF member to collect its header, SHA-256, and needle presence."""
+    info = zf.getinfo(name)
+    require(info.file_size <= limit, f"{label} 超出大小上限（{limit} 字节）")
+    digest = hashlib.sha256()
+    header = bytearray()
+    overlap = max(len(needle) - 1, 0)
+    tail = b""
+    found = False
+    total = 0
+    with zf.open(info) as stream:
+        while True:
+            chunk = stream.read(min(CHUNK_SIZE, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= limit, f"{label} 实际解压大小超出上限（{limit} 字节）")
+            if len(header) < 64:
+                header.extend(chunk[: 64 - len(header)])
+            digest.update(chunk)
+            if not found:
+                window = tail + chunk
+                if needle in window:
+                    found = True
+                elif overlap:
+                    tail = window[-overlap:]
+    return bytes(header), digest.hexdigest(), found
 
 
 class ManifestError(ValueError):
@@ -98,7 +167,7 @@ def git_sha(root: Path, *, clean: bool = True) -> str:
 def _history(root: Path) -> Iterator[dict[str, Any]]:
     for path in _directory(root).glob("*/*.json"):
         try:
-            row = json.loads(path.read_text(encoding="utf-8"))
+            row = json.loads(_read_file_bounded(path, MAX_MANIFEST_JSON_BYTES, "构建记录").decode("utf-8"))
             require(row["schema"] == SCHEMA and row["version"] == path.parent.name, "schema")
             require(re.fullmatch("[a-f0-9]{40}", row["git_sha"]), "git_sha")
             for platform, info in row["platforms"].items():
@@ -250,9 +319,11 @@ def ios_executable(zf: zipfile.ZipFile, identity: Identity) -> tuple[str, bytes]
             "IPA 应包含唯一主程序且无重名文件")
     prefix = plists[0][:-len("Info.plist")]
     try:
-        info = plistlib.loads(zf.read(plists[0]))
-        binary = zf.read(prefix + "ImoutoLife")
+        info = plistlib.loads(_read_zip_bounded(zf, plists[0], MAX_PLIST_BYTES, "Info.plist"))
+        binary = _read_zip_bounded(zf, prefix + "ImoutoLife", MAX_EXECUTABLE_BYTES, "iOS 主程序")
     except (KeyError, ValueError, plistlib.InvalidFileException) as exc:
+        if isinstance(exc, ManifestError):
+            raise
         raise ManifestError("IPA 缺少主程序或 Info.plist 无效") from exc
     marketing = ".".join(render_nsis.version4(identity.version).split(".")[:3])
     require(isinstance(info, dict) and info.get("CFBundleExecutable") == "ImoutoLife"
@@ -271,27 +342,33 @@ def _inspect_executable(
     zf: zipfile.ZipFile, path: Path, platform: str, identity: Identity, receipt: dict[str, Any],
 ) -> tuple[str, str]:
     errors: list[str] = []
+    source_needle = identity.source_id.encode("ascii")
     if platform == "windows":
         prefix = path.stem + "/"
-        binary = zf.read(prefix + "Imouto Life.exe")
+        binary = _read_zip_bounded(zf, prefix + "Imouto Life.exe", MAX_EXECUTABLE_BYTES, "Windows 主程序")
         _pe_version(binary, identity.version)
         require(zf.comment == identity.package_id(platform).encode("ascii"), "Windows ZIP 构建号或来源不匹配")
+        digest = hashlib.sha256(binary).hexdigest()
+        has_source = source_needle in binary
     elif platform == "android":
         prefix = "assets/"
         require(_android_version(path) == (identity.version, identity.numbers[platform]),
                 "APK versionName 或 versionCode 不匹配")
-        binary = zf.read("lib/arm64-v8a/libwolf_shell.so")
-        release_audit._verify_elf_aarch64(binary, path.name, errors)
+        header, digest, has_source = _stream_zip_elf_hash_and_search(
+            zf, "lib/arm64-v8a/libwolf_shell.so", MAX_EXECUTABLE_BYTES, "Android 原生库", source_needle
+        )
+        release_audit._verify_elf_aarch64(header, path.name, errors)
         require(all(name.startswith("lib/arm64-v8a/") for name in zf.namelist()
                     if name.startswith("lib/") and name.endswith(".so")), "APK 混入其他架构")
     else:
         prefix, binary = ios_executable(zf, identity)
+        digest = hashlib.sha256(binary).hexdigest()
+        has_source = True
     require(not errors, ", ".join(errors))
-    digest = hashlib.sha256(binary).hexdigest()
     if platform == "ios":
         require(digest == receipt.get("executable_sha256"), "注入后的 iOS 主程序与已核验工作流产物不符")
     else:
-        require(identity.source_id.encode("ascii") in binary, "主程序来源提交或版本不匹配，请重新编译")
+        require(has_source, "主程序来源提交或版本不匹配，请重新编译")
     return prefix + "Data/", digest
 
 
@@ -344,11 +421,12 @@ def inspect_package(
         setup = path.with_name(path.stem + "-setup.exe")
         require(setup.is_file() == installer, "NSIS 安装包缺失或混入旧安装包")
         if installer:
-            arch, block = _pe_version(setup.read_bytes(), identity.version, installer=True)
+            setup_bytes = _read_file_bounded(setup, MAX_INSTALLER_BYTES, "NSIS 安装包")
+            arch, block = _pe_version(setup_bytes, identity.version, installer=True)
             marker = f"{identity.package_id(platform)} {digest}\0".encode("utf-16le")
             require(marker in block, "NSIS 安装包与本次便携包不匹配")
             record["installer_stub"] = arch
-            record["packages"][setup.name] = hash_file(setup)
+            record["packages"][setup.name] = hashlib.sha256(setup_bytes).hexdigest()
     if platform == "ios":
         require(type(receipt.get("run_id")) is int and receipt["run_id"] > 0
                 and re.fullmatch(r"[0-9A-Za-z_-]{1,64}", str(receipt.get("request_id", "")))

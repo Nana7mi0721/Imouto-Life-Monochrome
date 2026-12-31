@@ -11,7 +11,7 @@
 use core::ffi::c_void;
 use core::ptr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wolf_audio::{AudioOutputBackend, AudioOutputStream, Mixer};
@@ -23,10 +23,61 @@ const PREFERRED_SAMPLE_RATE: i32 = 48_000;
 const PREFERRED_CHANNELS: i32 = 2;
 const RT_SCRATCH_SAMPLES: usize = 512;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptState {
+    Active = 0,
+    Paused = 1,
+    Stopped = 2,
+    Ducked = 3,
+}
+
+impl InterruptState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Paused,
+            2 => Self::Stopped,
+            3 => Self::Ducked,
+            _ => Self::Active,
+        }
+    }
+}
+
+fn next_interrupt_state(
+    current: InterruptState,
+    hint: ffi::OH_AudioInterrupt_Hint,
+) -> InterruptState {
+    match hint {
+        ffi::AUDIOSTREAM_INTERRUPT_HINT_RESUME => InterruptState::Active,
+        ffi::AUDIOSTREAM_INTERRUPT_HINT_PAUSE => InterruptState::Paused,
+        ffi::AUDIOSTREAM_INTERRUPT_HINT_STOP => InterruptState::Stopped,
+        ffi::AUDIOSTREAM_INTERRUPT_HINT_DUCK => InterruptState::Ducked,
+        ffi::AUDIOSTREAM_INTERRUPT_HINT_UNDUCK => {
+            if current == InterruptState::Ducked {
+                InterruptState::Active
+            } else {
+                current
+            }
+        }
+        _ => current,
+    }
+}
+
+#[inline]
+fn sanitize_f32_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 struct CallbackContext {
     mixer: Arc<Mutex<Mixer>>,
     error_flag: Arc<AtomicBool>,
     error_count: Arc<AtomicU64>,
+    interrupt_state: AtomicU8,
+    interrupt_muted: AtomicBool,
     sample_format: i32,
     channels: usize,
 }
@@ -72,7 +123,7 @@ unsafe extern "C" fn on_write_data(
                     let chunk_bytes = chunk * sample_bytes;
                     // Copy sample-by-sample via `to_le_bytes` so unaligned `audio_data` is always UB-free.
                     for (i, &s) in buf.iter().enumerate() {
-                        let clamped = s.clamp(-1.0, 1.0);
+                        let clamped = sanitize_f32_sample(s);
                         let off = written_bytes + i * sample_bytes;
                         out_bytes[off..off + sample_bytes].copy_from_slice(&clamped.to_le_bytes());
                     }
@@ -96,7 +147,7 @@ unsafe extern "C" fn on_write_data(
                     mixer.render_into(buf);
                     let chunk_bytes = chunk * sample_bytes;
                     for (i, &s) in buf.iter().enumerate() {
-                        let pcm = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        let pcm = (sanitize_f32_sample(s) * i16::MAX as f32) as i16;
                         let off = written_bytes + i * sample_bytes;
                         out_bytes[off..off + sample_bytes].copy_from_slice(&pcm.to_le_bytes());
                     }
@@ -132,11 +183,31 @@ unsafe extern "C" fn on_interrupt(
         }
         // SAFETY: Context lifetime strictly outlives `OH_AudioRenderer_Release`.
         let ctx = unsafe { &*(user_data as *const CallbackContext) };
-        if hint == ffi::AUDIOSTREAM_INTERRUPT_HINT_PAUSE
-            || hint == ffi::AUDIOSTREAM_INTERRUPT_HINT_STOP
-        {
-            ctx.error_count.fetch_add(1, Ordering::Release);
-            ctx.error_flag.store(true, Ordering::Release);
+        match hint {
+            ffi::AUDIOSTREAM_INTERRUPT_HINT_MUTE => {
+                ctx.interrupt_muted.store(true, Ordering::Release);
+            }
+            ffi::AUDIOSTREAM_INTERRUPT_HINT_UNMUTE => {
+                ctx.interrupt_muted.store(false, Ordering::Release);
+            }
+            _ => {
+                let mut current = ctx.interrupt_state.load(Ordering::Acquire);
+                loop {
+                    let next = next_interrupt_state(InterruptState::from_u8(current), hint) as u8;
+                    if next == current {
+                        break;
+                    }
+                    match ctx.interrupt_state.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
         }
     }));
 }
@@ -244,6 +315,8 @@ impl OhosAudioBackend {
             mixer: Arc::clone(mixer),
             error_flag,
             error_count,
+            interrupt_state: AtomicU8::new(InterruptState::Active as u8),
+            interrupt_muted: AtomicBool::new(false),
             sample_format: format,
             channels: PREFERRED_CHANNELS as usize,
         });
@@ -390,5 +463,43 @@ impl AudioOutputBackend for OhosAudioBackend {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_f32_sample_clamps_and_rejects_non_finite() {
+        assert_eq!(sanitize_f32_sample(0.25), 0.25);
+        assert_eq!(sanitize_f32_sample(-0.75), -0.75);
+        assert_eq!(sanitize_f32_sample(1.5), 1.0);
+        assert_eq!(sanitize_f32_sample(-2.0), -1.0);
+        assert_eq!(sanitize_f32_sample(f32::NAN), 0.0);
+        assert_eq!(sanitize_f32_sample(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_f32_sample(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn interrupt_state_transitions_without_errors() {
+        let mut s = InterruptState::Active;
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_DUCK);
+        assert_eq!(s, InterruptState::Ducked);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_UNDUCK);
+        assert_eq!(s, InterruptState::Active);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_PAUSE);
+        assert_eq!(s, InterruptState::Paused);
+        // UNDUCK must not resume a paused stream.
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_UNDUCK);
+        assert_eq!(s, InterruptState::Paused);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_RESUME);
+        assert_eq!(s, InterruptState::Active);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_STOP);
+        assert_eq!(s, InterruptState::Stopped);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_NONE);
+        assert_eq!(s, InterruptState::Stopped);
+        s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_RESUME);
+        assert_eq!(s, InterruptState::Active);
     }
 }

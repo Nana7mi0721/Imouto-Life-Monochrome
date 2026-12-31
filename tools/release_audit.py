@@ -172,6 +172,10 @@ MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
 FAT_MAGIC_BE = b"\xca\xfe\xba\xbe"
 FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
 MACHO_CPU_TYPE_ARM64 = 0x0100000C
+MAX_IOS_PLIST_BYTES = 1024 * 1024
+MAX_IOS_EXECUTABLE_BYTES = 256 * 1024 * 1024
+MAX_FAT_ARCH_ENTRIES = 64
+IOS_READ_CHUNK_SIZE = 1024 * 1024
 PE_MZ_MAGIC = b"MZ"
 PE_SIGNATURE = b"PE\x00\x00"
 PE_MACHINE_AMD64 = 0x8664
@@ -936,6 +940,127 @@ def _collect_ios_ipa_members(
     return app_names, file_infos
 
 
+def _read_zip_bounded(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    limit: int,
+) -> bytes:
+    if info.file_size > limit:
+        raise ValueError(f"entry exceeds size limit ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(info) as stream:
+        while True:
+            chunk = stream.read(min(IOS_READ_CHUNK_SIZE, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"decompressed entry exceeds size limit ({limit} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_exact(stream, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(IOS_READ_CHUNK_SIZE, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _verify_macho_arm64_stream(
+    stream,
+    total_size: int,
+    label: str,
+    errors: list[str],
+) -> None:
+    if total_size > MAX_IOS_EXECUTABLE_BYTES:
+        errors.append(
+            f"{label}: executable exceeds size limit ({MAX_IOS_EXECUTABLE_BYTES} bytes)"
+        )
+        return
+    header = _read_exact(stream, 32)
+    if len(header) < 4:
+        errors.append(f"{label}: executable is too small to be a Mach-O binary")
+        return
+    magic = header[:4]
+    if magic == MACHO_MAGIC_64_LE:
+        _verify_macho_arm64(header, label, errors)
+        return
+    if magic not in (FAT_MAGIC_BE, FAT_MAGIC_64_BE):
+        _verify_macho_arm64(header, label, errors)
+        return
+    if len(header) < 8:
+        errors.append(f"{label}: truncated Fat Mach-O header")
+        return
+    nfat_arch = struct.unpack_from(">I", header, 4)[0]
+    is_fat64 = magic == FAT_MAGIC_64_BE
+    entry_size = 32 if is_fat64 else 20
+    header_end = 8 + nfat_arch * entry_size
+    if nfat_arch == 0 or nfat_arch > MAX_FAT_ARCH_ENTRIES or header_end > total_size:
+        errors.append(
+            f"{label}: invalid or truncated Fat Mach-O header (nfat_arch={nfat_arch})"
+        )
+        return
+    if header_end > len(header):
+        header += _read_exact(stream, header_end - len(header))
+    if len(header) < header_end:
+        errors.append(
+            f"{label}: invalid or truncated Fat Mach-O header (nfat_arch={nfat_arch})"
+        )
+        return
+    consumed = len(header)
+    for index in range(nfat_arch):
+        entry_offset = 8 + index * entry_size
+        if is_fat64:
+            cputype, _cpusubtype, slice_offset, slice_size, _align, _reserved = (
+                struct.unpack_from(">IIQQII", header, entry_offset)
+            )
+        else:
+            cputype, _cpusubtype, slice_offset, slice_size, _align = (
+                struct.unpack_from(">IIIII", header, entry_offset)
+            )
+        if cputype != MACHO_CPU_TYPE_ARM64:
+            continue
+        if (
+            slice_offset < header_end
+            or slice_size < 4
+            or slice_offset + slice_size > total_size
+            or slice_offset + 4 > MAX_IOS_EXECUTABLE_BYTES
+        ):
+            errors.append(
+                f"{label}: Fat Mach-O arm64 slice out of bounds "
+                f"(offset={slice_offset}, size={slice_size}, len={total_size})"
+            )
+            return
+        if slice_offset < consumed:
+            slice_magic = header[slice_offset : slice_offset + 4]
+        else:
+            skip = slice_offset - consumed
+            while skip > 0:
+                discarded = stream.read(min(IOS_READ_CHUNK_SIZE, skip))
+                if not discarded:
+                    errors.append(
+                        f"{label}: Fat Mach-O arm64 slice out of bounds "
+                        f"(offset={slice_offset}, size={slice_size}, len={total_size})"
+                    )
+                    return
+                skip -= len(discarded)
+            slice_magic = _read_exact(stream, 4)
+        if slice_magic != MACHO_MAGIC_64_LE:
+            errors.append(
+                f"{label}: Fat Mach-O arm64 slice does not start with 64-bit Mach-O magic"
+            )
+            return
+        return
+    errors.append(f"{label}: Fat Mach-O does not contain an arm64 slice")
+
+
 def _verify_ios_plist_and_executable(
     archive: zipfile.ZipFile,
     file_infos: dict[str, zipfile.ZipInfo],
@@ -949,9 +1074,15 @@ def _verify_ios_plist_and_executable(
     if plist_info is None or plist_info.file_size <= 0:
         errors.append(f"{relative}: {kind_label} missing non-empty {prefix}/Info.plist")
         return
+    if plist_info.file_size > MAX_IOS_PLIST_BYTES:
+        errors.append(
+            f"{relative}: Info.plist exceeds size limit ({MAX_IOS_PLIST_BYTES} bytes)"
+        )
+        return
 
     try:
-        plist = plistlib.loads(archive.read(plist_info))
+        plist_bytes = _read_zip_bounded(archive, plist_info, MAX_IOS_PLIST_BYTES)
+        plist = plistlib.loads(plist_bytes)
     except Exception as error:
         errors.append(f"{relative}: invalid Info.plist in IPA: {error}")
         return
@@ -1011,16 +1142,27 @@ def _verify_ios_plist_and_executable(
             f"{relative}: {kind_label} missing non-empty executable {prefix}/{exec_name}"
         )
         return
+    if bin_info.file_size > MAX_IOS_EXECUTABLE_BYTES:
+        errors.append(
+            f"{relative}: executable {prefix}/{exec_name} exceeds size limit "
+            f"({MAX_IOS_EXECUTABLE_BYTES} bytes)"
+        )
+        return
     if ((bin_info.external_attr >> 16) & 0o111) == 0:
         errors.append(
             f"{relative}: executable {prefix}/{exec_name} lacks Unix executable mode in IPA"
         )
     try:
-        bin_bytes = archive.read(bin_info)
+        with archive.open(bin_info) as bin_stream:
+            _verify_macho_arm64_stream(
+                bin_stream,
+                bin_info.file_size,
+                f"{relative}!{prefix}/{exec_name}",
+                errors,
+            )
     except (KeyError, OSError, RuntimeError) as error:
         errors.append(f"{relative}: cannot read executable {prefix}/{exec_name}: {error}")
         return
-    _verify_macho_arm64(bin_bytes, f"{relative}!{prefix}/{exec_name}", errors)
 
 
 def _verify_ios_shell_ipa(

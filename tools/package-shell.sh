@@ -23,6 +23,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
+WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
 
 VERSION=""
 DATA_ROOT="work/Data"
@@ -111,9 +112,68 @@ die() {
     exit 1
 }
 
+is_windows_host() {
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_under_work_out() {
+    local label="$1"
+    local raw="$2"
+    if [ -L "$raw" ]; then
+        die "refusing $label through symbolic link: $raw"
+    fi
+    local target
+    target="$(realpath -m -- "$raw")"
+    local root_cmp="$WORK_OUT_ROOT"
+    local target_cmp="$target"
+    if is_windows_host; then
+        root_cmp="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        target_cmp="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+    fi
+    case "$target_cmp" in
+        "$root_cmp"|"$root_cmp/")
+            die "refusing $label at work/out root: $target" ;;
+        "$root_cmp/"*)
+            ;;
+        *)
+            die "refusing $label outside work/out: $target" ;;
+    esac
+    local probe="$raw"
+    while [ "$probe" != "/" ] && [ "$probe" != "." ]; do
+        if [ -L "$probe" ]; then
+            die "refusing $label via symbolic link ancestor: $probe"
+        fi
+        local probe_resolved probe_cmp
+        probe_resolved="$(realpath -m -- "$probe")"
+        probe_cmp="$probe_resolved"
+        if is_windows_host; then
+            probe_cmp="$(printf '%s' "$probe_resolved" | tr '[:upper:]' '[:lower:]')"
+        fi
+        [ "$probe_cmp" = "$root_cmp" ] && break
+        local next
+        next="$(dirname -- "$probe")"
+        [ "$next" = "$probe" ] && break
+        probe="$next"
+    done
+}
+
+safe_rm_rf() {
+    require_under_work_out "deletion" "$1"
+    local resolved
+    resolved="$(realpath -m -- "$1")"
+    rm -rf -- "$resolved"
+}
+
 cleanup() {
-    if [ -n "$TMP_MEDIA_DIR" ] && [ -d "$TMP_MEDIA_DIR" ]; then
-        rm -rf -- "$TMP_MEDIA_DIR"
+    if [ -n "$TMP_MEDIA_DIR" ] && { [ -d "$TMP_MEDIA_DIR" ] || [ -L "$TMP_MEDIA_DIR" ]; }; then
+        if [ -L "$TMP_MEDIA_DIR" ]; then
+            echo "warning: refusing to remove symbolic link temp dir: $TMP_MEDIA_DIR" >&2
+        else
+            safe_rm_rf "$TMP_MEDIA_DIR"
+        fi
     fi
     if [ -n "$TMP_NSI_TEMPLATE" ] && [ -f "$TMP_NSI_TEMPLATE" ]; then
         rm -f -- "$TMP_NSI_TEMPLATE"
@@ -545,13 +605,6 @@ if not system.is_file() or hash_file(system) != RETAIL_SYSTEM:
 PY
 }
 
-is_windows_host() {
-    case "$(uname -s 2>/dev/null || true)" in
-        MINGW*|MSYS*|CYGWIN*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 normalize_exe_integrity() {
     local target="$1"
     if is_windows_host && [ -f "$INTEGRITY_FIXER" ]; then
@@ -970,6 +1023,9 @@ if [ "$MAKE_NSIS" -eq 1 ]; then
     check_makensis || exit 1
 fi
 
+if [ -L "$STAGE_DIR" ]; then
+    die "refusing to use symbolic link as staging directory: $STAGE_DIR"
+fi
 if [ -e "$STAGE_DIR" ]; then
     "$PYTHON_BIN" -I -B -S - "$(py_path "$STAGE_DIR")" <<'PY'
 import os
@@ -1031,13 +1087,10 @@ fi
 
 # Step 2: Stage output folder with Imouto Life.exe, clean Data/, and docs.
 echo "==> Step 2/$TOTAL_STEPS: staging $STAGE_DIR"
-case "$STAGE_DIR" in
-    ""|"/"|"$REPO"|"$REPO/")
-        die "refusing to clean unsafe staging path: $STAGE_DIR" ;;
-esac
+require_under_work_out "staging" "$STAGE_DIR"
 mkdir -p "$OUT_DIR"
-if [ -e "$STAGE_DIR" ]; then
-    rm -rf -- "$STAGE_DIR"
+if [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; then
+    safe_rm_rf "$STAGE_DIR"
 fi
 mkdir -p "$STAGE_DIR"
 

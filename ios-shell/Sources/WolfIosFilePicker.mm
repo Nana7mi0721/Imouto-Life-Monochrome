@@ -280,19 +280,14 @@ static BOOL WolfCanPresentFromController(UIViewController *root) {
 static void WolfSchedulePresentationWatchdog(WolfFilePickerDelegate *delegate,
         UIViewController *root,
         UIDocumentPickerViewController *picker) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.0 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
         if (g_activePicker != delegate || delegate.presentationCompleted) {
             return;
         }
-        if (picker.presentingViewController != nil || root.presentedViewController == picker) {
-            UIViewController *dismissTarget = picker.presentingViewController != nil ? picker : root;
-            [dismissTarget dismissViewControllerAnimated:NO completion:^{
-                [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
-            }];
-            return;
+        if (picker.presentingViewController == nil && root.presentedViewController != picker) {
+            [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
         }
-        [delegate finishWithStatus:2 path:@"无法显示文件选择器，请稍后重试。"];
     });
 }
 

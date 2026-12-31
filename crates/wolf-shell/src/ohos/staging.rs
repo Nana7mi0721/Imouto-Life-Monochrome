@@ -10,9 +10,11 @@ use core::ffi::{c_char, c_void};
 use core::ptr;
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::android_staging::{validate_staging_rel_path, SAVE_DIR_NAME, STAGING_STAMP_NAME};
@@ -29,6 +31,8 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const STAGING_TMP_SUFFIX: &str = ".staging.tmp";
 const MISSING_ASSETS_MSG: &str = "安装包内未包含游戏资源，请安装完整版 HAP。";
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Owned handle to a HarmonyOS `NativeResourceManager`.
 ///
@@ -215,8 +219,9 @@ fn resolve_destination(
 }
 
 fn tmp_path_for(dest: &Path) -> PathBuf {
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut os = dest.as_os_str().to_os_string();
-    os.push(STAGING_TMP_SUFFIX);
+    os.push(format!(".{}.{seq}{STAGING_TMP_SUFFIX}", std::process::id()));
     PathBuf::from(os)
 }
 
@@ -229,7 +234,12 @@ fn write_file_atomic(
             .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
     }
     let tmp = tmp_path_for(dest);
-    let mut file = File::create(&tmp)
+    // Reject symlinks and pre-existing temp files atomically without truncating them.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&tmp)
         .map_err(|err| format!("failed to create temp file {}: {err}", tmp.display()))?;
     let write_res = writer(&mut file).and_then(|()| file.sync_all());
     drop(file);
@@ -246,6 +256,38 @@ fn write_file_atomic(
         ));
     }
     Ok(())
+}
+
+fn dest_exists_nofollow(dest: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to inspect {}: {err}", dest.display())),
+    }
+}
+
+fn validate_sandbox_dirs(files_dir: &Path, cache_dir: &Path) -> Result<(), String> {
+    if !crate::platform::harmony::is_clean_sandbox_path(files_dir) {
+        return Err("sandbox files_dir must be a clean absolute path".to_owned());
+    }
+    if !crate::platform::harmony::is_clean_sandbox_path(cache_dir) {
+        return Err("sandbox cache_dir must be a clean absolute path".to_owned());
+    }
+    Ok(())
+}
+
+fn prepare_sandbox_for_staging(
+    files_dir: &Path,
+    cache_dir: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    validate_sandbox_dirs(files_dir, cache_dir)?;
+    sweep_direct_files(&cache_dir.join("import_tmp"));
+    sweep_direct_files(&cache_dir.join("export_tmp"));
+    Ok((
+        files_dir.join("data"),
+        files_dir.join(SAVE_DIR_NAME),
+        files_dir.join("config"),
+    ))
 }
 
 fn stream_raw_file_atomic(
@@ -365,16 +407,7 @@ fn execute_staging(
     cache_dir: &Path,
     status: &Arc<Mutex<StatusSnapshot>>,
 ) -> Result<(), String> {
-    if !files_dir.is_absolute() || !cache_dir.is_absolute() {
-        return Err("sandbox directories must be absolute paths".to_owned());
-    }
-
-    sweep_direct_files(&cache_dir.join("import_tmp"));
-    sweep_direct_files(&cache_dir.join("export_tmp"));
-
-    let data_dir = files_dir.join("data");
-    let save_dir = files_dir.join(SAVE_DIR_NAME);
-    let config_dir = files_dir.join("config");
+    let (data_dir, save_dir, config_dir) = prepare_sandbox_for_staging(files_dir, cache_dir)?;
 
     let expected_stamp = match read_raw_file_utf8(res_mgr, STAMP_RAW_PATH)? {
         Some(text) => {
@@ -443,10 +476,7 @@ fn execute_staging(
 
     let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
     for (idx, (rel_path, dest, preserve_if_exists)) in resolved.into_iter().enumerate() {
-        let keep = preserve_if_exists
-            && dest
-                .try_exists()
-                .map_err(|err| format!("failed to inspect {}: {err}", dest.display()))?;
+        let keep = preserve_if_exists && dest_exists_nofollow(&dest)?;
         if !keep {
             let raw_path = format!("{RAWFILE_PREFIX}/{rel_path}");
             stream_raw_file_atomic(res_mgr, &raw_path, &dest, &mut chunk)?;
@@ -463,4 +493,99 @@ fn execute_staging(
     crate::platform::harmony::register_sandbox(files_dir.to_path_buf(), cache_dir.to_path_buf())?;
     runtime().on_game_ready(data_dir, save_dir, config_dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "wolf_ohos_staging_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_sandbox_paths_before_any_side_effects() {
+        let root = TempDir::new("traversal");
+        let files_dir = root.0.join("files");
+        let cache_dir = root.0.join("cache");
+        let import_tmp = cache_dir.join("import_tmp");
+        fs::create_dir_all(&import_tmp).expect("create import_tmp");
+        let sentinel = import_tmp.join("keep.me");
+        fs::write(&sentinel, b"keep").expect("write sentinel");
+
+        let dirty_cache = cache_dir.join("sub/../");
+        let dirty_files = files_dir.join("sub/..");
+        assert!(prepare_sandbox_for_staging(&dirty_files, &cache_dir).is_err());
+        assert!(prepare_sandbox_for_staging(&files_dir, &dirty_cache).is_err());
+        assert!(prepare_sandbox_for_staging(Path::new("rel/files"), &cache_dir).is_err());
+        assert!(prepare_sandbox_for_staging(&files_dir, Path::new("rel/cache")).is_err());
+
+        // No files were swept and no directories were created.
+        assert!(sentinel.is_file());
+        assert!(!files_dir.exists());
+    }
+
+    #[test]
+    fn write_file_atomic_uses_unique_temp_names_and_writes_payload() {
+        let root = TempDir::new("atomic_unique");
+        let dest = root.0.join("nested/file.bin");
+        let t1 = tmp_path_for(&dest);
+        let t2 = tmp_path_for(&dest);
+        assert_ne!(t1, t2);
+        assert!(t1
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(STAGING_TMP_SUFFIX)));
+
+        write_file_atomic(&dest, |f| f.write_all(b"hello")).expect("atomic write");
+        assert_eq!(fs::read(&dest).expect("read dest"), b"hello");
+    }
+
+    #[test]
+    fn preserve_if_exists_treats_dangling_symlink_as_existing() {
+        let root = TempDir::new("dangling_symlink");
+        let missing = root.0.join("does-not-exist.sav");
+        let dangling = root.0.join("System.sav");
+        std::os::unix::fs::symlink(&missing, &dangling).expect("create dangling symlink");
+
+        assert!(dest_exists_nofollow(&dangling).expect("inspect dangling"));
+        assert!(!dest_exists_nofollow(&missing).expect("inspect missing"));
+    }
+
+    #[test]
+    fn write_file_atomic_does_not_overwrite_symlink_target() {
+        let root = TempDir::new("symlink_target");
+        let victim = root.0.join("victim.txt");
+        fs::write(&victim, b"untouched").expect("write victim");
+        let dest = root.0.join("dest.txt");
+        std::os::unix::fs::symlink(&victim, &dest).expect("create symlink");
+
+        write_file_atomic(&dest, |f| f.write_all(b"replaced")).expect("atomic replace");
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+        assert!(!fs::symlink_metadata(&dest)
+            .expect("dest meta")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&dest).expect("read dest"), b"replaced");
+    }
 }

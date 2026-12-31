@@ -296,13 +296,20 @@ unsafe extern "C" fn napi_set_safe_area_insets(
                 return;
             }
         }
-        runtime().set_safe_area(SafeAreaPixels {
-            left: vals[0].max(0.0) as f32,
-            top: vals[1].max(0.0) as f32,
-            right: vals[2].max(0.0) as f32,
-            bottom: vals[3].max(0.0) as f32,
-            dpi: vals[4].max(0.0) as f32,
-        });
+        if !vals.iter().all(|v| v.is_finite()) {
+            log::warn("setSafeAreaInsets rejected non-finite value");
+            return;
+        }
+        runtime().set_safe_area(
+            SafeAreaPixels {
+                left: vals[0] as f32,
+                top: vals[1] as f32,
+                right: vals[2] as f32,
+                bottom: vals[3] as f32,
+                dpi: vals[4] as f32,
+            }
+            .sanitized(),
+        );
     }));
     // SAFETY: Called synchronously on the ArkTS JS thread.
     unsafe { napi_undefined(env) }

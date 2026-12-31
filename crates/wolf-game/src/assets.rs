@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,6 +32,9 @@ pub const PROBE_EXTENSIONS: [&str; 5] = ["png", "jpg", "bmp", "jpeg", "webp"];
 
 /// Refuse absurd dimensions early: a corrupt header must not ask for a 4 GiB buffer.
 pub const MAX_DIMENSION: u32 = 16_384;
+
+/// Hard upper bound for a single loose asset file read from disk (128 MiB).
+pub const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum per-image decode allocation budget passed to `image::Limits` (128 MiB).
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
@@ -1042,10 +1046,7 @@ impl Assets {
                 continue;
             }
             if let Some(path) = resolve_in_entry(entry, relative) {
-                let bytes = std::fs::read(&path).map_err(|source| AssetError::Io {
-                    name: requested.to_owned(),
-                    source,
-                })?;
+                let bytes = read_file_bounded(&path, requested, MAX_ASSET_BYTES)?;
                 return Ok(Some((bytes, AssetSource::External)));
             }
         }
@@ -1707,6 +1708,54 @@ fn snapshot_top_entries(path: &Path) -> Option<HashSet<String>> {
         entries.insert(lower);
     }
     Some(entries)
+}
+
+/// Reads a regular file from disk while enforcing `max_bytes` against both its
+/// reported metadata length and the actual byte stream read.
+fn read_file_bounded(path: &Path, requested: &str, max_bytes: u64) -> Result<Vec<u8>, AssetError> {
+    let file = std::fs::File::open(path).map_err(|source| AssetError::Io {
+        name: requested.to_owned(),
+        source,
+    })?;
+    let metadata = file.metadata().map_err(|source| AssetError::Io {
+        name: requested.to_owned(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(AssetError::Io {
+            name: requested.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "asset path is not a regular file",
+            ),
+        });
+    }
+    if metadata.len() > max_bytes {
+        return Err(AssetError::Io {
+            name: requested.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("asset exceeds {max_bytes} bytes"),
+            ),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| AssetError::Io {
+            name: requested.to_owned(),
+            source,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(AssetError::Io {
+            name: requested.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("asset exceeds {max_bytes} bytes"),
+            ),
+        });
+    }
+    Ok(bytes)
 }
 
 fn resolve_in_entry(entry: &RootEntry, relative: &str) -> Option<PathBuf> {
@@ -3619,6 +3668,59 @@ mod tests {
             assets.load_for_atlas_region("cg/scene01_depth4.png"),
             Err(AssetError::Delta { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_file_bounded_allows_normal_and_rejects_oversized_or_non_regular() {
+        let root = scratch_dir("read-file-bounded");
+        let dir = root.join("Picture");
+        std::fs::create_dir_all(&dir).expect("picture dir");
+        let file_path = dir.join("sample.bin");
+        let payload = b"bounded-asset-payload";
+        std::fs::write(&file_path, payload).expect("write sample");
+
+        // End-to-end read through Assets::read_raw succeeds for normal files.
+        let assets = Assets::new(&root);
+        assert_eq!(
+            assets.read_raw("Picture/sample.bin").expect("read_raw"),
+            payload
+        );
+
+        // Exact byte limit is allowed.
+        assert_eq!(
+            read_file_bounded(&file_path, "Picture/sample.bin", payload.len() as u64)
+                .expect("exact limit"),
+            payload
+        );
+
+        // One byte over the limit is rejected with InvalidData.
+        let err = read_file_bounded(&file_path, "Picture/sample.bin", payload.len() as u64 - 1)
+            .expect_err("oversized must fail");
+        match err {
+            AssetError::Io { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected AssetError::Io, got {other:?}"),
+        }
+
+        // Non-regular file (directory) is rejected: Unix opens it and trips
+        // `!metadata.is_file()` (InvalidInput); Windows denies opening a
+        // directory handle directly (PermissionDenied).
+        let err = read_file_bounded(&dir, "Picture", MAX_ASSET_BYTES)
+            .expect_err("directory must be rejected");
+        match err {
+            AssetError::Io { source, .. } => {
+                assert!(
+                    source.kind() == std::io::ErrorKind::InvalidInput
+                        || (cfg!(windows) && source.kind() == std::io::ErrorKind::PermissionDenied),
+                    "unexpected error kind for directory: {:?}",
+                    source.kind()
+                );
+            }
+            other => panic!("expected AssetError::Io, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

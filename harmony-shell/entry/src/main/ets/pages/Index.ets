@@ -10,6 +10,11 @@ const STATUS_POLL_MS: number = 200;
 const PICKER_POLL_MS: number = 350;
 const COPY_CHUNK_BYTES: number = 65536;
 const MAX_SAFE_NAME_LEN: number = 80;
+// Matches crates/wolf-shell/src/save_transfer.rs (`MAX_ARCHIVE_BYTES`).
+const MAX_ARCHIVE_BYTES: number = 64 * 1024 * 1024;
+const ERR_FILE_TOO_LARGE: string = 'file_too_large';
+// Matches crates/wolf-shell/src/android_entry.rs (`SAF_EXPORT_STAGING_FILENAME`).
+const SAF_EXPORT_STAGING_FILENAME: string = 'saf_export_pending.tmp';
 
 // Matches crates/wolf-shell/src/mobile_host.rs
 const PICKER_STATUS_OK: number = 0;
@@ -72,10 +77,110 @@ function sanitizeBaseName(rawName: string, fallbackName: string): string {
   return result;
 }
 
-function copyFileDescriptors(srcFd: number, dstFd: number): void {
+function isCleanAbsolutePath(path: string): boolean {
+  if (path.length === 0 || !path.startsWith('/')) {
+    return false;
+  }
+  if (path.includes('\0') || path.includes('\\') || path.includes('//')) {
+    return false;
+  }
+  const parts: Array<string> = path.split('/');
+  for (let i: number = 1; i < parts.length; i++) {
+    const part: string = parts[i];
+    if (part.length === 0 || part === '.' || part === '..') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripTrailingSlashes(path: string): string {
+  let end: number = path.length;
+  while (end > 1 && path.charAt(end - 1) === '/') {
+    end -= 1;
+  }
+  return path.substring(0, end);
+}
+
+function isValidExportStagedPath(stagedPath: string, cacheDir: string, filesDir: string): boolean {
+  if (!isCleanAbsolutePath(stagedPath)) {
+    return false;
+  }
+  const cleanCache: string = stripTrailingSlashes(cacheDir);
+  if (isCleanAbsolutePath(cleanCache)) {
+    const exportTmpPrefix: string = `${cleanCache}/export_tmp/`;
+    if (stagedPath.startsWith(exportTmpPrefix)) {
+      const leaf: string = stagedPath.substring(exportTmpPrefix.length);
+      if (leaf.length > 0 && !leaf.includes('/')) {
+        return true;
+      }
+    }
+  }
+  // Matches crates/wolf-shell/src/session.rs (`<config_dir>/saf_export_pending.tmp`)
+  // where crates/wolf-shell/src/ohos/staging.rs sets `config_dir = files_dir/config`.
+  const cleanFiles: string = stripTrailingSlashes(filesDir);
+  if (isCleanAbsolutePath(cleanFiles)) {
+    const sessionExportPath: string = `${cleanFiles}/config/${SAF_EXPORT_STAGING_FILENAME}`;
+    if (stagedPath === sessionExportPath) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ensureDirectoryNoSymlink(dirPath: string): void {
+  let stat: fileIo.Stat | undefined = undefined;
+  try {
+    stat = fileIo.lstatSync(dirPath);
+  } catch (_err) {
+    fileIo.mkdirSync(dirPath, true);
+    stat = fileIo.lstatSync(dirPath);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error('Staging directory is not a regular directory');
+  }
+}
+
+function assertNoSymlinkForCreate(path: string): void {
+  let stat: fileIo.Stat | undefined = undefined;
+  try {
+    stat = fileIo.lstatSync(path);
+  } catch (_err) {
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error('Refusing to overwrite symbolic link');
+  }
+  if (!stat.isFile()) {
+    throw new Error('Refusing to overwrite non-regular file');
+  }
+}
+
+function assertRegularFileNoSymlink(path: string): void {
+  const slashIdx: number = path.lastIndexOf('/');
+  if (slashIdx <= 0) {
+    throw new Error('Invalid staged file path');
+  }
+  const parentDir: string = path.substring(0, slashIdx);
+  const parentStat: fileIo.Stat = fileIo.lstatSync(parentDir);
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error('Staged export parent directory is not a regular directory');
+  }
+  const fileStat: fileIo.Stat = fileIo.lstatSync(path);
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new Error('Staged export path is not a regular file');
+  }
+}
+
+function copyFileDescriptors(srcFd: number, dstFd: number, maxBytes: number): void {
   const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_BYTES);
+  let totalBytes: number = 0;
   let bytesRead: number = fileIo.readSync(srcFd, buffer);
   while (bytesRead > 0) {
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      throw new Error(ERR_FILE_TOO_LARGE);
+    }
     let writtenTotal: number = 0;
     while (writtenTotal < bytesRead) {
       const chunk: ArrayBuffer = writtenTotal === 0 ? buffer : buffer.slice(writtenTotal, bytesRead);
@@ -125,8 +230,10 @@ struct Index {
   private pickerBusy: boolean = false;
 
   aboutToAppear(): void {
-    this.pollStatus();
-    this.schedulePoll(this.stage === 'ready' ? PICKER_POLL_MS : STATUS_POLL_MS);
+    const currentStage: HostStage = this.pollStatus();
+    if (currentStage !== 'error') {
+      this.schedulePoll(currentStage === 'ready' ? PICKER_POLL_MS : STATUS_POLL_MS);
+    }
   }
 
   aboutToDisappear(): void {
@@ -148,10 +255,16 @@ struct Index {
     this.clearPollTimer();
     this.pollIntervalMs = intervalMs;
     this.pollTimer = setInterval((): void => {
+      if (this.stage === 'error') {
+        this.clearPollTimer();
+        return;
+      }
       if (this.stage !== 'ready') {
         const currentStage: HostStage = this.pollStatus();
         if (currentStage === 'ready') {
           this.schedulePoll(PICKER_POLL_MS);
+        } else if (currentStage === 'error') {
+          this.clearPollTimer();
         }
       } else {
         this.pollPicker();
@@ -225,9 +338,6 @@ struct Index {
       AppStorage.get<common.UIAbilityContext>(ABILITY_CONTEXT_KEY);
     if (abilityContext === undefined) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'Missing UIAbilityContext for picker request %{public}d', requestId);
-      if (kind === 'export') {
-        unlinkBestEffort(stagedPathRaw);
-      }
       this.deliverResultSafe(requestId, 'Missing UIAbilityContext', PICKER_STATUS_ERROR);
       return;
     }
@@ -258,14 +368,17 @@ struct Index {
     requestId: number
   ): Promise<void> {
     let tmpPath: string = '';
+    let ownsTmpFile: boolean = false;
     let srcFile: fileIo.File | undefined = undefined;
     let dstFile: fileIo.File | undefined = undefined;
     let committed: boolean = false;
     try {
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(abilityContext);
+      // Omit fileSuffixFilters per @ohos.file.picker contract: default allows all files
+      // across API levels and device types (`.sav` has no system UTD; Rust validates contents).
       const selectOpts: picker.DocumentSelectOptions = {
-        maxSelectNumber: 1,
-        fileSuffixFilters: ['.sav', '.zip']
+        selectMode: picker.DocumentSelectMode.FILE,
+        maxSelectNumber: 1
       };
       const uris: Array<string> = await documentPicker.select(selectOpts);
       if (!uris || uris.length === 0) {
@@ -286,17 +399,19 @@ struct Index {
       }
 
       const safeName: string = sanitizeBaseName(rawName, 'import.sav');
-      const importDir: string = `${abilityContext.cacheDir}/import_tmp`;
-      if (!fileIo.accessSync(importDir)) {
-        fileIo.mkdirSync(importDir, true);
-      }
+      const importDir: string = `${stripTrailingSlashes(abilityContext.cacheDir)}/import_tmp`;
+      ensureDirectoryNoSymlink(importDir);
 
-      tmpPath = `${importDir}/${requestId}_${safeName}`;
+      const nonce: string = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+      const candidatePath: string = `${importDir}/${requestId}_${nonce}_${safeName}`;
+      assertNoSymlinkForCreate(candidatePath);
+      tmpPath = candidatePath;
+      ownsTmpFile = true;
       dstFile = fileIo.openSync(
         tmpPath,
-        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
+        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.NOFOLLOW
       );
-      copyFileDescriptors(srcFile.fd, dstFile.fd);
+      copyFileDescriptors(srcFile.fd, dstFile.fd, MAX_ARCHIVE_BYTES);
       closeBestEffort(dstFile);
       dstFile = undefined;
       closeBestEffort(srcFile);
@@ -309,13 +424,17 @@ struct Index {
       dstFile = undefined;
       closeBestEffort(srcFile);
       srcFile = undefined;
-      unlinkBestEffort(tmpPath);
-      hilog.error(LOG_DOMAIN, LOG_TAG, 'Import picker failed: %{public}s', String(err));
-      this.deliverResultSafe(requestId, String(err), PICKER_STATUS_ERROR);
+      if (ownsTmpFile) {
+        unlinkBestEffort(tmpPath);
+      }
+      const rawErr: string = String(err);
+      const errPayload: string = rawErr.includes(ERR_FILE_TOO_LARGE) ? ERR_FILE_TOO_LARGE : rawErr;
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'Import picker failed: %{public}s', rawErr);
+      this.deliverResultSafe(requestId, errPayload, PICKER_STATUS_ERROR);
     } finally {
       closeBestEffort(dstFile);
       closeBestEffort(srcFile);
-      if (!committed) {
+      if (ownsTmpFile && !committed) {
         unlinkBestEffort(tmpPath);
       }
       this.pickerBusy = false;
@@ -330,10 +449,16 @@ struct Index {
   ): Promise<void> {
     let srcFile: fileIo.File | undefined = undefined;
     let dstFile: fileIo.File | undefined = undefined;
+    let stagedPathValid: boolean = false;
     try {
       if (stagedPath.length === 0) {
         throw new Error('Missing stagedPath for export');
       }
+      if (!isValidExportStagedPath(stagedPath, abilityContext.cacheDir, abilityContext.filesDir)) {
+        throw new Error('Invalid stagedPath for export');
+      }
+      stagedPathValid = true;
+      assertRegularFileNoSymlink(stagedPath);
 
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(abilityContext);
       const saveOpts: picker.DocumentSaveOptions = {
@@ -341,22 +466,21 @@ struct Index {
       };
       const uris: Array<string> = await documentPicker.save(saveOpts);
       if (!uris || uris.length === 0) {
-        unlinkBestEffort(stagedPath);
         this.deliverResultSafe(requestId, '', PICKER_STATUS_CANCELLED);
         return;
       }
 
-      srcFile = fileIo.openSync(stagedPath, fileIo.OpenMode.READ_ONLY);
+      assertRegularFileNoSymlink(stagedPath);
+      srcFile = fileIo.openSync(stagedPath, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.NOFOLLOW);
       dstFile = fileIo.openSync(
         uris[0],
         fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
       );
-      copyFileDescriptors(srcFile.fd, dstFile.fd);
+      copyFileDescriptors(srcFile.fd, dstFile.fd, MAX_ARCHIVE_BYTES);
       closeBestEffort(dstFile);
       dstFile = undefined;
       closeBestEffort(srcFile);
       srcFile = undefined;
-      unlinkBestEffort(stagedPath);
 
       this.deliverResultSafe(requestId, '', PICKER_STATUS_OK);
     } catch (err) {
@@ -364,13 +488,14 @@ struct Index {
       dstFile = undefined;
       closeBestEffort(srcFile);
       srcFile = undefined;
-      unlinkBestEffort(stagedPath);
       hilog.error(LOG_DOMAIN, LOG_TAG, 'Export picker failed: %{public}s', String(err));
       this.deliverResultSafe(requestId, String(err), PICKER_STATUS_ERROR);
     } finally {
       closeBestEffort(dstFile);
       closeBestEffort(srcFile);
-      unlinkBestEffort(stagedPath);
+      if (stagedPathValid) {
+        unlinkBestEffort(stagedPath);
+      }
       this.pickerBusy = false;
     }
   }

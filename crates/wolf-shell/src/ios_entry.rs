@@ -329,68 +329,95 @@ mod imp {
         Ok(())
     }
 
+    fn catch_ffi_panic<T, F: FnOnce() -> T>(name: &str, fallback: T, f: F) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => value,
+            Err(_) => {
+                // Write fixed byte slices directly to avoid allocation or formatting panics.
+                let mut stderr = std::io::stderr();
+                let _ = std::io::Write::write_all(&mut stderr, b"[wolf-shell] panic caught in ");
+                let _ = std::io::Write::write_all(&mut stderr, name.as_bytes());
+                let _ = std::io::Write::write_all(&mut stderr, b"\n");
+                fallback
+            }
+        }
+    }
+
     #[no_mangle]
     pub extern "C" fn wolf_ios_set_safe_area_insets(left: i32, top: i32, right: i32, bottom: i32) {
-        let mut bridge = lock_host_bridge();
-        bridge.set_safe_area_insets(crate::mobile_host::SafeAreaInsets {
-            left,
-            top,
-            right,
-            bottom,
+        catch_ffi_panic("wolf_ios_set_safe_area_insets", (), || {
+            let mut bridge = lock_host_bridge();
+            bridge.set_safe_area_insets(crate::mobile_host::SafeAreaInsets {
+                left,
+                top,
+                right,
+                bottom,
+            });
         });
     }
 
     #[no_mangle]
     pub extern "C" fn wolf_ios_notify_lifecycle(state: i32) {
-        let mut bridge = lock_host_bridge();
-        bridge.apply_ios_lifecycle(state);
+        catch_ffi_panic("wolf_ios_notify_lifecycle", (), || {
+            let mut bridge = lock_host_bridge();
+            bridge.apply_ios_lifecycle(state);
+        });
     }
 
     #[no_mangle]
     pub extern "C" fn wolf_ios_notify_audio_interruption(began: bool, should_resume: bool) {
-        let mut bridge = lock_host_bridge();
-        bridge.notify_audio_interruption(began, should_resume);
+        catch_ffi_panic("wolf_ios_notify_audio_interruption", (), || {
+            let mut bridge = lock_host_bridge();
+            bridge.notify_audio_interruption(began, should_resume);
+        });
     }
 
     #[no_mangle]
     pub extern "C" fn wolf_ios_notify_audio_route_lost() {
-        let mut bridge = lock_host_bridge();
-        bridge.notify_audio_route_lost();
+        catch_ffi_panic("wolf_ios_notify_audio_route_lost", (), || {
+            let mut bridge = lock_host_bridge();
+            bridge.notify_audio_route_lost();
+        });
     }
 
     #[no_mangle]
     pub extern "C" fn wolf_ios_picker_result(request_id: u64, path: *const c_char, status: i32) {
-        let path_str = if path.is_null() {
-            String::new()
-        } else {
-            // SAFETY: ObjC caller passes a NUL-terminated UTF-8 string (or NULL) that
-            // stays alive for the duration of this synchronous call; copied immediately.
-            unsafe { CStr::from_ptr(path) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        deliver_ios_picker_callback(request_id, path_str, status);
+        catch_ffi_panic("wolf_ios_picker_result", (), || {
+            let path_str = if path.is_null() {
+                String::new()
+            } else {
+                // SAFETY: ObjC caller passes a NUL-terminated UTF-8 string (or NULL) that
+                // stays alive for the duration of this synchronous call; copied immediately.
+                unsafe { CStr::from_ptr(path) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            deliver_ios_picker_callback(request_id, path_str, status);
+        });
     }
 
     #[no_mangle]
     pub extern "C" fn wolf_shell_ios_main() -> i32 {
-        let data_root = data_root_dir();
-        let home = home_dir();
-        let opts = build_ios_launch_options(data_root.clone(), &home);
-        let config_dir = opts
-            .config_dir
-            .clone()
-            .unwrap_or_else(|| super::ios_config_dir(&home));
-        let _ = std::fs::create_dir_all(&config_dir);
+        catch_ffi_panic("wolf_shell_ios_main", 1, || {
+            let data_root = data_root_dir();
+            let home = home_dir();
+            let opts = build_ios_launch_options(data_root.clone(), &home);
+            let config_dir = opts
+                .config_dir
+                .clone()
+                .unwrap_or_else(|| super::ios_config_dir(&home));
+            let _ = std::fs::create_dir_all(&config_dir);
 
-        match crate::app::run_ios(opts) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("[wolf-shell] iOS shell failed: {err}");
-                let _ = std::fs::write(config_dir.join("ios_last_error.txt"), format!("{err}\n"));
-                1
+            match crate::app::run_ios(opts) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("[wolf-shell] iOS shell failed: {err}");
+                    let _ =
+                        std::fs::write(config_dir.join("ios_last_error.txt"), format!("{err}\n"));
+                    1
+                }
             }
-        }
+        })
     }
 }
 

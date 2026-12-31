@@ -40,6 +40,12 @@ pub const BASE_FONT_PX: f32 = 16.0;
 pub const TEXT_INSET: f32 = 8.0;
 /// Minimum touch width of an ordinary choice panel, in logical pixels.
 pub const MIN_PANEL_WIDTH: f32 = 240.0;
+/// Extra horizontal advance factor for wide glyphs in bold (weight 700) choice rows.
+///
+/// System CJK fonts on mobile/OHOS can render bold glyphs slightly wider than 1.0 em;
+/// without this allowance `glyphon`'s `WordOrGlyph` layout wraps the trailing character
+/// onto a second line where the next row clips it.
+const BOLD_WIDE_WIDTH_FACTOR: f32 = 1.12;
 /// Distance from the panel's top edge to the first option row.
 ///
 /// The retail panels put the first row's ink 9 px below the border and the glyph's own
@@ -154,11 +160,27 @@ pub fn text_width_at(text: &str, font_px: f32) -> f32 {
     text.chars().map(|ch| advance_at(ch, font_px)).sum()
 }
 
+/// Conservative single-line width for bold choice rows (wide glyphs scaled by
+/// [`BOLD_WIDE_WIDTH_FACTOR`]; half-width ASCII keeps exact `0.5 * font_px`).
+fn choice_text_width_at(text: &str, font_px: f32) -> f32 {
+    text.chars()
+        .map(|ch| {
+            let base = advance_at(ch, font_px);
+            if is_wide(ch) {
+                base * BOLD_WIDE_WIDTH_FACTOR
+            } else {
+                base
+            }
+        })
+        .sum()
+}
+
 /// Panel size in logical pixels, rounded so every row lands on a whole pixel.
 ///
-/// The width is the widest option measured at the size the text pass actually draws,
-/// plus the cursor column and the frame padding. A flat per-character estimate is what
-/// broke CJK: a full-width glyph is one em, not half of one.
+/// The width is the widest option measured at the size the text pass actually draws
+/// (with bold expansion for wide glyphs), plus the frame padding, clamped to
+/// [`SCREEN_W`]. A flat per-character estimate is what broke CJK: a full-width glyph
+/// is one em, not half of one.
 fn size(options: &[String], font_px: f32) -> (f32, f32) {
     size_for(options, font_px, false)
 }
@@ -169,7 +191,7 @@ fn size_for(options: &[String], font_px: f32, touch: bool) -> (f32, f32) {
     // the raw keys clipped them. `option_label` is the identity for every other prompt.
     let widest = options
         .iter()
-        .map(|option| text_width_at(option_label(option).as_ref(), font_px))
+        .map(|option| choice_text_width_at(option_label(option).as_ref(), font_px))
         .fold(0.0_f32, f32::max);
     let mut width = widest + TEXT_INSET * 2.0 + 4.0;
     // Short confirmations ("是"/"否") were only 30-40 px wide in the retail
@@ -178,6 +200,7 @@ fn size_for(options: &[String], font_px: f32, touch: bool) -> (f32, f32) {
     if !is_title_image_menu(options) {
         width = width.max(MIN_PANEL_WIDTH);
     }
+    width = width.min(SCREEN_W as f32);
     let rows = options.len().max(1) as f32;
     (
         width.round(),
@@ -472,6 +495,13 @@ fn draw_for_paged<P: AtlasPacker>(
         if touch {
             rect[1] += ((rect[3] - layout.font_px) / 2.0).max(0.0);
         }
+        // Grant the right inset margin inside the 3 px window frame as extra wrap
+        // slack so bold glyphs never drop their last character onto a second line.
+        let panel_inner_right =
+            (layout.rect[0] + layout.rect[2] - window::CORNER as f32).min(SCREEN_W as f32);
+        let extra = (TEXT_INSET - window::CORNER as f32).max(0.0);
+        let right = (rect[0] + rect[2] + extra).min(panel_inner_right);
+        rect[2] = (right - rect[0]).max(rect[2]);
         texts.push(TextQuad {
             number: window::PANEL_PICTURE,
             text: option_label(option).into_owned(),
@@ -826,5 +856,125 @@ mod tests {
                 [10.0, 500.0, 240.0, 52.0],
             ]
         );
+    }
+
+    #[test]
+    fn twelve_char_bold_cjk_choice_fits_without_wrapping_in_normal_and_touch() {
+        let opts = vec![
+            "看起来还有很长的路要走啊".to_owned(),
+            "是山顶！".to_owned(),
+            "继续前进".to_owned(),
+            "先休息一下".to_owned(),
+        ];
+        assert_eq!(text_width(&opts[0]), 12.0 * TEXT_PX);
+        let raw_panel_w = text_width(&opts[0]) + TEXT_INSET * 2.0 + 4.0;
+        let bold_text_w = 12.0 * TEXT_PX * BOLD_WIDE_WIDTH_FACTOR;
+
+        for (touch, expected_pitch) in [(false, 27.0), (true, TOUCH_LINE_PITCH)] {
+            let panel = layout_at_sized_touch(&opts, 0, 0, 0, TEXT_PX, touch, None)
+                .expect("four-choice panel");
+            assert!(
+                panel.rect[2] > raw_panel_w,
+                "touch={touch}: panel width {} must exceed unpadded bold width {raw_panel_w}",
+                panel.rect[2]
+            );
+            assert!(
+                panel.lines[0][2] >= bold_text_w,
+                "touch={touch}: row width {} must fit bold estimate {bold_text_w}",
+                panel.lines[0][2]
+            );
+            assert_eq!(panel.rect[3], ROW_TOP + 4.0 * expected_pitch);
+            assert_eq!(panel.lines[0][3], expected_pitch);
+            assert_eq!(panel.lines[1][1] - panel.lines[0][1], expected_pitch);
+            assert!(panel.rect[0] >= 0.0 && panel.rect[0] + panel.rect[2] <= SCREEN_W as f32);
+
+            let mut atlas = Atlas::new();
+            let mut assets = Assets::new("no-such-root");
+            let (_, texts) = overlay_at_sized_touch(
+                &mut atlas,
+                &mut assets,
+                &opts,
+                0,
+                0,
+                0,
+                TEXT_PX,
+                touch,
+                None,
+            )
+            .expect("four-choice overlay");
+            assert_eq!(texts.len(), 4);
+            assert_eq!(texts[0].text, "看起来还有很长的路要走啊");
+            assert_eq!(texts[0].weight, 700);
+            assert!(
+                texts[0].rect[2] > bold_text_w,
+                "touch={touch}: text quad width {} must clear bold estimate {bold_text_w}",
+                texts[0].rect[2]
+            );
+            assert!(
+                texts[0].rect[0] + texts[0].rect[2]
+                    <= panel.rect[0] + panel.rect[2] - window::CORNER as f32,
+                "touch={touch}: text quad must stay inside the window frame"
+            );
+            let expected_y = if touch {
+                panel.lines[0][1] + (expected_pitch - TEXT_PX) / 2.0
+            } else {
+                panel.lines[0][1]
+            };
+            assert_eq!(texts[0].rect[1], expected_y);
+            assert_eq!(texts[0].rect[3], expected_pitch);
+        }
+    }
+
+    #[test]
+    fn very_long_cjk_choice_clamps_to_screen_width() {
+        let long = vec!["很".repeat(50)];
+        for touch in [false, true] {
+            let panel = layout_at_sized_touch(&long, 0, 0, 0, TEXT_PX, touch, None)
+                .expect("clamped long CJK panel");
+            assert_eq!(panel.rect[2], SCREEN_W as f32);
+            assert_eq!(panel.rect[0], 0.0);
+            assert_eq!(panel.lines[0][0], TEXT_INSET);
+            assert_eq!(panel.lines[0][2], SCREEN_W as f32 - TEXT_INSET * 2.0);
+
+            let mut atlas = Atlas::new();
+            let mut assets = Assets::new("no-such-root");
+            let (_, texts) = overlay_at_sized_touch(
+                &mut atlas,
+                &mut assets,
+                &long,
+                0,
+                0,
+                0,
+                TEXT_PX,
+                touch,
+                None,
+            )
+            .expect("clamped long CJK overlay");
+            assert_eq!(texts.len(), 1);
+            assert!(
+                texts[0].rect[0] + texts[0].rect[2] <= SCREEN_W as f32 - window::CORNER as f32,
+                "touch={touch}: clamped text quad must stay inside screen border"
+            );
+        }
+    }
+
+    #[test]
+    fn eleven_char_cjk_choice_expands_past_min_width_while_short_choices_stay_min() {
+        let eleven = vec!["一二三四五六七八九十甲".to_owned()];
+        let panel_11 = layout(&eleven, 0);
+        assert!(
+            panel_11.rect[2] > MIN_PANEL_WIDTH,
+            "11-char bold CJK must widen past MIN_PANEL_WIDTH, got {}",
+            panel_11.rect[2]
+        );
+        assert!(panel_11.lines[0][2] >= 11.0 * TEXT_PX * BOLD_WIDE_WIDTH_FACTOR);
+
+        for short in ["a", "已经这个时间了", "微风吹拂而过的麦田"] {
+            let panel = layout(&[short.to_owned()], 0);
+            assert_eq!(
+                panel.rect[2], MIN_PANEL_WIDTH,
+                "short choice {short:?} should remain at MIN_PANEL_WIDTH"
+            );
+        }
     }
 }

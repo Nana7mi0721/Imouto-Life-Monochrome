@@ -72,7 +72,19 @@ pub const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 /// Refuse entries that claim an implausible decoded size.
 ///
 /// Large background plates are the biggest assets and stay far below this.
+/// Mobile builds tighten the cap to reduce OOM risk on constrained devices.
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+const MAX_ENTRY_RAW_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 const MAX_ENTRY_RAW_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum allowed floor for zstd entry expansion checks (1 MiB), aligned with
+/// DXArchive so small solid-colour or silent assets remain readable.
+const ZSTD_RATIO_FLOOR: u64 = 1024 * 1024;
+
+/// Maximum decompression ratio allowed for a zstd entry body, aligned with
+/// DXArchive's `MAX_ENTRY_EXPANSION_RATIO`.
+const MAX_ZSTD_EXPANSION_RATIO: u64 = crate::dxarchive::MAX_ENTRY_EXPANSION_RATIO as u64;
 
 /// Below this size zstd's frame overhead usually outweighs the saving.
 pub const ZSTD_MIN_BYTES: usize = 128;
@@ -201,6 +213,32 @@ fn io_error(path: &Path, source: std::io::Error) -> MediaPackError {
         path: path.to_path_buf(),
         source,
     }
+}
+
+fn check_zstd_bounds(path: &str, stored_size: u64, raw_size: u64) -> Result<(), MediaPackError> {
+    if raw_size < ZSTD_MIN_BYTES as u64 {
+        return Err(corrupt(format!(
+            "{path} declares an implausibly small zstd body"
+        )));
+    }
+    if stored_size == 0 {
+        return Err(corrupt(format!("{path} declares an empty zstd body")));
+    }
+    if stored_size > raw_size {
+        return Err(corrupt(format!(
+            "{path} stores {stored_size} zstd byte(s), exceeding declared raw size {raw_size}"
+        )));
+    }
+    let max_expected = stored_size
+        .max(1024)
+        .saturating_mul(MAX_ZSTD_EXPANSION_RATIO)
+        .max(ZSTD_RATIO_FLOOR);
+    if raw_size > max_expected {
+        return Err(corrupt(format!(
+            "{path} declares a {raw_size}-byte body, exceeding max zstd expansion bound {max_expected} for {stored_size} stored byte(s)"
+        )));
+    }
+    Ok(())
 }
 
 /// The canonical path rules shared by the writer and the reader.
@@ -612,13 +650,22 @@ impl MediaPack {
 
     fn read_entry(&self, index: usize) -> Result<Option<Vec<u8>>, MediaPackError> {
         let entry = &self.entries[index];
-        // Re-check the Store invariant at the point of use before reserving the
-        // body buffer (parse_index already enforces it for opened packs).
+        // Re-check codec invariants at the point of use before reserving the
+        // body buffer (parse_index already enforces them for opened packs).
         if entry.codec == BodyCodec::Store && entry.size != entry.raw_size {
             return Err(corrupt(format!(
                 "{} stores {} bytes but declares a {} byte body",
                 entry.path, entry.size, entry.raw_size
             )));
+        }
+        if entry.raw_size > MAX_ENTRY_RAW_BYTES {
+            return Err(corrupt(format!(
+                "{} declares a {}-byte body, above the {MAX_ENTRY_RAW_BYTES}-byte limit",
+                entry.path, entry.raw_size
+            )));
+        }
+        if entry.codec == BodyCodec::Zstd {
+            check_zstd_bounds(&entry.path, entry.size, entry.raw_size)?;
         }
         if entry.size > MAX_ENTRY_RAW_BYTES {
             return Err(corrupt(format!(
@@ -748,15 +795,13 @@ fn parse_index(
                 "{path} stores {size} bytes but declares a {raw_size} byte body"
             )));
         }
-        if codec == BodyCodec::Zstd && raw_size < ZSTD_MIN_BYTES as u64 {
-            return Err(corrupt(format!(
-                "{path} declares an implausibly small zstd body"
-            )));
-        }
         if raw_size > MAX_ENTRY_RAW_BYTES {
             return Err(corrupt(format!(
                 "{path} declares a {raw_size}-byte body, above the {MAX_ENTRY_RAW_BYTES}-byte limit"
             )));
+        }
+        if codec == BodyCodec::Zstd {
+            check_zstd_bounds(&path, size, raw_size)?;
         }
         if !seen.insert(lower_path(&path)) {
             return Err(MediaPackError::DuplicatePath { path });
@@ -1773,6 +1818,95 @@ mod tests {
             pack.read("Picture/entry_066.bin"),
             Err(MediaPackError::CrcMismatch { .. })
         ));
+    }
+
+    fn zstd_index(stored_size: u64, raw_size: u64) -> Vec<u8> {
+        let path = "Picture/zstd.png";
+        let mut index = Vec::new();
+        index.extend_from_slice(
+            &u16::try_from(path.len())
+                .expect("path length")
+                .to_le_bytes(),
+        );
+        index.extend_from_slice(&32u64.to_le_bytes());
+        index.extend_from_slice(&stored_size.to_le_bytes());
+        index.extend_from_slice(&raw_size.to_le_bytes());
+        index.extend_from_slice(&0u32.to_le_bytes());
+        index.push(BodyCodec::Zstd as u8);
+        index.push(0);
+        index.extend_from_slice(path.as_bytes());
+        index
+    }
+
+    #[test]
+    fn zstd_entries_reject_invalid_sizes_and_extreme_expansion_ratios() {
+        // stored_size > raw_size must be rejected.
+        let index = zstd_index(512, 256);
+        let error = parse_index(&index, 1, 1024, VERSION)
+            .expect_err("zstd stored_size > raw_size must be rejected");
+        assert!(matches!(error, MediaPackError::Corrupt { .. }));
+
+        // Empty zstd body must be rejected.
+        let index = zstd_index(0, 256);
+        let error =
+            parse_index(&index, 1, 1024, VERSION).expect_err("empty zstd body must be rejected");
+        assert!(matches!(error, MediaPackError::Corrupt { .. }));
+
+        // Below ZSTD_MIN_BYTES must be rejected.
+        let index = zstd_index(32, (ZSTD_MIN_BYTES - 1) as u64);
+        let error =
+            parse_index(&index, 1, 1024, VERSION).expect_err("tiny zstd raw_size must be rejected");
+        assert!(matches!(error, MediaPackError::Corrupt { .. }));
+
+        // Small compressible asset expanding to <= 1 MiB floor stays valid.
+        let index = zstd_index(64, ZSTD_RATIO_FLOOR);
+        assert!(parse_index(&index, 1, 1024, VERSION).is_ok());
+
+        // Expanding past the 1 MiB floor for a tiny stream must be rejected.
+        let index = zstd_index(64, ZSTD_RATIO_FLOOR + 1);
+        let error = parse_index(&index, 1, 1024, VERSION)
+            .expect_err("zstd expansion above floor must be rejected");
+        assert!(matches!(error, MediaPackError::Corrupt { .. }));
+
+        // Above the floor, expansion at exactly 512x passes and 512x + 1 fails.
+        let stored = 4096u64;
+        let max_raw = stored * MAX_ZSTD_EXPANSION_RATIO;
+        assert!(parse_index(&zstd_index(stored, max_raw), 1, 8192, VERSION).is_ok());
+        let error = parse_index(&zstd_index(stored, max_raw + 1), 1, 8192, VERSION)
+            .expect_err("zstd expansion above ratio cap must be rejected");
+        assert!(matches!(error, MediaPackError::Corrupt { .. }));
+    }
+
+    #[test]
+    fn zstd_read_entry_rechecks_bounds_before_allocating() {
+        let cases = [
+            (512u64, 256u64),
+            (0u64, 256u64),
+            (64u64, ZSTD_RATIO_FLOOR + 1),
+            (64u64, MAX_ENTRY_RAW_BYTES + 1),
+        ];
+        for (stored_size, raw_size) in cases {
+            let mut by_lower_path = HashMap::new();
+            by_lower_path.insert("picture/bad.bin".to_owned(), 0);
+            let pack = MediaPack {
+                path: PathBuf::from("synthetic.pak"),
+                source: Mutex::new(Box::new(CursorSource(std::io::Cursor::new(Vec::new())))),
+                entries: vec![Entry {
+                    path: "Picture/bad.bin".to_owned(),
+                    offset: HEADER_SIZE,
+                    size: stored_size,
+                    raw_size,
+                    crc: 0,
+                    codec: BodyCodec::Zstd,
+                }],
+                by_lower_path,
+                verified_crc: Box::new([AtomicU64::new(0)]),
+            };
+            let error = pack
+                .read_entry(0)
+                .expect_err("read_entry must reject invalid zstd bounds before allocating");
+            assert!(matches!(error, MediaPackError::Corrupt { .. }));
+        }
     }
 
     #[test]

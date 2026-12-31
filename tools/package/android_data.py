@@ -28,6 +28,10 @@ import release_data  # noqa: E402
 
 MANIFEST_FILENAME = "android_data_manifest.json"
 BLOB_SUFFIX = ".blob"
+MAX_PCK_BYTES = 256 * 1024 * 1024
+MAX_PCK_ENTRIES = 100_000
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 # Android's asset packer stores ".cfb" uncompressed. The media pack is already
 # zstd-compressed and will be read with random seeks from the APK, so keeping
 # that suffix avoids deflating 100+ MB just to inflate it again on every seek.
@@ -308,8 +312,33 @@ def stage_android_data(
         print("excluded Android retail font files: " + ", ".join(excluded_fonts))
 
 
+def _read_zip_entry_bounded(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    limit: int,
+    label: str,
+) -> bytes:
+    """Read a ZIP member with central-directory and streaming byte caps."""
+    if info.file_size > limit:
+        fail(f"{label} exceeds size limit ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(info) as stream:
+        while True:
+            chunk = stream.read(min(CHUNK_SIZE, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                fail(f"{label} decompressed size exceeds limit ({limit} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def parse_pck_entries(data: bytes, source_label: str) -> set[str]:
     """Extract UTF-8 file paths from a Godot 4 PCK blob (standalone or embedded)."""
+    if len(data) > MAX_PCK_BYTES:
+        fail(f"PCK blob exceeds size limit ({MAX_PCK_BYTES} bytes) in {source_label}")
     if len(data) < 36:
         fail(f"PCK blob too small in {source_label}")
 
@@ -318,7 +347,7 @@ def parse_pck_entries(data: bytes, source_label: str) -> set[str]:
     elif data[-4:] == b"GDPC":
         packed_size = struct.unpack_from("<Q", data, len(data) - 12)[0]
         start = len(data) - packed_size - 12
-        if start < 0 or data[start : start + 4] != b"GDPC":
+        if start < 0 or start + 36 > len(data) or data[start : start + 4] != b"GDPC":
             fail(f"invalid embedded PCK header in {source_label}")
     else:
         fail(f"missing GDPC header in {source_label}")
@@ -337,7 +366,11 @@ def parse_pck_entries(data: bytes, source_label: str) -> set[str]:
         fail(f"PCK directory offset out of range in {source_label}")
 
     count = struct.unpack_from("<I", data, directory)[0]
+    if count > MAX_PCK_ENTRIES:
+        fail(f"PCK entry count {count} exceeds limit ({MAX_PCK_ENTRIES}) in {source_label}")
     position = directory + 4
+    if count * 41 > len(data) - position:
+        fail(f"truncated PCK directory in {source_label}")
     names: set[str] = set()
     for _ in range(count):
         if position + 4 > len(data):
@@ -394,7 +427,9 @@ def verify_apk(apk_path: Path, require_so: bool) -> None:
                     rel_asset = name[len("assets/") :]
                     asset_paths.add(rel_asset)
                     if rel_asset.lower().endswith(".pck"):
-                        pck_bytes = archive.read(name)
+                        pck_bytes = _read_zip_entry_bounded(
+                            archive, zip_entries[name], MAX_PCK_BYTES, name
+                        )
                         pck_asset_paths.update(parse_pck_entries(pck_bytes, name))
 
             all_assets = asset_paths | pck_asset_paths
@@ -459,9 +494,13 @@ def verify_apk(apk_path: Path, require_so: bool) -> None:
             manifest_count: int | None = None
             if manifest_zip_key in zip_entries:
                 try:
-                    manifest_doc = json.loads(
-                        archive.read(manifest_zip_key).decode("utf-8")
+                    manifest_bytes = _read_zip_entry_bounded(
+                        archive,
+                        zip_entries[manifest_zip_key],
+                        MAX_MANIFEST_BYTES,
+                        manifest_zip_key,
                     )
+                    manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
                     fail(f"invalid {manifest_zip_key} inside APK: {error}")
 

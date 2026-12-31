@@ -15,6 +15,10 @@ struct Quad {
     centre: vec2<f32>,
     // Half extent of the logical image in NDC (always positive).
     half: vec2<f32>,
+    // flags.x != 0u when sampling a raw Rgba8Unorm view into an sRGB swapchain
+    // (adapters lacking DownlevelFlags::VIEW_FORMATS): decode sRGB -> linear
+    // before the swapchain attachment encodes linear -> sRGB.
+    flags: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> quad: Quad;
@@ -25,6 +29,22 @@ struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if x <= 0.04045 {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b),
+    );
+}
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -45,12 +65,16 @@ fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // Plain copy: the frame is Rgba8Unorm and the swapchain is a NON-sRGB
-    // format whenever the backend offers one, so these bytes land on screen
-    // unchanged -- which is what makes the window and the retail screenshot
-    // agree. On an sRGB-only swapchain the caller samples an sRGB view of the
-    // frame instead (sample-decode + write-encode is the identity), so either
-    // way this line stays a copy. The nearest sampler plus a ClampToEdge address
-    // mode means uv == 1.0 lands on the last texel, not on a wrapped neighbour.
-    return textureSample(src_tex, src_smp, in.uv);
+    // Plain copy on non-sRGB swapchains and on sRGB swapchains when the caller
+    // can bind an Rgba8UnormSrgb view (sample-decode + write-encode is the
+    // identity). When DownlevelFlags::VIEW_FORMATS is unavailable on an sRGB
+    // swapchain, quad.flags.x is set so we decode sRGB -> linear explicitly
+    // and avoid double gamma encoding. The nearest sampler plus a ClampToEdge
+    // address mode means uv == 1.0 lands on the last texel, not on a wrapped
+    // neighbour.
+    let sample = textureSample(src_tex, src_smp, in.uv);
+    if quad.flags.x != 0u {
+        return vec4<f32>(srgb_to_linear(sample.rgb), sample.a);
+    }
+    return sample;
 }

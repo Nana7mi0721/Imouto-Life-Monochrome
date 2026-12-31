@@ -22,8 +22,27 @@ MANIFEST_NAME = "_wolf_manifest.txt"
 STAMP_NAME = "_wolf_stamp.txt"
 TARGET = probe.TARGET
 SAVE_DIR = ROOT / "work/Data/Save"
+DEFAULT_MEDIA_PAK = ROOT / "work/out/android/media.pak"
+DEFAULT_RELEASE_MANIFEST = ROOT / "tools/package/release-data.manifest"
+RELEASE_DATA_TOOL = ROOT / "tools/package/release_data.py"
+MEDIA_PREFIXES = (
+    "Picture/",
+    "cg/",
+    "BGM/",
+    "SE/",
+    "CharaChip/",
+    "SystemFile/",
+    "BalloonBase_CafeLatte/",
+)
+MEDIA_PREFIXES_LOWER = tuple(prefix.casefold() for prefix in MEDIA_PREFIXES)
+EXCLUDED_FONTS = (
+    "◆GenJyuuGothicX-P-Bold.ttf",
+    "07やさしさゴシックボールド.ttf",
+)
+EXCLUDED_FONTS_LOWER = frozenset(name.casefold() for name in EXCLUDED_FONTS)
 RETAIL_SYSTEM_SAV_SHA256 = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
 SAVEDATA_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
+CMD_META_RE = re.compile(r'[&|^%!<>";\r\n\0]')
 
 
 def sha256_file(path: Path) -> str:
@@ -119,7 +138,38 @@ def resolve_game_data_dir(explicit: str | None, allow_empty: bool) -> Path | Non
     )
 
 
-def should_include_rel_path(rel_posix: str) -> bool:
+def resolve_media_pak(
+    explicit: str | None,
+    data_dir: Path | None,
+    *,
+    no_media_pak: bool = False,
+) -> Path | None:
+    if no_media_pak:
+        if explicit is not None:
+            raise RuntimeError("Cannot combine --media-pak with --no-media-pak.")
+        return None
+    if explicit is not None:
+        candidate = Path(explicit).expanduser().resolve()
+        if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size <= 0:
+            raise RuntimeError(f"--media-pak is missing, empty, or a symlink: {candidate}")
+        return candidate
+    if data_dir is not None:
+        local = data_dir / "media.pak"
+        if local.is_symlink():
+            raise RuntimeError(f"Refusing to use symlink media.pak: {local}")
+        if local.is_file() and local.stat().st_size > 0:
+            return local
+    if DEFAULT_MEDIA_PAK.is_file() and not DEFAULT_MEDIA_PAK.is_symlink() and DEFAULT_MEDIA_PAK.stat().st_size > 0:
+        return DEFAULT_MEDIA_PAK
+    return None
+
+
+def should_include_rel_path(
+    rel_posix: str,
+    *,
+    exclude_media: bool = False,
+    exclude_fonts: bool = False,
+) -> bool:
     parts = rel_posix.split("/")
     name = parts[-1]
     lower_name = name.lower()
@@ -136,26 +186,154 @@ def should_include_rel_path(rel_posix: str) -> bool:
         return len(parts) == 2 and lower_name == "system.sav"
     if SAVEDATA_RE.match(name):
         return False
+    if exclude_media:
+        if len(parts) == 1 and lower_name == "media.pak":
+            return False
+        folded = rel_posix.casefold()
+        if any(folded.startswith(prefix) for prefix in MEDIA_PREFIXES_LOWER):
+            return False
+    if exclude_fonts and len(parts) == 1 and name.casefold() in EXCLUDED_FONTS_LOWER:
+        return False
     return True
 
 
-def stage_game_data(data_dir: Path, dest_dir: Path = RAWFILE_DATA_DIR) -> tuple[int, int, str]:
+def _stage_with_release_manifest(
+    data_dir: Path,
+    dest_dir: Path,
+    manifest_path: Path,
+    *,
+    exclude_fonts: bool,
+) -> list[tuple[str, Path]]:
+    system_save = data_dir / "Save/System.sav"
+    if not system_save.is_file() or system_save.is_symlink():
+        raise RuntimeError(f"Missing or symlink retail System.sav: {system_save}")
+    actual = sha256_file(system_save)
+    if actual != RETAIL_SYSTEM_SAV_SHA256:
+        raise RuntimeError(
+            f"System.sav sha256 mismatch: {actual} != {RETAIL_SYSTEM_SAV_SHA256}"
+        )
+
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        str(RELEASE_DATA_TOOL),
+        "stage",
+        "--root",
+        str(data_dir),
+        "--manifest",
+        str(manifest_path),
+        "--dest",
+        str(dest_dir),
+        "--system-save",
+        str(system_save),
+    ]
+    for prefix in MEDIA_PREFIXES:
+        cmd.extend(["--exclude-prefix", prefix])
+    if exclude_fonts:
+        for font in EXCLUDED_FONTS:
+            cmd.extend(["--exclude-prefix", font])
+
+    result = subprocess.run(cmd, cwd=ROOT, shell=False, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"release_data.py stage failed with exit code {result.returncode}")
+
+    staged_entries: list[tuple[str, Path]] = []
+    for root_str, dirnames, filenames in os.walk(dest_dir):
+        dirnames.sort()
+        filenames.sort()
+        current_root = Path(root_str)
+        for dirname in dirnames:
+            if (current_root / dirname).is_symlink():
+                raise RuntimeError(f"Staged directory contains symlink: {current_root / dirname}")
+        for filename in filenames:
+            fpath = current_root / filename
+            if fpath.is_symlink():
+                raise RuntimeError(f"Staged file is a symlink: {fpath}")
+            staged_entries.append((fpath.relative_to(dest_dir).as_posix(), fpath))
+    return staged_entries
+
+
+def stage_game_data(
+    data_dir: Path,
+    dest_dir: Path = RAWFILE_DATA_DIR,
+    *,
+    media_pak: Path | None = None,
+    exclude_fonts: bool = False,
+    manifest_path: Path | None = None,
+) -> tuple[int, int, str]:
+    if data_dir.is_symlink():
+        raise RuntimeError(f"Refusing to stage symlink game data root: {data_dir}")
+    if media_pak is not None:
+        if media_pak.is_symlink() or not media_pak.is_file() or media_pak.stat().st_size <= 0:
+            raise RuntimeError(f"Invalid media.pak source: {media_pak}")
+
+    if manifest_path is not None and media_pak is not None:
+        staged_entries = _stage_with_release_manifest(
+            data_dir,
+            dest_dir,
+            manifest_path,
+            exclude_fonts=exclude_fonts,
+        )
+        dst_pak = dest_dir / "media.pak"
+        shutil.copy2(media_pak, dst_pak)
+        staged_entries.append(("media.pak", dst_pak))
+        staged_entries.sort(key=lambda item: item[0])
+
+        digest = hashlib.sha256()
+        total_bytes = 0
+        manifest_lines: list[str] = []
+        for rel_posix, fpath in staged_entries:
+            total_bytes += fpath.stat().st_size
+            digest.update(rel_posix.encode("utf-8"))
+            digest.update(b"\0")
+            with fpath.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+            manifest_lines.append(rel_posix)
+
+        stamp = digest.hexdigest()
+        with (dest_dir / MANIFEST_NAME).open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(manifest_lines) + "\n")
+        with (dest_dir / STAMP_NAME).open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(stamp + "\n")
+        return len(staged_entries), total_bytes, stamp
+
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    exclude_media = media_pak is not None
     rel_entries: list[tuple[str, Path]] = []
     for root_str, dirnames, filenames in os.walk(data_dir):
         dirnames.sort()
         filenames.sort()
         current_root = Path(root_str)
+        for dirname in dirnames:
+            dpath = current_root / dirname
+            if dpath.is_symlink():
+                raise RuntimeError(f"Refusing to stage symlink directory in game data: {dpath}")
         for filename in filenames:
             src = current_root / filename
             if src.is_symlink():
                 raise RuntimeError(f"Refusing to stage symlink in game data: {src}")
             rel_posix = src.relative_to(data_dir).as_posix()
-            if should_include_rel_path(rel_posix):
+            if should_include_rel_path(
+                rel_posix,
+                exclude_media=exclude_media,
+                exclude_fonts=exclude_fonts,
+            ):
                 rel_entries.append((rel_posix, src))
+
+    if media_pak is not None:
+        rel_entries.append(("media.pak", media_pak))
 
     rel_entries.sort(key=lambda item: item[0])
     if not rel_entries:
@@ -260,6 +438,39 @@ def build_rust_so(cargo: str, sdk_root: Path, profile: str) -> Path:
     return so_path
 
 
+def find_bundled_node_and_hvigor_js(hvigorw: Path) -> tuple[Path, Path] | None:
+    hvigorw_js = hvigorw.with_name("hvigorw.js")
+    if not hvigorw_js.is_file():
+        return None
+
+    clt_root = hvigorw.parent.parent.parent
+    node_dirs: list[Path] = [
+        clt_root / "tool/node",
+        clt_root / "tool/node/bin",
+        clt_root / "tools/node",
+        clt_root / "tools/node/bin",
+    ]
+    if os.environ.get("HVIGOR_HOME"):
+        hv_parent = Path(os.environ["HVIGOR_HOME"]).parent
+        node_dirs.extend((hv_parent / "tool/node", hv_parent / "tool/node/bin"))
+    if os.environ.get("NODE_HOME"):
+        nh = Path(os.environ["NODE_HOME"])
+        node_dirs.extend((nh, nh / "bin"))
+
+    node_exe = find_tool(node_dirs, ("node",))
+    if node_exe is None or (os.name == "nt" and node_exe.suffix.lower() in (".bat", ".cmd")):
+        return None
+    return node_exe, hvigorw_js
+
+
+def validate_no_cmd_metacharacters(values: list[str]) -> None:
+    for value in values:
+        if CMD_META_RE.search(value):
+            raise RuntimeError(
+                f"Refusing to invoke batch launcher with unsafe cmd.exe metacharacters: {value!r}"
+            )
+
+
 def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
     env = os.environ.copy()
     # HarmonyOS CLT expects DEVECO_SDK_HOME pointing at `<clt>/sdk` (parent of `default/openharmony`).
@@ -274,8 +485,7 @@ def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
         if node_dir.is_dir():
             env["PATH"] = str(node_dir) + os.pathsep + env.get("PATH", "")
 
-    cmd = [
-        str(hvigorw),
+    hvigor_args = [
         "assembleHap",
         "--mode",
         "module",
@@ -285,9 +495,26 @@ def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
         "buildMode=debug",
         "--no-daemon",
     ]
-    print(f"==> Packaging unsigned HAP via {hvigorw.name}")
-    use_shell = os.name == "nt" and hvigorw.suffix.lower() in (".bat", ".cmd")
-    result = subprocess.run(cmd, cwd=HARMONY_DIR, env=env, shell=use_shell, check=False)
+    direct = find_bundled_node_and_hvigor_js(hvigorw)
+    if direct is not None:
+        node_exe, hvigorw_js = direct
+        if not env.get("JAVA_HOME") or not (Path(env["JAVA_HOME"]) / "bin").is_dir():
+            jre_candidates = [hvigorw.parent.parent.parent / "tool/jre/bin"]
+            if os.environ.get("HVIGOR_HOME"):
+                jre_candidates.append(Path(os.environ["HVIGOR_HOME"]).parent / "tool/jre/bin")
+            for jre_bin in jre_candidates:
+                if jre_bin.is_dir():
+                    env["PATH"] = str(jre_bin) + os.pathsep + env.get("PATH", "")
+                    break
+        cmd = [str(node_exe), "--", str(hvigorw_js), *hvigor_args]
+        print(f"==> Packaging unsigned HAP via {node_exe.name} {hvigorw_js.name}")
+    else:
+        cmd = [str(hvigorw), *hvigor_args]
+        if os.name == "nt" and hvigorw.suffix.lower() in (".bat", ".cmd"):
+            validate_no_cmd_metacharacters([*cmd, str(HARMONY_DIR)])
+        print(f"==> Packaging unsigned HAP via {hvigorw.name}")
+
+    result = subprocess.run(cmd, cwd=HARMONY_DIR, env=env, shell=False, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"hvigorw assembleHap failed with exit code {result.returncode}")
 
@@ -305,6 +532,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build unsigned OHOS HAP")
     parser.add_argument("--profile", choices=("debug", "release"), default="release")
     parser.add_argument("--game-data", default=None, help="Path to game Data directory to bundle under rawfile/wolf_data")
+    parser.add_argument("--media-pak", default=None, help="Path to pruned media.pak to embed (default: work/out/android/media.pak when present)")
+    parser.add_argument("--no-media-pak", action="store_true", help="Bundle loose media files instead of pruned media.pak")
+    parser.add_argument("--keep-extra-fonts", action="store_true", help="Keep secondary bundled Japanese fonts instead of matching Android/iOS (Lolita.ttf only)")
     parser.add_argument("--allow-empty-data", action="store_true", help="Allow building a shell-only HAP when no game data is present")
     parser.add_argument("--keep-staged-rawfile", action="store_true", help="Leave staged rawfile/wolf_data in place after packaging")
     args = parser.parse_args()
@@ -321,11 +551,38 @@ def main() -> int:
         return 1
 
     data_dir = resolve_game_data_dir(args.game_data, args.allow_empty_data)
+    media_pak = (
+        resolve_media_pak(args.media_pak, data_dir, no_media_pak=args.no_media_pak)
+        if data_dir is not None
+        else None
+    )
+    if args.media_pak is not None and data_dir is None:
+        raise RuntimeError("Cannot pass --media-pak when no game data directory is staged.")
     staged = False
     try:
         if data_dir is not None:
+            if media_pak is not None:
+                print(
+                    f"==> Using pruned media.pak: {media_pak} "
+                    f"({media_pak.stat().st_size:,} bytes, sha256={sha256_file(media_pak)})"
+                )
+            else:
+                print("WARN: No media.pak selected; staging loose media files.")
+            exclude_fonts = media_pak is not None and not args.keep_extra_fonts
+            manifest_path = (
+                DEFAULT_RELEASE_MANIFEST
+                if media_pak is not None and DEFAULT_RELEASE_MANIFEST.is_file() and RELEASE_DATA_TOOL.is_file()
+                else None
+            )
+            if manifest_path is not None:
+                print(f"==> Pruning non-media Data via {manifest_path.relative_to(ROOT)} (matches Android/iOS)")
             print(f"==> Staging game data from {data_dir}")
-            count, total_bytes, stamp = stage_game_data(data_dir)
+            count, total_bytes, stamp = stage_game_data(
+                data_dir,
+                media_pak=media_pak,
+                exclude_fonts=exclude_fonts,
+                manifest_path=manifest_path,
+            )
             staged = True
             print(
                 f"==> Staged {count} files ({total_bytes / (1024 * 1024):.2f} MiB, stamp={stamp[:12]}) "
@@ -347,12 +604,21 @@ def main() -> int:
 
             with zipfile.ZipFile(hap_path) as zf:
                 names = set(zf.namelist())
-            for req in (
-                f"resources/rawfile/wolf_data/{MANIFEST_NAME}",
-                f"resources/rawfile/wolf_data/{STAMP_NAME}",
-            ):
-                if req not in names:
-                    raise RuntimeError(f"Packaged HAP is missing required rawfile entry: {req}")
+                for req in (
+                    f"resources/rawfile/wolf_data/{MANIFEST_NAME}",
+                    f"resources/rawfile/wolf_data/{STAMP_NAME}",
+                ):
+                    if req not in names:
+                        raise RuntimeError(f"Packaged HAP is missing required rawfile entry: {req}")
+                if media_pak is not None:
+                    req_pak = "resources/rawfile/wolf_data/media.pak"
+                    if req_pak not in names:
+                        raise RuntimeError(f"Packaged HAP is missing required rawfile entry: {req_pak}")
+                    if zf.getinfo(req_pak).file_size != media_pak.stat().st_size:
+                        raise RuntimeError(
+                            f"Packaged media.pak size mismatch in HAP: {zf.getinfo(req_pak).file_size} "
+                            f"!= {media_pak.stat().st_size}"
+                        )
         print(f"==> Unsigned HAP: {hap_path}")
         print(f"==> Size: {hap_path.stat().st_size:,} bytes")
         print(f"==> SHA-256: {sha256_file(hap_path)}")

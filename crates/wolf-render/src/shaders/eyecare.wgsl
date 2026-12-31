@@ -6,10 +6,29 @@
 
 struct Tint {
     rgb: vec3<f32>,
-    _pad: f32,
+    // Non-zero when rendering to an sRGB attachment so tint.rgb is decoded from
+    // sRGB to linear before hardware blending multiplies it against the decoded
+    // destination texel.
+    to_linear: u32,
 };
 
 @group(0) @binding(0) var<uniform> tint: Tint;
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if x <= 0.04045 {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b),
+    );
+}
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -20,5 +39,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs() -> @location(0) vec4<f32> {
-    return vec4<f32>(tint.rgb, 1.0);
+    var rgb = tint.rgb;
+    if tint.to_linear != 0u {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4<f32>(rgb, 1.0);
 }

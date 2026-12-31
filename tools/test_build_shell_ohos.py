@@ -16,6 +16,11 @@ SCRIPT = ROOT / "tools/build-shell-ohos.sh"
 SPEC = importlib.util.spec_from_file_location("ohos_probe", ROOT / "harmony-shell/probe.py")
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
+HAP_SPEC = importlib.util.spec_from_file_location(
+    "ohos_build_unsigned_hap", ROOT / "harmony-shell/build_unsigned_hap.py"
+)
+build_unsigned_hap = importlib.util.module_from_spec(HAP_SPEC)
+HAP_SPEC.loader.exec_module(build_unsigned_hap)
 BASH = shutil.which("bash")
 
 
@@ -181,3 +186,150 @@ class HostProbeTests(unittest.TestCase):
             self.assertFalse(probe.has_tool([], ["hvigorw"]))
         with mock.patch.object(probe.os, "get_exec_path", return_value=[str(self.root)]):
             self.assertTrue(probe.has_tool([], ["hvigorw"]))
+
+
+class UnsignedHapBuilderTests(unittest.TestCase):
+    def setUp(self):
+        scratch = ROOT / "work/out/m17-checks/host"
+        scratch.mkdir(parents=True, exist_ok=True)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="ohos-hap-builder-", dir=scratch,
+        )))
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def _make_fake_harmony_dir(self) -> Path:
+        harmony_dir = self.root / "harmony-shell"
+        hap_path = harmony_dir / "entry/build/default/outputs/default/entry-default-unsigned.hap"
+        hap_path.parent.mkdir(parents=True, exist_ok=True)
+        hap_path.write_bytes(b"fake-hap")
+        return harmony_dir
+
+    def test_run_hvigor_prefers_bundled_node_and_hvigorw_js_without_shell(self):
+        harmony_dir = self._make_fake_harmony_dir()
+        clt = self.root / "clt"
+        hvigor_bin = clt / "hvigor/bin"
+        hvigor_bin.mkdir(parents=True)
+        hvigorw = hvigor_bin / ("hvigorw.bat" if os.name == "nt" else "hvigorw")
+        hvigorw.touch()
+        hvigorw_js = hvigor_bin / "hvigorw.js"
+        hvigorw_js.touch()
+        node_dir = clt / "tool/node"
+        node_dir.mkdir(parents=True)
+        node_exe = node_dir / ("node.exe" if os.name == "nt" else "node")
+        node_exe.touch()
+        node_exe.chmod(0o755)
+        jre_bin = clt / "tool/jre/bin"
+        jre_bin.mkdir(parents=True)
+        sdk_root = clt / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0)
+        with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+              mock.patch.dict(os.environ, {}, clear=False),
+              mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
+            os.environ.pop("JAVA_HOME", None)
+            os.environ.pop("HVIGOR_HOME", None)
+            hap = build_unsigned_hap.run_hvigor_unsigned(hvigorw, sdk_root)
+
+        self.assertTrue(hap.name.endswith(".hap"))
+        cmd = run_mock.call_args.args[0]
+        kwargs = run_mock.call_args.kwargs
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertEqual(Path(cmd[0]), node_exe)
+        self.assertEqual(cmd[1], "--")
+        self.assertEqual(Path(cmd[2]), hvigorw_js)
+        self.assertIn(str(jre_bin), kwargs["env"]["PATH"])
+
+    def test_run_hvigor_batch_fallback_never_uses_shell_and_rejects_metacharacters(self):
+        harmony_dir = self._make_fake_harmony_dir()
+        sdk_root = self.root / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+        bat_dir = self.root / "hvigor/bin"
+        bat_dir.mkdir(parents=True)
+        safe_bat = bat_dir / "hvigorw.bat"
+        safe_bat.touch()
+
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0)
+        with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+              mock.patch.object(build_unsigned_hap, "find_bundled_node_and_hvigor_js", return_value=None),
+              mock.patch.object(build_unsigned_hap.os, "name", "nt"),
+              mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
+            build_unsigned_hap.run_hvigor_unsigned(safe_bat, sdk_root)
+            self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+            self.assertEqual(Path(run_mock.call_args.args[0][0]), safe_bat)
+
+            for bad_name in ("a&b.bat", "a|b.bat", "a^b.bat", "a%b.bat", "a!b.bat", "a;b.bat"):
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaisesRegex(RuntimeError, "metacharacters"):
+                        build_unsigned_hap.run_hvigor_unsigned(bat_dir / bad_name, sdk_root)
+
+            for bad_char in ("&", "|", "^", "%", "!", "<", ">", '"', ";"):
+                with self.subTest(bad_char=bad_char):
+                    with self.assertRaisesRegex(RuntimeError, "metacharacters"):
+                        build_unsigned_hap.validate_no_cmd_metacharacters([f"C:\\safe\\{bad_char}x"])
+
+    def test_stage_game_data_rejects_symlink_directory(self):
+        data_dir = self.root / "data"
+        real_dir = self.root / "outside"
+        data_dir.mkdir()
+        real_dir.mkdir()
+        (data_dir / "CommonEvent.dat").write_bytes(b"ok")
+        (real_dir / "secret.txt").write_bytes(b"secret")
+        link_dir = data_dir / "linked_dir"
+        try:
+            link_dir.symlink_to(real_dir, target_is_directory=True)
+        except OSError:
+            self.skipTest("OS does not permit creating directory symlinks without privilege")
+
+        dest_dir = self.root / "dest"
+        with self.assertRaisesRegex(RuntimeError, "symlink directory"):
+            build_unsigned_hap.stage_game_data(data_dir, dest_dir)
+
+    def test_stage_game_data_prunes_media_and_extra_fonts_with_media_pak(self):
+        data_dir = self.root / "data"
+        (data_dir / "BasicData").mkdir(parents=True)
+        (data_dir / "MapData").mkdir(parents=True)
+        (data_dir / "Save").mkdir(parents=True)
+        (data_dir / "Picture").mkdir(parents=True)
+        (data_dir / "BGM").mkdir(parents=True)
+        (data_dir / "BasicData/CommonEvent.dat").write_bytes(b"common")
+        (data_dir / "MapData/TitleMap.mps").write_bytes(b"map")
+        (data_dir / "Save/System.sav").write_bytes(b"sys")
+        (data_dir / "Save/SaveData1.sav").write_bytes(b"player")
+        (data_dir / "Picture/bg.png").write_bytes(b"loose-pic")
+        (data_dir / "BGM/theme.ogg").write_bytes(b"loose-bgm")
+        (data_dir / "Lolita.ttf").write_bytes(b"lolita")
+        (data_dir / "◆GenJyuuGothicX-P-Bold.ttf").write_bytes(b"extra-jp-1")
+        (data_dir / "07やさしさゴシックボールド.ttf").write_bytes(b"extra-jp-2")
+        media_pak = self.root / "media.pak"
+        media_pak.write_bytes(b"FAKEPAKDATA")
+
+        dest_dir = self.root / "dest"
+        count, total_bytes, stamp = build_unsigned_hap.stage_game_data(
+            data_dir,
+            dest_dir,
+            media_pak=media_pak,
+            exclude_fonts=True,
+        )
+        manifest = (dest_dir / build_unsigned_hap.MANIFEST_NAME).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            manifest,
+            [
+                "BasicData/CommonEvent.dat",
+                "Lolita.ttf",
+                "MapData/TitleMap.mps",
+                "Save/System.sav",
+                "media.pak",
+            ],
+        )
+        self.assertEqual(count, 5)
+        self.assertGreater(total_bytes, 0)
+        self.assertEqual((dest_dir / build_unsigned_hap.STAMP_NAME).read_text(encoding="utf-8").strip(), stamp)
+        self.assertFalse((dest_dir / "Picture/bg.png").exists())
+        self.assertFalse((dest_dir / "BGM/theme.ogg").exists())
+        self.assertFalse((dest_dir / "Save/SaveData1.sav").exists())
+        self.assertFalse((dest_dir / "◆GenJyuuGothicX-P-Bold.ttf").exists())
+        self.assertFalse((dest_dir / "07やさしさゴシックボールド.ttf").exists())
+        self.assertEqual((dest_dir / "media.pak").read_bytes(), b"FAKEPAKDATA")

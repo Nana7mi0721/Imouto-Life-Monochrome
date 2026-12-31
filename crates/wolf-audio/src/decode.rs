@@ -28,6 +28,9 @@ pub const MAX_DURATION_SECS: f64 = 1_800.0;
 pub const MAX_FRAMES: u64 = 64 * 1024 * 1024;
 /// Maximum total interleaved samples retained in memory (64 Mi f32 = 256 MiB).
 pub const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+/// Maximum input size (128 MiB) accepted for in-memory non-standard PCM WAV
+/// normalization. Disk files bypass in-memory buffering via [`PatchedWavMediaSource`].
+pub const MAX_WAV_NORMALIZE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum consecutive non-progressing packets (non-target track, `DecodeError`,
 /// `ResetRequired`, or zero-frame packets) tolerated before ending decode cleanly.
 pub(crate) const MAX_CONSECUTIVE_NON_PROGRESS: usize = 256;
@@ -206,26 +209,206 @@ fn nonstandard_pcm_wav_span(bytes: &[u8]) -> Option<(usize, usize)> {
 /// non-standard PCM WAV headers, bounding syscalls on malformed inputs.
 const MAX_WAV_SNIFF_CHUNKS: usize = 4_096;
 
+/// Byte-level patch descriptor turning a non-standard PCM WAV (`fmt ` `ckSize > 18`)
+/// into a standard `ckSize = 16` view on the fly without copying the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PcmWavPatch {
+    physical_len: u64,
+    virtual_len: u64,
+    riff_size: u32,
+    fmt_payload_start: u64,
+    tail_start: u64,
+    removed: u64,
+}
+
+impl PcmWavPatch {
+    fn new(physical_len: u64, fmt_payload_start: u64, tail_start: u64) -> Option<Self> {
+        let fmt_keep_end = fmt_payload_start.checked_add(16)?;
+        if fmt_payload_start < 20 || tail_start < fmt_keep_end || tail_start > physical_len {
+            return None;
+        }
+        let removed = tail_start - fmt_keep_end;
+        let virtual_len = physical_len.checked_sub(removed)?;
+        let riff_size = u32::try_from(virtual_len.checked_sub(8)?).ok()?;
+        Some(Self {
+            physical_len,
+            virtual_len,
+            riff_size,
+            fmt_payload_start,
+            tail_start,
+            removed,
+        })
+    }
+
+    #[inline]
+    fn fmt_size_start(&self) -> u64 {
+        self.fmt_payload_start - 4
+    }
+
+    #[inline]
+    fn fmt_keep_end(&self) -> u64 {
+        self.fmt_payload_start + 16
+    }
+
+    #[inline]
+    fn virtual_len(&self) -> u64 {
+        self.virtual_len
+    }
+}
+
+/// Streaming [`MediaSource`] wrapper that patches the RIFF size and `fmt ` `ckSize`
+/// bytes on the fly and skips the extra `fmt ` payload bytes beyond the 16-byte PCM
+/// header, avoiding full-file buffering and allocation during open and seek/reopen.
+pub(crate) struct PatchedWavMediaSource<S> {
+    inner: S,
+    inner_pos: u64,
+    pos: u64,
+    patch: PcmWavPatch,
+}
+
+impl<S> PatchedWavMediaSource<S> {
+    fn new(inner: S, patch: PcmWavPatch) -> Self {
+        Self {
+            inner,
+            inner_pos: 0,
+            pos: 0,
+            patch,
+        }
+    }
+}
+
+impl<S: Read + Seek> Read for PatchedWavMediaSource<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut written = 0usize;
+        let fmt_size_start = self.patch.fmt_size_start();
+        let fmt_payload_start = self.patch.fmt_payload_start;
+        let fmt_keep_end = self.patch.fmt_keep_end();
+        let virtual_len = self.patch.virtual_len;
+        let riff_bytes = self.patch.riff_size.to_le_bytes();
+        let fmt_size_bytes = 16u32.to_le_bytes();
+
+        while written < buf.len() && self.pos < virtual_len {
+            let p = self.pos;
+            let remaining = buf.len() - written;
+
+            let (phys_pos, region_end) = if p < 4 {
+                (p, 4)
+            } else if p < 8 {
+                let off = (p - 4) as usize;
+                let n = remaining.min(4 - off);
+                buf[written..written + n].copy_from_slice(&riff_bytes[off..off + n]);
+                written += n;
+                self.pos += n as u64;
+                continue;
+            } else if p < fmt_size_start {
+                (p, fmt_size_start)
+            } else if p < fmt_payload_start {
+                let off = (p - fmt_size_start) as usize;
+                let n = remaining.min(4 - off);
+                buf[written..written + n].copy_from_slice(&fmt_size_bytes[off..off + n]);
+                written += n;
+                self.pos += n as u64;
+                continue;
+            } else if p < fmt_keep_end {
+                (p, fmt_keep_end)
+            } else {
+                (p + self.patch.removed, virtual_len)
+            };
+
+            let avail = usize::try_from(region_end - p).unwrap_or(usize::MAX);
+            let to_read = remaining.min(avail);
+            if self.inner_pos != phys_pos {
+                if let Err(e) = self.inner.seek(SeekFrom::Start(phys_pos)) {
+                    return if written > 0 { Ok(written) } else { Err(e) };
+                }
+                self.inner_pos = phys_pos;
+            }
+
+            match self.inner.read(&mut buf[written..written + to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.inner_pos += n as u64;
+                    self.pos += n as u64;
+                    written += n;
+                    if n < to_read {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return if written > 0 { Ok(written) } else { Err(e) },
+            }
+        }
+        Ok(written)
+    }
+}
+
+impl<S: Seek> Seek for PatchedWavMediaSource<S> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let new_pos = match style {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => i128::from(self.pos)
+                .checked_add(i128::from(delta))
+                .and_then(|v| u64::try_from(v).ok()),
+            SeekFrom::End(delta) => i128::from(self.patch.virtual_len)
+                .checked_add(i128::from(delta))
+                .and_then(|v| u64::try_from(v).ok()),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to negative or overflowing offset",
+            )
+        })?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
+impl<S: MediaSource> MediaSource for PatchedWavMediaSource<S> {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.patch.virtual_len())
+    }
+}
+
 /// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
 /// (such as 26). Returns `Some(normalized)` with `fmt ` `ckSize = 16` only for PCM
-/// `ckSize > 18` whose rebuilt `riff_size` fits `u32`; returns `None` without allocating for
-/// `ckSize <= 18`, non-PCM WAV, and non-WAV inputs.
-pub(crate) fn normalize_nonstandard_pcm_wav_slice(bytes: &[u8]) -> Option<Vec<u8>> {
+/// `ckSize > 18` whose input fits `max_bytes` and whose rebuilt `riff_size` fits `u32`.
+fn normalize_nonstandard_pcm_wav_slice_with_limit(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if bytes.len() > max_bytes {
+        return None;
+    }
     let (fmt_payload_start, tail_start) = nonstandard_pcm_wav_span(bytes)?;
-    let removed = tail_start - fmt_payload_start - 16;
-    let new_len = bytes.len().checked_sub(removed)?;
-    let riff_size = new_len
-        .checked_sub(8)
-        .and_then(|size| u32::try_from(size).ok())?;
+    let patch = PcmWavPatch::new(
+        bytes.len() as u64,
+        fmt_payload_start as u64,
+        tail_start as u64,
+    )?;
+    let new_len = usize::try_from(patch.virtual_len()).ok()?;
 
     let mut out = Vec::with_capacity(new_len);
     out.extend_from_slice(&bytes[..fmt_payload_start]);
-    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    out[4..8].copy_from_slice(&patch.riff_size.to_le_bytes());
     out[fmt_payload_start - 4..fmt_payload_start].copy_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&bytes[fmt_payload_start..fmt_payload_start + 16]);
     out.extend_from_slice(&bytes[tail_start..]);
     debug_assert_eq!(out.len(), new_len);
     Some(out)
+}
+
+/// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
+/// (such as 26). Returns `Some(normalized)` with `fmt ` `ckSize = 16` only for PCM
+/// `ckSize > 18` within [`MAX_WAV_NORMALIZE_BYTES`] whose rebuilt `riff_size` fits `u32`;
+/// returns `None` without allocating for `ckSize <= 18`, non-PCM WAV, non-WAV, and
+/// oversized inputs.
+pub(crate) fn normalize_nonstandard_pcm_wav_slice(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_nonstandard_pcm_wav_slice_with_limit(bytes, MAX_WAV_NORMALIZE_BYTES)
 }
 
 /// Symphonia's PCM `fmt ` parser accepts only `ckSize` 16, 18, or 40 and rejects other sizes
@@ -252,13 +435,13 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
 
 /// Sniff `file` from offset 0 for a `RIFF....WAVE` header with a non-standard PCM `fmt `
 /// chunk (`ckSize > 18`, `audio_format == 1`) without reading the full file into memory.
-fn file_needs_pcm_wav_normalization(file: &mut File) -> std::io::Result<bool> {
+fn file_pcm_wav_patch(file: &mut File) -> std::io::Result<Option<PcmWavPatch>> {
     let mut hdr = [0u8; 12];
     if read_exact_or_eof(file, &mut hdr)? < 12 {
-        return Ok(false);
+        return Ok(None);
     }
     if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
-        return Ok(false);
+        return Ok(None);
     }
 
     let file_len = file.seek(SeekFrom::End(0))?;
@@ -267,58 +450,56 @@ fn file_needs_pcm_wav_normalization(file: &mut File) -> std::io::Result<bool> {
     let mut offset = 12u64;
     for _ in 0..MAX_WAV_SNIFF_CHUNKS {
         let Some(header_end) = offset.checked_add(8) else {
-            return Ok(false);
+            return Ok(None);
         };
         if header_end > file_len {
-            return Ok(false);
+            return Ok(None);
         }
         let mut ck_hdr = [0u8; 8];
         if read_exact_or_eof(file, &mut ck_hdr)? < 8 {
-            return Ok(false);
+            return Ok(None);
         }
         let ck_size = u64::from(u32::from_le_bytes([
             ck_hdr[4], ck_hdr[5], ck_hdr[6], ck_hdr[7],
         ]));
         let Some(padded_size) = ck_size.checked_add(ck_size & 1) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(padded_end) = header_end.checked_add(padded_size) else {
-            return Ok(false);
+            return Ok(None);
         };
         if padded_end > file_len {
-            return Ok(false);
+            return Ok(None);
         }
 
         if &ck_hdr[0..4] == b"fmt " {
             if ck_size <= 18 {
-                return Ok(false);
+                return Ok(None);
             }
             let mut fmt_tag = [0u8; 2];
             if read_exact_or_eof(file, &mut fmt_tag)? < 2 {
-                return Ok(false);
+                return Ok(None);
             }
             if u16::from_le_bytes(fmt_tag) != 1 {
-                return Ok(false);
+                return Ok(None);
             }
-            let removed = padded_end - header_end - 16;
-            let Some(new_len) = file_len.checked_sub(removed) else {
-                return Ok(false);
-            };
-            let fits_u32 = new_len
-                .checked_sub(8)
-                .is_some_and(|size| u32::try_from(size).is_ok());
-            return Ok(fits_u32);
+            return Ok(PcmWavPatch::new(file_len, header_end, padded_end));
         }
 
         offset = padded_end;
         file.seek(SeekFrom::Start(offset))?;
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// Open a disk file as a Symphonia [`MediaSource`], normalizing non-standard PCM WAVs into
-/// an in-memory `Cursor` while keeping standard WAVs and non-WAV formats (OGG/MP3/FLAC) as
-/// streaming `File` handles with zero full-file buffering.
+#[cfg(test)]
+fn file_needs_pcm_wav_normalization(file: &mut File) -> std::io::Result<bool> {
+    file_pcm_wav_patch(file).map(|patch| patch.is_some())
+}
+
+/// Open a disk file as a Symphonia [`MediaSource`], wrapping non-standard PCM WAVs in a
+/// streaming [`PatchedWavMediaSource`] that patches the RIFF/`fmt ` header on the fly
+/// with zero full-file buffering or heap allocation.
 ///
 /// Returns `(source, is_normalized_wav)`.
 pub(crate) fn open_file_media_source(
@@ -326,16 +507,12 @@ pub(crate) fn open_file_media_source(
 ) -> Result<(Box<dyn MediaSource>, bool), AudioError> {
     let mut file =
         File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
-    let needs_norm = file_needs_pcm_wav_normalization(&mut file)
+    let patch = file_pcm_wav_patch(&mut file)
         .map_err(|e| AudioError::Io(format!("probe {}: {e}", path.display())))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| AudioError::Io(format!("seek {}: {e}", path.display())))?;
-    if needs_norm {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| AudioError::Io(format!("read {}: {e}", path.display())))?;
-        let normalized = normalize_nonstandard_pcm_wav(bytes);
-        return Ok((Box::new(Cursor::new(normalized)), true));
+    if let Some(patch) = patch {
+        return Ok((Box::new(PatchedWavMediaSource::new(file, patch)), true));
     }
     Ok((Box::new(file), false))
 }
@@ -1089,6 +1266,111 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn patched_wav_media_source_matches_normalized_bytes_across_reads_and_seeks() {
+        let samples = pcm_samples(320, 2);
+        let pre: &[(&[u8; 4], &[u8])] = &[(b"JUNK", b"abc"), (b"LIST", b"INFOtail")];
+        let post: &[(&[u8; 4], &[u8])] = &[(b"smpl", b"1234567"), (b"LIST", b"odd")];
+        let raw = build_test_wav(&samples, 44_100, 2, 1, 27, pre, post);
+        let expected =
+            normalize_nonstandard_pcm_wav_slice(&raw).expect("non-standard WAV normalizes");
+        let (fmt_payload_start, tail_start) = nonstandard_pcm_wav_span(&raw).expect("span located");
+        let patch = PcmWavPatch::new(
+            raw.len() as u64,
+            fmt_payload_start as u64,
+            tail_start as u64,
+        )
+        .expect("valid patch");
+
+        // Full sequential read with varied chunk sizes (1, 3, 7, 13, 64 bytes).
+        for chunk in [1usize, 3, 7, 13, 64, expected.len() + 16] {
+            let mut src = PatchedWavMediaSource::new(Cursor::new(raw.clone()), patch);
+            assert_eq!(src.byte_len(), Some(expected.len() as u64));
+            assert!(src.is_seekable());
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = src.read(&mut buf).expect("read patched wav");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, expected, "chunk={chunk} mismatch");
+        }
+
+        // Targeted seeks into every region boundary (Start / Current / End / negative).
+        let mut src = PatchedWavMediaSource::new(Cursor::new(raw), patch);
+        let key_offsets = [
+            0usize,
+            3,
+            4,
+            5,
+            7,
+            8,
+            fmt_payload_start - 5,
+            fmt_payload_start - 4,
+            fmt_payload_start - 1,
+            fmt_payload_start,
+            fmt_payload_start + 15,
+            fmt_payload_start + 16,
+            fmt_payload_start + 17,
+            expected.len().saturating_sub(1),
+        ];
+        for &off in &key_offsets {
+            let pos = src.seek(SeekFrom::Start(off as u64)).expect("seek start");
+            assert_eq!(pos, off as u64);
+            let mut win = [0u8; 9];
+            let n = src.read(&mut win).expect("read window");
+            let end = (off + win.len()).min(expected.len());
+            assert_eq!(n, end - off, "offset={off} length mismatch");
+            assert_eq!(
+                &win[..n],
+                &expected[off..end],
+                "offset={off} bytes mismatch"
+            );
+        }
+
+        // Relative seeks forward/backward and end-relative seek.
+        assert_eq!(src.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(src.seek(SeekFrom::Current(3)).unwrap(), 5);
+        let mut b = [0u8; 4];
+        let n = src.read(&mut b).unwrap();
+        assert_eq!(&b[..n], &expected[5..9]);
+        assert_eq!(src.seek(SeekFrom::Current(-6)).unwrap(), 3);
+        let n = src.read(&mut b).unwrap();
+        assert_eq!(&b[..n], &expected[3..7]);
+
+        assert_eq!(
+            src.seek(SeekFrom::End(-8)).unwrap(),
+            (expected.len() - 8) as u64
+        );
+        let mut tail = [0u8; 16];
+        let n = src.read(&mut tail).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(&tail[..n], &expected[expected.len() - 8..]);
+
+        assert_eq!(
+            src.seek(SeekFrom::End(4)).unwrap(),
+            expected.len() as u64 + 4
+        );
+        assert_eq!(src.read(&mut tail).unwrap(), 0);
+        assert!(src.seek(SeekFrom::Start(0)).is_ok());
+        assert!(src.seek(SeekFrom::Current(-1)).is_err());
+        assert!(src
+            .seek(SeekFrom::End(-(expected.len() as i64) - 1))
+            .is_err());
+    }
+
+    #[test]
+    fn normalize_nonstandard_pcm_wav_slice_enforces_size_cap() {
+        let samples = pcm_samples(64, 1);
+        let wav26 = test_wav(&samples, 44_100, 1, 26);
+        assert!(normalize_nonstandard_pcm_wav_slice_with_limit(&wav26, wav26.len() - 1).is_none());
+        assert!(normalize_nonstandard_pcm_wav_slice_with_limit(&wav26, wav26.len()).is_some());
+        assert_eq!(MAX_WAV_NORMALIZE_BYTES, 128 * 1024 * 1024);
     }
 
     #[test]
