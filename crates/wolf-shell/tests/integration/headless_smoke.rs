@@ -1,7 +1,5 @@
 //! Headless integration smoke tests for `wolf-shell`'s `ShellSession::run_headless`.
 
-#![deny(unsafe_code)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -349,7 +349,7 @@ fn windows_session_uses_its_own_package_and_migrates_before_loading() {
             .env_remove("WOLF_DATA_ROOT")
             .args([
                 "--exact",
-                "windows_session_uses_its_own_package_and_migrates_before_loading",
+                "platform_paths::windows_session_uses_its_own_package_and_migrates_before_loading",
             ]);
         if mode == "override" {
             child.env("WOLF_DATA_ROOT", other.join("Data"));

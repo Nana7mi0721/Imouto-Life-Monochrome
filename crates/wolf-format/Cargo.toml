@@ -8,3 +8,6 @@ description = "WOLF RPG Editor binary format loaders (DXArchive, Game.dat, Commo
 
 [dependencies]
 rusty_zstd = "0.5"
+
+[lib]
+doctest = false

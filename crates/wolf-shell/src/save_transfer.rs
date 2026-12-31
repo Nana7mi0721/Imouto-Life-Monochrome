@@ -1837,7 +1837,7 @@ fn format_utc_timestamp(unix_secs: u64) -> String {
 }
 
 #[cfg(test)]
-#[path = "../tests/m12/save_fixture.rs"]
+#[path = "../tests/integration/m12/save_fixture.rs"]
 pub(crate) mod save_fixture;
 
 #[cfg(test)]

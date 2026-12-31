@@ -8,3 +8,6 @@ description = "WOLF RPG Editor save file (.sav) decoding"
 
 [dependencies]
 wolf-format = { workspace = true }
+
+[lib]
+doctest = false

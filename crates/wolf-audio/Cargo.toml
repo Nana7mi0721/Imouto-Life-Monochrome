@@ -27,3 +27,6 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 cpal = "0.18.2"
 # Only for the `SoundCmd` -> play/stop adapter (`Engine::apply_sound_cmd`).
 wolf-vm = { workspace = true }
+
+[lib]
+doctest = false

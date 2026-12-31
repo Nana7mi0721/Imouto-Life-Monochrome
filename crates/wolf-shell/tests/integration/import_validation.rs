@@ -1,4 +1,4 @@
-mod m12;
+use crate::m12;
 use m12::{save_fixture::synthetic_valid_save, Fixture};
 use std::fs;
 use wolf_save::SaveFile;

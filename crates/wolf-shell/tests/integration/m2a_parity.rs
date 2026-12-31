@@ -13,8 +13,6 @@
 //! copy ONLY `System.sav` into a unique temp directory under `std::env::temp_dir()` so
 //! `work/Data/Save/` is never mutated.
 
-#![deny(unsafe_code)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

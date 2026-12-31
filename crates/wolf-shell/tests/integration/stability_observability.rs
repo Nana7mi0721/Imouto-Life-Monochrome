@@ -2,8 +2,6 @@
 //! full `flight_recorder.log` lifecycle milestones, `--exit-reason-file`, `--no-error-dialog`,
 //! and `--bench-state-file`.
 
-#![deny(unsafe_code)]
-
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

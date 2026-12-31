@@ -1,4 +1,4 @@
-mod m12;
+use crate::m12;
 
 use std::fs;
 use std::path::Path;

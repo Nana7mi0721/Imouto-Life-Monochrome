@@ -1,0 +1,9 @@
+mod audio;
+mod audio_hardening;
+mod bgs_and_retrigger;
+mod m4_soundcmd;
+mod m5_audio_overlay;
+mod mixer_contract;
+mod resolve_cwd;
+mod resolve_hardening;
+mod streaming_and_lru;

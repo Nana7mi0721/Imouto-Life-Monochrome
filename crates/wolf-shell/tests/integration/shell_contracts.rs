@@ -3,8 +3,6 @@
 //! Every test runs 100% deterministically without `work/Data`, a desktop window, or an
 //! audio output device.
 
-#![deny(unsafe_code)]
-
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};

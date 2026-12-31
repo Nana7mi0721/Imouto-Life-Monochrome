@@ -1,6 +1,4 @@
-#![cfg(not(any(target_os = "android", target_os = "ios")))]
-
-mod m12;
+use crate::m12;
 
 use std::cell::Cell;
 use std::fs;

@@ -140,7 +140,7 @@ AFTER RESTORE
   WOLF_DATA_ROOT="$PWD/work/Data" cargo test --offline -p wolf-game --no-fail-fast
 
   # pixel-level baselines (work/Data/cg is part of the logic group)
-  WOLF_DATA_ROOT="$PWD/work/Data" cargo test --offline -p wolf-cli --test m14_visual_regression
+  WOLF_DATA_ROOT="$PWD/work/Data" cargo test --offline -p wolf-cli --test integration m14_visual_regression
 
 KNOWN ENVIRONMENTAL FAILURE
   wolf-format's `ver6_data_wolf_extracts_every_entry` only runs when the

@@ -1,4 +1,4 @@
-mod m12;
+use crate::m12;
 use m12::{save_fixture::synthetic_valid_save, Fixture};
 use std::{fs, process::Command};
 use wolf_shell::platform::paths::{migrate_legacy_saves, SaveDirLock, SaveLocation, SaveMigration};
@@ -15,7 +15,7 @@ fn lease_survives_a_contender_and_releases_after_process_exit() {
     let status = Command::new(exe)
         .args([
             "--exact",
-            "lease_survives_a_contender_and_releases_after_process_exit",
+            "upgrade_paths::lease_survives_a_contender_and_releases_after_process_exit",
         ])
         .env(CHILD, env.save())
         .status()
