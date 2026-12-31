@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.inusuku.imoutolife",
+    "vendor": "inusuku",
+    "versionCode": 106,
+    "versionName": "0.2.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

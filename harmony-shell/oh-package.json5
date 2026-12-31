@@ -1,0 +1,6 @@
+{
+  "modelVersion": "6.0.2",
+  "description": "Minimal HarmonyOS NEXT ArkTS Stage host for wolf-shell (Phase 2).",
+  "dependencies": {},
+  "devDependencies": {}
+}

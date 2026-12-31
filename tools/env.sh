@@ -51,6 +51,8 @@ fi
 if [ -n "${HVIGOR_HOME:-}" ]; then
     _wolf_dir="$(_wolf_to_msys "$HVIGOR_HOME")"
     _wolf_append_path "$_wolf_dir/bin"
+    _wolf_append_path "$(dirname "$_wolf_dir")/tool/node"
+    _wolf_append_path "$(dirname "$_wolf_dir")/ohpm/bin"
 fi
 if [ -n "${DEVECO_SDK_HOME:-}" ]; then
     _wolf_dir="$(_wolf_to_msys "$DEVECO_SDK_HOME")"

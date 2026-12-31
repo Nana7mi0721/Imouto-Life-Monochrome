@@ -37,6 +37,13 @@
 /ios-shell/build/
 /ios-shell/DerivedData/
 /android-shell/app/src/main/assets/
+/.hvigor/
+/harmony-shell/.hvigor/
+/harmony-shell/build/
+/harmony-shell/oh_modules/
+/harmony-shell/entry/build/
+/harmony-shell/entry/oh_modules/
+/harmony-shell/entry/libs/
 __pycache__/
 *.pyc
 
@@ -59,5 +66,7 @@ __pycache__/
 *.sav
 *.apk
 *.ipa
+*.hap
+*.hsp
 *.keystore
 *.jks

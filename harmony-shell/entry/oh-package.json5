@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "Entry HAP module for wolf-shell HarmonyOS NEXT Phase 2 host.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libwolf_shell.so": "file:./src/main/cpp/types/libwolf_shell"
+  }
+}

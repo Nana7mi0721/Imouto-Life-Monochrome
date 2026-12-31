@@ -4,24 +4,49 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: tools/build-shell-ohos.sh [--check-only] [--dry-run]' \
+        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--dry-run]' \
         '       tools/build-shell-ohos.sh -h | --help' \
-        '  --check-only   Offline development probe for aarch64-unknown-linux-ohos (default).' \
-        '  --dry-run      Print the plan without running tools or writing files.' \
-        '  Exit 0 for clean checks, 1 for blockers or incomplete evidence, 2 for bad options.' \
+        '  --check-only          Offline development probe for aarch64-unknown-linux-ohos (default).' \
+        '  --build-unsigned-hap  Build libwolf_shell.so and package entry-default-unsigned.hap.' \
+        '  --profile <p>         Rust profile for --build-unsigned-hap (debug or release, default release).' \
+        '  --dry-run             Print the plan without running tools or writing files.' \
+        '  Exit 0 for clean checks/build, 1 for blockers or failures, 2 for bad options.' \
         '  Checks use local Rust, DEVECO_HOME, DEVECO_SDK_HOME or OHOS_SDK_HOME and PATH.' \
-        '  No installation, build, signing, device access or HAP output.'
+        '  No installation, signing or device access.'
 }
 
 dry_run=0
 show_help=0
+build_hap=0
+profile="release"
+expect_profile=0
+
 for arg in "$@"; do
+    if (( expect_profile )); then
+        case "$arg" in
+            debug|release) profile="$arg" ;;
+            *) printf '%s\n' 'error: --profile expects debug or release' >&2; usage >&2; exit 2 ;;
+        esac
+        expect_profile=0
+        continue
+    fi
     case "$arg" in
         --check-only) ;;
+        --build-unsigned-hap) build_hap=1 ;;
+        --profile) expect_profile=1 ;;
+        --profile=debug) profile="debug" ;;
+        --profile=release) profile="release" ;;
         --dry-run) dry_run=1 ;;
         -h|--help) show_help=1 ;;
         *) printf '%s\n' 'error: unsupported option' >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if (( expect_profile )); then
+    printf '%s\n' 'error: missing value for --profile' >&2
+    usage >&2
+    exit 2
+fi
 
 if (( show_help )); then
     usage
@@ -29,14 +54,25 @@ if (( show_help )); then
 fi
 
 if (( dry_run )); then
-    printf '%s\n' \
-        'OHOS dry-run (check only)' \
-        'rustc --print target-list' \
-        'rustc --target aarch64-unknown-linux-ohos --print cfg' \
-        'rustc --target aarch64-unknown-linux-ohos --print target-libdir (check libstd)' \
-        'Locate DevEco Studio, SDK, native headers, hvigor and hdc locally.' \
-        'cargo tree --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --edges normal --prefix none' \
-        'No tools executed. No build or HAP output.'
+    if (( build_hap )); then
+        printf '%s\n' \
+            "OHOS dry-run (build unsigned HAP, profile=$profile)" \
+            'Run offline probe (harmony-shell/probe.py).' \
+            "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib (profile=$profile)" \
+            'Copy libwolf_shell.so -> harmony-shell/entry/libs/arm64-v8a/libwolf_shell.so' \
+            'hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon' \
+            'Print unsigned HAP path and SHA-256; verify work/Data/Save/System.sav unchanged.' \
+            'No tools executed. No build or HAP output.'
+    else
+        printf '%s\n' \
+            'OHOS dry-run (check only)' \
+            'rustc --print target-list' \
+            'rustc --target aarch64-unknown-linux-ohos --print cfg' \
+            'rustc --target aarch64-unknown-linux-ohos --print target-libdir (check libstd)' \
+            'Locate DevEco Studio, SDK, native headers, hvigor and hdc locally.' \
+            'cargo tree --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --edges normal --prefix none' \
+            'No tools executed. No build or HAP output.'
+    fi
     exit 0
 fi
 
@@ -50,4 +86,9 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
     printf '%s\n' 'BLOCKED Python interpreter unavailable' >&2
     exit 1
 fi
+
+if (( build_hap )); then
+    exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/build_unsigned_hap.py" --profile "$profile"
+fi
+
 exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/probe.py"

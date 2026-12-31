@@ -13,6 +13,7 @@
 //! - [`ios_display`] (iOS-only `UIScreen` / `CADisplayLink` `objc_msgSend` FFI bridge),
 //! - [`ios_entry`] (iOS-only bundle/home path lookup, `wolf_shell_ios_main` and `wolf_ios_*` FFI),
 //! - [`localclock`] (Windows `GetLocalTime` / Unix `localtime_r` wall clock),
+//! - [`ohos`] (HarmonyOS NEXT NAPI, `OH_NativeXComponent`, `OHNativeWindow`, and `OHAudio` bridge),
 //! - [`perf_stats`] (Windows `K32GetProcessMemoryInfo` / macOS/iOS `task_info(TASK_VM_INFO)` queries),
 //! - [`platform::windows`] (Windows `GetMonitorInfoW` for the current monitor's work area).
 
@@ -36,6 +37,8 @@ pub mod ios_entry;
 pub mod lifecycle;
 pub mod localclock;
 pub mod mobile_host;
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub mod ohos;
 pub mod perf_stats;
 pub mod platform;
 pub mod platform_dialog;

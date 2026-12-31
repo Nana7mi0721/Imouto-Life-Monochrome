@@ -1,6 +1,6 @@
 # HarmonyOS NEXT 宿主预检
 
-目前可以在开发机上离线检查工具链和 `wolf-shell` 的目标依赖。仓库尚无可安装的 HAP、ArkTS 入口或原生窗口桥接。`aarch64-unknown-linux-ohos` 由 Rust 报告为 `target_os = "linux"` 和 `target_env = "ohos"`。该组合选择 Harmony 移动平台，启动时在解析运行目录前返回错误。原生宿主提供沙箱之前，不应使用桌面 XDG、当前目录或命令行路径代替沙箱。
+目前可以在开发机上离线检查工具链、交叉链接 `aarch64-unknown-linux-ohos` 的 `libwolf_shell.so`，并通过 Stage ArkTS 宿主工程打包未签名 `.hap`（`entry-default-unsigned.hap`）。`aarch64-unknown-linux-ohos` 由 Rust 报告为 `target_os = "linux"` 和 `target_env = "ohos"`。该组合选择 Harmony 移动平台，启动时在解析运行目录前返回错误。原生宿主提供沙箱之前，不应使用桌面 XDG、当前目录或命令行路径代替沙箱（Phase 2 宿主仅点亮 GLES 诊断帧、`avoidArea` 安全区、触控光标与 `OHAudio` 440 Hz 测试音，尚未接入 `ShellSession` / `ResourceManager` / 沙盒存档）。
 
 ## 使用
 
@@ -12,7 +12,31 @@ export PYTHONUTF8=1
 bash tools/build-shell-ohos.sh --help
 bash tools/build-shell-ohos.sh --dry-run
 bash tools/build-shell-ohos.sh --check-only
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release --dry-run
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release
 ```
+
+省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release`，默认 `release`）会先执行离线探针，再用 SDK 内置 `clang` / `ld.lld` 交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon` 产出 `harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（打印路径、大小与 SHA-256，并校验 `work/Data/Save/System.sav` 未变）。
+
+使用 Command Line Tools（例如 `D:\Program\Huawei\command-line-tools`）时建议同时导出：
+```bash
+export DEVECO_SDK_HOME="/d/Program/Huawei/command-line-tools/sdk"
+export OHOS_SDK_HOME="/d/Program/Huawei/command-line-tools/sdk/default/openharmony"
+export HVIGOR_HOME="/d/Program/Huawei/command-line-tools/hvigor"
+source tools/env.sh >/dev/null 2>&1
+```
+`tools/env.sh` 会自动将存在的 `hvigor/bin`、`tool/node`、`ohpm/bin` 与 `toolchains` 转为 msys 路径并去重追加到 `PATH`。
+
+注意：首次运行 `hvigorw` 需要下载 `pnpm@10.28.2` 至用户缓存（可配合 `HTTP_PROXY` / `HTTPS_PROXY`）。
+
+### Phase 2 产物与虚拟机验证清单
+- HarmonyOS Stage 模型：`EntryAbility` 横屏锁定枚举为 `"auto_rotation_landscape"`（API 26 Schema 要求，支持双横屏且禁竖屏），`compileSdkVersion` / `targetSdkVersion` 为 `"26.0.1"`，`compatibleSdkVersion` 为 `"6.0.0(20)"`。
+- 诊断首帧由 `crates/wolf-shell/src/ohos/diag_frame.rs` 以纯 SDF 原语绘制（动态棋盘格、青色安全区边框、移动心跳条与触控十字准星），零资产依赖。
+- `OHAudio` 原型通过 `wolf_audio::Engine::with_backend` 驱动（优先 `F32LE`，回退 `S16LE`；实时回调零堆分配、`try_lock()`、`catch_unwind`；`Stop -> Release -> drop(ctx)`）。
+- 人工在 HarmonyOS 7.0 虚拟机安装未签名 `.hap` 验证：启动横屏锁、GLES 刷新、触控对齐与安全区框、`onBackground ↔ onForeground` 切换 5 次不崩、`440Hz Tone ON/OFF` 播放与后台暂停恢复。
+- Phase 3 交接：在当前桥接之上接入 `ShellSession`、`OH_NativeVSync`、`ResourceManager` 与应用私有沙盒 / URI 存档选择器。
+
+```bash
 
 省略参数时执行 `--check-only`。帮助和预览只用 Bash 内建命令。检查结果写到标准输出，可重定向到本地日志。退出码 0 表示本次预检没有命中已知阻塞，1 表示存在阻塞或证据不足，2 表示参数无效。通过预检仅说明可继续开发验证。
 

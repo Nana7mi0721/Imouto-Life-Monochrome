@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Imouto Life Monochrome Phase 2 host module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Fullscreen landscape native surface host for wolf-shell"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Imouto Life"
+    }
+  ]
+}
