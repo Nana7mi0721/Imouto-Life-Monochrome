@@ -55,6 +55,22 @@
   - `test_build_shell_ohos.py` 9/9 OK、`test_ohos_platform.py` 5/5 OK、`tools` 177 tests OK（1 既有 Windows 权限语义 skip）、`tools/package` 236 tests OK、`release_audit.py --repo-scan` `REPO_AUDIT_OK leaks=0`
   - `Cargo.lock` 仅新增 2 条工作区内部边（`wolf-cli -> wolf-audio`、`wolf-render -> raw-window-handle`），零新外部 crate、零版本升级；`work/Data/Save/System.sav` 哈希不变（`aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d`）。
 
+## Phase 3 完整游戏接入、沙盒存档、资产打包与图标修正（2026-12-31）
+
+在 Phase 2（`d42a377`）已通过 HarmonyOS 7.0 虚拟机 GLES 首帧、双横屏锁、安全区避让、触控对齐、`OHAudio` 440Hz 发声及前后台切换验证的基础上，已完成完整可玩闭环的源码实现与带数据未签名 `.hap` 打包，当前进入**可玩实机验收状态**：
+
+- **图标修正与 `.gitignore`**：以 `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 为唯一源图生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`，零透明通道），并在 `tools/test_ohos_platform.py` 新增 PNG 契约校验；`.gitignore` 新增 `/harmony-shell/entry/src/main/resources/rawfile/`。
+- **`AudioBridge` 后端注入与 `HarmonySandbox` 路径契约**：`AudioBridge::new_with_pack_source_and_backend` 复用 `Engine::with_backend`（既有五端默认 `None` 零改动）；`platform/harmony.rs` 新增 `HarmonySandbox` 与 `register_sandbox`，`platform/paths.rs` 仅在显式提供合法沙盒绝对路径且位于 `files_dir` 内时解析为 `SaveLocation::Sandbox`，无沙盒或出现越界/`..` 时继续拒绝解析并保持拒绝桌面 `HOME`/`XDG_*` 回退；`CurrentPlatform::runtime_paths` 已转发至 `ActivePlatform`。
+- **共享无 `winit` 移动端触控状态机**：抽离 `crates/wolf-shell/src/mobile_touch.rs`（`MobileTouchController` + `ShellInput` + `TouchTarget` + `TouchRipple` + `panel_point` + `allow_double_tap_back_in_context`），桌面/Android/iOS (`app.rs`) 与 OHOS (`ohos/lifecycle.rs`) 共享同一套 QuickDock、边缘滑、标题/存档滑动预选、4 页翻页、Backlog 拖拽与双击返回逻辑；清理全部既有 5 条 OHOS `dead_code` 警告。
+- **OHOS 原生桥接与打包流水线**：
+  - `ohos/vsync.rs`（`libnative_vsync.so`）：`ptr::null_mut()` 回调零堆分配无 UAF，60 Hz 逻辑限频（适配 90/120 Hz 屏幕）+ 100 ms 看门狗/16 ms 定时器回退。
+  - `ohos/staging.rs`（`librawfile.z.so`）：后台线程流式 64 KiB + `.staging.tmp` 原子替换，`Save/*` 强制 `preserve_if_exists = true`，完成后原子写 `<filesDir>/data/.staging_stamp`；打包端 `harmony-shell/build_unsigned_hap.py` 使用无前导点的 `_wolf_stamp.txt`（实测规避 `hvigor` 资源编译器静默丢弃 `rawfile/` 下 dotfile）并内置 HAP ZIP 完整性断言。
+  - `session.rs` 开放 OHOS 的 `PendingSafAction` 分支，ArkTS `Index.ets` 移除调试浮层与测试音按钮，改为加载进度页与 `DocumentViewPicker` 64 KiB 流式导入导出桥接。
+- **自动化验证与产物**：
+  - 带游戏数据未签名 HAP：`harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（`197,678,729` B，SHA-256 `1069d8af7f1ee1505edf6b7a5e5072d54d0328334840d341846eccfdc35ab37a`；内含 1,379 个游戏文件 / 178.90 MiB + `_wolf_manifest.txt` + `_wolf_stamp.txt`，仅 `Save/System.sav`，无 `SaveData*.sav`）；`libwolf_shell.so` `NeededLibraries` 仅 8 个 OHOS 系统库（含 `libnative_vsync.so` / `librawfile.z.so`），`.init_array`（`SHF_GNU_RETAIN`）完整保留。
+  - 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib --offline --frozen`（**0 error / 0 warning**）、`cargo check --target aarch64-apple-ios -p wolf-shell --lib --offline --frozen`、`bash tools/build-shell-android.sh --check-only`、`bash tools/build-shell-ohos.sh --check-only`（全部 6 个原生头文件通过）、`wolf-audio --no-default-features`（120 passed）、离线 `--workspace`（2,258 passed / 0 failed）、`test_build_shell_ohos.py` + `test_ohos_platform.py`（15/15 OK）、`release_audit.py --repo-scan`（`leaks=0`）全绿；`work/Data/Save/System.sav` 哈希不变。
+- **待人工实机验收**：在 HarmonyOS 7.0 虚拟机安装带数据的 `entry-default-unsigned.hap` 验证图标、标题画面/字体/BGM/音效、滑动预选与 4 页存档翻页、存档读写与导入导出、前后台切换。
+
 ## M15 与 M16 复核收尾
 
 M15 初轮独立复核发现两个 P2：实体鼠标接管后残留虚拟按钮，以及 Linux 打包与审计的可信程序路径不一致。路径选择现统一处理环境变量及显式参数，失效路径在打包前停止。输入第一轮修复又暴露相邻点击坐标覆盖，后续使用最多 16 项的有界交接队列，每次点击保留独立按钮及坐标、同键之间插入释放帧，失焦清空。原线程独立验证短按、持续按住及三次同键点击，全部关闭；普通同帧合并行为不变，交接积压可增加等待帧数。

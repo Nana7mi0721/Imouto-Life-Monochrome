@@ -769,6 +769,7 @@ impl InputRouter {
     }
 
     // A virtual release must never release a physical key or mouse button.
+    #[cfg(not(target_env = "ohos"))]
     pub(crate) fn update_gamepad(
         &mut self,
         held: u32,
@@ -785,6 +786,7 @@ impl InputRouter {
         }
     }
 
+    #[cfg(not(target_env = "ohos"))]
     pub(crate) fn press_gamepad_mouse(&mut self, button: u32) {
         self.gamepad_mouse |= button;
     }

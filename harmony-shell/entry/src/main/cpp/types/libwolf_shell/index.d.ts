@@ -6,5 +6,17 @@ export const setSafeAreaInsets: (
   bottom: number,
   dpi: number
 ) => void;
-export const setTestToneEnabled: (enabled: boolean) => void;
+export const startStagingAndGame: (
+  resMgr: object,
+  filesDir: string,
+  cacheDir: string
+) => void;
+export const pollPickerRequest: () => string;
+// status matches mobile_host.rs: 0 = OK, 1 = CANCELLED, 2 = ERROR
+export const deliverPickerResult: (
+  requestId: number,
+  path: string,
+  status: number
+) => void;
+export const getStatusJson: () => string;
 export const getDiagnosticsJson: () => string;

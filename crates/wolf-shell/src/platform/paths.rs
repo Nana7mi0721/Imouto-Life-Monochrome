@@ -5,7 +5,9 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use super::{linux, macos, windows, CurrentPlatform, PlatformServices, APP_CONFIG_DIR_NAME};
+use super::{
+    harmony, linux, macos, windows, CurrentPlatform, PlatformServices, APP_CONFIG_DIR_NAME,
+};
 use crate::cli::LaunchOptions;
 use crate::config::CONFIG_FILENAME;
 use crate::ios_entry;
@@ -123,6 +125,7 @@ pub struct PathEnvironment {
     pub xdg_data: Option<PathBuf>,
     pub xdg_config: Option<PathBuf>,
     pub xdg_cache: Option<PathBuf>,
+    pub harmony_sandbox: Option<harmony::HarmonySandbox>,
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -396,6 +399,7 @@ impl PathEnvironment {
             xdg_data: absolute("XDG_DATA_HOME"),
             xdg_config: absolute("XDG_CONFIG_HOME"),
             xdg_cache: absolute("XDG_CACHE_HOME"),
+            harmony_sandbox: None,
         })
     }
 
@@ -511,13 +515,57 @@ impl PathEnvironment {
         }
     }
 
+    fn resolve_harmony(&self, opts: &LaunchOptions) -> Result<RuntimePaths, String> {
+        const UNAVAILABLE: &str = "HarmonyOS 原生宿主与应用沙箱尚未接入，当前无法启动。";
+        let sandbox = self
+            .harmony_sandbox
+            .as_ref()
+            .ok_or_else(|| UNAVAILABLE.to_owned())?;
+        if !harmony::is_clean_sandbox_path(&sandbox.files_dir)
+            || !harmony::is_clean_sandbox_path(&sandbox.cache_dir)
+        {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        let (Some(data_root), Some(save_dir), Some(config_dir)) = (
+            opts.data_root.as_ref(),
+            opts.save_dir.as_ref(),
+            opts.config_dir.as_ref(),
+        ) else {
+            return Err(UNAVAILABLE.to_owned());
+        };
+        for path in [data_root, save_dir, config_dir] {
+            if !harmony::is_clean_sandbox_path(path) || !path.starts_with(&sandbox.files_dir) {
+                return Err(UNAVAILABLE.to_owned());
+            }
+        }
+        let basic = data_root.join("BasicData");
+        let events = if basic.is_dir() { &basic } else { data_root }.join("CommonEvent.dat");
+        if !events.is_file() {
+            return Err(format!(
+                "无法加载游戏资源，找不到 {}。请重新解压或安装完整的 Data 目录，或使用 --data-root 指定资源目录。",
+                events.display()
+            ));
+        }
+        Ok(RuntimePaths {
+            data_root: data_root.clone(),
+            backup_parent: backup_parent(save_dir).to_owned(),
+            save_dir: save_dir.clone(),
+            save_location: SaveLocation::Sandbox,
+            log_dir: config_dir.clone(),
+            config_dir: config_dir.clone(),
+            cache_dir: sandbox.cache_dir.clone(),
+            temp_dir: sandbox.cache_dir.join("tmp"),
+            legacy_config: None,
+        })
+    }
+
     pub fn resolve(
         &self,
         layout: PathLayout,
         opts: &LaunchOptions,
     ) -> Result<RuntimePaths, String> {
         if layout == PathLayout::Harmony {
-            return Err("HarmonyOS 原生宿主与应用沙箱尚未接入，当前无法启动。".to_owned());
+            return self.resolve_harmony(opts);
         }
         let data_root = self.data_root(layout, opts);
         let basic = data_root.join("BasicData");

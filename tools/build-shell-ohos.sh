@@ -4,11 +4,14 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: tools/build-shell-ohos.sh [--check-only] [--dry-run]' \
-        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--dry-run]' \
+        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--game-data <path>] [--allow-empty-data] [--keep-staged-rawfile] [--dry-run]' \
         '       tools/build-shell-ohos.sh -h | --help' \
         '  --check-only          Offline development probe for aarch64-unknown-linux-ohos (default).' \
         '  --build-unsigned-hap  Build libwolf_shell.so and package entry-default-unsigned.hap.' \
         '  --profile <p>         Rust profile for --build-unsigned-hap (debug or release, default release).' \
+        '  --game-data <path>    Stage read-only game data directory into HAP rawfile/wolf_data/.' \
+        '  --allow-empty-data    Allow building an empty-shell HAP when no game data is found.' \
+        '  --keep-staged-rawfile Keep rawfile/wolf_data/ after packaging.' \
         '  --dry-run             Print the plan without running tools or writing files.' \
         '  Exit 0 for clean checks/build, 1 for blockers or failures, 2 for bad options.' \
         '  Checks use local Rust, DEVECO_HOME, DEVECO_SDK_HOME or OHOS_SDK_HOME and PATH.' \
@@ -19,7 +22,11 @@ dry_run=0
 show_help=0
 build_hap=0
 profile="release"
+game_data=""
+allow_empty_data=0
+keep_staged_rawfile=0
 expect_profile=0
+expect_game_data=0
 
 for arg in "$@"; do
     if (( expect_profile )); then
@@ -30,12 +37,26 @@ for arg in "$@"; do
         expect_profile=0
         continue
     fi
+    if (( expect_game_data )); then
+        if [[ -z "$arg" ]]; then
+            printf '%s\n' 'error: --game-data expects a non-empty path' >&2
+            usage >&2
+            exit 2
+        fi
+        game_data="$arg"
+        expect_game_data=0
+        continue
+    fi
     case "$arg" in
         --check-only) ;;
         --build-unsigned-hap) build_hap=1 ;;
         --profile) expect_profile=1 ;;
         --profile=debug) profile="debug" ;;
         --profile=release) profile="release" ;;
+        --game-data) expect_game_data=1 ;;
+        --game-data=*) game_data="${arg#--game-data=}" ;;
+        --allow-empty-data) allow_empty_data=1 ;;
+        --keep-staged-rawfile) keep_staged_rawfile=1 ;;
         --dry-run) dry_run=1 ;;
         -h|--help) show_help=1 ;;
         *) printf '%s\n' 'error: unsupported option' >&2; usage >&2; exit 2 ;;
@@ -44,6 +65,12 @@ done
 
 if (( expect_profile )); then
     printf '%s\n' 'error: missing value for --profile' >&2
+    usage >&2
+    exit 2
+fi
+
+if (( expect_game_data )); then
+    printf '%s\n' 'error: missing value for --game-data' >&2
     usage >&2
     exit 2
 fi
@@ -58,6 +85,7 @@ if (( dry_run )); then
         printf '%s\n' \
             "OHOS dry-run (build unsigned HAP, profile=$profile)" \
             'Run offline probe (harmony-shell/probe.py).' \
+            'Stage game data (if provided or work/Data exists) -> harmony-shell/entry/src/main/resources/rawfile/wolf_data/' \
             "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib (profile=$profile)" \
             'Copy libwolf_shell.so -> harmony-shell/entry/libs/arm64-v8a/libwolf_shell.so' \
             'hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon' \
@@ -88,7 +116,17 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
 fi
 
 if (( build_hap )); then
-    exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/build_unsigned_hap.py" --profile "$profile"
+    py_args=(--profile "$profile")
+    if [[ -n "$game_data" ]]; then
+        py_args+=(--game-data "$game_data")
+    fi
+    if (( allow_empty_data )); then
+        py_args+=(--allow-empty-data)
+    fi
+    if (( keep_staged_rawfile )); then
+        py_args+=(--keep-staged-rawfile)
+    fi
+    exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/build_unsigned_hap.py" "${py_args[@]}"
 fi
 
 exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/probe.py"

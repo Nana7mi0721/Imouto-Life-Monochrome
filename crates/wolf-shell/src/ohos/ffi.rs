@@ -1,6 +1,6 @@
 //! Minimal raw `extern "C"` FFI bindings for HarmonyOS NEXT (API 26) system libraries:
-//! `libace_napi.z.so`, `libace_ndk.z.so`, `libnative_window.so`, `libohaudio.so`,
-//! and `libhilog_ndk.z.so`.
+//! `libace_napi.z.so`, `libace_ndk.z.so`, `libnative_window.so`, `libnative_vsync.so`,
+//! `librawfile.z.so`, `libohaudio.so`, and `libhilog_ndk.z.so`.
 //!
 //! All struct layouts, enum discriminants, and function signatures match the headers
 //! under `<sdk>/native/sysroot/usr/include/`.
@@ -105,10 +105,20 @@ extern "C" {
         data: *mut *mut c_void,
     ) -> napi_status;
     pub fn napi_get_value_bool(env: napi_env, value: napi_value, result: *mut bool) -> napi_status;
+    pub fn napi_get_value_int32(env: napi_env, value: napi_value, result: *mut i32) -> napi_status;
+    pub fn napi_get_value_uint32(env: napi_env, value: napi_value, result: *mut u32)
+        -> napi_status;
     pub fn napi_get_value_double(
         env: napi_env,
         value: napi_value,
         result: *mut c_double,
+    ) -> napi_status;
+    pub fn napi_get_value_string_utf8(
+        env: napi_env,
+        value: napi_value,
+        buf: *mut c_char,
+        bufsize: usize,
+        result: *mut usize,
     ) -> napi_status;
     pub fn napi_create_string_utf8(
         env: napi_env,
@@ -212,6 +222,63 @@ extern "C" {
 extern "C" {
     pub fn OH_NativeWindow_NativeObjectReference(obj: *mut c_void) -> i32;
     pub fn OH_NativeWindow_NativeObjectUnreference(obj: *mut c_void) -> i32;
+}
+
+// ---------------------------------------------------------------------------
+// NativeVSync (`libnative_vsync.so`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct OH_NativeVSync {
+    _private: [u8; 0],
+}
+
+pub type OH_NativeVSync_FrameCallback =
+    Option<unsafe extern "C" fn(timestamp: i64, data: *mut c_void)>;
+
+#[link(name = "native_vsync")]
+extern "C" {
+    pub fn OH_NativeVSync_Create(name: *const c_char, length: c_uint) -> *mut OH_NativeVSync;
+    pub fn OH_NativeVSync_Destroy(native_vsync: *mut OH_NativeVSync);
+    pub fn OH_NativeVSync_RequestFrame(
+        native_vsync: *mut OH_NativeVSync,
+        callback: OH_NativeVSync_FrameCallback,
+        data: *mut c_void,
+    ) -> c_int;
+}
+
+// ---------------------------------------------------------------------------
+// RawFile (`librawfile.z.so`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct NativeResourceManager {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct RawFile64 {
+    _private: [u8; 0],
+}
+
+#[link(name = "rawfile.z")]
+extern "C" {
+    pub fn OH_ResourceManager_InitNativeResourceManager(
+        env: napi_env,
+        js_res_mgr: napi_value,
+    ) -> *mut NativeResourceManager;
+    pub fn OH_ResourceManager_ReleaseNativeResourceManager(res_mgr: *mut NativeResourceManager);
+    pub fn OH_ResourceManager_OpenRawFile64(
+        mgr: *const NativeResourceManager,
+        file_name: *const c_char,
+    ) -> *mut RawFile64;
+    pub fn OH_ResourceManager_ReadRawFile64(
+        raw_file: *const RawFile64,
+        buf: *mut c_void,
+        length: i64,
+    ) -> i64;
+    pub fn OH_ResourceManager_GetRawFileSize64(raw_file: *mut RawFile64) -> i64;
+    pub fn OH_ResourceManager_CloseRawFile64(raw_file: *mut RawFile64);
 }
 
 // ---------------------------------------------------------------------------

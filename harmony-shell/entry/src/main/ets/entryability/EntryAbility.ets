@@ -1,10 +1,11 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, common, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import wolfShell from 'libwolf_shell.so';
 
 const LOG_DOMAIN: number = 0x00D0;
 const LOG_TAG: string = 'WolfShell';
+const ABILITY_CONTEXT_KEY: string = 'wolfAbilityContext';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
@@ -12,14 +13,26 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate');
+    AppStorage.setOrCreate<common.UIAbilityContext>(ABILITY_CONTEXT_KEY, this.context);
   }
 
   onDestroy(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onDestroy');
+    AppStorage.delete(ABILITY_CONTEXT_KEY);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onWindowStageCreate');
+    AppStorage.setOrCreate<common.UIAbilityContext>(ABILITY_CONTEXT_KEY, this.context);
+    try {
+      wolfShell.startStagingAndGame(
+        this.context.resourceManager,
+        this.context.filesDir,
+        this.context.cacheDir
+      );
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'startStagingAndGame failed: %{public}s', String(err));
+    }
     this.configureWindowAndLoad(windowStage);
   }
 

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-ohos"
+OHOS_APP_ICONS = (
+    ROOT / "harmony-shell/AppScope/resources/base/media/app_icon.png",
+    ROOT / "harmony-shell/entry/src/main/resources/base/media/icon.png",
+    ROOT / "harmony-shell/entry/src/main/resources/base/media/startIcon.png",
+)
+SOURCE_APP_ICON = ROOT / "ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 DESKTOP_PACKAGES = {"rfd", "gilrs", "gilrs-core", "libudev-sys"}
 OHOS_BLOCKED_PACKAGES = DESKTOP_PACKAGES | {
     "alsa", "alsa-sys", "cpal", "wayland-client", "winit", "x11-dl", "x11rb",
@@ -113,6 +120,64 @@ class OhosPlatformContractTests(unittest.TestCase):
                         "-A", "dead_code", *flags, str(probe), "-o", str(Path(folder) / "picker.rmeta"),
                     )
                     self.assertEqual(result.returncode, 0, "mobile migration picker requires a desktop crate")
+
+    def test_ohos_app_icons_are_opaque_and_high_res(self) -> None:
+        png_sig = b"\x89PNG\r\n\x1a\n"
+        try:
+            from PIL import Image, ImageStat
+        except ImportError:
+            Image = None
+            ImageStat = None
+
+        src_mean = None
+        if Image is not None and SOURCE_APP_ICON.is_file():
+            with Image.open(SOURCE_APP_ICON) as src:
+                src_mean = ImageStat.Stat(src.convert("RGB")).mean
+
+        for icon_path in OHOS_APP_ICONS:
+            with self.subTest(icon=str(icon_path.relative_to(ROOT))):
+                self.assertTrue(icon_path.is_file(), f"missing icon: {icon_path}")
+                data = icon_path.read_bytes()
+                self.assertGreater(len(data), 5058, "icon still matches tiny placeholder size")
+                self.assertTrue(data.startswith(png_sig), "not a valid PNG signature")
+                self.assertGreaterEqual(len(data), 33, "truncated PNG header")
+                ihdr_len, ihdr_type = struct.unpack(">I4s", data[8:16])
+                self.assertEqual(ihdr_type, b"IHDR", "first PNG chunk must be IHDR")
+                self.assertEqual(ihdr_len, 13, "unexpected IHDR chunk length")
+                width, height, _bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
+                self.assertEqual(width, height, f"icon must be square, got {width}x{height}")
+                self.assertGreaterEqual(width, 256, f"icon resolution too low: {width}x{height}")
+                # PNG color types: 0=grayscale, 2=RGB (opaque without tRNS); 3=indexed, 4=gray+alpha, 6=RGBA.
+                has_trns = False
+                offset = 8
+                while offset + 8 <= len(data):
+                    chunk_len, chunk_type = struct.unpack(">I4s", data[offset:offset + 8])
+                    if chunk_type == b"tRNS":
+                        has_trns = True
+                        break
+                    if chunk_type == b"IEND":
+                        break
+                    offset += 12 + chunk_len
+                if Image is not None:
+                    with Image.open(icon_path) as img:
+                        self.assertEqual(img.size, (width, height))
+                        if img.mode in ("RGB", "L"):
+                            self.assertFalse(has_trns, f"unexpected tRNS transparency chunk in {img.mode} PNG")
+                        elif img.mode in ("RGBA", "LA", "P"):
+                            alpha_min, _ = img.convert("RGBA").getchannel("A").getextrema()
+                            self.assertEqual(alpha_min, 255, f"icon contains transparent pixel (min alpha={alpha_min})")
+                        else:
+                            self.fail(f"unsupported PNG mode: {img.mode}")
+                        if src_mean is not None:
+                            icon_mean = ImageStat.Stat(img.convert("RGB")).mean
+                            max_diff = max(abs(a - b) for a, b in zip(icon_mean, src_mean))
+                            self.assertLess(
+                                max_diff, 5.0,
+                                f"icon average RGB {icon_mean} diverges from source {src_mean}",
+                            )
+                else:
+                    self.assertIn(color_type, (0, 2), f"expected opaque PNG color type 0 or 2, got {color_type}")
+                    self.assertFalse(has_trns, "unexpected tRNS transparency chunk")
 
 
 if __name__ == "__main__":

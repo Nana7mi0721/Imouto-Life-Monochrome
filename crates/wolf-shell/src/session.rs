@@ -42,7 +42,7 @@ use crate::platform::{
     paths::{PathEnvironment, SaveDirLock},
     CurrentPlatform, PlatformServices,
 };
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 use crate::platform_dialog::{self, FileDialogKind};
 use crate::quick_dock::{self, AndroidBackOutcome, QuickDockButton, QuickDockState};
 use crate::render_bridge::{FramePerfSample, RenderBridge};
@@ -432,6 +432,25 @@ impl ShellSession {
         media_pack: Option<MediaPack>,
         audio_pack_source: Option<(String, Box<dyn PackSource + Send>)>,
     ) -> Result<Self, String> {
+        Self::open_with_media_audio_pack_and_backend(
+            opts,
+            headless,
+            media_pack,
+            audio_pack_source,
+            None,
+        )
+    }
+
+    /// Opens a new runtime session with optional zero-copy visual [`MediaPack`],
+    /// independent zero-copy audio [`PackSource`], and a custom audio output backend
+    /// (e.g. HarmonyOS NEXT `OHAudio` stream backend).
+    pub fn open_with_media_audio_pack_and_backend(
+        opts: &LaunchOptions,
+        headless: bool,
+        media_pack: Option<MediaPack>,
+        audio_pack_source: Option<(String, Box<dyn PackSource + Send>)>,
+        audio_backend: Option<Arc<dyn wolf_audio::AudioOutputBackend>>,
+    ) -> Result<Self, String> {
         let open_started = Instant::now();
         let _ = wolf_game::install_local_clock(crate::localclock::now_local);
 
@@ -541,8 +560,13 @@ impl ShellSession {
         flight.record(&format!("font_loaded primary={}", font_source.is_some()));
 
         let audio_enabled = !headless && !opts.no_audio;
-        let audio_bridge =
-            AudioBridge::new_with_pack_source(audio_enabled, &data_root, &[], audio_pack_source);
+        let audio_bridge = AudioBridge::new_with_pack_source_and_backend(
+            audio_enabled,
+            &data_root,
+            &[],
+            audio_pack_source,
+            audio_backend,
+        );
         crate::lifecycle::set_stage("audio_init_done");
         flight.record(&format!("audio_init_done enabled={audio_enabled}"));
         let render_bridge = RenderBridge::new();
@@ -738,6 +762,7 @@ impl ShellSession {
     }
 
     /// The OS can change the native fullscreen state independently of the saved preference.
+    #[cfg(not(target_env = "ohos"))]
     pub(crate) fn set_fullscreen_config(&mut self, fullscreen: bool) {
         self.config.fullscreen = fullscreen;
         self.cli_overrides.clear_fullscreen();
@@ -897,7 +922,7 @@ impl ShellSession {
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
 
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
         {
             let _ = owner_hwnd;
             match self.stage_export_save_zip() {
@@ -925,7 +950,7 @@ impl ShellSession {
             }
         }
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
         {
             let dialog = FileDialogKind::SaveZip {
                 default_name: "ImoutoLife-saves.zip".to_owned(),
@@ -987,7 +1012,7 @@ impl ShellSession {
         self.save_import_hovered = false;
         self.input.clear_on_focus_loss();
 
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
         {
             let _ = owner_hwnd;
             self.overwrite_guard.release_guard = true;
@@ -995,7 +1020,7 @@ impl ShellSession {
             self.pending_saf_action.push(PendingSafAction::Import);
         }
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
         {
             match platform_dialog::pick_file_with_owner(
                 FileDialogKind::OpenSaveOrZip,

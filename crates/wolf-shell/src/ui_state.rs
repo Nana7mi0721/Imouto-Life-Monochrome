@@ -643,6 +643,7 @@ pub const BACKLOG_CONTENT_RECT: Rect = Rect::new(100.0, 92.0, 816.0, 404.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BacklogPointer {
+    #[cfg(not(target_env = "ohos"))]
     Mouse,
     Touch(u64),
 }

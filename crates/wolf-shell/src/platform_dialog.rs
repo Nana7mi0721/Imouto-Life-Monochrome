@@ -94,7 +94,10 @@ pub fn encode_win32_filter(pairs: &[(&str, &str)]) -> Vec<u16> {
 /// Wildcard-all entries (`"*.*"`, `"*"`) and empty segments are skipped so the
 /// result can be passed directly to `rfd::FileDialog::add_filter` without
 /// producing invalid extensions on macOS `setAllowedFileTypes` or XDG portals.
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_env = "ohos"),
+    allow(dead_code)
+)]
 fn extract_filter_extensions(pattern: &str) -> Vec<&str> {
     pattern
         .split(';')

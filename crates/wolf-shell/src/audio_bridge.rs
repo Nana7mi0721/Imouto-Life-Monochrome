@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use wolf_audio::{AudioError, AudioLoader, Engine};
+use wolf_audio::{AudioError, AudioLoader, AudioOutputBackend, Engine};
 use wolf_format::media_pack::{MediaPack, MediaPackError, PackSource};
 use wolf_game::Game;
 use wolf_vm::SoundCmd;
@@ -246,13 +246,22 @@ impl AudioBridge {
         data_root: &Path,
         overlays: &[PathBuf],
         loader_opt: Option<(AudioLoader, PackWorkerHandle)>,
+        backend: Option<Arc<dyn AudioOutputBackend>>,
     ) -> Self {
-        let (engine, pack_worker) = match loader_opt {
-            Some((loader, handle)) => (
+        let (engine, pack_worker) = match (loader_opt, backend) {
+            (Some((loader, handle)), Some(backend)) => (
+                Engine::with_backend(data_root, overlays.to_vec(), Some(loader), backend),
+                Some(handle),
+            ),
+            (None, Some(backend)) => (
+                Engine::with_backend(data_root, overlays.to_vec(), None, backend),
+                None,
+            ),
+            (Some((loader, handle)), None) => (
                 Engine::with_loader(data_root, overlays.to_vec(), loader),
                 Some(handle),
             ),
-            None => (Engine::with_overlays(data_root, overlays.to_vec()), None),
+            (None, None) => (Engine::with_overlays(data_root, overlays.to_vec()), None),
         };
 
         Self {
@@ -294,6 +303,7 @@ impl AudioBridge {
             data_root,
             overlays,
             resolved_pak.and_then(open_media_pak_loader),
+            None,
         )
     }
 
@@ -313,6 +323,22 @@ impl AudioBridge {
         overlays: &[PathBuf],
         pack_source: Option<(String, Box<dyn PackSource + Send>)>,
     ) -> Self {
+        Self::new_with_pack_source_and_backend(enabled, data_root, overlays, pack_source, None)
+    }
+
+    /// Creates a new audio bridge backed by an optional [`PackSource`] and an optional
+    /// host-supplied [`AudioOutputBackend`] (for example a platform OHAudio bridge).
+    ///
+    /// When `backend` is `None`, selects the default platform audio backend (identical to
+    /// [`Self::new_with_pack_source`]).
+    #[must_use]
+    pub fn new_with_pack_source_and_backend(
+        enabled: bool,
+        data_root: &Path,
+        overlays: &[PathBuf],
+        pack_source: Option<(String, Box<dyn PackSource + Send>)>,
+        backend: Option<Arc<dyn AudioOutputBackend>>,
+    ) -> Self {
         if !enabled {
             return Self::disabled();
         }
@@ -328,7 +354,7 @@ impl AudioBridge {
             }
         };
 
-        Self::from_loader_opt(data_root, overlays, loader_opt)
+        Self::from_loader_opt(data_root, overlays, loader_opt, backend)
     }
 
     /// Creates a silent null-backend bridge backed by `loader`, for deterministic
@@ -1192,5 +1218,125 @@ mod tests {
         assert!(bridge.is_ducked());
         bridge.resume();
         assert!(!bridge.last_paused);
+    }
+
+    #[test]
+    fn new_with_pack_source_and_backend_opens_stream_loads_pack_and_renders() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+        use wolf_audio::{AudioOutputBackend, AudioOutputStream, Mixer};
+
+        struct RecordingStream {
+            paused: Arc<AtomicBool>,
+        }
+
+        impl AudioOutputStream for RecordingStream {
+            fn pause(&self) -> Result<(), String> {
+                self.paused.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn play(&self) -> Result<(), String> {
+                self.paused.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct RecordingBackend {
+            open_calls: Arc<AtomicU64>,
+            stream_paused: Arc<AtomicBool>,
+            captured_mixer: Arc<Mutex<Option<Arc<Mutex<Mixer>>>>>,
+        }
+
+        impl AudioOutputBackend for RecordingBackend {
+            fn open(
+                &self,
+                mixer: &Arc<Mutex<Mixer>>,
+                _error_flag: Arc<AtomicBool>,
+                _error_count: Arc<AtomicU64>,
+                paused: bool,
+            ) -> Result<(Box<dyn AudioOutputStream>, u32, u16), String> {
+                self.open_calls.fetch_add(1, Ordering::SeqCst);
+                self.stream_paused.store(paused, Ordering::SeqCst);
+                mixer
+                    .lock()
+                    .expect("mixer lock")
+                    .set_output_format(48_000, 2);
+                *self.captured_mixer.lock().expect("captured mixer lock") = Some(Arc::clone(mixer));
+                Ok((
+                    Box::new(RecordingStream {
+                        paused: Arc::clone(&self.stream_paused),
+                    }),
+                    48_000,
+                    2,
+                ))
+            }
+        }
+
+        let dir = unique_temp_dir("custom_backend_pack");
+        let data_root = dir.join("Data");
+        fs::create_dir_all(&data_root).expect("create data root");
+
+        let wav = constant_pcm_wav(16_384, 256);
+        let src_wav = dir.join("backend_test.wav");
+        fs::write(&src_wav, &wav).expect("write source wav");
+        let pak_path = dir.join("media.pak");
+
+        let mut writer = MediaPackWriter::new();
+        writer.set_compression(CompressionPolicy::Store);
+        writer
+            .add_file("SE/backend_test.wav", &src_wav)
+            .expect("add wav to pack");
+        writer.write(&pak_path).expect("write media.pak");
+
+        let pak_len = fs::metadata(&pak_path).expect("pak metadata").len();
+        let pak_file = File::open(&pak_path).expect("open media.pak");
+        let pack_source =
+            OffsetReadPackSource::checked(pak_file, 0, pak_len).expect("checked offset source");
+
+        let open_calls = Arc::new(AtomicU64::new(0));
+        let stream_paused = Arc::new(AtomicBool::new(false));
+        let captured_mixer = Arc::new(Mutex::new(None));
+        let backend: Arc<dyn AudioOutputBackend> = Arc::new(RecordingBackend {
+            open_calls: Arc::clone(&open_calls),
+            stream_paused: Arc::clone(&stream_paused),
+            captured_mixer: Arc::clone(&captured_mixer),
+        });
+
+        let mut bridge = AudioBridge::new_with_pack_source_and_backend(
+            true,
+            &data_root,
+            &[],
+            Some(("ohos://rawfile/media.pak".to_owned(), Box::new(pack_source))),
+            Some(backend),
+        );
+
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+        assert!(!bridge.is_silent());
+        assert!(bridge.pack_worker.is_some());
+
+        let mut cmds = vec![SoundCmd {
+            channel: SoundChannel::Se,
+            action: SoundAction::Play,
+            file: "SE/backend_test.wav".to_owned(),
+            volume: 100,
+            frames: 0,
+            pitch: 100,
+        }];
+        bridge.drain_sound_commands(&mut cmds);
+        assert!(cmds.is_empty());
+        assert_eq!(bridge.se_cache_stats().0, 1);
+
+        let mixer = captured_mixer
+            .lock()
+            .expect("captured mixer lock")
+            .clone()
+            .expect("backend captured mixer");
+        let samples = mixer.lock().expect("mixer lock").render(32);
+        assert!(samples.iter().any(|&s| s.abs() > 0.1));
+
+        drop(bridge);
+        fs::remove_file(&pak_path).expect("pack file closed after Drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

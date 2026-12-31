@@ -37,6 +37,7 @@ pub mod ios_entry;
 pub mod lifecycle;
 pub mod localclock;
 pub mod mobile_host;
+pub mod mobile_touch;
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub mod ohos;
 pub mod perf_stats;

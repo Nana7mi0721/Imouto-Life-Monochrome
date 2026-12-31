@@ -44,6 +44,7 @@
 /harmony-shell/entry/build/
 /harmony-shell/entry/oh_modules/
 /harmony-shell/entry/libs/
+/harmony-shell/entry/src/main/resources/rawfile/
 __pycache__/
 *.pyc
 

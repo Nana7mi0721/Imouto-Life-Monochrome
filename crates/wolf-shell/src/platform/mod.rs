@@ -156,6 +156,10 @@ impl PlatformServices for CurrentPlatform {
     const REFRESH_PLATFORM: RefreshPlatform =
         <ActivePlatform as PlatformServices>::REFRESH_PLATFORM;
 
+    fn runtime_paths(opts: &crate::cli::LaunchOptions) -> Result<RuntimePaths, String> {
+        <ActivePlatform as PlatformServices>::runtime_paths(opts)
+    }
+
     fn supports_window_icon() -> bool {
         <ActivePlatform as PlatformServices>::supports_window_icon()
     }

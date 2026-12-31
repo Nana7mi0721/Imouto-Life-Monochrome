@@ -27,20 +27,26 @@ use crate::frame_pacing::{
 use crate::gamepad::{GamepadRouter, NativeGamepadPoller};
 use crate::input::{
     is_clean_view_key, is_clean_view_mouse, keycode_to_wolf_bit, mouse_button_mask, route_wheel,
-    valid_pointer_position, TouchGesture, WheelAction,
+    valid_pointer_position, WheelAction,
 };
 use crate::lifecycle::ExitReason;
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 use crate::mobile_host::MobileStartupError;
+#[cfg(test)]
+use crate::mobile_touch::allow_double_tap_back_in_context;
+pub use crate::mobile_touch::ShellInput;
+use crate::mobile_touch::{
+    allow_touch_double_tap_back, panel_point, MobileTouchController, MobileTouchPhase, TouchTarget,
+};
 use crate::platform::macos::{command_for_press, DesktopCommand};
 use crate::platform::{CurrentPlatform, PlatformServices};
-use crate::quick_dock::{self, DockTouchOutcome, EdgeSwipeAction, EdgeSwipeTracker};
+#[cfg(any(target_os = "android", test))]
+use crate::quick_dock;
 use crate::recovery::{redraw_after_resume, restore_renderer, DisplayRecovery, Recovery};
 use crate::session::{ShellSession, StepSummary};
-use crate::ui_render::{ViewportTransform, BACKLOG_CLOSE_RECT, BACKLOG_PANEL_RECT};
+use crate::ui_render::ViewportTransform;
 use crate::ui_state::{
-    BacklogPointer, ModalDecision, ModalKind, QuickSettingsClick, SAVE_EXPORT_RECT,
-    SAVE_IMPORT_RECT, SAVE_RETURN_RECT,
+    BacklogPointer, ModalDecision, ModalKind, SAVE_EXPORT_RECT, SAVE_IMPORT_RECT, SAVE_RETURN_RECT,
 };
 #[cfg(not(target_os = "ios"))]
 use crate::window_polish::{
@@ -59,9 +65,6 @@ const LOGIC_FRAME_TIME: Duration = Duration::from_micros(16_667);
 
 /// Wake interval used when static-scene idle throttling is engaged (~30 Hz).
 const IDLE_THROTTLE_WAIT: Duration = Duration::from_millis(33);
-
-/// Touch ripple animation duration.
-const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(280);
 
 /// Deduplication window preventing a single Android back gesture from firing both
 /// `GameActivity` `NamedKey::GoBack` and `OnBackPressedCallback` back-to-back.
@@ -237,26 +240,6 @@ const fn should_rebuild_ios_audio_on_resume(
     engine_needs_recovery: bool,
 ) -> bool {
     interruption_paused || noisy_paused || route_changed || engine_needs_recovery
-}
-
-/// Context check for mobile context-aware single-finger double-tap back.
-#[must_use]
-const fn allow_double_tap_back_in_context(
-    touch_mode: bool,
-    message_active: bool,
-    transition_active: bool,
-    choices_active: bool,
-    on_root_title_menu: bool,
-    overlay_open: bool,
-    hold_skip_active: bool,
-) -> bool {
-    touch_mode
-        && !message_active
-        && !transition_active
-        && !choices_active
-        && !on_root_title_menu
-        && !overlay_open
-        && !hold_skip_active
 }
 
 /// Structured desktop event-loop failure carrying its [`ExitReason`] classification.
@@ -907,11 +890,6 @@ impl ApplicationHandler for AndroidHost {
     }
 }
 
-struct TouchRipple {
-    pos: [f32; 2],
-    started_at: Instant,
-}
-
 struct TitleFps {
     since: Instant,
     start_presented: u64,
@@ -974,15 +952,11 @@ struct DesktopApp {
     had_input_since_step: bool,
     last_idle_throttled: bool,
     wheel_pixel_accum: f64,
-    touch_ripple: Option<TouchRipple>,
-    touch_target: TouchTarget,
-    touch_modal_focus: Option<(TouchTarget, usize)>,
-    edge_swipe: EdgeSwipeTracker,
+    touch: MobileTouchController,
     held_confirm_keys: Vec<KeyCode>,
     left_mouse_held: bool,
     wake_key: Option<KeyCode>,
     wake_button: Option<MouseButton>,
-    wake_touches: Vec<(u64, Instant)>,
     gamepad_poller: Option<NativeGamepadPoller>,
     gamepad_router: GamepadRouter,
     title_fps: TitleFps,
@@ -1028,15 +1002,11 @@ impl DesktopApp {
             had_input_since_step: false,
             last_idle_throttled: false,
             wheel_pixel_accum: 0.0,
-            touch_ripple: None,
-            touch_target: TouchTarget::Game,
-            touch_modal_focus: None,
-            edge_swipe: EdgeSwipeTracker::new(),
+            touch: MobileTouchController::new(),
             held_confirm_keys: Vec::new(),
             left_mouse_held: false,
             wake_key: None,
             wake_button: None,
-            wake_touches: Vec::new(),
             gamepad_poller,
             gamepad_router: GamepadRouter::new(),
             pace_spin_lead: pace_spin_duration_from_env(),
@@ -1345,12 +1315,7 @@ impl DesktopApp {
             return;
         };
         let viewport = Self::viewport_for_renderer(renderer);
-        let logical_insets =
-            quick_dock::safe_area_insets_logical(self.session.safe_area_insets(), viewport);
-        self.edge_swipe.set_left_inset_logical(logical_insets[0]);
-        self.session
-            .quick_dock
-            .set_safe_area_insets_logical(logical_insets);
+        self.touch.sync_safe_area(&mut self.session, viewport);
     }
 
     fn display_needs_repair(&self) -> bool {
@@ -1588,14 +1553,7 @@ impl DesktopApp {
     }
 
     fn current_ripple(&mut self, now: Instant) -> Option<([f32; 2], f32)> {
-        let ripple = self.touch_ripple.as_ref()?;
-        let elapsed = now.saturating_duration_since(ripple.started_at);
-        if elapsed >= TOUCH_RIPPLE_DURATION {
-            self.touch_ripple = None;
-            return None;
-        }
-        let progress = elapsed.as_secs_f32() / TOUCH_RIPPLE_DURATION.as_secs_f32();
-        Some((ripple.pos, progress.clamp(0.0, 0.999)))
+        self.touch.current_ripple(now)
     }
 
     fn record_current_window_rect(&mut self) {
@@ -1672,8 +1630,8 @@ impl DesktopApp {
         }
         self.gamepad_router.cursor_mut().hide();
         self.wheel_pixel_accum = 0.0;
-        self.edge_swipe.reset();
-        self.touch_ripple = None;
+        self.touch.edge_swipe.reset();
+        self.touch.touch_ripple = None;
         true
     }
 
@@ -1795,37 +1753,6 @@ impl DesktopApp {
             exit,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TouchTarget {
-    Game,
-    Settings,
-    Backlog,
-    Modal(std::mem::Discriminant<ModalKind>),
-}
-
-impl TouchTarget {
-    #[must_use]
-    pub fn current(session: &ShellSession) -> Self {
-        if let Some(modal) = session.overlay.modal.as_ref() {
-            Self::Modal(std::mem::discriminant(&modal.kind))
-        } else if session.overlay.quick_settings.open {
-            Self::Settings
-        } else if session.overlay.backlog.open {
-            Self::Backlog
-        } else {
-            Self::Game
-        }
-    }
-}
-
-/// Shared overlay and pointer dispatch for window events and controller snapshots.
-pub struct ShellInput<'a> {
-    pub session: &'a mut ShellSession,
-    pub renderer: Option<&'a mut Renderer>,
-    pub owner_hwnd: Option<isize>,
-    pub exit: &'a dyn Fn(),
 }
 
 impl ShellInput<'_> {
@@ -2024,12 +1951,9 @@ impl DesktopApp {
         self.left_mouse_held = false;
         self.wake_key = None;
         self.wake_button = None;
-        self.wake_touches.clear();
         self.wheel_pixel_accum = 0.0;
         self.last_cursor = [-1, -1];
-        self.touch_ripple = None;
-        self.touch_modal_focus = None;
-        self.edge_swipe.reset();
+        self.touch.reset();
         self.gamepad_router.clear_session(&mut self.session);
         self.session.quick_dock.reset_input();
         self.session.update_release_guard(false);
@@ -2044,164 +1968,8 @@ impl DesktopApp {
         self.session.input.set_mouse_pos(self.last_cursor);
     }
 
-    fn handle_edge_swipe(&mut self, touch_id: u64, action: EdgeSwipeAction) {
-        match action {
-            EdgeSwipeAction::None => return,
-            EdgeSwipeAction::OpenStatusSidebar => {
-                let _ = self.session.game.open_side_panel(0);
-                self.session.input.set_mouse_pos([20, 120]);
-            }
-            EdgeSwipeAction::OpenItemSidebar => {
-                let _ = self.session.game.open_side_panel(1);
-                self.session.input.set_mouse_pos([20, 320]);
-            }
-            EdgeSwipeAction::CloseSidebar => {
-                let _ = self.session.game.close_side_panels();
-                self.session.input.set_mouse_pos([512, 288]);
-            }
-        }
-        self.edge_swipe.reset();
-        self.session.input.on_touch_cancel(touch_id);
-        self.session.input.clear_double_tap_history();
-    }
-
     fn allow_touch_double_tap_back(&self) -> bool {
-        let overlay_open =
-            self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
-        allow_double_tap_back_in_context(
-            self.session.opts.touch_mode,
-            self.session.game.message_active(),
-            self.session.game.transition_active(),
-            self.session.game.choices_active(),
-            self.session.game.is_on_root_title_menu(),
-            overlay_open,
-            self.session.input.is_hold_skip_active(),
-        )
-    }
-}
-fn panel_point(session: &ShellSession, x: f32, y: f32) -> [f32; 2] {
-    let transform = ViewportTransform::identity().for_blocking_overlay(
-        &session.overlay,
-        session.quick_dock.safe_area_insets_logical(),
-    );
-    [
-        (x - transform.offset[0]) / transform.scale,
-        (y - transform.offset[1]) / transform.scale,
-    ]
-}
-
-impl ShellInput<'_> {
-    pub fn handle_touch_end(
-        &mut self,
-        target: TouchTarget,
-        id: u64,
-        pos: [f32; 2],
-        now: Instant,
-        allow_double_tap: bool,
-    ) -> TouchGesture {
-        // An in-flight finger cannot confirm a replacement modal or tap through a dismissed panel.
-        if target != TouchTarget::current(self.session) {
-            self.session.input.on_touch_cancel(id);
-            return TouchGesture::None;
-        }
-        let gesture = self
-            .session
-            .input
-            .on_touch_end_with_context(id, pos, now, allow_double_tap);
-        match gesture {
-            TouchGesture::SingleTap(tap) => {
-                if self.handle_shell_left_click(tap) {
-                    self.session.input.clear_on_focus_loss();
-                }
-            }
-            TouchGesture::TwoFingerCancel | TouchGesture::DoubleTapCancel => {
-                if self.handle_overlay_right_click() {
-                    self.session.input.clear_on_focus_loss();
-                }
-            }
-            TouchGesture::None => {}
-        }
-        gesture
-    }
-
-    pub fn handle_shell_left_click(&mut self, logical: [i32; 2]) -> bool {
-        if !valid_pointer_position(logical) || self.session.restore_clean_view() {
-            return true;
-        }
-        let (lx, ly) = (logical[0] as f32, logical[1] as f32);
-        if self.handle_overlay_left_click(lx, ly) {
-            return true;
-        }
-        if self.session.save_return_button_visible() && SAVE_RETURN_RECT.contains(lx, ly) {
-            self.session.open_return_to_title_modal();
-            return true;
-        }
-        if self.session.save_transfer_buttons_visible() {
-            if SAVE_EXPORT_RECT.contains(lx, ly) {
-                let hwnd = self.owner_hwnd;
-                self.session.trigger_save_export(hwnd);
-                return true;
-            }
-            if SAVE_IMPORT_RECT.contains(lx, ly) {
-                let hwnd = self.owner_hwnd;
-                self.session.trigger_save_import(hwnd);
-                return true;
-            }
-        }
-        self.session.try_intercept_save_click(logical)
-    }
-
-    fn handle_overlay_left_click(&mut self, x: f32, y: f32) -> bool {
-        let [x, y] = panel_point(self.session, x, y);
-        if self.session.overlay.modal.is_some() {
-            let decision = self
-                .session
-                .overlay
-                .modal
-                .as_mut()
-                .and_then(|m| m.on_mouse_click(x, y));
-            if let Some(d) = decision {
-                if self.session.handle_modal_decision(d) {
-                    (self.exit)();
-                }
-            }
-            return true;
-        }
-        if self.session.overlay.quick_settings.open {
-            if let QuickSettingsClick::Changed(change) =
-                self.session.overlay.quick_settings.on_mouse_click(x, y)
-            {
-                self.session
-                    .apply_quick_settings_change(change, self.renderer.as_deref_mut());
-            }
-            self.session.drain_quick_settings_pending_toast();
-            return true;
-        }
-        if self.session.overlay.backlog.open {
-            if BACKLOG_CLOSE_RECT.contains(x, y) || !BACKLOG_PANEL_RECT.contains(x, y) {
-                self.session.overlay.backlog.close();
-            }
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn handle_overlay_right_click(&mut self) -> bool {
-        if self.session.overlay.modal.is_some() {
-            if self.session.handle_modal_decision(ModalDecision::Cancel) {
-                (self.exit)();
-            }
-            return true;
-        }
-        if self.session.overlay.quick_settings.open {
-            self.session.overlay.quick_settings.close();
-            return true;
-        }
-        if self.session.overlay.backlog.open {
-            self.session.overlay.backlog.close();
-            return true;
-        }
-        false
+        allow_touch_double_tap_back(&self.session)
     }
 }
 impl DesktopApp {
@@ -2739,48 +2507,13 @@ impl ApplicationHandler for DesktopApp {
 
 impl DesktopApp {
     fn prune_pointer_contacts(&mut self, now: Instant) {
-        let removed = self.session.input.prune_orphan_touches(now);
-        if removed > 0 {
-            self.restore_touch_modal_focus();
-        }
-        if self.touch_target == TouchTarget::Backlog {
-            if removed > 0 {
-                self.session.overlay.backlog.reset_input();
-            }
-            // A held finger cannot become a game hold or confirm a replacement panel.
-            if self.session.input.active_touch_count() > 0
-                && TouchTarget::current(&self.session) != TouchTarget::Backlog
-            {
-                self.session.input.clear_on_focus_loss();
-                self.session.overlay.backlog.reset_input();
-            }
-        }
-        self.session.quick_dock.prune_orphan_touch(now);
+        self.touch.prune_orphan_contacts(&mut self.session, now);
     }
 
     fn clear_gamepad_pointer(&mut self) {
         // Keep the router's physical button history until the controller reports release.
         self.session.input.clear_gamepad_pointer();
         self.session.set_gamepad_cursor_overlay(None);
-    }
-
-    fn remember_touch_modal_focus(&mut self) {
-        self.touch_modal_focus = match (self.touch_target, self.session.overlay.modal.as_ref()) {
-            (TouchTarget::Modal(_), Some(modal)) => Some((self.touch_target, modal.selected)),
-            _ => None,
-        };
-    }
-
-    fn restore_touch_modal_focus(&mut self) {
-        let Some((target, selected)) = self.touch_modal_focus.take() else {
-            return;
-        };
-        if target != self.touch_target || target != TouchTarget::current(&self.session) {
-            return;
-        }
-        if let Some(modal) = self.session.overlay.modal.as_mut() {
-            modal.restore_focus(selected);
-        }
     }
 
     fn route_pointer_event(
@@ -2995,31 +2728,9 @@ impl DesktopApp {
                 }
             }
             WindowEvent::Touch(touch) => {
-                self.wake_touches.retain(|&(_, last)| {
-                    received_at.saturating_duration_since(last)
-                        <= crate::input::ORPHAN_TOUCH_TIMEOUT
-                });
-                if let Some(index) = self.wake_touches.iter().position(|&(id, _)| id == touch.id) {
-                    if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                        self.wake_touches.swap_remove(index);
-                    } else {
-                        self.wake_touches[index].1 = received_at;
-                    }
-                    return;
-                }
-                if !touch.location.x.is_finite() || !touch.location.y.is_finite() {
-                    if self.touch_target == TouchTarget::Backlog
-                        && self.session.input.owns_touch(touch.id)
-                    {
-                        self.session.overlay.backlog.reset_input();
-                    }
-                    self.session.quick_dock.on_touch_cancel(touch.id);
-                    self.session.input.on_touch_cancel(touch.id);
-                    self.edge_swipe.reset();
-                    return;
-                }
+                let location_finite = touch.location.x.is_finite() && touch.location.y.is_finite();
                 #[cfg(target_os = "ios")]
-                if !self.rendering_suspended {
+                if location_finite && !self.rendering_suspended {
                     if let (Some(window), Some(renderer)) =
                         (self.window.as_ref(), self.renderer.as_mut())
                     {
@@ -3030,266 +2741,47 @@ impl DesktopApp {
                         }
                     }
                 }
-                let logical = match to_logical(self, touch.location) {
-                    Some(logical) => logical,
-                    None if touch.phase == TouchPhase::Cancelled => [-1, -1],
-                    None => return,
+                let logical = if location_finite {
+                    to_logical(self, touch.location)
+                } else {
+                    None
                 };
-                let now = received_at;
-                let mut phase = touch.phase;
-                if phase == TouchPhase::Started {
-                    if !valid_pointer_position(logical) {
-                        return;
-                    }
-                    if !self.wake_touches.is_empty() || self.restore_hidden_ui() {
-                        self.wake_touches.push((touch.id, now));
-                        self.had_input_since_step = true;
-                        self.session.note_input_received(received_at);
-                        self.maybe_resume_audio_after_noisy_input();
-                        return;
-                    }
-                } else if phase == TouchPhase::Ended && !valid_pointer_position(logical) {
-                    phase = TouchPhase::Cancelled;
+                let phase = match touch.phase {
+                    TouchPhase::Started => MobileTouchPhase::Started,
+                    TouchPhase::Moved => MobileTouchPhase::Moved,
+                    TouchPhase::Ended => MobileTouchPhase::Ended,
+                    TouchPhase::Cancelled => MobileTouchPhase::Cancelled,
+                };
+                let any_held = self.any_confirm_or_left_held();
+                let owner_hwnd = self.owner_hwnd();
+                let mut input = ShellInput {
+                    owner_hwnd,
+                    session: &mut self.session,
+                    renderer: self.renderer.as_mut(),
+                    exit,
+                };
+                let outcome = self.touch.handle_touch_event(
+                    &mut input,
+                    touch.id,
+                    phase,
+                    location_finite,
+                    logical,
+                    received_at,
+                    any_held,
+                );
+                if outcome.wake_restore_ui {
+                    self.gamepad_router.cursor_mut().hide();
+                    self.wheel_pixel_accum = 0.0;
                 }
-                if phase != TouchPhase::Started
-                    || (self.touch_target == TouchTarget::Backlog
-                        && self.session.input.active_touch_count() > 0)
-                {
-                    self.prune_pointer_contacts(now);
-                }
-                if phase != TouchPhase::Started && !self.session.quick_dock.owns_touch(touch.id) {
-                    if !self.session.input.owns_touch(touch.id) {
-                        return;
-                    }
-                    if self.touch_target != TouchTarget::current(&self.session) {
-                        phase = TouchPhase::Cancelled;
-                    }
-                }
-                if phase != TouchPhase::Cancelled {
+                if outcome.had_input {
                     self.had_input_since_step = true;
+                }
+                if outcome.clear_gamepad_pointer {
                     self.gamepad_router.cursor_mut().on_touch_event();
                     self.clear_gamepad_pointer();
-                    if valid_pointer_position(logical) {
-                        self.session.note_input_received(received_at);
-                    }
                 }
-                let pos = [logical[0] as f32, logical[1] as f32];
-                let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
-                    && !self.session.overlay.clean_view;
-                let save_grid_open = self.session.game.save_grid_open();
-                let sidebar_open =
-                    allow_edge_swipe && !save_grid_open && self.session.game.any_side_panel_open();
-                let allow_choice_drag = allow_edge_swipe
-                    && self.session.game.choices_active()
-                    && (self.session.game.is_on_root_title_menu()
-                        || !self.session.game.blocking_system_menu_active());
-                let allow_save_grid_drag = allow_edge_swipe && save_grid_open;
-                if !allow_choice_drag || self.session.quick_dock.expanded {
-                    self.session.input.cancel_choice_drag();
-                }
-                if !allow_save_grid_drag || self.session.quick_dock.expanded {
-                    self.session.input.cancel_save_grid_drag();
-                }
-                match phase {
-                    TouchPhase::Started => {
-                        self.maybe_resume_audio_after_noisy_input();
-                        self.session.input.prune_orphan_touches(now);
-                        let first_contact = self.session.input.active_touch_count() == 0;
-                        if !first_contact {
-                            self.edge_swipe.reset();
-                            self.session.input.cancel_choice_drag();
-                            self.session.input.cancel_save_grid_drag();
-                        }
-                        let dock_outcome = if self.session.overlay.any_blocking_overlay() {
-                            self.session.quick_dock.reset_input();
-                            DockTouchOutcome::Ignored
-                        } else {
-                            self.session
-                                .quick_dock
-                                .on_touch_down(touch.id, pos[0], pos[1], now)
-                        };
-                        if let DockTouchOutcome::Triggered(btn) = dock_outcome {
-                            self.session.handle_quick_dock_button(btn);
-                        }
-                        if dock_outcome.is_consumed() {
-                            self.session.input.stop_hold_skip();
-                            self.session.input.clear_double_tap_history();
-                            return;
-                        }
-                        if !self.allow_touch_double_tap_back() {
-                            self.session.input.clear_double_tap_history();
-                        }
-                        if first_contact && allow_edge_swipe {
-                            self.edge_swipe.on_touch_down(
-                                touch.id,
-                                pos[0],
-                                pos[1],
-                                sidebar_open,
-                                now,
-                            );
-                        } else {
-                            self.edge_swipe.reset();
-                        }
-                        if first_contact {
-                            self.touch_target = TouchTarget::current(&self.session);
-                            self.remember_touch_modal_focus();
-                            if self.session.overlay.modal.is_some() {
-                                self.update_pointer_hover(pos[0], pos[1]);
-                            }
-                            if self.touch_target == TouchTarget::Backlog {
-                                let point = panel_point(&self.session, pos[0], pos[1]);
-                                self.session.overlay.backlog.begin_drag(
-                                    BacklogPointer::Touch(touch.id),
-                                    point,
-                                    now,
-                                );
-                            }
-                        }
-                        let started_in_edge_zone =
-                            allow_edge_swipe && pos[0] <= self.edge_swipe.edge_zone_end_x();
-                        self.session.input.on_touch_start_with_modes(
-                            touch.id,
-                            pos,
-                            now,
-                            allow_choice_drag && valid_pointer_position(logical),
-                            allow_save_grid_drag
-                                && !started_in_edge_zone
-                                && valid_pointer_position(logical),
-                        );
-                        self.touch_ripple = Some(TouchRipple {
-                            pos,
-                            started_at: now,
-                        });
-                    }
-                    TouchPhase::Moved => {
-                        self.session.quick_dock.on_touch_move(touch.id, now);
-                        if self.session.quick_dock.owns_touch(touch.id) {
-                            self.session.input.stop_hold_skip();
-                            return;
-                        }
-                        if allow_edge_swipe {
-                            let swipe = self.edge_swipe.on_touch_move(
-                                touch.id,
-                                pos[0],
-                                pos[1],
-                                sidebar_open,
-                                now,
-                            );
-                            if swipe != EdgeSwipeAction::None {
-                                self.handle_edge_swipe(touch.id, swipe);
-                                return;
-                            }
-                        } else {
-                            self.edge_swipe.reset();
-                        }
-                        let save_event = self
-                            .session
-                            .input
-                            .on_touch_move_with_events(touch.id, pos, now);
-                        match save_event {
-                            crate::input::SaveGridDragEvent::None => {}
-                            crate::input::SaveGridDragEvent::RowStep(delta) => {
-                                self.session.game.step_save_grid_row(delta);
-                            }
-                            crate::input::SaveGridDragEvent::PageTurn(delta) => {
-                                self.session.game.step_save_grid_page(delta);
-                            }
-                        }
-                        if self.touch_target == TouchTarget::Backlog
-                            && valid_pointer_position(logical)
-                        {
-                            let [_, y] = panel_point(&self.session, pos[0], pos[1]);
-                            self.session.overlay.backlog.drag_to(
-                                BacklogPointer::Touch(touch.id),
-                                y,
-                                now,
-                            );
-                        }
-                        if self.session.input.choice_scrolling()
-                            || self.session.input.save_grid_drag_active()
-                        {
-                            self.edge_swipe.reset();
-                        }
-                    }
-                    TouchPhase::Ended => {
-                        let dock_outcome = self
-                            .session
-                            .quick_dock
-                            .on_touch_up(touch.id, pos[0], pos[1], now);
-                        if dock_outcome.is_consumed() {
-                            self.session.input.stop_hold_skip();
-                            self.session.input.clear_double_tap_history();
-                            if !self.session.overlay.any_blocking_overlay()
-                                && !self.session.has_pending_saf_action()
-                            {
-                                self.session
-                                    .update_release_guard(self.any_confirm_or_left_held());
-                            }
-                            return;
-                        }
-                        if allow_edge_swipe {
-                            let swipe = self.edge_swipe.on_touch_up(
-                                touch.id,
-                                pos[0],
-                                pos[1],
-                                sidebar_open,
-                                now,
-                            );
-                            if swipe != EdgeSwipeAction::None {
-                                self.handle_edge_swipe(touch.id, swipe);
-                                if !self.session.overlay.any_blocking_overlay()
-                                    && !self.session.has_pending_saf_action()
-                                {
-                                    self.session
-                                        .update_release_guard(self.any_confirm_or_left_held());
-                                }
-                                return;
-                            }
-                        } else {
-                            self.edge_swipe.reset();
-                        }
-                        let allow_double_tap = self.allow_touch_double_tap_back();
-                        let target = self.touch_target;
-                        if target == TouchTarget::Backlog {
-                            self.session
-                                .overlay
-                                .backlog
-                                .end_drag(BacklogPointer::Touch(touch.id), now);
-                        }
-                        let gesture = self.shell_input(exit).handle_touch_end(
-                            target,
-                            touch.id,
-                            pos,
-                            now,
-                            allow_double_tap,
-                        );
-                        if matches!(gesture, TouchGesture::None) {
-                            self.restore_touch_modal_focus();
-                        } else {
-                            self.touch_modal_focus = None;
-                        }
-                        if !self.session.overlay.any_blocking_overlay()
-                            && !self.session.has_pending_saf_action()
-                        {
-                            self.session
-                                .update_release_guard(self.any_confirm_or_left_held());
-                        }
-                    }
-                    TouchPhase::Cancelled => {
-                        if self.touch_target == TouchTarget::Backlog {
-                            self.session.overlay.backlog.reset_input();
-                        }
-                        self.session.quick_dock.on_touch_cancel(touch.id);
-                        self.edge_swipe.reset();
-                        self.session.input.on_touch_cancel(touch.id);
-                        self.restore_touch_modal_focus();
-                        if !self.session.overlay.any_blocking_overlay()
-                            && !self.session.has_pending_saf_action()
-                        {
-                            self.session
-                                .update_release_guard(self.any_confirm_or_left_held());
-                        }
-                    }
+                if outcome.maybe_resume_audio {
+                    self.maybe_resume_audio_after_noisy_input();
                 }
             }
             _ => {}
@@ -3303,7 +2795,7 @@ impl DesktopApp {
         }
         let now = Instant::now();
         self.prune_pointer_contacts(now);
-        self.edge_swipe.prune_orphan(now);
+        self.touch.edge_swipe.prune_orphan(now);
         let touch_overlay_open =
             self.session.overlay.any_blocking_overlay() || self.session.quick_dock.expanded;
         let dialogue_or_transition = self.session.game.dialogue_or_transition_active();
@@ -4167,7 +3659,7 @@ mod tests {
             assert_quiet_tick(app);
             pointer(app, touch_at(2, TouchPhase::Ended, -64, 210), later);
             pointer(app, touch(3, TouchPhase::Ended), later);
-            assert!(app.wake_touches.is_empty());
+            assert!(app.touch.wake_touches.is_empty());
             assert!(!app.session.game.any_side_panel_open());
             assert_quiet_tick(app);
             assert!(app.session.game.message_active());
@@ -4862,9 +4354,9 @@ mod tests {
                 frames: 1,
             });
             pointer(app, touch_at(1, Started, 20.0, 200.0), now);
-            assert!(app.edge_swipe.is_tracking());
+            assert!(app.touch.edge_swipe.is_tracking());
             pointer(app, touch_at(1, Moved, 20.0, 300.0), now);
-            assert!(!app.edge_swipe.is_tracking());
+            assert!(!app.touch.edge_swipe.is_tracking());
             pointer(app, touch_at(1, Moved, 240.0, 300.0), now);
             let snap = app.session.input.consume_logic_frame_input();
             assert_eq!((snap.wheel_delta, snap.mouse_buttons), (-2, 0));
@@ -4873,7 +4365,7 @@ mod tests {
             for (x1, x2) in [(20.0, 512.0), (512.0, 20.0)] {
                 pointer(app, touch_at(1, Started, x1, 200.0), now);
                 pointer(app, touch_at(2, Started, x2, 200.0), now);
-                assert!(!app.edge_swipe.is_tracking());
+                assert!(!app.touch.edge_swipe.is_tracking());
                 pointer(app, touch_at(2, Ended, x2, 200.0), now);
                 pointer(app, touch_at(1, Moved, x1, 300.0), now);
                 pointer(app, touch_at(1, Ended, x1, 300.0), now);

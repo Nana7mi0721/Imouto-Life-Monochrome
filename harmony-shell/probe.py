@@ -13,7 +13,8 @@ TARGET = "aarch64-unknown-linux-ohos"
 SDK_ENV = ("DEVECO_SDK_HOME", "OHOS_SDK_HOME", "OHOS_HOME", "OHOS_NDK_HOME",
            "OHOS_NATIVE_HOME", "HOS_SDK_HOME", "HARMONYOS_SDK_HOME")
 HEADERS = ("napi/native_api.h", "ace/xcomponent/native_interface_xcomponent.h",
-           "native_window/external_window.h", "ohaudio/native_audiostreambuilder.h")
+           "native_window/external_window.h", "ohaudio/native_audiostreambuilder.h",
+           "native_vsync/native_vsync.h", "rawfile/raw_file_manager.h")
 DESKTOP = {"rfd", "gilrs", "gilrs-core", "libudev-sys", "alsa", "alsa-sys",
            "x11-dl", "x11rb", "wayland-client", "wayland-sys"}
 STACK = {"winit", "wgpu", "wgpu-hal", "raw-window-handle", "cpal"}

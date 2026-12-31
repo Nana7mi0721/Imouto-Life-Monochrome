@@ -1,6 +1,6 @@
-# HarmonyOS NEXT 宿主预检
+# HarmonyOS NEXT 宿主（Phase 3 完整游戏接入）
 
-目前可以在开发机上离线检查工具链、交叉链接 `aarch64-unknown-linux-ohos` 的 `libwolf_shell.so`，并通过 Stage ArkTS 宿主工程打包未签名 `.hap`（`entry-default-unsigned.hap`）。`aarch64-unknown-linux-ohos` 由 Rust 报告为 `target_os = "linux"` 和 `target_env = "ohos"`。该组合选择 Harmony 移动平台，启动时在解析运行目录前返回错误。原生宿主提供沙箱之前，不应使用桌面 XDG、当前目录或命令行路径代替沙箱（Phase 2 宿主仅点亮 GLES 诊断帧、`avoidArea` 安全区、触控光标与 `OHAudio` 440 Hz 测试音，尚未接入 `ShellSession` / `ResourceManager` / 沙盒存档）。
+当前已实现完整的 HarmonyOS NEXT（`aarch64-unknown-linux-ohos`）纯 Rust 引擎宿主与未签名 `.hap` 打包闭环：`OH_NativeVSync`（60 Hz 逻辑限频 + 定时器回退）、`librawfile.z.so` 首次启动原子资源暂存、真实 `ShellSession` + `OhosAudioBackend`、`mobile_touch::MobileTouchController` 共享移动端触控状态机、`HarmonySandbox` 显式沙盒路径校验，以及 ArkTS `DocumentViewPicker` 存档导入导出桥接。原生宿主未提供显式沙箱路径前，仍拒绝回落到桌面 `HOME`/`XDG_*` 目录。
 
 ## 使用
 
@@ -14,9 +14,10 @@ bash tools/build-shell-ohos.sh --dry-run
 bash tools/build-shell-ohos.sh --check-only
 bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release --dry-run
 bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release --game-data /path/to/Data
 ```
 
-省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release`，默认 `release`）会先执行离线探针，再用 SDK 内置 `clang` / `ld.lld` 交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon` 产出 `harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（打印路径、大小与 SHA-256，并校验 `work/Data/Save/System.sav` 未变）。
+省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release`，默认 `release`；可选 `--game-data <path>`、`--allow-empty-data`、`--keep-staged-rawfile`）会先执行离线探针，再将只读游戏资产暂存到 `harmony-shell/entry/src/main/resources/rawfile/wolf_data/`（自动生成 `_wolf_manifest.txt` 与无前导点的 `_wolf_stamp.txt` 内容摘要，避免 `hvigor` 资源编译器跳过 dotfile，并剔除玩家 `SaveData*.sav`），交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon` 产出 `harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（校验包内存在 `_wolf_manifest.txt` 与 `_wolf_stamp.txt`、打印路径/大小/SHA-256、清理临时 `rawfile/wolf_data/` 并核对 `work/Data/Save/System.sav` 未变）。
 
 使用 Command Line Tools（例如 `D:\Program\Huawei\command-line-tools`）时建议同时导出：
 ```bash
@@ -29,14 +30,12 @@ source tools/env.sh >/dev/null 2>&1
 
 注意：首次运行 `hvigorw` 需要下载 `pnpm@10.28.2` 至用户缓存（可配合 `HTTP_PROXY` / `HTTPS_PROXY`）。
 
-### Phase 2 产物与虚拟机验证清单
-- HarmonyOS Stage 模型：`EntryAbility` 横屏锁定枚举为 `"auto_rotation_landscape"`（API 26 Schema 要求，支持双横屏且禁竖屏），`compileSdkVersion` / `targetSdkVersion` 为 `"26.0.1"`，`compatibleSdkVersion` 为 `"6.0.0(20)"`。
-- 诊断首帧由 `crates/wolf-shell/src/ohos/diag_frame.rs` 以纯 SDF 原语绘制（动态棋盘格、青色安全区边框、移动心跳条与触控十字准星），零资产依赖。
-- `OHAudio` 原型通过 `wolf_audio::Engine::with_backend` 驱动（优先 `F32LE`，回退 `S16LE`；实时回调零堆分配、`try_lock()`、`catch_unwind`；`Stop -> Release -> drop(ctx)`）。
-- 人工在 HarmonyOS 7.0 虚拟机安装未签名 `.hap` 验证：启动横屏锁、GLES 刷新、触控对齐与安全区框、`onBackground ↔ onForeground` 切换 5 次不崩、`440Hz Tone ON/OFF` 播放与后台暂停恢复。
-- Phase 3 交接：在当前桥接之上接入 `ShellSession`、`OH_NativeVSync`、`ResourceManager` 与应用私有沙盒 / URI 存档选择器。
-
-```bash
+### Phase 3 产物与虚拟机验收清单
+- 应用图标统一由 `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`），`tools/test_ohos_platform.py` 强制校验尺寸与零透明通道。
+- HarmonyOS Stage 模型：`EntryAbility` 双横屏锁枚举 `"auto_rotation_landscape"`，`compileSdkVersion` / `targetSdkVersion` 为 `"26.0.1"`，`compatibleSdkVersion` 为 `"6.0.0(20)"`。
+- 首次启动由 `crates/wolf-shell/src/ohos/staging.rs` 经 `librawfile.z.so` 在后台线程原子解压到 `<filesDir>/data/`，完成后原子写入 `<filesDir>/data/.staging_stamp`；`Save/System.sav` 采用 `preserve_if_exists = true`，绝不覆盖玩家存档。
+- 主循环由 `OH_NativeVSync`（60 Hz 逻辑限频 + 100 ms 看门狗/16 ms 定时器回退）驱动 `ShellSession` + `OhosAudioBackend` + 共享 `mobile_touch::MobileTouchController`，`DocumentViewPicker` 经 `MobileHostBridge` 复用 `save_transfer.rs` 校验与原子导入导出。
+- 人工在 HarmonyOS 7.0 虚拟机安装带游戏数据的 `entry-default-unsigned.hap` 验收：桌面图标、标题画面与字体/BGM/点击音效、标题与存档滑动预选、4 页存档（1–16 槽）翻页、新建/读取存档、导入导出与前后台切换。
 
 省略参数时执行 `--check-only`。帮助和预览只用 Bash 内建命令。检查结果写到标准输出，可重定向到本地日志。退出码 0 表示本次预检没有命中已知阻塞，1 表示存在阻塞或证据不足，2 表示参数无效。通过预检仅说明可继续开发验证。
 
