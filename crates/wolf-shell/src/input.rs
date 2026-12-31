@@ -537,6 +537,63 @@ struct TouchContact {
     last_seen: Instant,
 }
 
+const SAVE_GRID_SWIPE_STEP: f32 = CHOICE_WHEEL_STEP;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveGridDragEvent {
+    None,
+    RowStep(i32),
+    PageTurn(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug)]
+struct SaveGridDrag {
+    anchor_y: f32,
+    axis: Option<DragAxis>,
+    page_turned: bool,
+    active: bool,
+}
+
+impl SaveGridDrag {
+    fn update(&mut self, start: [f32; 2], pos: [f32; 2]) -> SaveGridDragEvent {
+        let dx = pos[0] - start[0];
+        let dy = pos[1] - start[1];
+        if self.axis.is_none() {
+            if dx.abs() >= SAVE_GRID_SWIPE_STEP && dx.abs() > dy.abs() * 1.25 {
+                self.axis = Some(DragAxis::Horizontal);
+                self.active = true;
+                self.page_turned = true;
+                return SaveGridDragEvent::PageTurn(if dx < 0.0 { 1 } else { -1 });
+            }
+            if dy.abs() >= SAVE_GRID_SWIPE_STEP && dy.abs() >= dx.abs() {
+                self.axis = Some(DragAxis::Vertical);
+                self.active = true;
+            } else {
+                return SaveGridDragEvent::None;
+            }
+        }
+        match self.axis {
+            Some(DragAxis::Horizontal) => SaveGridDragEvent::None,
+            Some(DragAxis::Vertical) => {
+                let steps = ((pos[1] - self.anchor_y) / SAVE_GRID_SWIPE_STEP) as i32;
+                if steps != 0 {
+                    self.anchor_y += steps as f32 * SAVE_GRID_SWIPE_STEP;
+                    SaveGridDragEvent::RowStep(steps)
+                } else {
+                    SaveGridDragEvent::None
+                }
+            }
+            None => SaveGridDragEvent::None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ChoiceDrag {
     anchor_y: f32,
@@ -585,6 +642,7 @@ pub struct InputRouter {
     key_config: [u32; 6],
     touches: Vec<TouchContact>,
     choice_drag: Option<ChoiceDrag>,
+    save_grid_drag: Option<SaveGridDrag>,
     touch_max_fingers: usize,
     touch_max_move: f32,
     gesture_cancelled: bool,
@@ -627,6 +685,7 @@ impl InputRouter {
             key_config: DEFAULT_KEY_CONFIG,
             touches: Vec::new(),
             choice_drag: None,
+            save_grid_drag: None,
             touch_max_fingers: 0,
             touch_max_move: 0.0,
             gesture_cancelled: false,
@@ -847,6 +906,17 @@ impl InputRouter {
         now: Instant,
         allow_choice_drag: bool,
     ) {
+        self.on_touch_start_with_modes(id, pos, now, allow_choice_drag, false);
+    }
+
+    pub(crate) fn on_touch_start_with_modes(
+        &mut self,
+        id: u64,
+        pos: [f32; 2],
+        now: Instant,
+        allow_choice_drag: bool,
+        allow_save_grid_drag: bool,
+    ) {
         if !valid_touch_position(pos) {
             return;
         }
@@ -857,6 +927,14 @@ impl InputRouter {
                     anchor_y: pos[1],
                     scrolling: false,
                     pending: 0,
+                });
+            }
+            if allow_save_grid_drag {
+                self.save_grid_drag = Some(SaveGridDrag {
+                    anchor_y: pos[1],
+                    axis: None,
+                    page_turned: false,
+                    active: false,
                 });
             }
         }
@@ -873,6 +951,7 @@ impl InputRouter {
         self.touch_max_fingers = self.touch_max_fingers.max(self.touches.len());
         if self.touch_max_fingers >= 2 {
             self.cancel_choice_drag();
+            self.cancel_save_grid_drag();
             self.stop_touch_hold_skip();
             self.clear_double_tap_history();
         }
@@ -882,19 +961,40 @@ impl InputRouter {
         self.choice_drag = None;
     }
 
+    pub(crate) fn cancel_save_grid_drag(&mut self) {
+        self.save_grid_drag = None;
+    }
+
     pub(crate) fn choice_scrolling(&self) -> bool {
         self.choice_drag.as_ref().is_some_and(|drag| drag.scrolling)
     }
 
+    pub(crate) fn save_grid_drag_active(&self) -> bool {
+        self.save_grid_drag.as_ref().is_some_and(|drag| drag.active)
+    }
+
     /// Updates an active touch contact position and travel distance.
     pub fn on_touch_move(&mut self, id: u64, pos: [f32; 2], now: Instant) {
+        let _ = self.on_touch_move_with_events(id, pos, now);
+    }
+
+    pub(crate) fn on_touch_move_with_events(
+        &mut self,
+        id: u64,
+        pos: [f32; 2],
+        now: Instant,
+    ) -> SaveGridDragEvent {
         if !is_finite_pos(pos) {
-            return;
+            return SaveGridDragEvent::None;
         }
+        let mut save_event = SaveGridDragEvent::None;
         if let Some(contact) = self.touches.iter_mut().find(|c| c.id == id) {
             contact.last_seen = now;
             if let Some(drag) = &mut self.choice_drag {
                 drag.update(contact.start, pos);
+            }
+            if let Some(drag) = &mut self.save_grid_drag {
+                save_event = drag.update(contact.start, pos);
             }
             let dist = hypot(pos[0] - contact.start[0], pos[1] - contact.start[1]);
             if dist > self.touch_max_move {
@@ -907,6 +1007,7 @@ impl InputRouter {
                 }
             }
         }
+        save_event
     }
 
     /// Ends a touch contact and evaluates single-tap / two-finger cancel gestures when
@@ -954,6 +1055,7 @@ impl InputRouter {
         let hold_consumed = self.touch_hold_skip_active || self.touch_hold_fired;
         let cancelled = self.gesture_cancelled;
         let drag = self.choice_drag.take();
+        let save_drag = self.save_grid_drag.take();
         self.reset_touch_state();
 
         if cancelled || hold_consumed {
@@ -962,6 +1064,10 @@ impl InputRouter {
         }
         if let Some(drag) = drag.filter(|drag| drag.scrolling) {
             self.accumulate_wheel(drag.pending);
+            return TouchGesture::None;
+        }
+        if save_drag.is_some_and(|drag| drag.active) {
+            self.clear_double_tap_history();
             return TouchGesture::None;
         }
         if max_fingers >= 2 && max_move < TOUCH_TWO_FINGER_MAX_MOVE {
@@ -1220,6 +1326,7 @@ impl InputRouter {
     fn reset_touch_state(&mut self) {
         self.touches.clear();
         self.choice_drag = None;
+        self.save_grid_drag = None;
         self.touch_max_fingers = 0;
         self.touch_max_move = 0.0;
         self.gesture_cancelled = false;

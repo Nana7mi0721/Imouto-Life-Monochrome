@@ -621,8 +621,11 @@ const SAVE_GRID_X: i32 = 48;
 const SAVE_GRID_TOP: i32 = 84;
 const SAVE_GRID_WIDTH: i32 = 636;
 const SAVE_GRID_HEIGHT: i32 = 112;
-/// Last page of CE131's shipped 12-slot grid (3 pages x 4 rows).
-const SAVE_GRID_LAST_PAGE: i32 = 2;
+/// Fallback last page of CE131's shipped 16-slot grid (4 pages x 4 rows).
+///
+/// CE48 writes `CData 18 52 = 4` (slots per page) and `CData 18 53 = 4` (pages),
+/// which CE131 loads into `self[627]` and `self[626]`.
+const SAVE_GRID_LAST_PAGE: i32 = 3;
 /// The front-end notice panel drawn over the save grid.
 const SAVE_NOTICE_RECT: [f32; 4] = [716.0, 96.0, 276.0, 216.0];
 /// The front-end "back to title" button below the notice panel.
@@ -889,10 +892,21 @@ struct SaveGridState {
     loading: bool,
     /// The page the cursor is on, 0-based.
     page: i32,
+    /// The last valid 0-based page index (`self[626] - 1`, fallback [`SAVE_GRID_LAST_PAGE`]).
+    last_page: i32,
     /// How many slots one page holds.
     per_page: i32,
     /// The row the cursor is on, 0-based.
     row: i32,
+}
+
+fn save_grid_last_page(instance: &wolf_vm::Instance) -> i32 {
+    let pages = instance.self_vars.get(626);
+    if pages > 0 {
+        pages - 1
+    } else {
+        SAVE_GRID_LAST_PAGE
+    }
 }
 
 impl SaveGridState {
@@ -2771,7 +2785,7 @@ impl Game {
         };
         for (number, file, x, visible) in [
             (12004, "<TRI-LEFT>", 8, grid.page > 0),
-            (12005, "<TRI-RIGHT>", 691, grid.page < SAVE_GRID_LAST_PAGE),
+            (12005, "<TRI-RIGHT>", 691, grid.page < grid.last_page),
         ] {
             if self.screen.get(number).is_none() {
                 if !visible {
@@ -2925,6 +2939,7 @@ impl Game {
         Some(SaveGridState {
             loading: instance.self_vars.get(600) == 1,
             page: instance.self_vars.get(611).max(0),
+            last_page: save_grid_last_page(instance),
             per_page: instance.self_vars.get(627).clamp(1, 10),
             row: instance.self_vars.get(610).max(0),
         })
@@ -5638,6 +5653,42 @@ impl Game {
         self.previous_mouse_buttons = self.mouse_buttons;
     }
 
+    /// Current 0-based save-grid page while CE131 owns the screen.
+    #[must_use]
+    pub fn save_grid_page(&self) -> Option<i32> {
+        self.save_grid_state().map(|grid| grid.page)
+    }
+
+    /// Current 0-based save-grid row while CE131 owns the screen.
+    #[must_use]
+    pub fn save_grid_row(&self) -> Option<i32> {
+        self.save_grid_state().map(|grid| grid.row)
+    }
+
+    /// Moves the save-grid cursor highlight vertically by `delta` rows, clamped to the page.
+    pub fn step_save_grid_row(&mut self, delta: i32) -> bool {
+        let Some(instance) = self
+            .vm
+            .instances()
+            .iter()
+            .find(|instance| instance.event == 131)
+        else {
+            return false;
+        };
+        let id = instance.id;
+        let per_page = instance.self_vars.get(627).clamp(1, 10);
+        let row = instance.self_vars.get(610).clamp(0, per_page - 1);
+        let next = (row + delta).clamp(0, per_page - 1);
+        if next == row {
+            return false;
+        }
+        self.vm.set_instance_self_var(id, 610, next);
+        if let Some(grid) = self.save_grid_state() {
+            self.sync_save_grid_highlight(grid);
+        }
+        true
+    }
+
     /// Turns one page of CE131's grid without replaying its keyboard poll.
     ///
     /// The arrow click is a host gesture, not a held direction key. The script's
@@ -5646,7 +5697,7 @@ impl Game {
     /// moved from page 3 to page 2 but then stopped. Writing the page directly is
     /// the same state transition the script makes, and `apply_save_grid_layout`
     /// already keeps the rows, texts and arrows in sync with it.
-    fn step_save_grid_page(&mut self, delta: i32) -> bool {
+    pub fn step_save_grid_page(&mut self, delta: i32) -> bool {
         let Some(instance) = self
             .vm
             .instances()
@@ -5657,7 +5708,8 @@ impl Game {
         };
         let id = instance.id;
         let page = instance.self_vars.get(611).max(0);
-        let next = (page + delta).clamp(0, SAVE_GRID_LAST_PAGE);
+        let last_page = save_grid_last_page(instance);
+        let next = (page + delta).clamp(0, last_page);
         if next == page {
             return false;
         }
@@ -12679,6 +12731,114 @@ mod tests {
         assert!(!game.dialogue_or_transition_active());
         game.vm.stop_instance(inst);
         assert!(game.dialogue_or_transition_active());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_grid_supports_four_pages_sixteen_slots_and_arrow_visibility() {
+        let grid_event = common_event(131, "save_grid", vec![cmd(180, &[1000], &[])]);
+        let (root, mut game) = synthetic_game("save-grid-four-pages", vec![grid_event]);
+        let inst = game.vm.start_event(131).expect("start CE131");
+
+        // Seed minimal template arrow and 4 row labels so arrow/layout sync runs.
+        let mut arrow = crate::picture::Picture::new(12005);
+        arrow.file = "<TRI-RIGHT>".to_owned();
+        arrow.opacity = 255;
+        game.screen.insert(arrow);
+        for row in 0..4 {
+            game.screen
+                .insert(crate::picture::Picture::new(12052 + 20 * row));
+            game.screen
+                .insert(crate::picture::Picture::new(12051 + 20 * row));
+        }
+
+        // Test both explicit CE48 values (self[626]=4, self[627]=4) and fallback (self[626]=0).
+        for configured_pages in [4, 0] {
+            game.vm.set_instance_self_var(inst, 626, configured_pages);
+            game.vm.set_instance_self_var(inst, 627, 4);
+            game.vm.set_instance_self_var(inst, 610, 0);
+            game.vm.set_instance_self_var(inst, 611, 0);
+            game.apply_save_grid_layout();
+
+            let expected = [
+                (0, false, true, "数据 1", "数据 4"),
+                (1, true, true, "数据 5", "数据 8"),
+                (2, true, true, "数据 9", "数据 12"),
+                (3, true, false, "数据 13", "数据 16"),
+            ];
+            for (index, (page, left_visible, right_visible, first_lbl, last_lbl)) in
+                expected.iter().enumerate()
+            {
+                if index > 0 {
+                    assert!(
+                        game.step_save_grid_page(1),
+                        "pages={configured_pages}: step forward to page {page}"
+                    );
+                }
+                assert_eq!(game.save_grid_page(), Some(*page));
+                let left_shown = game.screen.get(12004).is_some_and(|p| !p.hidden);
+                let right_shown = game.screen.get(12005).is_some_and(|p| !p.hidden);
+                assert_eq!(
+                    left_shown, *left_visible,
+                    "pages={configured_pages} page={page}: left arrow"
+                );
+                assert_eq!(
+                    right_shown, *right_visible,
+                    "pages={configured_pages} page={page}: right arrow"
+                );
+                assert!(
+                    game.screen
+                        .get(12052)
+                        .expect("row 0 label")
+                        .text
+                        .ends_with(first_lbl),
+                    "pages={configured_pages} page={page}: row 0 label"
+                );
+                assert!(
+                    game.screen
+                        .get(12112)
+                        .expect("row 3 label")
+                        .text
+                        .ends_with(last_lbl),
+                    "pages={configured_pages} page={page}: row 3 label"
+                );
+            }
+            assert!(!game.step_save_grid_page(1), "page 3 is the last page");
+            assert_eq!(game.save_grid_page(), Some(3));
+
+            for expected_page in [2, 1, 0] {
+                assert!(
+                    game.step_save_grid_page(-1),
+                    "pages={configured_pages}: step back to page {expected_page}"
+                );
+                assert_eq!(game.save_grid_page(), Some(expected_page));
+            }
+            assert!(!game.step_save_grid_page(-1), "page 0 is the first page");
+        }
+
+        // Row stepping clamps within 0..4 and updates blink highlight.
+        assert_eq!(game.save_grid_row(), Some(0));
+        assert!(!game.step_save_grid_row(-1));
+        assert!(game.step_save_grid_row(1));
+        assert_eq!(game.save_grid_row(), Some(1));
+        assert!(game.step_save_grid_row(10));
+        assert_eq!(game.save_grid_row(), Some(3));
+        assert!(!game.step_save_grid_row(1));
+        assert!(game
+            .screen
+            .get(12051 + 20 * 3)
+            .expect("row 3 cursor")
+            .effects
+            .iter()
+            .any(|e| e.kind == crate::picture::EFFECT_BLINK));
+        assert!(!game
+            .screen
+            .get(12051)
+            .expect("row 0 cursor")
+            .effects
+            .iter()
+            .any(|e| e.kind == crate::picture::EFFECT_BLINK));
 
         let _ = std::fs::remove_dir_all(&root);
     }

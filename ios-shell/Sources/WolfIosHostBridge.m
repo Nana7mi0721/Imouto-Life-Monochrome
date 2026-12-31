@@ -16,6 +16,9 @@ static BOOL g_audioSessionNeedsRetry = NO;
 static const NSUInteger kWolfPolicyTimerMaxRetries = 20;
 
 void wolf_ios_show_startup_error(void *view, const char *message) {
+    if (!view || !message) {
+        return;
+    }
     UIView *parent = (__bridge UIView *)view;
     parent.backgroundColor = UIColor.systemBackgroundColor;
     UILabel *label = [[UILabel alloc] init];

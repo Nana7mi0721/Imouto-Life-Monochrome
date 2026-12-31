@@ -3076,13 +3076,19 @@ impl DesktopApp {
                 let pos = [logical[0] as f32, logical[1] as f32];
                 let allow_edge_swipe = !self.session.overlay.any_blocking_overlay()
                     && !self.session.overlay.clean_view;
-                let sidebar_open = allow_edge_swipe && self.session.game.any_side_panel_open();
+                let save_grid_open = self.session.game.save_grid_open();
+                let sidebar_open =
+                    allow_edge_swipe && !save_grid_open && self.session.game.any_side_panel_open();
                 let allow_choice_drag = allow_edge_swipe
                     && self.session.game.choices_active()
-                    && !self.session.game.is_on_root_title_menu()
-                    && !self.session.game.blocking_system_menu_active();
+                    && (self.session.game.is_on_root_title_menu()
+                        || !self.session.game.blocking_system_menu_active());
+                let allow_save_grid_drag = allow_edge_swipe && save_grid_open;
                 if !allow_choice_drag || self.session.quick_dock.expanded {
                     self.session.input.cancel_choice_drag();
+                }
+                if !allow_save_grid_drag || self.session.quick_dock.expanded {
+                    self.session.input.cancel_save_grid_drag();
                 }
                 match phase {
                     TouchPhase::Started => {
@@ -3092,6 +3098,7 @@ impl DesktopApp {
                         if !first_contact {
                             self.edge_swipe.reset();
                             self.session.input.cancel_choice_drag();
+                            self.session.input.cancel_save_grid_drag();
                         }
                         let dock_outcome = if self.session.overlay.any_blocking_overlay() {
                             self.session.quick_dock.reset_input();
@@ -3138,11 +3145,16 @@ impl DesktopApp {
                                 );
                             }
                         }
-                        self.session.input.on_touch_start_with_context(
+                        let started_in_edge_zone =
+                            allow_edge_swipe && pos[0] <= self.edge_swipe.edge_zone_end_x();
+                        self.session.input.on_touch_start_with_modes(
                             touch.id,
                             pos,
                             now,
                             allow_choice_drag && valid_pointer_position(logical),
+                            allow_save_grid_drag
+                                && !started_in_edge_zone
+                                && valid_pointer_position(logical),
                         );
                         self.touch_ripple = Some(TouchRipple {
                             pos,
@@ -3170,7 +3182,19 @@ impl DesktopApp {
                         } else {
                             self.edge_swipe.reset();
                         }
-                        self.session.input.on_touch_move(touch.id, pos, now);
+                        let save_event = self
+                            .session
+                            .input
+                            .on_touch_move_with_events(touch.id, pos, now);
+                        match save_event {
+                            crate::input::SaveGridDragEvent::None => {}
+                            crate::input::SaveGridDragEvent::RowStep(delta) => {
+                                self.session.game.step_save_grid_row(delta);
+                            }
+                            crate::input::SaveGridDragEvent::PageTurn(delta) => {
+                                self.session.game.step_save_grid_page(delta);
+                            }
+                        }
                         if self.touch_target == TouchTarget::Backlog
                             && valid_pointer_position(logical)
                         {
@@ -3181,7 +3205,9 @@ impl DesktopApp {
                                 now,
                             );
                         }
-                        if self.session.input.choice_scrolling() {
+                        if self.session.input.choice_scrolling()
+                            || self.session.input.save_grid_drag_active()
+                        {
                             self.edge_swipe.reset();
                         }
                     }
@@ -4901,6 +4927,206 @@ mod tests {
             app.session.overlay.backlog.open = true;
             drag(app, 512.0);
             assert!(app.session.overlay.backlog.open);
+        });
+    }
+
+    #[test]
+    fn touch_root_title_menu_drag_preselects_without_confirming() {
+        use wolf_format::command::{Command, Slot, Tail};
+        use wolf_vm::program::Program;
+        use TouchPhase::{Ended, Moved, Started};
+
+        with_pointer_app("touch_root_title_drag", |app| {
+            let now = Instant::now();
+            let cmd = |opcode, arg: Option<i32>, strings| {
+                Slot::Command(Box::new(Command {
+                    param_count: 1 + u8::from(arg.is_some()),
+                    opcode,
+                    params: arg.into_iter().flat_map(i32::to_le_bytes).collect(),
+                    branch_depth: 0,
+                    strings,
+                    tail: Tail::None,
+                }))
+            };
+            let options = vec!["menu1".into(), "menu2".into(), "menu3".into()];
+            let mut slots = vec![cmd(102, Some(3), options)];
+            slots.extend((2..=4).map(|case| cmd(401, Some(case), vec![])));
+            slots.push(cmd(499, None, vec![]));
+            let program = Program::from_slots(42, "title_menu", slots);
+            app.session
+                .game
+                .vm
+                .start_program(Arc::new(program))
+                .unwrap();
+            app.session.step_logic_only(false);
+            assert!(app.session.game.is_on_root_title_menu());
+            assert_eq!(app.session.game.choice_cursor(), 0);
+
+            // Drag down 100 px -> move cursor 0 -> 2 without confirming or double-tap cancel.
+            pointer(app, touch_at(1, Started, 120.0, 400.0), now);
+            pointer(app, touch_at(1, Moved, 120.0, 450.0), now);
+            pointer(app, touch_at(1, Moved, 120.0, 500.0), now);
+            pointer(app, touch_at(1, Ended, 120.0, 500.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 2);
+            assert_eq!(app.session.game.vm.vars.get_sys(20), 2);
+            assert_eq!(app.session.game.mouse_buttons, 0);
+            assert!(app.session.game.is_on_root_title_menu());
+
+            // Drag up 50 px -> move cursor 2 -> 1 without confirming.
+            pointer(app, touch_at(2, Started, 120.0, 480.0), now);
+            pointer(app, touch_at(2, Moved, 120.0, 430.0), now);
+            pointer(app, touch_at(2, Ended, 120.0, 430.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 1);
+            assert_eq!(app.session.game.vm.vars.get_sys(20), 1);
+            assert_eq!(app.session.game.mouse_buttons, 0);
+            assert!(app.session.game.is_on_root_title_menu());
+
+            // Sub-step drag >= TOUCH_TAP_MAX_MOVE (30 px) cancels tap and keeps preselection.
+            pointer(app, touch_at(3, Started, 120.0, 430.0), now);
+            pointer(app, touch_at(3, Moved, 120.0, 460.0), now);
+            pointer(app, touch_at(3, Ended, 120.0, 460.0), now);
+            app.session.step_logic_only(true);
+            assert_eq!(app.session.game.choice_cursor(), 1);
+            assert_eq!(app.session.game.mouse_buttons, 0);
+            assert!(app.session.game.is_on_root_title_menu());
+        });
+    }
+
+    #[test]
+    fn touch_save_grid_vertical_preselect_and_horizontal_page_swipe() {
+        use wolf_format::command::{Command, Slot, Tail};
+        use wolf_vm::program::Program;
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+
+        with_pointer_app("touch_save_grid_swipe", |app| {
+            let now = Instant::now();
+            let cmd = |opcode, arg: i32| {
+                Slot::Command(Box::new(Command {
+                    param_count: 2,
+                    opcode,
+                    params: arg.to_le_bytes().to_vec(),
+                    branch_depth: 0,
+                    strings: vec![],
+                    tail: Tail::None,
+                }))
+            };
+            let mut program = Program::from_slots(131, "save_grid", vec![cmd(180, 10_000)]);
+            program.self_base = wolf_vm::program::COMMON_SELF_BASE;
+            let inst = app
+                .session
+                .game
+                .vm
+                .start_program(Arc::new(program))
+                .unwrap();
+            app.session.game.vm.set_instance_self_var(inst, 626, 4);
+            app.session.game.vm.set_instance_self_var(inst, 627, 4);
+            app.session.game.vm.set_instance_self_var(inst, 610, 0);
+            app.session.game.vm.set_instance_self_var(inst, 611, 0);
+            assert!(app.session.game.save_grid_open());
+
+            // 1. Vertical swipe steps row 0 -> 2 and back to 1 without emitting a click.
+            pointer(app, touch_at(1, Started, 320.0, 200.0), now);
+            pointer(app, touch_at(1, Moved, 322.0, 250.0), now);
+            pointer(app, touch_at(1, Moved, 322.0, 300.0), now);
+            assert_eq!(app.session.game.save_grid_row(), Some(2));
+            pointer(app, touch_at(1, Ended, 322.0, 300.0), now);
+            let snap = app.session.input.consume_logic_frame_input();
+            assert_eq!((snap.mouse_buttons, snap.wheel_delta), (0, 0));
+
+            pointer(app, touch_at(2, Started, 320.0, 300.0), now);
+            pointer(app, touch_at(2, Moved, 320.0, 250.0), now);
+            assert_eq!(app.session.game.save_grid_row(), Some(1));
+            pointer(app, touch_at(2, Ended, 320.0, 250.0), now);
+            assert_eq!(
+                app.session.input.consume_logic_frame_input().mouse_buttons,
+                0
+            );
+
+            // 2. Horizontal left swipe turns pages 0 -> 1 -> 2 -> 3 (one page per gesture).
+            for target_page in [1, 2, 3] {
+                pointer(
+                    app,
+                    touch_at(10 + target_page as u64, Started, 500.0, 260.0),
+                    now,
+                );
+                pointer(
+                    app,
+                    touch_at(10 + target_page as u64, Moved, 430.0, 262.0),
+                    now,
+                );
+                assert_eq!(app.session.game.save_grid_page(), Some(target_page));
+                // Continuing the same drag must not skip another page.
+                pointer(
+                    app,
+                    touch_at(10 + target_page as u64, Moved, 200.0, 262.0),
+                    now,
+                );
+                assert_eq!(app.session.game.save_grid_page(), Some(target_page));
+                pointer(
+                    app,
+                    touch_at(10 + target_page as u64, Ended, 200.0, 262.0),
+                    now,
+                );
+                assert_eq!(
+                    app.session.input.consume_logic_frame_input().mouse_buttons,
+                    0
+                );
+            }
+            // Swiping left on page 3 stays clamped at page 3.
+            pointer(app, touch_at(20, Started, 500.0, 260.0), now);
+            pointer(app, touch_at(20, Moved, 400.0, 260.0), now);
+            assert_eq!(app.session.game.save_grid_page(), Some(3));
+            pointer(app, touch_at(20, Ended, 400.0, 260.0), now);
+            assert_eq!(
+                app.session.input.consume_logic_frame_input().mouse_buttons,
+                0
+            );
+
+            // 3. Horizontal right swipe turns pages 3 -> 2 -> 1 -> 0.
+            for target_page in [2, 1, 0] {
+                pointer(
+                    app,
+                    touch_at(30 + target_page as u64, Started, 240.0, 260.0),
+                    now,
+                );
+                pointer(
+                    app,
+                    touch_at(30 + target_page as u64, Moved, 320.0, 262.0),
+                    now,
+                );
+                assert_eq!(app.session.game.save_grid_page(), Some(target_page));
+                pointer(
+                    app,
+                    touch_at(30 + target_page as u64, Ended, 320.0, 262.0),
+                    now,
+                );
+                assert_eq!(
+                    app.session.input.consume_logic_frame_input().mouse_buttons,
+                    0
+                );
+            }
+
+            // 4. Second finger cancels save-grid drag cleanly.
+            pointer(app, touch_at(40, Started, 400.0, 260.0), now);
+            pointer(app, touch_at(41, Started, 480.0, 260.0), now);
+            pointer(app, touch_at(41, Ended, 480.0, 260.0), now);
+            pointer(app, touch_at(40, Moved, 280.0, 260.0), now);
+            assert_eq!(app.session.game.save_grid_page(), Some(0));
+            pointer(app, touch_at(40, Ended, 280.0, 260.0), now);
+            assert_eq!(
+                app.session.input.consume_logic_frame_input().mouse_buttons,
+                0
+            );
+
+            // 5. Off-screen cancel resets drag state without paging or clicking.
+            pointer(app, touch_at(50, Started, 400.0, 260.0), now);
+            pointer(app, touch_at(50, Moved, 390.0, 260.0), now);
+            app.route_pointer_event(touch(50, Cancelled), now, &|| unreachable!(), |_, _| None);
+            assert_eq!(app.session.input.active_touch_count(), 0);
+            assert!(!app.session.input.save_grid_drag_active());
+            assert_eq!(app.session.game.save_grid_page(), Some(0));
         });
     }
 
