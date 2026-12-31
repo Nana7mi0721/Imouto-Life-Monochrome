@@ -7,6 +7,46 @@
 //! integer divisor tiers are 60 / 80 / 120 Hz).
 
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(target_os = "ios", test))]
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Cache slot that stores only values passing `is_valid` (e.g. non-zero pointer bits).
+/// Early transient failures (`0` / invalid) are never pinned, so later calls retry.
+#[cfg(any(target_os = "ios", test))]
+struct NonZeroCache<T> {
+    slot: Mutex<Option<T>>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T: Copy> NonZeroCache<T> {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn get(&self) -> Option<T> {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get_or_try_init(&self, is_valid: fn(&T) -> bool, init: impl FnOnce() -> T) -> Option<T> {
+        let mut guard: MutexGuard<'_, Option<T>> =
+            self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = *guard {
+            if is_valid(&cached) {
+                return Some(cached);
+            }
+        }
+        let value = init();
+        if is_valid(&value) {
+            *guard = Some(value);
+            Some(value)
+        } else {
+            *guard = None;
+            None
+        }
+    }
+}
 
 /// ProMotion presentation tiers in Hz (never includes 90).
 pub const IOS_SUPPORTED_FPS: [u32; 3] = [60, 80, 120];
@@ -92,7 +132,6 @@ mod imp {
     #![allow(unsafe_code)]
 
     use std::ffi::{c_char, c_void, CString};
-    use std::sync::OnceLock;
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -135,7 +174,7 @@ mod imp {
         );
     }
 
-    static DISPLAY_LINK: OnceLock<usize> = OnceLock::new();
+    static DISPLAY_LINK: super::NonZeroCache<usize> = super::NonZeroCache::new();
 
     fn sel(name: &[u8]) -> Sel {
         // SAFETY: all callers pass static NUL-terminated ASCII selector names.
@@ -286,8 +325,9 @@ mod imp {
     }
 
     fn shared_display_link() -> Id {
-        let raw = *DISPLAY_LINK.get_or_init(|| create_display_link() as usize);
-        raw as Id
+        DISPLAY_LINK
+            .get_or_try_init(|raw| *raw != 0, || create_display_link() as usize)
+            .unwrap_or(0) as Id
     }
 
     fn apply_preferred_frame_rate_on_main(fps: u32) {
@@ -329,8 +369,8 @@ mod imp {
 
     fn set_display_link_paused_on_main(paused: bool) {
         let link = if paused {
-            match DISPLAY_LINK.get() {
-                Some(&raw) => raw as Id,
+            match DISPLAY_LINK.get().filter(|raw| *raw != 0) {
+                Some(raw) => raw as Id,
                 None => return,
             }
         } else {
@@ -438,5 +478,56 @@ mod tests {
     fn set_ios_display_link_paused_non_ios_stub_is_noop() {
         set_ios_display_link_paused(true);
         set_ios_display_link_paused(false);
+    }
+
+    #[test]
+    fn non_zero_cache_does_not_pin_zero_and_retries_until_valid() {
+        let cache: NonZeroCache<usize> = NonZeroCache::new();
+        assert_eq!(cache.get(), None);
+        let mut attempts = 0u32;
+
+        let first = cache.get_or_try_init(
+            |raw| *raw != 0,
+            || {
+                attempts += 1;
+                0
+            },
+        );
+        assert_eq!(first, None);
+        assert_eq!(cache.get(), None);
+
+        let second = cache.get_or_try_init(
+            |raw| *raw != 0,
+            || {
+                attempts += 1;
+                0
+            },
+        );
+        assert_eq!(second, None);
+        assert_eq!(cache.get(), None);
+
+        let third = cache.get_or_try_init(
+            |raw| *raw != 0,
+            || {
+                attempts += 1;
+                0x1234usize
+            },
+        );
+        assert_eq!(third, Some(0x1234));
+        assert_eq!(cache.get(), Some(0x1234));
+        assert_eq!(attempts, 3);
+
+        let after_success = cache.get_or_try_init(
+            |raw| *raw != 0,
+            || panic!("init must not re-run once a valid non-zero value is cached"),
+        );
+        assert_eq!(after_success, Some(0x1234));
+    }
+
+    #[test]
+    fn non_zero_cache_caches_positive_value_for_get() {
+        let cache = NonZeroCache::<u32>::new();
+        assert_eq!(cache.get_or_try_init(|v| *v > 0, || 120), Some(120));
+        assert_eq!(cache.get(), Some(120));
     }
 }

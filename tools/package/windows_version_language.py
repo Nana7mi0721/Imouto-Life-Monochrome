@@ -22,6 +22,9 @@ EN_US = 0x0409
 ZH_CN = 0x0804
 UNICODE_CODEPAGE = 0x04B0
 CODEPAGES = (0x04B0, 0x04E4, 0x03A8)
+MAX_PE_BYTES = 256 * 1024 * 1024
+MAX_SECTIONS = 4096
+MAX_RESOURCE_ENTRIES = 65536
 
 
 def fail(message: str) -> "NoReturn":
@@ -29,41 +32,71 @@ def fail(message: str) -> "NoReturn":
     raise SystemExit(1)
 
 
+def _check_bounds(data: bytes | bytearray, offset: int, size: int) -> None:
+    # struct.error is caught alongside SystemExit by build_manifest._pe_version.
+    if offset < 0 or size < 0 or offset + size > len(data):
+        raise struct.error(
+            f"buffer range out of bounds: offset={offset} size={size} length={len(data)}"
+        )
+
+
+def _require_bounds(data: bytes | bytearray, offset: int, size: int, what: str) -> None:
+    if offset < 0 or size < 0 or offset + size > len(data):
+        fail(f"{what} outside file bounds (offset={offset}, size={size}, file={len(data)})")
+
+
 def u16(data: bytes, offset: int) -> int:
+    _check_bounds(data, offset, 2)
     return struct.unpack_from("<H", data, offset)[0]
 
 
 def u32(data: bytes, offset: int) -> int:
+    _check_bounds(data, offset, 4)
     return struct.unpack_from("<I", data, offset)[0]
 
 
 class PeFile:
     def __init__(self, data: bytes) -> None:
         self.data = data
+        if len(data) > MAX_PE_BYTES:
+            fail(f"PE image exceeds size limit ({MAX_PE_BYTES} bytes)")
         if len(data) < 0x40 or data[:2] != b"MZ":
             fail("not a PE executable (missing MZ header)")
         self.pe_offset = u32(data, 0x3C)
+        _require_bounds(data, self.pe_offset, 24, "PE signature and COFF header")
         if data[self.pe_offset : self.pe_offset + 4] != b"PE\0\0":
             fail("not a PE executable (missing PE signature)")
         self.coff_offset = self.pe_offset + 4
         self.section_count = u16(data, self.coff_offset + 2)
         self.optional_size = u16(data, self.coff_offset + 16)
+        if self.section_count > MAX_SECTIONS:
+            fail(f"PE section count exceeds limit: {self.section_count}")
         self.optional_offset = self.coff_offset + 20
+        _require_bounds(data, self.optional_offset, self.optional_size, "PE optional header")
+        if self.optional_size < 2:
+            fail("PE optional header too small")
         self.optional_magic = u16(data, self.optional_offset)
         if self.optional_magic == 0x10B:
-            self.data_directory_offset = self.optional_offset + 96
+            directory_rel = 96
         elif self.optional_magic == 0x20B:
-            self.data_directory_offset = self.optional_offset + 112
+            directory_rel = 112
         else:
             fail(f"unsupported PE optional-header magic: 0x{self.optional_magic:04x}")
+        if self.optional_size < directory_rel + 3 * 8:
+            fail("PE optional header too small for resource directory")
+        self.data_directory_offset = self.optional_offset + directory_rel
         self.section_table = self.optional_offset + self.optional_size
+        _require_bounds(data, self.section_table, self.section_count * 40, "PE section table")
         resource_rva = u32(data, self.data_directory_offset + 2 * 8)
         resource_size = u32(data, self.data_directory_offset + 2 * 8 + 4)
         if resource_rva == 0 or resource_size == 0:
             fail("executable has no resource directory")
+        self.resource_size = resource_size
         self.resource_offset = self.rva_to_offset(resource_rva)
 
     def rva_to_offset(self, rva: int) -> int:
+        if rva < 0:
+            fail(f"RVA must be non-negative: {rva}")
         for index in range(self.section_count):
             header = self.section_table + index * 40
             virtual_size = u32(self.data, header + 8)
@@ -75,15 +108,25 @@ class PeFile:
                 delta = rva - virtual_address
                 if delta >= raw_size:
                     fail(f"RVA 0x{rva:x} points outside section data")
-                return raw_offset + delta
+                offset = raw_offset + delta
+                if offset < 0 or offset >= len(self.data):
+                    fail(f"RVA 0x{rva:x} maps outside file data")
+                return offset
         fail(f"RVA 0x{rva:x} is not mapped by any section")
 
     def resource_entries(self, directory_offset: int):
+        if directory_offset < 0 or directory_offset >= self.resource_size:
+            fail(f"resource directory offset out of range: {directory_offset}")
         directory = self.resource_offset + directory_offset
+        _require_bounds(self.data, directory, 16, "resource directory header")
         named = u16(self.data, directory + 12)
         ids = u16(self.data, directory + 14)
+        total = named + ids
+        if total > MAX_RESOURCE_ENTRIES:
+            fail(f"too many resource directory entries: {total}")
         start = directory + 16
-        for index in range(named + ids):
+        _require_bounds(self.data, start, total * 8, "resource directory entries")
+        for index in range(total):
             entry = start + index * 8
             name = u32(self.data, entry)
             target = u32(self.data, entry + 4)
@@ -91,6 +134,7 @@ class PeFile:
 
 
 def patch_version_data(data: bytearray, start: int, size: int) -> bool:
+    _require_bounds(data, start, size, "VS_VERSIONINFO block")
     block = data[start : start + size]
     changed_keys = 0
     changed_translations = 0
@@ -145,7 +189,7 @@ def patch_version_data(data: bytearray, start: int, size: int) -> bool:
 
 def update_checksum(data: bytearray, pe: PeFile) -> None:
     checksum_offset = pe.optional_offset + 64
-    if checksum_offset + 4 > len(data):
+    if checksum_offset < 0 or checksum_offset + 4 > len(data):
         fail("PE checksum field is outside the file")
     data[checksum_offset : checksum_offset + 4] = b"\0\0\0\0"
 
@@ -163,7 +207,24 @@ def update_checksum(data: bytearray, pe: PeFile) -> None:
 
 
 def patch(path: Path) -> None:
-    data = bytearray(path.read_bytes())
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        fail(f"not a regular PE file: {path}")
+    file_size = path.stat().st_size
+    if file_size > MAX_PE_BYTES:
+        fail(f"PE file exceeds size limit: {file_size} > {MAX_PE_BYTES}")
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            block = handle.read(min(1024 * 1024, MAX_PE_BYTES - total + 1))
+            if not block:
+                break
+            total += len(block)
+            if total > MAX_PE_BYTES:
+                fail(f"PE file exceeds size limit during read: {total} > {MAX_PE_BYTES}")
+            chunks.append(block)
+    data = bytearray(b"".join(chunks))
     pe = PeFile(bytes(data))
 
     version_type = None

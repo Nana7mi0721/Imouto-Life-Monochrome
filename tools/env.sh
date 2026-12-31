@@ -10,8 +10,8 @@ else
     export IMO="$(pwd)"
 fi
 export PATH="$T/bin:$T/cmake/bin:$T/ffmpeg/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-export RUSTUP_DIST_SERVER="https://mirrors.ustc.edu.cn/rust-static"
-export RUSTUP_UPDATE_ROOT="https://mirrors.ustc.edu.cn/rust-static/rustup"
+export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://mirrors.ustc.edu.cn/rust-static}"
+export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://mirrors.ustc.edu.cn/rust-static/rustup}"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 # Optional static RE toolchain for the original Game.exe. Override GHIDRA_HOME and
 # GHIDRA_JAVA_HOME when the tools are installed outside the default locations.

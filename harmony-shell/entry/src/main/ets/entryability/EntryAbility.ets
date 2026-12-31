@@ -9,7 +9,10 @@ const ABILITY_CONTEXT_KEY: string = 'wolfAbilityContext';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
+  private windowStage: window.WindowStage | undefined = undefined;
   private avoidAreaListener: ((options: window.AvoidAreaOptions) => void) | undefined = undefined;
+  private windowGeneration: number = 0;
+  private windowDestroyed: boolean = false;
 
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate');
@@ -18,12 +21,23 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onDestroy');
+    this.windowDestroyed = true;
+    this.windowGeneration += 1;
+    this.removeAvoidAreaListener();
+    this.mainWindow = undefined;
+    this.windowStage = undefined;
     AppStorage.delete(ABILITY_CONTEXT_KEY);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onWindowStageCreate');
     AppStorage.setOrCreate<common.UIAbilityContext>(ABILITY_CONTEXT_KEY, this.context);
+    this.removeAvoidAreaListener();
+    this.windowGeneration += 1;
+    const generation: number = this.windowGeneration;
+    this.windowDestroyed = false;
+    this.windowStage = windowStage;
+    this.mainWindow = undefined;
     try {
       wolfShell.startStagingAndGame(
         this.context.resourceManager,
@@ -33,12 +47,40 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'startStagingAndGame failed: %{public}s', String(err));
     }
-    this.configureWindowAndLoad(windowStage);
+    this.configureWindowAndLoad(windowStage, generation).catch((): void => {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'configureWindowAndLoad rejected unexpectedly');
+    });
   }
 
-  private async configureWindowAndLoad(windowStage: window.WindowStage): Promise<void> {
+  private isWindowGenerationActive(windowStage: window.WindowStage, generation: number): boolean {
+    return !this.windowDestroyed
+      && generation === this.windowGeneration
+      && this.windowStage === windowStage;
+  }
+
+  private removeAvoidAreaListener(): void {
+    const win: window.Window | undefined = this.mainWindow;
+    const listener: ((options: window.AvoidAreaOptions) => void) | undefined = this.avoidAreaListener;
+    this.avoidAreaListener = undefined;
+    if (win === undefined || listener === undefined) {
+      return;
+    }
+    try {
+      win.off('avoidAreaChange', listener);
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'avoidAreaChange unsubscribe failed: %{public}s', String(err));
+    }
+  }
+
+  private async configureWindowAndLoad(
+    windowStage: window.WindowStage,
+    generation: number = this.windowGeneration
+  ): Promise<void> {
     try {
       const win: window.Window = await windowStage.getMainWindow();
+      if (!this.isWindowGenerationActive(windowStage, generation)) {
+        return;
+      }
       this.mainWindow = win;
 
       try {
@@ -46,16 +88,25 @@ export default class EntryAbility extends UIAbility {
       } catch (err) {
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'setWindowLayoutFullScreen failed: %{public}s', String(err));
       }
+      if (!this.isWindowGenerationActive(windowStage, generation)) {
+        return;
+      }
 
       try {
         await win.setWindowSystemBarEnable([]);
       } catch (err) {
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'setWindowSystemBarEnable failed: %{public}s', String(err));
       }
+      if (!this.isWindowGenerationActive(windowStage, generation)) {
+        return;
+      }
 
       this.pushSafeAreaInsets(win);
 
       const listener: (options: window.AvoidAreaOptions) => void = (options: window.AvoidAreaOptions): void => {
+        if (!this.isWindowGenerationActive(windowStage, generation)) {
+          return;
+        }
         if (
           options.type === window.AvoidAreaType.TYPE_SYSTEM ||
           options.type === window.AvoidAreaType.TYPE_CUTOUT ||
@@ -64,18 +115,33 @@ export default class EntryAbility extends UIAbility {
           this.pushSafeAreaInsets(win);
         }
       };
-      this.avoidAreaListener = listener;
       try {
         win.on('avoidAreaChange', listener);
+        if (!this.isWindowGenerationActive(windowStage, generation) || this.mainWindow !== win) {
+          try {
+            win.off('avoidAreaChange', listener);
+          } catch (offErr) {
+            hilog.warn(LOG_DOMAIN, LOG_TAG, 'avoidAreaChange rollback failed: %{public}s', String(offErr));
+          }
+          return;
+        }
+        this.avoidAreaListener = listener;
       } catch (err) {
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'avoidAreaChange subscribe failed: %{public}s', String(err));
       }
     } catch (err) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'getMainWindow failed: %{public}s', String(err));
+      return;
     }
 
+    if (!this.isWindowGenerationActive(windowStage, generation)) {
+      return;
+    }
     try {
       await windowStage.loadContent('pages/Index');
+      if (!this.isWindowGenerationActive(windowStage, generation)) {
+        return;
+      }
       hilog.info(LOG_DOMAIN, LOG_TAG, 'Loaded pages/Index');
     } catch (err) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'loadContent pages/Index failed: %{public}s', String(err));
@@ -134,19 +200,46 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onWindowStageDestroy');
-    if (this.mainWindow !== undefined && this.avoidAreaListener !== undefined) {
-      try {
-        this.mainWindow.off('avoidAreaChange', this.avoidAreaListener);
-      } catch (err) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'avoidAreaChange unsubscribe failed: %{public}s', String(err));
-      }
+    if (this.windowDestroyed) {
+      return;
     }
-    this.avoidAreaListener = undefined;
+    this.windowDestroyed = true;
+    this.windowGeneration += 1;
+    this.removeAvoidAreaListener();
     this.mainWindow = undefined;
+    this.windowStage = undefined;
+  }
+
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    let levelName: string = 'OTHER';
+    switch (level) {
+      case AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE:
+        levelName = 'MEMORY_LEVEL_MODERATE';
+        break;
+      case AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW:
+        levelName = 'MEMORY_LEVEL_LOW';
+        break;
+      case AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL:
+        levelName = 'MEMORY_LEVEL_CRITICAL';
+        break;
+      default:
+        levelName = 'OTHER';
+        break;
+    }
+    // libwolf_shell.so exports no memory-trim NAPI and EntryAbility holds no disposable
+    // ArkTS cache; never release live window objects or block the main thread here.
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'Memory level warning: level=%{public}d name=%{public}s',
+      level,
+      levelName
+    );
   }
 
   onForeground(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onForeground');
+    // Ability-scoped native state only; never dereference mainWindow after stage destroy.
     try {
       wolfShell.setLifecycleState(true);
     } catch (err) {

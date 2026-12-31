@@ -6,6 +6,8 @@
 
 #include <limits.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int g_lastSafeLeft = -1;
 static int g_lastSafeTop = -1;
@@ -197,6 +199,40 @@ static void WolfConfigureAudioSession(void) {
     g_audioSessionNeedsRetry = !(categoryOk && activeOk);
 }
 
+static BOOL WolfIsRegularNonSymlinkFile(NSString *path) {
+    if (path.length == 0) {
+        return NO;
+    }
+    const char *fsPath = path.fileSystemRepresentation;
+    if (fsPath == NULL) {
+        return NO;
+    }
+    struct stat lst;
+    if (lstat(fsPath, &lst) != 0 || S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) {
+        return NO;
+    }
+    NSError *attrError = nil;
+    NSDictionary<NSFileAttributeKey, id> *attributes =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:path error:&attrError];
+    if (attributes == nil || attrError != nil) {
+        return NO;
+    }
+    NSString *fileType = attributes[NSFileAttributeType];
+    if (![fileType isKindOfClass:[NSString class]]
+            || ![fileType isEqualToString:NSFileTypeRegular]) {
+        return NO;
+    }
+    NSNumber *isSymlink = nil;
+    BOOL gotLinkValue = [[NSURL fileURLWithPath:path]
+        getResourceValue:&isSymlink
+        forKey:NSURLIsSymbolicLinkKey
+        error:nil];
+    if (gotLinkValue && isSymlink.boolValue) {
+        return NO;
+    }
+    return YES;
+}
+
 static void WolfSweepStalePickerTempFiles(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSFileManager *manager = [NSFileManager defaultManager];
@@ -209,11 +245,19 @@ static void WolfSweepStalePickerTempFiles(void) {
                 continue;
             }
             NSString *fullPath = [tempDir stringByAppendingPathComponent:name];
+            if (!WolfIsRegularNonSymlinkFile(fullPath)) {
+                continue;
+            }
             NSDictionary<NSFileAttributeKey, id> *attributes =
                 [manager attributesOfItemAtPath:fullPath error:nil];
             NSDate *modified = attributes[NSFileModificationDate];
             if (modified != nil && [now timeIntervalSinceDate:modified] > maxAge) {
-                [manager removeItemAtPath:fullPath error:nil];
+                if (WolfIsRegularNonSymlinkFile(fullPath)) {
+                    const char *fsPath = fullPath.fileSystemRepresentation;
+                    if (fsPath != NULL) {
+                        unlink(fsPath);
+                    }
+                }
             }
         }
     });

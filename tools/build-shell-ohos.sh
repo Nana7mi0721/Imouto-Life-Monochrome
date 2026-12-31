@@ -129,7 +129,7 @@ if (( dry_run )); then
             'Stage game data (if provided or work/Data exists) -> harmony-shell/entry/src/main/resources/rawfile/wolf_data/' \
             "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib (profile=$profile)" \
             'Copy libwolf_shell.so -> harmony-shell/entry/libs/arm64-v8a/libwolf_shell.so' \
-            'hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon' \
+            "hvigorw assembleHap --mode module -p product=default -p buildMode=$profile --no-daemon" \
             'Print unsigned HAP path and SHA-256; verify work/Data/Save/System.sav unchanged.' \
             'No tools executed. No build or HAP output.'
     else

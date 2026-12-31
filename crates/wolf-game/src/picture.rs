@@ -164,6 +164,16 @@ pub const ERASE_SPAN: usize = 3;
 /// ten-second crawl instead of a two-frame nudge.
 pub const MAX_TRANSITION_FRAMES: u32 = 600;
 
+/// Maximum number of simultaneously live picture slots in a [`Screen`].
+///
+/// Slot numbers themselves stay unrestricted because scripts compute them from
+/// variables and legitimately use negative screen layers and ids such as `12xxx`,
+/// `19500..=19503`, `36000..` and `50000..`; only the coexisting entry count is
+/// bounded. The bound stays well below the 15-bit `SavePart5` `var1` record count
+/// (`0x8000` marks an empty segment) and far above retail working sets (~50 records
+/// in shipping saves).
+pub const MAX_PICTURES: usize = 8_192;
+
 /// Field indices inside PictureCmd::args, from the table in the module docs.
 pub mod field {
     /// Unknown flag word; 0 except for the title background (30).
@@ -1157,6 +1167,7 @@ pub struct ScreenQuad {
 #[derive(Clone, Debug, Default)]
 pub struct Screen {
     pictures: BTreeMap<i32, Picture>,
+    capacity_warned: bool,
 }
 
 impl Screen {
@@ -1199,14 +1210,31 @@ impl Screen {
     ///
     /// Loading a save rebuilds every picture from the save's Part5 records, and those
     /// records carry fields (anchor, window box, scale, fade) that no single `150`
-    /// command would reproduce on its own.
+    /// command would reproduce on its own. Once `MAX_PICTURES` slots are live, only
+    /// existing slots may be replaced; new numbers are refused.
     pub fn insert(&mut self, picture: Picture) {
+        if !self.allows_insert(picture.number) {
+            return;
+        }
         self.pictures.insert(picture.number, picture);
+    }
+
+    /// Permits replacement of an existing slot or any insertion below `MAX_PICTURES`.
+    fn allows_insert(&mut self, number: i32) -> bool {
+        if self.pictures.contains_key(&number) || self.pictures.len() < MAX_PICTURES {
+            return true;
+        }
+        if !self.capacity_warned {
+            self.capacity_warned = true;
+            eprintln!("picture: live slot limit {MAX_PICTURES} reached, refusing slot {number}");
+        }
+        false
     }
 
     /// Drops every picture. Used when returning to the title or loading a save.
     pub fn clear(&mut self) {
         self.pictures.clear();
+        self.capacity_warned = false;
     }
 
     /// Drops only the whole-screen (negative numbered) layers, keeping ordinary
@@ -1284,7 +1312,8 @@ impl Screen {
     ///
     /// Tolerance, matching the interpreter's house rules: a Move for a slot that does not
     /// exist creates it rather than being dropped, because losing the mutation would make
-    /// every later move target nothing and the picture would never appear.
+    /// every later move target nothing and the picture would never appear. Creating a new
+    /// slot is refused once `MAX_PICTURES` slots are live; existing slots still update.
     pub fn apply(&mut self, cmd: &PictureCmd) {
         match cmd.action {
             PictureAction::Erase => {
@@ -1333,6 +1362,9 @@ impl Screen {
                 }
             }
             PictureAction::Draw | PictureAction::Set => {
+                if !self.allows_insert(cmd.number) {
+                    return;
+                }
                 // A draw replaces the slot, which is also how a hidden window comes back:
                 // Picture::new starts visible and nothing else in the data unhides.
                 //
@@ -1458,6 +1490,9 @@ impl Screen {
                 let numbers = self.move_targets(cmd);
                 for num in numbers {
                     let existed = self.pictures.contains_key(&num);
+                    if !self.allows_insert(num) {
+                        continue;
+                    }
                     let picture = self.pictures.entry(num).or_insert_with(|| {
                         let mut fresh = Picture::new(num);
                         fresh.kind = PictureKind::from_code(cmd.kind);
@@ -3620,6 +3655,125 @@ mod tests {
         let picture = screen.get(7).expect("picture");
         assert_eq!(picture.x, 250, "x is not part of the second move");
         assert_eq!(picture.y, 50, "y slides from 20 to 80 over 2 frames");
+    }
+
+    #[test]
+    fn max_pictures_caps_all_new_slot_insertion_paths() {
+        let draw_args = [0, 1, 1, 1, 255, 10, 20, 100, 0];
+        let mut drawn = Screen::new();
+        for number in 0..MAX_PICTURES as i32 {
+            drawn.apply(&cmd(
+                number,
+                0,
+                PictureAction::Draw,
+                "a.png",
+                "",
+                &draw_args,
+            ));
+        }
+        assert_eq!(drawn.pictures.len(), MAX_PICTURES);
+
+        let extra = MAX_PICTURES as i32 + 10_000;
+        drawn.apply(&cmd(extra, 0, PictureAction::Draw, "a.png", "", &draw_args));
+        drawn.apply(&cmd(
+            extra + 1,
+            0,
+            PictureAction::Set,
+            "a.png",
+            "",
+            &draw_args,
+        ));
+        drawn.apply(&animated_move(extra + 2, &slide_args(50, 60, &[])));
+        let mut span_move = animated_move(extra + 3, &slide_args(70, 80, &[]));
+        span_move.span = Some(10);
+        drawn.apply(&span_move);
+        drawn.insert(Picture::new(extra + 4));
+
+        for number in [extra, extra + 1, extra + 2, extra + 3, extra + 4] {
+            assert!(
+                drawn.get(number).is_none(),
+                "slot {number} must not be created beyond MAX_PICTURES"
+            );
+        }
+        assert_eq!(drawn.pictures.len(), MAX_PICTURES);
+        assert_eq!(
+            drawn.get(10).map(|picture| (picture.x, picture.y)),
+            Some((70, 80)),
+            "live slots inside a Move span still update at the cap"
+        );
+
+        let mut moved = Screen::new();
+        for number in 0..MAX_PICTURES as i32 {
+            moved.apply(&animated_move(number, &slide_args(1, 2, &[])));
+        }
+        assert_eq!(moved.pictures.len(), MAX_PICTURES);
+        moved.apply(&animated_move(MAX_PICTURES as i32, &slide_args(3, 4, &[])));
+        assert_eq!(moved.pictures.len(), MAX_PICTURES);
+        assert!(moved.get(MAX_PICTURES as i32).is_none());
+    }
+
+    #[test]
+    fn max_pictures_allows_existing_updates_erase_reuse_and_clear() {
+        let mut screen = Screen::new();
+        for number in 0..MAX_PICTURES as i32 {
+            screen.insert(Picture::new(number));
+        }
+        assert_eq!(screen.len(), MAX_PICTURES);
+
+        let mut replacement = Picture::new(10);
+        replacement.x = 777;
+        screen.insert(replacement);
+        assert_eq!(screen.get(10).map(|picture| picture.x), Some(777));
+
+        screen.apply(&cmd(
+            11,
+            0,
+            PictureAction::Draw,
+            "b.png",
+            "",
+            &[0, 1, 1, 1, 128, 42, 24, 100, 0],
+        ));
+        let updated = screen.get(11).expect("slot 11 survives redraw");
+        assert_eq!(
+            (updated.file.as_str(), updated.opacity, updated.x),
+            ("b.png", 128, 42)
+        );
+
+        screen.apply(&animated_move(12, &slide_args(64, 32, &[])));
+        assert_eq!(
+            screen.get(12).map(|picture| (picture.x, picture.y)),
+            Some((64, 32))
+        );
+        assert!(screen.effect(i32::from(EFFECT_FLASH), 10, &[0, 10, 20, 20, 50, 0, 0]));
+        assert_eq!(screen.len(), MAX_PICTURES);
+
+        let extra = 50_000;
+        screen.insert(Picture::new(extra));
+        assert!(screen.get(extra).is_none());
+        assert_eq!(screen.len(), MAX_PICTURES);
+
+        screen.apply(&cmd(0, 0, PictureAction::Erase, "", "", &[0]));
+        assert!(screen.get(0).is_none());
+        assert_eq!(screen.len(), MAX_PICTURES - 1);
+
+        screen.apply(&cmd(extra, 0, PictureAction::Draw, "c.png", "", &[0]));
+        assert!(screen.get(extra).is_some());
+        assert_eq!(screen.len(), MAX_PICTURES);
+
+        screen.apply(&cmd(1, 0, PictureAction::Erase, "", "", &[0]));
+        screen.insert(Picture::new(-1));
+        assert_eq!(screen.len(), MAX_PICTURES);
+        screen.clear_screen_layers();
+        assert!(screen.get(-1).is_none());
+        assert_eq!(screen.len(), MAX_PICTURES - 1);
+
+        screen.clear();
+        assert!(screen.is_empty());
+        for number in [-1, 1, 2999, 12005, 19500, 19503, 36000, 50000, 100_000] {
+            screen.apply(&cmd(number, 0, PictureAction::Draw, "a.png", "", &[0]));
+            assert!(screen.get(number).is_some());
+        }
+        assert_eq!(screen.len(), 9);
     }
 }
 

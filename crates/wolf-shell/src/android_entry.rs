@@ -288,8 +288,9 @@ pub mod platform {
     use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 
     use crate::android_staging::{
-        is_save_rel_path, validate_staging_rel_path, AndroidUserPaths, OffsetReadPackSource,
-        StagingAssetSource, StagingEntry, StagingPlan,
+        is_save_rel_path, max_staging_entry_bytes, read_bounded_to_vec, validate_staging_rel_path,
+        AndroidUserPaths, OffsetReadPackSource, StagingAssetSource, StagingEntry, StagingPlan,
+        MAX_STAGING_METADATA_BYTES,
     };
 
     use super::{
@@ -392,19 +393,47 @@ pub mod platform {
         }
     }
 
+    impl ApkAssetSource {
+        fn open_bounded_asset(
+            &self,
+            rel_path: &str,
+        ) -> Result<(String, ndk::asset::Asset), String> {
+            let asset_path = Self::data_asset_path(rel_path)?;
+            let asset = self
+                .open_asset(&asset_path)?
+                .ok_or_else(|| format!("APK asset not found: {asset_path}"))?;
+            let max_bytes = max_staging_entry_bytes(rel_path);
+            let len = u64::try_from(asset.length()).unwrap_or(u64::MAX);
+            if len > max_bytes {
+                return Err(format!(
+                    "APK asset {asset_path:?} declares {len} bytes, exceeding maximum {max_bytes} bytes"
+                ));
+            }
+            Ok((asset_path, asset))
+        }
+    }
+
     impl StagingAssetSource for ApkAssetSource {
         fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
             if let Some(mut manifest_asset) = self.open_asset(STAGING_MANIFEST_ASSET_PATH)? {
                 let mut raw = String::new();
-                manifest_asset.read_to_string(&mut raw).map_err(|err| {
-                    format!("failed to read {STAGING_MANIFEST_ASSET_PATH:?} from APK: {err}")
-                })?;
+                (&mut manifest_asset)
+                    .take(MAX_STAGING_METADATA_BYTES.saturating_add(1))
+                    .read_to_string(&mut raw)
+                    .map_err(|err| {
+                        format!("failed to read {STAGING_MANIFEST_ASSET_PATH:?} from APK: {err}")
+                    })?;
+                if raw.len() as u64 > MAX_STAGING_METADATA_BYTES {
+                    return Err(format!(
+                        "{STAGING_MANIFEST_ASSET_PATH} exceeds metadata limit of {MAX_STAGING_METADATA_BYTES} bytes"
+                    ));
+                }
                 let mut entries = parse_staging_manifest_text(&raw);
                 for entry in &mut entries {
                     if entry.size_bytes == 0 {
                         let asset_path = Self::data_asset_path(&entry.rel_path)?;
                         if let Some(asset) = self.open_asset(&asset_path)? {
-                            entry.size_bytes = u64::try_from(asset.length()).unwrap_or(0);
+                            entry.size_bytes = u64::try_from(asset.length()).unwrap_or(u64::MAX);
                         }
                     }
                 }
@@ -417,7 +446,7 @@ pub mod platform {
                 if let Some(asset) = self.open_asset(&asset_path)? {
                     entries.push(StagingEntry {
                         rel_path: rel.to_owned(),
-                        size_bytes: u64::try_from(asset.length()).unwrap_or(0),
+                        size_bytes: u64::try_from(asset.length()).unwrap_or(u64::MAX),
                         preserve_if_exists: is_save_rel_path(rel),
                     });
                 }
@@ -426,15 +455,17 @@ pub mod platform {
         }
 
         fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
-            let asset_path = Self::data_asset_path(rel_path)?;
-            let mut asset = self
-                .open_asset(&asset_path)?
-                .ok_or_else(|| format!("APK asset not found: {asset_path}"))?;
-            let mut buf = Vec::with_capacity(asset.length());
-            asset
-                .read_to_end(&mut buf)
-                .map_err(|err| format!("failed to read APK asset {asset_path:?}: {err}"))?;
-            Ok(buf)
+            let (asset_path, mut asset) = self.open_bounded_asset(rel_path)?;
+            read_bounded_to_vec(
+                &mut asset,
+                max_staging_entry_bytes(rel_path),
+                &format!("APK asset {asset_path:?}"),
+            )
+        }
+
+        fn open_entry(&self, rel_path: &str) -> Result<Box<dyn Read>, String> {
+            let (_asset_path, asset) = self.open_bounded_asset(rel_path)?;
+            Ok(Box::new(asset))
         }
     }
 
@@ -637,7 +668,12 @@ pub mod platform {
             return DEFAULT_STAGING_STAMP.to_owned();
         };
         let mut text = String::new();
-        if asset.read_to_string(&mut text).is_ok() {
+        if (&mut asset)
+            .take(MAX_STAGING_METADATA_BYTES.saturating_add(1))
+            .read_to_string(&mut text)
+            .is_ok()
+            && text.len() as u64 <= MAX_STAGING_METADATA_BYTES
+        {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_owned();
@@ -646,19 +682,45 @@ pub mod platform {
         DEFAULT_STAGING_STAMP.to_owned()
     }
 
+    fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+        if let Some(s) = payload.downcast_ref::<&'static str>() {
+            s
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "<non-string panic payload>"
+        }
+    }
+
     /// Android `GameActivity` native entrypoint called by `android-activity`.
     ///
     /// Uses the default `"Rust"` ABI because `android-activity` declares
     /// `extern "Rust" { pub fn android_main(app: AndroidApp); }` and [`AndroidApp`]
-    /// is a non-`#[repr(C)]` Rust type.
+    /// is a non-`#[repr(C)]` Rust type. Panics are caught and reported to logcat
+    /// instead of unwinding across the native activity entry boundary.
     #[no_mangle]
     #[allow(unsafe_code)]
     pub fn android_main(app: AndroidApp) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            android_main_inner(app);
+        }));
+        if let Err(payload) = result {
+            let detail = panic_payload_message(payload.as_ref());
+            eprintln!("[wolf-shell] FATAL android_main panic caught: {detail}");
+            android_log_error(&format!(
+                "FATAL android_main panic caught (tag ImoutoLifeShell): {detail}"
+            ));
+        }
+    }
+
+    fn android_main_inner(app: AndroidApp) {
         let Some(files_dir) = app.internal_data_path() else {
+            android_log_error("Android internal_data_path missing; entering Storage error screen");
             if let Err(err) = crate::app::run_android_startup_error(
                 app,
                 crate::mobile_host::MobileStartupError::Storage,
             ) {
+                android_log_error(&format!("Android startup display failed: {err}"));
                 eprintln!("[wolf-shell] Android startup display failed: {err}");
             }
             return;
@@ -679,6 +741,7 @@ pub mod platform {
                 media_pack,
                 audio_pack_source,
             ) {
+                android_log_error(&format!("Android event loop exited with error: {err}"));
                 eprintln!("[wolf-shell] Android event loop exited with error: {err}");
             }
             return;
@@ -686,6 +749,9 @@ pub mod platform {
 
         let worker = plan.start();
         if let Err(err) = crate::app::run_android_with_staging(app, opts, worker) {
+            android_log_error(&format!(
+                "Android staging event loop exited with error: {err}"
+            ));
             eprintln!("[wolf-shell] Android staging event loop exited with error: {err}");
         }
     }

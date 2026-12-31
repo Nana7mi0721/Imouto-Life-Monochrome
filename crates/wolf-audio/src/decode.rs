@@ -80,9 +80,9 @@ impl DecodedAudio {
         }
     }
 
-    /// Fetch one sample for `frame` / `channel`, clamped to valid bounds. Mono sources are
-    /// fanned out to every output channel; extra output channels are clamped onto the last
-    /// available source channel.
+    /// Fetch raw source channel `channel` of `frame`, clamped to valid bounds. `channel` is an
+    /// index into the source layout, not an output layout; use [`Self::sample_mixed`] to map
+    /// a source frame onto `out_channels` output channels.
     pub fn sample(&self, frame: usize, channel: usize) -> f32 {
         let ch = self.channels as usize;
         if ch == 0 || self.samples.is_empty() {
@@ -96,6 +96,55 @@ impl DecodedAudio {
         let src_ch = if ch == 1 { 0 } else { channel.min(ch - 1) };
         self.samples[frame * ch + src_ch]
     }
+
+    /// Fetch `frame` mapped onto output channel `out_ch` of an `out_channels`-channel output,
+    /// clamped to valid frame bounds, using [`downmix_channel`].
+    pub fn sample_mixed(&self, frame: usize, out_ch: usize, out_channels: usize) -> f32 {
+        let ch = self.channels as usize;
+        if ch == 0 || self.samples.is_empty() || out_channels == 0 {
+            return 0.0;
+        }
+        let frames = self.samples.len() / ch;
+        if frames == 0 {
+            return 0.0;
+        }
+        let frame = frame.min(frames - 1);
+        let start = frame * ch;
+        downmix_channel(&self.samples[start..start + ch], out_ch, out_channels)
+    }
+}
+
+/// Map one interleaved source frame onto `out_ch` of an `out_channels`-channel output frame.
+/// Equal channel counts pass through unchanged; mono fans out to every output channel;
+/// stereo-to-mono is `(L + R) * 0.5`; larger-to-mono reductions average all source channels;
+/// larger-to-stereo reductions average even-indexed channels into L and odd-indexed into R.
+pub(crate) fn downmix_channel(frame: &[f32], out_ch: usize, out_channels: usize) -> f32 {
+    let in_ch = frame.len();
+    if in_ch == 0 || out_channels == 0 {
+        return 0.0;
+    }
+    if in_ch == 1 {
+        return frame[0];
+    }
+    let out_ch = out_ch.min(out_channels - 1);
+    if in_ch == out_channels {
+        return frame[out_ch.min(in_ch - 1)];
+    }
+    if out_channels == 1 {
+        if in_ch == 2 {
+            return (frame[0] + frame[1]) * 0.5;
+        }
+        return frame.iter().sum::<f32>() / in_ch as f32;
+    }
+    if out_channels == 2 && in_ch > 2 {
+        let (start, count) = if out_ch == 0 {
+            (0, in_ch.div_ceil(2))
+        } else {
+            (1, in_ch / 2)
+        };
+        return frame.iter().skip(start).step_by(2).sum::<f32>() / count as f32;
+    }
+    frame[out_ch.min(in_ch - 1)]
 }
 
 /// Validate a sample rate reported by the container or a decoded packet.
@@ -811,6 +860,50 @@ mod tests {
         assert_eq!(source.sample(1, 1), 0.4);
         assert_eq!(source.sample(99, 0), 0.3);
         assert_eq!(source.sample(0, 99), 0.2);
+    }
+
+    #[test]
+    fn sample_mixed_stereo_to_mono_averages_left_and_right() {
+        let source = audio(2, vec![0.8, 0.2, 1.0, -1.0, -0.4, 0.6]);
+        assert!((source.sample_mixed(0, 0, 1) - (0.8f32 + 0.2) * 0.5).abs() < 1e-7);
+        assert!((source.sample_mixed(0, 0, 1) - 0.5).abs() < 1e-6);
+        assert_eq!(source.sample_mixed(1, 0, 1), (1.0f32 + -1.0) * 0.5);
+        assert!((source.sample_mixed(2, 0, 1) - 0.1).abs() < 1e-6);
+        assert!((source.sample_mixed(99, 0, 1) - 0.1).abs() < 1e-6);
+        assert_eq!(source.sample(0, 0), 0.8);
+        assert_eq!(source.sample(0, 1), 0.2);
+    }
+
+    #[test]
+    fn sample_mixed_multichannel_matrix_and_passthrough() {
+        let mono = audio(1, vec![0.3]);
+        for out_channels in [1usize, 2, 4] {
+            for out_ch in 0..out_channels {
+                assert_eq!(mono.sample_mixed(0, out_ch, out_channels), 0.3);
+            }
+        }
+
+        let stereo = audio(2, vec![0.25, -0.75]);
+        assert_eq!(stereo.sample_mixed(0, 0, 2), 0.25);
+        assert_eq!(stereo.sample_mixed(0, 1, 2), -0.75);
+
+        let quad = audio(4, vec![0.2, 0.4, 0.6, 0.8]);
+        assert!((quad.sample_mixed(0, 0, 1) - 0.5).abs() < 1e-6);
+        assert!((quad.sample_mixed(0, 0, 2) - 0.4).abs() < 1e-6);
+        assert!((quad.sample_mixed(0, 1, 2) - 0.6).abs() < 1e-6);
+        for ch in 0..4 {
+            assert_eq!(quad.sample_mixed(0, ch, 4), quad.samples[ch]);
+        }
+
+        let six = audio(6, vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        let expected_mean = six.samples.iter().sum::<f32>() / 6.0;
+        assert!((six.sample_mixed(0, 0, 1) - expected_mean).abs() < 1e-6);
+        assert!((six.sample_mixed(0, 0, 2) - (0.1 + 0.3 + 0.5) / 3.0).abs() < 1e-6);
+        assert!((six.sample_mixed(0, 1, 2) - (0.2 + 0.4 + 0.6) / 3.0).abs() < 1e-6);
+
+        assert_eq!(quad.sample_mixed(0, 0, 0), 0.0);
+        assert_eq!(audio(0, vec![1.0]).sample_mixed(0, 0, 1), 0.0);
+        assert_eq!(audio(2, vec![0.5]).sample_mixed(0, 0, 1), 0.0);
     }
 
     #[test]

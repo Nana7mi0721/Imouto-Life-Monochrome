@@ -3,16 +3,20 @@
 
 from __future__ import annotations
 
+import contextlib
+import email.message
 import hashlib
 import io
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -27,9 +31,12 @@ if str(TOOLS_DIR) not in sys.path:
 
 import android_data  # noqa: E402
 import build_manifest  # noqa: E402
+import ios_actions  # noqa: E402
 import linux_bundle  # noqa: E402
+import package_tui  # noqa: E402
 import release_audit  # noqa: E402
 import release_data  # noqa: E402
+import windows_version_language as windows_pe  # noqa: E402
 
 
 def _scratch():
@@ -464,6 +471,451 @@ class GitignoreAndShellGuardTests(unittest.TestCase):
             )
             self.assertNotEqual(res_link.returncode, 0)
             self.assertIn("symbolic link", res_link.stderr)
+
+
+class PackageShellStreamingHashTests(unittest.TestCase):
+    def test_zip_hash_uses_streaming_chunks_and_matches_sha256(self) -> None:
+        raw = (REPO_ROOT / "tools" / "package-shell.sh").read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        script = raw.decode("utf-8")
+        self.assertNotRegex(script, r"sha256\(\s*open\(")
+        self.assertIsNone(re.search(r"open\([^\n]*\)\.read\(\)", script))
+
+        marker = 'ZIP_HASH="$("$PYTHON_BIN" - "$(py_path "$ZIP_PATH")" <<\'PY\'\n'
+        self.assertIn(marker, script)
+        start = script.index(marker) + len(marker)
+        end = script.index("\nPY\n", start)
+        snippet = script[start:end]
+        self.assertIn('with open(sys.argv[1], "rb") as', snippet)
+        self.assertIn("1024 * 1024", snippet)
+
+        payload = (b"imouto-stream-hash-" * 70000) + bytes(range(256))
+        self.assertGreater(len(payload), 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "sample.zip"
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("payload.bin", payload)
+            expected = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            proc = subprocess.run(
+                [sys.executable, "-", str(zip_path)],
+                input=snippet.encode("utf-8"),
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+            self.assertEqual(proc.stdout.decode("utf-8").strip(), expected)
+
+
+class PackageTuiSecretRedactionTests(unittest.TestCase):
+    def test_run_command_redacts_rayburst_secrets_sourced_from_env(self) -> None:
+        secrets = {
+            "LWSMF_RAYBURST_SECRET": "lwsmf-http-secret-7f3a9c",
+            "LWSMF_RAYBURST_RPC_SECRET": "lwsmf-rpc-secret-4b2e81",
+            "RAYBURST_RPC_SECRET": "rpc-secret-9d1c66",
+            "RAYBURST_SECRET": "legacy-rayburst-secret-5e8b02",
+        }
+        captured_env: dict[str, str] = {}
+
+        class FakeProc:
+            def __init__(self, argv: list[str], **kwargs: object) -> None:
+                captured_env.update(kwargs.get("env", {}))  # type: ignore[arg-type]
+                self.stdout = io.StringIO(
+                    f"lwsmf={secrets['LWSMF_RAYBURST_SECRET']}\n"
+                    f"lwsmf_rpc={secrets['LWSMF_RAYBURST_RPC_SECRET']}\n"
+                    f"rpc={secrets['RAYBURST_RPC_SECRET']}\n"
+                    f"legacy={secrets['RAYBURST_SECRET']}\n"
+                    "ordinary output line\n"
+                )
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        package_tui.platform.uname()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            cmd = package_tui.Command("custom", "test", ["python", "fake_tool.py"], False)
+            out = io.StringIO()
+            with (
+                mock.patch.object(package_tui, "LOG_DIR", log_dir),
+                mock.patch.dict(os.environ, secrets, clear=True),
+                mock.patch.object(package_tui.subprocess, "Popen", side_effect=FakeProc) as popen_mock,
+                contextlib.redirect_stdout(out),
+            ):
+                rc = package_tui.run_command(cmd, "redact-test")
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(popen_mock.called)
+            for key, value in secrets.items():
+                self.assertEqual(captured_env.get(key), value)
+
+            stdout_text = out.getvalue()
+            logs = list(log_dir.glob("*.log"))
+            self.assertEqual(len(logs), 1)
+            log_text = logs[0].read_text(encoding="utf-8")
+            for value in secrets.values():
+                self.assertNotIn(value, stdout_text)
+                self.assertNotIn(value, log_text)
+            self.assertIn("<已隐藏>", stdout_text)
+            self.assertIn("<已隐藏>", log_text)
+            self.assertIn("ordinary output line", stdout_text)
+            self.assertIn("ordinary output line", log_text)
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes, code: int, headers: dict[str, str], url: str) -> None:
+        msg = email.message.Message()
+        for key, value in headers.items():
+            msg[key] = value
+        self._body = body
+        self.code = code
+        self.msg = "Found" if code == 302 else "OK"
+        self._headers = msg
+        self._url = url
+        self.closed = False
+
+    def read(self) -> bytes:
+        return self._body
+
+    def info(self) -> email.message.Message:
+        return self._headers
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.close()
+        return False
+
+
+class IosActionsApiUrlGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = ios_actions.GitHubClient(
+            "org/repo", ios_actions.Auth("test", "tok_hardening_test")
+        )
+
+    def test_request_json_rejects_non_github_api_urls_before_network(self) -> None:
+        bad_urls = [
+            "http://api.github.com/repos/x",
+            "https://evil.example.com/repos/x",
+            "https://api.github.com.evil.example/repos/x",
+            "https://api.github.com\u0040evil.example/x",
+            "http://evil.example/x",
+            "https://api.github.com//evil.example/x",
+            "https://api.github.com:8443/repos/x",
+            "https://user\u0040127.0.0.1/repos/x",
+            "https://api.github.com/repos/x\n",
+            "https://api.github.com\\@evil.example/x",
+            "//evil.example/x",
+            "",
+        ]
+        with (
+            mock.patch.object(ios_actions.urllib.request, "urlopen") as urlopen_mock,
+            mock.patch.object(ios_actions.urllib.request, "build_opener") as opener_mock,
+            mock.patch.object(ios_actions.urllib.request.OpenerDirector, "open") as director_open_mock,
+        ):
+            for url in bad_urls:
+                with self.subTest(url=url):
+                    with self.assertRaises(ios_actions.IosActionsError):
+                        self.client.request_json("GET", url)
+        urlopen_mock.assert_not_called()
+        opener_mock.assert_not_called()
+        director_open_mock.assert_not_called()
+
+    def test_request_json_allows_official_urls_and_sends_auth_header(self) -> None:
+        seen: list[tuple[str, dict[str, str], float | None]] = []
+
+        def fake_open(opener: object, request: urllib.request.Request, timeout: float | None = None):
+            seen.append((request.full_url, dict(request.header_items()), timeout))
+            return _FakeHttpResponse(b'{"ok": true}', 200, {}, request.full_url)
+
+        with mock.patch.object(ios_actions.urllib.request.OpenerDirector, "open", fake_open):
+            for path in (
+                "https://api.github.com/repos/org/repo/actions/runs/1",
+                "/repos/org/repo/actions/runs/1",
+            ):
+                with self.subTest(path=path):
+                    result = self.client.request_json("GET", path, timeout=12.0)
+                    self.assertEqual(result, {"ok": True})
+
+        self.assertEqual(len(seen), 2)
+        for full_url, headers, timeout in seen:
+            self.assertEqual(full_url, "https://api.github.com/repos/org/repo/actions/runs/1")
+            self.assertEqual(timeout, 12.0)
+            auth_values = [v for k, v in headers.items() if k.lower() == "authorization"]
+            self.assertEqual(len(auth_values), 1)
+            self.assertIn("tok_hardening_test", auth_values[0])
+
+    def test_api_redirect_handler_blocks_external_location(self) -> None:
+        handler = ios_actions._ApiOnlyRedirectHandler()
+        auth_value = "Token " + "tok_header_test"
+        req = urllib.request.Request(
+            "https://api.github.com/repos/org/repo/actions/runs/1",
+            headers={"Authorization": auth_value},
+        )
+        for location in (
+            "https://evil.example.com/steal",
+            "http://api.github.com/repos/x",
+            "//evil.example.com/steal",
+            "https://api.github.com//evil.example/x",
+            "https://api.github.com.evil.example/x",
+        ):
+            with self.subTest(location=location):
+                with self.assertRaises(ios_actions.IosActionsError):
+                    handler.redirect_request(req, None, 302, "Found", {}, location)
+
+        same = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://api.github.com/repos/org/repo/actions/runs/2"
+        )
+        self.assertIsNotNone(same)
+        assert same is not None
+        self.assertEqual(same.full_url, "https://api.github.com/repos/org/repo/actions/runs/2")
+        self.assertEqual(same.get_header("Authorization"), auth_value)
+
+    def test_request_json_redirect_state_machine_never_leaks_token_offsite(self) -> None:
+        for location, expect_ok in (
+            ("https://evil.example.com/steal", False),
+            ("http://api.github.com/repos/org/repo/actions/runs/2", False),
+            ("/repos/org/repo/actions/runs/2", True),
+        ):
+            with self.subTest(location=location):
+                requested_urls: list[tuple[str, str | None]] = []
+
+                def fake_https_open(handler_self: object, req: urllib.request.Request):
+                    auth = req.get_header("Authorization")
+                    requested_urls.append((req.full_url, auth))
+                    if len(requested_urls) == 1:
+                        return _FakeHttpResponse(
+                            b"", 302, {"Location": location}, req.full_url
+                        )
+                    self.assertTrue(req.full_url.startswith("https://api.github.com/"))
+                    return _FakeHttpResponse(b'{"ok": true}', 200, {}, req.full_url)
+
+                with mock.patch.object(
+                    urllib.request.HTTPSHandler, "https_open", fake_https_open
+                ):
+                    if expect_ok:
+                        result = self.client.request_json(
+                            "GET", "/repos/org/repo/actions/runs/1"
+                        )
+                        self.assertEqual(result, {"ok": True})
+                    else:
+                        with self.assertRaises(ios_actions.IosActionsError):
+                            self.client.request_json(
+                                "GET", "/repos/org/repo/actions/runs/1"
+                            )
+
+                self.assertGreaterEqual(len(requested_urls), 1)
+                for full_url, auth in requested_urls:
+                    self.assertTrue(full_url.startswith("https://api.github.com/"), full_url)
+                    self.assertIsNotNone(auth)
+                self.assertEqual(len(requested_urls), 2 if expect_ok else 1)
+
+
+def _make_version_pe() -> bytearray:
+    binary = bytearray(1024)
+    binary[:2] = b"MZ"
+    struct.pack_into("<I", binary, 0x3C, 0x40)
+    struct.pack_into("<4sHH12xH2xH", binary, 0x40, b"PE\0\0", 0x8664, 1, 240, 0x20B)
+    struct.pack_into("<II", binary, 0x58 + 112 + 16, 0x1000, 512)
+    struct.pack_into("<IIII", binary, 0x58 + 240 + 8, 512, 0x1000, 512, 512)
+    for offset, name, target in [(0, 16, 0x80000018), (24, 1, 0x80000030), (48, 0x0409, 72)]:
+        struct.pack_into("<HII", binary, 512 + offset + 14, 1, name, target)
+    struct.pack_into("<II", binary, 512 + 72, 0x1080, 160)
+    binary[646:678] = "VS_VERSION_INFO\0".encode("utf-16le")
+    struct.pack_into("<6I", binary, 680, 0xFEEF04BD, 0, 2, 0, 2, 0)
+    binary[704:720] = f"{windows_pe.EN_US:04x}04b0".encode("utf-16le")
+    struct.pack_into("<HH", binary, 728, windows_pe.EN_US, 0x04B0)
+    return binary
+
+
+class WindowsVersionLanguageBoundsTests(unittest.TestCase):
+    def _assert_rejected(self, fn, *args) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises((SystemExit, struct.error)) as ctx:
+                fn(*args)
+        if isinstance(ctx.exception, SystemExit):
+            self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_patch_rejects_oversized_sparse_file_without_opening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            huge = Path(tmp) / "huge.exe"
+            with huge.open("wb") as handle:
+                handle.seek(windows_pe.MAX_PE_BYTES)
+                handle.write(b"\0")
+            self.assertGreater(huge.stat().st_size, windows_pe.MAX_PE_BYTES)
+
+            with mock.patch.object(
+                Path, "open", side_effect=AssertionError("must not open oversized PE")
+            ):
+                self._assert_rejected(windows_pe.patch, huge)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with mock.patch.object(
+                        sys, "argv", ["windows_version_language.py", "--exe", str(huge)]
+                    ):
+                        with self.assertRaises(SystemExit) as ctx:
+                            windows_pe.main()
+                    self.assertNotEqual(ctx.exception.code, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            small = Path(tmp) / "small.exe"
+            small.write_bytes(b"MZ" + b"\0" * 4096)
+            with mock.patch.object(windows_pe, "MAX_PE_BYTES", 64):
+                self._assert_rejected(windows_pe.patch, small)
+
+    def test_u16_u32_reject_negative_and_out_of_range_offsets(self) -> None:
+        buf = b"\x01\x02\x03\x04"
+        self.assertEqual(windows_pe.u16(buf, 0), 0x0201)
+        self.assertEqual(windows_pe.u32(buf, 0), 0x04030201)
+        for offset in (-1, -100, 3, 4, 10**9):
+            with self.subTest(u16=offset):
+                with self.assertRaises(struct.error):
+                    windows_pe.u16(buf, offset)
+        for offset in (-1, -100, 1, 4, 5, 10**9):
+            with self.subTest(u32=offset):
+                with self.assertRaises(struct.error):
+                    windows_pe.u32(buf, offset)
+
+    def test_pe_file_rejects_malformed_headers_and_sections(self) -> None:
+        valid = bytes(_make_version_pe())
+        section_table = 0x58 + 240
+
+        cases: list[tuple[str, bytes]] = [("truncated-dos", valid[:0x3F]), ("empty", b"")]
+        bad_magic = bytearray(valid)
+        bad_magic[:2] = b"ZM"
+        cases.append(("bad-mz", bytes(bad_magic)))
+
+        for label, pe_offset in (
+            ("pe-at-eof", len(valid)),
+            ("pe-beyond-eof", len(valid) + 64),
+            ("pe-partial-header", len(valid) - 20),
+            ("pe-huge", 0xFFFFFFF0),
+        ):
+            blob = bytearray(valid)
+            struct.pack_into("<I", blob, 0x3C, pe_offset)
+            cases.append((label, bytes(blob)))
+
+        for label, opt_size in (
+            ("opt-too-small-magic", 1),
+            ("opt-too-small-datadir", 16),
+            ("opt-size-beyond-eof", 0xFFFF),
+        ):
+            blob = bytearray(valid)
+            struct.pack_into("<H", blob, 0x44 + 16, opt_size)
+            cases.append((label, bytes(blob)))
+
+        blob = bytearray(valid)
+        struct.pack_into("<H", blob, 0x44 + 2, 2)
+        cases.append(("section-table-past-eof", bytes(blob[: section_table + 40])))
+        blob = bytearray(valid)
+        struct.pack_into("<H", blob, 0x44 + 2, windows_pe.MAX_SECTIONS + 1)
+        cases.append(("section-count-cap", bytes(blob)))
+
+        blob = bytearray(valid)
+        struct.pack_into("<I", blob, section_table + 20, len(valid) + 4096)
+        cases.append(("raw-offset-maps-outside-file", bytes(blob)))
+
+        blob = bytearray(valid)
+        struct.pack_into("<I", blob, section_table + 8, 4096)
+        struct.pack_into("<I", blob, section_table + 16, 4)
+        struct.pack_into("<I", blob, 0x58 + 112 + 16, 0x1080)
+        cases.append(("rva-delta-exceeds-raw-size", bytes(blob)))
+
+        for label, data in cases:
+            with self.subTest(case=label):
+                self._assert_rejected(windows_pe.PeFile, data)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(build_manifest.ManifestError):
+                        build_manifest._pe_version(data, "0.2.0")
+
+    def test_rva_to_offset_and_resource_entries_bounds(self) -> None:
+        valid = bytes(_make_version_pe())
+        pe = windows_pe.PeFile(valid)
+        self.assertEqual(pe.resource_offset, 512)
+        self.assertEqual(len(list(pe.resource_entries(0))), 1)
+        self._assert_rejected(pe.rva_to_offset, -1)
+        self._assert_rejected(pe.rva_to_offset, 0x7FFFFFFF)
+
+        self._assert_rejected(lambda: list(pe.resource_entries(-1)))
+        self._assert_rejected(lambda: list(pe.resource_entries(pe.resource_size)))
+        self._assert_rejected(lambda: list(pe.resource_entries(pe.resource_size + 64)))
+
+        near_eof = bytearray(valid)
+        struct.pack_into("<I", near_eof, 0x58 + 240 + 20, len(valid) - 4)
+        pe_eof = windows_pe.PeFile(bytes(near_eof))
+        self._assert_rejected(lambda: list(pe_eof.resource_entries(0)))
+
+        overflow_count = bytearray(valid)
+        struct.pack_into("<H", overflow_count, 512 + 12, 65535)
+        struct.pack_into("<H", overflow_count, 512 + 14, 65535)
+        pe_count = windows_pe.PeFile(bytes(overflow_count))
+        self._assert_rejected(lambda: list(pe_count.resource_entries(0)))
+
+        past_bytes = bytearray(valid)
+        struct.pack_into("<H", past_bytes, 512 + 14, 200)
+        pe_bytes = windows_pe.PeFile(bytes(past_bytes))
+        self._assert_rejected(lambda: list(pe_bytes.resource_entries(0)))
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(build_manifest.ManifestError):
+                build_manifest._pe_version(bytes(past_bytes), "0.2.0")
+
+    def test_patch_version_data_and_checksum_bounds(self) -> None:
+        data = bytearray(128)
+        for start, size in ((-1, 16), (0, -4), (120, 16), (0, 129), (10**9, 16)):
+            with self.subTest(start=start, size=size):
+                self._assert_rejected(windows_pe.patch_version_data, data, start, size)
+
+        valid = bytes(_make_version_pe())
+        pe = windows_pe.PeFile(valid)
+        pe.optional_offset = len(valid) - 66
+        self._assert_rejected(windows_pe.update_checksum, bytearray(valid), pe)
+        pe.optional_offset = -100
+        self._assert_rejected(windows_pe.update_checksum, bytearray(valid), pe)
+
+    def test_patch_valid_synthetic_pe_roundtrip_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "sample.exe"
+            original = bytes(_make_version_pe())
+            exe.write_bytes(original)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                windows_pe.patch(exe)
+            patched = exe.read_bytes()
+            self.assertNotEqual(patched, original)
+            self.assertEqual(len(patched), len(original))
+            self.assertFalse((Path(tmp) / "sample.exe.new").exists())
+
+            entry_offset = 512 + 48 + 16
+            self.assertEqual(windows_pe.u32(patched, entry_offset), windows_pe.ZH_CN)
+            version_offset = windows_pe.PeFile(patched).rva_to_offset(0x1080)
+            self.assertEqual(version_offset, 640)
+            block = patched[version_offset : version_offset + 160]
+            self.assertEqual(
+                block.count(f"{windows_pe.ZH_CN:04x}04b0".encode("utf-16le")), 1
+            )
+            self.assertEqual(
+                block.count(struct.pack("<HH", windows_pe.ZH_CN, 0x04B0)), 1
+            )
+            self.assertNotIn(f"{windows_pe.EN_US:04x}04b0".encode("utf-16le"), block)
+            checksum = windows_pe.u32(patched, 0x58 + 64)
+            self.assertNotEqual(checksum, 0)
+            arch, _ = build_manifest._pe_version(patched, "0.2.0")
+            self.assertEqual(arch, "x86_64")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                windows_pe.patch(exe)
+            self.assertEqual(exe.read_bytes(), patched)
 
 
 if __name__ == "__main__":

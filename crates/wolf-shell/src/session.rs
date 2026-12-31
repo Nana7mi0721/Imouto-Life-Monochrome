@@ -311,6 +311,20 @@ struct PendingSaveImport {
     handle: Option<JoinHandle<()>>,
 }
 
+impl PendingSaveImport {
+    /// Waits for the worker thread to finish disk writes before dropping the receiver.
+    /// A worker panic is reported on stderr and never unwinds into session shutdown.
+    fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                eprintln!(
+                    "[wolf-shell] background save import worker panicked during shutdown join"
+                );
+            }
+        }
+    }
+}
+
 impl Drop for PendingSaveImport {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -909,7 +923,12 @@ impl ShellSession {
         if self.save_io_blocked() {
             return Err("存档不可用，请稍后再试。".into());
         }
-        stage_export_save_zip_in(&self.save_dir, &self.config_dir)
+        stage_export_save_zip_in_with_lock_state(
+            &self.save_dir,
+            &self.config_dir,
+            MAX_SAF_TRANSFER_BYTES,
+            self.save_lock.is_some(),
+        )
     }
 
     /// Opens the native save-file dialog (or queues an Android SAF export picker request)
@@ -975,7 +994,16 @@ impl ShellSession {
         if self.save_io_blocked() || self.prepared_import.is_some() {
             return;
         }
-        match save_transfer::export_save_zip(&self.save_dir, dest) {
+        let result = if self.save_lock.is_some() {
+            save_transfer::export_save_zip_bounded_unlocked(
+                &self.save_dir,
+                dest,
+                save_transfer::MAX_ARCHIVE_BYTES,
+            )
+        } else {
+            save_transfer::export_save_zip(&self.save_dir, dest)
+        };
+        match result {
             Ok(report) => {
                 self.overwrite_guard.release_guard = true;
                 self.flight.record(&format!(
@@ -2617,8 +2645,10 @@ impl ShellSession {
             self.flight.record("diagnostic report unavailable");
         }
 
+        // Worker applies confirmed plans without acquiring `SaveDirLock`, so joining
+        // before cleanup and before releasing `save_lock` cannot deadlock on the lock.
         if let Some(pending) = self.pending_save_import.take() {
-            drop(pending);
+            pending.join();
             // The old Game has never seen the worker's final System.sav.
             self.restart_required = true;
         }
@@ -2906,6 +2936,7 @@ fn cleanup_saf_export_staged_files_in(config_dir: &Path) {
 
 /// Exports transferable saves from `save_dir` atomically into `<config_dir>/saf_export_pending.tmp`,
 /// enforcing the 64 MiB [`MAX_SAF_TRANSFER_BYTES`] bound.
+#[cfg(test)]
 fn stage_export_save_zip_in(
     save_dir: &Path,
     config_dir: &Path,
@@ -2915,14 +2946,30 @@ fn stage_export_save_zip_in(
 
 /// Exports transferable saves from `save_dir` atomically into `<config_dir>/saf_export_pending.tmp`,
 /// rejecting archives larger than `max_bytes` and ensuring no stale/partial file remains on error.
+#[cfg(test)]
 fn stage_export_save_zip_in_with_limit(
     save_dir: &Path,
     config_dir: &Path,
     max_bytes: usize,
 ) -> Result<(PathBuf, usize), String> {
+    stage_export_save_zip_in_with_lock_state(save_dir, config_dir, max_bytes, false)
+}
+
+/// `lock_already_held` must be `true` only when the caller holds `save_dir`'s `SaveDirLock`.
+fn stage_export_save_zip_in_with_lock_state(
+    save_dir: &Path,
+    config_dir: &Path,
+    max_bytes: usize,
+    lock_already_held: bool,
+) -> Result<(PathBuf, usize), String> {
     fs::create_dir_all(config_dir).map_err(|err| format!("无法创建临时导出目录：{err}"))?;
     let staged_path = config_dir.join(SAF_EXPORT_STAGING_FILENAME);
-    match save_transfer::export_save_zip_bounded(save_dir, &staged_path, max_bytes) {
+    let result = if lock_already_held {
+        save_transfer::export_save_zip_bounded_unlocked(save_dir, &staged_path, max_bytes)
+    } else {
+        save_transfer::export_save_zip_bounded(save_dir, &staged_path, max_bytes)
+    };
+    match result {
         Ok(report) => Ok((staged_path, report.written_files.len())),
         Err(err) => {
             if staged_path.is_file() {
@@ -3807,6 +3854,224 @@ mod tests {
             .is_some_and(|t| t.message.contains("write_failed")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_clean_joins_slow_import_worker_before_cleanup_and_is_idempotent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = create_synthetic_bootable_data_root("shutdown_join_slow_worker");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+        session.save_lock =
+            Some(SaveDirLock::acquire(&session.save_dir).expect("acquire save lock for test"));
+
+        let leftover_saf = cfg_dir.join("custom_saf_pick.saf");
+        fs::write(&leftover_saf, b"pending-saf-pick").unwrap();
+        session.active_saf_import_path = Some(leftover_saf.clone());
+
+        let marker = root.join("worker_finished.marker");
+        let marker_in_worker = marker.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_worker = Arc::clone(&finished);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("test-slow-import-worker".to_owned())
+            .spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(120));
+                fs::write(&marker_in_worker, b"complete-worker-payload")
+                    .expect("write worker completion payload");
+                let _ = tx.send(Ok(save_transfer::TransferReport::default()));
+                finished_in_worker.store(true, Ordering::SeqCst);
+            })
+            .expect("spawn worker");
+        session.pending_save_import = Some(PendingSaveImport {
+            rx,
+            handle: Some(handle),
+        });
+        assert!(session.has_pending_save_import());
+
+        session.shutdown_clean_with_reason("quit_requested");
+
+        assert!(session.shutdown_done);
+        assert!(!session.has_pending_save_import());
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(
+            fs::read(&marker).expect("worker payload fully written before shutdown returns"),
+            b"complete-worker-payload"
+        );
+        assert!(!leftover_saf.exists(), "SAF import cleanup runs after join");
+        assert!(session.restart_required);
+        assert!(session.save_lock.is_none());
+
+        let flight_once = session.flight.serialized();
+        session.shutdown_clean_with_reason("quit_requested");
+        session.shutdown_clean();
+        assert_eq!(session.flight.serialized(), flight_once);
+        assert!(!session.has_pending_save_import());
+
+        drop(session);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_clean_converges_real_import_worker_and_handles_panic_and_drop_fallback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = create_synthetic_bootable_data_root("shutdown_join_real_import");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(root.join("Save")),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, true).expect("open synthetic session");
+
+        let sys_sav = synthetic_valid_save("join_sys");
+        let slot_sav = synthetic_valid_save("join_slot1");
+        let zip_bytes = save_transfer::write_zip_entries(&[
+            ("System.sav".to_owned(), sys_sav.clone()),
+            ("SaveData01.sav".to_owned(), slot_sav.clone()),
+        ])
+        .expect("write import zip");
+        let staged_zip = cfg_dir.join(SAF_IMPORT_STAGING_FILENAME);
+        fs::write(&staged_zip, &zip_bytes).expect("write staged zip");
+        session.handle_saf_import_result(SafImportResult {
+            display_name: "backup.zip".to_owned(),
+            staged_path: Some(staged_zip.clone()),
+            error: None,
+        });
+        assert!(matches!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::ConfirmSaveImport { .. })
+        ));
+        assert!(!session.handle_modal_decision(ModalDecision::Confirm));
+        assert!(session.has_pending_save_import());
+
+        session.shutdown_clean_with_reason("quit_requested");
+        assert!(!session.has_pending_save_import());
+        assert!(session.shutdown_done);
+        assert!(session.restart_required);
+        assert!(!staged_zip.exists());
+        assert_eq!(
+            fs::read(session.save_dir.join("System.sav")).unwrap(),
+            sys_sav
+        );
+        assert_eq!(
+            fs::read(session.save_dir.join("SaveData01.sav")).unwrap(),
+            slot_sav
+        );
+        session.shutdown_clean_with_reason("quit_requested");
+        assert!(!session.has_pending_save_import());
+        drop(session);
+
+        let (tx, rx) = mpsc::channel::<Result<save_transfer::TransferReport, String>>();
+        let handle = thread::spawn(move || {
+            drop(tx);
+            panic!("simulated import worker panic");
+        });
+        let panicking = PendingSaveImport {
+            rx,
+            handle: Some(handle),
+        };
+        panicking.join();
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_worker = Arc::clone(&finished);
+        let (tx2, rx2) = mpsc::channel();
+        let handle2 = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(40));
+            let _ = tx2.send(Ok(save_transfer::TransferReport::default()));
+            finished_in_worker.store(true, Ordering::SeqCst);
+        });
+        let drop_fallback = PendingSaveImport {
+            rx: rx2,
+            handle: Some(handle2),
+        };
+        drop(drop_fallback);
+        assert!(finished.load(Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_export_paths_reuse_held_save_lock_without_reacquiring() {
+        let root = create_synthetic_bootable_data_root("session_export_holds_lock");
+        let cfg_dir = root.join("cfg");
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        let save_dir = root.join("Save");
+        fs::create_dir_all(&save_dir).expect("create save dir");
+        fs::write(
+            save_dir.join("System.sav"),
+            synthetic_valid_save("held_sys"),
+        )
+        .unwrap();
+        fs::write(
+            save_dir.join("SaveData01.sav"),
+            synthetic_valid_save("held_slot"),
+        )
+        .unwrap();
+        let opts = LaunchOptions {
+            data_root: Some(root.clone()),
+            save_dir: Some(save_dir.clone()),
+            config_dir: Some(cfg_dir.clone()),
+            entry: EntryMode::Boot,
+            no_audio: true,
+            ..LaunchOptions::default()
+        };
+        let mut session = ShellSession::open(&opts, false).expect("open non-headless session");
+        assert!(
+            session.save_lock.is_some(),
+            "non-headless session holds SaveDirLock"
+        );
+
+        let dest_zip = root.join("exported.zip");
+        let lock_err =
+            save_transfer::export_save_zip_bounded(&save_dir, &dest_zip, MAX_SAF_TRANSFER_BYTES)
+                .expect_err("public bounded export must conflict with session lock");
+        assert!(lock_err.contains("存档目录"), "{lock_err}");
+        assert!(!dest_zip.exists());
+
+        let (staged_path, count) = session
+            .stage_export_save_zip()
+            .expect("SAF staging export must reuse session save_lock");
+        assert_eq!(count, 2);
+        assert_eq!(save_transfer::inspect_save_zip(&staged_path), Ok(2));
+
+        let err = stage_export_save_zip_in_with_lock_state(
+            &session.save_dir,
+            &cfg_dir,
+            32,
+            session.save_lock.is_some(),
+        )
+        .expect_err("bounded staging under held lock still enforces max_bytes");
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+        assert!(!cfg_dir.join(SAF_EXPORT_STAGING_FILENAME).exists());
+
+        session.export_saves_to_zip_path(&dest_zip);
+        assert!(matches!(
+            session.overlay.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::SaveTransferDone { .. })
+        ));
+        assert_eq!(save_transfer::inspect_save_zip(&dest_zip), Ok(2));
+
+        session.shutdown_clean_with_reason("quit_requested");
+        assert!(session.save_lock.is_none());
+        drop(session);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

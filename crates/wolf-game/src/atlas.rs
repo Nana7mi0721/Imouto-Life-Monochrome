@@ -45,6 +45,12 @@ pub const ATLAS_SIZE: u32 = 4096;
 /// reallocating the front-end GPU texture on every new sprite.
 pub const ATLAS_HEIGHT_ALIGN: u32 = 256;
 
+/// Maximum distinct refused keys retained between [`Atlas::take_misses`] drains.
+///
+/// Matches `MAX_METADATA_CACHE_ENTRIES` (2,048) in `assets`: bounds both `missed` and
+/// `misses` so scripts probing ever-changing missing paths cannot grow them without end.
+const MAX_MISS_ENTRIES: usize = 2_048;
+
 /// A packed slot inside a single- or multi-page atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtlasSlot {
@@ -904,11 +910,18 @@ impl Atlas {
         self.add(&key, &image)
     }
 
-    /// Records that `key` could not be packed, once per key.
+    /// Records that `key` could not be packed, once per key, up to `MAX_MISS_ENTRIES` keys.
+    ///
+    /// Beyond the cap new keys are refused before touching either `missed` or `misses`,
+    /// keeping the dedup set and the ordered list identical and both bounded until drained.
     fn miss(&mut self, key: &str, size: [u32; 2], reason: AtlasMissReason) {
-        if !self.missed.insert(key.to_owned()) {
+        if self.missed.contains(key) {
             return;
         }
+        if self.missed.len() >= MAX_MISS_ENTRIES || self.misses.len() >= MAX_MISS_ENTRIES {
+            return;
+        }
+        self.missed.insert(key.to_owned());
         self.misses.push(AtlasMiss {
             key: key.to_owned(),
             size,
@@ -916,7 +929,7 @@ impl Atlas {
         });
     }
 
-    /// Every picture that was refused, in first-seen order.
+    /// Every picture that was refused, in first-seen order (up to `MAX_MISS_ENTRIES`).
     #[must_use]
     pub fn misses(&self) -> &[AtlasMiss] {
         &self.misses
@@ -2472,5 +2485,78 @@ mod tests {
         assert_eq!(atlas.dirty_rows(), Some((0, 8)));
         atlas.clear_preserving_revision();
         assert_eq!(atlas.dirty_rows(), None);
+    }
+
+    #[test]
+    fn missed_and_misses_stay_bounded_beyond_capacity() {
+        let mut atlas = Atlas::with_size(8, 8);
+        for index in 0..(MAX_MISS_ENTRIES * 2 + 37) {
+            atlas.miss(
+                &format!("Picture/does_not_exist_{index}.png"),
+                [0, 0],
+                AtlasMissReason::LoadFailed,
+            );
+            assert!(atlas.missed.len() <= MAX_MISS_ENTRIES);
+            assert!(atlas.misses.len() <= MAX_MISS_ENTRIES);
+        }
+        assert_eq!(atlas.missed.len(), MAX_MISS_ENTRIES);
+        assert_eq!(atlas.misses.len(), MAX_MISS_ENTRIES);
+        assert_eq!(atlas.misses().len(), MAX_MISS_ENTRIES);
+        for (index, miss) in atlas.misses().iter().enumerate() {
+            assert_eq!(miss.key, format!("Picture/does_not_exist_{index}.png"));
+            assert_eq!(miss.reason, AtlasMissReason::LoadFailed);
+            assert!(atlas.missed.contains(&miss.key));
+        }
+
+        let overflow_key = format!("Picture/does_not_exist_{}.png", MAX_MISS_ENTRIES + 500);
+        assert!(!atlas.missed.contains(&overflow_key));
+        atlas.miss(&overflow_key, [0, 0], AtlasMissReason::LoadFailed);
+        assert_eq!(atlas.missed.len(), MAX_MISS_ENTRIES);
+        assert_eq!(atlas.misses.len(), MAX_MISS_ENTRIES);
+
+        let retained_key = atlas.misses()[0].key.clone();
+        atlas.miss(&retained_key, [0, 0], AtlasMissReason::LoadFailed);
+        assert_eq!(atlas.misses.len(), MAX_MISS_ENTRIES);
+        assert_eq!(
+            atlas
+                .misses()
+                .iter()
+                .filter(|m| m.key == retained_key)
+                .count(),
+            1
+        );
+
+        let drained = atlas.take_misses();
+        assert_eq!(drained.len(), MAX_MISS_ENTRIES);
+        assert!(atlas.missed.is_empty());
+        assert!(atlas.misses().is_empty());
+
+        atlas.miss(&overflow_key, [0, 0], AtlasMissReason::LoadFailed);
+        assert_eq!(atlas.missed.len(), 1);
+        assert_eq!(atlas.misses().len(), 1);
+    }
+
+    #[test]
+    fn public_miss_paths_respect_the_same_cap() {
+        let mut atlas = Atlas::with_size(8, 8);
+        let mut assets = Assets::new("no-such-root");
+        for index in 0..(MAX_MISS_ENTRIES + 16) {
+            let name = format!("Picture/missing_public_{index}.png");
+            assert!(atlas.add_asset(&mut assets, &name).is_none());
+        }
+        assert_eq!(atlas.missed.len(), MAX_MISS_ENTRIES);
+        assert_eq!(atlas.misses().len(), MAX_MISS_ENTRIES);
+
+        let zero = image(0, 0, 0);
+        for index in 0..(MAX_MISS_ENTRIES + 16) {
+            assert!(atlas.add(&format!("empty_{index}"), &zero).is_none());
+        }
+        assert_eq!(atlas.missed.len(), MAX_MISS_ENTRIES);
+        assert_eq!(atlas.misses().len(), MAX_MISS_ENTRIES);
+
+        let warnings = atlas.take_warnings();
+        assert_eq!(warnings.len(), MAX_MISS_ENTRIES);
+        assert!(atlas.missed.is_empty());
+        assert!(atlas.misses().is_empty());
     }
 }

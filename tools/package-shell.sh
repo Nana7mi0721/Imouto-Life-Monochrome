@@ -1327,7 +1327,17 @@ if [ "$MAKE_NSIS" -eq 1 ]; then
     NSIS_TEMP_WIN="$(py_path "$NSIS_TEMP_DIR")"
     NSIS_DEFINES=()
     if [ -n "${IMOUTO_PACKAGE_ID:-}" ]; then
-        ZIP_HASH="$("$PYTHON_BIN" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$(py_path "$ZIP_PATH")")"
+        ZIP_HASH="$("$PYTHON_BIN" - "$(py_path "$ZIP_PATH")" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+        )"
         NSIS_DEFINES=("/DIMOUTO_PACKAGE_ID=$IMOUTO_PACKAGE_ID" "/DIMOUTO_ZIP_SHA256=$ZIP_HASH")
     fi
     rm -f -- "$SETUP_PATH"

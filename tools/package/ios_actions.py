@@ -429,6 +429,47 @@ class _CaptureRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _require_github_api_url(url: str) -> str:
+    if not isinstance(url, str) or not url.startswith("https://api.github.com/"):
+        raise IosActionsError(f"GitHub API 请求只允许 https://api.github.com/ 地址: {url!r}")
+    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise IosActionsError("GitHub API 地址包含非法字符")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise IosActionsError(f"GitHub API 地址无效: {exc}") from None
+    if (
+        parts.scheme != "https"
+        or parts.hostname != "api.github.com"
+        or parts.netloc != "api.github.com"
+        or parts.username is not None
+        or parts.password is not None
+        or port is not None
+        or not parts.path.startswith("/")
+        or parts.path.startswith("//")
+    ):
+        raise IosActionsError(f"GitHub API 请求只允许 https://api.github.com/ 地址: {url!r}")
+    return url
+
+
+class _ApiOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Only follow API redirects that stay on https://api.github.com/."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _require_github_api_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
 class GitHubClient:
     def __init__(
         self,
@@ -457,17 +498,20 @@ class GitHubClient:
         *,
         timeout: float = 30.0,
     ) -> object:
-        url = path if path.startswith("http") else API_ROOT + path
+        url = _require_github_api_url(
+            path if path.startswith("http") else API_ROOT + path
+        )
         data = None
         headers = self._headers()
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(_ApiOnlyRedirectHandler())
         last_error: IosActionsError | None = None
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with opener.open(request, timeout=timeout) as response:
                     raw = response.read()
                 if not raw:
                     return None

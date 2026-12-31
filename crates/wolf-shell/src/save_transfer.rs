@@ -19,7 +19,7 @@ use flate2::Compression;
 use wolf_save::SaveFile;
 
 use crate::config::sync_parent_dir_best_effort;
-use crate::platform::paths::backup_parent;
+use crate::platform::paths::{backup_parent, SaveDirLock};
 use crate::ui_state::BG_RESUME_FILENAME;
 
 /// Process-local monotonic counter for collision-free atomic temp files.
@@ -1040,7 +1040,8 @@ fn check_zip_destination(dest: &Path) -> Result<(), String> {
 
 /// Exports all transferable `.sav` files (`System.sav` and `SaveDataNN.sav`) from
 /// `save_dir` into a standard ZIP archive written atomically to `dest_zip`, rejecting
-/// archives larger than `max_bytes` before touching `dest_zip`.
+/// archives larger than `max_bytes` (capped at [`MAX_ARCHIVE_BYTES`]) without touching
+/// `dest_zip` on failure. Holds [`SaveDirLock`] throughout the read/export operation.
 pub fn export_save_zip_bounded(
     save_dir: &Path,
     dest_zip: &Path,
@@ -1053,7 +1054,33 @@ pub fn export_save_zip_bounded(
         ));
     }
 
+    let _lock = SaveDirLock::acquire(save_dir)?;
+    export_save_zip_bounded_unlocked(save_dir, dest_zip, max_bytes)
+}
+
+/// Streaming export for callers that already hold `save_dir`'s [`SaveDirLock`].
+///
+/// `SaveDirLock` cannot be re-acquired within the same process, so lock-owning callers
+/// (such as an active `ShellSession`) must use this entry instead of re-locking.
+pub(crate) fn export_save_zip_bounded_unlocked(
+    save_dir: &Path,
+    dest_zip: &Path,
+    max_bytes: usize,
+) -> Result<TransferReport, String> {
+    if !save_dir.is_dir() {
+        return Err(format!(
+            "save directory does not exist: {}",
+            save_dir.display()
+        ));
+    }
+
     check_zip_destination(dest_zip)?;
+    if dest_zip.is_dir() {
+        return Err(format!(
+            "destination path {} is a directory, cannot overwrite with file",
+            dest_zip.display()
+        ));
+    }
     let saves = collect_transferable_saves(save_dir)?;
     if saves.is_empty() {
         return Err(format!(
@@ -1061,34 +1088,256 @@ pub fn export_save_zip_bounded(
             save_dir.display()
         ));
     }
-
-    let mut entries = Vec::with_capacity(saves.len());
-    let mut written_files = Vec::with_capacity(saves.len());
-    let mut remaining = MAX_ARCHIVE_BYTES;
-    for (canonical_name, path) in saves {
-        let bytes = read_file_bounded(&path, MAX_SAV_BYTES.min(remaining), &canonical_name)?;
-        remaining -= bytes.len();
-        validate_save_bytes(&bytes, &canonical_name)?;
-        written_files.push(canonical_name.clone());
-        entries.push((canonical_name, bytes));
-    }
-
-    let zip_bytes = write_zip_entries(&entries)?;
-    let max_bytes = max_bytes.min(MAX_ARCHIVE_BYTES);
-    if zip_bytes.len() > max_bytes {
+    if saves.len() > MAX_ZIP_ENTRIES {
         return Err(format!(
-            "exported zip archive exceeds maximum allowed size of {max_bytes} bytes ({} bytes)",
-            zip_bytes.len()
+            "too many zip entries ({}); maximum supported is {MAX_ZIP_ENTRIES}",
+            saves.len()
         ));
     }
-    // A failed rename must leave the player's previous archive at its original path.
-    write_bytes_with_swap_fallback(dest_zip, &zip_bytes, false)?;
+
+    if let Some(parent) = dest_zip.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create destination directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let max_bytes = max_bytes.min(MAX_ARCHIVE_BYTES);
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sibling_with_suffix(dest_zip, &format!(".{pid}.{seq}.tmp"));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            format!(
+                "failed to create temporary file {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+    let mut tmp_guard = ExportTempFileGuard {
+        path: tmp_path.clone(),
+        committed: false,
+    };
+
+    // Close the file handle (and its buffer) before any cleanup or rename below.
+    let streamed = {
+        let mut writer = BoundedZipWriter::new(
+            io::BufWriter::with_capacity(ZIP_STREAM_BUFFER_BYTES, file),
+            max_bytes,
+        );
+        stream_saves_into_zip(&mut writer, &saves).and_then(|written_files| {
+            writer.flush_and_sync()?;
+            Ok(written_files)
+        })
+    };
+    let written_files = streamed?;
+
+    rename_temp_into_place(&tmp_path, dest_zip, false, pid, seq)?;
+    tmp_guard.committed = true;
 
     Ok(TransferReport {
         written_files,
         removed_files: Vec::new(),
         backup_dir: None,
     })
+}
+
+const ZIP_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+struct ExportTempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for ExportTempFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct BoundedZipWriter<W: Write> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl<W: Write> BoundedZipWriter<W> {
+    fn new(inner: W, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes: max_bytes as u64,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.written
+    }
+}
+
+impl BoundedZipWriter<io::BufWriter<fs::File>> {
+    fn flush_and_sync(&mut self) -> Result<(), String> {
+        self.inner
+            .flush()
+            .map_err(|err| format!("failed to flush temporary zip archive: {err}"))?;
+        self.inner
+            .get_ref()
+            .sync_all()
+            .map_err(|err| format!("failed to sync temporary zip archive: {err}"))
+    }
+}
+
+impl<W: Write> Write for BoundedZipWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.max_bytes {
+            return Err(io::Error::other(format!(
+                "exported zip archive exceeds maximum allowed size of {} bytes ({next} bytes)",
+                self.max_bytes
+            )));
+        }
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn stream_saves_into_zip<W: Write>(
+    writer: &mut BoundedZipWriter<W>,
+    saves: &[(String, PathBuf)],
+) -> Result<Vec<String>, String> {
+    let mut records: Vec<CentralEntryRecord<'_>> = Vec::with_capacity(saves.len());
+    let mut written_files = Vec::with_capacity(saves.len());
+    let mut remaining_uncompressed = MAX_ARCHIVE_BYTES;
+
+    for (canonical_name, path) in saves {
+        let bytes = read_file_bounded(
+            path,
+            MAX_SAV_BYTES.min(remaining_uncompressed),
+            canonical_name,
+        )?;
+        remaining_uncompressed -= bytes.len();
+        validate_save_bytes(&bytes, canonical_name)?;
+
+        let name_bytes = canonical_name.as_bytes();
+        u16::try_from(name_bytes.len())
+            .map_err(|_| format!("zip entry name exceeds 65535 bytes: {canonical_name:?}"))?;
+        let uncompressed_size = u32::try_from(bytes.len())
+            .map_err(|_| format!("zip entry {canonical_name:?} exceeds 4 GiB limit"))?;
+        let crc32 = crc32fast::hash(&bytes);
+        let (method, compressed_bytes) = compress_zip_payload(&bytes, canonical_name)?;
+        drop(bytes);
+        let compressed_size = u32::try_from(compressed_bytes.len())
+            .map_err(|_| format!("compressed zip entry {canonical_name:?} exceeds 4 GiB limit"))?;
+        let local_header_offset = u32::try_from(writer.position())
+            .map_err(|_| "zip archive offset exceeds 4 GiB limit".to_owned())?;
+
+        let record = CentralEntryRecord {
+            name: name_bytes,
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        };
+        write_stream_local_entry(writer, &record, &compressed_bytes)?;
+        records.push(record);
+        written_files.push(canonical_name.clone());
+    }
+
+    let cd_offset = u32::try_from(writer.position())
+        .map_err(|_| "zip central directory offset exceeds 4 GiB limit".to_owned())?;
+    write_stream_central_directory(writer, &records, cd_offset)?;
+    Ok(written_files)
+}
+
+fn write_stream_local_entry<W: Write>(
+    out: &mut W,
+    rec: &CentralEntryRecord<'_>,
+    compressed_bytes: &[u8],
+) -> Result<(), String> {
+    let name_len = u16::try_from(rec.name.len())
+        .map_err(|_| "zip entry name exceeds 65535 bytes".to_owned())?;
+    let mut header = Vec::with_capacity(ZIP_LFH_FIXED_LEN + rec.name.len());
+    header.extend_from_slice(&ZIP_LOCAL_SIGNATURE.to_le_bytes());
+    header.extend_from_slice(&20u16.to_le_bytes());
+    header.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
+    header.extend_from_slice(&rec.method.to_le_bytes());
+    header.extend_from_slice(&ZIP_DOS_TIME_ZERO.to_le_bytes());
+    header.extend_from_slice(&ZIP_DOS_DATE_EPOCH.to_le_bytes());
+    header.extend_from_slice(&rec.crc32.to_le_bytes());
+    header.extend_from_slice(&rec.compressed_size.to_le_bytes());
+    header.extend_from_slice(&rec.uncompressed_size.to_le_bytes());
+    header.extend_from_slice(&name_len.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(rec.name);
+    out.write_all(&header).map_err(|err| err.to_string())?;
+    out.write_all(compressed_bytes)
+        .map_err(|err| err.to_string())
+}
+
+fn write_stream_central_directory<W: Write>(
+    out: &mut W,
+    records: &[CentralEntryRecord<'_>],
+    cd_offset: u32,
+) -> Result<(), String> {
+    let mut cd_size: u32 = 0;
+    for rec in records {
+        let name_len = u16::try_from(rec.name.len())
+            .map_err(|_| "zip entry name exceeds 65535 bytes".to_owned())?;
+        let entry_len = u32::try_from(ZIP_CDH_FIXED_LEN)
+            .map_err(|_| "zip central directory size exceeds 4 GiB limit".to_owned())?
+            + u32::from(name_len);
+        cd_size = cd_size
+            .checked_add(entry_len)
+            .ok_or_else(|| "zip central directory size exceeds 4 GiB limit".to_owned())?;
+
+        let mut header = Vec::with_capacity(ZIP_CDH_FIXED_LEN + rec.name.len());
+        header.extend_from_slice(&ZIP_CENTRAL_SIGNATURE.to_le_bytes());
+        header.extend_from_slice(&20u16.to_le_bytes());
+        header.extend_from_slice(&20u16.to_le_bytes());
+        header.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
+        header.extend_from_slice(&rec.method.to_le_bytes());
+        header.extend_from_slice(&ZIP_DOS_TIME_ZERO.to_le_bytes());
+        header.extend_from_slice(&ZIP_DOS_DATE_EPOCH.to_le_bytes());
+        header.extend_from_slice(&rec.crc32.to_le_bytes());
+        header.extend_from_slice(&rec.compressed_size.to_le_bytes());
+        header.extend_from_slice(&rec.uncompressed_size.to_le_bytes());
+        header.extend_from_slice(&name_len.to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&rec.local_header_offset.to_le_bytes());
+        header.extend_from_slice(rec.name);
+        out.write_all(&header).map_err(|err| err.to_string())?;
+    }
+
+    let entry_count = records.len() as u16;
+    let mut eocd = Vec::with_capacity(ZIP_EOCD_MIN_LEN);
+    eocd.extend_from_slice(&ZIP_EOCD_SIGNATURE.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&entry_count.to_le_bytes());
+    eocd.extend_from_slice(&entry_count.to_le_bytes());
+    eocd.extend_from_slice(&cd_size.to_le_bytes());
+    eocd.extend_from_slice(&cd_offset.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&eocd).map_err(|err| err.to_string())
 }
 
 pub fn inspect_save_zip(src_zip: &Path) -> Result<usize, String> {
@@ -1744,26 +1993,36 @@ fn write_bytes_with_swap_fallback(
         }
     }
 
-    let rename_res = match fs::rename(&tmp_path, target) {
+    rename_temp_into_place(&tmp_path, target, allow_swap, pid, seq)
+}
+
+fn rename_temp_into_place(
+    tmp_path: &Path,
+    target: &Path,
+    allow_swap: bool,
+    pid: u32,
+    seq: u64,
+) -> Result<(), String> {
+    let rename_res = match fs::rename(tmp_path, target) {
         Ok(()) => Ok(()),
         Err(_) if allow_swap && !is_symlink_path(target) && target.is_file() => {
             let swap_path = sibling_with_suffix(target, &format!(".{pid}.{seq}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(tmp_path);
                 return Err(format!(
                     "failed to stage existing file {} for replacement: {err}",
                     target.display()
                 ));
             }
-            match fs::rename(&tmp_path, target) {
+            match fs::rename(tmp_path, target) {
                 Ok(()) => {
                     let _ = fs::remove_file(&swap_path);
                     Ok(())
                 }
                 Err(commit_err) => {
                     let _ = fs::rename(&swap_path, target);
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(tmp_path);
                     Err(format!(
                         "failed to commit replacement file {}: {commit_err}",
                         target.display()
@@ -1772,7 +2031,7 @@ fn write_bytes_with_swap_fallback(
             }
         }
         Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             Err(format!(
                 "failed to rename {} to {}: {err}",
                 tmp_path.display(),
@@ -1876,6 +2135,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    fn count_non_lock_entries(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map(|e| e.file_name() != ".imouto-instance.lock")
+                    .unwrap_or(true)
+            })
+            .count()
+    }
+
+    fn assert_no_export_tmp_files(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry.file_name().to_string_lossy().ends_with(".tmp"),
+                "unexpected leftover temp file: {}",
+                entry.path().display()
+            );
+        }
     }
 
     use super::save_fixture::synthetic_valid_save;
@@ -2224,7 +2506,8 @@ mod tests {
             }
             assert_eq!(fs::read(save.join("System.sav")).unwrap(), system);
             assert_eq!(fs::read(save.join("SaveData01.sav")).unwrap(), slot);
-            assert_eq!(fs::read_dir(&save).unwrap().count(), 2);
+            assert_eq!(count_non_lock_entries(&save), 2);
+            assert_no_export_tmp_files(&save);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -2256,6 +2539,74 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         export_save_zip_bounded(&save, &dest, size).unwrap();
         assert_eq!(inspect_save_zip(&dest), Ok(1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_save_zip_bounded_streaming_aborts_midway_without_touching_dest_or_leaving_tmp() {
+        let root = unique_temp_dir("export_stream_limit");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        let sys = synthetic_valid_save("stream_sys");
+        let slot = synthetic_valid_save("stream_slot");
+        fs::write(save.join("System.sav"), &sys).unwrap();
+        fs::write(save.join("SaveData01.sav"), &slot).unwrap();
+
+        let entries = vec![
+            ("System.sav".to_owned(), sys.clone()),
+            ("SaveData01.sav".to_owned(), slot.clone()),
+        ];
+        let full_zip = write_zip_entries(&entries).unwrap();
+        let dest = root.join("backup.zip");
+        let previous = b"previous archive content".to_vec();
+        fs::write(&dest, &previous).unwrap();
+
+        for limit in [0usize, 17, full_zip.len() - 1] {
+            let err = export_save_zip_bounded(&save, &dest, limit).unwrap_err();
+            assert!(err.contains("exceeds maximum allowed size"), "{err}");
+            assert_eq!(fs::read(&dest).unwrap(), previous);
+            assert_no_export_tmp_files(&root);
+            assert_no_export_tmp_files(&save);
+            assert_eq!(count_non_lock_entries(&root), 2);
+        }
+
+        let report = export_save_zip_bounded(&save, &dest, full_zip.len()).unwrap();
+        assert_eq!(report.written_files, ["System.sav", "SaveData01.sav"]);
+        assert_eq!(fs::read(&dest).unwrap(), full_zip);
+        assert_eq!(
+            read_zip_entries(&fs::read(&dest).unwrap()).unwrap(),
+            entries
+        );
+        assert_no_export_tmp_files(&root);
+
+        export_save_zip_bounded(&save, &dest, MAX_ARCHIVE_BYTES + 1024).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), full_zip);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_save_zip_bounded_holds_lock_and_unlocked_entry_supports_lock_owner() {
+        let root = unique_temp_dir("export_lock");
+        let save = root.join("Save");
+        fs::create_dir(&save).unwrap();
+        fs::write(save.join("System.sav"), synthetic_valid_save("lock_sys")).unwrap();
+        let dest = root.join("backup.zip");
+
+        let lease = SaveDirLock::acquire(&save).unwrap();
+        let err = export_save_zip_bounded(&save, &dest, MAX_ARCHIVE_BYTES).unwrap_err();
+        assert!(err.contains("存档目录"), "unexpected lock error: {err}");
+        assert!(!dest.exists());
+        assert_no_export_tmp_files(&root);
+
+        let report = export_save_zip_bounded_unlocked(&save, &dest, MAX_ARCHIVE_BYTES).unwrap();
+        assert_eq!(report.written_files, ["System.sav"]);
+        assert_eq!(inspect_save_zip(&dest), Ok(1));
+        assert_no_export_tmp_files(&root);
+        drop(lease);
+
+        export_save_zip_bounded(&save, &dest, MAX_ARCHIVE_BYTES).unwrap();
+        assert_eq!(inspect_save_zip(&dest), Ok(1));
+        assert_no_export_tmp_files(&root);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2306,7 +2657,7 @@ mod tests {
             assert!(export_save_zip(&save, &path).is_err(), "{}", path.display());
             assert_eq!(fs::read(path).unwrap(), before);
         }
-        assert_eq!(fs::read_dir(&save).unwrap().count(), 6);
+        assert_eq!(count_non_lock_entries(&save), 6);
         assert_eq!(fs::read_dir(&backup).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }

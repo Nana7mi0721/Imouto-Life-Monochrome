@@ -18,7 +18,8 @@
 //!   that chunk (a finished one-shot SE must not hold its last sample as a DC tail);
 //! * the BGS ambience bus shares the BGM master volume bus (`bgm_volume`);
 //! * while paused, rendering emits silence without advancing voice cursors or envelopes;
-//! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels.
+//! * output samples are clamped to [-1.0, 1.0]; mono sources fan out to all output channels,
+//!   and channel-count reductions mix source channels instead of dropping them.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -106,6 +107,19 @@ fn game_frames_to_output(game_frames: u32, out_rate: u32) -> u32 {
     total.max(1)
 }
 
+/// Rescale an output-frame duration by `ratio`, keeping any non-zero duration at least 1 frame.
+fn scale_output_frames(frames: u32, ratio: f64) -> u32 {
+    if frames == 0 {
+        return 0;
+    }
+    let scaled = (f64::from(frames) * ratio).round();
+    if !scaled.is_finite() || scaled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        (scaled as u32).max(1)
+    }
+}
+
 struct FadeOut {
     frames_left: u32,
     frames_total: u32,
@@ -179,7 +193,7 @@ impl VoiceSource {
         }
     }
 
-    fn sample(&self, out_ch: usize) -> f32 {
+    fn sample(&self, out_ch: usize, out_channels: usize) -> f32 {
         match self {
             VoiceSource::Buffered { audio, pos } => {
                 let total = audio.frames();
@@ -190,11 +204,11 @@ impl VoiceSource {
                 let i0 = (pos.floor() as usize).min(total - 1);
                 let frac = (pos - i0 as f64) as f32;
                 let i1 = (i0 + 1).min(total - 1);
-                let s0 = audio.sample(i0, out_ch);
-                let s1 = audio.sample(i1, out_ch);
+                let s0 = audio.sample_mixed(i0, out_ch, out_channels);
+                let s1 = audio.sample_mixed(i1, out_ch, out_channels);
                 s0 + (s1 - s0) * frac
             }
-            VoiceSource::Streaming(stream) => stream.sample(out_ch),
+            VoiceSource::Streaming(stream) => stream.sample(out_ch, out_channels),
         }
     }
 
@@ -311,9 +325,26 @@ impl Voice {
         }
     }
 
-    /// Read the interpolated sample at the current position for output channel `out_ch`.
-    fn sample(&self, out_ch: usize) -> f32 {
-        self.source.sample(out_ch)
+    fn rescale_output_frames(&mut self, ratio: f64) {
+        self.delay_left = scale_output_frames(self.delay_left, ratio);
+        if let Some(fade) = self.fade.as_mut() {
+            fade.frames_left = scale_output_frames(fade.frames_left, ratio);
+            fade.frames_total = scale_output_frames(fade.frames_total, ratio)
+                .max(fade.frames_left)
+                .max(1);
+        }
+        if let Some(fade_in) = self.fade_in.as_mut() {
+            fade_in.frames_left = scale_output_frames(fade_in.frames_left, ratio);
+            fade_in.frames_total = scale_output_frames(fade_in.frames_total, ratio)
+                .max(fade_in.frames_left)
+                .max(1);
+        }
+    }
+
+    /// Read the interpolated sample at the current position for output channel `out_ch` of
+    /// an `out_channels`-channel output frame.
+    fn sample(&self, out_ch: usize, out_channels: usize) -> f32 {
+        self.source.sample(out_ch, out_channels)
     }
 
     /// Advance the playback cursor. Returns `false` when a non-looping voice has finished.
@@ -560,7 +591,22 @@ impl Mixer {
     }
 
     /// Update the output sample rate and channel count (used after audio device recovery).
+    /// In-flight fade and start-delay frame counts are rescaled by `out_rate / old_rate` so
+    /// their wall-clock durations survive a sample-rate change.
     pub fn set_output_format(&mut self, out_rate: u32, out_channels: u16) {
+        let old_rate = self.out_rate;
+        if out_rate != old_rate && old_rate > 0 {
+            let ratio = f64::from(out_rate) / f64::from(old_rate);
+            if let Some(voice) = self.bgm.as_mut() {
+                voice.rescale_output_frames(ratio);
+            }
+            if let Some(voice) = self.bgs.as_mut() {
+                voice.rescale_output_frames(ratio);
+            }
+            for voice in self.ses.iter_mut() {
+                voice.rescale_output_frames(ratio);
+            }
+        }
         self.out_rate = out_rate;
         self.out_channels = out_channels.max(1);
     }
@@ -1183,8 +1229,9 @@ fn mix_voice(
         voice.fade_in = None;
     }
     let gain = voice.volume * master * fade_gain * fade_in_gain;
+    let out_channels = frame.len();
     for (channel, sample) in frame.iter_mut().enumerate() {
-        let contribution = voice.sample(channel) * gain;
+        let contribution = voice.sample(channel, out_channels) * gain;
         if contribution.is_finite() {
             *sample += contribution;
         }
@@ -1682,5 +1729,232 @@ mod tests {
                 "sample {idx} should preserve healthy voice 0.25, got {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn set_output_format_scales_fade_and_delay_frames_proportionally() {
+        for (old_rate, new_rate) in [(48_000u32, 44_100u32), (44_100, 48_000)] {
+            let mut mixer = Mixer::new(old_rate, 2);
+            let audio = constant_audio(0.5, 1_000_000, old_rate);
+            mixer.play_bgm(audio.clone(), true, 1.0);
+            mixer.stop_bgm(30);
+            mixer.play_bgs_with_fade(audio.clone(), true, 1.0, 45);
+            mixer.stop_bgs(25);
+            let _ = mixer.render(321);
+            mixer.play_se_delayed(audio.clone(), 1.0, 20);
+            mixer.play_se_delayed(audio, 1.0, 0);
+
+            let bgm_fade = mixer.bgm.as_ref().unwrap().fade.as_ref().unwrap();
+            let (fo_left, fo_total) = (bgm_fade.frames_left, bgm_fade.frames_total);
+            let bgs_voice = mixer.bgs.as_ref().unwrap();
+            let bgs_fade = bgs_voice.fade.as_ref().unwrap();
+            let (bfo_left, bfo_total) = (bgs_fade.frames_left, bgs_fade.frames_total);
+            let bgs_fi = bgs_voice.fade_in.as_ref().unwrap();
+            let (fi_left, fi_total) = (bgs_fi.frames_left, bgs_fi.frames_total);
+            let se_delay = mixer.ses[0].delay_left;
+            assert!(fo_left > 0 && bfo_left > 0 && fi_left > 0 && se_delay > 0);
+            assert_eq!(mixer.ses[1].delay_left, 0);
+
+            mixer.set_output_format(new_rate, 1);
+            assert_eq!(mixer.out_rate(), new_rate);
+            assert_eq!(mixer.out_channels(), 1);
+
+            let ratio = f64::from(new_rate) / f64::from(old_rate);
+            let check_scaled = |before: u32, after: u32| {
+                let expected = ((f64::from(before) * ratio).round() as u32).max(1);
+                assert_eq!(after, expected, "before={before} ratio={ratio}");
+                assert!((f64::from(after) - f64::from(before) * ratio).abs() <= 1.0);
+                if new_rate < old_rate {
+                    assert!(after < before, "expected scale down: {before} -> {after}");
+                } else {
+                    assert!(after > before, "expected scale up: {before} -> {after}");
+                }
+                let before_secs = f64::from(before) / f64::from(old_rate);
+                let after_secs = f64::from(after) / f64::from(new_rate);
+                let tol = 0.5 / f64::from(old_rate) + 0.5 / f64::from(new_rate) + 1e-9;
+                assert!(
+                    (after_secs - before_secs).abs() <= tol,
+                    "duration changed: {before_secs} s -> {after_secs} s"
+                );
+            };
+
+            let bgm_fade = mixer.bgm.as_ref().unwrap().fade.as_ref().unwrap();
+            check_scaled(fo_left, bgm_fade.frames_left);
+            check_scaled(fo_total, bgm_fade.frames_total);
+            assert!(bgm_fade.frames_total >= bgm_fade.frames_left);
+
+            let bgs_voice = mixer.bgs.as_ref().unwrap();
+            let bgs_fade = bgs_voice.fade.as_ref().unwrap();
+            check_scaled(bfo_left, bgs_fade.frames_left);
+            check_scaled(bfo_total, bgs_fade.frames_total);
+            assert!(bgs_fade.frames_total >= bgs_fade.frames_left);
+
+            let bgs_fi = bgs_voice.fade_in.as_ref().unwrap();
+            check_scaled(fi_left, bgs_fi.frames_left);
+            check_scaled(fi_total, bgs_fi.frames_total);
+            assert!(bgs_fi.frames_total >= bgs_fi.frames_left);
+
+            check_scaled(se_delay, mixer.ses[0].delay_left);
+            assert_eq!(mixer.ses[1].delay_left, 0);
+        }
+    }
+
+    #[test]
+    fn set_output_format_preserves_fade_and_delay_wall_clock_completion() {
+        for (old_rate, new_rate) in [(48_000u32, 44_100u32), (44_100, 48_000)] {
+            let ratio = f64::from(new_rate) / f64::from(old_rate);
+
+            let mut mixer = Mixer::new(old_rate, 1);
+            mixer.play_bgm(constant_audio(0.5, 1_000_000, old_rate), true, 1.0);
+            mixer.stop_bgm(60);
+            let _ = mixer.render(12_345);
+            let before_left = mixer
+                .bgm
+                .as_ref()
+                .unwrap()
+                .fade
+                .as_ref()
+                .unwrap()
+                .frames_left;
+            let before_secs = f64::from(before_left) / f64::from(old_rate);
+            mixer.set_output_format(new_rate, 1);
+            let after_left = mixer
+                .bgm
+                .as_ref()
+                .unwrap()
+                .fade
+                .as_ref()
+                .unwrap()
+                .frames_left;
+            assert!(after_left > 0);
+            let expected_left = (f64::from(before_left) * ratio).round() as u32;
+            assert!((i64::from(after_left) - i64::from(expected_left)).abs() <= 1);
+            let after_secs = f64::from(after_left) / f64::from(new_rate);
+            assert!(
+                (after_secs - before_secs).abs() <= 1.0 / f64::from(new_rate),
+                "remaining fade seconds changed: {before_secs} -> {after_secs}"
+            );
+
+            let _ = mixer.render((after_left - 1) as usize);
+            assert!(
+                mixer.bgm_playing(),
+                "fade-out must still be active one scaled frame early"
+            );
+            let _ = mixer.render(1);
+            assert!(
+                !mixer.bgm_playing(),
+                "fade-out must finish exactly after scaled remaining frames"
+            );
+
+            let mut mixer_in = Mixer::new(old_rate, 1);
+            mixer_in.play_bgs_with_fade(constant_audio(1.0, 1_000_000, old_rate), true, 1.0, 60);
+            let _ = mixer_in.render(7_777);
+            let fi_before = mixer_in.bgs.as_ref().unwrap().fade_in.as_ref().unwrap();
+            let (fi_left_before, fi_total_before) = (fi_before.frames_left, fi_before.frames_total);
+            mixer_in.set_output_format(new_rate, 1);
+            let fi_after = mixer_in.bgs.as_ref().unwrap().fade_in.as_ref().unwrap();
+            let (fi_left_after, fi_total_after) = (fi_after.frames_left, fi_after.frames_total);
+            assert_eq!(
+                fi_total_after,
+                (f64::from(fi_total_before) * ratio).round() as u32
+            );
+            assert!(fi_left_after > 0 && fi_left_after <= fi_total_after);
+            assert!(
+                (f64::from(fi_left_after) / f64::from(new_rate)
+                    - f64::from(fi_left_before) / f64::from(old_rate))
+                .abs()
+                    <= 1.0 / f64::from(new_rate)
+            );
+            let tail = mixer_in.render(fi_left_after as usize);
+            assert!(mixer_in.bgs_playing());
+            assert!(
+                mixer_in.bgs.as_ref().unwrap().fade_in.is_none(),
+                "fade-in must clear after scaled remaining frames"
+            );
+            assert!((tail[tail.len() - 1] - 1.0).abs() < 1e-5);
+
+            let mut mixer_se = Mixer::new(old_rate, 1);
+            mixer_se.play_se_delayed(constant_audio(0.4, 1_000_000, old_rate), 1.0, 30);
+            mixer_se.set_output_format(new_rate, 1);
+            let delay_after = mixer_se.ses[0].delay_left;
+            assert!(delay_after > 0);
+            let _ = mixer_se.render((delay_after - 1) as usize);
+            assert_eq!(mixer_se.ses[0].delay_left, 1);
+            let last_delay_frame = mixer_se.render(1);
+            assert_eq!(last_delay_frame[0], 0.0);
+            assert_eq!(mixer_se.ses[0].delay_left, 0);
+            let after_delay = mixer_se.render(4);
+            assert!(after_delay.iter().all(|&s| (s - 0.4).abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn set_output_format_min_frame_guards_and_noop_cases() {
+        let mut tiny = Mixer::new(48_000, 1);
+        tiny.play_bgm(constant_audio(0.5, 1_000, 48_000), true, 1.0);
+        {
+            let voice = tiny.bgm.as_mut().unwrap();
+            voice.fade = Some(FadeOut {
+                frames_left: 1,
+                frames_total: 1,
+            });
+            voice.delay_left = 1;
+        }
+        tiny.set_output_format(8_000, 1);
+        let voice = tiny.bgm.as_ref().unwrap();
+        let fade = voice.fade.as_ref().unwrap();
+        assert_eq!(fade.frames_left, 1);
+        assert!(fade.frames_total >= 1 && fade.frames_total >= fade.frames_left);
+        assert_eq!(voice.delay_left, 1);
+
+        let mut same_rate = Mixer::new(48_000, 2);
+        same_rate.play_bgm(constant_audio(0.5, 1_000_000, 48_000), true, 1.0);
+        same_rate.stop_bgm(30);
+        same_rate.play_se_delayed(constant_audio(0.2, 1_000_000, 48_000), 1.0, 10);
+        let before_fade = {
+            let f = same_rate.bgm.as_ref().unwrap().fade.as_ref().unwrap();
+            (f.frames_left, f.frames_total)
+        };
+        let before_delay = same_rate.ses[0].delay_left;
+        same_rate.set_output_format(48_000, 1);
+        let after_fade = {
+            let f = same_rate.bgm.as_ref().unwrap().fade.as_ref().unwrap();
+            (f.frames_left, f.frames_total)
+        };
+        assert_eq!(before_fade, after_fade);
+        assert_eq!(before_delay, same_rate.ses[0].delay_left);
+
+        let mut zero_old_rate = Mixer::new(0, 1);
+        zero_old_rate.play_bgm(constant_audio(0.5, 1_000, 48_000), true, 1.0);
+        {
+            let voice = zero_old_rate.bgm.as_mut().unwrap();
+            voice.fade = Some(FadeOut {
+                frames_left: 10,
+                frames_total: 20,
+            });
+            voice.delay_left = 7;
+        }
+        zero_old_rate.set_output_format(48_000, 2);
+        let voice = zero_old_rate.bgm.as_ref().unwrap();
+        let fade = voice.fade.as_ref().unwrap();
+        assert_eq!((fade.frames_left, fade.frames_total), (10, 20));
+        assert_eq!(voice.delay_left, 7);
+    }
+
+    #[test]
+    fn set_output_format_does_not_rescale_source_cursor() {
+        let mut mixer = Mixer::new(48_000, 1);
+        mixer.play_bgm(constant_audio(0.25, 480_000, 48_000), true, 1.0);
+        let _ = mixer.render(4_800);
+        let read_pos = |m: &Mixer| match &m.bgm.as_ref().unwrap().source {
+            VoiceSource::Buffered { pos, .. } => *pos,
+            VoiceSource::Streaming(_) => panic!("expected buffered BGM source"),
+        };
+        assert!((read_pos(&mixer) - 4_800.0).abs() < 1e-6);
+
+        mixer.set_output_format(24_000, 2);
+        assert!((read_pos(&mixer) - 4_800.0).abs() < 1e-6);
+        let _ = mixer.render(2_400);
+        assert!((read_pos(&mixer) - 9_600.0).abs() < 1e-6);
     }
 }

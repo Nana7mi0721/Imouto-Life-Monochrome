@@ -107,13 +107,12 @@ impl CrashFlightRecorder {
         env_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let dir = dir.into();
-        let mut persistence_enabled = true;
-        if let Err(err) = fs::create_dir_all(&dir) {
+        let mut persistence_enabled = ensure_non_symlink_log_dir(&dir);
+        if !persistence_enabled {
             eprintln!(
-                "[wolf-shell] flight recorder directory unavailable: {:?}; degrading to memory-only mode",
-                err.kind()
+                "[wolf-shell] flight recorder directory unavailable or linked: {}; degrading to memory-only mode",
+                dir.display()
             );
-            persistence_enabled = false;
         }
 
         let flight_path = dir.join(FLIGHT_LOG_FILENAME);
@@ -122,7 +121,7 @@ impl CrashFlightRecorder {
         let mut had_unclean_exit = false;
         let mut last_crash_log = None;
 
-        if flight_path.is_file() {
+        if persistence_enabled && is_regular_log_file(&flight_path) {
             if let Ok(prev_raw) = read_log_tail_lossy(&flight_path, MAX_STARTUP_LOG_READ_BYTES) {
                 let last_line = last_non_empty_line(&prev_raw);
                 if let Some(line) = last_line {
@@ -147,7 +146,7 @@ impl CrashFlightRecorder {
             }
         }
 
-        if last_crash_log.is_none() && crash_path.is_file() {
+        if persistence_enabled && last_crash_log.is_none() && is_regular_log_file(&crash_path) {
             if let Ok(saved_raw) = read_log_tail_lossy(&crash_path, MAX_STARTUP_LOG_READ_BYTES) {
                 let sanitized =
                     sanitize_multiline_with_env(&saved_raw, username.as_deref(), &env_paths);
@@ -426,12 +425,73 @@ fn is_meaningful_env_path(path: &str) -> bool {
     trimmed.contains('/') || trimmed.contains('\\')
 }
 
+fn is_link_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || crate::config::is_symlink_or_reparse_meta(meta)
+}
+
+fn ensure_non_symlink_log_dir(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_link_meta(&meta) || !meta.is_dir() {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => !is_link_meta(&meta) && meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn is_regular_log_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_link_meta(&meta))
+}
+
 fn write_flight_file(target: &Path, content: &str) -> io::Result<()> {
-    if target.is_dir() {
-        return Err(io::Error::other(format!(
-            "flight log target is a directory: {}",
-            target.display()
-        )));
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if is_link_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write flight log through symlink: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(io::Error::other(format!(
+                    "flight log target is a directory: {}",
+                    target.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "flight log target is not a regular file: {}",
+                    target.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let meta = fs::symlink_metadata(parent)?;
+        if is_link_meta(&meta) || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write flight log under linked or non-directory parent: {}",
+                    parent.display()
+                ),
+            ));
+        }
     }
     write_text_atomic(target, content)
 }
@@ -798,6 +858,15 @@ fn non_file_url_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn read_log_tail_lossy(path: &Path, max_bytes: usize) -> io::Result<String> {
+    if !is_regular_log_file(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read linked or non-regular flight log: {}",
+                path.display()
+            ),
+        ));
+    }
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     let max_u64 = max_bytes as u64;
@@ -1921,6 +1990,203 @@ mod tests {
         let archived = rec.last_crash_log().expect("archived crash tail");
         assert!(archived.contains("tail-marker-unique"));
         assert!(!archived.contains("old-line-0000"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn try_symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+
+    #[cfg(windows)]
+    fn try_symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+
+    #[cfg(unix)]
+    fn try_symlink_dir(src: &Path, dst: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+
+    #[cfg(windows)]
+    fn try_symlink_dir(src: &Path, dst: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn flight_symlink_log_target_is_never_overwritten_or_archived() {
+        let root = unique_temp_dir("symlink_flight_log");
+        let dir = root.join("logs");
+        fs::create_dir_all(&dir).unwrap();
+        let victim = root.join("external_victim.log");
+        let victim_content = "EXTERNAL TARGET CONTENT WITHOUT CLEAN MARKER\n";
+        fs::write(&victim, victim_content).unwrap();
+        let flight_link = dir.join(FLIGHT_LOG_FILENAME);
+
+        if let Err(err) = try_symlink_file(&victim, &flight_link) {
+            eprintln!("skipping flight log symlink test: symlink unavailable ({err})");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mut rec = CrashFlightRecorder::begin_session_with_username(&dir, Some("Alice".into()))
+            .expect("session degrades to memory-only rather than failing");
+        assert!(!rec.is_persistence_enabled());
+        assert!(!rec.had_unclean_exit());
+        assert!(rec.last_crash_log().is_none());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), victim_content);
+        assert!(fs::symlink_metadata(&flight_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!rec.last_crash_path().exists());
+
+        rec.record("open entry=title");
+        rec.mark_clean_exit();
+        rec.flush().unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), victim_content);
+        assert!(rec.serialized().contains(CLEAN_EXIT_MARKER));
+        drop(rec);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn flight_symlink_crash_log_is_never_read_or_overwritten() {
+        let root = unique_temp_dir("symlink_crash_log");
+
+        let dir_a = root.join("archive_target");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::write(
+            dir_a.join(FLIGHT_LOG_FILENAME),
+            "2026-01-01T00:00:00Z +0.0s [boot] real unclean session Alice\n",
+        )
+        .unwrap();
+        let victim_a = root.join("victim_a.log");
+        fs::write(&victim_a, "VICTIM A UNCHANGED").unwrap();
+        let crash_link_a = dir_a.join(LAST_CRASH_FILENAME);
+        if let Err(err) = try_symlink_file(&victim_a, &crash_link_a) {
+            eprintln!("skipping crash log symlink test: symlink unavailable ({err})");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let rec_a = CrashFlightRecorder::begin_session_with_username(&dir_a, Some("Alice".into()))
+            .expect("archive failure degrades cleanly");
+        assert!(rec_a.had_unclean_exit());
+        assert!(rec_a.last_crash_log().is_some());
+        assert!(!rec_a.is_persistence_enabled());
+        assert_eq!(fs::read_to_string(&victim_a).unwrap(), "VICTIM A UNCHANGED");
+        assert!(fs::symlink_metadata(&crash_link_a)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        drop(rec_a);
+
+        let dir_b = root.join("read_target");
+        fs::create_dir_all(&dir_b).unwrap();
+        let victim_b = root.join("victim_b.log");
+        fs::write(
+            &victim_b,
+            "2026-01-01T00:00:00Z +0.0s external crash payload\n",
+        )
+        .unwrap();
+        let crash_link_b = dir_b.join(LAST_CRASH_FILENAME);
+        if let Err(err) = try_symlink_file(&victim_b, &crash_link_b) {
+            eprintln!("skipping crash log read symlink test: symlink unavailable ({err})");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let rec_b = CrashFlightRecorder::begin_session_with_username(&dir_b, None)
+            .expect("normal session starts");
+        assert!(!rec_b.had_unclean_exit());
+        assert!(rec_b.last_crash_log().is_none());
+        assert!(rec_b.is_persistence_enabled());
+        assert_eq!(
+            fs::read_to_string(&victim_b).unwrap(),
+            "2026-01-01T00:00:00Z +0.0s external crash payload\n"
+        );
+        assert!(fs::symlink_metadata(&crash_link_b)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        drop(rec_b);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn flight_symlink_log_directory_is_refused_for_persistence() {
+        let root = unique_temp_dir("symlink_flight_dir");
+        let outside_dir = root.join("outside_logs");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_log = outside_dir.join(FLIGHT_LOG_FILENAME);
+        fs::write(&outside_log, "OUTSIDE DIRECTORY LOG UNCHANGED\n").unwrap();
+        let link_dir = root.join("linked_logs");
+
+        if let Err(err) = try_symlink_dir(&outside_dir, &link_dir) {
+            eprintln!("skipping dir symlink test: dir symlink unavailable ({err})");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mut rec = CrashFlightRecorder::begin_session_with_username(&link_dir, None)
+            .expect("linked log dir degrades to memory-only");
+        assert!(!rec.is_persistence_enabled());
+        assert!(!rec.had_unclean_exit());
+        assert!(rec.last_crash_log().is_none());
+
+        rec.record("open entry=menu");
+        rec.mark_clean_exit();
+        rec.flush().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_log).unwrap(),
+            "OUTSIDE DIRECTORY LOG UNCHANGED\n"
+        );
+        assert!(!outside_dir.join(LAST_CRASH_FILENAME).exists());
+        assert_eq!(fs::read_dir(&outside_dir).unwrap().count(), 1);
+        drop(rec);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flight_regular_logs_still_rotate_and_replace_cleanly() {
+        let dir = unique_temp_dir("regular_rotation");
+        let log_path = dir.join(FLIGHT_LOG_FILENAME);
+        let crash_path = dir.join(LAST_CRASH_FILENAME);
+        fs::write(
+            &log_path,
+            "2026-01-01T00:00:00Z +0.0s [boot] unclean run from Alice\n",
+        )
+        .unwrap();
+        fs::write(&crash_path, "STALE PREVIOUS CRASH CONTENT").unwrap();
+
+        let mut rec =
+            CrashFlightRecorder::begin_session_with_username(&dir, Some("Alice".into())).unwrap();
+        assert!(rec.had_unclean_exit());
+        assert!(rec.is_persistence_enabled());
+        rec.mark_clean_exit();
+
+        let archived = fs::read_to_string(&crash_path).unwrap();
+        assert!(archived.contains("unclean run from"), "{archived}");
+        assert!(archived.contains("<USER>"), "{archived}");
+        assert!(!archived.contains("Alice"), "{archived}");
+        assert!(
+            !archived.contains("STALE PREVIOUS CRASH CONTENT"),
+            "{archived}"
+        );
+
+        for path in [&log_path, &crash_path] {
+            let meta = fs::symlink_metadata(path).unwrap();
+            assert!(meta.is_file() && !meta.file_type().is_symlink());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(rec);
 
         let _ = fs::remove_dir_all(&dir);
     }

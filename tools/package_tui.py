@@ -1869,6 +1869,7 @@ def run_command(command: Command, session: str) -> int:
     sensitive = {env.get(key) for key in (
         "IMOUTO_KEYSTORE_FILE", "IMOUTO_KEY_ALIAS", "IMOUTO_KEYSTORE_PASSWORD",
         "IMOUTO_KEY_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "RAYBURST_SECRET",
+        "LWSMF_RAYBURST_SECRET", "LWSMF_RAYBURST_RPC_SECRET", "RAYBURST_RPC_SECRET",
     )}
     sensitive.update(value for flag, value in zip(command.argv, command.argv[1:])
                      if flag in ("--appimagetool", "--runtime-file", "--bin", "--data-root", "--request-id"))

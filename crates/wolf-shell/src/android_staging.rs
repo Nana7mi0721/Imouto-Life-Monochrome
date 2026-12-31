@@ -13,7 +13,7 @@
 //! are routed into `<files_dir>/Save/` with `preserve_if_exists = true`, so upgrading
 //! over an existing `v0.1.5` installation never overwrites player progress.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +43,50 @@ pub const GAME_DAT_REL: &str = "BasicData/Game.dat";
 /// Initial retail system save relative path inside the asset bundle.
 pub const SYSTEM_SAVE_REL: &str = "Save/System.sav";
 
+/// Fixed buffer size reused when streaming staging entries to temporary files (64 KiB).
+pub const STAGING_COPY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted size of one staged non-save game asset (128 MiB, aligned with
+/// the mobile per-entry raw byte cap in `wolf-format` `media_pack`).
+pub const MAX_STAGED_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum permitted size of one staged `Save/` file (4 MiB, matching `MAX_SAV_BYTES`).
+pub const MAX_STAGED_SAVE_BYTES: u64 = crate::save_transfer::MAX_SAV_BYTES as u64;
+
+/// Maximum permitted size of staging manifest / stamp metadata text (16 MiB).
+#[cfg(target_os = "android")]
+pub(crate) const MAX_STAGING_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Per-file staging byte limit: `Save/` files use [`MAX_STAGED_SAVE_BYTES`], all
+/// other staged game assets use [`MAX_STAGED_ASSET_BYTES`].
+pub(crate) fn max_staging_entry_bytes(rel_path: &str) -> u64 {
+    if is_save_rel_path(rel_path) {
+        MAX_STAGED_SAVE_BYTES
+    } else {
+        MAX_STAGED_ASSET_BYTES
+    }
+}
+
+/// Reads a stream to EOF without ever allocating beyond `max_bytes` payload bytes.
+pub(crate) fn read_bounded_to_vec<R: Read + ?Sized>(
+    reader: &mut R,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {label}: {err}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label}: exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Android application-private paths aligned with `v0.1.5` Godot `user://`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,8 +246,16 @@ pub trait StagingAssetSource: Send + Sync {
     /// Enumerates all files to be staged.
     fn list_entries(&self) -> Result<Vec<StagingEntry>, String>;
 
-    /// Reads the complete byte payload of `rel_path`.
+    /// Reads the complete byte payload of `rel_path` within its staging size limit.
     fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String>;
+
+    /// Opens a streaming reader for `rel_path` so staging never buffers whole assets
+    /// in memory. File/asset-backed sources override this to return live handles;
+    /// the default wraps [`Self::read_entry`] for in-memory custom sources.
+    fn open_entry(&self, rel_path: &str) -> Result<Box<dyn Read>, String> {
+        self.read_entry(rel_path)
+            .map(|bytes| Box::new(io::Cursor::new(bytes)) as Box<dyn Read>)
+    }
 }
 
 /// Filesystem-backed [`StagingAssetSource`] for desktop simulation and offline tests.
@@ -224,6 +275,26 @@ impl DirAssetSource {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn open_entry_file(&self, rel_path: &str) -> Result<File, String> {
+        let segments = validate_staging_rel_path(rel_path)?;
+        let mut path = self.root.clone();
+        for segment in segments {
+            path.push(segment);
+        }
+        unlinked_metadata(&path)
+            .map_err(|err| format!("cannot inspect staging asset {rel_path:?}: {err}"))?;
+        let file = File::open(&path)
+            .map_err(|err| format!("failed to open staging asset {rel_path:?}: {err}"))?;
+        let max_bytes = max_staging_entry_bytes(rel_path);
+        let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if len > max_bytes {
+            return Err(format!(
+                "staging asset {rel_path:?} has {len} bytes, exceeding maximum {max_bytes} bytes"
+            ));
+        }
+        Ok(file)
     }
 
     fn collect_dir(root: &Path, current: &Path, out: &mut Vec<StagingEntry>) -> Result<(), String> {
@@ -297,12 +368,17 @@ impl StagingAssetSource for DirAssetSource {
     }
 
     fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
-        let segments = validate_staging_rel_path(rel_path)?;
-        let mut path = self.root.clone();
-        for segment in segments {
-            path.push(segment);
-        }
-        fs::read(&path).map_err(|err| format!("failed to read staging asset {rel_path:?}: {err}"))
+        let mut file = self.open_entry_file(rel_path)?;
+        read_bounded_to_vec(
+            &mut file,
+            max_staging_entry_bytes(rel_path),
+            &format!("staging asset {rel_path:?}"),
+        )
+    }
+
+    fn open_entry(&self, rel_path: &str) -> Result<Box<dyn Read>, String> {
+        self.open_entry_file(rel_path)
+            .map(|file| Box::new(file) as Box<dyn Read>)
     }
 }
 
@@ -516,6 +592,13 @@ fn execute_staging(
         if dest == plan.paths.staging_stamp {
             return Err("staging manifest cannot supply the completion stamp".to_owned());
         }
+        let max_bytes = max_staging_entry_bytes(&entry.rel_path);
+        if entry.size_bytes > max_bytes {
+            return Err(format!(
+                "staging entry {:?} declares {} bytes, exceeding maximum {max_bytes} bytes",
+                entry.rel_path, entry.size_bytes
+            ));
+        }
         total_bytes = total_bytes.saturating_add(entry.size_bytes);
         let preserve = entry.preserve_if_exists || force_preserve;
         resolved.push((entry, dest, preserve));
@@ -568,6 +651,7 @@ fn execute_staging(
 
     let mut done_files = 0usize;
     let mut done_bytes = 0u64;
+    let mut chunk = vec![0u8; STAGING_COPY_CHUNK_BYTES];
 
     for (entry, dest, preserve) in resolved {
         {
@@ -582,22 +666,18 @@ fn execute_staging(
                 format!("cannot inspect protected file {}: {err}", dest.display())
             })?;
         if !keep {
-            let bytes = plan.source.read_entry(&entry.rel_path)?;
-            if bytes.len() as u64 != entry.size_bytes {
-                return Err(format!(
-                    "staging size mismatch for {:?}: expected {}, read {}",
-                    entry.rel_path,
-                    entry.size_bytes,
-                    bytes.len()
-                ));
-            }
-            write_bytes_atomic(&dest, &bytes).map_err(|err| {
-                format!(
-                    "failed to stage {:?} -> {}: {err}",
-                    entry.rel_path,
-                    dest.display()
-                )
+            let max_bytes = max_staging_entry_bytes(&entry.rel_path);
+            let mut reader = plan.source.open_entry(&entry.rel_path).map_err(|err| {
+                format!("failed to open staging entry {:?}: {err}", entry.rel_path)
             })?;
+            stream_entry_atomic(
+                &mut *reader,
+                &entry.rel_path,
+                &dest,
+                max_bytes,
+                entry.size_bytes,
+                &mut chunk,
+            )?;
         }
 
         done_files += 1;
@@ -733,12 +813,116 @@ fn cleanup_stale_tmp_files(dir: &Path) {
     }
 }
 
+/// Copies `reader` into `writer` through a fixed `chunk` buffer, refusing to write
+/// any chunk that would push cumulative bytes above `max_bytes`.
+fn copy_bounded<R: Read + ?Sized, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+    chunk: &mut [u8],
+) -> io::Result<u64> {
+    if chunk.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staging copy buffer must not be empty",
+        ));
+    }
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let next_total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("staging byte count overflow"))?;
+        if next_total > max_bytes {
+            return Err(io::Error::other(format!(
+                "staging stream exceeds maximum allowed size of {max_bytes} bytes ({next_total} bytes)"
+            )));
+        }
+        writer.write_all(&chunk[..n])?;
+        total = next_total;
+    }
+    Ok(total)
+}
+
+fn stream_entry_atomic<R: Read + ?Sized>(
+    reader: &mut R,
+    rel_path: &str,
+    target: &Path,
+    max_bytes: u64,
+    expected_bytes: u64,
+    chunk: &mut [u8],
+) -> Result<(), String> {
+    write_with_atomic_tmp(target, |file| {
+        let copied = copy_bounded(reader, file, max_bytes, chunk)?;
+        if copied != expected_bytes {
+            return Err(io::Error::other(format!(
+                "staging size mismatch for {rel_path:?}: expected {expected_bytes}, read {copied}"
+            )));
+        }
+        Ok(())
+    })
+    .map_err(|err| {
+        format!(
+            "failed to stage {rel_path:?} -> {}: {err}",
+            target.display()
+        )
+    })
+}
+
+fn open_atomic_tmp(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+}
+
+/// Fsyncs the parent directory of `target` so an atomic rename's directory entry
+/// survives power loss. Platforms/filesystems that cannot fsync directory handles
+/// (e.g. Windows) are skipped without failing the committed rename.
+fn sync_parent_dir(target: &Path) -> io::Result<()> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    {
+        match File::open(parent).and_then(|dir| dir.sync_all()) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+        Ok(())
+    }
+}
+
 /// Atomically writes `bytes` to `target` via a unique sibling temporary file.
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_with_atomic_tmp(target, |file| {
-        file.write_all(bytes)?;
-        file.sync_all()
-    })
+    write_with_atomic_tmp(target, |file| file.write_all(bytes))
 }
 
 /// Writes to a unique sibling `.tmp` file via `write_fn` and atomically renames it onto `target`.
@@ -753,10 +937,30 @@ where
         fs::create_dir_all(parent)?;
     }
 
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = sibling_with_suffix(target, &format!(".{}.{nonce}.tmp", std::process::id()));
-    let mut file = File::create(&tmp_path)?;
-    let write_res = write_fn(&mut file);
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = sibling_with_suffix(target, &format!(".{pid}.{nonce}.tmp"));
+        match open_atomic_tmp(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, nonce, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, nonce, mut file) = opened.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate a unique atomic temporary file",
+        )
+    })?;
+
+    let write_res = write_fn(&mut file)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
     // Drop the handle before unlinking so Windows does not reject `remove_file`.
     drop(file);
     if let Err(err) = write_res {
@@ -764,11 +968,10 @@ where
         return Err(err);
     }
 
-    match fs::rename(&tmp_path, target) {
+    let rename_res = match fs::rename(&tmp_path, target) {
         Ok(()) => Ok(()),
         Err(_) if target.exists() => {
-            let swap_path =
-                sibling_with_suffix(target, &format!(".{}.{nonce}.swap.tmp", std::process::id()));
+            let swap_path = sibling_with_suffix(target, &format!(".{pid}.{nonce}.swap.tmp"));
             let _ = fs::remove_file(&swap_path);
             if let Err(err) = fs::rename(target, &swap_path) {
                 let _ = fs::remove_file(&tmp_path);
@@ -790,7 +993,11 @@ where
             let _ = fs::remove_file(&tmp_path);
             Err(err)
         }
+    };
+    if rename_res.is_ok() {
+        let _ = sync_parent_dir(target);
     }
+    rename_res
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1715,6 +1922,229 @@ mod tests {
             b"SAVE_DIR_UNTOUCHED"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_no_tmp_files(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            assert!(
+                !ft.is_file() || !entry.file_name().to_string_lossy().ends_with(".tmp"),
+                "unexpected leftover tmp file: {:?}",
+                entry.path()
+            );
+            if ft.is_dir() {
+                assert_no_tmp_files(&entry.path());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_stream_copy_matches_source_bytes_across_chunks() {
+        let dir = unique_temp_dir("bounded_copy_ok");
+        let target = dir.join("data").join("BasicData").join("Game.dat");
+        let payload: Vec<u8> = (0..200_000usize)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let mut reader = io::Cursor::new(payload.clone());
+        let mut chunk = vec![0u8; STAGING_COPY_CHUNK_BYTES];
+        stream_entry_atomic(
+            &mut reader,
+            GAME_DAT_REL,
+            &target,
+            payload.len() as u64,
+            payload.len() as u64,
+            &mut chunk,
+        )
+        .expect("stream copy within exact limit");
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(sync_parent_dir(&target).is_ok());
+
+        let mut small_chunk = vec![0u8; 257];
+        let mut reader2 = io::Cursor::new(payload.clone());
+        stream_entry_atomic(
+            &mut reader2,
+            GAME_DAT_REL,
+            &target,
+            payload.len() as u64,
+            payload.len() as u64,
+            &mut small_chunk,
+        )
+        .expect("stream copy with non-power-of-two chunk");
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_stream_copy_over_limit_rejects_and_cleans_tmp() {
+        let dir = unique_temp_dir("bounded_copy_over_limit");
+        let max_bytes = 4096u64;
+
+        let absent_target = dir.join("absent").join("Asset.dat");
+        let mut over_reader = io::repeat(0xAB).take(max_bytes + 1);
+        let mut chunk = vec![0u8; 512];
+        let err = stream_entry_atomic(
+            &mut over_reader,
+            "Picture/big.bin",
+            &absent_target,
+            max_bytes,
+            max_bytes + 1,
+            &mut chunk,
+        )
+        .expect_err("over-limit stream must fail");
+        assert!(err.contains("exceeds maximum"), "{err}");
+        assert!(!absent_target.exists());
+        assert_no_tmp_files(dir.as_path());
+
+        let existing_target = dir.join("existing").join("Asset.dat");
+        fs::create_dir_all(existing_target.parent().unwrap()).unwrap();
+        fs::write(&existing_target, b"ORIGINAL_TARGET_BYTES").unwrap();
+        let mut over_reader2 = io::repeat(0xCD).take(max_bytes + 4096);
+        let err2 = stream_entry_atomic(
+            &mut over_reader2,
+            "Picture/big.bin",
+            &existing_target,
+            max_bytes,
+            max_bytes,
+            &mut chunk,
+        )
+        .expect_err("over-limit stream must fail against existing target");
+        assert!(err2.contains("exceeds maximum"), "{err2}");
+        assert_eq!(
+            fs::read(&existing_target).unwrap(),
+            b"ORIGINAL_TARGET_BYTES"
+        );
+        assert_no_tmp_files(dir.as_path());
+
+        let mut exact_reader = io::repeat(0x11).take(max_bytes);
+        stream_entry_atomic(
+            &mut exact_reader,
+            "Picture/exact.bin",
+            &existing_target,
+            max_bytes,
+            max_bytes,
+            &mut chunk,
+        )
+        .expect("exact limit boundary must succeed");
+        assert_eq!(
+            fs::read(&existing_target).unwrap(),
+            vec![0x11; max_bytes as usize]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct DeclaredOversizeSource {
+        rel: &'static str,
+        size_bytes: u64,
+        open_calls: AtomicU64,
+    }
+
+    impl StagingAssetSource for DeclaredOversizeSource {
+        fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+            Ok(vec![StagingEntry {
+                rel_path: self.rel.to_owned(),
+                size_bytes: self.size_bytes,
+                preserve_if_exists: false,
+            }])
+        }
+
+        fn read_entry(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+            let mut reader = self.open_entry(rel_path)?;
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+
+        fn open_entry(&self, _rel_path: &str) -> Result<Box<dyn Read>, String> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(io::repeat(0u8).take(16)))
+        }
+    }
+
+    #[test]
+    fn staging_rejects_declared_oversize_before_opening_source_entry() {
+        for (rel, size) in [
+            (GAME_DAT_REL, MAX_STAGED_ASSET_BYTES + 1),
+            (SYSTEM_SAVE_REL, MAX_STAGED_SAVE_BYTES + 1),
+        ] {
+            let dir = unique_temp_dir("declared_oversize");
+            let paths = AndroidUserPaths::from_files_dir(dir.join("files"));
+            let source = Arc::new(DeclaredOversizeSource {
+                rel,
+                size_bytes: size,
+                open_calls: AtomicU64::new(0),
+            });
+            let result = StagingPlan::new(paths.clone(), "limit-check", source.clone())
+                .start()
+                .wait();
+            let error = result.error.expect("oversize declared entry must fail");
+            assert!(error.contains("exceeding maximum"), "{error}");
+            assert_eq!(source.open_calls.load(Ordering::SeqCst), 0);
+            assert!(!paths.staging_stamp.exists());
+            if paths.data_dir.exists() {
+                assert_no_tmp_files(&paths.data_dir);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn streaming_size_mismatch_via_open_entry_leaves_no_target_or_tmp() {
+        struct StreamMismatchSource;
+        impl StagingAssetSource for StreamMismatchSource {
+            fn list_entries(&self) -> Result<Vec<StagingEntry>, String> {
+                Ok(vec![StagingEntry {
+                    rel_path: GAME_DAT_REL.to_owned(),
+                    size_bytes: 128,
+                    preserve_if_exists: false,
+                }])
+            }
+
+            fn read_entry(&self, _rel_path: &str) -> Result<Vec<u8>, String> {
+                unreachable!("streaming path must use open_entry, not read_entry");
+            }
+
+            fn open_entry(&self, _rel_path: &str) -> Result<Box<dyn Read>, String> {
+                Ok(Box::new(io::Cursor::new(vec![0x42u8; 256])))
+            }
+        }
+
+        let dir = unique_temp_dir("stream_size_mismatch");
+        let paths = AndroidUserPaths::from_files_dir(dir.join("files"));
+        let result = StagingPlan::new(paths.clone(), "mismatch", Arc::new(StreamMismatchSource))
+            .start()
+            .wait();
+        let error = result.error.expect("size mismatch must fail staging");
+        assert!(error.contains("size mismatch"), "{error}");
+        assert!(!paths.game_dat_path().exists());
+        assert!(!paths.staging_stamp.exists());
+        assert_no_tmp_files(&paths.data_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_asset_source_open_entry_streams_file_without_vec() {
+        let dir = unique_temp_dir("dir_open_entry");
+        let rel = "MapData/Map002.mps";
+        let payload = vec![0x5Au8; STAGING_COPY_CHUNK_BYTES * 2 + 13];
+        write_fixture(&dir, rel, &payload);
+        let source = DirAssetSource::new(&dir);
+        let mut reader = source.open_entry(rel).expect("open_entry file");
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+        let mut bounded = io::Cursor::new(vec![1u8; 65]);
+        assert!(read_bounded_to_vec(&mut bounded, 64, "test-bounded").is_err());
+        let mut exact = io::Cursor::new(vec![1u8; 64]);
+        assert_eq!(
+            read_bounded_to_vec(&mut exact, 64, "test-bounded")
+                .unwrap()
+                .len(),
+            64
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

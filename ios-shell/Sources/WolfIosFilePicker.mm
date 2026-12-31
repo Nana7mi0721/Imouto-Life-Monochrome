@@ -2,8 +2,12 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -110,10 +114,25 @@ static UIViewController *WolfRootViewController(void) {
     return controller;
 }
 
-static NSError *WolfPickerError(NSString *message) {
+// Picker callback statuses mirror mobile_host.rs (0 OK, 1 cancelled, 2 generic error).
+// Rust maps any status other than 0/1 to failure and surfaces `path` as the error text,
+// so distinct non-0/1 statuses stay ABI-compatible without changing extern signatures.
+static const int kWolfPickerStatusError = 2;
+static const int kWolfPickerStatusInvalidUtf8Path = 3;
+static const int kWolfPickerStatusExportSourceMissing = 4;
+
+static const NSInteger kWolfPickerErrorGeneric = 1;
+static const NSInteger kWolfPickerErrorInvalidUtf8Path = 1003;
+static const NSInteger kWolfPickerErrorExportSourceMissing = 1004;
+
+static NSError *WolfPickerErrorWithCode(NSString *message, NSInteger code) {
     return [NSError errorWithDomain:@"ImoutoLifeFilePicker"
-        code:1
+        code:code
         userInfo:@{ NSLocalizedDescriptionKey: message }];
+}
+
+static NSError *WolfPickerError(NSString *message) {
+    return WolfPickerErrorWithCode(message, kWolfPickerErrorGeneric);
 }
 
 static const unsigned long long kWolfMaxImportFileBytes = 64ULL * 1024ULL * 1024ULL;
@@ -204,24 +223,158 @@ static BOOL WolfStreamCopyHandle(NSFileHandle *input,
     return ok;
 }
 
-static BOOL WolfStreamCopyFile(NSURL *source, NSString *destination, NSError **error) {
-    NSError *openError = nil;
-    NSFileHandle *input = [NSFileHandle fileHandleForReadingFromURL:source error:&openError];
-    if (!input) {
+// Borrows `srcFd` (caller closes it); owns `dstFd` and removes partial destination on failure.
+static BOOL WolfStreamCopyFile(int srcFd,
+        NSString *destination,
+        unsigned long long expectedSize,
+        NSError **error) {
+    const char *dstPath = destination.fileSystemRepresentation;
+    if (srcFd < 0 || dstPath == NULL || expectedSize > kWolfMaxImportFileBytes) {
         if (error) {
-            *error = openError ?: WolfPickerError(@"无法读取所选文件。");
+            if (expectedSize > kWolfMaxImportFileBytes) {
+                *error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
+            } else if (srcFd < 0) {
+                *error = WolfPickerError(@"无法读取所选文件。");
+            } else {
+                *error = WolfPickerError(@"无法写入导入临时文件。");
+            }
         }
         return NO;
     }
-    return WolfStreamCopyHandle(input,
-            destination,
-            @"无法读取所选文件。",
-            @"无法写入导入临时文件。",
-            @"所选文件超过 64 MiB 上限，无法导入。",
-            error);
+    int dstFd = open(dstPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dstFd < 0) {
+        if (error) {
+            *error = WolfPickerError(@"无法写入导入临时文件。");
+        }
+        return NO;
+    }
+
+    BOOL ok = NO;
+    NSString *failureMessage = nil;
+    @try {
+        uint8_t buffer[65536];
+        unsigned long long total = 0;
+        while (total < expectedSize) {
+            ssize_t nread = read(srcFd, buffer, sizeof(buffer));
+            if (nread < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                failureMessage = @"无法读取所选文件。";
+                break;
+            }
+            if (nread == 0) {
+                failureMessage = @"所选文件在导入过程中被截断，导入已中止。";
+                break;
+            }
+            total += (unsigned long long)nread;
+            if (total > kWolfMaxImportFileBytes || total > expectedSize) {
+                failureMessage = @"所选文件超过 64 MiB 上限，无法导入。";
+                break;
+            }
+            ssize_t written = 0;
+            while (written < nread) {
+                ssize_t nwritten = write(dstFd, buffer + written, (size_t)(nread - written));
+                if (nwritten < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    failureMessage = @"无法写入导入临时文件。";
+                    break;
+                }
+                if (nwritten == 0) {
+                    failureMessage = @"无法写入导入临时文件。";
+                    break;
+                }
+                written += nwritten;
+            }
+            if (written != nread) {
+                break;
+            }
+        }
+        if (failureMessage == nil && total != expectedSize) {
+            failureMessage = @"所选文件大小与预期不符，导入已中止。";
+        }
+        if (failureMessage != nil) {
+            if (error) {
+                *error = WolfPickerError(failureMessage);
+            }
+        } else {
+            ok = YES;
+        }
+    } @finally {
+        if (close(dstFd) != 0 && ok) {
+            ok = NO;
+            if (error) {
+                *error = WolfPickerError(@"无法写入导入临时文件。");
+            }
+        }
+        if (!ok) {
+            unlink(dstPath);
+            [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
+        }
+    }
+    return ok;
+}
+
+// UIKit `asCopy:YES` drops copies into the App sandbox's Documents/Inbox (or tmp/Inbox).
+// Only resolved regular files strictly inside those sandbox Inbox directories may be
+// unlinked after a verified copy; original user files outside them are never removed.
+static BOOL WolfResolveAppInboxRegularFile(const char *srcPath, char *resolvedFileOut) {
+    if (srcPath == NULL || resolvedFileOut == NULL) {
+        return NO;
+    }
+    NSString *homeNs = [NSHomeDirectory() copy];
+    const char *homeFs = homeNs.fileSystemRepresentation;
+    char resolvedHome[PATH_MAX];
+    if (homeFs == NULL || realpath(homeFs, resolvedHome) == NULL) {
+        return NO;
+    }
+    if (realpath(srcPath, resolvedFileOut) == NULL) {
+        return NO;
+    }
+    size_t homeLen = strlen(resolvedHome);
+    if (homeLen == 0 || strncmp(resolvedFileOut, resolvedHome, homeLen) != 0) {
+        return NO;
+    }
+    NSString *home = [homeNs stringByStandardizingPath];
+    NSArray<NSString *> *inboxDirs = @[
+        [home stringByAppendingPathComponent:@"Documents/Inbox"],
+        [home stringByAppendingPathComponent:@"tmp/Inbox"],
+    ];
+    for (NSString *inboxDir in inboxDirs) {
+        char resolvedInbox[PATH_MAX];
+        const char *inboxFs = inboxDir.fileSystemRepresentation;
+        if (inboxFs == NULL || realpath(inboxFs, resolvedInbox) == NULL) {
+            continue;
+        }
+        size_t inboxLen = strlen(resolvedInbox);
+        if (inboxLen <= homeLen || inboxLen >= PATH_MAX - 1) {
+            continue;
+        }
+        if (strncmp(resolvedInbox, resolvedHome, homeLen) != 0
+                || resolvedInbox[homeLen] != '/') {
+            continue;
+        }
+        if (strncmp(resolvedFileOut, resolvedInbox, inboxLen) == 0
+                && resolvedFileOut[inboxLen] == '/') {
+            struct stat lst;
+            if (lstat(resolvedFileOut, &lst) == 0 && S_ISREG(lst.st_mode)) {
+                return YES;
+            }
+            return NO;
+        }
+    }
+    return NO;
 }
 
 static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
+    if (source == nil || source.path.length == 0) {
+        if (error) {
+            *error = WolfPickerError(@"无法读取所选文件。");
+        }
+        return nil;
+    }
     NSNumber *isDirectory = nil;
     [source getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:NULL];
     if (isDirectory.boolValue) {
@@ -238,36 +391,111 @@ static NSString *WolfCopyIntoAppTemp(NSURL *source, NSError **error) {
         }
         return nil;
     }
-    NSString *ext = source.pathExtension.lowercaseString;
-    NSString *suffix = ([ext isEqualToString:@"zip"] || [ext isEqualToString:@"sav"])
-        ? [NSString stringWithFormat:@".%@", ext]
-        : @"";
-    NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"ImoutoLife-import-%@%@", NSUUID.UUID.UUIDString, suffix]];
 
-    NSError *copyError = nil;
-    BOOL copied = WolfStreamCopyFile(source, destination, &copyError);
-    if (!copied) {
-        [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
+    NSString *srcPathString = [source.path copy];
+    const char *srcFsRepr = srcPathString.fileSystemRepresentation;
+    size_t srcLen = srcFsRepr != NULL ? strlen(srcFsRepr) : 0;
+    if (srcFsRepr == NULL || srcLen == 0 || srcLen >= PATH_MAX) {
         if (error) {
-            *error = copyError ?: WolfPickerError(@"无法读取所选文件。");
+            *error = WolfPickerErrorWithCode(
+                    @"无法读取所选文件。", kWolfPickerErrorInvalidUtf8Path);
+        }
+        return nil;
+    }
+    char srcFsPath[PATH_MAX];
+    memcpy(srcFsPath, srcFsRepr, srcLen + 1);
+
+    BOOL accessingSecurityScope = [source startAccessingSecurityScopedResource];
+    int srcFd = open(srcFsPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (srcFd < 0) {
+        if (accessingSecurityScope) {
+            [source stopAccessingSecurityScopedResource];
+        }
+        if (error) {
+            *error = WolfPickerError(errno == ELOOP
+                    ? @"所选文件不能是符号链接。"
+                    : @"无法读取所选文件。");
+        }
+        return nil;
+    }
+
+    NSString *result = nil;
+    @try {
+        struct stat st;
+        if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (error) {
+                *error = WolfPickerError(@"请选择常规存档文件，而不是文件夹或特殊文件。");
+            }
+            return nil;
+        }
+        if (st.st_size < 0 || (unsigned long long)st.st_size > kWolfMaxImportFileBytes) {
+            if (error) {
+                *error = WolfPickerError(@"所选文件超过 64 MiB 上限，无法导入。");
+            }
+            return nil;
+        }
+
+        NSString *ext = source.pathExtension.lowercaseString;
+        NSString *suffix = ([ext isEqualToString:@"zip"] || [ext isEqualToString:@"sav"])
+            ? [NSString stringWithFormat:@".%@", ext]
+            : @"";
+        NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"ImoutoLife-import-%@%@", NSUUID.UUID.UUIDString, suffix]];
+
+        NSError *copyError = nil;
+        BOOL copied = WolfStreamCopyFile(srcFd, destination, (unsigned long long)st.st_size, &copyError);
+        const char *dstFsPath = destination.fileSystemRepresentation;
+        struct stat dstStat;
+        BOOL verified = copied
+            && dstFsPath != NULL
+            && stat(dstFsPath, &dstStat) == 0
+            && S_ISREG(dstStat.st_mode)
+            && dstStat.st_size == st.st_size;
+        if (!verified) {
+            if (dstFsPath != NULL) {
+                unlink(dstFsPath);
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
+            if (error) {
+                *error = copyError ?: WolfPickerError(@"无法写入导入临时文件。");
+            }
+            return nil;
+        }
+
+        char resolvedInboxSource[PATH_MAX];
+        if (WolfResolveAppInboxRegularFile(srcFsPath, resolvedInboxSource)) {
+            unlink(resolvedInboxSource);
+        }
+        result = destination;
+        return result;
+    } @finally {
+        close(srcFd);
+        if (accessingSecurityScope) {
+            [source stopAccessingSecurityScopedResource];
         }
     }
-    return copied ? destination : nil;
+}
+
+static void WolfReportStatus(uint64_t request_id, NSString *message, int status) {
+    const char *text = message.length ? message.UTF8String : "iOS 文件选择器不可用。";
+    wolf_ios_picker_result(request_id, text ? text : "", status);
 }
 
 static void WolfReportError(uint64_t request_id, NSString *message) {
-    const char *text = message.length ? message.UTF8String : "iOS 文件选择器不可用。";
-    wolf_ios_picker_result(request_id, text ? text : "", 2);
+    WolfReportStatus(request_id, message, kWolfPickerStatusError);
 }
 
-static void WolfReportErrorAsync(uint64_t request_id, NSString *message) {
+static void WolfReportStatusAsync(uint64_t request_id, NSString *message, int status) {
     NSString *copy = [message copy];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (WolfRequestIsCurrent(request_id)) {
-            WolfReportError(request_id, copy);
+            WolfReportStatus(request_id, copy, status);
         }
     });
+}
+
+static void WolfReportErrorAsync(uint64_t request_id, NSString *message) {
+    WolfReportStatusAsync(request_id, message, kWolfPickerStatusError);
 }
 
 static BOOL WolfCanPresentFromController(UIViewController *root) {
@@ -397,8 +625,10 @@ extern "C" void wolf_ios_present_import_picker(uint64_t request_id) {
 extern "C" void wolf_ios_present_export_picker(const char *source_path,
         const char *suggested_name,
         uint64_t request_id) {
-    NSString *source = source_path
-            ? [[NSString stringWithUTF8String:source_path] copy]
+    const BOOL sourcePathIsNull = (source_path == NULL);
+    const size_t sourceCStringLen = source_path != NULL ? strlen(source_path) : 0;
+    NSString *source = (!sourcePathIsNull && sourceCStringLen > 0)
+            ? [[NSString alloc] initWithUTF8String:source_path]
             : nil;
     NSString *name = suggested_name
             ? [[NSString stringWithUTF8String:suggested_name] copy]
@@ -409,19 +639,41 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
         if (!WolfRequestIsCurrent(request_id)) {
             return;
         }
-        if (!source.length) {
-            WolfReportErrorAsync(request_id, @"找不到待导出的存档备份。");
+        const char *sourceFsPath = source.fileSystemRepresentation;
+        if (sourcePathIsNull || sourceCStringLen == 0 || source == nil || sourceFsPath == NULL) {
+            NSError *pathError = WolfPickerErrorWithCode(
+                    @"导出路径无效：不是合法的 UTF-8 文件路径。",
+                    kWolfPickerErrorInvalidUtf8Path);
+            WolfReportStatusAsync(request_id, pathError.localizedDescription,
+                    kWolfPickerStatusInvalidUtf8Path);
             return;
         }
-        int sourceFd = open(source.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        BOOL sourceIsDirectory = NO;
+        BOOL sourceExists = [[NSFileManager defaultManager] fileExistsAtPath:source
+                                                                  isDirectory:&sourceIsDirectory];
+        if (!sourceExists || sourceIsDirectory) {
+            NSError *missingError = WolfPickerErrorWithCode(
+                    @"找不到待导出的存档备份。", kWolfPickerErrorExportSourceMissing);
+            WolfReportStatusAsync(request_id, missingError.localizedDescription,
+                    kWolfPickerStatusExportSourceMissing);
+            return;
+        }
+        int sourceFd = open(sourceFsPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (sourceFd < 0) {
-            WolfReportErrorAsync(request_id, @"找不到待导出的存档备份。");
+            NSError *openError = WolfPickerErrorWithCode(
+                    errno == ELOOP ? @"待导出的路径不是普通文件。" : @"找不到待导出的存档备份。",
+                    kWolfPickerErrorExportSourceMissing);
+            WolfReportStatusAsync(request_id, openError.localizedDescription,
+                    kWolfPickerStatusExportSourceMissing);
             return;
         }
         struct stat sourceStat;
         if (fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
             close(sourceFd);
-            WolfReportErrorAsync(request_id, @"待导出的路径不是普通文件。");
+            NSError *typeError = WolfPickerErrorWithCode(
+                    @"待导出的路径不是普通文件。", kWolfPickerErrorExportSourceMissing);
+            WolfReportStatusAsync(request_id, typeError.localizedDescription,
+                    kWolfPickerStatusExportSourceMissing);
             return;
         }
         if (sourceStat.st_size < 0

@@ -42,6 +42,22 @@ const VSYNC_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(100);
 const DESTROY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SAFE_AREA_PX: f32 = 8192.0;
 const MAX_SAFE_AREA_DPI: f32 = 2048.0;
+/// Maximum queued commands drained after the first blocking/timeout wait per frame.
+const MAX_COMMANDS_PER_FRAME: usize = 64;
+const ATTACH_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+const ATTACH_BACKOFF_MAX: Duration = Duration::from_millis(500);
+
+fn attach_backoff_duration(consecutive_failures: u32) -> Option<Duration> {
+    if consecutive_failures == 0 {
+        return None;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let ms = ATTACH_BACKOFF_INITIAL
+        .as_millis()
+        .saturating_mul(1u128 << shift)
+        .min(ATTACH_BACKOFF_MAX.as_millis());
+    Some(Duration::from_millis(ms as u64))
+}
 
 fn sanitize_safe_area_px(value: f32) -> f32 {
     if value.is_finite() {
@@ -250,21 +266,7 @@ impl Default for StatusSnapshot {
 }
 
 pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push(' ');
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    crate::json_util::json_escape(s)
 }
 
 impl StatusSnapshot {
@@ -301,6 +303,7 @@ pub struct OhosHostRuntime {
     tx: Sender<HostCommand>,
     status: Arc<Mutex<StatusSnapshot>>,
     picker_queue: Arc<Mutex<VecDeque<String>>>,
+    surface_abort: Arc<AtomicBool>,
     staging_started: AtomicBool,
 }
 
@@ -315,18 +318,30 @@ impl OhosHostRuntime {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let picker_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let surface_abort = Arc::new(AtomicBool::new(false));
         let status_thread = Arc::clone(&status);
         let picker_thread = Arc::clone(&picker_queue);
-        if let Err(err) = thread::Builder::new()
+        let surface_abort_thread = Arc::clone(&surface_abort);
+        match thread::Builder::new()
             .name("wolf-ohos-render".to_owned())
-            .spawn(move || render_thread_main(rx, status_thread, picker_thread))
-        {
-            log::error(&format!("failed to spawn render thread: {err}"));
+            .spawn(move || {
+                render_thread_main(rx, status_thread, picker_thread, surface_abort_thread)
+            }) {
+            Ok(handle) => drop(handle),
+            Err(err) => {
+                log::error(&format!("failed to spawn render thread: {err}"));
+                let mut snap = status.lock().unwrap_or_else(|p| p.into_inner());
+                snap.stage = "error".to_owned();
+                snap.surface_active = false;
+                snap.vsync_active = false;
+                snap.error = format!("渲染线程启动失败，请重启应用重试。({err})");
+            }
         }
         Self {
             tx,
             status,
             picker_queue,
+            surface_abort,
             staging_started: AtomicBool::new(false),
         }
     }
@@ -347,6 +362,8 @@ impl OhosHostRuntime {
 
     pub fn on_surface_destroyed_sync(&self) {
         log::info("SurfaceDestroyed begin (waiting for render thread detach)");
+        // Stop render/present submissions before ArkTS tears down the native window.
+        self.surface_abort.store(true, Ordering::Release);
         let ack = Arc::new((Mutex::new(false), Condvar::new()));
         if self
             .tx
@@ -364,7 +381,10 @@ impl OhosHostRuntime {
             .wait_timeout_while(guard, DESTROY_ACK_TIMEOUT, |done| !*done)
             .unwrap_or_else(|p| p.into_inner());
         if !*guard && timeout.timed_out() {
-            log::error("SurfaceDestroyed timed out waiting for render thread ack");
+            self.surface_abort.store(true, Ordering::Release);
+            log::error(
+                "SurfaceDestroyed timed out waiting for render thread ack; surface_abort latched",
+            );
         } else {
             log::info("SurfaceDestroyed ack received");
         }
@@ -507,11 +527,14 @@ fn render_thread_main(
     rx: mpsc::Receiver<HostCommand>,
     status: Arc<Mutex<StatusSnapshot>>,
     picker_queue: Arc<Mutex<VecDeque<String>>>,
+    surface_abort: Arc<AtomicBool>,
 ) {
     let mut renderer: Option<Renderer> = None;
     let mut session: Option<ShellSession> = None;
     let mut touch = MobileTouchController::new();
     let mut active_window: Option<Arc<OhosWindowHandle>> = None;
+    let mut attach_failures = 0u32;
+    let mut attach_retry_after: Option<Instant> = None;
     let mut width = 0u32;
     let mut height = 0u32;
     let mut foreground = true;
@@ -585,14 +608,29 @@ fn render_thread_main(
     };
 
     loop {
-        let can_render =
-            foreground && active_window.is_some() && width > 0 && height > 0 && session.is_some();
+        let can_render = !surface_abort.load(Ordering::Acquire)
+            && foreground
+            && active_window.is_some()
+            && width > 0
+            && height > 0
+            && session.is_some();
         let first_cmd = if can_render {
-            let timeout = if vsync_fallback {
+            let base_timeout = if vsync_fallback {
                 TARGET_FRAME_INTERVAL
             } else {
                 arm_vsync(&mut vsync, &mut vsync_fallback);
                 VSYNC_WATCHDOG_TIMEOUT
+            };
+            let timeout = match attach_retry_after {
+                Some(deadline)
+                    if renderer
+                        .as_ref()
+                        .is_some_and(|r| r.needs_surface_recreation()) =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    base_timeout.min(remaining.max(Duration::from_millis(5)))
+                }
+                _ => base_timeout,
             };
             match rx.recv_timeout(timeout) {
                 Ok(cmd) => Some(cmd),
@@ -621,8 +659,11 @@ fn render_thread_main(
         if let Some(cmd) = first_cmd {
             commands.push(cmd);
         }
-        while let Ok(cmd) = rx.try_recv() {
-            commands.push(cmd);
+        for _ in 0..MAX_COMMANDS_PER_FRAME {
+            match rx.try_recv() {
+                Ok(cmd) => commands.push(cmd),
+                Err(_) => break,
+            }
         }
 
         for cmd in commands {
@@ -634,21 +675,30 @@ fn render_thread_main(
                 } => {
                     width = w;
                     height = h;
-                    let init_res = if let Some(r) = renderer.as_mut() {
-                        if r.is_device_lost() {
-                            log::warn("device lost on SurfaceCreated; rebuilding Renderer");
-                            renderer = None;
+                    // Channel FIFO guarantees any prior SurfaceDestroyed already detached
+                    // the old surface before this new binding clears the abort flag.
+                    surface_abort.store(false, Ordering::Release);
+                    attach_failures = 0;
+                    attach_retry_after = None;
+                    let init_res = if surface_abort.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        Some(if let Some(r) = renderer.as_mut() {
+                            if r.is_device_lost() {
+                                log::warn("device lost on SurfaceCreated; rebuilding Renderer");
+                                renderer = None;
+                                Renderer::new_with_surface_target(Arc::clone(&window), [w, h])
+                                    .map(|new_r| renderer = Some(new_r))
+                            } else {
+                                r.attach_surface_target(Arc::clone(&window), [w, h])
+                            }
+                        } else {
                             Renderer::new_with_surface_target(Arc::clone(&window), [w, h])
                                 .map(|new_r| renderer = Some(new_r))
-                        } else {
-                            r.attach_surface_target(Arc::clone(&window), [w, h])
-                        }
-                    } else {
-                        Renderer::new_with_surface_target(Arc::clone(&window), [w, h])
-                            .map(|new_r| renderer = Some(new_r))
+                        })
                     };
                     match init_res {
-                        Ok(()) => {
+                        Some(Ok(())) if !surface_abort.load(Ordering::Acquire) => {
                             if let Some(r) = renderer.as_mut() {
                                 r.set_scale_mode(ScaleMode::FitLinear);
                                 if let Some(s) = session.as_ref() {
@@ -662,12 +712,23 @@ fn render_thread_main(
                             }
                             active_window = Some(window);
                             last_viewport_key = None;
+                            step_clock.reset();
                             if foreground && session.is_some() {
                                 arm_vsync(&mut vsync, &mut vsync_fallback);
                                 pending_vsync = true;
                             }
                         }
-                        Err(err) => {
+                        Some(Ok(())) | None => {
+                            if let Some(r) = renderer.as_mut() {
+                                r.detach_surface();
+                            }
+                            active_window = None;
+                        }
+                        Some(Err(err)) => {
+                            attach_failures = 1;
+                            let backoff = attach_backoff_duration(attach_failures)
+                                .unwrap_or(ATTACH_BACKOFF_INITIAL);
+                            attach_retry_after = Some(Instant::now() + backoff);
                             log::error(&format!("surface init failed: {err}"));
                             active_window = None;
                         }
@@ -680,16 +741,25 @@ fn render_thread_main(
                     if w > 0 && h > 0 {
                         width = w;
                         height = h;
-                        if let Some(r) = renderer.as_mut() {
-                            r.resize_surface([w, h]);
+                        if !surface_abort.load(Ordering::Acquire) {
+                            if let Some(r) = renderer.as_mut() {
+                                r.resize_surface([w, h]);
+                            }
                         }
                         last_viewport_key = None;
-                        if foreground && session.is_some() && active_window.is_some() {
+                        if foreground
+                            && session.is_some()
+                            && active_window.is_some()
+                            && !surface_abort.load(Ordering::Acquire)
+                        {
                             pending_vsync = true;
                         }
                     }
                 }
                 HostCommand::SurfaceDestroyed { ack } => {
+                    surface_abort.store(true, Ordering::Release);
+                    attach_failures = 0;
+                    attach_retry_after = None;
                     if let Some(v) = vsync.as_mut() {
                         v.disarm();
                     }
@@ -791,7 +861,11 @@ fn render_thread_main(
                     let exit_noop = || {};
                     let mut shell_input = ShellInput {
                         session: s,
-                        renderer: renderer.as_mut(),
+                        renderer: if surface_abort.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            renderer.as_mut()
+                        },
                         owner_hwnd: None,
                         exit: &exit_noop,
                     };
@@ -910,17 +984,74 @@ fn render_thread_main(
             }
         }
 
-        if pending_vsync && foreground && active_window.is_some() && width > 0 && height > 0 {
+        if surface_abort.load(Ordering::Acquire) {
+            if let Some(v) = vsync.as_mut() {
+                v.disarm();
+            }
+            pending_vsync = false;
+            pending_vsync_ts = None;
+            if let Some(r) = renderer.as_mut() {
+                if r.has_surface() {
+                    r.detach_surface();
+                }
+            }
+            if active_window.is_some() {
+                active_window = None;
+            }
+        }
+
+        if !surface_abort.load(Ordering::Acquire)
+            && pending_vsync
+            && foreground
+            && active_window.is_some()
+            && width > 0
+            && height > 0
+        {
             if let (Some(r), Some(s)) = (renderer.as_mut(), session.as_mut()) {
-                if r.needs_surface_recreation() {
-                    if let Some(win) = active_window.as_ref() {
-                        if let Err(err) = r.attach_surface_target(Arc::clone(win), [width, height])
-                        {
-                            log::warn(&format!("surface reattach failed: {err}"));
+                if r.needs_surface_recreation() && !surface_abort.load(Ordering::Acquire) {
+                    let retry_due = match attach_retry_after {
+                        Some(deadline) => Instant::now() >= deadline,
+                        None => true,
+                    };
+                    if retry_due {
+                        if let Some(win) = active_window.as_ref() {
+                            if !surface_abort.load(Ordering::Acquire) {
+                                match r.attach_surface_target(Arc::clone(win), [width, height]) {
+                                    Ok(()) => {
+                                        if attach_failures > 0 {
+                                            log::info(&format!(
+                                                "surface reattach recovered after {attach_failures} consecutive failure(s)"
+                                            ));
+                                        }
+                                        attach_failures = 0;
+                                        attach_retry_after = None;
+                                        step_clock.reset();
+                                    }
+                                    Err(err) => {
+                                        attach_failures = attach_failures.saturating_add(1);
+                                        let backoff = attach_backoff_duration(attach_failures)
+                                            .unwrap_or(ATTACH_BACKOFF_INITIAL);
+                                        attach_retry_after = Some(Instant::now() + backoff);
+                                        pending_vsync = false;
+                                        log::warn(&format!(
+                                            "surface reattach failed (consecutive={attach_failures}, backoff={}ms): {err}",
+                                            backoff.as_millis()
+                                        ));
+                                    }
+                                }
+                            }
                         }
+                    } else {
+                        // Inside attach backoff window: leave surface unpresented this tick;
+                        // `recv_timeout` above still wakes immediately on destroy commands.
+                        pending_vsync = false;
                     }
                 }
-                if r.has_surface() && !r.is_device_lost() {
+                if !surface_abort.load(Ordering::Acquire)
+                    && pending_vsync
+                    && r.has_surface()
+                    && !r.is_device_lost()
+                {
                     let now = Instant::now();
                     let due_ticks = step_clock.advance_and_due_ticks(now, pending_vsync_ts.take());
                     let mode = s.config.scale_mode.to_render_mode();
@@ -977,7 +1108,12 @@ fn render_thread_main(
                     pending_vsync = false;
                 }
             }
-            if !vsync_fallback && foreground && active_window.is_some() && session.is_some() {
+            if !surface_abort.load(Ordering::Acquire)
+                && !vsync_fallback
+                && foreground
+                && active_window.is_some()
+                && session.is_some()
+            {
                 arm_vsync(&mut vsync, &mut vsync_fallback);
             }
         }
@@ -1114,5 +1250,34 @@ mod tests {
         // Reset starts cleanly with 1 tick.
         c60.reset();
         assert_eq!(c60.advance_and_due_ticks(base, Some(5_000_000_000)), 1);
+    }
+
+    #[test]
+    fn attach_backoff_doubles_from_50ms_and_caps_at_500ms() {
+        assert_eq!(attach_backoff_duration(0), None);
+        assert_eq!(attach_backoff_duration(1), Some(Duration::from_millis(50)));
+        assert_eq!(attach_backoff_duration(2), Some(Duration::from_millis(100)));
+        assert_eq!(attach_backoff_duration(3), Some(Duration::from_millis(200)));
+        assert_eq!(attach_backoff_duration(4), Some(Duration::from_millis(400)));
+        assert_eq!(attach_backoff_duration(5), Some(Duration::from_millis(500)));
+        assert_eq!(
+            attach_backoff_duration(20),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            attach_backoff_duration(u32::MAX),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn json_escape_delegates_to_strict_control_char_escaping() {
+        assert_eq!(json_escape("a\0b\x01\x1fc"), "a\\u0000b\\u0001\\u001fc");
+        assert_eq!(json_escape("\"\n\\"), "\\\"\\n\\\\");
+        assert!(StatusSnapshot::to_json(&StatusSnapshot {
+            error: "bad\x00path".to_owned(),
+            ..StatusSnapshot::default()
+        })
+        .contains("\\u0000"));
     }
 }

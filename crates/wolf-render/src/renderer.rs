@@ -295,6 +295,54 @@ fn can_configure_surface(
     has_surface && can_update_surface_config(device_lost, surface_lost, size)
 }
 
+/// Consecutive non-timeout acquire failures before a retryable error is treated as lost.
+const SURFACE_LOST_FAILURE_THRESHOLD: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquireFailureKind {
+    Timeout,
+    Lost,
+    Outdated,
+    Validation,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AcquireFailureDecision {
+    failed_acquisitions: u8,
+    surface_lost: bool,
+    reconfigure: bool,
+}
+
+/// Classify a surface acquire failure without touching GPU state.
+///
+/// `Timeout` is transient (mobile backgrounding, VSync stalls) and must never advance
+/// `failed_acquisitions`, set `surface_lost`, clear an existing `surface_lost`, or trigger
+/// reconfiguration. `Lost` always marks `surface_lost`; `Outdated`/`Validation` retry in place
+/// until `SURFACE_LOST_FAILURE_THRESHOLD` consecutive failures.
+#[must_use]
+fn classify_acquire_failure(
+    kind: AcquireFailureKind,
+    failed_acquisitions: u8,
+    already_surface_lost: bool,
+) -> AcquireFailureDecision {
+    if kind == AcquireFailureKind::Timeout {
+        return AcquireFailureDecision {
+            failed_acquisitions,
+            surface_lost: already_surface_lost,
+            reconfigure: false,
+        };
+    }
+    let next_failed = failed_acquisitions.saturating_add(1);
+    let surface_lost =
+        matches!(kind, AcquireFailureKind::Lost) || next_failed >= SURFACE_LOST_FAILURE_THRESHOLD;
+    AcquireFailureDecision {
+        failed_acquisitions: next_failed,
+        surface_lost,
+        reconfigure: !surface_lost && !matches!(kind, AcquireFailureKind::Validation),
+    }
+}
+
 #[must_use]
 fn surface_caps_support_configure(caps: &wgpu::SurfaceCapabilities) -> bool {
     !caps.formats.is_empty()
@@ -410,6 +458,7 @@ pub struct Renderer {
     validation_errors: Arc<AtomicU64>,
     surface_lost: bool,
     failed_acquisitions: u8,
+    timeout_acquisitions: u64,
     last_present_succeeded: bool,
 
     /// `None` for the offscreen renderer or after `detach_surface`.
@@ -1106,6 +1155,7 @@ impl Renderer {
             validation_errors,
             surface_lost: false,
             failed_acquisitions: 0,
+            timeout_acquisitions: 0,
             last_present_succeeded: false,
             surface,
             config,
@@ -1710,6 +1760,7 @@ impl Renderer {
         self.config = Some(config);
         self.surface_lost = false;
         self.failed_acquisitions = 0;
+        self.timeout_acquisitions = 0;
         self.last_present_succeeded = false;
 
         if format != self.swapchain_format {
@@ -2192,19 +2243,48 @@ impl Renderer {
         } else {
             self.paged_texts.clone()
         };
-        let (packed_sprites, ops, text_layers) =
-            plan_paged_scene(&self.paged_sprites, &pass1_texts, sdf_z);
-        let uploaded = self.upload_sprite_instances(&packed_sprites);
-        self.instance_count = uploaded;
-        if uploaded as usize != packed_sprites.len() {
-            self.record_instance_overflow(caller, packed_sprites.len(), uploaded);
-            self.paged_ops.clear();
-            self.paged_text_layers.clear();
-            self.paged_planned_sdf_z = sdf_z;
-            return;
+        // Sprite instances share instance_buffer with a max_buffer_size cap, while text
+        // layers and SDF batches are separate: overflow may only drop tail sprites.
+        let max_instances = max_sprite_instance_count(
+            self.device.limits().max_buffer_size,
+            self.instance_buffer.size(),
+            SpriteInstance::SIZE,
+            self.instance_capacity,
+        );
+        let planned =
+            truncate_overflowing_sprites(&self.paged_sprites, &pass1_texts, sdf_z, max_instances);
+        if planned.dropped_sprites > 0 {
+            self.instance_overflow_count = self.instance_overflow_count.saturating_add(1);
+            static PAGED_TRUNCATE_WARN: std::sync::Once = std::sync::Once::new();
+            let kept = planned.kept_sprites;
+            let dropped = planned.dropped_sprites;
+            PAGED_TRUNCATE_WARN.call_once(|| {
+                eprintln!(
+                    "[wolf-render] {caller} sprite instance buffer overflow: truncated tail sprites \
+                     (kept={kept} dropped={dropped}); text and SDF batches preserved"
+                );
+            });
         }
-        self.paged_ops = ops;
-        self.paged_text_layers = text_layers;
+
+        let uploaded = self.upload_sprite_instances(&planned.packed_sprites);
+        if uploaded as usize == planned.packed_sprites.len() {
+            self.instance_count = uploaded;
+            self.paged_ops = planned.ops;
+            self.paged_text_layers = planned.text_layers;
+        } else {
+            self.instance_count = 0;
+            self.instance_overflow_count = self.instance_overflow_count.saturating_add(1);
+            static PAGED_UPLOAD_FALLBACK_WARN: std::sync::Once = std::sync::Once::new();
+            PAGED_UPLOAD_FALLBACK_WARN.call_once(|| {
+                eprintln!(
+                    "[wolf-render] {caller} sprite instance upload still failing after truncation; \
+                     rendering text and SDF batches without sprites"
+                );
+            });
+            let (_, ops, text_layers) = plan_paged_scene(&[], &pass1_texts, sdf_z);
+            self.paged_ops = ops;
+            self.paged_text_layers = text_layers;
+        }
         self.paged_planned_sdf_z = sdf_z;
         if self.paged_text_layers.is_empty() {
             if let Some(text) = self.text.as_mut() {
@@ -2864,10 +2944,12 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 self.failed_acquisitions = 0;
+                self.timeout_acquisitions = 0;
                 Some(t)
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
                 self.failed_acquisitions = 0;
+                self.timeout_acquisitions = 0;
                 None
             }
             other => {
@@ -2880,15 +2962,36 @@ impl Renderer {
     fn handle_acquire_failure(&mut self, failure: wgpu::CurrentSurfaceTexture) {
         // wgpu requires a fresh surface after Lost. Outdated can recover in place,
         // but a permanently invalid swapchain must reach the host's bounded retry path.
-        self.failed_acquisitions = self.failed_acquisitions.saturating_add(1);
-        self.surface_lost =
-            matches!(failure, wgpu::CurrentSurfaceTexture::Lost) || self.failed_acquisitions >= 5;
-        if matches!(failure, wgpu::CurrentSurfaceTexture::Validation) {
+        // Timeout is transient and must skip this frame without counting toward loss.
+        let kind = match failure {
+            wgpu::CurrentSurfaceTexture::Timeout => AcquireFailureKind::Timeout,
+            wgpu::CurrentSurfaceTexture::Lost => AcquireFailureKind::Lost,
+            wgpu::CurrentSurfaceTexture::Outdated => AcquireFailureKind::Outdated,
+            wgpu::CurrentSurfaceTexture::Validation => AcquireFailureKind::Validation,
+            _ => AcquireFailureKind::Other,
+        };
+        let decision = classify_acquire_failure(kind, self.failed_acquisitions, self.surface_lost);
+        self.failed_acquisitions = decision.failed_acquisitions;
+        self.surface_lost = decision.surface_lost;
+
+        if kind == AcquireFailureKind::Timeout {
+            self.timeout_acquisitions = self.timeout_acquisitions.saturating_add(1);
+            if should_log_rate_limited(self.timeout_acquisitions) {
+                eprintln!(
+                    "[wolf-render] surface acquire returned Timeout, skipping frame (#{})",
+                    self.timeout_acquisitions
+                );
+            }
+            return;
+        }
+
+        self.timeout_acquisitions = 0;
+        if kind == AcquireFailureKind::Validation {
             let count = self.validation_errors.fetch_add(1, Ordering::AcqRel) + 1;
             if should_log_rate_limited(count) {
                 eprintln!("[wolf-render] surface acquire returned Validation error (#{count})");
             }
-        } else if !self.surface_lost && !matches!(failure, wgpu::CurrentSurfaceTexture::Timeout) {
+        } else if decision.reconfigure {
             self.reconfigure_surface();
         }
     }
@@ -3471,7 +3574,8 @@ impl Renderer {
 
     /// Renders Pass 1 into the logical frame and composites the full swapchain
     /// pipeline (Pass 2 Blit -> Pass 2.5 HiDPI game text -> Pass 3 EyeCare -> Pass 4
-    /// Shell UI) into an offscreen `self.size` texture, returning RGBA8 pixels.
+    /// Shell UI) into an offscreen texture sized to `self.size` clamped to
+    /// `1..=max_texture_dimension_2d`, returning RGBA8 pixels.
     ///
     /// Uses the exact same Pass 2.5 eligibility guards and scissor geometry as
     /// [`Renderer::present`], so offscreen and headless tests can verify swapchain
@@ -3480,7 +3584,11 @@ impl Renderer {
         if self.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let ui_target = [self.size[0].max(1), self.size[1].max(1)];
+        // Texture extent, render pass target/scissors and readback must share one
+        // device-limit-clamped size so oversized window sizes never reach wgpu.
+        let (width, height) =
+            clamp_surface_dimensions(self.size, self.device.limits().max_texture_dimension_2d);
+        let ui_target = [width, height];
         self.write_blit_quad_for_target(ui_target);
         self.prepare_frame_text_and_swapchain_resources(ui_target, true);
         self.prepare_shell_ui_for_swapchain(ui_target);
@@ -4563,6 +4671,86 @@ fn plan_paged_scene(
     (packed_sprites, ops, text_layers)
 }
 
+/// Largest sprite count `upload_sprite_instances` can accept without exceeding
+/// `max_buffer_size`: either the existing `current_buffer_size` suffices, or growing
+/// to a power-of-two capacity still fits `max_buffer_size`.
+#[must_use]
+fn max_sprite_instance_count(
+    max_buffer_size: u64,
+    current_buffer_size: u64,
+    instance_size: usize,
+    minimum_capacity: u32,
+) -> usize {
+    let Ok(instance_size_u64) = u64::try_from(instance_size) else {
+        return 0;
+    };
+    if instance_size_u64 == 0 {
+        return 0;
+    }
+    let upper_u64 = (max_buffer_size / instance_size_u64).min(u64::from(u32::MAX));
+    let Ok(upper) = usize::try_from(upper_u64) else {
+        return 0;
+    };
+    let fits = |n: usize| -> bool {
+        u64::try_from(n)
+            .ok()
+            .and_then(|len| len.checked_mul(instance_size_u64))
+            .is_some_and(|bytes| {
+                bytes <= max_buffer_size
+                    && (bytes <= current_buffer_size
+                        || instance_buffer_capacity(
+                            n,
+                            minimum_capacity,
+                            instance_size,
+                            max_buffer_size,
+                        )
+                        .is_some())
+            })
+    };
+    let mut lo = 0usize;
+    let mut hi = upper;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+#[derive(Debug)]
+struct PagedPlanSlice {
+    packed_sprites: Vec<SpriteInstance>,
+    ops: Vec<DrawOp>,
+    text_layers: Vec<Vec<TextItem>>,
+    kept_sprites: usize,
+    dropped_sprites: usize,
+}
+
+/// Keep the first `max_instances` sprites and re-plan with the full text/SDF inputs so
+/// `SpriteBatch` ranges stay aligned with `packed_sprites`, `TextLayer` indices stay
+/// aligned with `text_layers`, and every `SdfLayer` survives sprite truncation.
+#[must_use]
+fn truncate_overflowing_sprites(
+    sprites: &[PagedSprite],
+    texts: &[LayeredText],
+    sdf_z: Option<i32>,
+    max_instances: usize,
+) -> PagedPlanSlice {
+    let kept_sprites = sprites.len().min(max_instances);
+    let (packed_sprites, ops, text_layers) =
+        plan_paged_scene(&sprites[..kept_sprites], texts, sdf_z);
+    PagedPlanSlice {
+        packed_sprites,
+        ops,
+        text_layers,
+        kept_sprites,
+        dropped_sprites: sprites.len() - kept_sprites,
+    }
+}
+
 /// Filter out non-finite `SdfPrimitive`s and pack surviving primitives with draw ranges.
 fn pack_sdf_batches(batches: &[SdfBatch]) -> Option<(Vec<SdfPrimitive>, Vec<SdfDrawRange>)> {
     let total: usize = batches.iter().map(|b| b.primitives.len()).sum();
@@ -4674,6 +4862,96 @@ fn readback_logical_texture(
     readback_texture(device, queue, texture, LOGICAL_W, LOGICAL_H)
 }
 
+const READBACK_BYTES_PER_PIXEL: usize = 4;
+/// Host-side ceiling for one readback staging buffer (512 MiB), applied even when a
+/// device advertises a larger `max_buffer_size`.
+const MAX_READBACK_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadbackLayout {
+    bytes_per_row: u32,
+    unpadded_bytes_per_row: usize,
+    unpadded_total: usize,
+    buffer_size: u64,
+}
+
+/// Checked row-stride and staging-buffer sizing for a 4-byte-per-pixel readback copy.
+///
+/// All products and alignment padding use checked `usize` arithmetic; `bytes_per_row`
+/// must also fit `u32` for `TexelCopyBufferLayout`. Pure so failure paths need no GPU.
+fn checked_readback_layout(
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    max_texture_dim: u32,
+    max_buffer_size: u64,
+) -> Result<ReadbackLayout, RenderError> {
+    if width == 0 || height == 0 || bytes_per_pixel == 0 {
+        return Err(RenderError::ReadbackFailed(
+            "readback width, height and bytes_per_pixel must all be non-zero".to_string(),
+        ));
+    }
+    let max_dim = usize::try_from(max_texture_dim.max(1)).unwrap_or(usize::MAX);
+    if width > max_dim || height > max_dim {
+        return Err(RenderError::ReadbackFailed(format!(
+            "readback extent {width}x{height} exceeds max_texture_dimension_2d ({max_dim})"
+        )));
+    }
+
+    let unpadded_bytes_per_row = width.checked_mul(bytes_per_pixel).ok_or_else(|| {
+        RenderError::ReadbackFailed(format!("readback row byte count overflow at width {width}"))
+    })?;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_blocks = unpadded_bytes_per_row
+        .checked_add(align - 1)
+        .map(|sum| sum / align)
+        .ok_or_else(|| {
+            RenderError::ReadbackFailed(format!(
+                "readback row alignment overflow at {unpadded_bytes_per_row} bytes/row"
+            ))
+        })?;
+    let padded_row_bytes = padded_blocks.checked_mul(align).ok_or_else(|| {
+        RenderError::ReadbackFailed(format!(
+            "readback padded stride overflow ({padded_blocks} blocks)"
+        ))
+    })?;
+    let bytes_per_row = u32::try_from(padded_row_bytes).map_err(|_| {
+        RenderError::ReadbackFailed(format!(
+            "readback padded row stride {padded_row_bytes} exceeds u32 bytes_per_row"
+        ))
+    })?;
+    let total_usize = padded_row_bytes.checked_mul(height).ok_or_else(|| {
+        RenderError::ReadbackFailed(format!(
+            "readback buffer size overflow: {padded_row_bytes} bytes/row * {height} rows"
+        ))
+    })?;
+    let unpadded_total = unpadded_bytes_per_row.checked_mul(height).ok_or_else(|| {
+        RenderError::ReadbackFailed(format!(
+            "readback pixel byte length overflow: {unpadded_bytes_per_row} bytes/row * {height} rows"
+        ))
+    })?;
+    let buffer_size = u64::try_from(total_usize).map_err(|_| {
+        RenderError::ReadbackFailed("readback buffer size does not fit u64".to_string())
+    })?;
+    if buffer_size > max_buffer_size {
+        return Err(RenderError::ReadbackFailed(format!(
+            "readback buffer {buffer_size} bytes exceeds max_buffer_size ({max_buffer_size})"
+        )));
+    }
+    if buffer_size > MAX_READBACK_BYTES {
+        return Err(RenderError::ReadbackFailed(format!(
+            "readback buffer {buffer_size} bytes exceeds cap ({MAX_READBACK_BYTES})"
+        )));
+    }
+
+    Ok(ReadbackLayout {
+        bytes_per_row,
+        unpadded_bytes_per_row,
+        unpadded_total,
+        buffer_size,
+    })
+}
+
 fn readback_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -4681,14 +4959,19 @@ fn readback_texture(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, RenderError> {
-    let unpadded_bytes_per_row = width.saturating_mul(4);
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-    let size = u64::from(bytes_per_row) * u64::from(height);
+    let limits = device.limits();
+    let layout = checked_readback_layout(
+        usize::try_from(width).unwrap_or(usize::MAX),
+        usize::try_from(height).unwrap_or(usize::MAX),
+        READBACK_BYTES_PER_PIXEL,
+        limits.max_texture_dimension_2d,
+        limits.max_buffer_size,
+    )?;
+    let bytes_per_row = layout.bytes_per_row;
 
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("wolf-render readback"),
-        size,
+        size: layout.buffer_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -4736,12 +5019,12 @@ fn readback_texture(
     let view = slice
         .get_mapped_range()
         .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
-    let pixels = if bytes_per_row == unpadded_bytes_per_row {
+    let row_bytes = layout.unpadded_bytes_per_row;
+    let stride = bytes_per_row as usize;
+    let pixels = if stride == row_bytes {
         view.to_vec()
     } else {
-        let mut out = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
-        let stride = bytes_per_row as usize;
-        let row_bytes = unpadded_bytes_per_row as usize;
+        let mut out = Vec::with_capacity(layout.unpadded_total);
         for row in view.chunks_exact(stride) {
             out.extend_from_slice(&row[..row_bytes]);
         }
@@ -4755,6 +5038,308 @@ fn readback_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapchain_capture_clamps_target_to_max_texture_dimension_2d() {
+        assert_eq!(
+            clamp_surface_dimensions([u32::MAX, u32::MAX], 8192),
+            (8192, 8192)
+        );
+        assert_eq!(clamp_surface_dimensions([0, 50_000], 8192), (1, 8192));
+        assert_eq!(clamp_surface_dimensions([0, 0], 0), (1, 1));
+        assert_eq!(clamp_surface_dimensions([99_999, 99_999], 0), (1, 1));
+        assert_eq!(clamp_surface_dimensions([1920, 1080], 4096), (1920, 1080));
+
+        let (w, h) = clamp_surface_dimensions([100_000, 0], 16_384);
+        assert_eq!((w, h), (16_384, 1));
+        let layout = checked_readback_layout(
+            w as usize,
+            h as usize,
+            READBACK_BYTES_PER_PIXEL,
+            16_384,
+            256 * 1024 * 1024,
+        )
+        .expect("clamped capture extent is readable");
+        assert_eq!(layout.unpadded_bytes_per_row, w as usize * 4);
+        assert_eq!(layout.unpadded_total, (w as usize * 4) * (h as usize));
+        assert!(checked_readback_layout(
+            u32::MAX as usize,
+            h as usize,
+            READBACK_BYTES_PER_PIXEL,
+            16_384,
+            256 * 1024 * 1024,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn readback_layout_checked_math_handles_alignment_and_rejects_overflow_and_limits() {
+        let max_dim = 8192;
+        let max_buffer = 256 * 1024 * 1024u64;
+
+        let aligned = checked_readback_layout(1024, 576, 4, max_dim, max_buffer).unwrap();
+        assert_eq!(aligned.bytes_per_row, 4096);
+        assert_eq!(aligned.unpadded_bytes_per_row, 4096);
+        assert_eq!(aligned.unpadded_total, 1024 * 576 * 4);
+        assert_eq!(aligned.buffer_size, (1024 * 576 * 4) as u64);
+
+        let padded = checked_readback_layout(65, 7, 4, max_dim, max_buffer).unwrap();
+        assert_eq!(padded.unpadded_bytes_per_row, 260);
+        assert_eq!(padded.bytes_per_row, 512);
+        assert_eq!(padded.bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        assert_eq!(padded.buffer_size, 512 * 7);
+        assert_eq!(padded.unpadded_total, 260 * 7);
+
+        for &(w, h, bpp) in &[
+            (usize::MAX, 1usize, 4usize),
+            (1, usize::MAX, 4),
+            (usize::MAX, usize::MAX, usize::MAX),
+            (usize::MAX / 4 + 1, 1, 4),
+            (u32::MAX as usize, u32::MAX as usize, 4),
+            (u32::MAX as usize, 1, 4),
+        ] {
+            assert!(
+                matches!(
+                    checked_readback_layout(w, h, bpp, u32::MAX, u64::MAX),
+                    Err(RenderError::ReadbackFailed(_))
+                ),
+                "expected Err for {w}x{h} bpp={bpp}"
+            );
+        }
+
+        assert!(checked_readback_layout(8193, 16, 4, max_dim, u64::MAX).is_err());
+        assert!(checked_readback_layout(16, 8193, 4, max_dim, u64::MAX).is_err());
+        assert!(checked_readback_layout(8192, 1, 4, max_dim, u64::MAX).is_ok());
+
+        assert!(checked_readback_layout(4096, 4096, 4, max_dim, 32 * 1024 * 1024).is_err());
+        assert!(checked_readback_layout(4096, 4096, 4, max_dim, 64 * 1024 * 1024).is_ok());
+
+        assert_eq!(MAX_READBACK_BYTES, 512 * 1024 * 1024);
+        let exact = checked_readback_layout(16_384, 8192, 4, 16_384, u64::MAX).unwrap();
+        assert_eq!(exact.buffer_size, MAX_READBACK_BYTES);
+        assert!(checked_readback_layout(16_384, 8193, 4, 16_384, u64::MAX).is_err());
+
+        assert!(checked_readback_layout(0, 16, 4, max_dim, max_buffer).is_err());
+        assert!(checked_readback_layout(16, 0, 4, max_dim, max_buffer).is_err());
+        assert!(checked_readback_layout(16, 16, 0, max_dim, max_buffer).is_err());
+    }
+
+    #[test]
+    fn surface_acquire_timeout_never_triggers_surface_lost_and_threshold_kinds_keep_policy() {
+        let mut failed = 0u8;
+        let mut lost = false;
+        for _ in 0..100 {
+            let d = classify_acquire_failure(AcquireFailureKind::Timeout, failed, lost);
+            assert_eq!(
+                d,
+                AcquireFailureDecision {
+                    failed_acquisitions: failed,
+                    surface_lost: false,
+                    reconfigure: false,
+                }
+            );
+            failed = d.failed_acquisitions;
+            lost = d.surface_lost;
+        }
+
+        let d = classify_acquire_failure(AcquireFailureKind::Timeout, 4, false);
+        assert_eq!(d.failed_acquisitions, 4);
+        assert!(!d.surface_lost);
+        assert!(!d.reconfigure);
+
+        let d = classify_acquire_failure(AcquireFailureKind::Timeout, 0, true);
+        assert!(d.surface_lost);
+        assert!(!d.reconfigure);
+
+        let mut failed = 0u8;
+        let mut lost = false;
+        for _ in 0..4 {
+            let d = classify_acquire_failure(AcquireFailureKind::Outdated, failed, lost);
+            failed = d.failed_acquisitions;
+            lost = d.surface_lost;
+            assert!(!lost && d.reconfigure);
+        }
+        for _ in 0..100 {
+            let d = classify_acquire_failure(AcquireFailureKind::Timeout, failed, lost);
+            failed = d.failed_acquisitions;
+            lost = d.surface_lost;
+            assert!(!lost && !d.reconfigure && failed == 4);
+        }
+        let fifth = classify_acquire_failure(AcquireFailureKind::Outdated, failed, lost);
+        assert_eq!(fifth.failed_acquisitions, 5);
+        assert!(fifth.surface_lost);
+        assert!(!fifth.reconfigure);
+
+        let d = classify_acquire_failure(AcquireFailureKind::Lost, 0, false);
+        assert!(d.surface_lost);
+        assert!(!d.reconfigure);
+
+        let d1 = classify_acquire_failure(AcquireFailureKind::Outdated, 0, false);
+        assert!(!d1.surface_lost && d1.reconfigure && d1.failed_acquisitions == 1);
+        let mut prev = d1;
+        for i in 2..=5u8 {
+            let d = classify_acquire_failure(
+                AcquireFailureKind::Validation,
+                prev.failed_acquisitions,
+                prev.surface_lost,
+            );
+            assert_eq!(d.failed_acquisitions, i);
+            assert!(!d.reconfigure);
+            assert_eq!(d.surface_lost, i == 5);
+            prev = d;
+        }
+
+        let sat = classify_acquire_failure(AcquireFailureKind::Outdated, u8::MAX, true);
+        assert_eq!(sat.failed_acquisitions, u8::MAX);
+        assert!(sat.surface_lost);
+    }
+
+    #[test]
+    fn paged_plan_truncates_tail_sprites_and_preserves_text_and_sdf() {
+        let size = SpriteInstance::SIZE;
+        let mk_sprite = |idx: usize| PagedSprite {
+            page: (idx % 3) as u32,
+            blend: if idx % 5 == 0 {
+                BlendMode::Add
+            } else {
+                BlendMode::Normal
+            },
+            z: ((idx * 37) % 13) as i32 * 10 - 60,
+            instance: SpriteInstance::new(
+                [idx as f32, (idx % 11) as f32, 16.0, 16.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ),
+        };
+        let sprites: Vec<PagedSprite> = (0..100).map(mk_sprite).collect();
+        let texts = vec![
+            LayeredText {
+                z: -10,
+                item: TextItem::new("dialog-body", [0.0, 0.0, 100.0, 20.0], 16.0),
+            },
+            LayeredText {
+                z: 20,
+                item: TextItem::new("dialog-title", [0.0, 0.0, 100.0, 20.0], 16.0),
+            },
+            LayeredText {
+                z: 20,
+                item: TextItem::new("menu-a", [0.0, 0.0, 100.0, 20.0], 16.0),
+            },
+            LayeredText {
+                z: 120,
+                item: TextItem::new("hud-label", [0.0, 0.0, 100.0, 20.0], 16.0),
+            },
+        ];
+        let sdf_z = Some(20);
+
+        let (max_buffer_size, current_buffer_size, min_cap) = (1024u64, 16 * size as u64, 16u32);
+        let max_instances =
+            max_sprite_instance_count(max_buffer_size, current_buffer_size, size, min_cap);
+        assert_eq!(max_instances, 16);
+
+        let upload_fits = |n: usize| -> bool {
+            let bytes = (n as u64) * (size as u64);
+            bytes <= max_buffer_size
+                && (bytes <= current_buffer_size
+                    || instance_buffer_capacity(n, min_cap, size, max_buffer_size).is_some())
+        };
+        for n in 0..=max_instances {
+            assert!(upload_fits(n), "{n} instances must fit upload");
+        }
+        assert!(!upload_fits(max_instances + 1));
+
+        let plan = truncate_overflowing_sprites(&sprites, &texts, sdf_z, max_instances);
+        assert_eq!(plan.kept_sprites, max_instances);
+        assert_eq!(plan.dropped_sprites, sprites.len() - max_instances);
+        assert_eq!(plan.packed_sprites.len(), max_instances);
+
+        // Only the tail of the input sprite list is dropped; kept prefix tags all appear.
+        let mut kept_tags: Vec<u32> = plan
+            .packed_sprites
+            .iter()
+            .map(|s| s.rect[0] as u32)
+            .collect();
+        kept_tags.sort_unstable();
+        assert_eq!(kept_tags, (0..max_instances as u32).collect::<Vec<u32>>());
+
+        // SpriteBatch ranges tile 0..max_instances contiguously with no gaps or overlaps.
+        let mut cursor = 0u32;
+        let mut batch_count = 0usize;
+        for op in &plan.ops {
+            if let DrawOp::SpriteBatch { start, end, .. } = *op {
+                assert_eq!(start, cursor);
+                assert!(end > start);
+                cursor = end;
+                batch_count += 1;
+            }
+        }
+        assert!(batch_count > 0);
+        assert_eq!(cursor, max_instances as u32);
+
+        // SDF op and every TextLayer index survive and reference valid text_layers.
+        assert_eq!(
+            plan.ops
+                .iter()
+                .filter(|op| matches!(op, DrawOp::SdfLayer))
+                .count(),
+            1
+        );
+        let mut layer_refs: Vec<usize> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match *op {
+                DrawOp::TextLayer { layer_index } => Some(layer_index),
+                _ => None,
+            })
+            .collect();
+        layer_refs.sort_unstable();
+        assert_eq!(
+            layer_refs,
+            (0..plan.text_layers.len()).collect::<Vec<usize>>()
+        );
+
+        let mut planned_texts: Vec<&str> = plan
+            .text_layers
+            .iter()
+            .flat_map(|layer| layer.iter().map(|item| item.text.as_str()))
+            .collect();
+        let mut input_texts: Vec<&str> = texts.iter().map(|t| t.item.text.as_str()).collect();
+        planned_texts.sort_unstable();
+        input_texts.sort_unstable();
+        assert_eq!(planned_texts, input_texts);
+
+        // Zero sprite capacity still keeps SDF and all text layers.
+        let zero_cap = max_sprite_instance_count(32, 0, size, 1);
+        assert_eq!(zero_cap, 0);
+        let zero_plan = truncate_overflowing_sprites(&sprites, &texts, sdf_z, zero_cap);
+        assert!(zero_plan.packed_sprites.is_empty());
+        assert_eq!(zero_plan.kept_sprites, 0);
+        assert_eq!(zero_plan.dropped_sprites, sprites.len());
+        assert!(!zero_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::SpriteBatch { .. })));
+        assert_eq!(
+            zero_plan
+                .ops
+                .iter()
+                .filter(|op| matches!(op, DrawOp::SdfLayer))
+                .count(),
+            1
+        );
+        let zero_text_count: usize = zero_plan.text_layers.iter().map(Vec::len).sum();
+        assert_eq!(zero_text_count, texts.len());
+
+        // Non-overflowing input is untouched and keeps the existing buffer branch for
+        // non-power-of-two capacities (matching upload_sprite_instances).
+        assert_eq!(max_sprite_instance_count(12_287, 12_240, size, 255), 255);
+        assert_eq!(max_sprite_instance_count(12_287, 0, size, 255), 0);
+        assert_eq!(max_sprite_instance_count(4096, 0, 0, 1), 0);
+
+        let under = truncate_overflowing_sprites(&sprites[..10], &texts, sdf_z, 10);
+        assert_eq!(under.dropped_sprites, 0);
+        assert_eq!(under.kept_sprites, 10);
+        assert_eq!(under.packed_sprites.len(), 10);
+    }
 
     #[test]
     fn pass2_5_pure_guards_cover_scale_overlays_occlusion_and_scissor() {
@@ -6205,12 +6790,10 @@ mod tests {
         assert!(fresh.needs_surface_recreation());
         assert!(!fresh.is_device_lost());
         let mut timed_out = Renderer::new_offscreen().expect("timeout renderer");
-        for _ in 0..4 {
+        for _ in 0..100 {
             timed_out.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Timeout);
             assert!(!timed_out.needs_surface_recreation());
         }
-        timed_out.handle_acquire_failure(wgpu::CurrentSurfaceTexture::Timeout);
-        assert!(timed_out.needs_surface_recreation());
         assert!(!timed_out.is_device_lost());
     }
 

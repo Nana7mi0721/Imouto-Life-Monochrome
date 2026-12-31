@@ -197,7 +197,7 @@ fn with_linux_portal<T>(
 ))]
 fn linux_portal_available() -> Option<bool> {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let probes: [(&str, &[&str]); 2] = [
         (
@@ -240,23 +240,53 @@ fn linux_portal_available() -> Option<bool> {
             Err(_) => continue,
         };
         // Probe only the portal property, never open a window or print D-Bus addresses.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Some(status.success()),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Some(false);
-                }
-            }
-        }
+        return poll_portal_probe(&mut child, Duration::from_secs(2));
     }
     // Some minimal systems lack both optional probe utilities; keep the rfd backend usable.
     None
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn poll_portal_probe(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<bool> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return portal_probe_availability(Some(status.success())),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return portal_probe_availability(None);
+            }
+        }
+    }
+}
+
+/// Only a confirmed portal interface maps to `Some(true)`; timeouts, probe errors,
+/// and non-zero probe exits return `None` so the caller falls back to `rfd::FileDialog`.
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn portal_probe_availability(exit_success: Option<bool>) -> Option<bool> {
+    match exit_success {
+        Some(true) => Some(true),
+        Some(false) | None => None,
+    }
 }
 
 /// RAII drop guard running a cleanup closure unconditionally on return or unwind.
@@ -414,6 +444,32 @@ mod tests {
                 with_linux_portal(available, || Some(path.clone())),
                 Ok(Some(path.clone()))
             );
+        }
+    }
+
+    #[test]
+    fn portal_probe_timeout_and_failure_fall_back_to_rfd_selection() {
+        assert_eq!(portal_probe_availability(Some(true)), Some(true));
+        assert_eq!(portal_probe_availability(Some(false)), None);
+        assert_eq!(portal_probe_availability(None), None);
+
+        let probes = [
+            portal_probe_availability(None),
+            portal_probe_availability(Some(false)),
+            portal_probe_availability(Some(true)),
+        ];
+        for probe in probes {
+            assert_ne!(probe, Some(false));
+            let called = std::cell::Cell::new(false);
+            let result = with_linux_portal::<PathBuf>(probe, || {
+                called.set(true);
+                Some(PathBuf::from("fallback/存档.sav"))
+            });
+            assert!(
+                called.get(),
+                "fallback rfd selection must run for {probe:?}"
+            );
+            assert_eq!(result, Ok(Some(PathBuf::from("fallback/存档.sav"))));
         }
     }
 

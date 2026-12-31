@@ -15,9 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-#[cfg(any(not(unix), test))]
-use std::io::Read;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -945,7 +943,8 @@ impl MediaPackWriter {
     ///
     /// # Errors
     ///
-    /// `InvalidPath`, `DuplicatePath`, or `Source` when the file is absent.
+    /// `InvalidPath`, `DuplicatePath`, or `Source` when the file is absent, not
+    /// a regular file, or above the entry size limit.
     pub fn add_file(
         &mut self,
         path: impl Into<String>,
@@ -962,7 +961,7 @@ impl MediaPackWriter {
             return Err(MediaPackError::DuplicatePath { path });
         }
         let source = source.into();
-        check_source(&source)?;
+        check_source(&source, MAX_ENTRY_RAW_BYTES)?;
         self.files.push(SourceFile { path, source });
         Ok(())
     }
@@ -983,8 +982,9 @@ impl MediaPackWriter {
     ///
     /// # Errors
     ///
-    /// `Source` when a source disappeared or is not a regular file, and `Io`
-    /// when the destination cannot be created or written.
+    /// `Source` when a source disappeared, is not a regular file, or exceeds
+    /// the entry size limit, and `Io` when the destination cannot be created
+    /// or written.
     pub fn write(&self, output: impl AsRef<Path>) -> Result<PackStats, MediaPackError> {
         let output = output.as_ref();
         let mut files = self.files.clone();
@@ -1008,17 +1008,9 @@ impl MediaPackWriter {
             let mut source_bytes = 0u64;
             let mut compressed_files = 0usize;
             for file in &files {
-                check_source(&file.source)?;
-                let bytes =
-                    std::fs::read(&file.source).map_err(|source| io_error(&file.source, source))?;
+                let bytes = read_source_bounded(&file.source, MAX_ENTRY_RAW_BYTES)?;
                 let raw_size = u64::try_from(bytes.len())
                     .map_err(|_| corrupt(format!("{} is too large", file.path)))?;
-                if raw_size > MAX_ENTRY_RAW_BYTES {
-                    return Err(corrupt(format!(
-                        "{} is {raw_size} byte(s), above the {MAX_ENTRY_RAW_BYTES}-byte limit",
-                        file.path
-                    )));
-                }
                 source_bytes = source_bytes
                     .checked_add(raw_size)
                     .ok_or_else(|| corrupt("total source size overflow"))?;
@@ -1138,8 +1130,13 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
-fn check_source(path: &Path) -> Result<u64, MediaPackError> {
-    let metadata = std::fs::metadata(path).map_err(|error| MediaPackError::Source {
+/// Open one source handle and validate metadata from that same handle.
+fn check_source(path: &Path, limit: u64) -> Result<File, MediaPackError> {
+    let file = File::open(path).map_err(|error| MediaPackError::Source {
+        path: path.to_path_buf(),
+        detail: format!("cannot open: {error}"),
+    })?;
+    let metadata = file.metadata().map_err(|error| MediaPackError::Source {
         path: path.to_path_buf(),
         detail: format!("cannot read metadata: {error}"),
     })?;
@@ -1150,13 +1147,42 @@ fn check_source(path: &Path) -> Result<u64, MediaPackError> {
         });
     }
     let len = metadata.len();
-    if len > MAX_ENTRY_RAW_BYTES {
+    if len > limit {
         return Err(MediaPackError::Source {
             path: path.to_path_buf(),
-            detail: format!("{len} byte(s) is above the {MAX_ENTRY_RAW_BYTES}-byte entry limit"),
+            detail: format!("{len} byte(s) is above the {limit}-byte entry limit"),
         });
     }
-    Ok(len)
+    Ok(file)
+}
+
+fn read_to_end_bounded(
+    reader: impl Read,
+    limit: u64,
+    path: &Path,
+) -> Result<Vec<u8>, MediaPackError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| MediaPackError::Source {
+            path: path.to_path_buf(),
+            detail: format!("cannot read source body: {error}"),
+        })?;
+    let len = u64::try_from(bytes.len()).map_err(|_| corrupt("source size does not fit in u64"))?;
+    if len > limit {
+        return Err(MediaPackError::Source {
+            path: path.to_path_buf(),
+            detail: format!("{len} byte(s) read is above the {limit}-byte entry limit"),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Read one source through a single open handle, bounded at `limit` bytes.
+fn read_source_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, MediaPackError> {
+    let file = check_source(path, limit)?;
+    read_to_end_bounded(file, limit, path)
 }
 
 fn encode_index(entries: &[Entry]) -> Result<Vec<u8>, MediaPackError> {
@@ -1305,6 +1331,116 @@ mod tests {
                 .expect("present"),
             vec![b'A'; 4096]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writer_bounded_stream_reads_enforce_exact_limit_without_truncation() {
+        let path = Path::new("bounded-source.bin");
+        let limit = 64 * 1024u64;
+        let exact: Vec<u8> = (0..limit as usize).map(|i| (i % 251) as u8).collect();
+
+        let at_limit = read_to_end_bounded(&exact[..], limit, path).expect("limit bytes allowed");
+        assert_eq!(at_limit, exact);
+        let below = read_to_end_bounded(&exact[..exact.len() - 1], limit, path)
+            .expect("below-limit bytes allowed");
+        assert_eq!(below, exact[..exact.len() - 1]);
+
+        let mut over = exact.clone();
+        over.extend_from_slice(&[0xAA; 100]);
+        match read_to_end_bounded(&over[..], limit, path) {
+            Err(MediaPackError::Source { detail, .. }) => {
+                assert!(detail.contains("limit"), "{detail}");
+            }
+            other => panic!("expected Source limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writer_rejects_oversized_sparse_sources_and_round_trips_small_entries() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch/media-pack-writer-bounded-source");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+
+        let sparse = root.join("oversized-sparse.bin");
+        let sparse_file = File::create(&sparse).expect("create sparse source");
+        sparse_file
+            .set_len(MAX_ENTRY_RAW_BYTES + 1)
+            .expect("extend sparse source");
+        drop(sparse_file);
+
+        let mut rejected_at_add = MediaPackWriter::new();
+        match rejected_at_add.add_file("Picture/oversized.bin", &sparse) {
+            Err(MediaPackError::Source { detail, .. }) => {
+                assert!(detail.contains("limit"), "{detail}");
+            }
+            other => panic!("expected add_file limit rejection, got {other:?}"),
+        }
+
+        let grown = root.join("grown-after-add.bin");
+        std::fs::write(&grown, b"small before growth").expect("write small source");
+        let mut rejected_at_write = MediaPackWriter::new();
+        rejected_at_write
+            .add_file("Picture/grown.bin", &grown)
+            .expect("add small source");
+        let grown_handle = OpenOptions::new()
+            .write(true)
+            .open(&grown)
+            .expect("reopen source to extend");
+        grown_handle
+            .set_len(MAX_ENTRY_RAW_BYTES + 1)
+            .expect("grow source after add_file");
+        drop(grown_handle);
+        let rejected_destination = root.join("rejected.pak");
+        match rejected_at_write.write(&rejected_destination) {
+            Err(MediaPackError::Source { detail, .. }) => {
+                assert!(detail.contains("limit"), "{detail}");
+            }
+            other => panic!("expected write limit rejection, got {other:?}"),
+        }
+        assert!(!rejected_destination.exists());
+        let leftover_temps = std::fs::read_dir(&root)
+            .expect("read scratch dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+
+        let small = root.join("small.bin");
+        let compressible = root.join("compressible.bin");
+        let small_body = b"small uncompressed payload".to_vec();
+        let compressible_body = vec![b'A'; 4096];
+        std::fs::write(&small, &small_body).expect("write small body");
+        std::fs::write(&compressible, &compressible_body).expect("write compressible body");
+        let destination = root.join("valid.pak");
+        let mut writer = MediaPackWriter::new();
+        writer
+            .add_file("Picture/small.bin", &small)
+            .expect("add small");
+        writer
+            .add_file("Picture/compressible.bin", &compressible)
+            .expect("add compressible");
+        let stats = writer.write(&destination).expect("write valid pack");
+        assert_eq!(stats.files, 2);
+        assert_eq!(
+            stats.bytes,
+            (small_body.len() + compressible_body.len()) as u64
+        );
+        let pack = MediaPack::open(&destination).expect("open valid pack");
+        assert_eq!(
+            pack.read("Picture/small.bin")
+                .expect("read small")
+                .as_deref(),
+            Some(small_body.as_slice())
+        );
+        assert_eq!(
+            pack.read("Picture/compressible.bin")
+                .expect("read compressible")
+                .as_deref(),
+            Some(compressible_body.as_slice())
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

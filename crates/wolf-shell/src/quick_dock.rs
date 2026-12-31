@@ -410,6 +410,16 @@ impl QuickDockState {
         self.place_rect(Self::EXPANDED_PANEL_RECT)
     }
 
+    /// Displacement `(dx, dy)` applied to the expanded panel by safe-area clamping.
+    /// Child buttons must share this exact delta so draw and hit-test stay aligned.
+    fn expanded_panel_shift(&self) -> (f32, f32) {
+        let panel = self.expanded_panel_rect();
+        (
+            panel.x - Self::EXPANDED_PANEL_RECT.x,
+            panel.y - Self::EXPANDED_PANEL_RECT.y,
+        )
+    }
+
     /// Expanded button `index` (`0..5`) rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn button_rect_shifted(&self, index: usize) -> Rect {
@@ -417,13 +427,16 @@ impl QuickDockState {
         if base.w <= 0.0 || base.h <= 0.0 {
             return base;
         }
-        self.place_rect(base)
+        let (dx, dy) = self.expanded_panel_shift();
+        Rect::new(base.x + dx, base.y + dy, base.w, base.h)
     }
 
     /// Trailing `"×"` collapse button rectangle shifted by the active safe-area insets.
     #[must_use]
     pub fn collapse_button_rect_shifted(&self) -> Rect {
-        self.place_rect(Self::collapse_button_rect())
+        let base = Self::collapse_button_rect();
+        let (dx, dy) = self.expanded_panel_shift();
+        Rect::new(base.x + dx, base.y + dy, base.w, base.h)
     }
 
     /// Returns which shifted expanded action button contains logical point `(x, y)`, if any.
@@ -2286,7 +2299,7 @@ mod tests {
         dock.top_inset_logical = 200.0;
         assert_eq!(dock.collapsed_rect().y, 208.0);
         assert_eq!(dock.expanded_panel_rect().y, 208.0);
-        assert_eq!(dock.button_rect_shifted(0).y, 208.0);
+        assert_eq!(dock.button_rect_shifted(0).y, 208.0 + DOCK_PADDING);
         dock.top_inset_logical = 10_000.0;
         assert!(dock.collapsed_rect().y + dock.collapsed_rect().h <= LOGICAL_H as f32 - 8.0 + 1e-3);
 
@@ -2349,6 +2362,97 @@ mod tests {
         let extreme = dock.place_rect(QuickDockState::COLLAPSED_RECT);
         assert!(extreme.x.is_finite() && extreme.y.is_finite());
         assert_eq!(extreme.y, 0.0);
+    }
+
+    #[test]
+    fn quick_dock_buttons_track_clamped_panel_delta_across_top_inset_window() {
+        let viewport = ViewportTransform::identity();
+        let top_insets = [
+            0.0f32, 50.0, 103.0, 104.0, 105.0, 106.0, 108.0, 110.0, 111.0, 140.0,
+        ];
+        for top_inset in top_insets {
+            for right_inset in [0.0f32, 24.0, 80.0] {
+                let mut dock = QuickDockState::new();
+                dock.top_inset_logical = top_inset;
+                dock.right_inset_logical = right_inset;
+                dock.expanded = true;
+
+                let panel = dock.expanded_panel_rect();
+                let base_panel = QuickDockState::EXPANDED_PANEL_RECT;
+                let expected_dx = panel.x - base_panel.x;
+                let expected_dy = panel.y - base_panel.y;
+
+                for (idx, button) in QuickDockButton::ALL.into_iter().enumerate() {
+                    let base_btn = QuickDockState::button_rect(idx);
+                    let btn = dock.button_rect_shifted(idx);
+                    assert_eq!(btn.w, base_btn.w);
+                    assert_eq!(btn.h, base_btn.h);
+                    assert_eq!(btn.x - panel.x, base_btn.x - base_panel.x);
+                    assert_eq!(btn.y - panel.y, base_btn.y - base_panel.y);
+                    assert!((btn.x - (base_btn.x + expected_dx)).abs() < 1e-3);
+                    assert!((btn.y - (base_btn.y + expected_dy)).abs() < 1e-3);
+                    assert!(btn.x >= panel.x && btn.x + btn.w <= panel.x + panel.w);
+                    assert!(btn.y >= panel.y && btn.y + btn.h <= panel.y + panel.h);
+
+                    let (cx, cy) = rect_center(btn);
+                    assert_eq!(dock.button_at_shifted(cx, cy), Some(button));
+                }
+
+                if top_inset > 104.0 && top_inset <= 110.0 {
+                    assert_eq!(panel.y, top_inset + 8.0);
+                    assert_eq!(dock.button_rect_shifted(0).y, panel.y + DOCK_PADDING);
+                }
+
+                let base_collapse = QuickDockState::collapse_button_rect();
+                let collapse = dock.collapse_button_rect_shifted();
+                assert_eq!(collapse.x - panel.x, base_collapse.x - base_panel.x);
+                assert_eq!(collapse.y - panel.y, base_collapse.y - base_panel.y);
+                assert!(collapse.x >= panel.x && collapse.x + collapse.w <= panel.x + panel.w);
+                assert!(collapse.y >= panel.y && collapse.y + collapse.h <= panel.y + panel.h);
+                assert_eq!(
+                    dock.button_at_shifted(
+                        collapse.x + collapse.w * 0.5,
+                        collapse.y + collapse.h * 0.5,
+                    ),
+                    None
+                );
+
+                let mut frame = UiOverlayFrame::default();
+                append_quick_dock_sdf(&mut frame, &dock, viewport);
+                approx_rect(
+                    frame.sdf_batches[0].primitives[0].rect,
+                    viewport.map_rect(panel),
+                );
+                for idx in 0..QuickDockButton::COUNT {
+                    approx_rect(
+                        frame.sdf_batches[0].primitives[idx + 1].rect,
+                        viewport.map_rect(dock.button_rect_shifted(idx)),
+                    );
+                }
+                approx_rect(
+                    frame.sdf_batches[0].primitives[QuickDockButton::COUNT + 1].rect,
+                    viewport.map_rect(collapse),
+                );
+
+                let t0 = Instant::now();
+                assert_eq!(
+                    dock.on_touch_down(1, panel.x + 1.0, panel.y + 1.0, t0),
+                    DockTouchOutcome::SwallowedPendingLift
+                );
+                let _ = dock.on_touch_up(1, panel.x + 1.0, panel.y + 1.0, t0);
+                let (first_cx, first_cy) =
+                    rect_center(dock.button_rect_shifted(QuickDockButton::History.index()));
+                assert_eq!(
+                    dock.on_touch_down(2, first_cx, first_cy, t0),
+                    DockTouchOutcome::Triggered(QuickDockButton::History)
+                );
+                let _ = dock.on_touch_up(2, first_cx, first_cy, t0);
+                assert_eq!(
+                    dock.on_touch_down(3, collapse.x + 2.0, collapse.y + 2.0, t0),
+                    DockTouchOutcome::SwallowedCollapse
+                );
+            }
+        }
     }
 
     #[test]

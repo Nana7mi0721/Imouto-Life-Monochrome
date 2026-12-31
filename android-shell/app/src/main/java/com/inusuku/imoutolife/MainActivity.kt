@@ -31,6 +31,7 @@ import com.google.androidgamesdk.GameActivity
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -57,6 +58,9 @@ class MainActivity : GameActivity() {
         // Hard cap on streamed SAF save transfers (64 MiB) to bound disk and I/O work.
         private const val MAX_SAF_TRANSFER_BYTES = 64L * 1024L * 1024L
         private const val SAF_IO_BUFFER_BYTES = 16 * 1024
+        private const val MAX_IMPORT_DISPLAY_NAME_CHARS = 128
+        private const val MAX_IMPORT_EXTENSION_CHARS = 16
+        private const val DEFAULT_IMPORT_DISPLAY_NAME = "imported.sav"
         private const val SAF_IMPORT_STAGING_NAME = "saf_import_staging.tmp"
         private const val SAF_IMPORT_STAGING_PART_NAME = "saf_import_staging.tmp.part"
         private const val SAF_EXPORT_STAGING_NAME = "saf_export_pending.tmp"
@@ -82,6 +86,41 @@ class MainActivity : GameActivity() {
 
         init {
             System.loadLibrary("wolf_shell")
+        }
+
+        // Names crossing JNI must be single-segment names without traversal or control chars.
+        @JvmStatic
+        @JvmName("sanitizeImportDisplayName")
+        internal fun sanitizeImportDisplayName(raw: String?): String {
+            if (raw.isNullOrEmpty()) return DEFAULT_IMPORT_DISPLAY_NAME
+            val separatorsReplaced = raw.replace('/', '_').replace('\\', '_')
+            val filtered = buildString(separatorsReplaced.length) {
+                for (ch in separatorsReplaced) {
+                    if (ch.code >= 0x20 && ch.code != 0x7F) append(ch)
+                }
+            }
+            var withoutTraversal = filtered
+            while (withoutTraversal.contains("..")) {
+                withoutTraversal = withoutTraversal.replace("..", "")
+            }
+            val trimmed = withoutTraversal.trim()
+            if (trimmed.isEmpty() || trimmed == ".") return DEFAULT_IMPORT_DISPLAY_NAME
+            if (trimmed.length <= MAX_IMPORT_DISPLAY_NAME_CHARS) return trimmed
+
+            val dotIndex = trimmed.lastIndexOf('.')
+            val extension = if (
+                dotIndex > 0 &&
+                trimmed.length - dotIndex <= MAX_IMPORT_EXTENSION_CHARS
+            ) {
+                trimmed.substring(dotIndex)
+            } else {
+                ""
+            }
+            val prefixLength = MAX_IMPORT_DISPLAY_NAME_CHARS - extension.length
+            val prefix = trimmed.substring(0, prefixLength).trimEnd('.')
+            val truncated = prefix + extension
+            if (truncated.isBlank() || truncated == ".") return DEFAULT_IMPORT_DISPLAY_NAME
+            return truncated
         }
     }
 
@@ -288,6 +327,8 @@ class MainActivity : GameActivity() {
                 cleanupTask.run()
             }
         }
+        unregisterNoisyReceiver()
+        abandonGameAudioFocus()
         unregisterDisplayListener()
         safIoExecutor.shutdown()
         super.onDestroy()
@@ -358,7 +399,13 @@ class MainActivity : GameActivity() {
                 }
                 return
             }
-            effectivePath = claimInstanceUniqueExportPath(stagedFilePath)
+            effectivePath = try {
+                claimInstanceUniqueExportPath(stagedFilePath)
+            } catch (e: Exception) {
+                Log.w(TAG, "Rejected invalid SAF export staging path", e)
+                notifySafExportResult(false, "invalid_export_path")
+                return
+            }
             if (pendingExportFilePath != null && pendingExportFilePath != effectivePath) {
                 supersededPath = pendingExportFilePath
             }
@@ -647,11 +694,11 @@ class MainActivity : GameActivity() {
             safIoExecutor.execute {
                 var displayName = "imported.sav"
                 try {
-                    displayName = queryDisplayName(uri) ?: "imported.sav"
+                    displayName = queryDisplayName(uri)
                     val stagedFile = streamUriToStagingFile(uri)
-                    notifySafImportResult(displayName, stagedFile.absolutePath, null)
-                    // Ownership of the staged file passes to Rust once delivered.
+                    // Untrack before JNI delivery so onDestroy cannot delete a file owned by native.
                     untrackOwnedStagingPath(stagedFile.absolutePath)
+                    notifySafImportResult(displayName, stagedFile.absolutePath, null)
                 } catch (_: SafFileTooLargeException) {
                     notifySafImportResult(displayName, null, "file_too_large")
                 } catch (e: Exception) {
@@ -676,7 +723,7 @@ class MainActivity : GameActivity() {
         try {
             safIoExecutor.execute {
                 val stagedPath = synchronized(exportLock) { pendingExportFilePath }
-                val stagedFile = stagedPath?.let { File(it) }
+                val stagedFile = stagedPath?.let { canonicalFileInsideFilesDir(File(it)) }
                 try {
                     if (stagedFile == null || !stagedFile.isFile) {
                         notifySafExportResult(false, "missing_export_file")
@@ -817,19 +864,45 @@ class MainActivity : GameActivity() {
     }
 
     private fun claimInstanceUniqueExportPath(stagedFilePath: String): String {
-        val src = File(stagedFilePath)
-        val dir = filesDir ?: return stagedFilePath
-        if (!src.isFile) return stagedFilePath
+        if (stagedFilePath.isBlank()) {
+            throw IllegalArgumentException("staged export path is blank")
+        }
+        val baseDir = filesDir?.canonicalFile
+            ?: throw SecurityException("filesDir is unavailable")
+        val rawFile = File(stagedFilePath)
+        if (Files.isSymbolicLink(rawFile.toPath())) {
+            throw SecurityException("staged export path must not be a symbolic link")
+        }
+        val canonicalSrc = canonicalFileInsideFilesDir(rawFile)
+            ?: throw SecurityException("staged export path is outside filesDir")
+        if (canonicalSrc.isDirectory) {
+            throw IllegalArgumentException("staged export path is a directory")
+        }
+        if (!canonicalSrc.isFile) return canonicalSrc.absolutePath
         val token = ensureInstanceStagingToken()
-        val unique = File(dir, "${SAF_EXPORT_STAGING_PREFIX}${token}_${UUID.randomUUID()}.tmp")
+        val unique = File(baseDir, "${SAF_EXPORT_STAGING_PREFIX}${token}_${UUID.randomUUID()}.tmp")
         return try {
-            if (src.renameTo(unique)) {
+            if (canonicalSrc.renameTo(unique)) {
                 unique.absolutePath
             } else {
-                stagedFilePath
+                canonicalSrc.absolutePath
             }
         } catch (_: Exception) {
-            stagedFilePath
+            canonicalSrc.absolutePath
+        }
+    }
+
+    private fun canonicalFileInsideFilesDir(file: File?): File? {
+        if (file == null) return null
+        return try {
+            val dir = filesDir ?: return null
+            val base = dir.canonicalFile
+            val candidate = file.canonicalFile
+            if (candidate == base) return null
+            if (!candidate.toPath().startsWith(base.toPath())) return null
+            candidate
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -842,7 +915,8 @@ class MainActivity : GameActivity() {
     }
 
     private fun deleteFileQuietly(file: File?) {
-        if (file == null) return
+        if (file == null || Files.isSymbolicLink(file.toPath())) return
+        if (canonicalFileInsideFilesDir(file) == null) return
         try {
             if (file.isFile) {
                 file.delete()
@@ -875,8 +949,8 @@ class MainActivity : GameActivity() {
         }
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
-        return try {
+    private fun queryDisplayName(uri: Uri): String {
+        val raw = try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { cursor ->
                     if (cursor.moveToFirst()) {
@@ -889,6 +963,7 @@ class MainActivity : GameActivity() {
         } catch (_: Exception) {
             null
         }
+        return sanitizeImportDisplayName(raw)
     }
 
     private fun streamUriToStagingFile(uri: Uri): File {
@@ -921,8 +996,11 @@ class MainActivity : GameActivity() {
                     out.flush()
                 }
             }
-            if (dstFile.exists() && !dstFile.delete()) {
-                throw IllegalStateException("failed to replace existing SAF import staging file")
+            if (dstFile.exists()) {
+                val canonicalDst = canonicalFileInsideFilesDir(dstFile)
+                if (canonicalDst == null || !canonicalDst.delete()) {
+                    throw IllegalStateException("failed to replace existing SAF import staging file")
+                }
             }
             if (!partFile.renameTo(dstFile)) {
                 throw IllegalStateException("failed to finalize SAF import staging file")
@@ -984,7 +1062,7 @@ class MainActivity : GameActivity() {
 
     private fun notifySafImportResult(displayName: String, stagedPath: String?, error: String?) {
         try {
-            nativeOnSafImportResult(displayName, stagedPath, error)
+            nativeOnSafImportResult(sanitizeImportDisplayName(displayName), stagedPath, error)
         } catch (_: UnsatisfiedLinkError) {
             // Native hook not linked yet during early skeleton bring-up.
         } catch (t: Throwable) {

@@ -2,10 +2,12 @@ import contextlib
 import importlib.util
 import io
 import os
+import pathlib
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -53,6 +55,48 @@ class HostProbeTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, status)
                 self.assertIn(expected, result.stdout + result.stderr)
+                self.assertFalse(list(self.root.iterdir()))
+
+    @unittest.skipUnless(BASH and not re.search(r"system32|sysnative|windowsapps", BASH, re.I),
+                         "requires native Bash")
+    def test_game_data_empty_equals_rejected_and_dry_run_uses_profile_build_mode(self):
+        env = dict(os.environ, PATH=str(self.root), PYTHON_BIN="unavailable-python", BASH_ENV="")
+        data_arg = (self.root / "game data").as_posix()
+
+        for args, expected_phrase in (
+            (["--game-data="], "non-empty"),
+            (["--game-data=", "--check-only"], "non-empty"),
+            (["--game-data=", "--build-unsigned-hap", "--profile", "release"], "non-empty"),
+            (["--build-unsigned-hap", "--game-data="], "non-empty"),
+            (["--game-data", ""], "non-empty"),
+            (["--game-data"], "missing value"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", SCRIPT.as_posix(), *args],
+                    cwd=self.root, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--game-data", result.stderr + result.stdout)
+                self.assertIn(expected_phrase, (result.stderr + result.stdout).lower())
+                self.assertFalse(list(self.root.iterdir()))
+
+        for args, expected_mode, wrong_mode in [
+            (["--game-data", data_arg, "--build-unsigned-hap", "--dry-run"],
+             "buildMode=release", "buildMode=debug"),
+            ([f"--game-data={data_arg}", "--build-unsigned-hap", "--dry-run", "--profile", "debug"],
+             "buildMode=debug", "buildMode=release"),
+            (["--build-unsigned-hap", "--profile", "release", "--dry-run"],
+             "buildMode=release", "buildMode=debug"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", SCRIPT.as_posix(), *args],
+                    cwd=self.root, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected_mode, result.stdout)
+                self.assertNotIn(wrong_mode, result.stdout)
                 self.assertFalse(list(self.root.iterdir()))
 
     def test_target_list_is_not_proof_of_installed_std_or_correct_cfg(self):
@@ -251,24 +295,180 @@ class UnsignedHapBuilderTests(unittest.TestCase):
         safe_bat = bat_dir / "hvigorw.bat"
         safe_bat.touch()
 
+        bad_bats = [bat_dir / name for name in (
+            "a&b.bat", "a|b.bat", "a^b.bat", "a%b.bat", "a!b.bat", "a;b.bat",
+        )]
         fake_result = subprocess.CompletedProcess(args=[], returncode=0)
         with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
               mock.patch.object(build_unsigned_hap, "find_bundled_node_and_hvigor_js", return_value=None),
+              mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
               mock.patch.object(build_unsigned_hap.os, "name", "nt"),
               mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
             build_unsigned_hap.run_hvigor_unsigned(safe_bat, sdk_root)
             self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
-            self.assertEqual(Path(run_mock.call_args.args[0][0]), safe_bat)
+            self.assertEqual(run_mock.call_args.args[0][0], str(safe_bat))
 
-            for bad_name in ("a&b.bat", "a|b.bat", "a^b.bat", "a%b.bat", "a!b.bat", "a;b.bat"):
+            calls_before = run_mock.call_count
+            for bad_bat, bad_name in zip(
+                bad_bats,
+                ("a&b.bat", "a|b.bat", "a^b.bat", "a%b.bat", "a!b.bat", "a;b.bat"),
+            ):
                 with self.subTest(bad_name=bad_name):
                     with self.assertRaisesRegex(RuntimeError, "metacharacters"):
-                        build_unsigned_hap.run_hvigor_unsigned(bat_dir / bad_name, sdk_root)
+                        build_unsigned_hap.run_hvigor_unsigned(bad_bat, sdk_root)
+            self.assertEqual(run_mock.call_count, calls_before)
 
             for bad_char in ("&", "|", "^", "%", "!", "<", ">", '"', ";"):
                 with self.subTest(bad_char=bad_char):
                     with self.assertRaisesRegex(RuntimeError, "metacharacters"):
-                        build_unsigned_hap.validate_no_cmd_metacharacters([f"C:\\safe\\{bad_char}x"])
+                        build_unsigned_hap.validate_no_cmd_metacharacters([f"hvigor-dir\\{bad_char}x"])
+
+    def test_run_hvigor_fallback_survives_linux_windows_path_refusal(self):
+        harmony_dir = self._make_fake_harmony_dir()
+        sdk_root = self.root / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+        bat_dir = self.root / "hvigor/bin"
+        bat_dir.mkdir(parents=True)
+        safe_bat = bat_dir / "hvigorw.bat"
+        safe_bat.touch()
+        bad_bats = [bat_dir / name for name in ("a&b.bat", "a|b.bat", "a;b.bat")]
+
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0)
+        for os_name in ("posix", "nt"):
+            for profile, expected_mode, wrong_mode in [
+                ("debug", "buildMode=debug", "buildMode=release"),
+                ("release", "buildMode=release", "buildMode=debug"),
+            ]:
+                with self.subTest(os_name=os_name, profile=profile):
+                    with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+                          mock.patch.object(build_unsigned_hap, "find_bundled_node_and_hvigor_js", return_value=None),
+                          mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
+                          mock.patch.object(build_unsigned_hap.os, "name", os_name),
+                          mock.patch.object(pathlib.WindowsPath._flavour, "is_supported", False),
+                          mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
+                        build_unsigned_hap.run_hvigor_unsigned(safe_bat, sdk_root, profile)
+                        self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+                        cmd = run_mock.call_args.args[0]
+                        self.assertTrue(all(isinstance(part, str) for part in cmd))
+                        self.assertEqual(cmd[0], str(safe_bat))
+                        self.assertIn(expected_mode, cmd)
+                        self.assertNotIn(wrong_mode, cmd)
+                        self.assertIn("assembleHap", cmd)
+                        self.assertIn("product=default", cmd)
+
+                        if os_name == "nt":
+                            calls_before = run_mock.call_count
+                            for bad_bat in bad_bats:
+                                with self.assertRaisesRegex(RuntimeError, "metacharacters"):
+                                    build_unsigned_hap.run_hvigor_unsigned(bad_bat, sdk_root, profile)
+                            self.assertEqual(run_mock.call_count, calls_before)
+
+    def test_run_hvigor_unsigned_maps_profile_to_build_mode(self):
+        harmony_dir = self._make_fake_harmony_dir()
+        clt = self.root / "clt"
+        hvigor_bin = clt / "hvigor/bin"
+        hvigor_bin.mkdir(parents=True)
+        hvigorw = hvigor_bin / ("hvigorw.bat" if os.name == "nt" else "hvigorw")
+        hvigorw.touch()
+        hvigorw_js = hvigor_bin / "hvigorw.js"
+        hvigorw_js.touch()
+        node_dir = clt / "tool/node"
+        node_dir.mkdir(parents=True)
+        node_exe = node_dir / ("node.exe" if os.name == "nt" else "node")
+        node_exe.touch()
+        node_exe.chmod(0o755)
+        (clt / "tool/jre/bin").mkdir(parents=True)
+        sdk_root = clt / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0)
+        with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+              mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
+              mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
+            for profile, expected_mode, wrong_mode in [
+                ("debug", "buildMode=debug", "buildMode=release"),
+                ("release", "buildMode=release", "buildMode=debug"),
+            ]:
+                with self.subTest(branch="bundled-node", profile=profile):
+                    run_mock.reset_mock()
+                    hap = build_unsigned_hap.run_hvigor_unsigned(hvigorw, sdk_root, profile)
+                    self.assertTrue(hap.name.endswith(".hap"))
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[:3], [str(node_exe), "--", str(hvigorw_js)])
+                    self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+                    self.assertIn(expected_mode, cmd)
+                    self.assertNotIn(wrong_mode, cmd)
+                    mode_index = cmd.index(expected_mode)
+                    self.assertEqual(cmd[mode_index - 1], "-p")
+                    self.assertIn("product=default", cmd)
+
+        with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+              mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
+              mock.patch.object(build_unsigned_hap, "find_bundled_node_and_hvigor_js", return_value=None),
+              mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock):
+            for profile, expected_mode, wrong_mode in [
+                ("debug", "buildMode=debug", "buildMode=release"),
+                ("release", "buildMode=release", "buildMode=debug"),
+            ]:
+                with self.subTest(branch="hvigorw-launcher", profile=profile):
+                    run_mock.reset_mock()
+                    build_unsigned_hap.run_hvigor_unsigned(hvigorw, sdk_root, profile=profile)
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[0], str(hvigorw))
+                    self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+                    self.assertIn(expected_mode, cmd)
+                    self.assertNotIn(wrong_mode, cmd)
+                    mode_index = cmd.index(expected_mode)
+                    self.assertEqual(cmd[mode_index - 1], "-p")
+
+            calls_before = run_mock.call_count
+            for bad_profile in ("", "nightly", "DEBUG"):
+                with self.subTest(bad_profile=bad_profile):
+                    with self.assertRaises(ValueError):
+                        build_unsigned_hap.run_hvigor_unsigned(hvigorw, sdk_root, profile=bad_profile)
+            self.assertEqual(run_mock.call_count, calls_before)
+
+    def test_main_forwards_cli_profile_to_rust_and_hvigor_build_mode(self):
+        harmony_dir = self._make_fake_harmony_dir()
+        sdk_root = self.root / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+        hvigorw = self.root / "hvigor/bin/hvigorw"
+        hvigorw.parent.mkdir(parents=True)
+        hvigorw.touch()
+        so_path = self.root / "libwolf_shell.so"
+        so_path.write_bytes(b"fake-so")
+
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0)
+        for cli_extra, profile in [
+            (["--profile", "debug"], "debug"),
+            (["--profile", "release"], "release"),
+            ([], "release"),
+        ]:
+            with self.subTest(cli_extra=cli_extra, profile=profile):
+                expected_mode = f"buildMode={profile}"
+                wrong_mode = "buildMode=release" if profile == "debug" else "buildMode=debug"
+                with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
+                      mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
+                      mock.patch.object(build_unsigned_hap.probe, "main", return_value=0),
+                      mock.patch.object(build_unsigned_hap, "find_sdk_root", return_value=sdk_root),
+                      mock.patch.object(build_unsigned_hap, "find_hvigorw", return_value=hvigorw),
+                      mock.patch.object(build_unsigned_hap.probe, "rust_tools", return_value=("rustc", "cargo")),
+                      mock.patch.object(build_unsigned_hap, "resolve_game_data_dir", return_value=None),
+                      mock.patch.object(build_unsigned_hap, "build_rust_so", return_value=so_path) as build_so_mock,
+                      mock.patch.object(build_unsigned_hap, "find_bundled_node_and_hvigor_js", return_value=None),
+                      mock.patch.object(build_unsigned_hap, "publish_to_dist",
+                                        return_value=(self.root / "dist.hap", self.root / "SHA256SUMS.txt", "0" * 64)),
+                      mock.patch.object(build_unsigned_hap, "verify_save_dir_clean"),
+                      mock.patch.object(build_unsigned_hap.subprocess, "run", return_value=fake_result) as run_mock,
+                      mock.patch.object(sys, "argv", ["build_unsigned_hap.py", *cli_extra])):
+                    self.assertEqual(build_unsigned_hap.main(), 0)
+                    self.assertEqual(build_so_mock.call_args.args, ("cargo", sdk_root, profile))
+                    run_mock.assert_called_once()
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[0], str(hvigorw))
+                    self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+                    self.assertIn(expected_mode, cmd)
+                    self.assertNotIn(wrong_mode, cmd)
 
     def test_stage_game_data_rejects_symlink_directory(self):
         data_dir = self.root / "data"

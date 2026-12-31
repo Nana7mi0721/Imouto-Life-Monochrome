@@ -471,7 +471,9 @@ def validate_no_cmd_metacharacters(values: list[str]) -> None:
             )
 
 
-def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
+def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path, profile: str = "release") -> Path:
+    if profile not in ("debug", "release"):
+        raise ValueError(f"Unsupported hvigor profile: {profile!r}")
     env = os.environ.copy()
     # HarmonyOS CLT expects DEVECO_SDK_HOME pointing at `<clt>/sdk` (parent of `default/openharmony`).
     deveco_sdk = (
@@ -492,7 +494,7 @@ def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path) -> Path:
         "-p",
         "product=default",
         "-p",
-        "buildMode=debug",
+        f"buildMode={profile}",
         "--no-daemon",
     ]
     direct = find_bundled_node_and_hvigor_js(hvigorw)
@@ -635,7 +637,7 @@ def main() -> int:
             f"sha256={sha256_file(dest_so)})"
         )
 
-        hap_path = run_hvigor_unsigned(hvigorw, sdk_root)
+        hap_path = run_hvigor_unsigned(hvigorw, sdk_root, profile=args.profile)
         if staged:
             import zipfile
 

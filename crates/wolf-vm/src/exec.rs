@@ -11,8 +11,9 @@
 //! child [Instance] and marks the caller `WaitState::Child`. Three consequences
 //! are worth spelling out because they are easy to get wrong:
 //!
-//! * recursion is bounded by the *instance list*, not by the machine stack, so a
-//!   menu that calls back into its caller (real data does this) cannot overflow;
+//! * recursion is bounded by the *instance list* and [`MAX_CALL_DEPTH`], not by
+//!   the machine stack, so a menu that calls back into its caller (real data does
+//!   this) cannot overflow;
 //! * the child's self variables are its own — the parent's `V6-0` is untouched;
 //! * `172 TerminateEvent` inside the child ends only the child.
 //!
@@ -73,6 +74,12 @@ pub const MAX_WAIT_FRAMES: u32 = 60 * 60 * 10;
 pub const HOT_SPOTS: usize = 5;
 /// Hard cap on concurrently running coroutines; a runaway `210` chain stops here.
 pub const MAX_INSTANCES: usize = 4_096;
+/// Maximum `Instance::parent` chain length, counting the root coroutine as 1.
+///
+/// `210`/`300` nest by spawning child coroutines rather than Rust stack frames,
+/// so this caps call nesting separately from the total `MAX_INSTANCES` budget and
+/// bounds the `SelfVars` banks a single recursive chain can allocate.
+pub const MAX_CALL_DEPTH: usize = 256;
 /// Maximum event ID allowed to allocate a durable `common_self` bank when the
 /// event is not present in the loaded [`ProgramSet`].
 ///
@@ -1664,6 +1671,26 @@ impl Vm {
         }
     }
 
+    /// Length of `caller`'s `parent` chain including itself, capped at `limit`.
+    ///
+    /// Iteration is bounded by `limit` so a corrupt `parent` cycle terminates
+    /// without allocating a visited set.
+    fn call_chain_len(&self, caller: usize, limit: usize) -> usize {
+        let mut len = 0;
+        let mut next_id = self.instances.get(caller).map(|inst| inst.id);
+        while let Some(id) = next_id {
+            if len >= limit {
+                break;
+            }
+            let Some(inst) = self.instances.iter().find(|inst| inst.id == id) else {
+                break;
+            };
+            len += 1;
+            next_id = inst.parent;
+        }
+        len
+    }
+
     /// Create the child coroutine of a `210`/`300` and block the caller.
     #[allow(clippy::too_many_arguments)]
     fn spawn_child(
@@ -1688,6 +1715,18 @@ impl Vm {
         };
         if self.instances.len() >= MAX_INSTANCES {
             host.log(LogLevel::Error, "instance limit reached; call dropped");
+            return;
+        }
+        // Caller `pc` already points past the `210`/`300` and `wait` is still
+        // `None`, so refusing to push the child leaves the caller runnable and
+        // resumes it after the call instead of stranding it on `WaitState::Child`.
+        if self.call_chain_len(caller, MAX_CALL_DEPTH) >= MAX_CALL_DEPTH {
+            let caller_event = self.instances.get(caller).map_or(0, |inst| inst.event);
+            let message = format!(
+                "call depth limit {MAX_CALL_DEPTH} reached (event {caller_event} -> {target}); call dropped"
+            );
+            host.log(LogLevel::Error, &message);
+            report.notes.push(message);
             return;
         }
         let id = self.alloc_instance_id();
@@ -7023,5 +7062,266 @@ two"],
             .logs
             .iter()
             .any(|(level, msg)| *level == LogLevel::Warn && msg.contains("NO_SUCH_LABEL")));
+    }
+
+    fn max_parent_chain(instances: &[Instance]) -> usize {
+        let mut max_len = 0;
+        for inst in instances {
+            let mut seen = BTreeSet::new();
+            let mut current = Some(inst.id);
+            let mut len = 0;
+            while let Some(id) = current {
+                assert!(seen.insert(id), "parent chain must be acyclic");
+                let next = instances.iter().find(|other| other.id == id);
+                len += 1;
+                current = next.and_then(|node| node.parent);
+            }
+            max_len = max_len.max(len);
+        }
+        max_len
+    }
+
+    #[test]
+    fn infinite_self_recursion_stops_at_max_call_depth() {
+        let recursive = event(
+            1,
+            "self_rec",
+            vec![
+                cmd(210, &[500_001, 0, 0], &[]),
+                cmd(121, &[2_000_000, 1, 0, 0x0100], &[]),
+                cmd(172, &[], &[]),
+            ],
+        );
+        let unrelated = event(
+            2,
+            "unrelated",
+            vec![
+                cmd(180, &[3], &[]),
+                cmd(121, &[2_000_001, 77, 0, 0], &[]),
+                cmd(172, &[], &[]),
+            ],
+        );
+        let mut vm = vm_with(vec![recursive, unrelated]);
+        let mut host = Recorder::default();
+        vm.start_event(1).expect("root self-recursive event");
+        vm.start_event(2).expect("unrelated event");
+
+        let r1 = vm.step_frame(&mut host);
+        assert_eq!(
+            vm.instances().iter().filter(|i| i.event == 1).count(),
+            MAX_CALL_DEPTH
+        );
+        assert_eq!(max_parent_chain(vm.instances()), MAX_CALL_DEPTH);
+        assert_eq!(vm.instances().len(), MAX_CALL_DEPTH + 1);
+        assert!(r1
+            .notes
+            .iter()
+            .any(|note| note.contains("call depth limit")));
+
+        for _ in 0..(MAX_CALL_DEPTH * 2) {
+            if !vm.instances().iter().any(|i| i.event == 1) {
+                break;
+            }
+            vm.step_frame(&mut host);
+            assert!(vm.instances().iter().filter(|i| i.event == 1).count() <= MAX_CALL_DEPTH);
+            assert!(max_parent_chain(vm.instances()) <= MAX_CALL_DEPTH);
+        }
+
+        assert_eq!(
+            vm.instances().len(),
+            0,
+            "every coroutine in the chain must unwind and be reaped"
+        );
+        assert_eq!(
+            vm.vars.get(0),
+            MAX_CALL_DEPTH as i32,
+            "each of the MAX_CALL_DEPTH levels must run its post-call instruction once"
+        );
+        assert_eq!(
+            vm.vars.get(1),
+            77,
+            "an unrelated coroutine must keep running deterministically"
+        );
+        assert_eq!(
+            host.logs
+                .iter()
+                .filter(|(level, msg)| {
+                    *level == LogLevel::Error && msg.contains("call depth limit")
+                })
+                .count(),
+            1,
+            "the overflowing call is dropped once without retries: {:?}",
+            host.logs
+        );
+        assert!(!host
+            .logs
+            .iter()
+            .any(|(_, msg)| msg.contains("no waiting parent")));
+    }
+
+    #[test]
+    fn call_by_name_recursion_stops_at_max_call_depth() {
+        let recursive = event(
+            1,
+            "by_name_rec",
+            vec![
+                cmd(300, &[0, 0], &["by_name_rec"]),
+                cmd(121, &[2_000_002, 1, 0, 0x0100], &[]),
+            ],
+        );
+        let mut vm = vm_with(vec![recursive]);
+        let mut host = Recorder::default();
+        vm.start_event(1).expect("root event");
+
+        let r1 = vm.step_frame(&mut host);
+        assert_eq!(vm.instances().len(), MAX_CALL_DEPTH);
+        assert_eq!(max_parent_chain(vm.instances()), MAX_CALL_DEPTH);
+        assert!(r1
+            .notes
+            .iter()
+            .any(|note| note.contains("call depth limit")));
+
+        for _ in 0..(MAX_CALL_DEPTH * 2) {
+            if vm.instances().is_empty() {
+                break;
+            }
+            vm.step_frame(&mut host);
+            assert!(vm.instances().len() <= MAX_CALL_DEPTH);
+            assert!(max_parent_chain(vm.instances()) <= MAX_CALL_DEPTH);
+        }
+
+        assert!(vm.instances().is_empty());
+        assert_eq!(vm.vars.get(2), MAX_CALL_DEPTH as i32);
+        assert_eq!(
+            host.logs
+                .iter()
+                .filter(|(level, msg)| {
+                    *level == LogLevel::Error && msg.contains("call depth limit")
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn call_chain_of_exact_max_call_depth_completes_without_dropping() {
+        let mut events = Vec::with_capacity(MAX_CALL_DEPTH);
+        for id in 1..MAX_CALL_DEPTH {
+            let next_raw = 500_000 + (id as i32 + 1);
+            events.push(event(
+                id as u32,
+                &format!("chain_{id}"),
+                vec![
+                    cmd(210, &[next_raw, 0, 0], &[]),
+                    cmd(121, &[2_000_000, 1, 0, 0x0100], &[]),
+                ],
+            ));
+        }
+        events.push(event(
+            MAX_CALL_DEPTH as u32,
+            "chain_leaf",
+            vec![
+                cmd(180, &[1], &[]),
+                cmd(121, &[2_000_000, 1, 0, 0x0100], &[]),
+                cmd(172, &[], &[]),
+            ],
+        ));
+        let mut vm = vm_with(events);
+        let mut host = Recorder::default();
+        vm.start_event(1).expect("chain root");
+
+        let mut peak_instances = 0;
+        let mut peak_chain = 0;
+        for _ in 0..(MAX_CALL_DEPTH * 3) {
+            if vm.instances().is_empty() {
+                break;
+            }
+            let report = vm.step_frame(&mut host);
+            assert!(
+                report.notes.is_empty(),
+                "no call may be dropped: {report:?}"
+            );
+            peak_instances = peak_instances.max(vm.instances().len());
+            peak_chain = peak_chain.max(max_parent_chain(vm.instances()));
+        }
+
+        assert!(
+            vm.instances().is_empty(),
+            "chain must finish within frame bound"
+        );
+        assert_eq!(peak_instances, MAX_CALL_DEPTH);
+        assert_eq!(peak_chain, MAX_CALL_DEPTH);
+        assert_eq!(vm.vars.get(0), MAX_CALL_DEPTH as i32);
+        assert!(
+            host.logs.is_empty(),
+            "no diagnostics expected: {:?}",
+            host.logs
+        );
+    }
+
+    #[test]
+    fn shallow_nested_calls_still_run_normally_below_call_depth_limit() {
+        let outer = event(
+            10,
+            "outer",
+            vec![
+                cmd(121, &[2_000_000, 1, 0, 0], &[]),
+                cmd(210, &[500_011, 0, 0], &[]),
+                cmd(121, &[2_000_000, 100, 0, 0x0100], &[]),
+            ],
+        );
+        let middle = event(
+            11,
+            "middle",
+            vec![
+                cmd(210, &[500_012, 0, 0], &[]),
+                cmd(121, &[2_000_000, 10, 0, 0x0100], &[]),
+            ],
+        );
+        let inner = event(12, "inner", vec![cmd(121, &[2_000_000, 5, 0, 0x0100], &[])]);
+        let mut vm = vm_with(vec![outer, middle, inner]);
+        let mut host = Recorder::default();
+        vm.start_event(10).expect("outer event");
+
+        for _ in 0..12 {
+            let report = vm.step_frame(&mut host);
+            assert!(report.notes.is_empty());
+        }
+
+        assert_eq!(vm.vars.get(0), 116);
+        assert!(vm.instances().is_empty());
+        assert!(host.logs.is_empty());
+    }
+
+    #[test]
+    fn call_chain_len_is_bounded_on_parent_cycles() {
+        let node = event(1, "node", vec![cmd(180, &[100], &[])]);
+        let leaf = event(2, "leaf", vec![cmd(172, &[], &[])]);
+        let mut vm = vm_with(vec![node, leaf]);
+        let a = vm.start_event(1).expect("a");
+        let b = vm.start_event(1).expect("b");
+        let c = vm.start_event(1).expect("c");
+        vm.instance_mut(a).expect("a").parent = Some(c);
+        vm.instance_mut(b).expect("b").parent = Some(a);
+        vm.instance_mut(c).expect("c").parent = Some(b);
+        let before = vm.instances().len();
+
+        let mut host = Recorder::default();
+        let mut report = StepReport::default();
+        vm.spawn_child(0, 2, Vec::new(), Vec::new(), None, &mut host, &mut report);
+
+        assert_eq!(
+            vm.instances().len(),
+            before,
+            "cyclic chain at limit must not grow"
+        );
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("call depth limit")));
+        assert!(host
+            .logs
+            .iter()
+            .any(|(level, msg)| { *level == LogLevel::Error && msg.contains("call depth limit") }));
     }
 }

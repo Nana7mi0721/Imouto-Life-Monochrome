@@ -78,8 +78,8 @@ const ATTRIBUTE_DIRECTORY: u64 = 0x0010;
 /// `HuffmanEncodeKB` value meaning "no head/tail split" (`0xFF`).
 const HUFFMAN_KB_WHOLE: u8 = 0xFF;
 
-/// Read granularity for stored entries (`DXA_BUFFERSIZE`).
-const COPY_CHUNK: usize = 0x1000_0000;
+/// Chunk granularity for stored-entry copy and in-place decryption (64 KiB).
+const COPY_CHUNK: usize = 64 * 1024;
 
 /// Deepest directory nesting accepted, as a guard against a cyclic tree.
 const MAX_DEPTH: usize = 32;
@@ -676,18 +676,19 @@ impl DxArchive {
         }
 
         // Stored: validate the whole span before reserving `dest_size` bytes,
-        // then copy in buffer-sized chunks. The phase advances with the bytes
-        // already written, so a chunk boundary anywhere still works.
+        // then copy and decrypt each chunk in place without a staging buffer.
+        // The phase advances with the bytes already written, so a chunk
+        // boundary anywhere still works.
         let stored = self.body(entry.data_offset, entry.size)?;
-        let mut out = Vec::with_capacity(dest_size);
+        let mut out = vec![0u8; dest_size];
         let mut written = 0usize;
         while written < dest_size {
             let chunk = (dest_size - written).min(COPY_CHUNK);
-            let mut piece = stored[written..written + chunk].to_vec();
+            let dst = &mut out[written..written + chunk];
+            dst.copy_from_slice(&stored[written..written + chunk]);
             if let Some(key) = key.as_ref() {
-                key_conv(&mut piece, key, entry.size.wrapping_add(written as u64));
+                key_conv(dst, key, entry.size.wrapping_add(written as u64));
             }
-            out.extend_from_slice(&piece);
             written += chunk;
         }
         Ok(out)
@@ -1176,6 +1177,61 @@ mod tests {
             archive.read(&archive.entries()[1]).expect("second body"),
             b"xyz"
         );
+    }
+
+    #[test]
+    fn encrypted_stored_entries_decrypt_across_64kib_chunk_boundaries() {
+        assert_eq!(COPY_CHUNK, 64 * 1024);
+        const CRYPT_VERSION: u16 = 0x013A;
+        let key_string = key::mode_key(CRYPT_VERSION).expect("built-in v3.14 key string");
+        for size in [
+            COPY_CHUNK - 1,
+            COPY_CHUNK,
+            COPY_CHUNK + 1,
+            2 * 64 * 1024 + 123,
+        ] {
+            let plaintext: Vec<u8> = (0..size)
+                .map(|i| ((i * 197) ^ (i >> 5) ^ (i >> 11)) as u8)
+                .collect();
+            let mut bytes = v8_archive(&[("chunked.bin", &plaintext)]);
+            let plain_archive = DxArchive::open(&bytes).expect("open plaintext v8 archive");
+            let entry = plain_archive.entries()[0].clone();
+
+            let mut key_source = key_string.to_vec();
+            key_source.extend_from_slice(&entry.upper_name);
+            key_source.extend_from_slice(&entry.ancestor_names);
+            let file_key = key_create(&key_source);
+
+            let body_start = usize::try_from(entry.data_offset).expect("body offset fits usize");
+            key_conv(
+                &mut bytes[body_start..body_start + size],
+                &file_key,
+                entry.size,
+            );
+
+            let head_size = u32::from_le_bytes(bytes[4..8].try_into().expect("head size")) as usize;
+            key_conv(
+                &mut bytes[HEADER_SIZE..HEADER_SIZE + head_size],
+                &key_create(key_string),
+                0,
+            );
+            let flags = FLAG_NO_HEAD_PRESS | (u32::from(CRYPT_VERSION) << 16);
+            bytes[44..48].copy_from_slice(&flags.to_le_bytes());
+
+            let archive = DxArchive::open(&bytes).expect("open encrypted stored v8 archive");
+            assert!(archive.is_encrypted());
+            assert_eq!(archive.entries()[0].name, "chunked.bin");
+            let first = COPY_CHUNK.min(size);
+            assert_ne!(
+                &archive.data[body_start..body_start + first],
+                &plaintext[..first],
+                "stored body must be XOR-obfuscated on disk"
+            );
+            let decoded = archive
+                .read(&archive.entries()[0])
+                .expect("read encrypted stored body");
+            assert_eq!(decoded, plaintext, "round-trip mismatch for {size} bytes");
+        }
     }
 
     #[test]

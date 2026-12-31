@@ -167,9 +167,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
+    [ -f "$REPO/Cargo.toml" ] || die "cannot read [workspace.package] version: missing Cargo.toml at $REPO/Cargo.toml"
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/p' "$REPO/Cargo.toml" \
         | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n1)"
+        | head -n1)" || die "failed to parse [workspace.package] version from $REPO/Cargo.toml"
 fi
 [ -n "$VERSION" ] || die "cannot read [workspace.package] version from Cargo.toml"
 validate_version "$VERSION"
@@ -186,7 +187,7 @@ if [[ -z "$MARKETING_VERSION" && "$VERSION" =~ ^([0-9]+\.[0-9]+)(-|$) ]]; then
     MARKETING_VERSION="${BASH_REMATCH[1]}.0"
 fi
 if [ -z "$MARKETING_VERSION" ]; then
-    MARKETING_VERSION="0.1.5"
+    die "cannot derive MARKETING_VERSION from version: $VERSION"
 fi
 BUILD_NUMBER="$("$PYTHON_BIN" - "$VERSION" <<'PY'
 import re

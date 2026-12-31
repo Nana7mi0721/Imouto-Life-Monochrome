@@ -34,6 +34,7 @@ pub mod gamepad;
 pub mod input;
 pub mod ios_display;
 pub mod ios_entry;
+pub(crate) mod json_util;
 pub mod lifecycle;
 pub mod localclock;
 pub mod mobile_host;

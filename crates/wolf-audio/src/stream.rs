@@ -21,9 +21,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 
 use crate::decode::{
-    check_stream_format, normalize_nonstandard_pcm_wav_slice, open_file_media_source,
-    read_loop_tags, validate_channel_count, validate_sample_rate, MAX_CHANNELS,
-    MAX_CONSECUTIVE_NON_PROGRESS,
+    check_stream_format, downmix_channel, normalize_nonstandard_pcm_wav_slice,
+    open_file_media_source, read_loop_tags, validate_channel_count, validate_sample_rate,
+    MAX_CHANNELS, MAX_CONSECUTIVE_NON_PROGRESS,
 };
 use crate::AudioError;
 
@@ -1165,18 +1165,18 @@ impl StreamVoiceSource {
         }
     }
 
-    /// Linearly interpolated sample for output channel `out_ch`.
-    pub(crate) fn sample(&self, out_ch: usize) -> f32 {
-        if !self.has_curr {
+    /// Linearly interpolated sample for output channel `out_ch` of an `out_channels`-channel
+    /// output frame; source channels are mapped with the shared downmix rules.
+    pub(crate) fn sample(&self, out_ch: usize, out_channels: usize) -> f32 {
+        if !self.has_curr || out_channels == 0 {
             return 0.0;
         }
-        let src_ch = if self.channels == 1 {
-            0
+        let s0 = downmix_channel(&self.curr[..self.channels], out_ch, out_channels);
+        let s1 = if self.has_next {
+            downmix_channel(&self.next[..self.channels], out_ch, out_channels)
         } else {
-            out_ch.min(self.channels - 1)
+            s0
         };
-        let s0 = self.curr[src_ch];
-        let s1 = if self.has_next { self.next[src_ch] } else { s0 };
         s0 + (s1 - s0) * (self.frac as f32)
     }
 
@@ -1735,7 +1735,7 @@ mod tests {
             t0.elapsed()
         );
         assert!(src.frac.is_finite() && (0.0..1.0).contains(&src.frac));
-        assert!(src.sample(0).is_finite());
+        assert!(src.sample(0, 1).is_finite());
 
         // Non-finite and negative steps must never hang or poison `frac`.
         for bad_step in [f64::INFINITY, f64::NAN, -100.0, 1e12] {
@@ -1745,13 +1745,134 @@ mod tests {
                 "frac poisoned after step {bad_step:?}: {}",
                 src.frac
             );
-            assert!(src.sample(0).is_finite());
+            assert!(src.sample(0, 1).is_finite());
         }
 
         drop(src);
         wait_for_decoder_exit(
             &exited,
             "non-looping decoder thread must exit within 2 s after drop",
+        );
+    }
+
+    #[test]
+    fn stream_voice_source_downmixes_stereo_and_preserves_passthrough() {
+        let pcm = vec![0i16; 8];
+        let wav = Arc::new(wav_bytes_with_fmt_size(&pcm, 48_000, 2, 16));
+        let stream = StreamingAudio::open_bytes(wav, Some("wav"), false, 9_101)
+            .expect("open stereo stream for downmix test");
+        let exited = stream.decoder_thread_exited_handle();
+        let mut src = StreamVoiceSource::new(stream);
+
+        src.channels = 2;
+        src.curr = [0.0; MAX_CHANNELS as usize];
+        src.curr[0] = 0.8;
+        src.curr[1] = 0.2;
+        src.has_curr = true;
+        src.has_next = false;
+        src.frac = 0.0;
+        assert!((src.sample(0, 1) - (0.8f32 + 0.2) * 0.5).abs() < 1e-6);
+        assert!((src.sample(0, 1) - 0.5).abs() < 1e-6);
+
+        src.curr[0] = 1.0;
+        src.curr[1] = -1.0;
+        assert_eq!(src.sample(0, 1), 0.0);
+
+        src.curr[0] = 0.2;
+        src.curr[1] = 0.4;
+        src.next = [0.0; MAX_CHANNELS as usize];
+        src.next[0] = 0.4;
+        src.next[1] = 0.6;
+        src.has_next = true;
+        src.frac = 0.5;
+        assert!((src.sample(0, 1) - 0.4).abs() < 1e-6);
+
+        src.curr[0] = 0.25;
+        src.curr[1] = -0.75;
+        src.has_next = false;
+        src.frac = 0.0;
+        assert_eq!(src.sample(0, 2), 0.25);
+        assert_eq!(src.sample(1, 2), -0.75);
+
+        src.channels = 1;
+        src.curr[0] = 0.4;
+        assert_eq!(src.sample(0, 2), 0.4);
+        assert_eq!(src.sample(1, 2), 0.4);
+
+        src.channels = 4;
+        src.curr[..4].copy_from_slice(&[0.2, 0.4, 0.6, 0.8]);
+        assert!((src.sample(0, 1) - 0.5).abs() < 1e-6);
+        assert!((src.sample(0, 2) - 0.4).abs() < 1e-6);
+        assert!((src.sample(1, 2) - 0.6).abs() < 1e-6);
+        for ch in 0..4 {
+            assert_eq!(src.sample(ch, 4), src.curr[ch]);
+        }
+        assert_eq!(src.sample(0, 0), 0.0);
+
+        drop(src);
+        wait_for_decoder_exit(
+            &exited,
+            "stereo downmix stream decoder thread must exit within 2 s after drop",
+        );
+    }
+
+    #[test]
+    fn mixer_downmixes_stereo_sources_to_mono_for_buffered_and_streaming() {
+        let pairs: [(i16, i16); 32] = core::array::from_fn(|i| {
+            if i % 2 == 0 {
+                (26_214, 6_554)
+            } else {
+                (32_767, -32_767)
+            }
+        });
+        let pcm: Vec<i16> = pairs.into_iter().flat_map(|(l, r)| [l, r]).collect();
+        let wav = wav_bytes_with_fmt_size(&pcm, 48_000, 2, 16);
+
+        let decoded = crate::decode::decode_bytes_with_hint(wav.clone(), Some("wav"))
+            .expect("decode stereo wav");
+        assert_eq!(decoded.channels, 2);
+        let mut mono_buffered = Mixer::new(48_000, 1);
+        mono_buffered.play_bgm(decoded, false, 1.0);
+        let out = mono_buffered.render(8);
+        assert_eq!(out.len(), 8);
+        for pair in 0..4 {
+            assert!((out[pair * 2] - 0.5).abs() < 1e-6, "pair {pair}: {out:?}");
+            assert!(out[pair * 2 + 1].abs() < 1e-6, "pair {pair}: {out:?}");
+        }
+
+        let mut stereo_buffered = Mixer::new(48_000, 2);
+        let decoded_stereo = crate::decode::decode_bytes_with_hint(wav.clone(), Some("wav"))
+            .expect("decode stereo wav");
+        stereo_buffered.play_bgm(decoded_stereo, false, 1.0);
+        let stereo_out = stereo_buffered.render(2);
+        let l0 = 26_214.0f32 / 32_768.0;
+        let r0 = 6_554.0f32 / 32_768.0;
+        assert!((stereo_out[0] - l0).abs() < 1e-6);
+        assert!((stereo_out[1] - r0).abs() < 1e-6);
+        assert!((stereo_out[2] - 32_767.0 / 32_768.0).abs() < 1e-6);
+        assert!((stereo_out[3] - -32_767.0 / 32_768.0).abs() < 1e-6);
+
+        let stream = StreamingAudio::open_bytes(Arc::new(wav), Some("wav"), false, 9_102)
+            .expect("open stereo stream");
+        let exited = stream.decoder_thread_exited_handle();
+        let mut mono_streaming = Mixer::new(48_000, 1);
+        mono_streaming.play_bgm_stream(stream, 1.0, 0, 1.0);
+        let streamed = mono_streaming.render(8);
+        assert_eq!(streamed.len(), 8);
+        for pair in 0..4 {
+            assert!(
+                (streamed[pair * 2] - 0.5).abs() < 1e-6,
+                "streaming pair {pair}: {streamed:?}"
+            );
+            assert!(
+                streamed[pair * 2 + 1].abs() < 1e-6,
+                "streaming pair {pair}: {streamed:?}"
+            );
+        }
+        drop(mono_streaming);
+        wait_for_decoder_exit(
+            &exited,
+            "streaming downmix decoder thread must exit within 2 s after drop",
         );
     }
 
