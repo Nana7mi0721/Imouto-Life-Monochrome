@@ -408,7 +408,7 @@ class LinuxTests(unittest.TestCase):
     def test_cargo_build_dir_hard_link_accepted_and_stray_link_rejected(self):
         profile = self.work / "cargo-build-dir"
         exe = profile / "wolf-shell"
-        internal = profile / "build/wolf-shell/0123456789abcdef/out/wolf-shell"
+        internal = profile / "build/wolf-shell/0123456789abcdef/out/wolf_shell"
         internal.parent.mkdir(parents=True)
         exe.write_bytes(b"bin")
         os.link(exe, internal)

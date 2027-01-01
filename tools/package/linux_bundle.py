@@ -105,7 +105,7 @@ def _matches_cargo_link(path: Path, info: os.stat_result) -> bool:
             if os.path.lexists(out_dir):
                 safe_stat(out_dir, directory=True)
             for item in candidates.iterdir():
-                if item.name != path.name and not item.name.startswith("wolf_shell-"):
+                if item.name not in (path.name, "wolf_shell") and not item.name.startswith("wolf_shell-"):
                     continue
                 item_stat = item.lstat()
                 if (
