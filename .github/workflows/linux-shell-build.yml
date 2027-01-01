@@ -136,6 +136,7 @@ jobs:
           ls -la work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/ || true
           if [[ -f work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell ]]; then
             stat work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell
+            find work/out/linux-target -samefile work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell 2>/dev/null || true
             readelf -h work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell | head -n 25
           fi
 

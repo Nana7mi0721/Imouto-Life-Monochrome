@@ -78,6 +78,45 @@ def absolute(path) -> Path:
     return Path(raw).absolute()
 
 
+def _matches_cargo_link(path: Path, info: os.stat_result) -> bool:
+    deps = path.parent / "deps"
+    if os.path.lexists(deps):
+        safe_stat(deps, directory=True)
+        return any(
+            not stat.S_ISLNK(p.lstat().st_mode) and os.path.samestat(info, p.lstat())
+            for p in deps.glob("wolf_shell-*")
+        )
+    build_root = path.parent / "build"
+    if not os.path.lexists(build_root):
+        return False
+    safe_stat(build_root, directory=True)
+    for unit in build_root.iterdir():
+        if unit.name != path.name and not unit.name.startswith(f"{path.name}-"):
+            continue
+        if stat.S_ISLNK(unit.lstat().st_mode) or not stat.S_ISDIR(unit.lstat().st_mode):
+            continue
+        safe_stat(unit, directory=True)
+        for sub in unit.iterdir():
+            if stat.S_ISLNK(sub.lstat().st_mode) or not stat.S_ISDIR(sub.lstat().st_mode):
+                continue
+            safe_stat(sub, directory=True)
+            out_dir = sub / "out"
+            candidates = out_dir if os.path.lexists(out_dir) else sub
+            if os.path.lexists(out_dir):
+                safe_stat(out_dir, directory=True)
+            for item in candidates.iterdir():
+                if item.name != path.name and not item.name.startswith("wolf_shell-"):
+                    continue
+                item_stat = item.lstat()
+                if (
+                    not stat.S_ISLNK(item_stat.st_mode)
+                    and stat.S_ISREG(item_stat.st_mode)
+                    and os.path.samestat(info, item_stat)
+                ):
+                    return True
+    return False
+
+
 def safe_stat(path: Path, *, directory=False, cargo=False) -> os.stat_result:
     info = path.lstat()
     require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
@@ -87,12 +126,9 @@ def safe_stat(path: Path, *, directory=False, cargo=False) -> os.stat_result:
     else:
         require(stat.S_ISREG(info.st_mode), "expected a regular file")
         if info.st_nlink != 1:
-            # Cargo can link the target to its one internal hashed executable.
+            # Cargo links the top-level binary to its internal hashed executable.
             require(cargo and info.st_nlink == 2, "hard links are not allowed")
-            deps = path.parent / "deps"
-            safe_stat(deps, directory=True)
-            require(any(os.path.samestat(info, p.lstat()) for p in deps.glob("wolf_shell-*")),
-                    "unexpected Cargo hard link")
+            require(_matches_cargo_link(path, info), "unexpected Cargo hard link")
     return info
 
 
@@ -1014,9 +1050,12 @@ def main(argv: list[str]) -> int:
         return 1
     except (OSError, ValueError, EOFError, struct.error, zlib.error, OverflowError, RecursionError) as error:
         tb = error.__traceback__
-        while tb is not None and tb.tb_next is not None:
+        local_tb = None
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename == __file__:
+                local_tb = tb
             tb = tb.tb_next
-        where = f" line {tb.tb_lineno}" if tb is not None else ""
+        where = f" line {local_tb.tb_lineno}" if local_tb is not None else ""
         code = f" errno={error.errno}" if isinstance(error, OSError) and error.errno is not None else ""
         print(
             f"error: {type(error).__name__}{where}{code}: check Linux inputs, permissions, Git metadata and tool responses",

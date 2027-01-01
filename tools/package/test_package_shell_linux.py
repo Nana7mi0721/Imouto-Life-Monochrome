@@ -405,6 +405,26 @@ class LinuxTests(unittest.TestCase):
             self.assertEqual(tg.getmember(f"{STEM}/{linux.ICON}").mode, 0o644)
             self.assertTrue(all(m.isfile() or m.isdir() for m in tg))
 
+    def test_cargo_build_dir_hard_link_accepted_and_stray_link_rejected(self):
+        profile = self.work / "cargo-build-dir"
+        exe = profile / "wolf-shell"
+        internal = profile / "build/wolf-shell/0123456789abcdef/out/wolf-shell"
+        internal.parent.mkdir(parents=True)
+        exe.write_bytes(b"bin")
+        os.link(exe, internal)
+        self.assertEqual(linux.safe_stat(exe, cargo=True).st_nlink, 2)
+        with self.assertRaises(linux.Invalid):
+            linux.safe_stat(exe, cargo=False)
+
+        stray_root = self.work / "cargo-stray-link"
+        stray_exe = stray_root / "wolf-shell"
+        stray_peer = stray_root / "unrelated"
+        stray_root.mkdir(parents=True)
+        stray_exe.write_bytes(b"bin")
+        os.link(stray_exe, stray_peer)
+        with self.assertRaises(linux.Invalid):
+            linux.safe_stat(stray_exe, cargo=True)
+
     def test_dirty_sources_and_missing_tools(self):
         self.fault = "dirty"
         self.cli("build", ok=False)
