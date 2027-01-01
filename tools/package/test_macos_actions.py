@@ -86,6 +86,7 @@ class MacosActionsTests(unittest.TestCase):
             }
             meta = (json.dumps(record) + "\n").encode("utf-8")
             (root / "wolf-shell").write_bytes(exe)
+            (root / "wolf-shell").chmod(0o755)
             (root / "build.json").write_bytes(meta)
             (root / "SHA256SUMS.txt").write_text(
                 f"{_sha256(exe)}  wolf-shell\n{_sha256(meta)}  build.json\n",
@@ -108,6 +109,7 @@ class MacosActionsTests(unittest.TestCase):
             bad_record = dict(record, executable_sha256=_sha256(ios_exe))
             bad_meta = (json.dumps(bad_record) + "\n").encode("utf-8")
             (root / "wolf-shell").write_bytes(ios_exe)
+            (root / "wolf-shell").chmod(0o755)
             (root / "build.json").write_bytes(bad_meta)
             (root / "SHA256SUMS.txt").write_text(
                 f"{_sha256(ios_exe)}  wolf-shell\n{_sha256(bad_meta)}  build.json\n",

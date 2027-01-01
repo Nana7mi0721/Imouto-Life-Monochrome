@@ -504,6 +504,9 @@ def fetch_binary_from_actions(
         log(f"下载 macOS 二进制 artifact: {artifact_name}")
         ios_actions._download_artifact(client, repo, artifact, zip_path)
         ios_actions.extract_zip_safely(zip_path, bin_dir)
+        exe_path = bin_dir / "wolf-shell"
+        if os.name != "nt" and exe_path.is_file():
+            exe_path.chmod(0o755)
     finally:
         if zip_path.exists():
             zip_path.unlink(missing_ok=True)
