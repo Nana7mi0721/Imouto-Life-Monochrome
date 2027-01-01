@@ -173,7 +173,7 @@ class ReleaseFourTests(unittest.TestCase):
 
     def test_four_platform_menu_routes_readonly_without_persisting_settings(self):
         opts = tui.Options(version=VERSION, verify_only=True)
-        with mock.patch("builtins.input", side_effect=["5", "", "0"]), \
+        with mock.patch("builtins.input", side_effect=["5", "9", "", "0", "0"]), \
                 mock.patch.object(tui, "collect_environment"), mock.patch.object(tui, "print_menu"), \
                 mock.patch.object(tui, "interactive_options", return_value=opts), \
                 mock.patch.object(tui, "run_profile", return_value=0) as run:

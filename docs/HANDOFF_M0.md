@@ -267,6 +267,8 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 ### 11.1 当前状态（2027-01-01）
 
+* **2027-01-01 发包控制台全面模块化重构为六端统一 TUI（`tools/package/tui/`）**　原 2,937 行单体 `tools/package_tui.py` 拆分为 9 个职责模块（`model` / `env` / `matrix` / `planner` / `runner` / `verify` / `ui` / `menu` / `cli`）+ 薄门面 `tools/package_tui.py`（~195 行，经 `set_host()` 保留既有 `mock.patch.object` 与 CLI 兼容），同时接入 `linux-ci`（Actions→Docker）、`macos-ci`（Actions→离线 `.app.zip`）、`release-six`（Windows 一机六端，支持 `--platforms` 与 `--reuse-latest`）、`--matrix` 六端状态与跨提交 SHA 差异告警表，以及修复原 `interactive_options("ohos")` 粘贴遗留的 `NameError`。`test_tui_six.py`（5/5）、`test_package_tui.py`（37/37）、`test_package_release_four.py`（12/12）、`test_package_multiplatform.py`（15/15）与 `release_audit --repo-scan`（`leaks=0`）全绿。
+
 * **2027-01-01 Linux（Actions → Docker）与 macOS（Actions → 离线 `.app.zip`）双端实包落地**　无 WSL 发行版、无 Mac 主机条件下分别补齐纯引擎 Actions 构建与本地离线封装链路，均**不上传 `work/Data`**、**不改动 `work/Data/Save/System.sav`（`aaf62fc5…`）**、**未创建 tag 或 Release**：
   - **Linux x86_64 正式双包**（`caac6d4` / `b288b87` / `4a2e0d0` / `d69ad14` / `3e2e462` / `ce491f9`）：新增 `.github/workflows/linux-shell-build.yml`（`ubuntu-22.04` / `glibc 2.35`，无 GTK + `xdg-portal` + `cargo tree` 守卫）、`tools/package/linux_actions.py`、`tools/package-shell-linux-ci.sh`、`tools/package/linux-packager/{Dockerfile,package-in-container.sh,README.md}`（`debian:bookworm-slim` 多阶段镜像 `imouto-linux-packager:latest` 压缩 **97.8 MB**，含非符号链接 `appimagetool`、静态 Type 2 `runtime-x86_64` 与 `file`），并在 `linux_bundle.py` 兼容 Cargo 新版 `build/wolf-shell*/<hash>/out/wolf_shell` 硬链接布局。Actions run #4（`53136553847`，`sha=3e2e462`）实测通过，本地容器封装并双重校验 `SHA256SUMS.txt`：
     - 输出：`work/out/dist/linux-shell/3e2e462999f0239081cd19229e037ea2583a67dc/0.2.0/`

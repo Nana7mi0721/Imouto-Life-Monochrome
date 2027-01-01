@@ -932,7 +932,7 @@ class PackageTuiTests(unittest.TestCase):
                 dry_run=True,
             )
 
-        inputs = iter(["4", "1", "", "1", "", "0", "0"])
+        inputs = iter(["5", "1", "", "1", "", "0", "0"])
         with (
             mock.patch.object(package_tui, "CONFIG_PATH", cfg_path),
             mock.patch.object(
@@ -1039,7 +1039,7 @@ class PackageTuiTests(unittest.TestCase):
         with redirect_stdout(buf):
             package_tui.render_dashboard(ui, package_tui.Options(version="0.1.6"), env_stub)
         rendered = buf.getvalue()
-        for label in ("版本与模式", "本机环境", "无损媒体缓存", "iOS 云端构建"):
+        for label in ("Windows", "Android", "iOS", "HarmonyOS", "Linux", "macOS"):
             self.assertIn(label, rendered)
         self.assertNotIn("Godot", rendered)
 
@@ -1053,7 +1053,7 @@ class PackageTuiTests(unittest.TestCase):
         ):
             rc = package_tui.interactive_loop(package_tui.Options(version="0.1.6"))
         self.assertEqual(rc, 0)
-        self.assertEqual(seen, [("release", True, True)])
+        self.assertEqual(seen, [("release-six", True, True)])
 
     def test_read_masked_secret_win32_behaviors(self) -> None:
         def run_sequence(keys: list[str]) -> tuple[str, str]:
@@ -1321,7 +1321,7 @@ class PackageTuiTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(package_tui.interactive_loop(opts), 0)
-        self.assertEqual(run.call_args.args[0], "release")
+        self.assertEqual(run.call_args.args[0], "release-six")
         self.assertTrue(run.call_args.args[1].dry_run)
         save.assert_not_called()
 

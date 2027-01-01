@@ -4487,3 +4487,9 @@ M0–M7 与 C 任务每一步的改动、验证数字与踩过的坑。它只记
     - `build-info.json`：`858` B，SHA-256 `80e9fb9fec75b27822a91a639dd891b8b968c7be22d06f8d07705270995bc8ab`（`format="unsigned-app-zip"`、`dmg_created=false`、`signing="unsigned"`、`notarized=false`）。
   - **Linux CI 回归修复**：`b0007b4` 的 `CI`（`53139509672`）仅 `Tooling unit tests` 挂在 `test_macos_actions.py:94`（Linux 下 `macos_bundle.check_binary` 严格校验 `0o755`，单测合成文件默认 `0o644`）。已在 `test_macos_actions.py` 补 `.chmod(0o755)`，并在 `macos_actions.py` `fetch_binary_from_actions` 解压后对非 Windows 主机补 `chmod(0o755)`。
   - **基线与门禁**：`work/Data/Save/System.sav` 保持 `AAF62FC54C1DF1EE63F3E5338B05EC349476346EC1A42B532C8CBA0E3B3D888D`；未上传 `work/Data`、未创建 tag 或 Release。Linux/macOS/HarmonyOS/iOS/Android 运行态验收维持 `needs-runtime`。
+
+* **2027-01-01 发包控制台全面模块化重构（`tools/package/tui/`）与六端统一入口**
+  - 原 2,937 行单体 `tools/package_tui.py` 拆分为 `tools/package/tui/{__init__,model,env,matrix,planner,runner,verify,ui,menu,cli}.py` + 薄门面 `tools/package_tui.py`（保留全部导出、CLI 参数与 `mock.patch.object(package_tui, ...)` 兼容）。
+  - 新增 `linux-ci`（调 `linux_actions.py`）、`macos-ci`（调 `macos_actions.py`）、`release-six` 宏（`windows`/`android`/`ios`/`ohos`/`linux-ci`/`macos-ci`，支持 `--platforms` 与 `--reuse-latest`）、`--skip-docker`/`--skip-pack`、`--matrix` 六端状态与跨提交 SHA 不一致告警表、Docker/OHOS/三端 Actions 工作流探测，并重做主菜单（`[1]` 六端构建、`[2]` 单平台、`[3]` 六端校验、`[4]` 改版本、`[5]` 高级菜单）与修复原 `interactive_options("ohos")` 粘贴遗留的 `NameError`。
+  - 顺手核验：`caf1ae2` 的 `CI`（run `53141465282`）7 个 job 全绿。
+  - 验证：`test_tui_six.py`（5/5）、`test_package_tui.py`（37/37）、`test_package_release_four.py`（12/12）、`test_package_multiplatform.py`（15/15）、`--matrix --dry-run`、`--profile release-six --reuse-latest --dry-run`、`release_audit.py --repo-scan`（`REPO_AUDIT_OK leaks=0`）全绿。
