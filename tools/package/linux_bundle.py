@@ -1012,8 +1012,16 @@ def main(argv: list[str]) -> int:
     except Invalid as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    except (OSError, ValueError, EOFError, struct.error, zlib.error, OverflowError, RecursionError):
-        print("error: check Linux inputs, permissions, Git metadata and tool responses", file=sys.stderr)
+    except (OSError, ValueError, EOFError, struct.error, zlib.error, OverflowError, RecursionError) as error:
+        tb = error.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        where = f" line {tb.tb_lineno}" if tb is not None else ""
+        code = f" errno={error.errno}" if isinstance(error, OSError) and error.errno is not None else ""
+        print(
+            f"error: {type(error).__name__}{where}{code}: check Linux inputs, permissions, Git metadata and tool responses",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

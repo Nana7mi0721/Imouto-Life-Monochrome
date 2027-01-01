@@ -26,6 +26,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  PYTHONUNBUFFERED: "1"
   WOLF_DATA_ROOT: ${{ github.workspace }}/work/out/no-data-for-tests
   WOLF_GAME_DIR: ${{ github.workspace }}/work/out/no-such-game
 
@@ -126,6 +127,17 @@ jobs:
 
       - name: Build wolf-shell release-dist binary
         run: bash tools/build-shell-linux.sh --version "${{ steps.meta.outputs.version }}"
+
+      - name: Inspect build directory on failure
+        if: failure()
+        run: |
+          set +e
+          ls -la work/out/ || true
+          ls -la work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/ || true
+          if [[ -f work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell ]]; then
+            stat work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell
+            readelf -h work/out/linux-target/x86_64-unknown-linux-gnu/release-dist/wolf-shell | head -n 25
+          fi
 
       - name: Write checksums and summary
         run: |
