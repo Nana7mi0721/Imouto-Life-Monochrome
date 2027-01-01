@@ -30,6 +30,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 git binutils desktop-file-utils squashfs-tools libglib2.0-0 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
+# appimagetool requires the `file` command for ELF/icon inspection.
+RUN apt-get update && apt-get install -y --no-install-recommends file \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=tools /opt/appimagetool /opt/appimagetool
 COPY --from=tools /opt/appimage/runtime-x86_64 /opt/appimage/runtime-x86_64
 COPY package-in-container.sh /usr/local/bin/package-in-container.sh
