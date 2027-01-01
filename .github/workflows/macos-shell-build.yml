@@ -1,0 +1,180 @@
+name: macos-shell-build
+run-name: macos-shell-build ${{ inputs.request_id || 'manual' }} ${{ inputs.version || 'workspace' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Candidate package version (blank = Cargo.toml workspace version)"
+        required: false
+        default: ""
+        type: string
+      request_id:
+        description: "Optional caller request id shown in the run title"
+        required: false
+        default: "manual"
+        type: string
+      expected_sha:
+        description: "Optional full 40-hex Git SHA check (blank = current ref HEAD)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUNBUFFERED: "1"
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  WOLF_DATA_ROOT: ${{ github.workspace }}/work/out/no-data-for-tests
+  WOLF_GAME_DIR: ${{ github.workspace }}/work/out/no-such-game
+
+jobs:
+  build:
+    name: Build macOS arm64 wolf-shell (release-dist, unsigned)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies and macOS release-dist target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/aarch64-apple-darwin/release-dist/
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-release-dist-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-macos-release-dist-
+
+      - name: Verify native arm64 toolchain and host macOS SDK
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          sw_vers | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "macOS SDK: $(xcrun --show-sdk-version)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve candidate identity
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SHA: ${{ inputs.expected_sha }}
+          INPUT_REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          set -euo pipefail
+          REQUEST_ID="${INPUT_REQUEST_ID:-manual}"
+          [[ "$REQUEST_ID" =~ ^[0-9A-Za-z_-]{1,64}$ ]]
+          SHA="$(git rev-parse --verify HEAD)"
+          test "$SHA" = "$GITHUB_SHA"
+          if [[ -n "$INPUT_SHA" ]]; then
+            [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$SHA" = "$INPUT_SHA"
+          fi
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          section = text.partition("[workspace.package]")[2].partition("\n[")[0]
+          match = re.search(r"^version\s*=\s*\"([^\"]+)\"", section, re.M)
+          assert match, "missing workspace version"
+          print(match.group(1))
+          ')"
+          fi
+          [[ "$VERSION" =~ ^[0-9]{1,5}(\.[0-9]{1,5}){2}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]
+          BUILD_ID="imouto/$SHA/$VERSION/"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "IMOUTO_BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "macOS candidate $BUILD_ID (request $REQUEST_ID, run $GITHUB_RUN_ID)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build wolf-shell release-dist binary
+        run: bash tools/build-shell-macos.sh --version "${{ steps.meta.outputs.version }}"
+
+      - name: Inspect Mach-O metadata, write build.json and checksums
+        env:
+          META_SHA: ${{ steps.meta.outputs.sha }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out_dir="work/out/macos-shell/${META_SHA}/${META_VERSION}"
+          exe="$out_dir/wolf-shell"
+          test -x "$exe"
+          file "$exe" | tee -a "$GITHUB_STEP_SUMMARY"
+          otool -L "$exe" | tee "$out_dir/.otool.txt" >> "$GITHUB_STEP_SUMMARY"
+          if codesign -dv --verbose=2 "$exe" > "$out_dir/.codesign.txt" 2>&1; then
+            cat "$out_dir/.codesign.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "codesign: none" > "$out_dir/.codesign.txt"
+          fi
+          python3 - "$out_dir" "$META_SHA" "$META_VERSION" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys
+          out_dir = pathlib.Path(sys.argv[1])
+          sha, version = sys.argv[2], sys.argv[3]
+          exe = out_dir / "wolf-shell"
+          digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+          host_macos = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
+          sdk_version = subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip()
+          otool_lines = [
+              line.strip().split(" (", 1)[0]
+              for line in (out_dir / ".otool.txt").read_text(encoding="utf-8").splitlines()[1:]
+              if line.strip()
+          ]
+          cs_text = (out_dir / ".codesign.txt").read_text(encoding="utf-8")
+          record = {
+              "schema": "imouto-macos-build-v1",
+              "target": "aarch64-apple-darwin",
+              "architecture": "arm64",
+              "minimum_macos": "11.0",
+              "git_sha": sha,
+              "version": version,
+              "build_id": f"imouto/{sha}/{version}/",
+              "executable_sha256": digest,
+              "executable_size": exe.stat().st_size,
+              "build_host_macos": host_macos,
+              "sdk_version": sdk_version,
+              "linker_signed": "flags=0x20002(adhoc,linker-signed)" in cs_text or "adhoc" in cs_text.lower(),
+              "dylibs": otool_lines,
+          }
+          (out_dir / "build.json").write_text(
+              json.dumps(record, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          rm -f "$out_dir/.otool.txt" "$out_dir/.codesign.txt"
+          (cd "$out_dir" && shasum -a 256 wolf-shell build.json > SHA256SUMS.txt)
+          cat "$out_dir/build.json" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out_dir/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS wolf-shell binary artifact (no game data)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ImoutoLife-${{ steps.meta.outputs.version }}-shell-macos-arm64-bin
+          path: |
+            work/out/macos-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/wolf-shell
+            work/out/macos-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/build.json
+            work/out/macos-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
