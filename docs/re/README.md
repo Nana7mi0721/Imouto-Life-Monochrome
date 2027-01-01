@@ -27,5 +27,5 @@
 - 与 `../research/` 的分工：research 是**外部资料**（含已被本作实测推翻的条目），
   re 是**原版二进制与数据的取证**。两者都不与规范文档混放。
   注意 `docs/research/` 已被 `.gitignore` 屏蔽（本地工作区），其中入库的只有
-  [../research/M7_PRNG.md](../research/M7_PRNG.md) 与
-  [../research/media_delta_compression_standard_feasibility.md](../research/media_delta_compression_standard_feasibility.md)。
+  `docs/research/M7_PRNG.md` 与
+  `docs/research/media_delta_compression_standard_feasibility.md`。

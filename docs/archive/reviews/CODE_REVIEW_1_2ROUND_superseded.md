@@ -1,5 +1,5 @@
 > **归档说明（2026-11-12）**：本文件是第一、二轮审查的单行本，已被
-> [`docs/reviews/CODE_REVIEW_4ROUND.md`](../../reviews/CODE_REVIEW_4ROUND.md)
+> `docs/reviews/CODE_REVIEW_4ROUND.md`
 > （第一至四轮完整版，含 BUG-41..48）完整收录。
 > 仅作证据链保留，不再作为现行依据；行号与结论以现行报告和实测为准。
 

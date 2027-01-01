@@ -1,6 +1,6 @@
 # 《妹！生活 ～単色～》Godot 复刻版 UI 与交互问题排查及修复方案报告
 
-> **归档说明（2026-11-18）**：本文为Godot 复刻版 UI 与交互问题排查方案，内容已被 [`docs/reviews/CODE_REVIEW_4ROUND.md`](../reviews/CODE_REVIEW_4ROUND.md) 取代，
+> **归档说明（2026-11-18）**：本文为Godot 复刻版 UI 与交互问题排查方案，内容已被 `docs/reviews/CODE_REVIEW_4ROUND.md` 取代，
 > 仅作证据链追溯，**不再代表当前工程事实**。文中行号、计数与结论可能已过时，
 > 引用前请先核对现行文档。
 

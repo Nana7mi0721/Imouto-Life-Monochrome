@@ -1,6 +1,6 @@
 # T12 性能补丁与 BUG-20..24 双台账收口 —— 会话存档（2026-11-13）
 
-> **归档说明（2026-11-18）**：本文为2026-11-13 的 T12 性能补丁与双台账收口会话存档，内容已被 [`docs/HANDOFF_M0.md`](../HANDOFF_M0.md) 与 [`docs/reviews/AUDIT_REBUILD_FIX_REPORT.md`](../reviews/AUDIT_REBUILD_FIX_REPORT.md) 取代，
+> **归档说明（2026-11-18）**：本文为2026-11-13 的 T12 性能补丁与双台账收口会话存档，内容已被 [`docs/HANDOFF_M0.md`](../HANDOFF_M0.md) 与 `docs/reviews/AUDIT_REBUILD_FIX_REPORT.md` 取代，
 > 仅作证据链追溯，**不再代表当前工程事实**。文中行号、计数与结论可能已过时，
 > 引用前请先核对现行文档。
 

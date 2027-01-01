@@ -26,14 +26,14 @@ graph LR
 
 ## 0.1 本地工作区（不入库）
 
-以下目录被 `.gitignore` 屏蔽，只存在于本机：**新增文件不入库**，但目录里**已入库的现行文档仍随仓库分发**，
-历史细节也按 AGENTS.md 约定留在本地。引用它们时写明"本地留存"，不要让读者以为克隆后能看到。
+以下目录被 `.gitignore` 屏蔽，**全部内容仅存在于本机，不随 git 仓库追踪或分发**。
+历史细节按 AGENTS.md 约定留在本地；引用它们时写明"本地留存"，不要让读者以为克隆后能看到。
 
 | 目录 | 性质 | 入库内容 |
 |---|---|---|
-| `plans/` | 方案与工单工作区 | 现行设计方案（3 篇） |
-| `reviews/` | 审查与修复台账工作区 | 主审查源、修复交接、历轮 FIX_REPORT |
-| `research/` | 调研与实证工作区 | `M7_PRNG.md`、`media_delta_compression_standard_feasibility.md` |
+| `plans/` | 方案与工单工作区 | 无（仅本机留存） |
+| `reviews/` | 审查与修复台账工作区 | 无（仅本机留存） |
+| `research/` | 调研与实证工作区 | 无（仅本机留存） |
 | `攻略文档/` | 网友攻略原始素材 | 无（结论已折算进 `guide/`） |
 | `相关链接.txt` | 外部链接清单 | 无（私密链接表） |
 
@@ -66,14 +66,14 @@ graph LR
 
 ---
 
-## 2. 架构方案与演进规划（[plans/](plans/README.md)，本地工作区）
+## 2. 架构方案与演进规划（`docs/plans/README.md`，本地工作区）
 
 存放重大架构重构、功能演进、移动端移植及交互优化方案（RFC/Plan）：
 
-- [plans/README.md](plans/README.md) — 方案目录索引
-- [plans/android_ui_and_interaction_optimization_plan.md](plans/android_ui_and_interaction_optimization_plan.md) — 安卓端触控交互优化与缺陷修复方案（OPT-01~05, BUG-06）
-- [plans/new_features_ui_ux_design_spec.md](plans/new_features_ui_ux_design_spec.md) — 五项新增前端的验收契约（Backlog / QuickDock / QuickSettingsPanel / 显示辅助 / 触控反馈）
-- [plans/code_review_167841a8_and_creative_optimization_roadmap.md](plans/code_review_167841a8_and_creative_optimization_roadmap.md) — 无损差分 v2 验收报告 + 10 维度优化路线图
+- `docs/plans/README.md` — 方案目录索引
+- `docs/plans/android_ui_and_interaction_optimization_plan.md` — 安卓端触控交互优化与缺陷修复方案（OPT-01~05, BUG-06）
+- `docs/plans/new_features_ui_ux_design_spec.md` — 五项新增前端的验收契约（Backlog / QuickDock / QuickSettingsPanel / 显示辅助 / 触控反馈）
+- `docs/plans/code_review_167841a8_and_creative_optimization_roadmap.md` — 无损差分 v2 验收报告 + 10 维度优化路线图
 
 ---
 
@@ -118,34 +118,34 @@ graph LR
 
 ---
 
-## 6. 代码审查与修复总台账（[reviews/](reviews/README.md)，本地工作区）
+## 6. 代码审查与修复总台账（`docs/reviews/README.md`，本地工作区）
 
 系统性代码审查（Code Review）与缺陷闭环跟踪：
 
-- [reviews/README.md](reviews/README.md) — 审查台账总览
-- [reviews/CODE_REVIEW_4ROUND.md](reviews/CODE_REVIEW_4ROUND.md) — **第一至四轮审查总报告**（BUG-20..48 全量台账与架构建议）
-- [reviews/HANDOFF_DEEP_REVIEW_FIX.md](reviews/HANDOFF_DEEP_REVIEW_FIX.md) — 深度审查修复完成交接（T0–T11 落地证据与验证结果）
-- [reviews/TASKS_REMAINING_BUGS.md](reviews/TASKS_REMAINING_BUGS.md) — 缺陷任务卡分工与执行记录
-- [reviews/GEMINI_FULL_AUDIT_GUIDE.md](reviews/GEMINI_FULL_AUDIT_GUIDE.md) — 全量只读审计任务书
+- `docs/reviews/README.md` — 审查台账总览
+- `docs/reviews/CODE_REVIEW_4ROUND.md` — **第一至四轮审查总报告**（BUG-20..48 全量台账与架构建议）
+- `docs/reviews/HANDOFF_DEEP_REVIEW_FIX.md` — 深度审查修复完成交接（T0–T11 落地证据与验证结果）
+- `docs/reviews/TASKS_REMAINING_BUGS.md` — 缺陷任务卡分工与执行记录
+- `docs/reviews/GEMINI_FULL_AUDIT_GUIDE.md` — 全量只读审计任务书
 - **分轮次修复报告**：
-  - [AUDIT_2411996_FIX_REPORT.md](reviews/AUDIT_2411996_FIX_REPORT.md)
-  - [AUDIT_REBUILD_FIX_REPORT.md](reviews/AUDIT_REBUILD_FIX_REPORT.md)
-  - [GEMINI_REVIEW_1c76dcc_FIX_REPORT.md](reviews/GEMINI_REVIEW_1c76dcc_FIX_REPORT.md)
-  - [REVIEW_9a817e4_FIX_REPORT.md](reviews/REVIEW_9a817e4_FIX_REPORT.md)
-  - [LIVE_PLAY_FIX_REPORT.md](reviews/LIVE_PLAY_FIX_REPORT.md)
-  - [T13_UI_REGRESSION_AUDIT.md](reviews/T13_UI_REGRESSION_AUDIT.md)
-  - [code_review_c87462a2_rng_acceptance_FIX_REPORT.md](reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md)
-  - [code_review_f6881207_m8_ui_ux_FIX_REPORT.md](reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md)
-  - [code_review_fb7cab87_acceptance_FIX_REPORT.md](reviews/code_review_fb7cab87_acceptance_FIX_REPORT.md)
-  - [full_static_code_review_bee519fe_FIX_REPORT.md](reviews/full_static_code_review_bee519fe_FIX_REPORT.md)
-  - [full_codebase_deep_audit_d82037a_FIX_REPORT.md](reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md)
-  - [full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md](reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md)
-  - [lossless_delta_v2_media_compression_FIX_REPORT.md](reviews/lossless_delta_v2_media_compression_FIX_REPORT.md)
-  - [plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md](reviews/plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md)
-  - [rng_and_random_events_fidelity_audit_FIX_REPORT.md](reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md)
-  - [sensor_landscape_investigation_and_workorder_FIX_REPORT.md](reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md)
-  - [huacnlee_cargo_adoption_FIX_REPORT.md](reviews/huacnlee_cargo_adoption_FIX_REPORT.md)
-- **云端审计轮次**：[reviews/cloud_audit_2026-11-18_e716f08/](reviews/cloud_audit_2026-11-18_e716f08/)
+  - `docs/reviews/AUDIT_2411996_FIX_REPORT.md`
+  - `docs/reviews/AUDIT_REBUILD_FIX_REPORT.md`
+  - `docs/reviews/GEMINI_REVIEW_1c76dcc_FIX_REPORT.md`
+  - `docs/reviews/REVIEW_9a817e4_FIX_REPORT.md`
+  - `docs/reviews/LIVE_PLAY_FIX_REPORT.md`
+  - `docs/reviews/T13_UI_REGRESSION_AUDIT.md`
+  - `docs/reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md`
+  - `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`
+  - `docs/reviews/code_review_fb7cab87_acceptance_FIX_REPORT.md`
+  - `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`
+  - `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`
+  - `docs/reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md`
+  - `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`
+  - `docs/reviews/plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md`
+  - `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`
+  - `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`
+  - `docs/reviews/huacnlee_cargo_adoption_FIX_REPORT.md`
+- **云端审计轮次**：`docs/reviews/cloud_audit_2026-11-18_e716f08`
 
 ---
 
@@ -165,7 +165,7 @@ graph LR
 ## 8. 专项专题索引
 
 - **逆向工程底稿**：[re/README.md](re/README.md)；[EVENT_REACHABILITY.md](re/EVENT_REACHABILITY.md)（事件可达性）、[LAYOUT_METRICS.md](re/LAYOUT_METRICS.md)（布局与缩放几何）、[RUNTIME_CONSTANTS.md](re/RUNTIME_CONSTANTS.md)（运行时常量）、[SCREENSHOT_METRICS.md](re/SCREENSHOT_METRICS.md)（实机截图标定）、[TEXT_METRICS.md](re/TEXT_METRICS.md)（文本度量）、[TRANSITION.md](re/TRANSITION.md)（过渡与掩膜几何）
-- **调研与实验**：[research/README.md](research/README.md)（本地工作区）：入库部分为 [M7_PRNG.md](research/M7_PRNG.md)（零售 PRNG 实证）与 [media_delta_compression_standard_feasibility.md](research/media_delta_compression_standard_feasibility.md)（`WOLFDLT1` 标准包实测）；GPT 调研报告原文仅本机留存，采信/推翻清单见 [HANDOFF_M0.md](HANDOFF_M0.md) §7
+- **调研与实验**：`docs/research/README.md`（本地工作区）：入库部分为 `docs/research/M7_PRNG.md`（零售 PRNG 实证）与 `docs/research/media_delta_compression_standard_feasibility.md`（`WOLFDLT1` 标准包实测）；GPT 调研报告原文仅本机留存，采信/推翻清单见 [HANDOFF_M0.md](HANDOFF_M0.md) §7
 - **多语言数据**：[translations/README.md](translations/README.md)（TSV 机制与中/英/日语言包）
 - **攻略叙述与数据定稿**：[guide/README.md](guide/README.md)（14 章叙述与数据定稿层）
 - **百科数据手册**：[wiki/README.md](wiki/README.md)（原百科层数据手册，九册制）

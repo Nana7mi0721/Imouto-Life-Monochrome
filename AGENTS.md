@@ -66,7 +66,7 @@ cd "$(git rev-parse --show-toplevel)" && source tools/env.sh >/dev/null 2>&1
 - 提交身份使用仓库本地已配置的维护者身份；不要把个人邮箱写进脚本、文档或示例命令。不要把提交身份配置成共享占位账号。
 - push：本机**直连 github.com:443 不通**（`git -c http.proxy= -c https.proxy= push` 会报 "Could not connect to server"），而全局配置的本地代理 `http://127.0.0.1:7890` **可用**：用 `git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push origin master`。推送后必须核对 `git status -sb` 显示 `master...origin/master`（无 ahead/behind）。
 - 不要提交 work/、tools/bin|cmake|ffmpeg、*.exe、*.wolf、*.keystore、*.jks、*.p12、*.mobileprovision、prt sc/、docs/相关链接.txt。
-- `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 是**本地工作区**（`.gitignore` 屏蔽）：新增文件不入库，已入库的现行文档仍需随仓库维护；被屏蔽目录里的旧文档直接删除，不要靠 `git add -f` 复活。
+- `docs/plans/`、`docs/reviews/`、`docs/research/`、`docs/攻略文档/` 是**纯本地工作区**（`.gitignore` 屏蔽，**全目录不入库、不追踪**）：历史文档仅保留在本机，不要靠 `git add -f` 重新入库。
 - 图标资源统一维护在 `crates/wolf-shell/assets/icons/`；`ios-shell/*.xcodeproj` 等生成物禁止提交。
 - 每推进一步在 docs/HANDOFF_PROGRESS.md 末尾追加一条进度（历史日志），并把当前状态同步到 docs/HANDOFF_M0.md §11.1（方便下次交接）；里程碑结束写对应的 docs/M*_*.md 说明。
 - 源码注释只保留约束型信息：不可违背的调用顺序、原版字节码/编码硬边界、平台 OS 限制与 `unsafe` 不变量。删除复述代码、历史排障日记、旧编号（`BUG-xx` / `T12` / `previous port`）和已下线机制名（如 `tenths UI`）；历史细节留在 `docs/reviews/`。原生菜单文本统一称 `12xxx save-grid`。
