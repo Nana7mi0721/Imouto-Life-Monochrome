@@ -14,7 +14,7 @@
 
 《妹！生活 ～単色～》（いぬすく 2019，WOLF RPG Editor，zh-CN 汉化 2.03）的高性能现代化跨平台重构工程。
 
-基于 **纯 Rust 字节码解释器** 与 **纯 Rust `wolf-shell`（`wgpu` + `winit`）跨平台宿主壳**，实现对原版底层逻辑与音画行为的高保真还原（标题界面像素一致度实测 **99.779%**），同时提供无级缩放、Windows / macOS / Linux（含 SteamOS / Steam Deck）/ Android / iOS / HarmonyOS NEXT 六端原生支持、Mod 补丁扩展及多语言流式本地化能力。
+基于 **纯 Rust 字节码解释器** 与 **纯 Rust `wolf-shell`（`wgpu` + `winit`）跨平台宿主壳**，实现对原版底层逻辑与音画行为的高保真还原（标题界面像素一致度实测 **99.779%**），同时提供无级缩放、Windows / macOS / Linux（含 SteamOS / Steam Deck）/ Android / iOS / HarmonyOS NEXT 六端原生支持及多语言流式本地化能力。
 
 > **当前状态（2027-01-01）**：GitHub Releases 最新已发布正式版仍为 **v0.1.5**；
 > `master` 主干 Workspace 版本为 **0.2.0**（基线 `a65a12a`，尚未公开发布），已完成六端适配、
@@ -51,9 +51,9 @@
 - **🎨 高保真渲染与安全边界**
   - 摆脱原版固定的 1024×576 分辨率束缚，支持任意窗口长宽比的无级平滑缩放与无边框全屏。
   - 精确还原原版渲染层级、Alpha 混合公式与文字排版（标题界面像素完全一致度达 **99.779%**）。
-  - 严格 `unsafe` 边界：`wolf-render`、`wolf-save`、`wolf-audio` 强制 `#![forbid(unsafe_code)]`（无锁安全 SPSC 环形缓冲），`wolf-shell` 强制 `#![deny(unsafe_code)]`（`platform_dialog.rs` 与 `gamepad.rs` 零 `unsafe`）。
+  - 严格 `unsafe` 边界：`wolf-format`、`wolf-vm`、`wolf-save`、`wolf-game`、`wolf-render`、`wolf-audio` 全部 6 个核心 crate 强制 `#![forbid(unsafe_code)]`（音频使用无锁安全 SPSC 环形缓冲），`wolf-shell` 强制 `#![deny(unsafe_code)]`（`platform_dialog.rs` 与 `gamepad.rs` 零 `unsafe`）。
 - **🎮 统一交互体验**
-  - **三端长按快进**：对话与转场均支持长按快进（移动端单指长按、桌面端鼠标左键长按 0.38s 触发）。
+  - **全端长按快进**：对话与转场均支持长按快进（移动端单指长按、桌面端鼠标左键长按 0.38s 触发）。
   - **移动端智能返回**：上下文感知单指双击返回（仅在非对话/非转场/非选项/非根标题菜单/非叠加界面下生效）与双指轻点取消。
   - **桌面手柄支持**：Windows / macOS / Linux（SteamOS / Steam Deck）通过 `gilrs` 驱动，内置 `1024×576` 右摇杆虚拟准星（`rfd`/`gilrs` 仅限桌面端依赖，零泄漏至 Android / iOS / OHOS）。
 - **💾 原版存档无缝互通**

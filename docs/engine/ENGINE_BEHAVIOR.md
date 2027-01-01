@@ -91,7 +91,7 @@
 
 ### 1.6 present / swapchain
 
-**范围提醒**：本节描述 `crates/wolf-render`（wgpu）离屏 capture 与 legacy playable 路径的呈现语义，**不是出货渲染栈**。出货包由 Godot 4.7.2 + `crates/wolf-gdext` 渲染（窗口/呈现/输入在 Godot 侧，格式/VM/存档/游戏层仍在 Rust 核心里，见 [../frontend/GODOT_MIGRATION.md](../frontend/GODOT_MIGRATION.md) §1）。本表其余行的「已实现」均指该 wgpu 路径已实现。
+**范围提醒**：本节描述 `crates/wolf-render`（wgpu）离屏 capture 与 legacy playable 路径的呈现语义（历史 Godot 4.7.2 + `crates/wolf-gdext` 出货路径及 `GODOT_MIGRATION.md` 已随主干切换至纯 Rust `wolf-shell` 后归档至本地 `work/backup/godot-legacy-c98fc04/`）。本表其余行的「已实现」均指该 wgpu 路径已实现。
 
 | 行为项 | 原版规则/常量 | 来源 | 现状 | 本仓库实现位置(文件:行) | 测量/核对方法 |
 |---|---|---|---|---|---|

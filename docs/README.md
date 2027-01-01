@@ -12,7 +12,7 @@ graph LR
     Root --> Plans["plans/ (架构与演进方案)"]
     Root --> Engine["engine/ (核心引擎规范)"]
     Root --> Frontend["frontend/ (纯 Rust wolf-shell)"]
-    Root --> Release["release/ (三端打包与资产)"]
+    Root --> Release["release/ (六端打包与资产)"]
     Root --> Reviews["reviews/ (审查与修复台账)"]
     Root --> Milestones["milestones/ (M0-M17 研发记录)"]
     Root --> RE["re/ (逆向工程底稿)"]

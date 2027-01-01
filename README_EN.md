@@ -14,7 +14,7 @@
 
 A high-performance, modern cross-platform reimplementation of *Imouto! Life ~Monochrome~* (inusuku 2019, WOLF RPG Editor).
 
-Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgpu` + `winit`) host shell**, reproducing the original engine's logic and audiovisual behavior with high fidelity (**99.779%** pixel match measured on the title screen) while supporting arbitrary viewport scaling, Windows / macOS / Linux (SteamOS / Steam Deck) / Android / iOS / HarmonyOS NEXT, mod patching, and runtime TSV localization.
+Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgpu` + `winit`) host shell**, reproducing the original engine's logic and audiovisual behavior with high fidelity (**99.779%** pixel match measured on the title screen) while supporting arbitrary viewport scaling, Windows / macOS / Linux (SteamOS / Steam Deck) / Android / iOS / HarmonyOS NEXT, and runtime TSV localization.
 
 > **Status (2027-01-01)**: the latest published GitHub Release tag remains **v0.1.5**.
 > On `master`, the workspace version is **0.2.0** (baseline `a65a12a`, not yet publicly released),
@@ -52,9 +52,9 @@ Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgp
 - **🎨 High-Fidelity Rendering & Strict `unsafe` Boundaries**
   - Break free from the fixed 1024x576 resolution with smooth arbitrary scaling and borderless fullscreen.
   - Pixel-accurate reproduction of rendering layers, alpha blending math, and typography (**99.779%** pixel match on the title screen).
-  - `#![forbid(unsafe_code)]` enforced in `wolf-render`, `wolf-save`, and `wolf-audio` (lock-free safe SPSC ring buffer); `#![deny(unsafe_code)]` enforced in `wolf-shell` (zero `unsafe` in `platform_dialog.rs` and `gamepad.rs`).
+  - `#![forbid(unsafe_code)]` enforced across all 6 core crates (`wolf-format`, `wolf-vm`, `wolf-save`, `wolf-game`, `wolf-render`, `wolf-audio`, including the lock-free safe SPSC audio ring buffer); `#![deny(unsafe_code)]` enforced in `wolf-shell` (zero `unsafe` in `platform_dialog.rs` and `gamepad.rs`).
 - **🎮 Unified Controls & UX**
-  - **3-platform hold-to-skip**: hold for 0.38 s to fast-forward dialogue and transitions (touch hold on mobile, left-mouse hold on desktop).
+  - **Cross-platform hold-to-skip**: hold for 0.38 s to fast-forward dialogue and transitions (touch hold on mobile, left-mouse hold on desktop).
   - **Mobile smart back gestures**: context-aware single-finger double-tap back (disabled during dialogue, transitions, choices, root title menu, overlays, and hold-skip) plus two-finger tap cancel.
   - **Desktop gamepad support**: Windows / macOS / Linux (SteamOS / Steam Deck) polling via `gilrs` with a 1024x576 virtual right-stick reticle (`rfd` and `gilrs` are strictly desktop-only dependencies with zero leakage to Android / iOS / OHOS).
 - **💾 Seamless Original Save Interoperability**
