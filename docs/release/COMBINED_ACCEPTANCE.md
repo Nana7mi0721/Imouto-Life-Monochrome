@@ -1,6 +1,6 @@
 # M12–M17 统一候选与验收准备
 
-> **最新状态口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）打包入口已整合至 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms` 与 `--reuse-latest`），包括 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。下文 2026-12-31 三端表格保留为历史实测证据，设备验收与发布闸门均未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
+> **最新状态口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）打包入口已整合至 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms` 与 `--reuse-latest`），包括 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。各端原生宿主位于 `platforms/{android,harmony,ios,linux,macos}/`，统一产物输出至顶层 gitignored `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`。下文 2026-12-31 三端表格保留为历史实测证据，设备验收与发布闸门均未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
 >
 > Windows 上六端使用 `release-six`（主菜单回车或 `1`）；三端使用 `release`；四端入口 `release-four` 保留用于原生 Linux 审计。Linux 可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查；CI + Docker 路径使用 `linux-shell-build.yml` + `tools/package/linux-packager/`。交互主菜单按 `5` 进入高级菜单。
 

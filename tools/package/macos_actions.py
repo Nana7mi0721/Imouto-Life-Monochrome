@@ -49,12 +49,12 @@ else:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORK_OUT = REPO_ROOT / "work" / "out"
 DEFAULT_BIN_ROOT = WORK_OUT / "macos-bin"
-DEFAULT_DIST_ROOT = WORK_OUT / "dist" / "macos-shell"
+DEFAULT_DIST_ROOT = REPO_ROOT / "dist"
 DEFAULT_DATA_ROOT = REPO_ROOT / "work" / "Data"
 WORKFLOW_FILE = "macos-shell-build.yml"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
-BUILD_INPUTS = ("Cargo.*", ".cargo", "crates", "tools", "macos-shell", "ios-shell/Assets.xcassets")
+BUILD_INPUTS = ("Cargo.*", ".cargo", "crates", "tools", "platforms/macos", "platforms/ios/Assets.xcassets")
 STORED_EXTENSIONS = frozenset({
     ".pak",
     ".ogg",
@@ -651,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
         repo = ios_actions.parse_repo_slug(args.repo)
         data_root = Path(args.data_root).resolve()
         system_save = Path(args.system_save).resolve() if args.system_save else None
-        out_dir = Path(args.out_root).resolve() / git_sha / version
+        out_dir = Path(args.out_root).resolve() / version / "macos"
         bin_dir = Path(args.bin_dir).resolve() if args.bin_dir else DEFAULT_BIN_ROOT / git_sha / version
 
         log(f"目标版本: {version} (build {build_number}), SHA: {git_sha[:12]}, 仓库: {repo}, 分支: {ref}")

@@ -27,7 +27,7 @@ const LOGIC_FRAME_NS: u64 = 16_667_000;
 pub enum RefreshPlatform {
     /// Windows, macOS, Linux desktop (`wolf-shell` wgpu).
     Desktop,
-    /// Android (`wolf-shell` + `android-shell` host).
+    /// Android (`wolf-shell` + `platforms/android` host).
     Android,
     /// iOS (`wolf-shell` + `wgpu` Metal).
     Ios,

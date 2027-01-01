@@ -167,13 +167,13 @@ class PlatformCiTests(unittest.TestCase):
         self.assertEqual(before, [CHECKOUT, RUST, "bash tools/build-shell-android.sh --check-only"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            wrapper = root / "android-shell/gradlew"
-            wrapper.parent.mkdir()
+            wrapper = root / "platforms/android/gradlew"
+            wrapper.parent.mkdir(parents=True)
             wrapper.write_bytes(b'#!/bin/sh\necho "$JAVA_HOME $IMOUTO_COMPILE_SDK $*"\n')
             wrapper.chmod(0o755)
             script = 'sdkmanager() { echo "sdk $*"; }\n' + kotlin
             options = dict(cwd=root, JAVA_HOME_17_X64="jdk17", ANDROID_HOME="sdk")
-            command = "-p android-shell --no-daemon :app:compileDebugKotlin"
+            command = "-p platforms/android --no-daemon :app:compileDebugKotlin"
             self.assertEqual(self.shell(script, **options), ["sdk platforms;android-35", f"jdk17 35 {command}"])
             for sdk in (36, 35):
                 jar = root / f"sdk/platforms/android-{sdk}/android.jar"
@@ -240,11 +240,11 @@ class PlatformCiTests(unittest.TestCase):
         ohos = '"orientation": "auto_rotation_landscape"\n'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest = root / "android-shell/app/src/main/AndroidManifest.xml"
-            plist = root / "ios-shell/Info.plist"
-            module = root / "harmony-shell/entry/src/main/module.json5"
+            manifest = root / "platforms/android/app/src/main/AndroidManifest.xml"
+            plist = root / "platforms/ios/Info.plist"
+            module = root / "platforms/harmony/entry/src/main/module.json5"
             manifest.parent.mkdir(parents=True)
-            plist.parent.mkdir()
+            plist.parent.mkdir(parents=True)
             module.parent.mkdir(parents=True)
             cases = [
                 (android, ios, ohos, True),

@@ -192,7 +192,7 @@ jobs:
               sdkmanager "platforms;android-35"
             fi
           fi
-          ./android-shell/gradlew -p android-shell --no-daemon :app:compileDebugKotlin
+          ./platforms/android/gradlew -p platforms/android --no-daemon :app:compileDebugKotlin
 
   ios-check:
     name: iOS arm64 Rust library
@@ -263,11 +263,11 @@ jobs:
       - name: Verify global engine redlines
         run: |
           set -euo pipefail
-          test "$(grep -c 'android:screenOrientation="sensorLandscape"' android-shell/app/src/main/AndroidManifest.xml)" -eq 1
-          test "$(grep -Eic 'screenOrientation="[^"]*(portrait)' android-shell/app/src/main/AndroidManifest.xml)" -eq 0
-          grep -Eq '<string>UIInterfaceOrientationLandscapeLeft</string>' ios-shell/Info.plist
-          grep -Eq '<string>UIInterfaceOrientationLandscapeRight</string>' ios-shell/Info.plist
-          grep -Eq '<key>CADisableMinimumFrameDurationOnPhone</key>' ios-shell/Info.plist
-          test "$(grep -Eic 'UIInterfaceOrientationPortrait' ios-shell/Info.plist)" -eq 0
-          test "$(grep -Ec '"orientation"[[:space:]]*:[[:space:]]*"auto_rotation_landscape"' harmony-shell/entry/src/main/module.json5)" -eq 1
-          test "$(grep -Eic '"orientation"[[:space:]]*:[[:space:]]*"[^"]*portrait' harmony-shell/entry/src/main/module.json5)" -eq 0
+          test "$(grep -c 'android:screenOrientation="sensorLandscape"' platforms/android/app/src/main/AndroidManifest.xml)" -eq 1
+          test "$(grep -Eic 'screenOrientation="[^"]*(portrait)' platforms/android/app/src/main/AndroidManifest.xml)" -eq 0
+          grep -Eq '<string>UIInterfaceOrientationLandscapeLeft</string>' platforms/ios/Info.plist
+          grep -Eq '<string>UIInterfaceOrientationLandscapeRight</string>' platforms/ios/Info.plist
+          grep -Eq '<key>CADisableMinimumFrameDurationOnPhone</key>' platforms/ios/Info.plist
+          test "$(grep -Eic 'UIInterfaceOrientationPortrait' platforms/ios/Info.plist)" -eq 0
+          test "$(grep -Ec '"orientation"[[:space:]]*:[[:space:]]*"auto_rotation_landscape"' platforms/harmony/entry/src/main/module.json5)" -eq 1
+          test "$(grep -Eic '"orientation"[[:space:]]*:[[:space:]]*"[^"]*portrait' platforms/harmony/entry/src/main/module.json5)" -eq 0

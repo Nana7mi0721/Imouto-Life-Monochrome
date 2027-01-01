@@ -140,7 +140,7 @@ class PackageTuiTests(unittest.TestCase):
         self.assertIn("--release", argv)
         self.assertNotIn("--debug", argv)
         self.assertIn("--out-dir", argv)
-        self.assertIn("work/out/dist/shell-android/0.1.6", argv)
+        self.assertIn("dist/0.1.6/android", argv)
         self.assertIn("--media-pak", argv)
         self.assertIn(package_tui.shell_path(pak), argv)
         self.assertIn("--skip-build", argv)
@@ -290,8 +290,9 @@ class PackageTuiTests(unittest.TestCase):
         )
         win_pak = (
             self.root
-            / "work/out/dist/shell"
+            / "dist"
             / ver
+            / "windows"
             / f"ImoutoLife-{ver}-shell-windows-amd64"
             / "Data/media.pak"
         )
@@ -332,8 +333,9 @@ class PackageTuiTests(unittest.TestCase):
                 )
                 packaged = (
                     self.root
-                    / "work/out/dist/shell"
+                    / "dist"
                     / ver
+                    / "windows"
                     / f"ImoutoLife-{ver}-shell-windows-amd64"
                     / "Data"
                 )
@@ -417,7 +419,7 @@ class PackageTuiTests(unittest.TestCase):
         self.assertIn("--release", by_profile["android"])
         self.assertNotIn("--debug", by_profile["android"])
         self.assertIn("--media-pak", by_profile["android"])
-        self.assertIn(f"work/out/dist/shell-android/{ver}", by_profile["android"])
+        self.assertIn(f"dist/{ver}/android", by_profile["android"])
         self.assertTrue(any("ios_actions.py" in arg for arg in by_profile["ios-actions"]))
         self.assertIn("--run-id", by_profile["ios-actions"])
         self.assertEqual(
@@ -427,13 +429,14 @@ class PackageTuiTests(unittest.TestCase):
         self.assertTrue(any("ios_inject_data.py" in arg for arg in by_profile["ios-inject"]))
         packaged_data = (
             self.root
-            / "work/out/dist/shell"
+            / "dist"
             / ver
+            / "windows"
             / f"ImoutoLife-{ver}-shell-windows-amd64"
             / "Data"
         )
         self.assertIn(str(packaged_data), by_profile["ios-inject"])
-        sums = self.root / "work/out/dist/shell-ios" / ver / "SHA256SUMS.txt"
+        sums = self.root / "dist" / ver / "ios" / "SHA256SUMS.txt"
         self.assertTrue(sums.is_file())
         self.assertNotIn(b"\r", sums.read_bytes())
         self.assertIn(
@@ -449,7 +452,7 @@ class PackageTuiTests(unittest.TestCase):
             command, = package_tui.build_commands("ios-inject", opts, "bash")
             output = Path(command.argv[command.argv.index("--out") + 1])
             self.assertEqual(output, package_tui._candidate_path("ios", opts))
-            self.assertEqual(output, self.root / "work/out/dist/shell-ios/0.2.0/ImoutoLife-0.2.0-shell-ios-arm64-full.ipa")
+            self.assertEqual(output, self.root / "dist/0.2.0/ios/ImoutoLife-0.2.0-shell-ios-arm64-full.ipa")
             self.assertNotEqual(output.parent, engine.parent)
 
     def test_missing_dispatch_record_or_download_receipt_stops_before_injection(self):
@@ -515,7 +518,7 @@ class PackageTuiTests(unittest.TestCase):
         self.assertIn("--out", inject.argv)
         expected_out = str(
             package_tui.REPO_ROOT
-            / "work/out/dist/shell-ios/0.1.6/ImoutoLife-0.1.6-shell-ios-arm64-full.ipa"
+            / "dist/0.1.6/ios/ImoutoLife-0.1.6-shell-ios-arm64-full.ipa"
         )
         self.assertIn(expected_out, inject.argv)
 
@@ -636,7 +639,7 @@ class PackageTuiTests(unittest.TestCase):
         engine = actions_dir / "ImoutoLife-0.1.6-shell-ios-arm64-unsigned.ipa"
         with zipfile.ZipFile(engine, "w") as archive:
             archive.writestr("Payload/Test.app/Info.plist", b"plist")
-        full = self.root / "dist/shell-ios/0.1.6/full.ipa"
+        full = self.root / "dist/0.1.6/ios/full.ipa"
         full.parent.mkdir(parents=True)
         with zipfile.ZipFile(full, "w") as archive:
             archive.writestr("Payload/Test.app/Info.plist", b"plist")
@@ -1287,7 +1290,7 @@ class PackageTuiTests(unittest.TestCase):
         fake_root = self.root / "ohos-audit-root"
         (fake_root / "tools").mkdir(parents=True)
         (fake_root / "tools/release_audit.py").write_text("", encoding="utf-8")
-        ohos_dir = fake_root / "work/out/dist/shell-ohos/0.2.0"
+        ohos_dir = fake_root / "dist/0.2.0/ohos"
         ohos_dir.mkdir(parents=True)
         calls: list[list[str]] = []
 
@@ -1308,6 +1311,7 @@ class PackageTuiTests(unittest.TestCase):
         self.assertEqual(failures, 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][calls[0].index("--platform") + 1], "ohos-shell")
+        self.assertIn(str(ohos_dir), calls[0])
 
     def test_dry_run_survives_main_menu_enter(self) -> None:
         opts = package_tui.Options(version="0.2.0", dry_run=True)
@@ -1383,9 +1387,9 @@ class PackageTuiTests(unittest.TestCase):
         fake_root = self.root / "audit-root"
         (fake_root / "tools").mkdir(parents=True)
         (fake_root / "tools/release_audit.py").write_text("", encoding="utf-8")
-        win_dir = fake_root / "work/out/dist/shell/0.1.6"
-        and_dir = fake_root / "work/out/dist/shell-android/0.1.6"
-        ios_dir = fake_root / "work/out/dist/shell-ios/0.1.6"
+        win_dir = fake_root / "dist/0.1.6/windows"
+        and_dir = fake_root / "dist/0.1.6/android"
+        ios_dir = fake_root / "dist/0.1.6/ios"
         for d in (win_dir, and_dir, ios_dir):
             d.mkdir(parents=True)
         ios_ipa = ios_dir / "ImoutoLife-0.1.6-shell-ios-arm64-full.ipa"
@@ -1452,12 +1456,12 @@ class PackageTuiTests(unittest.TestCase):
         data = self.root / "Data"
         (data / "BasicData").mkdir(parents=True)
         work = self.root / "work/out"
-        win_base = work / "dist/shell/0.2.0"
+        win_base = self.root / "dist/0.2.0/windows"
         stage = win_base / "ImoutoLife-0.2.0-shell-windows-amd64"
         (stage / "Data/Save").mkdir(parents=True)
         (stage / "Data/Save/System.sav").write_bytes(b"retail")
         (win_base / "ImoutoLife-0.2.0-shell-windows-amd64.zip").write_bytes(b"PK")
-        and_dir = work / "dist/shell-android/0.2.0"
+        and_dir = self.root / "dist/0.2.0/android"
         and_dir.mkdir(parents=True)
         (and_dir / "ImoutoLife-0.2.0-shell-android-arm64.apk").write_bytes(b"PK")
         opts = package_tui.Options(version="0.2.0", data_root=str(data))

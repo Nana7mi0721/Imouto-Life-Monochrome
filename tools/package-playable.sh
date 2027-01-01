@@ -27,7 +27,7 @@ VERSION=""
 DATA_ROOT="work/Data"
 MANIFEST="$REPO/tools/package/release-data.manifest"
 OUT_DIR=""
-ZIP_DIR="work/out/dist"
+ZIP_DIR=""
 SYSTEM_SAVE_OPT=""
 MAKE_ZIP=1
 SKIP_BUILD=0
@@ -40,8 +40,8 @@ Usage: tools/package-playable.sh [options]
 
   --version V        set version (default: [workspace.package] in Cargo.toml)
   --data-root DIR    unpacked game data folder (default: work/Data)
-  --out-dir DIR      package folder (default: work/out/dist/<version>-playable)
-  --zip-dir DIR      where to write the zip (default: work/out/dist)
+  --out-dir DIR      package folder (default: dist/<version>/playable)
+  --zip-dir DIR      where to write the zip (default: dist/<version>)
   --system-save FILE clean System.sav template (default: retail template,
                      then <data-root>/Save/System.sav)
   --no-zip           do not create a zip archive
@@ -86,6 +86,7 @@ abs_path() {
 }
 
 WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+DIST_ROOT="$(realpath -m -- "$REPO/dist")"
 
 is_windows_host() {
     case "$(uname -s 2>/dev/null || true)" in
@@ -101,21 +102,26 @@ require_under_work_out() {
     case "$target" in
         "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
             die "refusing $label at work/out root: $target" ;;
-        "$WORK_OUT_ROOT/"*)
+        "$DIST_ROOT"|"$DIST_ROOT/")
+            die "refusing $label at dist root: $target" ;;
+        "$WORK_OUT_ROOT/"*|"$DIST_ROOT/"*)
             return 0 ;;
     esac
     if is_windows_host; then
-        local root_lower target_lower
-        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        local work_lower dist_lower target_lower
+        work_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        dist_lower="$(printf '%s' "$DIST_ROOT" | tr '[:upper:]' '[:lower:]')"
         target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
         case "$target_lower" in
-            "$root_lower"|"$root_lower/")
+            "$work_lower"|"$work_lower/")
                 die "refusing $label at work/out root: $target" ;;
-            "$root_lower/"*)
+            "$dist_lower"|"$dist_lower/")
+                die "refusing $label at dist root: $target" ;;
+            "$work_lower/"*|"$dist_lower/"*)
                 return 0 ;;
         esac
     fi
-    die "refusing $label outside work/out: $target"
+    die "refusing $label outside dist or work/out: $target"
 }
 
 safe_rm_rf() {
@@ -168,7 +174,10 @@ DATA_ROOT="$(abs_path "$DATA_ROOT")"
 [ -f "$MANIFEST" ] || die "release manifest not found: $MANIFEST"
 
 if [ -z "$OUT_DIR" ]; then
-    OUT_DIR="$REPO/work/out/dist/$VERSION-playable"
+    OUT_DIR="$REPO/dist/$VERSION/playable"
+fi
+if [ -z "$ZIP_DIR" ]; then
+    ZIP_DIR="$REPO/dist/$VERSION"
 fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 ZIP_DIR="$(abs_path "$ZIP_DIR")"
@@ -288,7 +297,7 @@ if [ -e "$OUT_DIR" ]; then
         exit 2
     fi
     case "$OUT_DIR" in
-        "$REPO/work/out/"*) ;;
+        "$REPO/work/out/"*|"$REPO/dist/"*) ;;
         *)
             die "refusing to delete unexpected output folder: $OUT_DIR"
             ;;

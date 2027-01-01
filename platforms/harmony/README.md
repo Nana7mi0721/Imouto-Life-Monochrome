@@ -17,7 +17,7 @@ bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist
 bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist --game-data /path/to/Data
 ```
 
-省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release|release-dist`，默认 `release`，其中 `release-dist` 映射到 `hvigor` `buildMode=release`；可选 `--game-data <path>`、`--media-pak <file>`、`--no-media-pak`、`--keep-extra-fonts`、`--allow-empty-data`、`--keep-staged-rawfile`、`--dry-run`）会先执行离线探针，再将只读游戏资产暂存到 `harmony-shell/entry/src/main/resources/rawfile/wolf_data/`（自动生成 `_wolf_manifest.txt` 与无前导点的 `_wolf_stamp.txt` 内容摘要，避免 `hvigor` 资源编译器跳过 dotfile，并剔除玩家 `SaveData*.sav`），交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw` 产出未签名 `.hap`（规范发布归档位置为 `work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`），并可经 `release_audit.py --platform ohos-shell`（或 `--ohos-hap <file>`）与 `tools/package/artifact_verify.py`（`verify_ohos_hap`）完成包体与结构审计。
+省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release|release-dist`，默认 `release`，其中 `release-dist` 映射到 `hvigor` `buildMode=release`；可选 `--game-data <path>`、`--media-pak <file>`、`--no-media-pak`、`--keep-extra-fonts`、`--allow-empty-data`、`--keep-staged-rawfile`、`--dry-run`）会先执行离线探针，再将只读游戏资产暂存到 `platforms/harmony/entry/src/main/resources/rawfile/wolf_data/`（自动生成 `_wolf_manifest.txt` 与无前导点的 `_wolf_stamp.txt` 内容摘要，避免 `hvigor` 资源编译器跳过 dotfile，并剔除玩家 `SaveData*.sav`），交叉构建 `libwolf_shell.so` 并拷入 `platforms/harmony/entry/libs/arm64-v8a/`，最后调用 `hvigorw` 产出未签名 `.hap`（规范发布归档位置为 `dist/<version>/ohos/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`），并可经 `release_audit.py --platform ohos-shell`（或 `--ohos-hap <file>`）与 `tools/package/artifact_verify.py`（`verify_ohos_hap`）完成包体与结构审计。
 
 使用 Command Line Tools（将 `<command-line-tools-dir>` 替换为实际解压路径）时建议同时导出：
 ```bash
@@ -31,7 +31,7 @@ source tools/env.sh >/dev/null 2>&1
 注意：首次运行 `hvigorw` 需要下载 `pnpm@10.28.2` 至用户缓存（可配合 `HTTP_PROXY` / `HTTPS_PROXY`）。
 
 ### 正式宿主与 `release-dist` 闭环清单
-- 应用图标统一由 `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`），`tools/test_ohos_platform.py` 强制校验尺寸与零透明通道。
+- 应用图标统一由 `platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`），`tools/test_ohos_platform.py` 强制校验尺寸与零透明通道。
 - HarmonyOS Stage 模型：`EntryAbility` 双横屏锁枚举 `"auto_rotation_landscape"`，`compileSdkVersion` / `targetSdkVersion` 为 `"26.0.1"`，`compatibleSdkVersion` 为 `"6.0.0(20)"`。
 - 首次启动由 `crates/wolf-shell/src/ohos/staging.rs` 经 `librawfile.z.so` 在后台线程原子解压到 `<filesDir>/data/`，完成后原子写入 `<filesDir>/data/.staging_stamp`；`Save/System.sav` 采用 `preserve_if_exists = true`，绝不覆盖玩家存档。
 - 主循环由 `OH_NativeVSync`（60 Hz 逻辑限频 + `OH_NativeVSync_SetExpectedFrameRateRange` 帧率区间请求 + 100 ms 看门狗/16 ms 定时器回退）驱动 `ShellSession` + `OhosAudioBackend`（`on_interrupt` 仅执行无锁原子状态转移与静音标记，配合 `request_resume_after_interruption` 恢复）+ 共享 `mobile_touch::MobileTouchController`。

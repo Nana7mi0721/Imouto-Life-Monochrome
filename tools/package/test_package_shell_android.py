@@ -24,7 +24,7 @@ REPO_ROOT = PACKAGE_DIR.parents[1]
 SCRIPT_PATH = REPO_ROOT / "tools" / "package-shell-android.sh"
 MANIFEST_PATH = PACKAGE_DIR / "release-data.manifest"
 SYNTHETIC_SYSTEM = b"CLEAN-RETAIL-SYSTEM-SAVE-BYTES"
-ANDROID_APP_DIR = REPO_ROOT / "android-shell" / "app"
+ANDROID_APP_DIR = REPO_ROOT / "platforms" / "android" / "app"
 ANDROID_MAIN_DIR = ANDROID_APP_DIR / "src" / "main"
 ANDROID_RES_DIR = ANDROID_MAIN_DIR / "res"
 ANDROID_MANIFEST_PATH = ANDROID_MAIN_DIR / "AndroidManifest.xml"
@@ -113,7 +113,7 @@ class AndroidPackageFixture(unittest.TestCase):
         self.script = self.repo / "tools" / SCRIPT_PATH.name
         self.package = self.script.parent / "package"
         self.package.mkdir(parents=True)
-        self.app = self.repo / "android-shell" / "app"
+        self.app = self.repo / "platforms" / "android" / "app"
         self.assets = self.app / "src" / "main" / "assets"
         self.assets_data = self.assets / "Data"
         for rel in (
@@ -1080,7 +1080,7 @@ class PackageShellAndroidTests(AndroidPackageFixture):
 
     @contextmanager
     def _preserve_android_shell_outputs(self):
-        """Back up and restore android-shell jniLibs/build APK paths mutated by mock-Gradle tests."""
+        """Back up and restore platforms/android jniLibs/build APK paths mutated by mock-Gradle tests."""
         jnilibs_dir = self.app / "src" / "main" / "jniLibs"
         jnilibs_so = jnilibs_dir / "arm64-v8a" / "libwolf_shell.so"
         apk_outputs_dir = self.app / "build" / "outputs" / "apk"

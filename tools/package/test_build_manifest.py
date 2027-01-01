@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import os
 import plistlib
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -62,6 +64,7 @@ class BuildManifestTests(unittest.TestCase):
         with scratch() as directory:
             root = Path(directory)
             with build_manifest.package_lock(root):
+                self.assertTrue((root / "dist/.lock").is_file())
                 with self.assertRaises(build_manifest.ManifestError), build_manifest.package_lock(root):
                     self.fail("second batch acquired the workspace lock")
             with build_manifest.package_lock(root):
@@ -118,7 +121,7 @@ class BuildManifestTests(unittest.TestCase):
     def test_plan_advances_from_history_and_honours_android_override(self) -> None:
         with scratch() as directory:
             root = Path(directory)
-            history = root / "work/out/build-manifests/0.1.5"
+            history = root / "dist/0.1.5/manifests"
             history.mkdir(parents=True)
             (history / "old.json").write_text(
                 json.dumps(
@@ -150,7 +153,7 @@ class BuildManifestTests(unittest.TestCase):
             root = Path(directory)
             previous = {"windows": 201, "android": 201, "ios": 200}
             build_manifest._write_atomic(
-                root / "work/out/build-manifests/0.2.0-rc2/batch.json",
+                root / "dist/0.2.0-rc2/manifests/batch.json",
                 {
                     "schema": build_manifest.SCHEMA,
                     "version": "0.2.0-rc2",
@@ -174,12 +177,20 @@ class BuildManifestTests(unittest.TestCase):
                 with self.assertRaises(build_manifest.ManifestError):
                     build_manifest.plan(root, "0.2.0", ["android"], dry_run=True)
 
-    def test_plan_rejects_unknown_platform(self) -> None:
+    def test_plan_accepts_all_six_platforms_and_rejects_unknown_platform(self) -> None:
         with scratch() as directory, mock.patch.object(
             build_manifest, "git_sha", return_value="e" * 40
-        ):
+        ), mock.patch.object(os, "environ", {}):
+            root = Path(directory)
+            six = ("windows", "android", "ios", "macos", "linux", "ohos")
+            identity = build_manifest.plan(root, "0.2.0", six, dry_run=True)
+            self.assertEqual(set(identity.numbers), set(six))
+            self.assertEqual(
+                build_manifest.manifests_dir(root, "0.2.0"),
+                root / "dist/0.2.0/manifests",
+            )
             with self.assertRaises(build_manifest.ManifestError):
-                build_manifest.plan(Path(directory), "0.2.0", ["linux"], dry_run=True)
+                build_manifest.plan(root, "0.2.0", ["freebsd"], dry_run=True)
 
     def test_android_version_distinguishes_the_retail_baseline_from_a_debug_build(self):
         with (
@@ -258,7 +269,7 @@ class BuildManifestTests(unittest.TestCase):
             mock.patch.object(os, "environ", {"IMOUTO_VERSION_CODE": ""}),
         ):
             root = Path(directory)
-            path = root / "work/out/dist/shell-android/0.2.0" / identity.filename("android")
+            path = root / "dist/0.2.0/android" / identity.filename("android")
             path.parent.mkdir(parents=True)
             media = root / "media.pak"
             media.write_bytes(b"pak")
@@ -275,6 +286,7 @@ class BuildManifestTests(unittest.TestCase):
                 return build_manifest.verify(root, "0.2.0", {"android": path}, root, None, strict=True)
 
             batch = build_manifest.Batch(root, identity, root, None)
+            self.assertEqual(batch.path.parent, root / "dist/0.2.0/manifests")
             self.assertFalse(batch.permits_cached_media(media))
             write()
             with self.assertRaises(build_manifest.ManifestError):
@@ -331,6 +343,315 @@ class BuildManifestTests(unittest.TestCase):
             self.assertEqual(src.common, changed.common)
             self.assertEqual(src.fonts, changed.fonts)
             self.assertNotEqual(src.media_input_sha256, changed.media_input_sha256)
+
+    def test_macos_app_zip_and_dmg_manifest_roundtrip_and_tamper_detection(self) -> None:
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        identity = build_manifest.Identity("0.2.0", "a" * 40, {"macos": 201})
+        sources = build_manifest.Sources(
+            "b" * 64,
+            "c" * 64,
+            {"BasicData/Game.dat": digest(b"db"), "Save/System.sav": digest(b"sys")},
+            {"macos": {"ui.ttf": digest(b"font")}},
+            None,
+            {"Picture/bg.png": digest(b"png")},
+        )
+        macho = struct.pack("<II24x", 0xFEEDFACF, 0x0100000C) + identity.source_id.encode("ascii")
+        plist_bytes = plistlib.dumps({
+            "CFBundleIdentifier": "com.inusuku.imoutolife",
+            "CFBundleExecutable": "ImoutoLife",
+            "CFBundleShortVersionString": "0.2.0",
+            "CFBundleVersion": "201",
+            "ImoutoVersion": "0.2.0",
+            "ImoutoBuildID": identity.source_id,
+        })
+
+        # 1) Unsigned .app.zip + build-info.json
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value=identity.git_sha),
+            mock.patch.object(build_manifest.Sources, "read", return_value=sources),
+        ):
+            root = Path(directory)
+            mac_dir = root / "dist/0.2.0/macos"
+            mac_dir.mkdir(parents=True)
+            app_zip = mac_dir / identity.filename("macos")
+            with zipfile.ZipFile(app_zip, "w") as zf:
+                zf.writestr("ImoutoLife.app/Contents/Info.plist", plist_bytes)
+                zf.writestr("ImoutoLife.app/Contents/MacOS/ImoutoLife", macho)
+                zf.writestr("ImoutoLife.app/Contents/Resources/Data/BasicData/Game.dat", b"db")
+                zf.writestr("ImoutoLife.app/Contents/Resources/Data/Save/System.sav", b"sys")
+                zf.writestr("ImoutoLife.app/Contents/Resources/Data/ui.ttf", b"font")
+                zf.writestr("ImoutoLife.app/Contents/Resources/Data/Picture/bg.png", b"png")
+            build_info = {
+                "git_sha": identity.git_sha,
+                "version": "0.2.0",
+                "build_number": 201,
+                "executable_sha256": digest(macho),
+                "archive": app_zip.name,
+                "archive_sha256": build_manifest.hash_file(app_zip),
+            }
+            (mac_dir / "build-info.json").write_text(json.dumps(build_info), encoding="utf-8")
+
+            batch = build_manifest.Batch(root, identity, root, None)
+            self.assertEqual(batch.path.parent, root / "dist/0.2.0/manifests")
+            batch.record("macos", app_zip)
+            self.assertTrue(batch.path.is_file())
+            self.assertEqual(
+                build_manifest.verify(root, "0.2.0", {"macos": app_zip}, root, None, strict=True),
+                1,
+            )
+
+            # Tampered build-info.json git_sha is rejected.
+            (mac_dir / "build-info.json").write_text(
+                json.dumps({**build_info, "git_sha": "f" * 40}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(build_manifest.ManifestError, "Git 提交"):
+                build_manifest.verify(root, "0.2.0", {"macos": app_zip}, root, None, strict=True)
+            (mac_dir / "build-info.json").write_text(json.dumps(build_info), encoding="utf-8")
+
+            # Extra mixed package in dist/0.2.0/macos/ is rejected.
+            extra_dmg = mac_dir / "ImoutoLife-0.2.0-shell-macos-arm64-unsigned.dmg"
+            extra_dmg.write_bytes(b"extra")
+            with self.assertRaisesRegex(build_manifest.ManifestError, "混入"):
+                build_manifest.verify(root, "0.2.0", {"macos": app_zip}, root, None, strict=True)
+            extra_dmg.unlink()
+
+        # 2) Native .dmg + sibling ImoutoLife.app + package.json
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value=identity.git_sha),
+            mock.patch.object(build_manifest.Sources, "read", return_value=sources),
+        ):
+            root = Path(directory)
+            mac_dir = root / "dist/0.2.0/macos"
+            app_dir = mac_dir / "ImoutoLife.app"
+            (app_dir / "Contents/MacOS").mkdir(parents=True)
+            (app_dir / "Contents/Resources/Data/BasicData").mkdir(parents=True)
+            (app_dir / "Contents/Resources/Data/Save").mkdir(parents=True)
+            (app_dir / "Contents/Resources/Data/Picture").mkdir(parents=True)
+            (app_dir / "Contents/Info.plist").write_bytes(plist_bytes)
+            (app_dir / "Contents/MacOS/ImoutoLife").write_bytes(macho)
+            (app_dir / "Contents/Resources/Data/BasicData/Game.dat").write_bytes(b"db")
+            (app_dir / "Contents/Resources/Data/Save/System.sav").write_bytes(b"sys")
+            (app_dir / "Contents/Resources/Data/ui.ttf").write_bytes(b"font")
+            (app_dir / "Contents/Resources/Data/Picture/bg.png").write_bytes(b"png")
+
+            dmg = mac_dir / "ImoutoLife-0.2.0-shell-macos-arm64-ad-hoc.dmg"
+            dmg.write_bytes(b"synthetic-dmg-image")
+            pkg_json = {
+                "git_sha": identity.git_sha,
+                "version": "0.2.0",
+                "build_number": 201,
+                "executable_sha256": digest(macho),
+                "dmg": dmg.name,
+                "dmg_sha256": build_manifest.hash_file(dmg),
+            }
+            (mac_dir / "package.json").write_text(json.dumps(pkg_json), encoding="utf-8")
+
+            batch = build_manifest.Batch(root, identity, root, None)
+            self.assertEqual(batch.path.parent, root / "dist/0.2.0/manifests")
+            batch.record("macos", dmg)
+            self.assertEqual(
+                build_manifest.verify(root, "0.2.0", {"macos": dmg}, root, None, strict=True),
+                1,
+            )
+
+            # Tampered DMG is rejected.
+            dmg.write_bytes(b"tampered-dmg-image")
+            with self.assertRaisesRegex(build_manifest.ManifestError, "DMG 摘要"):
+                build_manifest.verify(root, "0.2.0", {"macos": dmg}, root, None, strict=True)
+
+    def test_linux_tar_appimage_and_package_json_manifest_roundtrip(self) -> None:
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        identity = build_manifest.Identity("0.2.0", "a" * 40, {"linux": 201})
+        sources = build_manifest.Sources(
+            "b" * 64,
+            "c" * 64,
+            {"BasicData/Game.dat": digest(b"db"), "Save/System.sav": digest(b"sys")},
+            {"linux": {"ui.ttf": digest(b"font")}},
+            None,
+            {"Picture/bg.png": digest(b"png")},
+        )
+        elf_x64 = struct.pack("<6s12xH", b"\x7fELF\x02\x01", 62) + identity.source_id.encode("ascii")
+
+        def add_bytes(tf: tarfile.TarFile, name: str, payload: bytes) -> None:
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value=identity.git_sha),
+            mock.patch.object(build_manifest.Sources, "read", return_value=sources),
+        ):
+            root = Path(directory)
+            lin_dir = root / "dist/0.2.0/linux"
+            lin_dir.mkdir(parents=True)
+            tar_path = lin_dir / identity.filename("linux")
+            appimage = lin_dir / "ImoutoLife-0.2.0-shell-linux-x86_64.AppImage"
+            stem = "ImoutoLife-0.2.0-shell-linux-x86_64/"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                add_bytes(tf, stem + "usr/bin/wolf-shell", elf_x64)
+                add_bytes(tf, stem + "usr/share/ImoutoLifeMonochrome/Data/BasicData/Game.dat", b"db")
+                add_bytes(tf, stem + "usr/share/ImoutoLifeMonochrome/Data/Save/System.sav", b"sys")
+                add_bytes(tf, stem + "usr/share/ImoutoLifeMonochrome/Data/ui.ttf", b"font")
+                add_bytes(tf, stem + "usr/share/ImoutoLifeMonochrome/Data/Picture/bg.png", b"png")
+            appimage.write_bytes(b"\x7fELF-synthetic-appimage")
+            pkg_meta = {
+                "build": {
+                    "git_sha": identity.git_sha,
+                    "version": "0.2.0",
+                    "executable_sha256": digest(elf_x64),
+                },
+                "tar_gz_sha256": build_manifest.hash_file(tar_path),
+                "appimage_sha256": build_manifest.hash_file(appimage),
+            }
+            (lin_dir / "package.json").write_text(json.dumps(pkg_meta), encoding="utf-8")
+
+            batch = build_manifest.Batch(root, identity, root, None)
+            self.assertEqual(batch.path.parent, root / "dist/0.2.0/manifests")
+            batch.record("linux", tar_path)
+            saved_record = json.loads(batch.path.read_text(encoding="utf-8"))["platforms"]["linux"]
+            self.assertEqual(set(saved_record["packages"]), {tar_path.name, appimage.name})
+            self.assertEqual(
+                build_manifest.verify(root, "0.2.0", {"linux": tar_path}, root, None, strict=True),
+                1,
+            )
+
+            # Tampered AppImage fails verification.
+            appimage.write_bytes(b"\x7fELF-corrupted")
+            with self.assertRaisesRegex(build_manifest.ManifestError, "AppImage 摘要"):
+                build_manifest.verify(root, "0.2.0", {"linux": tar_path}, root, None, strict=True)
+
+            # Missing AppImage when listed in package.json fails verification.
+            appimage.unlink()
+            with self.assertRaisesRegex(build_manifest.ManifestError, "AppImage"):
+                build_manifest.verify(root, "0.2.0", {"linux": tar_path}, root, None, strict=True)
+            appimage.write_bytes(b"\x7fELF-synthetic-appimage")
+
+            # Mismatched package.json git_sha fails verification.
+            bad_meta = {**pkg_meta, "build": {**pkg_meta["build"], "git_sha": "f" * 40}}
+            (lin_dir / "package.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+            with self.assertRaisesRegex(build_manifest.ManifestError, "Git 提交"):
+                build_manifest.verify(root, "0.2.0", {"linux": tar_path}, root, None, strict=True)
+            (lin_dir / "package.json").write_text(json.dumps(pkg_meta), encoding="utf-8")
+
+            # Mixed extra package in dist/0.2.0/linux/ is rejected.
+            extra = lin_dir / "stray.zip"
+            extra.write_bytes(b"stray")
+            with self.assertRaisesRegex(build_manifest.ManifestError, "混入"):
+                build_manifest.verify(root, "0.2.0", {"linux": tar_path}, root, None, strict=True)
+            extra.unlink()
+
+    def test_ohos_hap_manifest_roundtrip_and_orientation_guard(self) -> None:
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        identity = build_manifest.Identity("0.2.0", "a" * 40, {"ohos": 201})
+        sources = build_manifest.Sources(
+            "b" * 64,
+            "c" * 64,
+            {"BasicData/Game.dat": digest(b"db"), "Save/System.sav": digest(b"sys")},
+            {"ohos": {"Lolita.ttf": digest(b"font")}},
+            None,
+            {"Picture/bg.png": digest(b"png")},
+        )
+
+        def write_hap(
+            hap_path: Path,
+            *,
+            machine: int = 183,
+            abilities: list[dict[str, str]] | None = None,
+            main_element: str = "EntryAbility",
+            media_bytes: bytes | None = None,
+        ) -> None:
+            so_bytes = struct.pack("<6s12xH", b"\x7fELF\x02\x01", machine) + identity.source_id.encode("ascii")
+            mod_abilities = abilities or [
+                {"name": "EntryAbility", "orientation": "auto_rotation_landscape"}
+            ]
+            mod_json = json.dumps(
+                {"module": {"mainElement": main_element, "abilities": mod_abilities}}
+            )
+            with zipfile.ZipFile(hap_path, "w") as zf:
+                zf.writestr("libs/arm64-v8a/libwolf_shell.so", so_bytes)
+                zf.writestr("module.json", mod_json)
+                zf.writestr("resources/rawfile/wolf_data/_wolf_manifest.txt", "BasicData/Game.dat\n")
+                zf.writestr("resources/rawfile/wolf_data/_wolf_stamp.txt", "0" * 64 + "\n")
+                zf.writestr("resources/rawfile/wolf_data/BasicData/Game.dat", b"db")
+                zf.writestr("resources/rawfile/wolf_data/Save/System.sav", b"sys")
+                zf.writestr("resources/rawfile/wolf_data/Lolita.ttf", b"font")
+                if media_bytes is not None:
+                    zf.writestr("resources/rawfile/wolf_data/media.pak", media_bytes)
+                else:
+                    zf.writestr("resources/rawfile/wolf_data/Picture/bg.png", b"png")
+
+        # 1) OHOS HAP with media.pak
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value=identity.git_sha),
+            mock.patch.object(build_manifest.Sources, "read", return_value=sources),
+        ):
+            root = Path(directory)
+            ohos_dir = root / "dist/0.2.0/ohos"
+            ohos_dir.mkdir(parents=True)
+            hap = ohos_dir / identity.filename("ohos")
+            media = root / "media.pak"
+            media.write_bytes(b"ohos-pak")
+            write_hap(hap, media_bytes=b"ohos-pak")
+
+            batch = build_manifest.Batch(root, identity, root, None)
+            self.assertEqual(batch.path.parent, root / "dist/0.2.0/manifests")
+            batch.record("ohos", hap, media)
+            self.assertEqual(
+                build_manifest.verify(root, "0.2.0", {"ohos": hap}, root, None, strict=True),
+                1,
+            )
+
+            # Secondary portrait ability rejected.
+            write_hap(
+                hap,
+                media_bytes=b"ohos-pak",
+                abilities=[
+                    {"name": "EntryAbility", "orientation": "auto_rotation_landscape"},
+                    {"name": "AuxAbility", "orientation": "portrait"},
+                ],
+            )
+            with self.assertRaisesRegex(build_manifest.ManifestError, "竖屏"):
+                build_manifest.verify(root, "0.2.0", {"ohos": hap}, root, None, strict=True)
+
+            # Main ability not auto_rotation_landscape rejected.
+            write_hap(
+                hap,
+                media_bytes=b"ohos-pak",
+                abilities=[
+                    {"name": "EntryAbility", "orientation": "landscape"},
+                    {"name": "AuxAbility", "orientation": "auto_rotation_landscape"},
+                ],
+            )
+            with self.assertRaisesRegex(build_manifest.ManifestError, "auto_rotation_landscape"):
+                build_manifest.verify(root, "0.2.0", {"ohos": hap}, root, None, strict=True)
+
+            # Non-AArch64 ELF rejected.
+            write_hap(hap, media_bytes=b"ohos-pak", machine=62)
+            with self.assertRaises(build_manifest.ManifestError):
+                build_manifest.verify(root, "0.2.0", {"ohos": hap}, root, None, strict=True)
+
+        # 2) OHOS HAP with loose media (no media.pak)
+        with (
+            scratch() as directory,
+            mock.patch.object(build_manifest, "git_sha", return_value=identity.git_sha),
+            mock.patch.object(build_manifest.Sources, "read", return_value=sources),
+        ):
+            root = Path(directory)
+            ohos_dir = root / "dist/0.2.0/ohos"
+            ohos_dir.mkdir(parents=True)
+            hap = ohos_dir / identity.filename("ohos")
+            write_hap(hap, media_bytes=None)
+
+            batch = build_manifest.Batch(root, identity, root, None)
+            batch.record("ohos", hap)
+            self.assertEqual(
+                build_manifest.verify(root, "0.2.0", {"ohos": hap}, root, None, strict=True),
+                1,
+            )
 
 
 if __name__ == "__main__":

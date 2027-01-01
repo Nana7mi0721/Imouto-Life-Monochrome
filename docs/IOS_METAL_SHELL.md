@@ -1,10 +1,10 @@
 # iOS Metal Shell 高刷与 ProMotion 桥接契约
 
-本文记录后续 `ios-shell` Xcode 宿主工程的显示与帧率桥接约束，对应 `crates/wolf-shell/src/ios_display.rs` 与 `frame_pacing` 的 iOS 接入契约。
+本文记录后续 `platforms/ios/` Xcode 宿主工程的显示与帧率桥接约束，对应 `crates/wolf-shell/src/ios_display.rs` 与 `frame_pacing` 的 iOS 接入契约。
 
 ## 1. 架构与系统要求
 
-- **宿主形态**：`ios-shell` Xcode 工程使用纯 Rust `wolf-shell` + `wgpu` Metal 后端（非 Godot iOS）。Rust 静态/动态库通过 Xcode 宿主工程链接运行。
+- **宿主形态**：`platforms/ios/` Xcode 工程使用纯 Rust `wolf-shell` + `wgpu` Metal 后端（非 Godot iOS）。Rust 静态/动态库通过 Xcode 宿主工程链接运行。
 - **部署目标**：iOS 15.0+。`CADisplayLink.preferredFrameRateRange` 与 `CAFrameRateRange` 自 iOS 15.0 起提供。
 - **桥接实现**：`ios_display.rs` 跨平台纯逻辑无 `unsafe`；仅 `#[cfg(target_os = "ios")] mod imp` 通过系统 libobjc FFI（`objc_getClass` / `sel_registerName` / `objc_allocateClassPair` / `class_addMethod` / `objc_msgSend`）动态创建私有 `NSObject` 子类实例与常驻 `CADisplayLink`，零新增 Cargo crate。宿主按常规 iOS App 链接 UIKit / Foundation / QuartzCore。
 
@@ -69,9 +69,9 @@ query_ios_max_refresh_hz() -> f32
 | `last_ios_target_fps` | `pub fn last_ios_target_fps() -> u32` | 读取最近生效 fps（初始 `60`） |
 | `query_ios_max_refresh_hz` | `pub fn query_ios_max_refresh_hz() -> f32` | iOS 读 `UIScreen` 上限；非 iOS 返回 `60.0` |
 
-## 7. 纯 Rust + Metal `ios-shell` 宿主工程契约
+## 7. 纯 Rust + Metal `platforms/ios/` 宿主工程契约
 
-宿主位于仓库根目录 `ios-shell/`（XcodeGen 声明 `project.yml`；**禁止提交 `.xcodeproj` / `project.pbxproj`**，`tools/package-shell-ios.sh` 每次构建前执行 `xcodegen generate`）：
+宿主位于 `platforms/ios/`（XcodeGen 声明 `project.yml`；**禁止提交 `.xcodeproj` / `project.pbxproj`**，`tools/package-shell-ios.sh` 每次构建前执行 `xcodegen generate`）：
 
 - **形态**：薄 ObjC/ObjC++ 宿主可执行文件 + 静态库 `libwolf_shell.a`（`crate-type = ["rlib", "cdylib", "staticlib"]`），`wgpu 30.0.1` `Metal` 后端；部署目标 **iOS 15.0+**、`arm64`、`PRODUCT_BUNDLE_IDENTIFIER = com.inusuku.imoutolife`、Bundle 可执行名 `ImoutoLife`（IPA 内路径 `Payload/ImoutoLife.app/ImoutoLife`）。
 - **Rust `staticlib` 链接**：`project.yml` 用 `LIBRARY_SEARCH_PATHS` 指向 `$(SRCROOT)/../target/aarch64-apple-ios/release-dist`（可用 `WOLF_LIB_DIR` 覆盖），并通过 `-force_load $(WOLF_LIB_DIR)/libwolf_shell.a` 保证 Rust `#[no_mangle]` FFI 符号不被静态归档裁剪；`.a` 归档不携带 `#[link]` 的框架/库参数，链接行按 `rustc --print native-static-libs` 完整列出系统框架 `Metal`、`QuartzCore`、`UIKit`、`Foundation`、`CoreFoundation`、`CoreGraphics`、`CoreText`、`AVFoundation`、`AVFAudio`、`AudioToolbox`、`CoreAudio`、`UniformTypeIdentifiers`、`GameController` 及 `-lc++`、`-lobjc`、`-liconv`（缺 `AVFAudio` 或 `-liconv` 会报未定义符号）。
@@ -80,7 +80,7 @@ query_ios_max_refresh_hz() -> f32
 ### 7.1 启动入口与 `UIApplicationMain` 归属（硬约束）
 
 - `winit 0.30.13` iOS 后端的 `EventLoop::run_app` 内部自行调用 `UIApplicationMain(argc, argv, nil, nil)`，并在调用前断言 `UIApplication.sharedApplication` 尚不存在。
-- 因此 `ios-shell/Sources/main.m` **只调用 `wolf_shell_ios_main()` 并返回其 `i32` 退出码**，绝不自行调用 `UIApplicationMain`，也不安装自建窗口的 `AppDelegate`。
+- 因此 `platforms/ios/Sources/main.m` **只调用 `wolf_shell_ios_main()` 并返回其 `i32` 退出码**，绝不自行调用 `UIApplicationMain`，也不安装自建窗口的 `AppDelegate`。
 - `WolfIosHostBridge` 的 `+load` **只做** `NSNotificationCenter` 监听注册与 `UIView.safeAreaInsetsDidChange` 方法交换，**禁止在 `+load` 中访问 `UIApplication.sharedApplication`**（否则 winit 启动断言直接 panic）。**禁止全局 swizzle `UIViewController` 基类**的 `prefersStatusBarHidden`/`prefersHomeIndicatorAutoHidden`/`preferredScreenEdgesDeferringSystemGestures`（会波及 `UIDocumentPickerViewController` 等系统弹窗），只对 `WinitUIViewController` 定点 `class_replaceMethod`。`UIApplication` 访问只发生在 `DidFinishLaunching` / `DidBecomeActive` 等通知回调或之后创建的定时器里；0.5s 保底定时器在 `WinitUIViewController` 挂钩完成且窗口就绪后自动停止，并在 `DidEnterBackground` 主动 invalidate 置空。
 - `wolf_shell_ios_main()`（`crates/wolf-shell/src/ios_entry.rs`）在 UI 主线程运行：
   1. 解析 `<NSBundle.mainBundle.resourcePath>/Data` 作为 `data_root`（直接只读访问 / `mmap` `Data/media.pak`，**零首次解压拷贝**；回退 `current_exe().parent()/Data`）。
@@ -91,7 +91,7 @@ query_ios_max_refresh_hz() -> f32
 
 ### 7.2 Rust 与 ObjC 之间的 C ABI 符号表
 
-Rust `wolf-shell` 导出（由 `ios-shell/Sources/WolfIosHostBridge.h` 声明，`main.m` / `WolfIosHostBridge.m` / `WolfIosFilePicker.mm` 调用）：
+Rust `wolf-shell` 导出（由 `platforms/ios/Sources/WolfIosHostBridge.h` 声明，`main.m` / `WolfIosHostBridge.m` / `WolfIosFilePicker.mm` 调用）：
 
 | 符号 | 签名 | 语义 |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ Rust `wolf-shell` 导出（由 `ios-shell/Sources/WolfIosHostBridge.h` 声明，
 | `wolf_ios_notify_audio_route_lost` | `fn()` | 拔耳机/断蓝牙（`OldDeviceUnavailable`）与媒体服务重置：立即暂停、置 `audio_route_needs_restart`、发一次可点击恢复提示 |
 | `wolf_ios_picker_result` | `fn(u64, *const c_char, i32)` | `request_id`、路径（取消/出错可为空串）、`status`（`0` 成功、`1` 取消、`2` 错误且 path 为错误信息）；仅复制字符串入队即返回，零阻塞 |
 
-ObjC `ios-shell/Sources/WolfIosFilePicker.mm` 导出（Rust `ios_entry` 在 iOS 下调用）：
+ObjC `platforms/ios/Sources/WolfIosFilePicker.mm` 导出（Rust `ios_entry` 在 iOS 下调用）：
 
 - `void wolf_ios_present_import_picker(uint64_t request_id)`（非阻塞，内部 `dispatch_async` 到主队列呈现）
 - `void wolf_ios_present_export_picker(const char *source_path, const char *suggested_name, uint64_t request_id)`（同步复制字符串后立即返回，后台流式准备临时文件再回主队列呈现）
@@ -151,5 +151,5 @@ ObjC `ios-shell/Sources/WolfIosFilePicker.mm` 导出（Rust `ios_entry` 在 iOS 
 - **审计**：`python3 tools/release_audit.py --platform ios-shell` 校验 IPA 命名、`SHA256SUMS.txt` 摘要一致、单一 `Payload/*.app`、零 `SaveData*.sav`、engine-only 不含 `Data/` 游戏资产，并用 `plistlib` 读取包内 `Info.plist` 核验仅横屏 `UISupportedInterfaceOrientations`（含 `~ipad`）与 `CADisableMinimumFrameDurationOnPhone == true`。
 - **注入本地数据成为可装机的 full IPA**：
   - `tools/package/ios_actions.py` 触发或复用 `ios-shell-unsigned.yml`，核对运行记录、提交、请求、artifact digest、校验和及包内身份后下载 engine-only IPA。注入前保留下载文件旁的 `.ipa.json` 与运行记录；完整参数以 `--help` 和[构建说明](release/IOS_PRIVATE_BUILD.md)为准。
-  - 统一入口为 `python tools/package_tui.py --profile ios`，手动注入兜底为 `--profile ios-inject`。输出为 `work/out/dist/shell-ios/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 及 `SHA256SUMS.txt`。用 `release_audit.py --platform ios` 审计完整包，`--platform ios-shell` 仅审计内部无数据包。旧 `ios-shell` profile 与旧输出目录已停用。
+  - 统一入口为 `python tools/package_tui.py --profile ios`，手动注入兜底为 `--profile ios-inject`。输出为 `dist/<version>/ios/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 及 `SHA256SUMS.txt`。用 `release_audit.py --platform ios` 审计完整包，`--platform ios-shell` 仅审计内部无数据包。旧 `ios-shell` profile 与旧输出目录已停用。
 - **发布红线不变**：Actions artifact 只是 engine-only 内部构建产物；未经用户当轮明确验收授权，禁止打 `v*` tag、禁止建/改 GitHub Release；即使授权发布，Release 也只能挂注入 Data 的 full IPA，严禁挂 engine-only IPA。

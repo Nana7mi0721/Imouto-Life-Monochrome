@@ -16,7 +16,7 @@
 
 构建身份、版本及完整来源提交、实际所需 glibc 版本和动态依赖由包记录核对。所需符号版本、构建主机版本与最低实测系统是不同证据，不能互相替代。资源遵循现有白名单与固定零售系统档摘要；玩家存档、备份、签名材料及个人日志不得进入应用。
 
-构建入口为 [build-shell-linux.sh](../../tools/build-shell-linux.sh)，原生目标为 `x86_64-unknown-linux-gnu`，`--check-only` 仅执行 Cargo 检查。打包入口 [package-shell-linux.sh](../../tools/package-shell-linux.sh) 调用 [linux_bundle.py](../../tools/package/linux_bundle.py)，需要显式提供可信本机 appimagetool 与静态 Type 2 runtime，不自动下载。两入口均提供不调用外部工具、不写候选的 `--dry-run`。实际构建要求干净来源，构建输出位于本地 `work/out/linux-shell/<完整提交>/<版本>/`，打包输出为 `work/out/dist/linux-shell/<完整提交>/<版本>/`。
+构建入口为 [build-shell-linux.sh](../../tools/build-shell-linux.sh)，原生目标为 `x86_64-unknown-linux-gnu`，`--check-only` 仅执行 Cargo 检查。打包入口 [package-shell-linux.sh](../../tools/package-shell-linux.sh) 调用 [linux_bundle.py](../../tools/package/linux_bundle.py)，需要显式提供可信本机 appimagetool 与静态 Type 2 runtime，不自动下载。两入口均提供不调用外部工具、不写候选的 `--dry-run`。实际构建要求干净来源，构建输出位于本地 `work/out/linux-shell/<完整提交>/<版本>/`，打包输出统一归档至 `dist/<版本>/linux/`。
 
 包目录包含 AppImage、`tar.gz`、`package.json` 和 `SHA256SUMS.txt`。载荷中程序位于 `usr/bin/wolf-shell`，资源位于 `usr/share/ImoutoLifeMonochrome/Data`；AppRun、桌面入口及程序权限均为 0755。AppRun 依据自身位置启动程序，保留调用者工作目录和全部参数。提交中两个 Shell 入口、AppRun 和桌面文件记录执行位，图标复用仓库 PNG，`.DirIcon` 使用普通文件。
 

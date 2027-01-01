@@ -199,7 +199,7 @@ class MacOSPackageTests(unittest.TestCase):
         for name in (
             "tools/build-shell-macos.sh", "tools/package-shell-macos.sh",
             "tools/package/release_data.py", "tools/package/test_package_shell_macos.py",
-            "macos-shell/Info.plist", "ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+            "platforms/macos/Info.plist", "platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
             "crates/wolf-shell/assets/icons/icon_titlebar_16.png",
             "crates/wolf-shell/assets/icons/icon_titlebar_32.png",
         ):

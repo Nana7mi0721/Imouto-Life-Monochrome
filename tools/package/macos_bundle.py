@@ -29,8 +29,9 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "work/out"
+DIST = ROOT / "dist"
 MANIFEST = ROOT / "tools/package/release-data.manifest"
-TEMPLATE = ROOT / "macos-shell/Info.plist"
+TEMPLATE = ROOT / "platforms/macos/Info.plist"
 RETAIL_SYSTEM = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
 TARGET = "aarch64-apple-darwin"
 MINIMUM = "11.0"
@@ -45,7 +46,7 @@ SAVE = release_data.SYSTEM_SAVE_REL
 ICON_SOURCES = (
     (b"icp4", 16, "crates/wolf-shell/assets/icons/icon_titlebar_16.png"),
     (b"icp5", 32, "crates/wolf-shell/assets/icons/icon_titlebar_32.png"),
-    (b"ic10", 1024, "ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"),
+    (b"ic10", 1024, "platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"),
 )
 
 
@@ -402,7 +403,7 @@ def build_identity(version: str, *, dry: bool = False, clean: bool = True) -> st
         head = run("git", "rev-parse", "--verify", "HEAD", capture=True).decode("ascii").strip()
         if clean:
             changes = run("git", "status", "--porcelain", "--", "Cargo.*", ".cargo", "crates",
-                          "tools", "macos-shell", "ios-shell/Assets.xcassets", capture=True)
+                          "tools", "platforms/macos", "platforms/ios/Assets.xcassets", capture=True)
             require(not changes.strip(), "commit build input changes before creating a candidate")
     require(re.fullmatch("[a-f0-9]{40}", head), "expected a full Git HEAD")
     identity = f"imouto/{head}/{version}/"
@@ -678,7 +679,7 @@ def write_receipt(folder: Path, record: dict) -> None:
 
 def package(args, identity: str, default_bin: Path) -> None:
     mode = args.sign + ("-notarized" if args.notarize else "")
-    dest = args.out_dir or WORK / "dist/macos-shell" / args.version / f"{args.build_number}-{mode}"
+    dest = args.out_dir or DIST / args.version / "macos"
     binary = args.binary or default_bin
     stem = f"ImoutoLife-{args.version}-shell-macos-arm64-{mode}"
     print(f"build_number={args.build_number} signing={args.sign} notarize={args.notarize}")

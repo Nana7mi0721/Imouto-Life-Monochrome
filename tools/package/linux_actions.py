@@ -42,7 +42,7 @@ else:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORK_OUT = REPO_ROOT / "work" / "out"
 DEFAULT_BIN_ROOT = WORK_OUT / "linux-bin"
-DEFAULT_DIST_ROOT = WORK_OUT / "dist" / "linux-shell"
+DEFAULT_DIST_ROOT = REPO_ROOT / "dist"
 DEFAULT_DATA_ROOT = REPO_ROOT / "work" / "Data"
 PACKAGER_DIR = Path(__file__).resolve().parent / "linux-packager"
 DEFAULT_IMAGE = "imouto-linux-packager"
@@ -565,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.bin_dir
             else (DEFAULT_BIN_ROOT / git_sha / version).resolve()
         )
-        dist_dir = out_root / git_sha / version
+        dist_dir = out_root / version / "linux"
 
         if args.dry_run:
             check_data_root(data_root)

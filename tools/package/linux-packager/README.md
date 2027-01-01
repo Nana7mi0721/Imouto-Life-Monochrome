@@ -27,7 +27,7 @@ What it does automatically:
 5. Builds the ~150 MB `imouto-linux-packager` Docker image if not yet built.
 6. Runs the container with read-only mounts to produce and audit
    `ImoutoLife-<ver>-shell-linux-x86_64.{AppImage,tar.gz}`, `package.json`, and
-   `SHA256SUMS.txt` under `work/out/dist/linux-shell/<git_sha>/<version>/`.
+   `SHA256SUMS.txt` under `dist/<version>/linux/`.
 7. Verifies all four output files against `SHA256SUMS.txt`.
 
 Useful flags:
@@ -45,7 +45,7 @@ docker run --rm `
   -v "${PWD}:/src:ro" `
   -v "${PWD}\work\Data:/data:ro" `
   -v "${PWD}\work\out\linux-bin:/bin-in:ro" `
-  -v "${PWD}\work\out\dist\linux-shell:/out" `
+  -v "${PWD}\dist:/out" `
   imouto-linux-packager
 ```
 

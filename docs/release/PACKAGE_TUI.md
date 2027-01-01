@@ -14,7 +14,7 @@
 | `tools/package/tui/__init__.py` | 包初始化与 host 注入接口（`set_host` / `host`） |
 | `tools/package/tui/model.py` | 数据模型（`Profile`、`Options`、`Command`）、常量（`PROFILES`、`SIX_PLATFORMS`、`MACROS`、`ALL_PROFILE_CHOICES`）、配置读写与命令脱敏格式化 |
 | `tools/package/tui/env.py` | 本机环境探测（Bash、Pillow、JDK/SDK/NDK、NSIS、Rust 目标、Android release 签名、Docker、OHOS CLT、GitHub 凭据、Actions workflows、delta/media.pak 缓存） |
-| `tools/package/tui/matrix.py` | 六端就绪度与 `work/out/dist/` 产物矩阵（`PlatformStatus`、`inspect_six_matrix`、`detect_sha_mismatch`） |
+| `tools/package/tui/matrix.py` | 六端就绪度与 `dist/` 产物矩阵（`PlatformStatus`、`inspect_six_matrix`、`detect_sha_mismatch`） |
 | `tools/package/tui/planner.py` | 宏展开与子集校验（`expand_profile`）、命令计划（`build_commands`）、预检与玩家存档防覆盖扫描（`preflight`、`_scan_player_saves`） |
 | `tools/package/tui/runner.py` | 命令执行、日志落盘、进程树终止、失败诊断、深度体检（`run_deep_diagnostics`）与 Windows Low Integrity 修复（`run_integrity_repair`） |
 | `tools/package/tui/verify.py` | 产物规格与校验和检查、`build_manifest` 核对、`release_audit.py` 联动与六端矩阵审计（`run_six_matrix_audit`） |
@@ -95,17 +95,17 @@ py -3 tools/package_tui.py --list
 
 | profile / 宏 | 底层脚本 / 入口 | 产物与说明 |
 | --- | --- | --- |
-| `windows` | `tools/package-shell.sh` | `work/out/dist/shell/<version>/`（`Imouto Life.exe`、流式 ZIP、可选 NSIS 安装器、`SHA256SUMS.txt`） |
-| `android` | `tools/package-shell-android.sh` | `work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk` + `SHA256SUMS.txt`（纯 release 正式签名，拒绝 `--debug`） |
-| `ohos` | `tools/build-shell-ohos.sh` | `work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap` + `SHA256SUMS.txt`（`--profile release-dist` 未签名 HAP） |
-| `ios` | `tools/package/ios_actions.py` + `tools/package/ios_inject_data.py` | 触发/拉取 `ios-shell-unsigned.yml` 的 engine-only IPA 并本地流式注入 Data，输出 `work/out/dist/shell-ios/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` + `SHA256SUMS.txt` |
-| `linux-ci` | `tools/package/linux_actions.py` | 触发/复用 `.github/workflows/linux-shell-build.yml` 编译二进制（不上传 Data），在本地极简 Docker 容器 `imouto-linux-packager` 中封装 `AppImage` + `tar.gz` 到 `work/out/dist/linux-shell/<sha>/<version>/` |
-| `macos-ci` | `tools/package/macos_actions.py` | 触发/复用 `.github/workflows/macos-shell-build.yml` 编译 arm64 二进制（不上传 Data），本地离线组装 `ImoutoLife.app`、审计并打包 `ImoutoLife-<version>-shell-macos-arm64-unsigned.app.zip` 到 `work/out/dist/macos-shell/<sha>/<version>/` |
-| `macos` | `tools/package-shell-macos.sh` | 原生 Apple Silicon macOS 上生成 `.app`、DMG 与签名回执（默认 `unsigned`） |
-| `linux` | `tools/package-shell-linux.sh` | 原生 x86_64 glibc Linux 上使用本地 `appimagetool` 与 `runtime` 生成 `AppImage` 与 `tar.gz` |
+| `windows` | `tools/package-shell.sh` | `dist/<version>/windows/`（`Imouto Life.exe`、流式 ZIP、可选 NSIS 安装器、`SHA256SUMS.txt`） |
+| `android` | `tools/package-shell-android.sh` | `dist/<version>/android/ImoutoLife-<version>-shell-android-arm64.apk` + `SHA256SUMS.txt`（纯 release 正式签名，拒绝 `--debug`） |
+| `ohos` | `tools/build-shell-ohos.sh` | `dist/<version>/ohos/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap` + `SHA256SUMS.txt`（`--profile release-dist` 未签名 HAP） |
+| `ios` | `tools/package/ios_actions.py` + `tools/package/ios_inject_data.py` | 触发/拉取 `ios-shell-unsigned.yml` 的 engine-only IPA 并本地流式注入 Data，输出 `dist/<version>/ios/ImoutoLife-<version>-shell-ios-arm64-full.ipa` + `SHA256SUMS.txt` |
+| `linux-ci` | `tools/package/linux_actions.py` | 触发/复用 `.github/workflows/linux-shell-build.yml` 编译二进制（不上传 Data），在本地极简 Docker 容器 `imouto-linux-packager` 中封装 `AppImage` + `tar.gz` 到 `dist/<version>/linux/` |
+| `macos-ci` | `tools/package/macos_actions.py` | 触发/复用 `.github/workflows/macos-shell-build.yml` 编译 arm64 二进制（不上传 Data），本地离线组装 `ImoutoLife.app`、审计并打包 `ImoutoLife-<version>-shell-macos-arm64-unsigned.app.zip` 到 `dist/<version>/macos/` |
+| `macos` | `tools/package-shell-macos.sh` | 原生 Apple Silicon macOS 上生成 `.app`、DMG 与签名回执（默认 `unsigned`），输出至 `dist/<version>/macos/` |
+| `linux` | `tools/package-shell-linux.sh` | 原生 x86_64 glibc Linux 上使用本地 `appimagetool` 与 `runtime` 生成 `AppImage` 与 `tar.gz`，输出至 `dist/<version>/linux/` |
 | `ios-inject` | `tools/package/ios_inject_data.py` | 手动把已暂存的 `Data/`（含 `media.pak` 与干净 `System.sav`）注入现有 engine-only IPA |
 | `media-stage` | `tools/package/delta_media.py` | 预生成/核验 `work/out/delta/shell-<version>/media-src`（`schema=wolf-lossless-media-v2`） |
-| `cli` | `tools/package.sh` | 诊断 CLI 包（不含游戏数据） |
+| `cli` | `tools/package.sh` | 诊断 CLI 包（不含游戏数据），输出至 `dist/<version>/cli/` |
 | `release-six` | 宏 | `("windows", "android", "ios", "ohos", "linux-ci", "macos-ci")`（支持 `--platforms` 逗号分隔子集） |
 | `harmony` | 宏 | `("ohos",)` |
 | `release` | 宏 | `("windows", "android", "ios")` |
@@ -190,7 +190,7 @@ py -3 tools/package_tui.py --profile ios --ios-run-id 123456789 --yes
 py -3 tools/package_tui.py --profile verify
 
 # 单独审计 HarmonyOS NEXT HAP
-python tools/release_audit.py --platform ohos-shell --ohos-hap work/out/dist/shell-ohos/0.2.0/ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap
+python tools/release_audit.py --platform ohos-shell --ohos-hap dist/0.2.0/ohos/ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap
 ```
 
 非交互环境执行实际打包必须带 `--yes`。`--dry-run` 不需要确认。

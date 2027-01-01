@@ -6,9 +6,9 @@
 
 > **数据权利边界与发布红线**：`work/Data` 与本作媒体/字体属于原权利方。仓库不提交 `Data/`、`NotoSansCJKsc-Bold.otf` 或 IPA 二进制。**engine-only IPA 仅作内部 CI 构建与本地注入输入，禁止上传 GitHub Release 或任何面向用户的发布资产；对外只允许已注入 Data 的 full IPA。**
 
-## 1. 固定参数（纯 Rust `ios-shell/`）
+## 1. 固定参数（纯 Rust `platforms/ios/`）
 
-iOS 宿主工程位于 `ios-shell/`（由 XcodeGen 根据 `ios-shell/project.yml` 动态生成，禁止提交 `.xcodeproj`；宿主入口 `Sources/main.m` 仅调用 `wolf_shell_ios_main()`，显示与帧率契约见 [../IOS_METAL_SHELL.md](../IOS_METAL_SHELL.md)）：
+iOS 宿主工程位于 `platforms/ios/`（由 XcodeGen 根据 `platforms/ios/project.yml` 动态生成，禁止提交 `.xcodeproj`；宿主入口 `Sources/main.m` 仅调用 `wolf_shell_ios_main()`，显示与帧率契约见 [../IOS_METAL_SHELL.md](../IOS_METAL_SHELL.md)）：
 
 | 项目 | 值 |
 | --- | --- |
@@ -18,7 +18,7 @@ iOS 宿主工程位于 `ios-shell/`（由 XcodeGen 根据 `ios-shell/project.yml
 | Bundle ID | `com.inusuku.imoutolife` |
 | 最低 iOS | `15.0` |
 | 架构 | `arm64` |
-| 图标 | `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` |
+| 图标 | `platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` |
 | Rust 静态库 | `libwolf_shell.a`（`-force_load`，`tools/build-shell-ios.sh --profile release-dist`） |
 | 文件访问 | Files App 与 iTunes 文件共享开启，便于私有存档备份 |
 
@@ -39,8 +39,8 @@ iOS 不允许应用主动关闭自身，因此 iOS 版标题菜单只保留“�
 2. 复用 Cargo registry / host debug / iOS arm64 target 缓存；
 3. 运行 `WOLF_RENDER_BACKEND=metal cargo test -p wolf-render` 验证 Metal 渲染；
 4. `bash tools/build-shell-ios.sh --profile release-dist` 产出 `libwolf_shell.a`；
-5. `bash tools/package-shell-ios.sh --version <version> --out-dir work/out/dist/shell-ios/<version> --skip-build` 经 XcodeGen + 无签名 `xcodebuild` 生成 `ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa` 与 `SHA256SUMS.txt`；
-6. `python3 tools/release_audit.py --platform ios-shell --dist work/out/dist/shell-ios/<version>` 审计 engine-only 载荷；
+5. `bash tools/package-shell-ios.sh --version <version> --out-dir dist/<version>/ios --skip-build` 经 XcodeGen + 无签名 `xcodebuild` 生成 `ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa` 与 `SHA256SUMS.txt`；
+6. `python3 tools/release_audit.py --platform ios-shell --dist dist/<version>/ios` 审计 engine-only 载荷；
 7. 上传内部 artifact `ImoutoLife-<version>-shell-ios-arm64-unsigned`（保留 14 天，**禁止上传到 Release**）。
 
 CI **不包含** `Data/` 或字体。下载后请放到本地 `work/out/`，不要把 IPA 提交进 git。
@@ -58,7 +58,7 @@ TUI 会调用 `tools/package/ios_actions.py`：
 
 1. 触发 `ios-shell-unsigned.yml`，传入版本、构建号、请求 ID 和完整 Git SHA。只接受工作流路径、引用、提交和请求标题全部匹配的唯一运行。中断后保留 `work/out/ios-actions/runs/<id>.json`，用相同版本和提交配合 `--ios-run-id <id>` 续跑。
 2. 校验 artifact digest、`SHA256SUMS.txt`、ZIP CRC 和包内身份，下载到 `work/out/ios-actions/ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa`。保留旁边的 `.ipa.json`，本地注入前会重新比对运行记录、下载文件和主程序摘要。
-3. 调用 `tools/package/ios_inject_data.py`（流式注入，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，拒绝本地 `SaveData*.sav`），与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出可重签 full IPA 到 `work/out/dist/shell-ios/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 并更新 `SHA256SUMS.txt`。
+3. 调用 `tools/package/ios_inject_data.py`（流式注入，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，拒绝本地 `SaveData*.sav`），与自动探测的 `work/out/ios-fonts/NotoSansCJKsc-Bold.otf` 注入 engine-only IPA，写出可重签 full IPA 到 `dist/<version>/ios/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 并更新 `SHA256SUMS.txt`。
 
 artifact 下载优先使用本机 RayBurst（若已安装/配置且可达）：先尝试 Aria2 JSON-RPC（默认 `127.0.0.1:29100`），再尝试 Extension API（默认 `127.0.0.1:29110`）；配置缺失、不可达、取消、超时或失败时自动回退内置 HTTP。配置来源优先级：`config.json` 自动探测 → 未跟踪的 `work/out/rayburst.json`（TUI 菜单 `[r]` 可写入，仅当前用户可读）→ `RAYBURST_*` / `LWSMF_RAYBURST_*` 环境变量 → `--rayburst-port` / `--rayburst-rpc-port` / `--rayburst-dir`。`--no-rayburst` 可强制使用内置 HTTP。
 
@@ -83,7 +83,7 @@ bash tools/build-shell-ios.sh --profile release-dist
 bash tools/package-shell-ios.sh --skip-build
 ```
 
-产物位于 `work/out/dist/shell-ios/<version>/`：
+产物位于 `dist/<version>/ios/`：
 
 ```text
 ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa   # engine-only，仅本地注入输入
@@ -101,7 +101,7 @@ SHA256SUMS.txt
 ```powershell
 py -3 tools\package_tui.py --profile ios-inject `
   --ios-ipa work/out/ios-actions/ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa `
-  --ios-out work/out/dist/shell-ios/0.1.5/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa `
+  --ios-out dist/0.1.5/ios/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa `
   --yes
 ```
 
@@ -110,9 +110,9 @@ py -3 tools\package_tui.py --profile ios-inject `
 ```bash
 python tools/package/ios_inject_data.py \
   "work/out/ios-actions/ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa" \
-  "work/out/dist/shell/0.1.5/ImoutoLife-0.1.5-shell-windows-amd64/Data" \
+  "dist/0.1.5/windows/ImoutoLife-0.1.5-shell-windows-amd64/Data" \
   --font "work/out/ios-fonts/NotoSansCJKsc-Bold.otf" \
-  --out "work/out/dist/shell-ios/0.1.5/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
+  --out "dist/0.1.5/ios/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
 ```
 
 如需在注入前自动从发行清单重新 staging 并运行 `clean-data` 文本清洗，使用 Bash 封装 `tools/inject-ios-data.sh`：
@@ -120,9 +120,9 @@ python tools/package/ios_inject_data.py \
 ```bash
 bash tools/inject-ios-data.sh \
   "work/out/ios-actions/ImoutoLife-0.1.5-shell-ios-arm64-unsigned.ipa" \
-  "work/out/dist/shell/0.1.5/ImoutoLife-0.1.5-shell-windows-amd64/Data" \
+  "dist/0.1.5/windows/ImoutoLife-0.1.5-shell-windows-amd64/Data" \
   --font "work/out/ios-fonts/NotoSansCJKsc-Bold.otf" \
-  --out "work/out/dist/shell-ios/0.1.5/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
+  --out "dist/0.1.5/ios/ImoutoLife-0.1.5-shell-ios-arm64-full.ipa"
 ```
 
 注入器行为：
@@ -171,7 +171,7 @@ App”下选择对应 Apple ID/开发者证书 → 信任。随后重新启动�
 - 游戏存档位于 App 的 `user://Save`；预设已开启 Files App/iTunes 文件共享，
   可在 Files 的“我的 iPhone/iPad”中查看并复制 `Save/` 做备份。
 - 标题画面的存档页提供“导入”“导出”按钮。Android 调用系统文档选择器；
-  iOS 通过 `ios-shell` 的 UIKit 桥接（`WolfIosFilePicker.mm`）打开系统 Files 面板：
+  iOS 通过 `platforms/ios/` 的 UIKit 桥接（`WolfIosFilePicker.mm`）打开系统 Files 面板：
   - 导入：点“导入”后直接在 Files 中选择 `.zip` 或 `.sav`。单个 `.sav`
     会先要求选择系统存档或槽 1–4，再弹覆盖确认；ZIP 会说明将替换/移除
     哪些存档并提示自动备份；
@@ -207,17 +207,17 @@ App”下选择对应 Apple ID/开发者证书 → 信任。随后重新启动�
 macOS：
 
 ```bash
-cd work/out/dist/shell-ios/0.1.5
+cd dist/0.1.5/ios
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
 Windows 可对注入后的 IPA 计算并比对 SHA-256：
 
 ```powershell
-certutil -hashfile "work\out\dist\shell-ios\0.1.5\ImoutoLife-0.1.5-shell-ios-arm64-full.ipa" SHA256
+certutil -hashfile "dist\0.1.5\ios\ImoutoLife-0.1.5-shell-ios-arm64-full.ipa" SHA256
 ```
 
-发布检查只需确认最终 IPA 文件名、SHA-256、注入后的 `Payload/*.app/Data/BasicData` 存在且通过 `tools/release_audit.py`；不要把 `work/out/`、IPA 或数据加入 git。
+发布检查只需确认最终 IPA 文件名、SHA-256、注入后的 `Payload/*.app/Data/BasicData` 存在且通过 `tools/release_audit.py`；不要把 `dist/`、`work/out/`、IPA 或数据加入 git。
 
 ## 10. 历史构建记录（Godot 时期 0.1.1，2026-11-21）
 

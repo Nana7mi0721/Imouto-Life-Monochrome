@@ -1,4 +1,4 @@
-"""Six-platform ``work/out/dist/`` artifact status matrix and SHA checker."""
+"""Six-platform ``dist/`` artifact status matrix and SHA checker."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from . import host
 from .model import Options
 
 _SUMS_RE = re.compile(r"^([0-9a-fA-F]{64})\s+[ *]?(.+)$")
-_SHA_DIR_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 @dataclass(frozen=True)
@@ -80,35 +79,29 @@ def _read_json(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _latest_sha_dir(root: Path, version: str) -> Path | None:
-    if not root.is_dir():
-        return None
-    candidates: list[tuple[float, Path]] = []
-    for child in root.iterdir():
-        if not child.is_dir() or not _SHA_DIR_RE.fullmatch(child.name):
+def _manifest_sha(version: str, platform: str, repo_root: Path) -> str:
+    manifest_dir = repo_root / "dist" / version / "manifests"
+    if not manifest_dir.is_dir():
+        return ""
+    best: tuple[int, float, str] | None = None
+    for path in manifest_dir.glob("*.json"):
+        data = _read_json(path)
+        sha = data.get("git_sha")
+        plats = data.get("platforms")
+        if not isinstance(sha, str) or not isinstance(plats, dict) or platform not in plats:
             continue
-        ver_dir = child / version
-        if ver_dir.is_dir():
-            try:
-                candidates.append((ver_dir.stat().st_mtime, ver_dir))
-            except OSError:
-                continue
-    if not candidates:
-        return None
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    return candidates[0][1]
-
-
-def _manifest_sha(version: str, platform: str, work_out: Path) -> str:
-    manifest_dir = work_out / "dist" / "manifests" / version
-    if manifest_dir.is_dir():
-        for path in sorted(manifest_dir.glob("*.json"), reverse=True):
-            data = _read_json(path)
-            if isinstance(data.get("git_sha"), str):
-                plats = data.get("platforms")
-                if isinstance(plats, dict) and platform in plats:
-                    return str(data["git_sha"])
-    return ""
+        info = plats[platform]
+        build_no = info.get("build_number", 0) if isinstance(info, dict) else 0
+        if not isinstance(build_no, int):
+            build_no = 0
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        cand = (build_no, mtime, sha)
+        if best is None or cand > best:
+            best = cand
+    return best[2] if best is not None else ""
 
 
 def _ready_flags(env: dict[str, Any]) -> dict[str, tuple[bool, str]]:
@@ -182,13 +175,13 @@ def inspect_six_matrix(
     h = host()
     env = env_info if env_info is not None else {}
     ready = _ready_flags(env)
-    work_out = h.WORK_OUT
-    dist = work_out / "dist"
+    repo_root = h.REPO_ROOT
     ver = opts.version
+    ver_dist = repo_root / "dist" / ver
     rows: list[PlatformStatus] = []
 
     # 1. Windows
-    win_dir = dist / "shell" / ver
+    win_dir = ver_dist / "windows"
     win_zip = win_dir / f"ImoutoLife-{ver}-shell-windows-amd64.zip"
     win_setup = win_dir / f"ImoutoLife-{ver}-shell-windows-amd64-setup.exe"
     if win_zip.is_file():
@@ -199,7 +192,7 @@ def inspect_six_matrix(
             "windows", "Windows", "windows", *ready["windows"],
             "BAD" if sums_ok is False else "OK",
             "ZIP+NSIS" if win_setup.is_file() else "ZIP",
-            size, _manifest_sha(ver, "windows", work_out),
+            size, _manifest_sha(ver, "windows", repo_root),
             "便携/安装", sums_ok,
         ))
     else:
@@ -209,7 +202,7 @@ def inspect_six_matrix(
         ))
 
     # 2. Android
-    and_dir = dist / "shell-android" / ver
+    and_dir = ver_dist / "android"
     and_apk = and_dir / f"ImoutoLife-{ver}-shell-android-arm64.apk"
     if and_apk.is_file():
         sums_ok = _check_sums(and_dir / "SHA256SUMS.txt", [and_apk.name], verify_hashes=verify_hashes)
@@ -217,7 +210,7 @@ def inspect_six_matrix(
             "android", "Android", "android", *ready["android"],
             "BAD" if sums_ok is False else "OK",
             and_apk.name, and_apk.stat().st_size,
-            _manifest_sha(ver, "android", work_out),
+            _manifest_sha(ver, "android", repo_root),
             "正式签名 APK", sums_ok,
         ))
     else:
@@ -227,7 +220,7 @@ def inspect_six_matrix(
         ))
 
     # 3. iOS
-    ios_dir = dist / "shell-ios" / ver
+    ios_dir = ver_dist / "ios"
     ios_ipa = ios_dir / f"ImoutoLife-{ver}-shell-ios-arm64-full.ipa"
     if ios_ipa.is_file():
         sums_ok = _check_sums(ios_dir / "SHA256SUMS.txt", [ios_ipa.name], verify_hashes=verify_hashes)
@@ -235,7 +228,7 @@ def inspect_six_matrix(
             "ios", "iOS", "ios", *ready["ios"],
             "BAD" if sums_ok is False else "OK",
             ios_ipa.name, ios_ipa.stat().st_size,
-            _manifest_sha(ver, "ios", work_out),
+            _manifest_sha(ver, "ios", repo_root),
             "full IPA (未签)", sums_ok,
         ))
     else:
@@ -245,7 +238,7 @@ def inspect_six_matrix(
         ))
 
     # 4. HarmonyOS
-    ohos_dir = dist / "shell-ohos" / ver
+    ohos_dir = ver_dist / "ohos"
     ohos_hap = ohos_dir / f"ImoutoLife-{ver}-shell-ohos-arm64-full-unsigned.hap"
     if ohos_hap.is_file():
         sums_ok = _check_sums(ohos_dir / "SHA256SUMS.txt", [ohos_hap.name], verify_hashes=verify_hashes)
@@ -253,7 +246,8 @@ def inspect_six_matrix(
             "ohos", "HarmonyOS", "ohos", *ready["ohos"],
             "BAD" if sums_ok is False else "OK",
             ohos_hap.name, ohos_hap.stat().st_size,
-            "", "未签名 HAP", sums_ok,
+            _manifest_sha(ver, "ohos", repo_root),
+            "未签名 HAP", sums_ok,
         ))
     else:
         rows.append(PlatformStatus(
@@ -261,19 +255,20 @@ def inspect_six_matrix(
             "MISSING", "-", 0, "", "未签名 HAP", None,
         ))
 
-    # 5. Linux (Actions -> Docker)
-    lin_dir = _latest_sha_dir(dist / "linux-shell", ver)
-    if lin_dir is not None:
+    # 5. Linux (Actions -> Docker or native)
+    lin_dir = ver_dist / "linux"
+    if lin_dir.is_dir():
         appimg = lin_dir / f"ImoutoLife-{ver}-shell-linux-x86_64.AppImage"
         tarball = lin_dir / f"ImoutoLife-{ver}-shell-linux-x86_64.tar.gz"
         meta = _read_json(lin_dir / "package.json")
         build = meta.get("build") if isinstance(meta.get("build"), dict) else {}
-        sha = str(build.get("git_sha") or lin_dir.parent.name)
+        sha = str(build.get("git_sha") or meta.get("git_sha") or _manifest_sha(ver, "linux", repo_root))
         names = [p.name for p in (appimg, tarball) if p.is_file()]
         if names:
             size = sum((lin_dir / n).stat().st_size for n in names)
-            sums_ok = _check_sums(lin_dir / "SHA256SUMS.txt", [*names, "package.json"], verify_hashes=verify_hashes)
-            kind = f"AppImage+tar.gz" if len(names) == 2 else names[0].split(".")[-1]
+            sum_targets = [*names, "package.json"] if (lin_dir / "package.json").is_file() else names
+            sums_ok = _check_sums(lin_dir / "SHA256SUMS.txt", sum_targets, verify_hashes=verify_hashes)
+            kind = "AppImage+tar.gz" if len(names) == 2 else names[0].split(".")[-1]
             rows.append(PlatformStatus(
                 "linux-ci", "Linux", "linux-ci", *ready["linux-ci"],
                 "BAD" if sums_ok is False else "OK",
@@ -291,15 +286,17 @@ def inspect_six_matrix(
             "MISSING", "-", 0, "", "AppImage+tar.gz", None,
         ))
 
-    # 6. macOS (Actions -> local unsigned .app.zip)
-    mac_dir = _latest_sha_dir(dist / "macos-shell", ver)
-    if mac_dir is not None:
+    # 6. macOS (Actions unsigned .app.zip or native DMG)
+    mac_dir = ver_dist / "macos"
+    if mac_dir.is_dir():
         app_zip = mac_dir / f"ImoutoLife-{ver}-shell-macos-arm64-unsigned.app.zip"
         info = _read_json(mac_dir / "build-info.json")
+        pkg = _read_json(mac_dir / "package.json")
         if app_zip.is_file():
-            sha = str(info.get("git_sha") or mac_dir.parent.name)
+            sha = str(info.get("git_sha") or _manifest_sha(ver, "macos", repo_root))
+            sum_targets = [app_zip.name, "build-info.json"] if (mac_dir / "build-info.json").is_file() else [app_zip.name]
             sums_ok = _check_sums(
-                mac_dir / "SHA256SUMS.txt", [app_zip.name, "build-info.json"], verify_hashes=verify_hashes
+                mac_dir / "SHA256SUMS.txt", sum_targets, verify_hashes=verify_hashes
             )
             linker_tag = "linker-signed" if info.get("linker_signed") else "unsigned"
             rows.append(PlatformStatus(
@@ -309,10 +306,29 @@ def inspect_six_matrix(
                 f"arm64 {linker_tag}", sums_ok,
             ))
         else:
-            rows.append(PlatformStatus(
-                "macos-ci", "macOS", "macos-ci", *ready["macos-ci"],
-                "MISSING", "-", 0, "", ".app.zip", None,
-            ))
+            dmg_name = pkg.get("dmg") if isinstance(pkg.get("dmg"), str) else ""
+            dmg = (mac_dir / dmg_name) if dmg_name and (mac_dir / dmg_name).is_file() else None
+            if dmg is None:
+                dmgs = sorted(mac_dir.glob(f"ImoutoLife-{ver}-shell-macos-arm64-*.dmg"))
+                dmg = dmgs[0] if dmgs else None
+            if dmg is not None and dmg.is_file():
+                sha = str(pkg.get("git_sha") or _manifest_sha(ver, "macos", repo_root))
+                sum_targets = [dmg.name, "package.json"] if (mac_dir / "package.json").is_file() else [dmg.name]
+                sums_ok = _check_sums(
+                    mac_dir / "SHA256SUMS.txt", sum_targets, verify_hashes=verify_hashes
+                )
+                sign_tag = str(pkg.get("signing") or "unsigned")
+                rows.append(PlatformStatus(
+                    "macos-ci", "macOS", "macos-ci", *ready["macos-ci"],
+                    "BAD" if sums_ok is False else "OK",
+                    ".dmg", dmg.stat().st_size, sha,
+                    f"arm64 {sign_tag}", sums_ok,
+                ))
+            else:
+                rows.append(PlatformStatus(
+                    "macos-ci", "macOS", "macos-ci", *ready["macos-ci"],
+                    "MISSING", "-", 0, "", ".app.zip", None,
+                ))
     else:
         rows.append(PlatformStatus(
             "macos-ci", "macOS", "macos-ci", *ready["macos-ci"],

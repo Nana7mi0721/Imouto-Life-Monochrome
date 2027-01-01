@@ -1,7 +1,7 @@
 # 发布打包（M4-PACKAGE）
 
-把 Rust 重写版构建成一个可分发的目录 `work/out/dist/<version>/`，包含可执行文件、
-用户 README、Windows 启动器与校验和。**不打包、不提交游戏数据**（`work/Data`、`.exe`
+把 Rust 重写版构建成一个可分发的目录 `dist/<version>/cli/`（六端正式产物统一归档于顶层 gitignored `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`），包含可执行文件、
+用户 README、Windows 启动器与校验和。**不打包、不提交游戏数据**（`work/Data`、`dist/`、`.exe`
 都在 `.gitignore` 中）。
 
 > **打包入口现状（`0.2.0` 开发主干）**：纯 Rust `wolf-shell` 已有六端（含 HarmonyOS NEXT）开发与打包入口。最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干，真实候选冻结与发布闸门均需单独确认。
@@ -48,7 +48,7 @@ msys / git-bash（推荐）：
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 source tools/env.sh >/dev/null 2>&1
-bash tools/package.sh                 # 构建 release 并打包到 work/out/dist/<version>/
+bash tools/package.sh                 # 构建 release 并打包到 dist/<version>/cli/
 bash tools/package.sh --skip-build     # 复用已有 target/release/wolf-cli.exe
 bash tools/package.sh --verify --data-root work/Data   # 打包后跑一次 verify 冒烟
 ```
@@ -65,19 +65,19 @@ powershell -ExecutionPolicy Bypass -File tools/package.ps1 -Verify -DataRoot wor
 `Play-ImoutoLife.cmd`（替换 `{{VERSION}}` / `{{BUILT}}`）→ 生成 `checksums.txt`。
 
 版本号默认取根 `Cargo.toml` 的 `[workspace.package] version`，可用 `--version` / `-Version` 覆盖。
-输出根默认 `work/out/dist`，可用 `--out-root` / `-OutRoot` 覆盖。
+输出根默认 `dist`（CLI 落盘于 `dist/<version>/cli/`），可用 `--out-root` / `-OutRoot` 覆盖。
 
 ## 2. 产物结构
 
 ```
-work/out/dist/<version>/
+dist/<version>/cli/
   wolf-cli.exe           # release 构建（约 3-8 MB），单文件运行
   README.txt             # 面向用户的说明（数据准备、启动、诊断命令、校验）
   Play-ImoutoLife.cmd    # 双击启动器，自动定位数据根
   checksums.txt          # 各文件 SHA-256，格式 "<hash>  <name>"（sha256sum -c 可用）
 ```
 
-这些文件全部位于 `work/` 下，天然被 git 忽略；`tools/**` 与 `docs/release/PACKAGING.md` 才是
+这些文件全部位于 `dist/` 下，天然被 git 忽略；`tools/**` 与 `docs/release/PACKAGING.md` 才是
 需要检查/提交的源文件。
 
 ## 3. 数据根解析（启动器与 wolf-cli 的一致性）
@@ -111,7 +111,7 @@ Android 不读取上述 Windows 或原版日文字体，而是在打包时保留
 ```bash
 source tools/env.sh >/dev/null 2>&1
 bash tools/package.sh            # 期望：cargo build --release exit 0，打印 dist 列表
-ls -l work/out/dist/<version>/   # 期望：wolf-cli.exe README.txt Play-ImoutoLife.cmd checksums.txt
+ls -l dist/<version>/cli/        # 期望：wolf-cli.exe README.txt Play-ImoutoLife.cmd checksums.txt
 ```
 
 打包脚本只新增文件、不触碰 `src/` 与测试；如需回归验证，另跑
@@ -139,7 +139,7 @@ ls -l work/out/dist/<version>/   # 期望：wolf-cli.exe README.txt Play-ImoutoL
 cd "$(git rev-parse --show-toplevel)"
 bash tools/package-playable.sh \
   --out-dir "work/out/playable/Imouto Life" \
-  --zip-dir work/out/dist
+  --zip-dir dist
 ```
 
 产物结构：
@@ -183,7 +183,7 @@ work/out/playable/Imouto Life\
 2. **Android**（`tools/package-shell-android.sh`）：
    - **纯 release 模式**（`:app:assembleRelease`）；传入 `--debug` 直接以非 0 退出码拒绝。
    - 强制要求正式签名凭据：`--keystore` / `IMOUTO_KEYSTORE_FILE`、`--ks-user` / `IMOUTO_KEY_ALIAS`、`IMOUTO_KEYSTORE_PASSWORD` 或 `--ks-pass-file <file>`（已移除明文 `--ks-pass` CLI 参数）。
-   - 产出 `work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk`，经 `apksigner` 校验签名证书 SHA-256（默认 `568b54bb…d36f`）、校验 `libwolf_shell.so` 为 ELF64 AArch64、`media.pak` 通过 `noCompress += listOf("pak")` 零拷贝直读，并包含 API 28+ `values-v28/themes.xml` 刘海屏 `shortEdges` 适配。
+   - 产出 `dist/<version>/android/ImoutoLife-<version>-shell-android-arm64.apk`，经 `apksigner` 校验签名证书 SHA-256（默认 `568b54bb…d36f`）、校验 `libwolf_shell.so` 为 ELF64 AArch64、`media.pak` 通过 `noCompress += listOf("pak")` 零拷贝直读，并包含 API 28+ `values-v28/themes.xml` 刘海屏 `shortEdges` 适配。
 3. **iOS**（`.github/workflows/ios-shell-unsigned.yml` + `tools/package/ios_inject_data.py`）：
    - CI 在 `macos-15` 上通过 XcodeGen + `tools/build-shell-ios.sh --profile release-dist` + `tools/package-shell-ios.sh` 产出不含 Data 的 engine-only IPA（**仅内部 CI artifact，禁止上传 Release**）。
    - 本地经 `tools/package/ios_inject_data.py`（或 Bash 封装 `tools/inject-ios-data.sh`）流式注入 Data 与可选字体，`media.pak` 及已压缩媒体采用 `ZIP_STORED`，输出可重签 full IPA。

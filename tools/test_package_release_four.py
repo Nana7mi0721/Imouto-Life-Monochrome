@@ -38,6 +38,7 @@ class ReleaseFourTests(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=base))).resolve()
         self.work = self.root / "work/out"
+        self.dist = self.root / "dist"
         self.data = self.root / "Data"
         (self.data / "BasicData").mkdir(parents=True)
         self.binary = self.root / "wolf-shell"
@@ -91,7 +92,7 @@ class ReleaseFourTests(unittest.TestCase):
         sums = next(spec.path for spec in specs if spec.kind == "checksums")
         rows = []
         for spec in specs:
-            self.assertTrue(spec.path.resolve().is_relative_to(self.work))
+            self.assertTrue(spec.path.resolve().is_relative_to(self.dist))
             if spec.kind == "checksums":
                 continue
             body = headers[spec.kind]
@@ -138,11 +139,20 @@ class ReleaseFourTests(unittest.TestCase):
 
     def test_wrong_commit_cannot_supply_missing_linux_package(self):
         self.stage("linux")
-        self.sha.return_value = "b" * 40
-        self.assertEqual(self.cli("--yes"), 2)
-        self.assertIn(".AppImage", self.out.getvalue())
+        wrong_sha = "b" * 40
+        self.sha.return_value = wrong_sha
+        self.audit.side_effect = lambda argv, **kw: subprocess.CompletedProcess(
+            argv,
+            int(arg(argv, "--expected-build-id") != f"imouto/{SHA}/{VERSION}/"),
+            "build-id mismatch",
+        )
+        self.assertEqual(self.cli("--yes"), 1)
+        self.assertEqual(self.audited(), ["linux-shell"])
+        self.assertEqual(
+            arg(self.audit.call_args.args[0], "--expected-build-id"),
+            f"imouto/{wrong_sha}/{VERSION}/",
+        )
         self.assert_no_build()
-        self.audit.assert_not_called()
 
     def test_missing_trusted_inputs_block_preflight(self):
         self.stage("linux")
@@ -167,7 +177,7 @@ class ReleaseFourTests(unittest.TestCase):
         self.assert_no_build()
         for name in THREE:
             self.stage(name)
-        next(self.work.rglob("*-setup.exe")).unlink()
+        next(self.dist.rglob("*-setup.exe")).unlink()
         self.assertEqual(self.cli("--verify-only"), 1)
         self.assert_no_build()
 
@@ -211,7 +221,7 @@ class ReleaseFourTests(unittest.TestCase):
             self.stage("linux")
             self.assertEqual(self.cli("--verify-only"), 0)
             self.assertCountEqual(self.audited(), AUDITS)
-            self.assertEqual(set(self.manifest.call_args.args[2]), set(THREE))
+            self.assertEqual(set(self.manifest.call_args.args[2]), set(FOUR))
             self.assertTrue(self.manifest.call_args.kwargs["strict"])
             plan.assert_not_called()
         self.assert_no_build()

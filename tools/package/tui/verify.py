@@ -12,7 +12,16 @@ import build_manifest
 
 from . import host
 from .matrix import detect_sha_mismatch, inspect_six_matrix
-from .model import MACROS, PROFILES, Artifact, CheckSummary, Options, _safe_message, fmt_mib
+from .model import (
+    MACROS,
+    PROFILES,
+    Artifact,
+    CheckSummary,
+    Options,
+    _safe_message,
+    fmt_mib,
+    manifest_platform,
+)
 
 
 def archive_specs(profile_name: str, version: str) -> list[Artifact]:
@@ -68,11 +77,11 @@ def run_release_audit_for_profiles(
 
 def _verify_manifest(profiles: Sequence[str], opts: Options, strict: bool) -> int:
     h = host()
-    paths = {
-        ("ios" if p == "ios-inject" else p): h._candidate_path(p, opts)
-        for p in profiles
-        if p in (*build_manifest.ARCH, "ios-inject")
-    }
+    paths: dict[str, Path] = {}
+    for p in profiles:
+        platform_name = manifest_platform(p)
+        if platform_name and platform_name in build_manifest.ARCH:
+            paths[platform_name] = h._candidate_path(p, opts)
     if not paths:
         return 0
     try:
@@ -131,12 +140,17 @@ def run_verify_all(opts: Options) -> int:
         name for name in PROFILES
         if name not in {"ios-inject", "media-stage", "linux-ci", "macos-ci", *artifact_verify.DESKTOP}
     ]
-    dist = h.REPO_ROOT / "work/out/dist"
+    ver_dist = h.REPO_ROOT / "dist" / opts.version
     desktop = []
-    if os.path.lexists(dist / "macos-shell" / opts.version):
+    macos_dir = ver_dist / "macos"
+    macos_ci_only = (
+        macos_dir.is_dir()
+        and (macos_dir / "build-info.json").is_file()
+        and not os.path.lexists(macos_dir / "ImoutoLife.app")
+    )
+    if os.path.lexists(macos_dir) and not macos_ci_only:
         desktop.append("macos")
-    linux = dist / "linux-shell"
-    if linux.is_dir() and any(os.path.lexists(d / opts.version) for d in linux.iterdir()):
+    if os.path.lexists(ver_dist / "linux"):
         desktop.append("linux")
     h._check_desktop_options(desktop, replace(opts, verify_only=True))
     if opts.dry_run:
@@ -147,4 +161,11 @@ def run_verify_all(opts: Options) -> int:
     if desktop:
         failures |= h.verify_many(desktop, opts, strict=True)
     failures |= h.run_six_matrix_audit(opts, only=["linux-ci", "macos-ci"])
+    ci_targets = [
+        ci_name
+        for ci_name, plat in (("linux-ci", "linux"), ("macos-ci", "macos"))
+        if plat not in desktop
+    ]
+    if ci_targets:
+        failures |= _verify_manifest(ci_targets, opts, strict=False)
     return failures

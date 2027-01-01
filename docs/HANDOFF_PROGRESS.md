@@ -1,6 +1,6 @@
-# 进度日志（活跃卷：M17–M20 / 2026-12-30 起）
+# 进度日志（活跃卷：M17–M21 / 2026-12-30 起）
 
-本文件是 [HANDOFF_M0.md](HANDOFF_M0.md) §11 的**活跃进度日志**，按时间顺序记录自 **M17（HarmonyOS NEXT 移植）** 起至基线 `a65a12a`（Workspace `0.2.0`、六端统一发包与 `tools/package/tui/`）的每一步改动、验证数字与踩坑。
+本文件是 [HANDOFF_M0.md](HANDOFF_M0.md) §11 的**活跃进度日志**，按时间顺序记录自 **M17（HarmonyOS NEXT 移植）** 起至 M21（仓库布局 `platforms/` 与统一产物树 `dist/` 标准化）的每一步改动、验证数字与踩坑。
 **当前状态**请先读 [HANDOFF_M0.md](HANDOFF_M0.md) §11.1；**M0–M16 完整历史日志（原 L1–L4401，逐字零删减）**已归档至 [archive/HANDOFF_PROGRESS_M0_M16.md](archive/HANDOFF_PROGRESS_M0_M16.md)。
 
 ## 里程碑速查表
@@ -13,6 +13,7 @@
 | M17 | 2026-12-30 至 2026-12-31 | OHOS 平台隔离、Phase 1–3 原生宿主/GLES/OHAudio/资产打包与 `WO-021` P1 加固 | 本文件下方 |
 | M18–M19 | 2027-01-01 | `WO-M18` 全端 P2/P3 加固与 CI 修复、`WO-M19` 多端对齐与 OHOS `release-dist` 闭环 | 本文件下方 |
 | M20 | 2027-01-01 | Linux/macOS Actions 双端实包、模块化六端统一 TUI（`tools/package/tui/`）与文档整理 | 本文件下方 |
+| M21 | 2027-01-01 | 仓库目录收拢（`platforms/`）、统一产物树（`dist/<version>/<platform>/`）与本地工作区归档 | 本文件末尾 |
 
 ---
 
@@ -110,3 +111,9 @@
   - 新增 `linux-ci`（调 `linux_actions.py`）、`macos-ci`（调 `macos_actions.py`）、`release-six` 宏（`windows`/`android`/`ios`/`ohos`/`linux-ci`/`macos-ci`，支持 `--platforms` 与 `--reuse-latest`）、`--skip-docker`/`--skip-pack`、`--matrix` 六端状态与跨提交 SHA 不一致告警表、Docker/OHOS/三端 Actions 工作流探测，并重做主菜单（`[1]` 六端构建、`[2]` 单平台、`[3]` 六端校验、`[4]` 改版本、`[5]` 高级菜单）与修复原 `interactive_options("ohos")` 粘贴遗留的 `NameError`。
   - 顺手核验：`caf1ae2` 的 `CI`（run `53141465282`）7 个 job 全绿。
   - 验证：`test_tui_six.py`（5/5）、`test_package_tui.py`（37/37）、`test_package_release_four.py`（12/12）、`test_package_multiplatform.py`（15/15）、`--matrix --dry-run`、`--profile release-six --reuse-latest --dry-run`、`release_audit.py --repo-scan`（`REPO_AUDIT_OK leaks=0`）全绿。
+
+* **2027-01-01 M21 仓库目录收拢（`platforms/`）、统一产物树（`dist/`）、验收加固与本地文档归档（`WO-M21`）**
+  - **目录收拢与产物树规整（Wave 1–3）**：以 `git mv` 将根目录 5 个平台宿主/封装目录迁入 `platforms/{android,harmony,ios,linux,macos}/` 并新增 `platforms/README.md`，修正 `platforms/harmony/{build_unsigned_hap.py,probe.py}`（`parents[2]`）与 `platforms/ios/project.yml`（`../../target`）及 `.gitignore`（新增 `/dist/` 与迁移 `/platforms/...`）；将全部打包脚本、Python helper、`release_audit.py`、`build_manifest.py`、`tools/package/tui/` 与 4 个 GitHub Actions workflows 统一切换至 `platforms/*` 与顶层 `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`（取消 Linux/macOS `<sha>` 目录层级，元数据 JSON 保留 `git_sha`）；本地既有六端 0.2.0 产物与清单已归位至 `dist/0.2.0/`。
+  - **验收加固收口（Wave 5）**：`Dockerfile` 锁定 `debian:bookworm-slim@sha256:8fc23199…`、`appimagetool 1.9.1`、`type2-runtime 20251108` 与强制 SHA-256 校验并合并 `apt-get` 层（`N-01`/`N-12`）；`verify_ohos_hap()` 对齐零售 `System.sav` 哈希、`module.mainElement` `auto_rotation_landscape` 及禁竖屏校验并补负例单测（`N-03`）；workflows 迁移 `run:` 表达式至 `env:` 并统一三处版本号正则（`N-04`/`N-11`）；`build_manifest.py` 与 `tui/verify.py` 扩展六端清单校验，`package-shell-android.sh` 清除 `/d/Program` 个人路径回退（`P-01`/`P-09`/`P-06`）；`ohos/lifecycle.rs` 新增零 `unsafe` 根标题无浮层返回放行与 VSync 失败档位去重（`N-02`/`N-05`）；`app.rs` 将 `GAMESCOPE_REFRESH_RATE` 回退外移至 `current_monitor()` 外层兜底（`N-09`）；`platform_dialog.rs` 将 `busctl` 超时对齐至 `750ms <= 800ms`（`N-06`）。保持 `platforms/linux/ImoutoLife.desktop` 第 4 行（`D-02`）与 `platforms/android/app/src/main/AndroidManifest.xml:26`（`M-06`）字节级未改动。
+  - **文档同步与本地归档（Wave 4）**：全仓现行受追踪 `.md`（110 篇、382 链接）`BROKEN=0`，`tools/`/`.github/`/`platforms/`/`.gitignore` 旧路径残留 `0`；本地 `.gitignore` 工作区 `docs/plans/`、`docs/reviews/`、`docs/research/` 及 `work/archive/work_orders/` 全部整理归档索引（`git ls-files` 为 `0`）。
+  - **门禁**：`bash -n`、`compileall`、`cargo fmt --check`、`cargo clippy --workspace --all-targets --offline --frozen -- -D warnings`、离线 `--workspace`（`2,313 passed / 0 failed`）、iOS/OHOS `--lib` check、Android/OHOS `--check-only`、Gradle `:app:compileDebugKotlin`、OHOS `--build-unsigned-hap --profile release-dist --dry-run`、`tools`（209/209，1 skip）、`tools/package`（287/287）、`package_tui --matrix`（六端全部 `OK` 并正确告警跨提交 SHA `2d68ffe, 3e2e462, b0007b4`）、`release_audit --repo-scan`（`REPO_AUDIT_OK leaks=0`）全绿；`work/Data/Save/System.sav` SHA-256 保持 `aaf62fc5…`，未创建 tag 或操作 Release。

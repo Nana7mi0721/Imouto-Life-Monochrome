@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 TARGET = "aarch64-unknown-linux-ohos"
 SDK_ENV = ("DEVECO_SDK_HOME", "OHOS_SDK_HOME", "OHOS_HOME", "OHOS_NDK_HOME",
            "OHOS_NATIVE_HOME", "HOS_SDK_HOME", "HARMONYOS_SDK_HOME")

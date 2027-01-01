@@ -181,5 +181,5 @@ E:\Study\github program\Imouto Life
 
 - 本次清理**没有**删除 `work/Data`、`ptr_sc/`、`docs/`、`crates/`、`tools/`、`.git/`。
 - `work/out` 下仍有若干"可再删"的复现材料（`shot_metrics` 8.2 MB、`re_all` 27 MB）；
-  但 `work/out/dist/` 是发布产物，**不要删**。
+  但发布产物目录 `dist/`（M21 起已自原 `work/out/dist/` 迁至仓库顶层）**不要删**。
 - 发布包相关的 `crates/wolf-launcher`（356 行）与 `tools/package-playable.sh` 仍保留在源码中，属于小体积、可随时删除的附属资产。

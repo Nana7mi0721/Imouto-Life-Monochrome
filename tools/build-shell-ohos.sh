@@ -134,10 +134,10 @@ if (( dry_run )); then
         fi
         printf '%s\n' \
             "OHOS dry-run (build unsigned HAP, profile=$profile)" \
-            'Run offline probe (harmony-shell/probe.py).' \
-            'Stage game data (if provided or work/Data exists) -> harmony-shell/entry/src/main/resources/rawfile/wolf_data/' \
+            'Run offline probe (platforms/harmony/probe.py).' \
+            'Stage game data (if provided or work/Data exists) -> platforms/harmony/entry/src/main/resources/rawfile/wolf_data/' \
             "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib${cargo_profile_flag} (profile=$profile)" \
-            'Copy libwolf_shell.so -> harmony-shell/entry/libs/arm64-v8a/libwolf_shell.so' \
+            'Copy libwolf_shell.so -> platforms/harmony/entry/libs/arm64-v8a/libwolf_shell.so' \
             "hvigorw assembleHap --mode module -p product=default -p buildMode=$hvigor_mode --no-daemon" \
             'Print unsigned HAP path and SHA-256; verify work/Data/Save/System.sav unchanged.' \
             'No tools executed. No build or HAP output.'
@@ -185,7 +185,7 @@ if (( build_hap )); then
     if (( keep_staged_rawfile )); then
         py_args+=(--keep-staged-rawfile)
     fi
-    exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/build_unsigned_hap.py" "${py_args[@]}"
+    exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../platforms/harmony/build_unsigned_hap.py" "${py_args[@]}"
 fi
 
-exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../harmony-shell/probe.py"
+exec "$PYTHON_BIN" -I -B -X utf8 "$tools_dir/../platforms/harmony/probe.py"

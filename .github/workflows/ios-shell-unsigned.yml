@@ -122,26 +122,30 @@ jobs:
         run: bash tools/build-shell-ios.sh --profile release-dist
 
       - name: Package engine-only unsigned IPA
+        env:
+          META_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           bash tools/package-shell-ios.sh \
-            --version "${{ steps.version.outputs.version }}" \
-            --out-dir "work/out/dist/shell-ios/${{ steps.version.outputs.version }}" \
+            --version "${META_VERSION}" \
+            --out-dir "dist/${META_VERSION}/ios" \
             --skip-build
 
       - name: Audit iOS shell engine-only payload
+        env:
+          META_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           python3 tools/release_audit.py \
             --platform ios-shell \
-            --dist "work/out/dist/shell-ios/${{ steps.version.outputs.version }}"
+            --dist "dist/${META_VERSION}/ios"
 
       - name: Upload unsigned shell IPA
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned
           path: |
-            work/out/dist/shell-ios/${{ steps.version.outputs.version }}/ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned.ipa
-            work/out/dist/shell-ios/${{ steps.version.outputs.version }}/SHA256SUMS.txt
+            dist/${{ steps.version.outputs.version }}/ios/ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned.ipa
+            dist/${{ steps.version.outputs.version }}/ios/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14

@@ -18,10 +18,11 @@
 - `crates/wolf-launcher`：Windows 无控制台启动引导器（符号链接/重解析点防护、参数白名单、`PerMonitorV2` DPI 清单）
 - `crates/wolf-shell`：纯 Rust 跨平台宿主壳（`#![deny(unsafe_code)]`），内置 `platform/` 编译期平台抽象层（`desktop`/`windows`/`macos`/`linux`/`mobile`/`android`/`ios`/`harmony`），桌面端通过 `rfd`（Linux 仅 `xdg-portal` 无 `gtk3`）与 `gilrs` 提供原生文件对话框与手柄支持，移动端（Android / iOS / OHOS）零泄漏
 
-薄宿主工程（非 Cargo crate）：
-- `android-shell/`：Gradle 工程（`GameActivity`、`shortEdges` 刘海屏主题，release-only 正式签名 APK）
-- `ios-shell/`：XcodeGen + ObjC 薄 Metal 宿主（链接 `wolf-shell` 静态库，契约见 [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md)，禁提交 `.xcodeproj`）
-- `harmony-shell/`：HarmonyOS NEXT ArkTS Stage 薄宿主（`XComponent`/GLES、`OHAudio`、`OH_NativeVSync`、`DocumentViewPicker`、`auto_rotation_landscape`，详见 [harmony-shell/README.md](harmony-shell/README.md)）
+原生宿主与平台封装工程（统一收归至 [`platforms/`](platforms/README.md)，非 Cargo crate）：
+- `platforms/android/`：Gradle 工程（`GameActivity`、`shortEdges` 刘海屏主题，release-only 正式签名 APK，见 [platforms/android/README.md](platforms/android/README.md)）
+- `platforms/ios/`：XcodeGen + ObjC 薄 Metal 宿主（链接 `wolf-shell` 静态库，契约见 [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md)，禁提交 `.xcodeproj`）
+- `platforms/harmony/`：HarmonyOS NEXT ArkTS Stage 薄宿主（`XComponent`/GLES、`OHAudio`、`OH_NativeVSync`、`DocumentViewPicker`、`auto_rotation_landscape`，详见 [platforms/harmony/README.md](platforms/harmony/README.md)）
+- `platforms/linux/` / `platforms/macos/`：Linux AppImage 封装（`AppRun` / `ImoutoLife.desktop`）与 macOS `.app` Bundle 模板（`Info.plist`）
 
 ---
 

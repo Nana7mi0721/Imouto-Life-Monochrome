@@ -9,7 +9,7 @@
     - `default` / `vulkan` / `dx12` / `gl` 四后端全部通过，标题 120 帧均产出逐字节一致的 **541,933 B** 截图（修复 `wolf-render` 在无 `DownlevelFlags::VIEW_FORMATS` 时的 OpenGL / Android GLES3 校验 panic，并新增零拷贝 `FontMetrics::load_slice` 消除启动期 16.88 MiB 字体堆拷贝）；
     - `title_120f`：启动 **42.4 ms**、均帧 **30 µs**（P99 **636 µs**、1% Low **60.00 FPS**、0 尖刺、2 图集页）；`day1_900f`：启动 **45.0 ms**、均帧 **68 µs**（P99 **557 µs**、1% Low **60.00 FPS**、8 图集页）；
     - Windows `WorkingSetSize` 观测：单后端标题稳态 `gl` = **153.0 MiB**、`vulkan` = **158.2 MiB**、`dx12` = **172.7 MiB**；默认多后端探测（同时映射 Vulkan + DX12 驱动 DLL）为 **188.8 MiB**（Day 1 为 **222.8 MiB**），反映 Windows 共享 GPU 驱动 DLL 计入总工作集，后续真机实测需同步区分 Private Working Set 与共享驱动页。
-  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,367,712 B（8.93 MiB / 9.37 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.8%**），`android-shell/` 已补齐 5 档密度 + `mipmap-anydpi-v26` 自适应启动图标（72% 安全区 + `#DCDCDC` 底色）与动态 `IMOUTO_VERSION_NAME`/`IMOUTO_VERSION_CODE`（`>= 106`），已打通双零拷贝 APK `media.pak`、AudioFocus 30 ms 平滑 ducking（0.25×）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 与 `tools/package-shell-android.sh`。
+  - **Android `arm64-v8a` 原生库（`release-dist`）**：`libwolf_shell.so` = **9,367,712 B（8.93 MiB / 9.37 MB）**（较 `v0.1.5` Android `libgodot_android.arm64.so` 46.36 MB + `libwolf_gdext.so` 2.47 MB 合计 48.83 MB 缩减 **~80.8%**），`platforms/android/` 已补齐 5 档密度 + `mipmap-anydpi-v26` 自适应启动图标（72% 安全区 + `#DCDCDC` 底色）与动态 `IMOUTO_VERSION_NAME`/`IMOUTO_VERSION_CODE`（`>= 106`），已打通双零拷贝 APK `media.pak`、AudioFocus 30 ms 平滑 ducking（0.25×）、移动端优先 `Lolita.ttf` + 按需 `mmap` CJK 回退、SAF 双向传档 JNI、安全区 Insets 避让、返回键 5 分支、非阻塞异步 Staging 与 `tools/package-shell-android.sh`。
 - **关联文档**：`GODOT_MIGRATION.md`（已归档至本地 `work/backup/godot-legacy-c98fc04/`）、[`../milestones/M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md)、[`../BASELINE.json`](../BASELINE.json)、[`../../PLAYER_GUIDE.md`](../../PLAYER_GUIDE.md)
 
 ## 1. 背景与动机
@@ -22,7 +22,7 @@
 - **常驻内存底噪**：Godot 场景树、渲染服务器与 GDScript 运行时带来难以压低的常驻 RSS 门槛。
 - **双边维护成本**：`wolf-gdext` FFI 编解码、Rust/GDScript 两套字体度量对齐、以及 `GameView.gd` 中 8,369 行前端状态机均增加维护与回归成本。
 
-与此同时，核心逻辑已高度集中在纯 Rust workspace：`wolf-format`、`wolf-save`、`wolf-vm`、`wolf-game`、`wolf-audio` 与 `wolf-render` 均独立于 Godot。本仓实测参照 `work/out/dist/Imouto Life-0.1.5-playable.zip` 中已完整编入 `wgpu 30.0.1` + `winit 0.30.13` + `glyphon 0.12.0` + `symphonia 0.6.1` + `cpal 0.18.2` 与全部核心 crate 的 `wolf-cli.exe` 体积为 **13.47 MB**（ZIP 压缩后 **5.50 MB**），证实桌面单可执行文件 **10–15 MB** 的目标具备工程可行性。
+与此同时，核心逻辑已高度集中在纯 Rust workspace：`wolf-format`、`wolf-save`、`wolf-vm`、`wolf-game`、`wolf-audio` 与 `wolf-render` 均独立于 Godot。本仓实测参照历史产物 `Imouto Life-0.1.5-playable.zip` 中已完整编入 `wgpu 30.0.1` + `winit 0.30.13` + `glyphon 0.12.0` + `symphonia 0.6.1` + `cpal 0.18.2` 与全部核心 crate 的 `wolf-cli.exe` 体积为 **13.47 MB**（ZIP 压缩后 **5.50 MB**），证实桌面单可执行文件 **10–15 MB** 的目标具备工程可行性。
 
 > **立项前置闸门**：[`M10_PERF_0.1.5.md`](../milestones/M10_PERF_0.1.5.md) §8 记录当前 PC 端 S3a/S3b 真实 GL 窗口探针与 Android 772 KB 子集 APK 的实机 PSS / TTI 尚未完成采集。在启动 `wolf-shell` 大规模编码前，**必须先在 M0 拿到 `v0.1.5` 真机剖析数据**，将「Godot 宿主底噪」与「`wolf-game` 自身资产缓存 / 图集开销」拆开定量评估，确认投入产出比成立后再放行后续里程碑。
 

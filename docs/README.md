@@ -68,12 +68,11 @@ graph LR
 
 ## 2. 架构方案与演进规划（`docs/plans/README.md`，本地工作区）
 
-存放重大架构重构、功能演进、移动端移植及交互优化方案（RFC/Plan）：
+存放重大架构重构、功能演进、移动端移植、在途工单及已归档设计方案（本地目录，不入库）：
 
-- `docs/plans/README.md` — 方案目录索引
-- `docs/plans/android_ui_and_interaction_optimization_plan.md` — 安卓端触控交互优化与缺陷修复方案（OPT-01~05, BUG-06）
-- `docs/plans/new_features_ui_ux_design_spec.md` — 五项新增前端的验收契约（Backlog / QuickDock / QuickSettingsPanel / 显示辅助 / 触控反馈）
-- `docs/plans/code_review_167841a8_and_creative_optimization_roadmap.md` — 无损差分 v2 验收报告 + 10 维度优化路线图
+- `docs/plans/README.md` — 方案与工单目录索引
+- `docs/plans/archive/` — 已归档的历史规划与 UX 设计规范（`android_ui_and_interaction_optimization_plan.md`、`new_features_ui_ux_design_spec.md`、`code_review_167841a8_and_creative_optimization_roadmap.md`）
+- `work/archive/work_orders/` — 已收口的历史工单归档（本机索引 `work/archive/work_orders/INDEX.md`）
 
 ---
 
@@ -97,15 +96,16 @@ graph LR
 - [v0.1.5 与 Rust 前端行为对照](frontend/GODOT_015_PARITY.md) — F4 恢复、其他已复现操作与待核实的差异
 - [frontend/rust_shell_rfc.md](frontend/rust_shell_rfc.md) — **纯 Rust `wolf-shell` 架构 RFC**（桌面单文件 / Android `GameActivity` / iOS Metal 壳）
 - [IOS_METAL_SHELL.md](IOS_METAL_SHELL.md) — iOS Metal 壳宿主与 ProMotion `CADisplayLink` 契约
-- [../android-shell/README.md](../android-shell/README.md) — Android `GameActivity` 宿主、纯 release 正式签名与 `shortEdges` 刘海屏适配
-- [../harmony-shell/README.md](../harmony-shell/README.md) — HarmonyOS NEXT ArkTS Stage 宿主、`auto_rotation_landscape` 双横屏与未签名 HAP 构建
+- [../platforms/README.md](../platforms/README.md) — 六端原生宿主与平台封装总览（`platforms/{android,harmony,ios,linux,macos}/`）
+- [../platforms/android/README.md](../platforms/android/README.md) — Android `GameActivity` 宿主、纯 release 正式签名与 `shortEdges` 刘海屏适配
+- [../platforms/harmony/README.md](../platforms/harmony/README.md) — HarmonyOS NEXT ArkTS Stage 宿主、`auto_rotation_landscape` 双横屏与未签名 HAP 构建
 - [frontend/MCP_AUDIT_PROBE.md](frontend/MCP_AUDIT_PROBE.md) — 早期 Godot 阶段 MCP 运行时探针记录（历史参考）
 
 ---
 
 ## 5. 发布流水线与资产管理（[release/](release/README.md)）
 
-纯 Rust `wolf-shell` 六端发包（`release-six`）、安装器构建、签名审计与仓库资产清单；历史 Godot 打包文档与脚本（`GODOT_TEMPLATE.md` 等）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
+纯 Rust `wolf-shell` 六端发包（`release-six`，统一输出至顶层 gitignored `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`）、安装器构建、签名审计与仓库资产清单；历史 Godot 打包文档与脚本（`GODOT_TEMPLATE.md` 等）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
 
 - [release/README.md](release/README.md) — 发布流水线总览
 - [release/MULTIPLATFORM_RELEASE_TASKS.md](release/MULTIPLATFORM_RELEASE_TASKS.md) — M12–M17 多端发行准备、实机验收与 HarmonyOS NEXT 预研
@@ -120,32 +120,11 @@ graph LR
 
 ## 6. 代码审查与修复总台账（`docs/reviews/README.md`，本地工作区）
 
-系统性代码审查（Code Review）与缺陷闭环跟踪：
+系统性代码审查（Code Review）与缺陷闭环跟踪（本地目录，不入库）：
 
 - `docs/reviews/README.md` — 审查台账总览
-- `docs/reviews/CODE_REVIEW_4ROUND.md` — **第一至四轮审查总报告**（BUG-20..48 全量台账与架构建议）
-- `docs/reviews/HANDOFF_DEEP_REVIEW_FIX.md` — 深度审查修复完成交接（T0–T11 落地证据与验证结果）
-- `docs/reviews/TASKS_REMAINING_BUGS.md` — 缺陷任务卡分工与执行记录
-- `docs/reviews/GEMINI_FULL_AUDIT_GUIDE.md` — 全量只读审计任务书
-- **分轮次修复报告**：
-  - `docs/reviews/AUDIT_2411996_FIX_REPORT.md`
-  - `docs/reviews/AUDIT_REBUILD_FIX_REPORT.md`
-  - `docs/reviews/GEMINI_REVIEW_1c76dcc_FIX_REPORT.md`
-  - `docs/reviews/REVIEW_9a817e4_FIX_REPORT.md`
-  - `docs/reviews/LIVE_PLAY_FIX_REPORT.md`
-  - `docs/reviews/T13_UI_REGRESSION_AUDIT.md`
-  - `docs/reviews/code_review_c87462a2_rng_acceptance_FIX_REPORT.md`
-  - `docs/reviews/code_review_f6881207_m8_ui_ux_FIX_REPORT.md`
-  - `docs/reviews/code_review_fb7cab87_acceptance_FIX_REPORT.md`
-  - `docs/reviews/full_static_code_review_bee519fe_FIX_REPORT.md`
-  - `docs/reviews/full_codebase_deep_audit_d82037a_FIX_REPORT.md`
-  - `docs/reviews/full_audit_refactor_and_perf_report_37955f8_FIX_REPORT.md`
-  - `docs/reviews/lossless_delta_v2_media_compression_FIX_REPORT.md`
-  - `docs/reviews/plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md`
-  - `docs/reviews/rng_and_random_events_fidelity_audit_FIX_REPORT.md`
-  - `docs/reviews/sensor_landscape_investigation_and_workorder_FIX_REPORT.md`
-  - `docs/reviews/huacnlee_cargo_adoption_FIX_REPORT.md`
-- **云端审计轮次**：`docs/reviews/cloud_audit_2026-11-18_e716f08`
+- `docs/reviews/GEMINI_FULL_AUDIT_GUIDE.md` — 活跃的全量只读审计方法论与任务书
+- `docs/reviews/archive/INDEX.md` — 已归档的历史代码审查主源（`CODE_REVIEW_4ROUND.md`、`HANDOFF_DEEP_REVIEW_FIX.md`、`TASKS_REMAINING_BUGS.md` 等）、全部 `*_FIX_REPORT.md`、多端 `wolf-shell` 分片审计与旧云端审计轮次（`cloud_audit_2026-11-18_e716f08/`）
 
 ---
 
@@ -165,7 +144,7 @@ graph LR
 ## 8. 专项专题索引
 
 - **逆向工程底稿**：[re/README.md](re/README.md)；[EVENT_REACHABILITY.md](re/EVENT_REACHABILITY.md)（事件可达性）、[LAYOUT_METRICS.md](re/LAYOUT_METRICS.md)（布局与缩放几何）、[RUNTIME_CONSTANTS.md](re/RUNTIME_CONSTANTS.md)（运行时常量）、[SCREENSHOT_METRICS.md](re/SCREENSHOT_METRICS.md)（实机截图标定）、[TEXT_METRICS.md](re/TEXT_METRICS.md)（文本度量）、[TRANSITION.md](re/TRANSITION.md)（过渡与掩膜几何）
-- **调研与实验**：`docs/research/README.md`（本地工作区）：入库部分为 `docs/research/M7_PRNG.md`（零售 PRNG 实证）与 `docs/research/media_delta_compression_standard_feasibility.md`（`WOLFDLT1` 标准包实测）；GPT 调研报告原文仅本机留存，采信/推翻清单见 [HANDOFF_M0.md](HANDOFF_M0.md) §7
+- **调研与实验**：`docs/research/README.md`（纯本地工作区，不入库）：含 `M7_PRNG.md`（零售 PRNG 实证）、`media_delta_compression_standard_feasibility.md`（`WOLFDLT1` 标准包实测）、`media_delta_compression_guide.md` 及 `gpt-reports/`；采信/推翻清单见 [HANDOFF_M0.md](HANDOFF_M0.md) §7
 - **多语言数据**：[translations/README.md](translations/README.md)（TSV 机制与中/英/日语言包）
 - **攻略叙述与数据定稿**：[guide/README.md](guide/README.md)（14 章叙述与数据定稿层）
 - **百科数据手册**：[wiki/README.md](wiki/README.md)（原百科层数据手册，九册制）

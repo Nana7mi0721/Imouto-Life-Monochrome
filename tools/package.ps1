@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   Builds wolf-cli in release mode and stages a self-contained folder under
-  work/out/dist/<version>/ containing wolf-cli.exe, README.txt,
+  dist/<version>/cli/ containing wolf-cli.exe, README.txt,
   Play-ImoutoLife.cmd and checksums.txt. The retail game data (~175 MB) is NOT
   bundled; the launcher finds it via argument > WOLF_DATA_ROOT > .\Data.
 
@@ -18,7 +18,7 @@
   Unpacked game data folder; only used with -Verify.
 
 .PARAMETER OutRoot
-  Output root (default: work/out/dist). The final drop is <OutRoot>/<version>.
+  Output root (default: dist). The final drop is <OutRoot>/<version>/cli.
 
 .PARAMETER SkipBuild
   Reuse an existing target/release/wolf-cli.exe instead of rebuilding.
@@ -36,7 +36,7 @@
 param(
     [string]$Version,
     [string]$DataRoot,
-    [string]$OutRoot = 'work/out/dist',
+    [string]$OutRoot = 'dist',
     [switch]$SkipBuild,
     [switch]$Verify
 )
@@ -69,21 +69,26 @@ if ($Version.Contains('..') -or -not [regex]::IsMatch($Version, '^[0-9A-Za-z][0-
 }
 
 $WorkOutRoot = [System.IO.Path]::GetFullPath((Join-Path $Repo 'work/out'))
+$DistRoot = [System.IO.Path]::GetFullPath((Join-Path $Repo 'dist'))
 
 function Assert-UnderWorkOut([string]$Target, [string]$Label) {
     $full = [System.IO.Path]::GetFullPath($Target)
-    $root = $WorkOutRoot.TrimEnd([char[]]@('\', '/'))
     $fullTrim = $full.TrimEnd([char[]]@('\', '/'))
     $separator = [System.IO.Path]::DirectorySeparatorChar
-    $rootWithSep = $root + $separator
-    if ([string]::Equals($fullTrim, $root, [System.StringComparison]::OrdinalIgnoreCase) -or
-        -not $full.StartsWith($rootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "refusing to delete $Label outside work/out: $full"
+    foreach ($candidateRoot in @($WorkOutRoot, $DistRoot)) {
+        $root = $candidateRoot.TrimEnd([char[]]@('\', '/'))
+        $rootWithSep = $root + $separator
+        if ([string]::Equals($fullTrim, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "refusing to delete $Label at output root: $full"
+        }
+        if ($full.StartsWith($rootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $full
+        }
     }
-    return $full
+    throw "refusing to delete $Label outside dist or work/out: $full"
 }
 
-$Dist = Join-Path $Repo (Join-Path $OutRoot $Version)
+$Dist = Join-Path $Repo (Join-Path (Join-Path $OutRoot $Version) 'cli')
 Write-Step "version $Version"
 Write-Step "staging $Dist"
 

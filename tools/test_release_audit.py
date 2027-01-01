@@ -692,21 +692,21 @@ class ReleaseAuditTests(unittest.TestCase):
 
     def test_repo_scan_covers_android_jvm_and_gradle_extensions(self) -> None:
         android_root = self.root / "android-scan"
-        (android_root / "android-shell" / "app" / "src" / "main").mkdir(parents=True)
-        (android_root / "android-shell" / ".gradle").mkdir(parents=True)
+        (android_root / "platforms" / "android" / "app" / "src" / "main").mkdir(parents=True)
+        (android_root / "platforms" / "android" / ".gradle").mkdir(parents=True)
 
         leak_email = "person" + "@" + "private.test"
         win_user_path = "C:" + "\\Users\\" + "alice\\secret\\keystore.jks"
         posix_home = "/" + "home/" + "alice/keystore.jks"
 
         files_with_leaks = {
-            "android-shell/app/src/main/MainActivity.kt": f"// author {leak_email}\n",
-            "android-shell/app/build.gradle.kts": f'val ks = "{win_user_path}"\n',
-            "android-shell/app/src/main/Helper.java": f"// {posix_home}\n",
-            "android-shell/app/src/main/AndroidManifest.xml": (
+            "platforms/android/app/src/main/MainActivity.kt": f"// author {leak_email}\n",
+            "platforms/android/app/build.gradle.kts": f'val ks = "{win_user_path}"\n',
+            "platforms/android/app/src/main/Helper.java": f"// {posix_home}\n",
+            "platforms/android/app/src/main/AndroidManifest.xml": (
                 f'<!-- {leak_email} --><manifest xmlns:android="http://schemas.android.com/apk/res/android"/>\n'
             ),
-            "android-shell/legacy.gradle": f'storeFile file("{win_user_path}")\n',
+            "platforms/android/legacy.gradle": f'storeFile file("{win_user_path}")\n',
         }
         clean_xml = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -714,11 +714,11 @@ class ReleaseAuditTests(unittest.TestCase):
             '  <application android:icon="@mipmap/ic_launcher" />\n'
             "</manifest>\n"
         )
-        (android_root / "android-shell" / "clean.xml").write_text(
+        (android_root / "platforms" / "android" / "clean.xml").write_text(
             clean_xml, encoding="utf-8"
         )
         # Cached files inside .gradle/ must be skipped by fallback walk.
-        (android_root / "android-shell" / ".gradle" / "cache.kt").write_text(
+        (android_root / "platforms" / "android" / ".gradle" / "cache.kt").write_text(
             f"// {leak_email}\n", encoding="utf-8"
         )
 
@@ -1816,6 +1816,39 @@ class ReleaseAuditTests(unittest.TestCase):
                     any(expected in e for e in errors),
                     msg=f"expected {expected!r} in {errors}",
                 )
+
+    def test_repo_scan_rejects_tracked_dist_outputs(self) -> None:
+        from unittest import mock
+
+        repo = self.root / "tracked-dist-repo"
+        (repo / "dist" / "0.2.0" / "windows").mkdir(parents=True)
+        (repo / "dist" / "0.2.0" / "windows" / "SHA256SUMS.txt").write_text(
+            "0" * 64 + "  fake.zip\n", encoding="utf-8"
+        )
+        (repo / "README.md").write_text("Clean repository.\n", encoding="utf-8")
+
+        # Fallback walk skips untracked dist/ directory.
+        self.assertEqual(release_audit._repo_scan(repo), [])
+
+        # Tracked dist/ files reported by git ls-files must fail repo scan.
+        with mock.patch.object(
+            release_audit,
+            "_repo_files",
+            return_value=["README.md", "dist/0.2.0/windows/SHA256SUMS.txt"],
+        ):
+            errors = release_audit._repo_scan(repo)
+        self.assertTrue(
+            any("forbidden tracked dist/ output" in e for e in errors),
+            msg=f"expected tracked dist/ rejection, got: {errors}",
+        )
+
+    def test_package_shell_android_has_no_personal_path_fallbacks(self) -> None:
+        script = (REPO_ROOT / "tools" / "package-shell-android.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("/d/Program", script)
+        self.assertNotIn("D:\\Program", script)
+        self.assertNotIn("D:/Program", script)
 
 
 if __name__ == "__main__":

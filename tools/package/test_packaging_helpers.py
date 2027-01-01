@@ -63,7 +63,7 @@ class PackagingHelperTests(unittest.TestCase):
         (self.root / "tools").mkdir(parents=True)
         audit_tool = self.root / "tools" / "release_audit.py"
         audit_tool.write_text("", encoding="utf-8")
-        out_ipa = self.root / "work" / "out" / "dist" / "full.ipa"
+        out_ipa = self.root / "dist" / "0.1.6" / "ios" / "full.ipa"
         out_ipa.parent.mkdir(parents=True)
         out_ipa.write_bytes(b"ipa")
         opts = SimpleNamespace(version="0.1.6")
@@ -272,16 +272,16 @@ class PackagingHelperTests(unittest.TestCase):
     def test_artifact_verify_shell_profiles_and_no_godot_paths(self) -> None:
         win_specs = artifact_verify.archive_specs("windows", "0.1.6", repo_root=self.root)
         win_paths = [s.path.as_posix() for s in win_specs]
-        self.assertTrue(any("/dist/shell/0.1.6/" in p for p in win_paths))
+        self.assertTrue(any("/dist/0.1.6/windows/" in p for p in win_paths))
         self.assertFalse(any("godot" in p.lower() or "wolf_gdext" in p.lower() for p in win_paths))
 
         and_specs = artifact_verify.archive_specs("android", "0.1.6", repo_root=self.root)
         and_paths = [s.path.as_posix() for s in and_specs]
-        self.assertTrue(any("/dist/shell-android/0.1.6/" in p for p in and_paths))
+        self.assertTrue(any("/dist/0.1.6/android/" in p for p in and_paths))
 
         ios_specs = artifact_verify.archive_specs("ios", "0.1.6", repo_root=self.root)
         ios_paths = [s.path.as_posix() for s in ios_specs]
-        self.assertTrue(any("/dist/shell-ios/0.1.6/" in p for p in ios_paths))
+        self.assertTrue(any("/dist/0.1.6/ios/" in p for p in ios_paths))
 
 
 if __name__ == "__main__":

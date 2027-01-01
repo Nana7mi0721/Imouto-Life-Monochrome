@@ -21,7 +21,7 @@ TOOLS_DIR = REPO_ROOT / "tools"
 BUILD_SCRIPT = TOOLS_DIR / "build-shell-ios.sh"
 PACKAGE_SCRIPT = TOOLS_DIR / "package-shell-ios.sh"
 AUDIT_SCRIPT = TOOLS_DIR / "release_audit.py"
-INFO_PLIST_SRC = REPO_ROOT / "ios-shell" / "Info.plist"
+INFO_PLIST_SRC = REPO_ROOT / "platforms" / "ios" / "Info.plist"
 
 for entry in (str(TOOLS_DIR), str(PACKAGE_DIR)):
     if entry not in sys.path:
@@ -282,9 +282,9 @@ xcrun() {
         shutil.copyfile(PACKAGE_SCRIPT, package)
         shutil.copyfile(AUDIT_SCRIPT, build.parent / AUDIT_SCRIPT.name)
         env["PYTHONPATH"] = os.pathsep.join((str(TOOLS_DIR), str(PACKAGE_DIR)))
-        (root / "ios-shell").mkdir()
+        (root / "platforms" / "ios").mkdir(parents=True)
         for filename in ("project.yml", "Info.plist"):
-            shutil.copyfile(INFO_PLIST_SRC.parent / filename, root / "ios-shell" / filename)
+            shutil.copyfile(INFO_PLIST_SRC.parent / filename, root / "platforms" / "ios" / filename)
         (root / "Fixture.xcodeproj").mkdir()
         app = self._make_synthetic_app(version="0.2.0", build_number="200")
         (app / "ImoutoLife").write_bytes(make_macho_arm64(source_id="stub"))

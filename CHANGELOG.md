@@ -9,8 +9,8 @@
 > 注：GitHub Releases 最新已发布正式版仍为 `v0.1.5`。本节记录 `master` 主干自 `v0.1.5` 以来（截至 `a65a12a`）完成的纯 Rust `wolf-shell` 六端演进、加固与打包闭环，不代表已创建 `v0.2.0` 标签或公开发布。
 
 ### HarmonyOS NEXT 全量移植与 `release-dist` 闭环（M17–M19）
-- **阶段 1–3 完整接入（`82b4190` / `d42a377` / `3b04dde`）**：在 `wolf-render` 解耦 `winit`、在 `wolf-audio` 抽离 `cpal`，为 `aarch64-unknown-linux-ohos` 隔离全部桌面依赖（`rfd`/`gilrs`）；新增 `harmony-shell/` ArkTS Stage 薄宿主，接入 `XComponent` / GLES 帧循环、`OHAudio` 音频后端（含无锁原子中断状态机 `PAUSE`/`STOP`/`DUCK`/`UNDUCK`/`RESUME`）、`OH_NativeVSync`（60 Hz 限频 + 100 ms 看门狗/定时器回退）、`librawfile.z.so` 首次启动原子资源暂存（保留既有 `Save/System.sav`）、`DocumentViewPicker` 存档导入导出（无后缀过滤，由 Rust 严格校验内容）与 `auto_rotation_landscape` 双横屏锁。
-- **不透明图标与 `release-dist` 规范产物（`45a864b` / `630ef6e`）**：统一生成 512×512 不透明 RGB 应用图标，`harmony-shell/build_unsigned_hap.py` 支持 `--profile release-dist`（映射 hvigor `buildMode=release`），产出 `ImoutoLife-0.2.0-shell-ohos-arm64-unsigned.hap` 及 `SHA256SUMS.txt`。
+- **阶段 1–3 完整接入（`82b4190` / `d42a377` / `3b04dde`）**：在 `wolf-render` 解耦 `winit`、在 `wolf-audio` 抽离 `cpal`，为 `aarch64-unknown-linux-ohos` 隔离全部桌面依赖（`rfd`/`gilrs`）；新增 `platforms/harmony/`（原 `harmony-shell/`）ArkTS Stage 薄宿主，接入 `XComponent` / GLES 帧循环、`OHAudio` 音频后端（含无锁原子中断状态机 `PAUSE`/`STOP`/`DUCK`/`UNDUCK`/`RESUME`）、`OH_NativeVSync`（60 Hz 限频 + 100 ms 看门狗/定时器回退）、`librawfile.z.so` 首次启动原子资源暂存（保留既有 `Save/System.sav`）、`DocumentViewPicker` 存档导入导出（无后缀过滤，由 Rust 严格校验内容）与 `auto_rotation_landscape` 双横屏锁。
+- **不透明图标与 `release-dist` 规范产物（`45a864b` / `630ef6e`）**：统一生成 512×512 不透明 RGB 应用图标，`platforms/harmony/build_unsigned_hap.py` 支持 `--profile release-dist`（映射 hvigor `buildMode=release`），产出 `ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap` 及 `SHA256SUMS.txt`。
 
 ### 多端 P1 / P2 安全与稳定性加固（WO-021 / WO-M18 / WO-M19）
 - **跨平台 P1 / P2 加固（`266abeb` / `d4f8fe1`）**：修复 OHOS 边界、资源暂存与多端异常路径；统一 Android / iOS / HarmonyOS 启动早期 `install_panic_hook()` 与 `flight_recorder.log`；`WolfIosHostBridge.m` 支持安全清理过期 `ImoutoLife-export-*` 临时目录，`WolfIosFilePicker.mm` 保留已有 `.sav`/`.zip` 扩展名；`ios_display.rs` 使用 `AtomicU32` 缓存主线程刷新率。
@@ -19,6 +19,10 @@
 ### Linux / macOS 打包闭环与 CI 7/7 门禁
 - **Actions-only 跨平台编译与本地离线封装（`caac6d4` / `b288b87` / `b0007b4` / `caf1ae2`）**：新增 `.github/workflows/linux-shell-build.yml` 与 `macos-shell-build.yml`（仅编译二进制，不上传游戏 Data）；配合 `tools/package/linux_actions.py`（Docker 极简容器封装 `AppImage` + `tar.gz`）与 `tools/package/macos_actions.py`（本地离线组装 `ImoutoLife.app` 并打包 unsigned `.app.zip`），修复 `appimagetool` 依赖 `file`、Cargo build-dir 硬链接布局与 POSIX `0755` 权限。
 - **CI 7-job 全绿门禁（`.github/workflows/ci.yml`）**：扩展为 `check-and-test`（Windows `--locked`）、`linux-check`（GTK-free `xdg-portal` + 合成打包）、`macos-check`（arm64 + 合成打包）、`android-check`、`ios-check`、`ohos-check` 与 `tooling-and-audit`（含 OHOS `auto_rotation_landscape` 与禁竖屏红线校验）。
+
+### 仓库目录收拢与统一产物树标准化（M21）
+- **平台宿主统一收归 `platforms/`**：将原根目录 5 个平台目录（Android / HarmonyOS / iOS / Linux / macOS 原生宿主与封装）统一迁移至 `platforms/{android,harmony,ios,linux,macos}/`，并补充总览索引 [platforms/README.md](platforms/README.md)。
+- **发布产物树统一规范至 `dist/`**：将全部六端、CLI 与清单产物统一输出至顶层 gitignored 目录 `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`，与 `work/out/` 临时开发缓存彻底分离。
 
 ### Windows 一机六端打包与 TUI 模块化（`a65a12a`）
 - **`tools/package/tui/` 拆分重构**：将原单体 `tools/package_tui.py` 拆分为 9 个职责模块（`model` / `env` / `matrix` / `planner` / `runner` / `verify` / `ui` / `menu` / `cli`）与薄门面 `tools/package_tui.py`。

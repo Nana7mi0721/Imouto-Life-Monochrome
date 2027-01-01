@@ -162,6 +162,23 @@ MACROS: dict[str, tuple[str, ...]] = {
 
 ALL_PROFILE_CHOICES = tuple(PROFILES) + tuple(MACROS) + ("verify",)
 
+PROFILE_TO_MANIFEST_PLATFORM: dict[str, str] = {
+    "windows": "windows",
+    "android": "android",
+    "ios": "ios",
+    "ios-inject": "ios",
+    "ohos": "ohos",
+    "harmony": "ohos",
+    "linux": "linux",
+    "linux-ci": "linux",
+    "macos": "macos",
+    "macos-ci": "macos",
+}
+
+
+def manifest_platform(profile_name: str) -> str | None:
+    return PROFILE_TO_MANIFEST_PLATFORM.get(profile_name)
+
 
 @dataclass
 class Options:

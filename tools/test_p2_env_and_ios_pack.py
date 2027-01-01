@@ -186,7 +186,7 @@ class IosPackageVersionResolutionTests(unittest.TestCase):
     def _make_repo(self, name: str, cargo_toml: str | None) -> Path:
         repo = self.root / name
         tools_dir = repo / "tools"
-        ios_dir = repo / "ios-shell"
+        ios_dir = repo / "platforms" / "ios"
         tools_dir.mkdir(parents=True)
         ios_dir.mkdir(parents=True)
         script = tools_dir / "package-shell-ios.sh"

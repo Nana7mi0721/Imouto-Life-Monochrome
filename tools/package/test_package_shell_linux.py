@@ -129,7 +129,7 @@ class LinuxTests(unittest.TestCase):
         self.fault = ""
         self.fail_at = ""
         self.inject = lambda: None
-        for name in ("Cargo.toml", "linux-shell/AppRun", "linux-shell/ImoutoLife.desktop",
+        for name in ("Cargo.toml", "platforms/linux/AppRun", "platforms/linux/ImoutoLife.desktop",
                      "crates/wolf-shell/assets/icons/icon_taskbar_48.png"):
             dest = self.root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +172,7 @@ class LinuxTests(unittest.TestCase):
             response = HEAD.encode()
         elif label == "git status":
             self.assertIn("crates", args)
-            self.assertIn("linux-shell", args)
+            self.assertIn("platforms/linux", args)
             if self.fault == "dirty":
                 response = MARKER.encode()
             self.inject()

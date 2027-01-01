@@ -94,11 +94,11 @@ def linux_input(opts: Any, key: str, root: Path) -> Path | None:
 
 def desktop_specs(name: str, opts: Any, root: Path) -> list[Artifact]:
     version = opts.version
-    dist = root / "work/out/dist"
+    dist = root / "dist"
     if name == "macos":
         mac = macos_options(opts)
         mode = mac.sign + ("-notarized" if mac.notarize else "")
-        base = dist / "macos-shell" / version / f"{mac.build_number}-{mode}"
+        base = dist / version / "macos"
         files = [Artifact(base / "ImoutoLife.app", "app"),
                  Artifact(base / f"ImoutoLife-{version}-shell-macos-arm64-{mode}.dmg", "dmg")]
     elif name == "linux":
@@ -108,7 +108,7 @@ def desktop_specs(name: str, opts: Any, root: Path) -> list[Artifact]:
         build_id = f"imouto/{sha}/{version}/"
         if not linux_bundle.SOURCE.fullmatch(build_id):
             raise ValueError("Linux 版本须为 X.Y.Z 或 X.Y.Z-rcN")
-        base = dist / "linux-shell" / sha / version
+        base = dist / version / "linux"
         _, image, archive = linux_bundle.names(build_id)
         files = [Artifact(base / image, "appimage"), Artifact(base / archive, "tar.gz")]
     else:
@@ -117,6 +117,8 @@ def desktop_specs(name: str, opts: Any, root: Path) -> list[Artifact]:
             Artifact(base / "SHA256SUMS.txt", "checksums")]
 
 
+RETAIL_SYSTEM_SAV_SHA256 = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
+OHOS_REQUIRED_ORIENTATION = "auto_rotation_landscape"
 OHOS_NATIVE_SO = "libs/arm64-v8a/libwolf_shell.so"
 OHOS_MODULE_JSON = "module.json"
 OHOS_RAWFILE_PREFIX = "resources/rawfile/wolf_data/"
@@ -183,15 +185,54 @@ def verify_ohos_hap(hap_path: Path) -> list[str]:
                 else:
                     module_obj = module_doc.get("module") if isinstance(module_doc, dict) else None
                     abilities = module_obj.get("abilities") if isinstance(module_obj, dict) else None
-                    if not isinstance(abilities, list) or not any(
-                        isinstance(a, dict) and a.get("orientation") == "auto_rotation_landscape"
-                        for a in abilities
-                    ):
-                        errors.append(f"{OHOS_MODULE_JSON} missing orientation=auto_rotation_landscape")
+                    if not isinstance(abilities, list) or not abilities:
+                        errors.append(f"{OHOS_MODULE_JSON} missing non-empty module.abilities")
+                    else:
+                        main_element = module_obj.get("mainElement")
+                        has_landscape = False
+                        main_ability_found = False
+                        if not isinstance(main_element, str) or not main_element.strip():
+                            errors.append(f"{OHOS_MODULE_JSON} missing non-empty module.mainElement")
+                        for ability in abilities:
+                            if not isinstance(ability, dict):
+                                continue
+                            orientation = ability.get("orientation")
+                            if isinstance(orientation, str):
+                                if "portrait" in orientation.lower():
+                                    errors.append(
+                                        f"{OHOS_MODULE_JSON} ability {ability.get('name')!r} "
+                                        f"has forbidden portrait orientation: {orientation!r}"
+                                    )
+                                if orientation == OHOS_REQUIRED_ORIENTATION:
+                                    has_landscape = True
+                            if isinstance(main_element, str) and main_element.strip() and ability.get("name") == main_element:
+                                main_ability_found = True
+                                if orientation != OHOS_REQUIRED_ORIENTATION:
+                                    errors.append(
+                                        f"{OHOS_MODULE_JSON} main ability {main_element!r} must set "
+                                        f"orientation={OHOS_REQUIRED_ORIENTATION!r} (got {orientation!r})"
+                                    )
+                        if isinstance(main_element, str) and main_element.strip() and not main_ability_found:
+                            errors.append(
+                                f"{OHOS_MODULE_JSON} mainElement {main_element!r} not found in module.abilities"
+                            )
+                        if not has_landscape:
+                            errors.append(f"{OHOS_MODULE_JSON} missing orientation={OHOS_REQUIRED_ORIENTATION}")
 
             sys_info = entries.get(OHOS_SYSTEM_SAV_ENTRY)
             if sys_info is None or sys_info.file_size <= 0:
                 errors.append(f"missing non-empty {OHOS_SYSTEM_SAV_ENTRY}")
+            else:
+                sys_digest = hashlib.sha256()
+                with archive.open(sys_info) as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        sys_digest.update(chunk)
+                actual_sys_sha = sys_digest.hexdigest()
+                if actual_sys_sha != RETAIL_SYSTEM_SAV_SHA256:
+                    errors.append(
+                        f"{OHOS_SYSTEM_SAV_ENTRY} SHA-256 mismatch: "
+                        f"{actual_sys_sha} != {RETAIL_SYSTEM_SAV_SHA256}"
+                    )
 
             for name in sorted(entries):
                 if not name.startswith(OHOS_RAWFILE_PREFIX):
@@ -306,7 +347,7 @@ def archive_specs(
     The defaults retain the existing version-only archive API.
     """
     root = repo_root if repo_root is not None else REPO_ROOT
-    dist = root / "work/out/dist"
+    dist = root / "dist"
     specs: list[Artifact] = []
     if profile_name in DESKTOP:
         opts = SimpleNamespace(
@@ -318,7 +359,7 @@ def archive_specs(
         )
         return desktop_specs(profile_name, opts, root)
     if profile_name == "cli":
-        base = dist / version
+        base = dist / version / "cli"
         specs.extend(
             [
                 Artifact(base / "wolf-cli.exe", "pe"),
@@ -328,7 +369,7 @@ def archive_specs(
             ]
         )
     elif profile_name == "windows":
-        base = dist / "shell" / version
+        base = dist / version / "windows"
         stem = f"ImoutoLife-{version}-shell-windows-amd64"
         specs.extend(
             [
@@ -340,7 +381,7 @@ def archive_specs(
             ]
         )
     elif profile_name == "android":
-        base = dist / "shell-android" / version
+        base = dist / version / "android"
         specs.extend(
             [
                 Artifact(base / f"ImoutoLife-{version}-shell-android-arm64.apk", "zip"),
@@ -348,7 +389,7 @@ def archive_specs(
             ]
         )
     elif profile_name in ("ohos", "harmony"):
-        base = dist / "shell-ohos" / version
+        base = dist / version / "ohos"
         specs.extend(
             [
                 Artifact(
@@ -359,7 +400,7 @@ def archive_specs(
             ]
         )
     elif profile_name == "ios":
-        base = dist / "shell-ios" / version
+        base = dist / version / "ios"
         specs.extend(
             [
                 Artifact(
@@ -651,13 +692,13 @@ def run_release_audit_for_profiles(
     if not audit_tool.is_file() and set(profile_names) - {"cli", "media-stage"}:
         print("  FAIL 缺少 tools/release_audit.py")
         return 1
-    dist = root / "work/out/dist"
+    dist = root / "dist"
     version = opts.version
     audit_jobs: list[tuple[str, list[str]]] = []
 
     failures = 0
     if "windows" in profile_names:
-        win_dir = dist / "shell" / version
+        win_dir = dist / version / "windows"
         if strict or os.path.lexists(win_dir):
             audit_jobs.append(
                 (
@@ -667,7 +708,7 @@ def run_release_audit_for_profiles(
             )
 
     if "android" in profile_names:
-        and_dir = dist / "shell-android" / version
+        and_dir = dist / version / "android"
         if strict or os.path.lexists(and_dir):
             audit_jobs.append(
                 (
@@ -677,7 +718,7 @@ def run_release_audit_for_profiles(
             )
 
     if "ohos" in profile_names or "harmony" in profile_names:
-        ohos_dir = dist / "shell-ohos" / version
+        ohos_dir = dist / version / "ohos"
         if strict or os.path.lexists(ohos_dir):
             audit_jobs.append(
                 (
@@ -692,7 +733,7 @@ def run_release_audit_for_profiles(
         if expected_ios_output_fn is not None:
             ipa = expected_ios_output_fn(opts, name)
         else:
-            ipa = dist / "shell-ios" / version / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa"
+            ipa = dist / version / "ios" / f"ImoutoLife-{version}-shell-ios-arm64-full.ipa"
         if strict or os.path.lexists(ipa.parent):
             args = ["--dist", str(ipa), "--platform", "ios",
                     "--dist", str(ipa.parent / "SHA256SUMS.txt")]

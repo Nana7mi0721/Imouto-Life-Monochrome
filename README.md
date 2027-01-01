@@ -45,9 +45,9 @@
   - **Windows (x64)**：原生 `wgpu` 渲染宿主 + 静默启动外壳 `wolf-launcher`（`PerMonitorV2` DPI 感知），支持 `rfd` 原生文件对话框与 `gilrs` 手柄，提供便携 ZIP 与可选 NSIS 安装程序。
   - **macOS (Apple Silicon)**：原生 arm64 `.app` / DMG 打包入口与 `macos-ci`（Actions → 离线 `.app.zip`），`wgpu`（Metal 后端）窗口、系统文件对话框（`rfd`）、`Cmd+Ctrl+F` / `Cmd+H/M/W/Q` / `Cmd+,` 快捷键与手柄支持（`gilrs`）。
   - **Linux / SteamOS / Steam Deck (x86_64)**：`wgpu` 原生窗口，GTK-free `rfd`（仅启用 `xdg-portal`，避免与 SteamOS/AppImage 冲突）、`GAMESCOPE_REFRESH_RATE` 解析及 `gilrs` 手柄支持，并提供 `linux-ci`（Actions → Docker 封装 AppImage / `tar.gz`）。
-  - **Android (arm64-v8a)**：`android-shell/` 薄 Gradle 宿主（`GameActivity` + `shortEdges` 刘海屏主题）链接 `wolf-shell` 动态库，仅构建正式签名 Release APK（`:app:assembleRelease`）。
-  - **iOS (arm64)**：`ios-shell/`（XcodeGen + ObjC 薄宿主）链接 `wolf-shell` 静态库直连 Metal，已开启「文件」App 与 Finder 文件共享备份（`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`）。
-  - **HarmonyOS NEXT (arm64)**：`harmony-shell/`（ArkTS Stage 模型 + `XComponent` / GLES + `OHAudio` + `OH_NativeVSync` + `DocumentViewPicker` + `librawfile.z.so` 首次启动原子暂存），双横屏锁 `auto_rotation_landscape`，产出未签名 HAP。
+  - **Android (arm64-v8a)**：`platforms/android/` 薄 Gradle 宿主（`GameActivity` + `shortEdges` 刘海屏主题）链接 `wolf-shell` 动态库，仅构建正式签名 Release APK（`:app:assembleRelease`）。
+  - **iOS (arm64)**：`platforms/ios/`（XcodeGen + ObjC 薄宿主）链接 `wolf-shell` 静态库直连 Metal，已开启「文件」App 与 Finder 文件共享备份（`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`）。
+  - **HarmonyOS NEXT (arm64)**：`platforms/harmony/`（ArkTS Stage 模型 + `XComponent` / GLES + `OHAudio` + `OH_NativeVSync` + `DocumentViewPicker` + `librawfile.z.so` 首次启动原子暂存），双横屏锁 `auto_rotation_landscape`，产出未签名 HAP。
 - **🎨 高保真渲染与安全边界**
   - 摆脱原版固定的 1024×576 分辨率束缚，支持任意窗口长宽比的无级平滑缩放与无边框全屏。
   - 精确还原原版渲染层级、Alpha 混合公式与文字排版（标题界面像素完全一致度达 **99.779%**）。
@@ -165,9 +165,9 @@ graph TD
     Game --> CLI["wolf-cli\n(命令行/验证/回放)"]
     Game --> Shell["wolf-shell\n(winit/wgpu 跨平台壳 + platform/)"]
     Launcher["wolf-launcher\n(Windows 静默启动器)"] --> Shell
-    Shell --> AndroidHost["android-shell/\n(Gradle GameActivity)"]
-    Shell --> IosHost["ios-shell/\n(XcodeGen ObjC Metal)"]
-    Shell --> HarmonyHost["harmony-shell/\n(ArkTS Stage XComponent)"]
+    Shell --> AndroidHost["platforms/android/\n(Gradle GameActivity)"]
+    Shell --> IosHost["platforms/ios/\n(XcodeGen ObjC Metal)"]
+    Shell --> HarmonyHost["platforms/harmony/\n(ArkTS Stage XComponent)"]
 ```
 
 ### Workspace 模块划分（9 个 Crate）
@@ -184,10 +184,11 @@ graph TD
 | `wolf-launcher` | `crates/wolf-launcher` | Windows 平台静默启动外壳（符号链接/重解析点防护、参数白名单、`PerMonitorV2` DPI 清单） |
 | `wolf-shell` | `crates/wolf-shell` | 纯 Rust 跨平台宿主壳（`#![deny(unsafe_code)]`）：`platform/` 抽象层（`desktop`/`windows`/`macos`/`linux`/`mobile`/`android`/`ios`/`harmony`）、`rfd`/`gilrs` 桌面集成、输入/触控/Overlay/黑匣子日志 |
 
-薄宿主工程目录（非 Cargo crate）：
-- `android-shell/`：Gradle 工程（`GameActivity`、`shortEdges` 刘海屏主题、正式签名 release APK）。
-- `ios-shell/`：XcodeGen + ObjC 薄宿主工程（链接 `wolf-shell` staticlib，契约见 [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md)；禁止提交 `.xcodeproj`）。
-- `harmony-shell/`：HarmonyOS NEXT ArkTS Stage 薄宿主工程（`XComponent` / GLES、`OHAudio`、`OH_NativeVSync`、`DocumentViewPicker`、`auto_rotation_landscape`，详见 [harmony-shell/README.md](harmony-shell/README.md)）。
+原生宿主与平台封装目录（统一收归至 [`platforms/`](platforms/README.md)，非 Cargo crate）：
+- `platforms/android/`：Gradle 工程（`GameActivity`、`shortEdges` 刘海屏主题、正式签名 release APK，详见 [platforms/android/README.md](platforms/android/README.md)）。
+- `platforms/ios/`：XcodeGen + ObjC 薄宿主工程（链接 `wolf-shell` staticlib，契约见 [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md)；禁止提交 `.xcodeproj`）。
+- `platforms/harmony/`：HarmonyOS NEXT ArkTS Stage 薄宿主工程（`XComponent` / GLES、`OHAudio`、`OH_NativeVSync`、`DocumentViewPicker`、`auto_rotation_landscape`，详见 [platforms/harmony/README.md](platforms/harmony/README.md)）。
+- `platforms/linux/` / `platforms/macos/`：Linux AppImage 封装（`AppRun` / `ImoutoLife.desktop`）与 macOS `.app` Bundle 模板（`Info.plist`）。
 
 ---
 
@@ -199,7 +200,7 @@ graph TD
   ```bash
   bash tools/package-shell.sh
   ```
-  生成便携 ZIP（及可选 NSIS 安装程序）与 `SHA256SUMS.txt` 于 `work/out/dist/`。
+  生成便携 ZIP（及可选 NSIS 安装程序）与 `SHA256SUMS.txt` 于统一产物目录 `dist/<version>/windows/`（全部六端产物统一落盘于被 `.gitignore` 屏蔽的 `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`）。
 - **Android 正式签名 APK（Release-only）**：
   ```bash
   bash tools/package-shell-android.sh

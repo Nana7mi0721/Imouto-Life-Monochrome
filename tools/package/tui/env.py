@@ -216,8 +216,9 @@ def inspect_git_info() -> dict[str, Any]:
 def packaged_data_root(version: str) -> Path | None:
     data = (
         host().REPO_ROOT
-        / "work/out/dist/shell"
+        / "dist"
         / version
+        / "windows"
         / f"ImoutoLife-{version}-shell-windows-amd64"
         / "Data"
     )

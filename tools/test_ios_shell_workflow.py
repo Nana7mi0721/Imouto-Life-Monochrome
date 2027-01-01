@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline contract tests for ios-shell project files and ios-shell-unsigned.yml."""
+"""Offline contract tests for platforms/ios project files and ios-shell-unsigned.yml."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - exercised on stdlib-only Python
     yaml = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-IOS_SHELL_DIR = REPO_ROOT / "ios-shell"
+IOS_SHELL_DIR = REPO_ROOT / "platforms" / "ios"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ios-shell-unsigned.yml"
 
 
@@ -335,6 +335,7 @@ class IosShellWorkflowTests(unittest.TestCase):
             self.assertIn("WOLF_RENDER_BACKEND=metal cargo test -p wolf-render", text)
             self.assertIn("bash tools/build-shell-ios.sh", text)
             self.assertIn("bash tools/package-shell-ios.sh", text)
+            self.assertIn('--out-dir "dist/${META_VERSION}/ios"', text)
             self.assertIn("--platform ios-shell", text)
             self.assertIn(
                 "name: ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned",
@@ -413,6 +414,7 @@ class IosShellWorkflowTests(unittest.TestCase):
         self.assertIn("WOLF_RENDER_BACKEND=metal cargo test -p wolf-render", text)
         self.assertIn("bash tools/build-shell-ios.sh", text)
         self.assertIn("bash tools/package-shell-ios.sh", text)
+        self.assertIn('--out-dir "dist/${META_VERSION}/ios"', text)
         self.assertIn("--platform ios-shell", text)
         self.assertIn(
             "name: ImoutoLife-${{ steps.version.outputs.version }}-shell-ios-arm64-unsigned",

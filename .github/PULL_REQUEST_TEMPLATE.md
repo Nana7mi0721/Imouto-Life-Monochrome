@@ -8,7 +8,7 @@
 - [ ] `crates/wolf-render` / `crates/wolf-audio` (音画渲染)
 - [ ] `crates/wolf-game` (游戏层业务逻辑)
 - [ ] `crates/wolf-cli` / `crates/wolf-launcher` (CLI 与启动器)
-- [ ] `crates/wolf-shell` / `android-shell/` / `ios-shell/` (纯 Rust 跨平台壳与宿主)
+- [ ] `crates/wolf-shell` / `platforms/` (纯 Rust 跨平台壳与多端宿主)
 - [ ] `docs/` / `tools/` (文档与构建脚本)
 
 ## 验证与测试

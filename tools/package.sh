@@ -2,7 +2,7 @@
 # tools/package.sh - msys / git-bash equivalent of tools/package.ps1
 #
 # Builds wolf-cli in release mode and stages a self-contained folder under
-# work/out/dist/<version>/ with wolf-cli.exe, README.txt, Play-ImoutoLife.cmd
+# dist/<version>/cli/ with wolf-cli.exe, README.txt, Play-ImoutoLife.cmd
 # and checksums.txt. The retail game data (~175 MB) is NOT bundled; the
 # launcher resolves the data root as argument > WOLF_DATA_ROOT > .\Data.
 #
@@ -21,7 +21,7 @@ fi
 
 VERSION=""
 DATA_ROOT=""
-OUT_ROOT="work/out/dist"
+OUT_ROOT="dist"
 VERIFY=0
 SKIP_BUILD=0
 
@@ -31,7 +31,7 @@ Usage: tools/package.sh [options]
 
   --version V        set version (default: [workspace.package] in Cargo.toml)
   --data-root DIR    unpacked game data folder (only used with --verify)
-  --out-root DIR     output root (default: work/out/dist)
+  --out-root DIR     output root (default: dist)
   --verify           run "wolf-cli.exe verify --root DIR" after staging
   --skip-build       reuse target/release/wolf-cli.exe instead of rebuilding
   -h, --help         show this help
@@ -76,6 +76,7 @@ validate_version() {
 }
 
 WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+DIST_ROOT="$(realpath -m -- "$REPO/dist")"
 
 is_windows_host() {
     case "$(uname -s 2>/dev/null || true)" in
@@ -92,22 +93,29 @@ require_under_work_out() {
         "$WORK_OUT_ROOT"|"$WORK_OUT_ROOT/")
             echo "error: refusing $label at work/out root: $target" >&2
             exit 2 ;;
-        "$WORK_OUT_ROOT/"*)
+        "$DIST_ROOT"|"$DIST_ROOT/")
+            echo "error: refusing $label at dist root: $target" >&2
+            exit 2 ;;
+        "$WORK_OUT_ROOT/"*|"$DIST_ROOT/"*)
             return 0 ;;
     esac
     if is_windows_host; then
-        local root_lower target_lower
-        root_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        local work_lower dist_lower target_lower
+        work_lower="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        dist_lower="$(printf '%s' "$DIST_ROOT" | tr '[:upper:]' '[:lower:]')"
         target_lower="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
         case "$target_lower" in
-            "$root_lower"|"$root_lower/")
+            "$work_lower"|"$work_lower/")
                 echo "error: refusing $label at work/out root: $target" >&2
                 exit 2 ;;
-            "$root_lower/"*)
+            "$dist_lower"|"$dist_lower/")
+                echo "error: refusing $label at dist root: $target" >&2
+                exit 2 ;;
+            "$work_lower/"*|"$dist_lower/"*)
                 return 0 ;;
         esac
     fi
-    echo "error: refusing $label outside work/out: $target" >&2
+    echo "error: refusing $label outside dist or work/out: $target" >&2
     exit 2
 }
 
@@ -130,7 +138,7 @@ if [ ! -f "$EXE" ]; then
     exit 1
 fi
 
-DIST="$OUT_ROOT/$VERSION"
+DIST="$OUT_ROOT/$VERSION/cli"
 echo "==> version $VERSION"
 echo "==> staging $DIST"
 safe_rm_rf "$DIST"

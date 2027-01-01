@@ -6,7 +6,7 @@
 
 > **现行冷启动速览（基线 `a65a12a`，Workspace `0.2.0`，最新已发布 `v0.1.5`）**
 > - **架构**：9-crate 纯 Rust `wolf-shell`（`wolf-format` / `wolf-save` / `wolf-vm` / `wolf-render` / `wolf-audio` / `wolf-game` / `wolf-cli` / `wolf-launcher` / `wolf-shell`），Godot 前端已归档至本地 `work/backup/godot-legacy-c98fc04/`。
-> - **六端支持**：Windows x64、Android arm64-v8a、iOS arm64、HarmonyOS NEXT arm64、Linux x86_64（Actions→Docker）、macOS arm64（Actions→离线 `.app.zip`）；统一发包控制台为 `tools/package/tui/`（`release-six`）。
+> - **六端支持**：Windows x64、Android arm64-v8a、iOS arm64、HarmonyOS NEXT arm64、Linux x86_64（Actions→Docker）、macOS arm64（Actions→离线 `.app.zip`）；各端原生宿主与封装统一收归 `platforms/{android,harmony,ios,linux,macos}/`，统一产物输出至 `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`，统一发包控制台为 `tools/package/tui/`（`release-six`）。
 > - **六条引擎红线**：① `wolf-render`/`wolf-save`/`wolf-audio` 保持 `#![forbid(unsafe_code)]`，`wolf-shell` 保持 `#![deny(unsafe_code)]`；② 不为 Sys 104/105 建相机/滚动模型；③ 桌面端依赖 `rfd`/`gilrs` 严限桌面 cfg（排除 Android/iOS/OHOS）；④ Android/OHOS/iOS 均锁双横屏；⑤ iOS Release 禁上传 engine-only IPA；⑥ 未获当轮授权禁创建 `v*` tag 或 Release。
 > - **常用命令**：
 >   - 离线测试：`WOLF_DATA_ROOT="$PWD/work/out/no-data-for-tests" WOLF_GAME_DIR="$PWD/work/out/no-such-game" cargo test -q --workspace`
@@ -282,12 +282,14 @@ WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify | tail -20
 
 | 平台 | 现行产物 / 通道 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| Windows x64 | `work/out/dist/shell/0.2.0/ImoutoLife-0.2.0-shell-windows-amd64.zip` + NSIS | 本地候选已构建 | `2d68ffe`，`verify-only` 与离屏 5/5 场景 PASS |
-| Android arm64-v8a | `work/out/dist/shell-android/0.2.0/` 正式签名 Release APK | 本地候选已构建 | `2d68ffe`，16 KB zipalign/ELF 对齐通过 |
-| iOS arm64 | `work/out/dist/shell-ios/0.2.0/` full IPA | 本地候选已构建 | `2d68ffe`，Actions `52941180782` 注入 Data/字体 |
-| HarmonyOS NEXT arm64 | `work/out/dist/shell-ohos/0.2.0/ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap` | `release-dist` 未签名 HAP 已归档 | `WO-M19` 闭环，79.25 MiB，`release_audit` 通过 |
-| Linux x86_64 | `work/out/dist/linux-shell/3e2e4629.../0.2.0/` AppImage + `.tar.gz` | Actions→Docker 实包已验证 | run `53136553847`，`glibc 2.35`，零 GTK |
-| macOS arm64 | `work/out/dist/macos-shell/b0007b42.../0.2.0/` 未签名 `.app.zip` | Actions→离线组装已验证 | run `53139558365`，未公证/非 `.dmg` |
+| Windows x64 | `dist/0.2.0/windows/ImoutoLife-0.2.0-shell-windows-amd64.zip` + NSIS | 本地候选已构建 | `2d68ffe`，`verify-only` 与离屏 5/5 场景 PASS |
+| Android arm64-v8a | `dist/0.2.0/android/` 正式签名 Release APK | 本地候选已构建 | `2d68ffe`，16 KB zipalign/ELF 对齐通过 |
+| iOS arm64 | `dist/0.2.0/ios/` full IPA | 本地候选已构建 | `2d68ffe`，Actions `52941180782` 注入 Data/字体 |
+| HarmonyOS NEXT arm64 | `dist/0.2.0/ohos/ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap` | `release-dist` 未签名 HAP 已归档 | `WO-M19` 闭环，79.25 MiB，`release_audit` 通过 |
+| Linux x86_64 | `dist/0.2.0/linux/` AppImage + `.tar.gz` | Actions→Docker 实包已验证 | run `53136553847`，`glibc 2.35`，零 GTK |
+| macOS arm64 | `dist/0.2.0/macos/` 未签名 `.app.zip` | Actions→离线组装已验证 | run `53139558365`，未公证/非 `.dmg` |
+
+* **2027-01-01 M21 仓库目录收拢（`platforms/`）、统一产物树（`dist/`）与验收加固（`WO-M21`）**　将根目录原 5 个平台宿主/封装目录经 `git mv` 统一迁移至 `platforms/{android,harmony,ios,linux,macos}/`（新增总览 [platforms/README.md](../platforms/README.md)），同步修正深度敏感路径（`build_unsigned_hap.py` / `probe.py` / `project.yml`）与 `.gitignore`；将六端/CLI/清单发布产物树统一迁至顶层 gitignored `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`（取消 Linux/macOS `<sha>` 目录层级，元数据 JSON 保留 `git_sha` 并通过 `--matrix` 跨提交告警验证），本地既有六端 0.2.0 产物与清单已归位至 `dist/0.2.0/`。合并收口 `c3917f71` 验收加固 12 项（`N-01`/`N-12` `Dockerfile` 锁定 `debian:bookworm-slim@sha256`、`appimagetool 1.9.1`、`type2-runtime 20251108` 与强制 SHA-256 及合层；`N-02`/`N-05` `ohos/lifecycle.rs` 根标题无浮层返回放行与 VSync 失败档位去重；`N-03` `verify_ohos_hap` 对齐零售 `System.sav` 哈希与 `mainElement`/禁竖屏校验；`N-04`/`N-11` workflow 表达式迁 `env:` 与三处版本正则统一；`N-06` `busctl --timeout=750ms`；`N-09` `GAMESCOPE_REFRESH_RATE` 外层兜底；`P-01`/`P-09` `build_manifest.py` 与 `tui/verify.py` 六端清单覆盖；`P-06` 移除 `package-shell-android.sh` 个人路径回退；明确保持 `D-02` `.desktop` 第 4 行与 `M-06` `AndroidManifest.xml:26` 字节级零改动）。全仓现行受追踪 `.md`（110 篇，382 链接）`BROKEN=0`，活跃区旧路径残留 `0`，本地 `docs/{plans,reviews,research}/` 整理归档完成（不入库）。门禁：`fmt`、`clippy -D warnings`、离线 `--workspace`（`2,313 passed / 0 failed`）、iOS/OHOS `--lib` check、Android/OHOS `--check-only`、Gradle `:app:compileDebugKotlin`、OHOS `--dry-run`、`tools`（209/209，1 skip）、`tools/package`（287/287）、`package_tui --matrix`、`release_audit --repo-scan`（`leaks=0`）全绿；`work/Data/Save/System.sav` 保持 `aaf62fc5…`，未创建 tag 或 Release。
 
 
 * **2027-01-01 发包控制台全面模块化重构为六端统一 TUI（`tools/package/tui/`）**　原 2,937 行单体 `tools/package_tui.py` 拆分为 9 个职责模块（`model` / `env` / `matrix` / `planner` / `runner` / `verify` / `ui` / `menu` / `cli`）+ 薄门面 `tools/package_tui.py`（~195 行，经 `set_host()` 保留既有 `mock.patch.object` 与 CLI 兼容），同时接入 `linux-ci`（Actions→Docker）、`macos-ci`（Actions→离线 `.app.zip`）、`release-six`（Windows 一机六端，支持 `--platforms` 与 `--reuse-latest`）、`--matrix` 六端状态与跨提交 SHA 差异告警表，以及修复原 `interactive_options("ohos")` 粘贴遗留的 `NameError`。`test_tui_six.py`（5/5）、`test_package_tui.py`（37/37）、`test_package_release_four.py`（12/12）、`test_package_multiplatform.py`（15/15）与 `release_audit --repo-scan`（`leaks=0`）全绿。

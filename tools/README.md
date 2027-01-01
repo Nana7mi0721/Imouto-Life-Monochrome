@@ -30,7 +30,7 @@
 | 脚本 | 产出物 | 说明 |
 |---|---|---|
 | `package_tui.py` / `package_tui.bat` | 六端统一打包控制台 | 交互菜单与 `--profile` CLI 薄入口，后端已模块化拆至 `package/tui/`；覆盖 Windows / Android / iOS / Linux / macOS / HarmonyOS 六端，跨端复用本地无损 `media.pak` 缓存并自动调用 `release_audit.py`；见 `docs/release/PACKAGE_TUI.md` |
-| `package/tui/` | TUI 模块包（10 个模块） | `__init__.py`、`cli.py`（CLI 与 `main()`）、`env.py`（六端环境/工具链探测）、`matrix.py`（六端 `work/out/dist/` 状态与 SHA 矩阵）、`menu.py`（交互菜单循环）、`model.py`（数据模型与配置持久化）、`planner.py`（命令规划与预检）、`runner.py`（执行、诊断与编排）、`ui.py`（终端仪表盘）、`verify.py`（产物验真封装） |
+| `package/tui/` | TUI 模块包（10 个模块） | `__init__.py`、`cli.py`（CLI 与 `main()`）、`env.py`（六端环境/工具链探测）、`matrix.py`（六端 `dist/` 状态与 SHA 矩阵）、`menu.py`（交互菜单循环）、`model.py`（数据模型与配置持久化）、`planner.py`（命令规划与预检）、`runner.py`（执行、诊断与编排）、`ui.py`（终端仪表盘）、`verify.py`（产物验真封装） |
 | `package-shell.sh` | Windows 单文件便携版 ZIP（可选 NSIS） | 流式生成 `ImoutoLife-<version>-shell-windows-amd64.zip`（`media.pak` 为 `ZIP_STORED`）、校验 PE AMD64、可选 `--nsis` 生成安装器 |
 | `package-shell-android.sh` | Android 正式签名 release APK | **仅支持 `:app:assembleRelease`**（`--debug` 直接报错退出）；强制要求正式签名（`--keystore`/`IMOUTO_KEYSTORE_FILE`、`--ks-user`/`IMOUTO_KEY_ALIAS`、`IMOUTO_KEYSTORE_PASSWORD`/`--ks-pass-file`），校验 `apksigner` SHA-256 指纹与 ELF64 AArch64 |
 | `package-shell-ios.sh` | iOS engine-only 未签名 IPA | macOS / Actions 专用脚本：通过 XcodeGen + `xcodebuild` 生成不含 `Data/` 的引擎壳 IPA（**仅内部 artifact，禁止上传 Release**） |

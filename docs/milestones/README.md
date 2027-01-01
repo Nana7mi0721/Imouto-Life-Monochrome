@@ -48,7 +48,7 @@
 - [M10_QUICKDOCK_HIDPI_HFR.md](M10_QUICKDOCK_HIDPI_HFR.md) — QuickDock 门控与安全区、Pass 2.5 游戏文本物理分辨率渲染、全平台逻辑 60 Hz 与渲染高刷解耦与发行审计加固（未发版）
 
 ### M11：纯 Rust iOS Metal 启壳线
-- [M11_IOS_RUST_METAL_SHELL.md](M11_IOS_RUST_METAL_SHELL.md) — 纯 Rust `wolf-shell` staticlib + Metal 生命周期防杀 + `ios-shell/` XcodeGen 薄宿主（`.ambient` 音频、DocumentPicker、安全区/ProMotion、零解压 Data、无签名 IPA CI 与本地注入闭环，未发版）
+- [M11_IOS_RUST_METAL_SHELL.md](M11_IOS_RUST_METAL_SHELL.md) — 纯 Rust `wolf-shell` staticlib + Metal 生命周期防杀 + `platforms/ios/` XcodeGen 薄宿主（`.ambient` 音频、DocumentPicker、安全区/ProMotion、零解压 Data、无签名 IPA CI 与本地注入闭环，未发版）
 
 ### M12 启动、保档与版本管理
 - [M12_STARTUP_SAVES_BUILDS.md](M12_STARTUP_SAVES_BUILDS.md) 记录路径与迁移、导入恢复、候选包身份、分发范围和开发检查结果。

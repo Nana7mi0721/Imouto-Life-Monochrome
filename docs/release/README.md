@@ -23,10 +23,13 @@
 
 ## 产物与交付路径
 
-- **Windows 单文件便携包 / 安装器**：`work/out/dist/shell/<version>/`（`tools/package-shell.sh` + `tools/package/render_nsis.py`，流式 ZIP 且 `media.pak` 使用 `ZIP_STORED`，可选 `--nsis` 生成 `ImoutoLife-<version>-shell-windows-amd64-setup.exe`）。
-- **Android 正式签名安装包**：`work/out/dist/shell-android/<version>/ImoutoLife-<version>-shell-android-arm64.apk`（`tools/package-shell-android.sh`，仅支持 `:app:assembleRelease` 正式签名并经 `apksigner` SHA-256 校验；`media.pak` 通过 `noCompress += listOf("pak")` 留在 APK 内零拷贝直读）。
-- **iOS Metal 壳 IPA**：CI 工作流 `.github/workflows/ios-shell-unsigned.yml` 仅产出内部构建中间产物（engine-only IPA，**禁止**上传到 GitHub Release 或任何面向用户的发布资产）；下载至 `work/out/ios-actions/` 后经 `tools/package/ios_inject_data.py`（流式注入，`media.pak` `ZIP_STORED`）生成可重签 full IPA，输出于 `work/out/dist/shell-ios/<version>/`。`tools/release_audit.py` 覆盖 `ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa` 校验。
-- **HarmonyOS NEXT 未签名 HAP**：`work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`（`tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist`），经 `tools/release_audit.py --platform ohos-shell --ohos-hap <path>` 与 `artifact_verify.verify_ohos_hap` 审计。
-- **Linux x86_64（Actions + Docker）**：`.github/workflows/linux-shell-build.yml` 编译 GTK-free 二进制（不上传 Data），经 `tools/package/linux_actions.py` 在本地 `tools/package/linux-packager/` 极简 Docker 容器封装 `AppImage` + `tar.gz` 至 `work/out/dist/linux-shell/<sha>/<version>/`（原生入口 `tools/package-shell-linux.sh`）。
-- **macOS arm64（Actions + 本地离线 `.app.zip`）**：`.github/workflows/macos-shell-build.yml` 编译 arm64 二进制（不上传 Data），经 `tools/package/macos_actions.py` 本地离线组装 `ImoutoLife.app`、审计并打包 unsigned `.app.zip` 至 `work/out/dist/macos-shell/<sha>/<version>/`（原生入口 `tools/package-shell-macos.sh`）。
+全部六端、CLI 与清单产物统一落盘于被 `.gitignore` 屏蔽的顶层目录 `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`（原生宿主与封装源码统一位于 `platforms/{android,harmony,ios,linux,macos}/`）：
+
+- **Windows 单文件便携包 / 安装器**：`dist/<version>/windows/`（`tools/package-shell.sh` + `tools/package/render_nsis.py`，流式 ZIP 且 `media.pak` 使用 `ZIP_STORED`，可选 `--nsis` 生成 `ImoutoLife-<version>-shell-windows-amd64-setup.exe`）。
+- **Android 正式签名安装包**：`dist/<version>/android/ImoutoLife-<version>-shell-android-arm64.apk`（`tools/package-shell-android.sh`，仅支持 `:app:assembleRelease` 正式签名并经 `apksigner` SHA-256 校验；`media.pak` 通过 `noCompress += listOf("pak")` 留在 APK 内零拷贝直读）。
+- **iOS Metal 壳 IPA**：CI 工作流 `.github/workflows/ios-shell-unsigned.yml` 仅产出内部构建中间产物（engine-only IPA，**禁止**上传到 GitHub Release 或任何面向用户的发布资产）；下载至 `work/out/ios-actions/` 后经 `tools/package/ios_inject_data.py`（流式注入，`media.pak` `ZIP_STORED`）生成可重签 full IPA，输出于 `dist/<version>/ios/`。`tools/release_audit.py` 覆盖 `ImoutoLife-*-shell-ios-arm64-unsigned-full*.ipa` 校验。
+- **HarmonyOS NEXT 未签名 HAP**：`dist/<version>/ohos/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`（`tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist`），经 `tools/release_audit.py --platform ohos-shell --ohos-hap <path>` 与 `artifact_verify.verify_ohos_hap` 审计。
+- **Linux x86_64（Actions + Docker）**：`.github/workflows/linux-shell-build.yml` 编译 GTK-free 二进制（不上传 Data），经 `tools/package/linux_actions.py` 在本地 `tools/package/linux-packager/` 极简 Docker 容器封装 `AppImage` + `tar.gz` 至 `dist/<version>/linux/`（原生入口 `tools/package-shell-linux.sh`）。
+- **macOS arm64（Actions + 本地离线 `.app.zip`）**：`.github/workflows/macos-shell-build.yml` 编译 arm64 二进制（不上传 Data），经 `tools/package/macos_actions.py` 本地离线组装 `ImoutoLife.app`、审计并打包 unsigned `.app.zip` 至 `dist/<version>/macos/`（原生入口 `tools/package-shell-macos.sh`）。
+- **诊断 CLI 与候选清单**：`dist/<version>/cli/` 与 `dist/<version>/manifests/`。
 - 所有 IPA、APK、HAP、ZIP、DMG、AppImage、签名私钥与注入后的 Data 均不提交仓库。

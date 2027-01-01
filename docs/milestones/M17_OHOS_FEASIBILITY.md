@@ -22,7 +22,7 @@
 
 ## 首个失败与第三方限制
 
-[开发探针](../../tools/build-shell-ohos.sh)不安装或下载工具，不构建候选，不执行 hvigor 或设备工具。帮助和预览只用 Bash 内建命令；检查使用本地工具链和 `cargo tree --offline --frozen`，输出经过限制。用法及退出码见 [harmony-shell/README.md](../../harmony-shell/README.md)。
+[开发探针](../../tools/build-shell-ohos.sh)不安装或下载工具，不构建候选，不执行 hvigor 或设备工具。帮助和预览只用 Bash 内建命令；检查使用本地工具链和 `cargo tree --offline --frozen`，输出经过限制。用法及退出码见 [platforms/harmony/README.md](../../platforms/harmony/README.md)。
 
 本机 Windows x86_64，活动 rustc / Cargo 为 1.100.1。rustc 识别 OHOS arm64 目标，但没有安装该目标的标准库。实际探针退出 1，第一项为 `BLOCKED rust-std missing for aarch64-unknown-linux-ohos`。有限已知路径及环境入口也未找到完整 SDK、hvigor、DevEco 启动器或 hdc；没有实测版本，不宣称整台机器绝对不存在。未执行 OHOS 全栈编译，因此没有把推断的第三方失败顺序写成编译实测。
 
@@ -45,7 +45,7 @@
 - **`wolf-render` 解耦 `winit`（WO-1.1）**：新增 `raw-window-handle = "0.6.2"`（复用锁文件），将 `winit` 改为可选特性 `winit`（`default = ["winit"]`），为 `all(target_os = "linux", target_env = "ohos")` 锁定 `wgpu` 仅启用 `["wgsl", "gles"]`（无 `vulkan`），`default_backend_order()` 同步返回 `&[wgpu::Backends::GL]`；新增 `new_with_surface_target`、`attach_surface_target`、`resize_surface`、`surface_size` 并在 `#[cfg(feature = "winit")]` 下保留全部既有签名；`#![forbid(unsafe_code)]` 保持不变。
 - **`wolf-audio` 抽离 `cpal`（WO-1.2）**：将 `cpal` 改为可选特性 `backend-cpal`（`default = ["backend-cpal"]`），抽象 `AudioOutputStream` / `AudioOutputBackend` trait 与 `Engine::with_backend` 注入入口（保留输出流先于 `mixer` drop 的顺序），关闭 `backend-cpal` 时干净回退 silent null 后端；新增 `custom_output_backend_lifecycle_and_drop_ordering` 回归用例；`#![forbid(unsafe_code)]` 保持不变。
 - **`wolf-shell` / `wolf-game` / `wolf-cli` 依赖隔离（WO-1.3）**：因 Rust 2021 忽略 `workspace = true` 上的 `default-features = false`，`wolf-shell` 与 `wolf-game` 改为显式 `path` + `default-features = false`，`wolf-shell` 仅在 `cfg(not(target_env = "ohos"))` 启用 `winit`、`wolf-render/winit` 与 `wolf-audio/backend-cpal`，`wolf-cli` 显式启用 `wolf-audio/backend-cpal`。`wolf-shell` 内 `app`、`gamepad`、`window_polish` 及 `macos::DesktopCommand` 均在 OHOS 下门控，保留 `platform/harmony.rs` 拒绝桌面路径防线，`main.rs` 非桌面分支显式返回 Phase 2 未接入错误；`input.rs` 保留 `DesktopInputMode` 与无 `winit` 的 `latch_escape_cancel()`，`recovery.rs` 改调 `renderer.surface_size()`。
-- **依赖清零实测与 `wayland-sys` 归因**：原先 8 项阻塞依赖中的 **7 项（`alsa`、`alsa-sys`、`cpal`、`wayland-client`、`winit`、`x11-dl`、`x11rb`）与 4 项桌面后端（`rfd`、`gilrs`、`gilrs-core`、`libudev-sys`）已全部从 OHOS 依赖树清零**。唯一保留的 `wayland-sys 0.31.11` 来自上游 `wgpu-hal 30.0.1` 的 `cfg(unix)` + `gles` 固定 `dlopen`-only 依赖（与已发布的 `aarch64-linux-android` 依赖树完全一致，无链接期 `libwayland` 依赖）。`harmony-shell/probe.py` 与 `tools/test_ohos_platform.py` 已加严校验：仅当 `wayland-sys` 唯一直接父节点为 `wgpu-hal` 时放行，否则阻断。
+- **依赖清零实测与 `wayland-sys` 归因**：原先 8 项阻塞依赖中的 **7 项（`alsa`、`alsa-sys`、`cpal`、`wayland-client`、`winit`、`x11-dl`、`x11rb`）与 4 项桌面后端（`rfd`、`gilrs`、`gilrs-core`、`libudev-sys`）已全部从 OHOS 依赖树清零**。唯一保留的 `wayland-sys 0.31.11` 来自上游 `wgpu-hal 30.0.1` 的 `cfg(unix)` + `gles` 固定 `dlopen`-only 依赖（与已发布的 `aarch64-linux-android` 依赖树完全一致，无链接期 `libwayland` 依赖）。`platforms/harmony/probe.py` 与 `tools/test_ohos_platform.py` 已加严校验：仅当 `wayland-sys` 唯一直接父节点为 `wgpu-hal` 时放行，否则阻断。
 - **实测结果**：
   - `cargo check --target aarch64-unknown-linux-ohos -p wolf-render --no-default-features`：PASS（0 警告）
   - `cargo check --target aarch64-unknown-linux-ohos -p wolf-audio --no-default-features`：PASS（0 警告）
@@ -59,15 +59,15 @@
 
 在 Phase 2（`d42a377`）已通过 HarmonyOS 7.0 虚拟机 GLES 首帧、双横屏锁、安全区避让、触控对齐、`OHAudio` 440Hz 发声及前后台切换验证的基础上，已完成完整可玩闭环的源码实现与带数据未签名 `.hap` 打包，当前进入**可玩实机验收状态**：
 
-- **图标修正与 `.gitignore`**：以 `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 为唯一源图生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`，零透明通道），并在 `tools/test_ohos_platform.py` 新增 PNG 契约校验；`.gitignore` 新增 `/harmony-shell/entry/src/main/resources/rawfile/`。
+- **图标修正与 `.gitignore`**：以 `platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 为唯一源图生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`，零透明通道），并在 `tools/test_ohos_platform.py` 新增 PNG 契约校验；`.gitignore` 新增 `/platforms/harmony/entry/src/main/resources/rawfile/`。
 - **`AudioBridge` 后端注入与 `HarmonySandbox` 路径契约**：`AudioBridge::new_with_pack_source_and_backend` 复用 `Engine::with_backend`（既有五端默认 `None` 零改动）；`platform/harmony.rs` 新增 `HarmonySandbox` 与 `register_sandbox`，`platform/paths.rs` 仅在显式提供合法沙盒绝对路径且位于 `files_dir` 内时解析为 `SaveLocation::Sandbox`，无沙盒或出现越界/`..` 时继续拒绝解析并保持拒绝桌面 `HOME`/`XDG_*` 回退；`CurrentPlatform::runtime_paths` 已转发至 `ActivePlatform`。
 - **共享无 `winit` 移动端触控状态机**：抽离 `crates/wolf-shell/src/mobile_touch.rs`（`MobileTouchController` + `ShellInput` + `TouchTarget` + `TouchRipple` + `panel_point` + `allow_double_tap_back_in_context`），桌面/Android/iOS (`app.rs`) 与 OHOS (`ohos/lifecycle.rs`) 共享同一套 QuickDock、边缘滑、标题/存档滑动预选、4 页翻页、Backlog 拖拽与双击返回逻辑；清理全部既有 5 条 OHOS `dead_code` 警告。
 - **OHOS 原生桥接与打包流水线**：
   - `ohos/vsync.rs`（`libnative_vsync.so`）：`ptr::null_mut()` 回调零堆分配无 UAF，60 Hz 逻辑限频（适配 90/120 Hz 屏幕）+ 100 ms 看门狗/16 ms 定时器回退。
-  - `ohos/staging.rs`（`librawfile.z.so`）：后台线程流式 64 KiB + `.staging.tmp` 原子替换，`Save/*` 强制 `preserve_if_exists = true`，完成后原子写 `<filesDir>/data/.staging_stamp`；打包端 `harmony-shell/build_unsigned_hap.py` 使用无前导点的 `_wolf_stamp.txt`（实测规避 `hvigor` 资源编译器静默丢弃 `rawfile/` 下 dotfile）并内置 HAP ZIP 完整性断言。
+  - `ohos/staging.rs`（`librawfile.z.so`）：后台线程流式 64 KiB + `.staging.tmp` 原子替换，`Save/*` 强制 `preserve_if_exists = true`，完成后原子写 `<filesDir>/data/.staging_stamp`；打包端 `platforms/harmony/build_unsigned_hap.py` 使用无前导点的 `_wolf_stamp.txt`（实测规避 `hvigor` 资源编译器静默丢弃 `rawfile/` 下 dotfile）并内置 HAP ZIP 完整性断言。
   - `session.rs` 开放 OHOS 的 `PendingSafAction` 分支，ArkTS `Index.ets` 移除调试浮层与测试音按钮，改为加载进度页与 `DocumentViewPicker` 64 KiB 流式导入导出桥接。
 - **自动化验证与产物**：
-  - 带游戏数据未签名 HAP：`harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（`197,678,729` B，SHA-256 `1069d8af7f1ee1505edf6b7a5e5072d54d0328334840d341846eccfdc35ab37a`；内含 1,379 个游戏文件 / 178.90 MiB + `_wolf_manifest.txt` + `_wolf_stamp.txt`，仅 `Save/System.sav`，无 `SaveData*.sav`）；`libwolf_shell.so` `NeededLibraries` 仅 8 个 OHOS 系统库（含 `libnative_vsync.so` / `librawfile.z.so`），`.init_array`（`SHF_GNU_RETAIN`）完整保留。
+  - 带游戏数据未签名 HAP：`platforms/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`（`197,678,729` B，SHA-256 `1069d8af7f1ee1505edf6b7a5e5072d54d0328334840d341846eccfdc35ab37a`；内含 1,379 个游戏文件 / 178.90 MiB + `_wolf_manifest.txt` + `_wolf_stamp.txt`，仅 `Save/System.sav`，无 `SaveData*.sav`）；`libwolf_shell.so` `NeededLibraries` 仅 8 个 OHOS 系统库（含 `libnative_vsync.so` / `librawfile.z.so`），`.init_array`（`SHF_GNU_RETAIN`）完整保留。
   - 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib --offline --frozen`（**0 error / 0 warning**）、`cargo check --target aarch64-apple-ios -p wolf-shell --lib --offline --frozen`、`bash tools/build-shell-android.sh --check-only`、`bash tools/build-shell-ohos.sh --check-only`（全部 6 个原生头文件通过）、`wolf-audio --no-default-features`（120 passed）、离线 `--workspace`（2,258 passed / 0 failed）、`test_build_shell_ohos.py` + `test_ohos_platform.py`（15/15 OK）、`release_audit.py --repo-scan`（`leaks=0`）全绿；`work/Data/Save/System.sav` 哈希不变。
 - **待人工实机验收**：在 HarmonyOS 7.0 虚拟机安装带数据的 `entry-default-unsigned.hap` 验证图标、标题画面/字体/BGM/音效、滑动预选与 4 页存档翻页、存档读写与导入导出、前后台切换。
 
@@ -75,7 +75,7 @@
 
 - **M18 多平台加固（`266abeb` / `d4f8fe1`）**：完成跨平台 P1 加固与 OHOS 裁剪 `media.pak` HAP 支持（`WO-021`），随后完成 `WO-M18-P2-HARDENING-CI-FIX` 的 P2 加固与 Linux CI 测试修复（含 `959be04` 修正 macOS 窗口标题 FPS 测试格式）。
 - **M19 HarmonyOS 正式宿主与 `release-dist` 闭环（`45a864b` / `630ef6e`，`WO-M19`）**：
-  - 支持 `--profile release-dist`（映射至 `hvigor` `buildMode=release`），规范归档至 `work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`。
+  - 支持 `--profile release-dist`（映射至 `hvigor` `buildMode=release`），规范归档至 `dist/<version>/ohos/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`。
   - 接入音频中断无锁原子状态机（`on_interrupt` + `request_resume_after_interruption`）、`notifyMemoryLevel` 内存分级回调、`onBackPress` 返回键路由及 `OH_NativeVSync_SetExpectedFrameRateRange` 帧率区间请求。
   - 接入 `tools/release_audit.py`（`--platform ohos-shell` / `--ohos-hap`）、`tools/package/artifact_verify.py`（`verify_ohos_hap`）与 `.github/workflows/ci.yml` 的 `ohos-check` 门禁。
 - **单机六端闭环（`caac6d4` ~ `a65a12a`）**：补齐 Linux Actions -> Docker AppImage（`tools/package-shell-linux-ci.sh`、`tools/package/linux_actions.py`、`tools/package/linux-packager/`）与 macOS Actions -> 未签名 `.app.zip`（`tools/package-shell-macos-ci.sh`、`tools/package/macos_actions.py`）两条自动化链路，并将 `tools/package_tui.py` 模块化拆分为 `tools/package/tui/`（10 个模块）及 `tools/package/test_tui_six.py`，形成 Windows / Android / iOS / Linux / macOS / HarmonyOS 单机六端统一打包闭环。

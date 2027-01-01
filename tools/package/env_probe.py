@@ -230,8 +230,9 @@ def inspect_media_pak_status(
     delta = delta_info or inspect_delta_status(version, repo_root=root)
     windows_pak = (
         root
-        / "work/out/dist/shell"
+        / "dist"
         / version
+        / "windows"
         / f"ImoutoLife-{version}-shell-windows-amd64"
         / "Data/media.pak"
     )
@@ -274,13 +275,27 @@ def discover_ios_engine_ipas(
     version: str,
     *,
     work_out: Path | None = None,
+    dist_root: Path | None = None,
+    repo_root: Path | None = None,
 ) -> list[Path]:
     base = work_out if work_out is not None else WORK_OUT
+    if dist_root is not None:
+        dist = dist_root
+    elif repo_root is not None:
+        dist = repo_root / "dist"
+    elif work_out is not None:
+        dist = (
+            base.parent.parent / "dist"
+            if base.name == "out" and base.parent.name == "work"
+            else base / "dist"
+        )
+    else:
+        dist = REPO_ROOT / "dist"
     candidates: list[Path] = []
     search_dirs = [
         base / "ios-actions",
-        base / "dist/shell-ios" / version,
-        base / "dist/shell-ios",
+        dist / version / "ios",
+        dist,
     ]
     seen: set[Path] = set()
     for directory in search_dirs:

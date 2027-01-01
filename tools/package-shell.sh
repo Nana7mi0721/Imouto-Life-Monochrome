@@ -24,6 +24,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"
+DIST_ROOT="$(realpath -m -- "$REPO/dist")"
 
 VERSION=""
 DATA_ROOT="work/Data"
@@ -75,7 +76,7 @@ Usage: tools/package-shell.sh [options]
                         when building (not --skip-build/--exe), also sets IMOUTO_PE_VERSION
                         so PE FileVersion/ProductVersion match the numeric prefix
   --data-root <dir>     Game data root directory (default: work/Data)
-  --out-dir <dir>       Output directory (default: work/out/dist/shell/<version>)
+  --out-dir <dir>       Output directory (default: dist/<version>/windows)
   --system-save <file>  Clean System.sav template (default: work/out/retail_saves/System.sav,
                         falling back to <data-root>/Save/System.sav)
   --exe <path>          Executable to package (default: target/release-dist/wolf-shell.exe;
@@ -127,19 +128,26 @@ require_under_work_out() {
     fi
     local target
     target="$(realpath -m -- "$raw")"
-    local root_cmp="$WORK_OUT_ROOT"
+    local work_cmp="$WORK_OUT_ROOT"
+    local dist_cmp="$DIST_ROOT"
     local target_cmp="$target"
     if is_windows_host; then
-        root_cmp="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        work_cmp="$(printf '%s' "$WORK_OUT_ROOT" | tr '[:upper:]' '[:lower:]')"
+        dist_cmp="$(printf '%s' "$DIST_ROOT" | tr '[:upper:]' '[:lower:]')"
         target_cmp="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
     fi
+    local matched_root=""
     case "$target_cmp" in
-        "$root_cmp"|"$root_cmp/")
+        "$work_cmp"|"$work_cmp/")
             die "refusing $label at work/out root: $target" ;;
-        "$root_cmp/"*)
-            ;;
+        "$dist_cmp"|"$dist_cmp/")
+            die "refusing $label at dist root: $target" ;;
+        "$work_cmp/"*)
+            matched_root="$work_cmp" ;;
+        "$dist_cmp/"*)
+            matched_root="$dist_cmp" ;;
         *)
-            die "refusing $label outside work/out: $target" ;;
+            die "refusing $label outside dist or work/out: $target" ;;
     esac
     local probe="$raw"
     while [ "$probe" != "/" ] && [ "$probe" != "." ]; do
@@ -152,7 +160,7 @@ require_under_work_out() {
         if is_windows_host; then
             probe_cmp="$(printf '%s' "$probe_resolved" | tr '[:upper:]' '[:lower:]')"
         fi
-        [ "$probe_cmp" = "$root_cmp" ] && break
+        [ "$probe_cmp" = "$matched_root" ] && break
         local next
         next="$(dirname -- "$probe")"
         [ "$next" = "$probe" ] && break
@@ -791,7 +799,7 @@ if [ -n "$DELTA_SRC_OPT" ]; then
 fi
 
 if [ -z "$OUT_DIR" ]; then
-    OUT_DIR="$REPO/work/out/dist/shell/$VERSION"
+    OUT_DIR="$REPO/dist/$VERSION/windows"
 fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 

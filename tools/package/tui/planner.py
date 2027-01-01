@@ -93,8 +93,9 @@ def expected_ios_output(opts: Options, profile_name: str = "ios-inject") -> Path
         return h.user_path(opts.ios_out)
     return (
         h.REPO_ROOT
-        / "work/out/dist/shell-ios"
+        / "dist"
         / opts.version
+        / "ios"
         / f"ImoutoLife-{opts.version}-shell-ios-arm64-full.ipa"
     )
 
@@ -149,12 +150,50 @@ def _candidate_path(platform_name: str, opts: Options) -> Path:
     h = host()
     if platform_name in ("ios", "ios-inject"):
         return h.expected_ios_output(opts, platform_name)
-    suffix = ".zip" if platform_name == "windows" else ".apk"
-    return next(
-        spec.path
-        for spec in h.archive_specs(platform_name, opts.version)
-        if spec.path.suffix == suffix
-    )
+    if platform_name == "windows":
+        return next(
+            spec.path
+            for spec in h.archive_specs("windows", opts.version)
+            if spec.path.suffix == ".zip"
+        )
+    if platform_name == "android":
+        return next(
+            spec.path
+            for spec in h.archive_specs("android", opts.version)
+            if spec.path.suffix == ".apk"
+        )
+    if platform_name in ("ohos", "harmony"):
+        return next(
+            spec.path
+            for spec in h.archive_specs("ohos", opts.version)
+            if spec.path.suffix == ".hap"
+        )
+    if platform_name in ("linux", "linux-ci"):
+        return (
+            h.REPO_ROOT
+            / "dist"
+            / opts.version
+            / "linux"
+            / f"ImoutoLife-{opts.version}-shell-linux-x86_64.tar.gz"
+        )
+    if platform_name == "macos-ci":
+        return (
+            h.REPO_ROOT
+            / "dist"
+            / opts.version
+            / "macos"
+            / f"ImoutoLife-{opts.version}-shell-macos-arm64-unsigned.app.zip"
+        )
+    if platform_name == "macos":
+        mac_dir = h.REPO_ROOT / "dist" / opts.version / "macos"
+        mac = artifact_verify.macos_options(opts)
+        mode = mac.sign + ("-notarized" if mac.notarize else "")
+        dmg = mac_dir / f"ImoutoLife-{opts.version}-shell-macos-arm64-{mode}.dmg"
+        app_zip = mac_dir / f"ImoutoLife-{opts.version}-shell-macos-arm64-unsigned.app.zip"
+        if dmg.is_file() or not app_zip.is_file():
+            return dmg
+        return app_zip
+    raise ValueError(f"不支持的候选平台: {platform_name}")
 
 
 def _desktop_binary(name: str, opts: Options) -> Path:
@@ -339,7 +378,7 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
 
     if profile_name == "android":
         script_path = h.to_posix_path(h.REPO_ROOT / profile.script)
-        release_out = f"work/out/dist/shell-android/{version}"
+        release_out = f"dist/{version}/android"
         args = [
             bash, script_path,
             "--version", version, "--data-root", data_root,
@@ -381,7 +420,14 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
             args.extend(["--media-pak", h.shell_path(reusable_pak)])
         if opts.dry_run:
             args.append("--dry-run")
-        commands.append(Command("ohos", profile.title, args, native_dry_run=profile.native_dry_run))
+        default_ohos_pak = h.WORK_OUT / "android/media.pak"
+        ohos_media = reusable_pak or (default_ohos_pak if default_ohos_pak.is_file() else None)
+        commands.append(Command(
+            "ohos", profile.title, args,
+            native_dry_run=profile.native_dry_run,
+            identity=opts.identity,
+            media=ohos_media,
+        ))
         return commands
 
     if profile_name == "ios":
@@ -710,7 +756,7 @@ def preflight(
                 "work/out/android/private/*.keystore + release-keystore.txt，"
                 "或设置 IMOUTO_KEYSTORE_FILE / IMOUTO_KEY_ALIAS / IMOUTO_KEYSTORE_PASSWORD。"
             )
-        android_dir = h.WORK_OUT / "dist/shell-android" / opts.version
+        android_dir = h.REPO_ROOT / "dist" / opts.version / "android"
         android_apk = android_dir / f"ImoutoLife-{opts.version}-shell-android-arm64.apk"
         if android_apk.exists() and not opts.force:
             errors.append(f"Android 输出已存在且未加 --force: {h.rel(android_apk)}")
@@ -729,7 +775,7 @@ def preflight(
                 "未安装 Rust 目标 aarch64-unknown-linux-ohos；需要执行 "
                 "rustup target add aarch64-unknown-linux-ohos。"
             )
-        ohos_dir = h.WORK_OUT / "dist/shell-ohos" / opts.version
+        ohos_dir = h.REPO_ROOT / "dist" / opts.version / "ohos"
         ohos_hap = ohos_dir / f"ImoutoLife-{opts.version}-shell-ohos-arm64-full-unsigned.hap"
         if ohos_hap.exists() and not opts.force:
             errors.append(f"OHOS 输出已存在且未加 --force: {h.rel(ohos_hap)}")
@@ -767,7 +813,7 @@ def preflight(
             if windows_will_build:
                 print(
                     f"{label}: Data/media.pak 将由前序 windows 步骤生成 "
-                    f"({h.rel(h.WORK_OUT / 'dist/shell' / opts.version / f'ImoutoLife-{opts.version}-shell-windows-amd64' / 'Data')})"
+                    f"({h.rel(h.REPO_ROOT / 'dist' / opts.version / 'windows' / f'ImoutoLife-{opts.version}-shell-windows-amd64' / 'Data')})"
                 )
             elif for_dry_run:
                 warnings.append(
@@ -868,10 +914,10 @@ def preflight(
         ).is_file():
             errors.append(f"--skip-build 但 target/release-dist/wolf-shell{exe_ext} 不存在。")
         if "android" in profile_names and not (
-            h.REPO_ROOT / "android-shell/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so"
+            h.REPO_ROOT / "platforms/android/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so"
         ).is_file():
             errors.append(
-                "--skip-build 但 android-shell/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so 不存在。"
+                "--skip-build 但 platforms/android/app/src/main/jniLibs/arm64-v8a/libwolf_shell.so 不存在。"
             )
         if "media-stage" in profile_names and h.find_media_raw() is None and not for_dry_run:
             warnings.append("--skip-build 但 media-raw 不存在，将自动编译 media-raw。")

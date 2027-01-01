@@ -239,6 +239,7 @@ fn with_linux_portal<T>(
 }
 
 #[cfg(any(
+    test,
     target_os = "windows",
     target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
@@ -252,6 +253,26 @@ const MAX_PORTAL_STDERR_BYTES: u64 = 4096;
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
 const PORTAL_PROBE_TIMEOUT_MS: u64 = 800;
+
+/// Keep `busctl`'s internal D-Bus timeout strictly below [`PORTAL_PROBE_TIMEOUT_MS`]
+/// so `busctl` exits cleanly on timeout before `poll_portal_probe` kills the child.
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+const BUSCTL_PROBE_TIMEOUT_MS: u64 = 750;
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn busctl_probe_timeout_arg() -> String {
+    format!("--timeout={BUSCTL_PROBE_TIMEOUT_MS}ms")
+}
 
 #[cfg(any(
     test,
@@ -304,6 +325,7 @@ fn probe_linux_portal_uncached() -> Option<bool> {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    let busctl_timeout = busctl_probe_timeout_arg();
     let probes: [(&str, &[&str]); 2] = [
         (
             "/usr/bin/gdbus",
@@ -324,7 +346,7 @@ fn probe_linux_portal_uncached() -> Option<bool> {
             "/usr/bin/busctl",
             &[
                 "--user",
-                "--timeout=1s",
+                busctl_timeout.as_str(),
                 "get-property",
                 "org.freedesktop.portal.Desktop",
                 "/org/freedesktop/portal/desktop",
@@ -628,6 +650,23 @@ mod tests {
                 Ok(Some(path.clone()))
             );
         }
+    }
+
+    #[test]
+    fn busctl_probe_timeout_does_not_exceed_outer_probe_timeout() {
+        const {
+            assert!(BUSCTL_PROBE_TIMEOUT_MS > 0);
+            assert!(BUSCTL_PROBE_TIMEOUT_MS <= PORTAL_PROBE_TIMEOUT_MS);
+        }
+        let arg = busctl_probe_timeout_arg();
+        let ms: u64 = arg
+            .strip_prefix("--timeout=")
+            .and_then(|rest| rest.strip_suffix("ms"))
+            .expect("busctl timeout flag must use --timeout=<N>ms")
+            .parse()
+            .expect("numeric millisecond timeout");
+        assert_eq!(ms, BUSCTL_PROBE_TIMEOUT_MS);
+        assert!(ms <= PORTAL_PROBE_TIMEOUT_MS);
     }
 
     #[test]

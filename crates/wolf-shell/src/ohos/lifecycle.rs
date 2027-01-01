@@ -76,6 +76,56 @@ fn should_handle_back_press(last: &mut Option<Instant>, now: Instant) -> bool {
     true
 }
 
+fn allows_system_back_state(
+    on_root_title_menu: bool,
+    any_blocking_overlay: bool,
+    clean_view: bool,
+    quick_dock_expanded: bool,
+    any_side_panel_open: bool,
+) -> bool {
+    on_root_title_menu
+        && !any_blocking_overlay
+        && !clean_view
+        && !quick_dock_expanded
+        && !any_side_panel_open
+}
+
+fn session_allows_system_back(session: &ShellSession) -> bool {
+    allows_system_back_state(
+        session.game.is_on_root_title_menu(),
+        session.overlay.any_blocking_overlay(),
+        session.overlay.clean_view,
+        session.quick_dock.expanded,
+        session.game.any_side_panel_open(),
+    )
+}
+
+fn dispatch_back_press(
+    ready: bool,
+    allow_system_back: &AtomicBool,
+    enqueue_back: impl FnOnce() -> bool,
+) -> bool {
+    if !ready || allow_system_back.load(Ordering::Acquire) {
+        return false;
+    }
+    enqueue_back()
+}
+
+/// Applies `target_fps` via `apply` at most once per distinct requested value
+/// (recording the attempt even when the device rejects it) so unsupported tiers
+/// do not retry and spam warnings on every frame.
+fn sync_expected_vsync_fps(
+    attempted_fps: &mut Option<u32>,
+    target_fps: u32,
+    apply: impl FnOnce(u32) -> bool,
+) -> Option<bool> {
+    if *attempted_fps == Some(target_fps) {
+        return None;
+    }
+    *attempted_fps = Some(target_fps);
+    Some(apply(target_fps))
+}
+
 /// Removes `path` only when it is a direct, non-symlink regular file child of
 /// `<cache_dir>/import_tmp` and `<cache_dir>/import_tmp` itself is a non-symlink directory.
 pub(crate) fn cleanup_import_tmp_file_in(cache_dir: &Path, path: &Path) -> bool {
@@ -376,6 +426,7 @@ pub struct OhosHostRuntime {
     status: Arc<Mutex<StatusSnapshot>>,
     picker_queue: Arc<Mutex<VecDeque<String>>>,
     surface_abort: Arc<AtomicBool>,
+    allow_system_back: Arc<AtomicBool>,
     staging_started: AtomicBool,
 }
 
@@ -392,13 +443,21 @@ impl OhosHostRuntime {
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let picker_queue = Arc::new(Mutex::new(VecDeque::new()));
         let surface_abort = Arc::new(AtomicBool::new(false));
+        let allow_system_back = Arc::new(AtomicBool::new(false));
         let status_thread = Arc::clone(&status);
         let picker_thread = Arc::clone(&picker_queue);
         let surface_abort_thread = Arc::clone(&surface_abort);
+        let allow_system_back_thread = Arc::clone(&allow_system_back);
         match thread::Builder::new()
             .name("wolf-ohos-render".to_owned())
             .spawn(move || {
-                render_thread_main(rx, status_thread, picker_thread, surface_abort_thread)
+                render_thread_main(
+                    rx,
+                    status_thread,
+                    picker_thread,
+                    surface_abort_thread,
+                    allow_system_back_thread,
+                )
             }) {
             Ok(handle) => drop(handle),
             Err(err) => {
@@ -415,6 +474,7 @@ impl OhosHostRuntime {
             status,
             picker_queue,
             surface_abort,
+            allow_system_back,
             staging_started: AtomicBool::new(false),
         }
     }
@@ -497,10 +557,9 @@ impl OhosHostRuntime {
             let snap = self.status.lock().unwrap_or_else(|p| p.into_inner());
             snap.stage == "ready"
         };
-        if !ready {
-            return false;
-        }
-        self.tx.send(HostCommand::BackPressed).is_ok()
+        dispatch_back_press(ready, &self.allow_system_back, || {
+            self.tx.send(HostCommand::BackPressed).is_ok()
+        })
     }
 
     pub fn set_target_fps(&self, fps: u32) {
@@ -627,6 +686,7 @@ fn render_thread_main(
     status: Arc<Mutex<StatusSnapshot>>,
     picker_queue: Arc<Mutex<VecDeque<String>>>,
     surface_abort: Arc<AtomicBool>,
+    allow_system_back: Arc<AtomicBool>,
 ) {
     let mut renderer: Option<Renderer> = None;
     let mut session: Option<ShellSession> = None;
@@ -651,7 +711,7 @@ fn render_thread_main(
     let mut step_clock = FrameStepClock::default();
     let mut last_back_handled_at: Option<Instant> = None;
     let mut active_import_tmp: Option<PathBuf> = None;
-    let mut applied_vsync_fps: Option<u32> = None;
+    let mut attempted_vsync_fps: Option<u32> = None;
     let mut vsync_tiers_synced = false;
 
     let mut vsync = OhosVsync::new();
@@ -919,7 +979,7 @@ fn render_thread_main(
                             }
                             session = Some(new_session);
                             last_viewport_key = None;
-                            applied_vsync_fps = None;
+                            attempted_vsync_fps = None;
                             vsync_tiers_synced = false;
                             {
                                 let mut snap = status.lock().unwrap_or_else(|p| p.into_inner());
@@ -1055,12 +1115,10 @@ fn render_thread_main(
                     }
                 }
                 HostCommand::SetTargetFps(fps) => {
-                    if applied_vsync_fps != Some(fps) {
-                        if let Some(v) = vsync.as_mut() {
-                            if v.set_expected_frame_rate(fps) {
-                                applied_vsync_fps = Some(fps);
-                            }
-                        }
+                    if let Some(v) = vsync.as_mut() {
+                        let _ = sync_expected_vsync_fps(&mut attempted_vsync_fps, fps, |rate| {
+                            v.set_expected_frame_rate(rate)
+                        });
                     }
                 }
                 HostCommand::Vsync {
@@ -1079,7 +1137,7 @@ fn render_thread_main(
                                     let tiers =
                                         available_fps_tiers(RefreshPlatform::Harmony, &[hz]);
                                     s.set_available_fps_tiers(tiers);
-                                    applied_vsync_fps = None;
+                                    attempted_vsync_fps = None;
                                     vsync_tiers_synced = true;
                                 }
                             }
@@ -1134,12 +1192,12 @@ fn render_thread_main(
                     cleanup_registered_import_tmp(&path_str);
                 }
             }
-            if !vsync_fallback && applied_vsync_fps != Some(s.effective_target_fps) {
+            if !vsync_fallback {
                 let target_fps = s.effective_target_fps;
                 if let Some(v) = vsync.as_mut() {
-                    if v.set_expected_frame_rate(target_fps) {
-                        applied_vsync_fps = Some(target_fps);
-                    }
+                    let _ = sync_expected_vsync_fps(&mut attempted_vsync_fps, target_fps, |rate| {
+                        v.set_expected_frame_rate(rate)
+                    });
                 }
             }
             if let Some(action) = s.take_pending_saf_action() {
@@ -1281,6 +1339,10 @@ fn render_thread_main(
             }
         }
 
+        allow_system_back.store(
+            session.as_ref().is_some_and(session_allows_system_back),
+            Ordering::Release,
+        );
         let vsync_active = !vsync_fallback && vsync.as_ref().is_some_and(OhosVsync::is_armed);
         sync_status(
             &status,
@@ -1298,6 +1360,7 @@ fn render_thread_main(
         );
     }
 
+    allow_system_back.store(false, Ordering::Release);
     if let Some(path) = active_import_tmp.take() {
         cleanup_registered_import_tmp(&path.to_string_lossy());
     }
@@ -1470,6 +1533,106 @@ mod tests {
             t0 + Duration::from_millis(30)
         ));
         assert!(should_handle_back_press(&mut last, t0 + BACK_DEDUP_WINDOW));
+    }
+
+    #[test]
+    fn dispatch_back_press_routes_ready_and_system_back_flag() {
+        let allow_system_back = AtomicBool::new(false);
+        let mut queued = 0u32;
+
+        // Not ready -> pass through to OS without queuing.
+        assert!(!dispatch_back_press(false, &allow_system_back, || {
+            queued += 1;
+            true
+        }));
+        assert_eq!(queued, 0);
+
+        // Ready + title root without overlays -> pass through to OS without queuing.
+        allow_system_back.store(true, Ordering::Release);
+        assert!(!dispatch_back_press(true, &allow_system_back, || {
+            queued += 1;
+            true
+        }));
+        assert_eq!(queued, 0);
+
+        // Ready + non-root or overlay open -> consume and enqueue back command.
+        allow_system_back.store(false, Ordering::Release);
+        assert!(dispatch_back_press(true, &allow_system_back, || {
+            queued += 1;
+            true
+        }));
+        assert_eq!(queued, 1);
+
+        // Ready + channel disconnected -> returns false.
+        assert!(!dispatch_back_press(true, &allow_system_back, || false));
+    }
+
+    #[test]
+    fn allows_system_back_state_requires_root_title_without_any_overlay() {
+        assert!(allows_system_back_state(true, false, false, false, false));
+        assert!(!allows_system_back_state(false, false, false, false, false));
+        assert!(!allows_system_back_state(true, true, false, false, false));
+        assert!(!allows_system_back_state(true, false, true, false, false));
+        assert!(!allows_system_back_state(true, false, false, true, false));
+        assert!(!allows_system_back_state(true, false, false, false, true));
+    }
+
+    #[test]
+    fn sync_expected_vsync_fps_records_rejected_tier_and_retries_on_change_or_reset() {
+        let mut attempted = None;
+        let mut calls = Vec::new();
+
+        // Rejected tier still records attempt so subsequent frames do not retry/spam warnings.
+        assert_eq!(
+            sync_expected_vsync_fps(&mut attempted, 90, |fps| {
+                calls.push(fps);
+                false
+            }),
+            Some(false)
+        );
+        assert_eq!(attempted, Some(90));
+        assert_eq!(calls, vec![90]);
+
+        assert_eq!(
+            sync_expected_vsync_fps(&mut attempted, 90, |fps| {
+                calls.push(fps);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls, vec![90]);
+
+        // Changing target_fps triggers a new attempt.
+        assert_eq!(
+            sync_expected_vsync_fps(&mut attempted, 60, |fps| {
+                calls.push(fps);
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(attempted, Some(60));
+        assert_eq!(calls, vec![90, 60]);
+
+        // Same accepted target_fps is deduplicated.
+        assert_eq!(
+            sync_expected_vsync_fps(&mut attempted, 60, |fps| {
+                calls.push(fps);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls, vec![90, 60]);
+
+        // Resetting tracked attempt (e.g. VSync recreate or tier resync) retries cleanly.
+        attempted = None;
+        assert_eq!(
+            sync_expected_vsync_fps(&mut attempted, 60, |fps| {
+                calls.push(fps);
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(calls, vec![90, 60, 60]);
     }
 
     #[test]

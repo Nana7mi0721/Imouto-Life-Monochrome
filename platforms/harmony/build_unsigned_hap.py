@@ -1,4 +1,4 @@
-"""Build an unsigned HarmonyOS NEXT HAP from `wolf-shell` + `harmony-shell/`."""
+"""Build an unsigned HarmonyOS NEXT HAP from `wolf-shell` + `platforms/harmony/`."""
 
 import argparse
 import hashlib
@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import probe
 
 
-ROOT = Path(__file__).resolve().parents[1]
-HARMONY_DIR = ROOT / "harmony-shell"
+ROOT = Path(__file__).resolve().parents[2]
+HARMONY_DIR = ROOT / "platforms/harmony"
 RAWFILE_DATA_DIR = HARMONY_DIR / "entry/src/main/resources/rawfile/wolf_data"
 MANIFEST_NAME = "_wolf_manifest.txt"
 # Avoid a leading dot inside rawfile/: hvigor's resource compiler skips dotfiles.
@@ -561,14 +561,14 @@ def publish_to_dist(
     *,
     is_full: bool,
     version: str | None = None,
-    dist_root: Path = ROOT / "work/out/dist/shell-ohos",
+    dist_root: Path = ROOT / "dist",
 ) -> tuple[Path, Path, str]:
     ver = version if version is not None else read_workspace_version()
     if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", ver):
         raise RuntimeError(f"Invalid package version: {ver!r}")
     suffix = "full-unsigned" if is_full else "unsigned"
     name = f"ImoutoLife-{ver}-shell-ohos-arm64-{suffix}.hap"
-    out_dir = dist_root / ver
+    out_dir = dist_root / ver / "ohos"
     out_dir.mkdir(parents=True, exist_ok=True)
     dst = out_dir / name
     shutil.copy2(hap_path, dst)

@@ -45,7 +45,7 @@ if [[ "$head_sha" != "$build_sha" ]]; then
   exit 1
 fi
 
-bin_stage="$work_repo/work/out/linux-shell/$build_sha/$build_version"
+bin_stage="$work_repo/work/out/linux-bin/$build_sha/$build_version"
 mkdir -p "$bin_stage"
 cp "$bin_dir/wolf-shell" "$bin_stage/wolf-shell"
 cp "$bin_dir/build.json" "$bin_stage/build.json"
@@ -60,8 +60,8 @@ bash tools/package-shell-linux.sh \
   --appimagetool "$APPIMAGETOOL" \
   --runtime-file "$APPIMAGETOOL_RUNTIME_FILE"
 
-dist_src="$work_repo/work/out/dist/linux-shell/$build_sha/$build_version"
-dist_dst="$out_dir/$build_sha/$build_version"
+dist_src="$work_repo/dist/$build_version/linux"
+dist_dst="$out_dir/$build_version/linux"
 mkdir -p "$dist_dst"
 cp -f "$dist_src"/* "$dist_dst/"
 chmod 0644 "$dist_dst/package.json" "$dist_dst/SHA256SUMS.txt" "$dist_dst/"*.tar.gz

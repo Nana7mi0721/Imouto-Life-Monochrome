@@ -20,7 +20,7 @@ import linux_bundle
 import macos_bundle
 
 from . import host
-from .model import CANCELLED, Command, Options, _safe_message
+from .model import CANCELLED, Command, Options, _safe_message, manifest_platform
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -243,11 +243,15 @@ def run_profile(name: str, opts: Options) -> int:
     except ValueError as exc:
         print(f"ERROR: {_safe_message(str(exc))}")
         return 2
-    platforms = [
-        "ios" if p == "ios-inject" else p
-        for p in names
-        if p in (*build_manifest.ARCH, "ios-inject")
-    ]
+    reuse = h.reused_desktops(names)
+    build_targets = [p for p in names if p not in reuse]
+    platforms: list[str] = []
+    for p in build_targets:
+        if (p == "linux-ci" and opts.skip_docker) or (p == "macos-ci" and opts.skip_pack):
+            continue
+        mp = manifest_platform(p)
+        if mp and mp in build_manifest.ARCH and mp not in platforms:
+            platforms.append(mp)
     try:
         if opts.verify_only and (name in {"verify", "media-stage"} or opts.dry_run):
             print("ERROR: --verify-only 需要具体产物或宏，不能与 --dry-run 同用")
@@ -258,8 +262,10 @@ def run_profile(name: str, opts: Options) -> int:
         if opts.verify_only:
             strict_names = [p for p in names if p not in {"linux-ci", "macos-ci"}]
             code = h.verify_many(strict_names, opts, strict=True) if strict_names else 0
-            if "linux-ci" in names or "macos-ci" in names:
-                code |= h.run_six_matrix_audit(opts, only=[p for p in names if p in {"linux-ci", "macos-ci"}])
+            ci_names = [p for p in names if p in {"linux-ci", "macos-ci"}]
+            if ci_names:
+                code |= h.run_six_matrix_audit(opts, only=ci_names)
+                code |= h._verify_manifest(ci_names, opts, strict=True)
             return code
         if not platforms:
             if name in artifact_verify.DESKTOP:
@@ -267,14 +273,20 @@ def run_profile(name: str, opts: Options) -> int:
             return _run_profile(name, opts)
         lock = contextlib.nullcontext() if opts.dry_run else build_manifest.package_lock(h.REPO_ROOT)
         with lock:
-            identity = build_manifest.plan(h.REPO_ROOT, opts.version, platforms, dry_run=opts.dry_run)
+            plan_kwargs: dict[str, Any] = {"dry_run": opts.dry_run}
+            if "macos" in platforms and opts.macos_build_number:
+                plan_kwargs["overrides"] = {"macos": int(opts.macos_build_number)}
+            identity = build_manifest.plan(h.REPO_ROOT, opts.version, platforms, **plan_kwargs)
             if "ios" in platforms and opts.ios_out and h.user_path(opts.ios_out).name != identity.filename("ios"):
                 raise build_manifest.ManifestError(f"iOS 输出文件名应为 {identity.filename('ios')}")
             request_id = opts.ios_request_id
             if "ios" in platforms and not opts.ios_run_id and name != "ios-inject":
                 request_id = request_id or uuid.uuid4().hex
             print(f"候选包 {identity.version} | Git {identity.git_sha} | 构建号 {identity.numbers}")
-            return _run_profile(name, replace(opts, identity=identity, ios_request_id=request_id))
+            return _run_profile(
+                name,
+                replace(opts, identity=identity, source_sha=identity.git_sha, ios_request_id=request_id),
+            )
     except (ValueError, ios_actions.IosActionsError) as exc:
         print(f"ERROR: 构建身份或输入校验失败，{_safe_message(str(exc))}")
         return 2
@@ -420,11 +432,15 @@ def _run_profile(name: str, opts: Options) -> int:
                     failed_profiles.append((profile_name, step_failed_code))
                     continue
             return step_failed_code
-        platform_name = "ios" if profile_name == "ios-inject" else profile_name
-        if run_opts.batch and platform_name in build_manifest.ARCH:
+        platform_name = manifest_platform(profile_name)
+        skip_record = (
+            (profile_name == "linux-ci" and run_opts.skip_docker)
+            or (profile_name == "macos-ci" and run_opts.skip_pack)
+        )
+        if run_opts.batch and platform_name and platform_name in build_manifest.ARCH and not skip_record:
             output = h._candidate_path(profile_name, run_opts)
             command = step_commands[-1]
-            if not command.media:
+            if platform_name in build_manifest.MEDIA_PAK_PLATFORMS and not command.media:
                 raise build_manifest.ManifestError(f"{platform_name} 缺少媒体来源")
             run_opts.batch.record(
                 platform_name, output, command.media,
@@ -441,9 +457,14 @@ def _run_profile(name: str, opts: Options) -> int:
         strict_list = [p for p in [*succeeded_profiles, *reuse] if p not in {"linux-ci", "macos-ci"}]
         if strict_list:
             verify_failures |= h.verify_many(strict_list, run_opts, strict=True)
-        ci_list = [p for p in succeeded_profiles if p in {"linux-ci", "macos-ci"}]
+        ci_list = [
+            p for p in succeeded_profiles
+            if (p == "linux-ci" and not run_opts.skip_docker)
+            or (p == "macos-ci" and not run_opts.skip_pack)
+        ]
         if ci_list:
             verify_failures |= h.run_six_matrix_audit(run_opts, only=ci_list)
+            verify_failures |= h._verify_manifest(ci_list, run_opts, strict=True)
     if failed_profiles:
         summary = ", ".join(f"{pname}(exit={code})" for pname, code in failed_profiles)
         print(f"==> 以下平台构建失败: {summary}")
@@ -490,12 +511,12 @@ def run_integrity_repair(opts: Options) -> int:
     if not bash or not fixer.is_file():
         print("ERROR: 缺少 Git Bash 或 tools/package/normalize_windows_integrity.sh")
         return 2
-    dist_root = h.WORK_OUT / "dist"
+    dist_root = h.REPO_ROOT / "dist"
     targets: list[Path] = []
     if dist_root.is_dir():
         targets.extend(sorted(dist_root.rglob("*.exe")))
     if not targets:
-        print("work/out/dist 下没有找到 .exe 文件。")
+        print("dist 下没有找到 .exe 文件。")
         return 0
     low_targets = [p for p in targets if h.check_low_integrity(p)]
     if not low_targets:

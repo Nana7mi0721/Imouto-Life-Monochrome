@@ -45,19 +45,19 @@ class ArtifactVerifyTests(unittest.TestCase):
         self.assertEqual(
             paths,
             {
-                f"work/out/dist/linux-shell/{SHA}/{VERSION}/ImoutoLife-{VERSION}-shell-linux-x86_64.AppImage",
-                f"work/out/dist/linux-shell/{SHA}/{VERSION}/ImoutoLife-{VERSION}-shell-linux-x86_64.tar.gz",
-                f"work/out/dist/linux-shell/{SHA}/{VERSION}/package.json",
-                f"work/out/dist/linux-shell/{SHA}/{VERSION}/SHA256SUMS.txt",
+                f"dist/{VERSION}/linux/ImoutoLife-{VERSION}-shell-linux-x86_64.AppImage",
+                f"dist/{VERSION}/linux/ImoutoLife-{VERSION}-shell-linux-x86_64.tar.gz",
+                f"dist/{VERSION}/linux/package.json",
+                f"dist/{VERSION}/linux/SHA256SUMS.txt",
             },
         )
         mac_specs = artifact_verify.archive_specs(
             "macos", VERSION, repo_root=self.root, macos_sign="ad-hoc", macos_build_number="202",
         )
         mac_paths = {spec.path.relative_to(self.root).as_posix() for spec in mac_specs}
-        self.assertIn(f"work/out/dist/macos-shell/{VERSION}/202-ad-hoc/ImoutoLife.app", mac_paths)
+        self.assertIn(f"dist/{VERSION}/macos/ImoutoLife.app", mac_paths)
         self.assertIn(
-            f"work/out/dist/macos-shell/{VERSION}/202-ad-hoc/ImoutoLife-{VERSION}-shell-macos-arm64-ad-hoc.dmg",
+            f"dist/{VERSION}/macos/ImoutoLife-{VERSION}-shell-macos-arm64-ad-hoc.dmg",
             mac_paths,
         )
 
@@ -177,6 +177,9 @@ class ArtifactVerifyTests(unittest.TestCase):
         hap_path: Path,
         *,
         orientation: str = "auto_rotation_landscape",
+        main_element: str | None = "EntryAbility",
+        extra_abilities: list[dict[str, str]] | None = None,
+        system_sav: bytes = b"retail-system",
         stamp_override: bytes | None = None,
         extra_entries: dict[str, bytes] | None = None,
         omit: set[str] | None = None,
@@ -184,7 +187,7 @@ class ArtifactVerifyTests(unittest.TestCase):
         omit = omit or set()
         data_files = {
             "BasicData/CommonEvent.dat": b"common",
-            "Save/System.sav": b"system",
+            "Save/System.sav": system_sav,
             "media.pak": b"PAK",
         }
         sorted_rels = sorted(data_files)
@@ -196,9 +199,13 @@ class ArtifactVerifyTests(unittest.TestCase):
             digest.update(data_files[rel])
             digest.update(b"\0")
         stamp = stamp_override if stamp_override is not None else (digest.hexdigest() + "\n").encode("utf-8")
-        module_json = json.dumps(
-            {"module": {"abilities": [{"name": "EntryAbility", "orientation": orientation}]}}
-        ).encode("utf-8")
+        abilities: list[dict[str, str]] = [{"name": "EntryAbility", "orientation": orientation}]
+        if extra_abilities:
+            abilities.extend(extra_abilities)
+        module_body: dict[str, object] = {"abilities": abilities}
+        if main_element is not None:
+            module_body["mainElement"] = main_element
+        module_json = json.dumps({"module": module_body}).encode("utf-8")
         entries = {
             "libs/arm64-v8a/libwolf_shell.so": self._make_elf_aarch64(),
             "module.json": module_json,
@@ -215,59 +222,65 @@ class ArtifactVerifyTests(unittest.TestCase):
                     zf.writestr(arcname, body)
 
     def test_ohos_shell_specs_hap_verification_and_audit_wiring(self) -> None:
+        self.assertEqual(
+            artifact_verify.RETAIL_SYSTEM_SAV_SHA256,
+            "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d",
+        )
         for profile in ("ohos", "harmony"):
             specs = artifact_verify.archive_specs(profile, VERSION, repo_root=self.root)
             paths = {spec.path.relative_to(self.root).as_posix() for spec in specs}
             self.assertEqual(
                 paths,
                 {
-                    f"work/out/dist/shell-ohos/{VERSION}/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap",
-                    f"work/out/dist/shell-ohos/{VERSION}/SHA256SUMS.txt",
+                    f"dist/{VERSION}/ohos/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap",
+                    f"dist/{VERSION}/ohos/SHA256SUMS.txt",
                 },
             )
             self.assertEqual({spec.kind for spec in specs}, {"hap", "checksums"})
 
+        retail_sha = hashlib.sha256(b"retail-system").hexdigest()
         hap_path = (
             self.root
-            / f"work/out/dist/shell-ohos/{VERSION}/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap"
+            / f"dist/{VERSION}/ohos/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap"
         )
         hap_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_ohos_hap(hap_path)
         self.assertEqual(artifact_verify.check_magic(hap_path, "hap"), (True, ""))
-        self.assertEqual(artifact_verify.verify_ohos_hap(hap_path), [])
+        with mock.patch.object(artifact_verify, "RETAIL_SYSTEM_SAV_SHA256", retail_sha):
+            self.assertEqual(artifact_verify.verify_ohos_hap(hap_path), [])
 
-        sums_path = hap_path.parent / "SHA256SUMS.txt"
-        sums_path.write_text(
-            f"{artifact_verify.hash_file(hap_path)}  {hap_path.name}\n",
-            encoding="utf-8",
-        )
-        specs = artifact_verify.archive_specs("ohos", VERSION, repo_root=self.root)
-        with contextlib.redirect_stdout(io.StringIO()):
-            summary = artifact_verify.verify_specs(specs, strict=True, repo_root=self.root)
-        self.assertEqual(summary.failed, 0)
-        self.assertEqual(summary.hashed, 1)
+            sums_path = hap_path.parent / "SHA256SUMS.txt"
+            sums_path.write_text(
+                f"{artifact_verify.hash_file(hap_path)}  {hap_path.name}\n",
+                encoding="utf-8",
+            )
+            specs = artifact_verify.archive_specs("ohos", VERSION, repo_root=self.root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                summary = artifact_verify.verify_specs(specs, strict=True, repo_root=self.root)
+            self.assertEqual(summary.failed, 0)
+            self.assertEqual(summary.hashed, 1)
 
-        bad_stamp = self.root / "bad-stamp.hap"
-        self._write_ohos_hap(bad_stamp, stamp_override=(b"f" * 64) + b"\n")
-        self.assertTrue(any("digest mismatch" in e for e in artifact_verify.verify_ohos_hap(bad_stamp)))
+            bad_stamp = self.root / "bad-stamp.hap"
+            self._write_ohos_hap(bad_stamp, stamp_override=(b"f" * 64) + b"\n")
+            self.assertTrue(any("digest mismatch" in e for e in artifact_verify.verify_ohos_hap(bad_stamp)))
 
-        bad_orient = self.root / "bad-orient.hap"
-        self._write_ohos_hap(bad_orient, orientation="portrait")
-        self.assertTrue(any("auto_rotation_landscape" in e for e in artifact_verify.verify_ohos_hap(bad_orient)))
+            bad_orient = self.root / "bad-orient.hap"
+            self._write_ohos_hap(bad_orient, orientation="portrait")
+            self.assertTrue(any("auto_rotation_landscape" in e for e in artifact_verify.verify_ohos_hap(bad_orient)))
 
-        bad_save = self.root / "bad-save.hap"
-        self._write_ohos_hap(
-            bad_save,
-            extra_entries={"resources/rawfile/wolf_data/Save/SaveData01.sav": b"player"},
-        )
-        self.assertTrue(any("forbidden save artifact" in e for e in artifact_verify.verify_ohos_hap(bad_save)))
+            bad_save = self.root / "bad-save.hap"
+            self._write_ohos_hap(
+                bad_save,
+                extra_entries={"resources/rawfile/wolf_data/Save/SaveData01.sav": b"player"},
+            )
+            self.assertTrue(any("forbidden save artifact" in e for e in artifact_verify.verify_ohos_hap(bad_save)))
 
-        bad_undeclared = self.root / "bad-undeclared.hap"
-        self._write_ohos_hap(
-            bad_undeclared,
-            extra_entries={"resources/rawfile/wolf_data/extra.dat": b"extra"},
-        )
-        self.assertTrue(any("undeclared asset" in e for e in artifact_verify.verify_ohos_hap(bad_undeclared)))
+            bad_undeclared = self.root / "bad-undeclared.hap"
+            self._write_ohos_hap(
+                bad_undeclared,
+                extra_entries={"resources/rawfile/wolf_data/extra.dat": b"extra"},
+            )
+            self.assertTrue(any("undeclared asset" in e for e in artifact_verify.verify_ohos_hap(bad_undeclared)))
 
         (self.root / "tools").mkdir()
         (self.root / "tools/release_audit.py").write_text("# synthetic\n", encoding="utf-8")
@@ -285,3 +298,58 @@ class ArtifactVerifyTests(unittest.TestCase):
         self.assertIn("--platform", cmd)
         self.assertIn("ohos-shell", cmd)
         self.assertIn(str(hap_path.parent), cmd)
+
+    def test_ohos_hap_rejects_non_retail_system_sav_and_invalid_main_element_or_portrait(self) -> None:
+        retail_sha = hashlib.sha256(b"retail-system").hexdigest()
+        with mock.patch.object(artifact_verify, "RETAIL_SYSTEM_SAV_SHA256", retail_sha):
+            # a) non-retail System.sav SHA-256 mismatch
+            bad_sys = self.root / "non-retail-sys.hap"
+            self._write_ohos_hap(bad_sys, system_sav=b"player-modified-system")
+            errs = artifact_verify.verify_ohos_hap(bad_sys)
+            self.assertTrue(
+                any("Save/System.sav" in e and "SHA-256 mismatch" in e for e in errs),
+                errs,
+            )
+
+            # b1) missing module.mainElement
+            missing_main = self.root / "missing-main.hap"
+            self._write_ohos_hap(missing_main, main_element=None)
+            errs = artifact_verify.verify_ohos_hap(missing_main)
+            self.assertTrue(any("missing non-empty module.mainElement" in e for e in errs), errs)
+
+            # b2) dangling module.mainElement
+            dangling_main = self.root / "dangling-main.hap"
+            self._write_ohos_hap(dangling_main, main_element="NonExistentAbility")
+            errs = artifact_verify.verify_ohos_hap(dangling_main)
+            self.assertTrue(
+                any("mainElement 'NonExistentAbility' not found" in e for e in errs),
+                errs,
+            )
+
+            # c) main ability not auto_rotation_landscape (even if a secondary ability is)
+            bad_main_orient = self.root / "bad-main-orient.hap"
+            self._write_ohos_hap(
+                bad_main_orient,
+                orientation="landscape",
+                extra_abilities=[{"name": "AuxAbility", "orientation": "auto_rotation_landscape"}],
+            )
+            errs = artifact_verify.verify_ohos_hap(bad_main_orient)
+            self.assertTrue(
+                any("main ability 'EntryAbility' must set orientation='auto_rotation_landscape'" in e for e in errs),
+                errs,
+            )
+
+            # d) secondary ability declaring portrait orientation
+            for portrait_orient in ("portrait", "auto_rotation_portrait"):
+                with self.subTest(portrait_orient=portrait_orient):
+                    bad_secondary = self.root / f"secondary-{portrait_orient}.hap"
+                    self._write_ohos_hap(
+                        bad_secondary,
+                        orientation="auto_rotation_landscape",
+                        extra_abilities=[{"name": "SecondaryAbility", "orientation": portrait_orient}],
+                    )
+                    errs = artifact_verify.verify_ohos_hap(bad_secondary)
+                    self.assertTrue(
+                        any("forbidden portrait orientation" in e for e in errs),
+                        errs,
+                    )

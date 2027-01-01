@@ -31,6 +31,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "work/out"
+DIST = ROOT / "dist"
 TARGET = "x86_64-unknown-linux-gnu"
 VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}(?:-rc[1-9][0-9]{0,4})?"
 SOURCE = re.compile(r"imouto/([0-9a-f]{40})/(" + VERSION + r")/")
@@ -48,7 +49,7 @@ CHUNK_SIZE = 1024 * 1024
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 MAX_RUNTIME_BYTES = 32 * 1024 * 1024
 MAX_METADATA_BYTES = 4 * 1024 * 1024
-INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "linux-shell", MANIFEST,
+INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "platforms/linux", MANIFEST,
           "tools/build-shell-linux.sh", "tools/package-shell-linux.sh",
           "tools/package/linux_bundle.py", "tools/package/release_data.py")
 TOOLS = {"git", "cargo", "readelf", "desktop-file-validate", "unsquashfs", "docker"}
@@ -315,7 +316,7 @@ def resources(data: Path, system_save: Path | None) -> dict[str, bytes | Asset]:
             and icon.endswith(b"IEND\xaeB\x60\x82"), "invalid taskbar PNG")
     payload: dict[str, bytes | Asset] = {ICON: icon, ".DirIcon": icon, f"{DATA}/{SAVE}": seed}
     for name in ("AppRun", DESKTOP):
-        payload[name] = read(ROOT / "linux-shell" / name, max_bytes=MAX_METADATA_BYTES)
+        payload[name] = read(ROOT / "platforms/linux" / name, max_bytes=MAX_METADATA_BYTES)
     for name in names:
         payload[f"{DATA}/{name}"] = asset(data / name)
     return payload
@@ -825,7 +826,8 @@ def audit_package(folder: Path, *, expected_build_id: str, runtime_file: Path,
 
 
 def ensure_dir(path: Path) -> None:
-    require(path.is_relative_to(WORK) and ".." not in path.parts, "output must stay under work/out")
+    require((path.is_relative_to(WORK) or path.is_relative_to(DIST)) and ".." not in path.parts,
+            "output must stay under dist or work/out")
     checked(ROOT, directory=True)
     for parent in [*reversed(path.parents), path]:
         if parent.is_relative_to(ROOT) and parent != ROOT:
@@ -834,8 +836,12 @@ def ensure_dir(path: Path) -> None:
 
 
 def reserve(dest: Path) -> tuple[Path, os.stat_result]:
-    require(dest.is_relative_to(WORK) and dest != WORK, "output must stay under work/out")
+    require(
+        (dest.is_relative_to(WORK) and dest != WORK) or (dest.is_relative_to(DIST) and dest != DIST),
+        "output must stay under dist or work/out",
+    )
     ensure_dir(dest.parent)
+    ensure_dir(WORK)
     require(not os.path.lexists(dest), "output already exists, choose a fresh directory")
     temp = WORK / ("linux-stage-" + secrets.token_hex(12))
     temp.mkdir(mode=0o700)
@@ -922,7 +928,7 @@ def package(args, build_id: str) -> None:
         return
     require(args.appimagetool and args.runtime_file, "provide local --appimagetool and --runtime-file")
     binary = args.binary or default_binary(build_id)
-    dest = args.out_dir or WORK / "dist/linux-shell" / build_id.split("/")[1] / args.version
+    dest = args.out_dir or DIST / args.version / "linux"
     require(not dest.is_relative_to(args.data_root) and not WORK.is_relative_to(args.data_root),
             "keep outputs outside Data")
     tool = args.appimagetool
@@ -1002,7 +1008,7 @@ def arguments(argv: list[str]):
     parser = Parser(prog=f"tools/{action}-shell-linux.sh", allow_abbrev=False,
                     description=f"Native {TARGET}, local tools only.")
     parser.add_argument("--version", help="full version, including any -rc suffix")
-    parser.add_argument("--out-dir", help="fresh directory under work/out")
+    parser.add_argument("--out-dir", help="fresh directory under dist or work/out")
     parser.add_argument("--dry-run", action="store_true", help="preview without tool probes or writes")
     if action == "build":
         parser.add_argument("--check-only", action="store_true", help="run cargo check only")
@@ -1018,8 +1024,12 @@ def arguments(argv: list[str]):
     for key in ("out_dir", "data_root", "system_save", "binary", "appimagetool", "runtime_file"):
         if getattr(args, key, None) is not None:
             setattr(args, key, absolute(getattr(args, key)))
-    require(not args.out_dir or args.out_dir != WORK and args.out_dir.is_relative_to(WORK),
-            "choose a new directory under work/out")
+    require(
+        not args.out_dir
+        or (args.out_dir != WORK and args.out_dir.is_relative_to(WORK))
+        or (args.out_dir != DIST and args.out_dir.is_relative_to(DIST)),
+        "choose a new directory under dist or work/out",
+    )
     if args.version is None:
         inherited = SOURCE.fullmatch(os.environ.get("IMOUTO_BUILD_ID", ""))
         if inherited:

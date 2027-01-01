@@ -1,7 +1,7 @@
 # M11：纯 Rust + Metal iOS 启壳（基于 `5d7613be`，未发版）
 
 - 工单：`docs/plans/work_order_5d7613be_ios_rust_metal_shell.md`（基线提交 `5d7613be26dbbf783debad31ead82750fd713708`，本地工作区文档不入库）。
-- 目标形态：纯 Rust `wolf-shell`（`staticlib`）+ `wgpu 30.0.1` Metal 后端 + 极薄 `ios-shell/` XcodeGen 宿主（iOS 15.0+、`arm64`、`com.inusuku.imoutolife`）。
+- 目标形态：纯 Rust `wolf-shell`（`staticlib`）+ `wgpu 30.0.1` Metal 后端 + 极薄 `platforms/ios/` XcodeGen 宿主（iOS 15.0+、`arm64`、`com.inusuku.imoutolife`）。
 - 红线保持：六项核心引擎契约（`mouse_consumed_bits`、`CE279 v90`、`Opcode 122 0xFF00`、`CP932 veto`、Balloon `19500..=19503` / `TextQuadKey`、移动端横屏锁定）零改动，`wolf-game`/`wolf-vm`/`wolf-save`/`wolf-format` 代码零改动；`wolf-render` 保持 `#![forbid(unsafe_code)]`（零 `unsafe`），`wolf-shell` 保持 `#![deny(unsafe_code)]`（FFI 全部在 `#[cfg(target_os = "ios")]` 或 `#[cfg(any(target_os = "macos", target_os = "ios"))]` 子模块内局部 `#[allow(unsafe_code)]`）；零新增外部 crate、不升级依赖（`Cargo.lock` 未变）；iOS 默认 60 FPS、ProMotion 仅 `60 / 80 / 120`（永不 90），`high_precision` 恒 `false`（禁 `spin_until`）；数据目录 `Payload/*.app/Data/`（不改 `game_data/`）；CI 仅产不含版权数据的 engine-only unsigned IPA，不打 `v*` tag、不发 Release、不改 `ImoutoBench`，`work/Data/Save/` 仅零售 `System.sav`（`aaf62fc5…`）。
 - 并行拆分与写作用域：四个互不重叠写域并行推进（`wolf-render`、iOS 宿主/CI/打包 Python、`font_loader`+`perf_stats`、Lead 的 `wolf-shell` 核心跨端层），Lead 统一验收、E2E 复核、文档与提交。
 
@@ -33,14 +33,14 @@
 - **窗口方向与防误触**：iOS 窗口创建后通过 `winit::platform::ios::WindowExtIOS` 设置 `ValidOrientations::Landscape`、`set_prefers_status_bar_hidden(true)`、`set_prefers_home_indicator_hidden(true)`、`set_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)`；iOS 创建窗口不再套用桌面 `window_size_for`/全屏/`remember_window` 尺寸链。ObjC `WolfIosHostBridge` 只对 `WinitUIViewController` 类懒加载 `class_replaceMethod` 幂等兜底（不全局 swizzle `UIViewController` 基类，避免波及 `UIDocumentPickerViewController` 等系统弹窗；0.5s 保底定时器在挂钩与窗口就绪后自停、进后台 invalidate，不在 `+load` 触碰 `UIApplication.sharedApplication`）。
 - **存档导入导出（WO-IOS-04.1）**：
   - `session.rs` `trigger_save_export` / `trigger_save_import` 改为 `cfg(any(target_os = "android", target_os = "ios"))` 统一走 `mobile_host` 的 `PickerRequestQueue`（`PendingSafAction` 为 `MobilePickerAction` 别名），结果统一交既有 `handle_saf_import_result`/`handle_saf_export_result` 复用 SAF 校验、备份、原子解包、弹窗与 Toast。
-  - iOS picker 迁移至 `ios-shell/Sources/WolfIosFilePicker.mm`，回调改为 `wolf_ios_picker_result`（始终非空 C 字符串），导入用 `initForOpeningContentTypes:@[UTTypeData] asCopy:NO` 避免污染 `Documents/Inbox`，流式复制到 `NSTemporaryDirectory()/ImoutoLife-import-<UUID>-<原名>`（`NSFileCoordinator` + security scope + 后台串行队列 + 64 MiB 上限）；导出先 `stage_export_save_zip` 到 `<config_dir>/saf_export_pending.tmp`，ObjC 再复制到 `NSTemporaryDirectory()/ImoutoLife-export-<UUID>/ImoutoLife-saves.zip` 用 `initForExportingURLs:` 导出并清理 `exportTempDir`；Rust 侧处理 `status=0/1/2`（成功/取消静默/错误 Toast），未知/过期 `request_id` 丢弃并只安全清理匹配 `ImoutoLife-import-` 直接普通文件；启动清扫 >24h 临时残留。
+  - iOS picker 迁移至 `platforms/ios/Sources/WolfIosFilePicker.mm`，回调改为 `wolf_ios_picker_result`（始终非空 C 字符串），导入用 `initForOpeningContentTypes:@[UTTypeData] asCopy:NO` 避免污染 `Documents/Inbox`，流式复制到 `NSTemporaryDirectory()/ImoutoLife-import-<UUID>-<原名>`（`NSFileCoordinator` + security scope + 后台串行队列 + 64 MiB 上限）；导出先 `stage_export_save_zip` 到 `<config_dir>/saf_export_pending.tmp`，ObjC 再复制到 `NSTemporaryDirectory()/ImoutoLife-export-<UUID>/ImoutoLife-saves.zip` 用 `initForExportingURLs:` 导出并清理 `exportTempDir`；Rust 侧处理 `status=0/1/2`（成功/取消静默/错误 Toast），未知/过期 `request_id` 丢弃并只安全清理匹配 `ImoutoLife-import-` 直接普通文件；启动清扫 >24h 临时残留。
 - **iOS 字体与 Apple 内存（WO-IOS-04.2 / 04.3）**：
   - `BUNDLED_FONT_CANDIDATES` 在 `Lolita.ttf` 后插入 `NotoSansCJKsc-Bold.otf`；新增 `IOS_CJK_CANDIDATES`（`LanguageSupport/PingFang.ttc` 优先于 `Core/PingFang.ttc`）与 `discover_ios_cjk_fallback()`：固定路径无命中时在 iOS 经 CoreText `CTFontCreateWithName`（`PingFangSC-Semibold`/`PingFangSC-Regular`）+ `CTFontCopyAttribute(kCTFontURLAttribute)` 解析苹方路径（校验 `/System/Library/Fonts` 前缀、`ttf/ttc/otf` 后缀与 `is_file`，所有 CF 对象严格 `CFRelease`）；接入 `discover_primary_font`、`discover_posix_cjk_font` 与 `session.rs` 懒回退。
   - `perf_stats.rs` `current_process_rss_bytes()` 在 `macos/ios` 通过 `mach_task_self_` + `task_info(TASK_VM_INFO=22)` 读取 `phys_footprint`（XNU `task_vm_info` 布局 `size=376`、`phys_footprint` offset `144`、最小 `count=38` 均由编译期断言锁定）。
 
-## 3. Phase 3：`ios-shell/` 工程、CI 与发行闭环（WO-IOS-05 / 06）
+## 3. Phase 3：`platforms/ios/` 工程、CI 与发行闭环（WO-IOS-05 / 06）
 
-- `ios-shell/`：
+- `platforms/ios/`：
   - `project.yml`（XcodeGen；`.gitignore` 忽略 `ImoutoLife.xcodeproj/`、`build/`、`DerivedData/`，禁提交 `project.pbxproj`）：target `ImoutoLife`、`com.inusuku.imoutolife`、iOS `15.0`、`ARCHS=arm64`、`INFOPLIST_FILE=Info.plist`、`GENERATE_INFOPLIST_FILE=NO`、ARC + `c++17`，按 `native-static-libs` 链接系统框架（含 `AVFAudio`、`CoreFoundation`）与 `-lc++ -lobjc -liconv`，`-force_load $(WOLF_LIB_DIR)/libwolf_shell.a`（`WOLF_LIB_DIR` 默认 `$(SRCROOT)/../target/aarch64-apple-ios/release-dist`）。
   - `Info.plist` 含 `LSRequiresIPhoneOS=true`、`MinimumOSVersion=15.0`、`CADisableMinimumFrameDurationOnPhone=true`、iPhone/iPad 仅横屏方向数组、`UIStatusBarHidden`/`UIViewControllerBasedStatusBarAppearance=true`、`UIFileSharingEnabled=true`、`LSSupportsOpeningDocumentsInPlace=true`、`UIRequiresFullScreen=true`。
   - `main.m` 薄入口仅调 `wolf_shell_ios_main()`；`WolfIosHostBridge.m` 处理 `idleTimerDisabled=YES`、`.ambient` `AVAudioSession` 配置与激活、来电/Siri 中断通知（结束 `setActive:YES` 并传 `shouldResume`）、`OldDeviceUnavailable` 与媒体服务重置路由丢失、生命周期 0–4 与内存警告转发、物理像素安全区转发（变化过滤 + `safeAreaInsetsDidChange` swizzle + 方向通知/有限期保底定时器，仅定点挂钩 `WinitUIViewController` 不污染基类）；`Assets.xcassets` 含无 alpha 1024×1024 RGB `AppIcon-1024.png`。
@@ -50,8 +50,8 @@
   - `.github/workflows/ios-shell-unsigned.yml`：`macos-15`、`workflow_dispatch`（`version`、`request_id`）、仓库固定 action SHA、`actions:read + contents:read`；装 `aarch64-apple-ios` 与 `xcodegen` 后先跑 `WOLF_RENDER_BACKEND=metal cargo test -p wolf-render`，再构建静态库、打包 IPA、跑 `release_audit.py --platform ios-shell`，上传 artifact `ImoutoLife-<version>-shell-ios-arm64-unsigned`（含 IPA 与 `SHA256SUMS.txt`，`if-no-files-found: error`）。既有 `.github/workflows/ios-unsigned.yml` 保留未动。
   - `tools/release_audit.py`：新增 `--platform ios-shell`（校验 IPA 命名、`SHA256SUMS.txt` 覆盖与哈希、单一 `Payload/*.app`、路径安全、零 `SaveData*.sav`/`Data/`/`media.pak` 引擎包泄漏、`plistlib` 解析 `Info.plist` 横屏与 `CADisableMinimumFrameDurationOnPhone is True`、文件共享键与可执行权限位）。
   - `tools/package/ios_actions.py`：新增 `FLAVOR_IOS_SHELL` 与 `--flavor {godot,ios-shell}`（默认 `godot` 完全兼容），`fetch_artifacts`/`fetch` 等支持 `flavor` 参数；`ios-shell` 拉取对应 workflow 与 artifact 并强制校验 `SHA256SUMS.txt` 后解出内层 IPA；新增 `inject_into_ipa` 与 `--inject-data-dir`/`--inject-out`/`--inject-font`/`--force` 直接产出注入后的 IPA。
-  - `tools/package_tui.py`：新增 `ios-shell` profile（CLI `--profile ios-shell`、高级菜单键 `8`，既有键位与 `all`/`release` 宏不变），拉取壳 IPA 后接既有 `tools/inject-ios-data.sh` 干净暂存链路产出 `work/out/dist/ios-shell-full/<version>/ImoutoLife-<version>-shell-ios-arm64-full.ipa` 与 `SHA256SUMS.txt`，并以 `--platform ios` 校验全量 IPA 含 `Data/`。
-- 契约与交接文档：扩展 `docs/IOS_METAL_SHELL.md` §7–§9（`UIApplicationMain` 归属、`+load` 禁触 `sharedApplication`、C ABI 符号表、后台防杀闭环、传档/字体/内存、打包/审计/注入参数）；`AGENTS.md` §5 补 `ios-shell/` 宿主目录说明。
+  - `tools/package_tui.py`：新增 `ios-shell` profile（CLI `--profile ios-shell`、高级菜单键 `8`，既有键位与 `all`/`release` 宏不变），拉取壳 IPA 后接既有 `tools/inject-ios-data.sh` 干净暂存链路产出 `ImoutoLife-<version>-shell-ios-arm64-full.ipa` 与 `SHA256SUMS.txt`（M21 起统一落盘至 `dist/<version>/ios/`），并以 `--platform ios` 校验全量 IPA 含 `Data/`。
+- 契约与交接文档：扩展 `docs/IOS_METAL_SHELL.md` §7–§9（`UIApplicationMain` 归属、`+load` 禁触 `sharedApplication`、C ABI 符号表、后台防杀闭环、传档/字体/内存、打包/审计/注入参数）；`AGENTS.md` §5 补 `platforms/ios/` 宿主目录说明。
 
 ## 4. 验证结果
 

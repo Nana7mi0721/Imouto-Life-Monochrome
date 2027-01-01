@@ -423,6 +423,8 @@ class GitignoreAndShellGuardTests(unittest.TestCase):
             fake_repo = Path(tmp) / "repo"
             work_out = fake_repo / "work" / "out"
             work_out.mkdir(parents=True)
+            dist_dir = fake_repo / "dist"
+            dist_dir.mkdir(parents=True)
             outside = Path(tmp) / "outside"
             outside.mkdir()
             # Extract and exercise require_under_work_out directly from package-shell.sh.
@@ -434,31 +436,44 @@ class GitignoreAndShellGuardTests(unittest.TestCase):
                 f'set -euo pipefail\n'
                 f'REPO="{fake_repo.as_posix()}"\n'
                 f'WORK_OUT_ROOT="$(realpath -m -- "$REPO/work/out")"\n'
+                f'DIST_ROOT="$(realpath -m -- "$REPO/dist")"\n'
                 f'die() {{ echo "error: $*" >&2; exit 1; }}\n'
                 f'{snippet}\n'
                 f'require_under_work_out "staging" "$1"\n'
             )
-            # Inside work/out/<sub/pkg> succeeds.
-            ok_target = work_out / "dist" / "pkg"
+            # Inside work/out/<sub/pkg> and dist/<ver>/<platform> succeed.
+            ok_target = work_out / "stage" / "pkg"
             res_ok = subprocess.run(
                 [bash, "-c", probe, "_", ok_target.as_posix()],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
-            # work/out root itself is rejected.
+            ok_dist = dist_dir / "0.2.0" / "windows"
+            res_dist_ok = subprocess.run(
+                [bash, "-c", probe, "_", ok_dist.as_posix()],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_dist_ok.returncode, 0, msg=res_dist_ok.stderr)
+            # work/out root and dist root themselves are rejected.
             res_root = subprocess.run(
                 [bash, "-c", probe, "_", work_out.as_posix()],
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(res_root.returncode, 0)
             self.assertIn("work/out root", res_root.stderr)
-            # Outside work/out is rejected.
+            res_dist_root = subprocess.run(
+                [bash, "-c", probe, "_", dist_dir.as_posix()],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_dist_root.returncode, 0)
+            self.assertIn("dist root", res_dist_root.stderr)
+            # Outside dist and work/out is rejected.
             res_out = subprocess.run(
                 [bash, "-c", probe, "_", outside.as_posix()],
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(res_out.returncode, 0)
-            self.assertIn("outside work/out", res_out.stderr)
+            self.assertIn("outside dist or work/out", res_out.stderr)
             # Symlink target inside work/out is rejected.
             link = work_out / "link-pkg"
             try:

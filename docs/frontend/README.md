@@ -9,7 +9,8 @@
 | 文档 | 状态 | 核心内容 |
 |---|---|---|
 | [rust_shell_rfc.md](rust_shell_rfc.md) | **现行 · 架构** | 纯 Rust `wolf-shell` 9-crate 架构 RFC：`wgpu` 渲染、流式音频、Windows/Android/iOS 单体宿主与性能基线 |
-| [../IOS_METAL_SHELL.md](../IOS_METAL_SHELL.md) | **现行 · iOS** | iOS Metal 壳宿主契约：`ios-shell/` XcodeGen 薄宿主、`wolf_shell_ios_main()` 入口、ProMotion `CADisplayLink` 帧率控制 |
+| [../IOS_METAL_SHELL.md](../IOS_METAL_SHELL.md) | **现行 · iOS** | iOS Metal 壳宿主契约：`platforms/ios/` XcodeGen 薄宿主、`wolf_shell_ios_main()` 入口、ProMotion `CADisplayLink` 帧率控制 |
+| [../../platforms/README.md](../../platforms/README.md) | **现行 · 宿主总览** | 六端原生宿主与平台封装目录索引（`platforms/{android,harmony,ios,linux,macos}/`） |
 | [MCP_AUDIT_PROBE.md](MCP_AUDIT_PROBE.md) | 历史参考 | 早期 Godot 阶段 MCP 运行时只读审计探针记录 |
 
 ## 平台适配层（`crates/wolf-shell/src/platform/`）

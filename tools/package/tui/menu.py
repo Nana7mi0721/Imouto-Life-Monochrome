@@ -247,10 +247,10 @@ def interactive_loop(base: Options) -> int:
             if (
                 not opts.dry_run
                 and h.platform.system() == "Windows"
-                and (h.WORK_OUT / "dist").is_dir()
-                and prompt_yes("是否在资源管理器中打开 work/out/dist？", False)
+                and (h.REPO_ROOT / "dist").is_dir()
+                and prompt_yes("是否在资源管理器中打开 dist？", False)
             ):
-                os.startfile(str(h.WORK_OUT / "dist"))  # type: ignore[attr-defined]
+                os.startfile(str(h.REPO_ROOT / "dist"))  # type: ignore[attr-defined]
             continue
         if choice == "4":
             ver = prompt("新版本号", opts.version)

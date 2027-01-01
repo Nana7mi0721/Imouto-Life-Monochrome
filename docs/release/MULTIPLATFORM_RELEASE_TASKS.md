@@ -1,6 +1,6 @@
 # 六端发行准备任务书（M12–M17，含 HarmonyOS NEXT）
 
-> **当前版本口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）统一入口已升级为 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms`、`--reuse-latest`），补齐 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。设备验收与发布闸门均尚未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
+> **当前版本口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）统一入口已升级为 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms`、`--reuse-latest`），补齐 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。各端原生宿主位于 `platforms/{android,harmony,ios,linux,macos}/`，统一产物输出至顶层 gitignored `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`。设备验收与发布闸门均尚未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
 >
 > 交互主菜单按 `1`（默认回车）进入六端 `release-six`，按 `2` 单平台选择，按 `3` 六端产物校验，按 `5` 进入高级菜单（含 `release`、`release-four`、`release-all`）。
 
@@ -103,7 +103,7 @@
   - 记录 Intel、AMD、NVIDIA 可用设备与 OpenGL 初始化结果。测试锁屏、休眠和默认音频切换。只有发现可复现的驱动缺口时，再评估备用后端的兼容收益与体积成本。
 
 - [ ] **M13-03 · P0 · Android 负责人 · 验证正式签名与升级**
-  - `blocked_by` M12-04、M12-05　`write_scopes` `android-shell/`、`S/{android_entry,android_staging}.rs`、`tools/package-shell-android.sh`、`tools/package/test_package_shell_android.py`
+  - `blocked_by` M12-04、M12-05　`write_scopes` `platforms/android/`、`S/{android_entry,android_staging}.rs`、`tools/package-shell-android.sh`、`tools/package/test_package_shell_android.py`
   - 保持 `:app:assembleRelease` 和正式签名，拒绝调试包。核对应用 ID、证书指纹、构建号、`arm64-v8a`、最低 API 26、媒体包未压缩、APK 的 16 KB 对齐与每个原生库的 ELF LOAD 段对齐。签名密钥留在受控本机。
   - 使用同签名旧版的隔离设备副本，先建档再覆盖安装。核对资源已更新，系统设置与四槽完整。分别测干净安装、二次启动、首次复制中断及空间不足。已有调试包的对齐检查不能代替正式包复核。
 
@@ -113,7 +113,7 @@
   - 两侧横屏核对安全区和边缘命中，系统返回只退一层。测试长按、双击、双指、文件选择器取消和重开、低内存回收、切换音频输出。对话或选项不能因双击误退，后台恢复无黑屏、无粘键、无进度倒退。
 
 - [ ] **M13-05 · P0 · iOS 负责人 · 同提交构建与本地注入**
-  - `blocked_by` M12-04、M12-06　`write_scopes` `ios-shell/`、`S/{ios_entry,ios_display}.rs`、`tools/{build-shell-ios,package-shell-ios}.sh`、`tools/package/{ios_inject_data,test_ios_inject_data,test_package_shell_ios}.py`
+  - `blocked_by` M12-04、M12-06　`write_scopes` `platforms/ios/`、`S/{ios_entry,ios_display}.rs`、`tools/{build-shell-ios,package-shell-ios}.sh`、`tools/package/{ios_inject_data,test_ios_inject_data,test_package_shell_ios}.py`
   - 在 macOS 上跑 Metal 测试，构建 arm64 staticlib，执行 Xcode 链接和内部壳审计。核对实际运行提交，记录真实 GPU 测试执行与跳过数。旧提交 `5fcdb1e` 的成功记录只作为历史参考。
   - 本地注入干净 Data 和字体。分别审计内部无数据壳及完整 IPA。确认可执行文件权限、架构、版本、图标、方向和共享配置，注入前后主程序哈希一致。面向用户仅允许已验收的 full IPA。
 
@@ -127,7 +127,7 @@
 2026-12-29 从 `94792a6` 开始实现，[专题记录](../milestones/M14_MACOS_APP_DMG.md)分别登记打包、桌面行为、审计及开发检查。实现和独立复审已通过，2 项 P1、5 项 P2 均修复并复核关闭。沿用用户暂停候选构建与验收的要求，本轮仅做实现、合成回归、代码审查和交接，不以开发结果勾选平台验收。
 
 - [ ] **M14-01 · P1 · macOS 打包负责人 · 构建原生应用和 DMG**
-  - `blocked_by` M12-01、M12-05　`write_scopes` `macos-shell/`、`tools/{build-shell-macos,package-shell-macos}.sh`、`tools/package/{macos_bundle,test_package_shell_macos}.py`、`tools/{release_audit,test_release_audit_macos}.py`
+  - `blocked_by` M12-01、M12-05　`write_scopes` `platforms/macos/`、`tools/{build-shell-macos,package-shell-macos}.sh`、`tools/package/{macos_bundle,test_package_shell_macos}.py`、`tools/{release_audit,test_release_audit_macos}.py`
   - 生成 `aarch64-apple-darwin` 可执行文件，组装 `Contents/MacOS/`、`Contents/Resources/Data/`、`Info.plist` 与 icns 图标。验证架构、Bundle ID、版本和资源位置。资源组装完成后再签名，按分发方式验证 Developer ID、公证及 Gatekeeper，记录未具备的条件。
   - 在干净账户挂载 DMG，复制到“应用程序”，弹出镜像后从 Finder 双击启动。确认存读档、配置和日志写入用户目录，应用包内容未改变。未完成公证时如实标注分发限制。
 
@@ -141,7 +141,7 @@
 2026-12-29 从本地 `c5c8c5a` 开始，[专题记录](../milestones/M15_LINUX_STEAMOS.md)登记打包、手柄输入、路径回归及开发检查。初轮独立审查曾因服务端 403 中断；2026-12-30 已补齐最终独立复核，关闭虚拟按钮接管残留、相邻延后点击坐标覆盖及 Linux 可信程序路径不一致，限定范围内无尚存确定 P0/P1/P2。Linux 原计划纳入本轮四端候选，因本机 Docker Desktop 暂不可用而暂缓；SteamOS 仍未纳入本轮。Linux、SteamOS 的实机验收保持未勾选，不以代码复核代替实机结果。
 
 - [ ] **M15-01 · P1 · Linux 打包负责人 · AppImage 与便携包**
-  - `blocked_by` M12-01、M12-05　`write_scopes` `linux-shell/`、`tools/{build-shell-linux,package-shell-linux}.sh`、`tools/package/{linux_bundle,test_package_shell_linux}.py`、`S/platform_dialog.rs`、`T/linux_desktop.rs`
+  - `blocked_by` M12-01、M12-05　`write_scopes` `platforms/linux/`、`tools/{build-shell-linux,package-shell-linux}.sh`、`tools/package/{linux_bundle,test_package_shell_linux}.py`、`S/platform_dialog.rs`、`T/linux_desktop.rs`
   - 产出 AppImage 与 `tar.gz`，提供图标、`.desktop` 入口和可执行权限。记录最低验证过的 glibc、动态库依赖和启动参数。保留 xdg-portal 文件选择，检查缺少门户时有可理解的提示和退出方式。
   - Linux 审计可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。镜像需在运行前准备，工具只读审计，不下载，也不启动构建。
   - 在干净用户环境分别从文件管理器、任意目录及 Steam 游戏库启动。覆盖 X11、Wayland 和只读挂载。确认 XDG 路径、中文字体、音频和存档正常。记录缺依赖或 AppImage 无法挂载时便携包能否运行。
@@ -216,7 +216,7 @@
   - 验收时比较改动前后依赖树，确认本项目的桌面对话框、手柄依赖不再误选，普通 Linux 和移动端无回归。尚未解决的第三方窗口、图形或音频限制单列，避免用空实现宣告可用。
 
 - [ ] **M17-02 · P2 · 原型负责人 · 验证最小可运行宿主**
-  - `blocked_by` M17-01　`write_scopes` `harmony-shell/`、`tools/build-shell-ohos.sh`、`docs/milestones/M17_OHOS_FEASIBILITY.md`
+  - `blocked_by` M17-01　`write_scopes` `platforms/harmony/`、`tools/build-shell-ohos.sh`、`docs/milestones/M17_OHOS_FEASIBILITY.md`
   - 预研与离线探针已交付，8 项合成回归通过。实际首个阻塞为未安装 OHOS 目标标准库，另缺完整 SDK / hvigor，winit 与 cpal 尚未接入 OHOS 原生后端。建议暂缓完整移植，后续先做独立 GLES 首帧；最小可运行宿主和六项设备验证未完成，保持未勾选，本批不纳入 OHOS 候选。
   - 评估 ArkTS 与 Rust 桥接、原生 Surface、触控、音频、资源读取、沙箱、文件选择器和 HAP 打包。先用自有测试图形和合成数据验证。
   - 记录工具链版本及设备。依次验证安装、首帧、触摸响应、音频、持久化、后台恢复。无法完成时记录首个失败步骤与依赖，给出继续或暂缓的建议。

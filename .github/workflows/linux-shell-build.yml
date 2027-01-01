@@ -126,7 +126,9 @@ jobs:
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu
 
       - name: Build wolf-shell release-dist binary
-        run: bash tools/build-shell-linux.sh --version "${{ steps.meta.outputs.version }}"
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash tools/build-shell-linux.sh --version "${META_VERSION}"
 
       - name: Inspect build directory on failure
         if: failure()
@@ -141,9 +143,12 @@ jobs:
           fi
 
       - name: Write checksums and summary
+        env:
+          META_SHA: ${{ steps.meta.outputs.sha }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          out_dir="work/out/linux-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}"
+          out_dir="work/out/linux-shell/${META_SHA}/${META_VERSION}"
           test -x "$out_dir/wolf-shell"
           test -f "$out_dir/build.json"
           (cd "$out_dir" && sha256sum wolf-shell build.json > SHA256SUMS.txt)

@@ -316,6 +316,23 @@ fn parse_gamescope_refresh_rate(raw: Option<&str>) -> Option<f32> {
     (hz.is_finite() && hz > 0.0).then_some(hz)
 }
 
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn resolve_desktop_monitor_rates(
+    monitor_rates: Vec<f32>,
+    gamescope_refresh_rate: Option<&str>,
+) -> Vec<f32> {
+    let mut rates: Vec<f32> = monitor_rates
+        .into_iter()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .collect();
+    if rates.is_empty() {
+        // Wayland (e.g. first frame with `current_monitor() == None`) and Gamescope
+        // (e.g. Steam Deck OLED 90Hz) may omit monitor modes and millihertz.
+        rates.push(parse_gamescope_refresh_rate(gamescope_refresh_rate).unwrap_or(60.0));
+    }
+    rates
+}
+
 fn format_idle_window_title(is_macos: bool) -> String {
     if is_macos {
         format!("{BASE_WINDOW_TITLE}    Ctrl+Cmd+F:Fullscreen / Cmd+,:Settings")
@@ -1530,7 +1547,7 @@ impl DesktopApp {
     /// the saved `target_fps` preference.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn update_desktop_monitor_modes(&mut self) {
-        let rates: Vec<f32> = self
+        let monitor_rates: Vec<f32> = self
             .window
             .as_ref()
             .and_then(|w| w.current_monitor())
@@ -1545,14 +1562,11 @@ impl DesktopApp {
                         hz.push(mhz as f32 / 1000.0);
                     }
                 }
-                if hz.is_empty() {
-                    // Gamescope (e.g. Steam Deck OLED 90Hz) may omit video_modes() and millihertz.
-                    let env_val = std::env::var("GAMESCOPE_REFRESH_RATE").ok();
-                    hz.push(parse_gamescope_refresh_rate(env_val.as_deref()).unwrap_or(60.0));
-                }
                 hz
             })
             .unwrap_or_default();
+        let env_val = std::env::var("GAMESCOPE_REFRESH_RATE").ok();
+        let rates = resolve_desktop_monitor_rates(monitor_rates, env_val.as_deref());
         let tiers = available_fps_tiers(RefreshPlatform::Desktop, &rates);
         self.session.set_available_fps_tiers(tiers);
     }
@@ -4899,6 +4913,47 @@ mod tests {
                 "expected None for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_desktop_monitor_rates_uses_gamescope_fallback_when_monitor_rates_empty() {
+        // Wayland first-frame (`current_monitor() == None`) or empty modes consults GAMESCOPE_REFRESH_RATE.
+        let rates = resolve_desktop_monitor_rates(Vec::new(), Some("90"));
+        assert_eq!(rates, vec![90.0]);
+        assert_eq!(
+            available_fps_tiers(RefreshPlatform::Desktop, &rates),
+            vec![60, 90]
+        );
+
+        // Non-finite / non-positive monitor rates also fall back to GAMESCOPE_REFRESH_RATE.
+        let rates = resolve_desktop_monitor_rates(vec![0.0, -60.0, f32::NAN], Some("120"));
+        assert_eq!(rates, vec![120.0]);
+        assert_eq!(
+            available_fps_tiers(RefreshPlatform::Desktop, &rates),
+            vec![60, 90, 120]
+        );
+
+        // Missing or invalid GAMESCOPE_REFRESH_RATE defaults to 60 Hz.
+        assert_eq!(resolve_desktop_monitor_rates(Vec::new(), None), vec![60.0]);
+        assert_eq!(
+            resolve_desktop_monitor_rates(Vec::new(), Some("invalid")),
+            vec![60.0]
+        );
+
+        // Reported monitor rates take precedence over GAMESCOPE_REFRESH_RATE fallback.
+        let rates = resolve_desktop_monitor_rates(vec![60.0], Some("90"));
+        assert_eq!(rates, vec![60.0]);
+        assert_eq!(
+            available_fps_tiers(RefreshPlatform::Desktop, &rates),
+            vec![60]
+        );
+
+        let rates = resolve_desktop_monitor_rates(vec![60.0, 144.0], Some("90"));
+        assert_eq!(rates, vec![60.0, 144.0]);
+        assert_eq!(
+            available_fps_tiers(RefreshPlatform::Desktop, &rates),
+            vec![60, 90, 120]
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ fi
 TARGET="aarch64-linux-android"
 API_LEVEL="26"
 PROFILE="dev"
-OUT_DIR="android-shell/app/src/main/jniLibs/arm64-v8a"
+OUT_DIR="platforms/android/app/src/main/jniLibs/arm64-v8a"
 CHECK_ONLY=0
 DRY_RUN=0
 
@@ -30,7 +30,7 @@ Usage: tools/build-shell-android.sh [options]
 
   --profile <dev|release-dist>  Cargo build profile (default: dev)
   --out-dir <dir>               Destination directory for libwolf_shell.so
-                                (default: android-shell/app/src/main/jniLibs/arm64-v8a)
+                                (default: platforms/android/app/src/main/jniLibs/arm64-v8a)
   --check-only                  Run cargo clippy -p wolf-shell --lib --target aarch64-linux-android -- -D warnings
   --dry-run                     Print resolved NDK toolchain, cargo command, and paths without building
   -h, --help                    Show this help message

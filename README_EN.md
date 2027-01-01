@@ -46,9 +46,9 @@ Powered by a **pure Rust bytecode VM core** and a **pure Rust `wolf-shell` (`wgp
   - **Windows (x64)**: native `wgpu` host + console-free `wolf-launcher` (`PerMonitorV2` DPI manifest), `rfd` native file dialogs, `gilrs` gamepad polling, portable ZIP and optional NSIS installer.
   - **macOS (Apple Silicon)**: native arm64 `.app` / DMG packaging entry points and `macos-ci` (Actions → offline `.app.zip`), `wgpu` (Metal backend) window, `rfd` dialogs, `Cmd+Ctrl+F` / `Cmd+H/M/W/Q` / `Cmd+,` shortcuts, and `gilrs` gamepad support.
   - **Linux / SteamOS / Steam Deck (x86_64)**: native `wgpu` window, GTK-free `rfd` (`xdg-portal` only, avoiding SteamOS/AppImage conflicts), `GAMESCOPE_REFRESH_RATE` parsing, `gilrs` gamepad support, and `linux-ci` (Actions → Docker AppImage / `tar.gz`).
-  - **Android (arm64-v8a)**: thin Gradle host `android-shell/` (`GameActivity`, `shortEdges` cutout theme) linking `wolf-shell`; release-only signed APKs (`:app:assembleRelease`).
-  - **iOS (arm64)**: thin XcodeGen + ObjC Metal host `ios-shell/` linking the `wolf-shell` staticlib, with Files app & Finder backup enabled (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
-  - **HarmonyOS NEXT (arm64)**: `harmony-shell/` (ArkTS Stage model + `XComponent` / GLES + `OHAudio` + `OH_NativeVSync` + `DocumentViewPicker` + `librawfile.z.so` atomic first-launch staging), landscape lock `auto_rotation_landscape`, producing unsigned HAPs.
+  - **Android (arm64-v8a)**: thin Gradle host `platforms/android/` (`GameActivity`, `shortEdges` cutout theme) linking `wolf-shell`; release-only signed APKs (`:app:assembleRelease`).
+  - **iOS (arm64)**: thin XcodeGen + ObjC Metal host `platforms/ios/` linking the `wolf-shell` staticlib, with Files app & Finder backup enabled (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
+  - **HarmonyOS NEXT (arm64)**: `platforms/harmony/` (ArkTS Stage model + `XComponent` / GLES + `OHAudio` + `OH_NativeVSync` + `DocumentViewPicker` + `librawfile.z.so` atomic first-launch staging), landscape lock `auto_rotation_landscape`, producing unsigned HAPs.
 - **🎨 High-Fidelity Rendering & Strict `unsafe` Boundaries**
   - Break free from the fixed 1024x576 resolution with smooth arbitrary scaling and borderless fullscreen.
   - Pixel-accurate reproduction of rendering layers, alpha blending math, and typography (**99.779%** pixel match on the title screen).
@@ -101,7 +101,7 @@ Official releases already include the required `Data/`, `media.pak` (`WOLFDLT1` 
 - **OS**: Windows 10/11, macOS, or Linux (on Linux, only `libasound2-dev libudev-dev pkg-config` are needed — no `libgtk-3-dev`)
 - **Rust Toolchain**: Stable (see [rust-toolchain.toml](rust-toolchain.toml), `rust-version = "1.87"`)
 - **Game Data**: Place extracted data in `work/Data` (gitignored)
-- **Optional mobile toolchains**: Android NDK / JDK / Gradle for `android-shell/`; macOS + Xcode + XcodeGen for `ios-shell/`; HarmonyOS NEXT Command Line Tools (`ohos` SDK / `hvigor`) + `aarch64-unknown-linux-ohos` target for `harmony-shell/`
+- **Optional mobile toolchains**: Android NDK / JDK / Gradle for `platforms/android/`; macOS + Xcode + XcodeGen for `platforms/ios/`; HarmonyOS NEXT Command Line Tools (`ohos` SDK / `hvigor`) + `aarch64-unknown-linux-ohos` target for `platforms/harmony/`
 
 ### 1. Environment Setup
 
@@ -166,9 +166,9 @@ graph TD
     Game --> CLI["wolf-cli\n(CLI / Verify / Playback)"]
     Game --> Shell["wolf-shell\n(winit/wgpu Shell + platform/)"]
     Launcher["wolf-launcher\n(Windows Launcher)"] --> Shell
-    Shell --> AndroidHost["android-shell/\n(Gradle GameActivity)"]
-    Shell --> IosHost["ios-shell/\n(XcodeGen ObjC Metal)"]
-    Shell --> HarmonyHost["harmony-shell/\n(ArkTS Stage XComponent)"]
+    Shell --> AndroidHost["platforms/android/\n(Gradle GameActivity)"]
+    Shell --> IosHost["platforms/ios/\n(XcodeGen ObjC Metal)"]
+    Shell --> HarmonyHost["platforms/harmony/\n(ArkTS Stage XComponent)"]
 ```
 
 ### Workspace Crates (9)
@@ -185,10 +185,11 @@ graph TD
 | `wolf-launcher` | `crates/wolf-launcher` | Console-free Windows launcher (symlink/reparse guard, arg whitelist, `PerMonitorV2` DPI manifest) |
 | `wolf-shell` | `crates/wolf-shell` | Pure Rust cross-platform shell (`#![deny(unsafe_code)]`): `platform/` (`desktop`/`windows`/`macos`/`linux`/`mobile`/`android`/`ios`/`harmony`), desktop-only `rfd`/`gilrs`, input/touch/overlays/flight recorder |
 
-Thin native host directories (not Cargo crates):
-- `android-shell/`: Gradle host (`GameActivity`, `shortEdges` cutout theme, release-only signed APK).
-- `ios-shell/`: XcodeGen + ObjC thin Metal host linking the `wolf-shell` staticlib (contract in [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md); never commit `.xcodeproj`).
-- `harmony-shell/`: HarmonyOS NEXT ArkTS Stage thin host (`XComponent` / GLES, `OHAudio`, `OH_NativeVSync`, `DocumentViewPicker`, `auto_rotation_landscape`; see [harmony-shell/README.md](harmony-shell/README.md)).
+Thin native host & platform packaging directories (consolidated under [`platforms/`](platforms/README.md), not Cargo crates):
+- `platforms/android/`: Gradle host (`GameActivity`, `shortEdges` cutout theme, release-only signed APK; see [platforms/android/README.md](platforms/android/README.md)).
+- `platforms/ios/`: XcodeGen + ObjC thin Metal host linking the `wolf-shell` staticlib (contract in [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md); never commit `.xcodeproj`).
+- `platforms/harmony/`: HarmonyOS NEXT ArkTS Stage thin host (`XComponent` / GLES, `OHAudio`, `OH_NativeVSync`, `DocumentViewPicker`, `auto_rotation_landscape`; see [platforms/harmony/README.md](platforms/harmony/README.md)).
+- `platforms/linux/` & `platforms/macos/`: Linux AppImage wrappers (`AppRun`, `ImoutoLife.desktop`) and macOS `.app` bundle template (`Info.plist`).
 
 ---
 
@@ -200,7 +201,7 @@ See [docs/release/PACKAGING.md](docs/release/PACKAGING.md) and [docs/release/PAC
   ```bash
   bash tools/package-shell.sh
   ```
-  Generates portable ZIP (and optional NSIS installer) plus `SHA256SUMS.txt` under `work/out/dist/`.
+  Generates portable ZIP (and optional NSIS installer) plus `SHA256SUMS.txt` under the unified gitignored output root `dist/<version>/windows/` (all six platforms output under `dist/<version>/{windows,macos,linux,android,ios,ohos,cli,manifests}/`).
 - **Android Release-Only APK**:
   ```bash
   bash tools/package-shell-android.sh

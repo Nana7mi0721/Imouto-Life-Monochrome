@@ -64,27 +64,58 @@ class TuiSixPlatformTests(unittest.TestCase):
 
     def test_six_matrix_scans_all_platforms_and_detects_sha_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            work_out = Path(tmp)
+            repo_root = Path(tmp)
             ver = "0.2.0"
+            dist_ver = repo_root / "dist" / ver
             sha_a = "a" * 40
             sha_b = "b" * 40
+            sha_c = "c" * 40
+
+            # Manifests under dist/<ver>/manifests/ supplying SHAs for windows/android/ios/ohos
+            man_dir = dist_ver / "manifests"
+            man_dir.mkdir(parents=True)
+            (man_dir / "batch.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "imouto-build-manifest-v1",
+                        "version": ver,
+                        "git_sha": sha_a,
+                        "platforms": {
+                            "windows": {"build_number": 201},
+                            "android": {"build_number": 202},
+                            "ios": {"build_number": 203},
+                            "ohos": {"build_number": 204},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             # Windows
-            win_dir = work_out / "dist/shell" / ver
+            win_dir = dist_ver / "windows"
             win_dir.mkdir(parents=True)
             wz = win_dir / f"ImoutoLife-{ver}-shell-windows-amd64.zip"
             wz.write_bytes(b"win-zip")
             (win_dir / "SHA256SUMS.txt").write_text(f"{_sha256(b'win-zip')}  {wz.name}\n", encoding="utf-8")
 
+            # Android
+            and_dir = dist_ver / "android"
+            and_dir.mkdir(parents=True)
+            apk = and_dir / f"ImoutoLife-{ver}-shell-android-arm64.apk"
+            apk.write_bytes(b"and-apk")
+            (and_dir / "SHA256SUMS.txt").write_text(f"{_sha256(b'and-apk')}  {apk.name}\n", encoding="utf-8")
+
+            # iOS (intentionally left missing on first pass to verify MISSING state)
+
             # OHOS
-            ohos_dir = work_out / "dist/shell-ohos" / ver
+            ohos_dir = dist_ver / "ohos"
             ohos_dir.mkdir(parents=True)
             hap = ohos_dir / f"ImoutoLife-{ver}-shell-ohos-arm64-full-unsigned.hap"
             hap.write_bytes(b"ohos-hap")
             (ohos_dir / "SHA256SUMS.txt").write_text(f"{_sha256(b'ohos-hap')}  {hap.name}\n", encoding="utf-8")
 
-            # Linux-CI
-            lin_dir = work_out / "dist/linux-shell" / sha_a / ver
+            # Linux-CI (dist/<ver>/linux/ with git_sha in package.json)
+            lin_dir = dist_ver / "linux"
             lin_dir.mkdir(parents=True)
             ai = lin_dir / f"ImoutoLife-{ver}-shell-linux-x86_64.AppImage"
             tg = lin_dir / f"ImoutoLife-{ver}-shell-linux-x86_64.tar.gz"
@@ -99,8 +130,8 @@ class TuiSixPlatformTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # macOS-CI
-            mac_dir = work_out / "dist/macos-shell" / sha_b / ver
+            # macOS-CI (dist/<ver>/macos/ with git_sha in build-info.json)
+            mac_dir = dist_ver / "macos"
             mac_dir.mkdir(parents=True)
             mz = mac_dir / f"ImoutoLife-{ver}-shell-macos-arm64-unsigned.app.zip"
             bi = mac_dir / "build-info.json"
@@ -113,23 +144,59 @@ class TuiSixPlatformTests(unittest.TestCase):
             )
 
             opts = package_tui.Options(version=ver)
-            with mock.patch.object(package_tui, "WORK_OUT", work_out):
+            with mock.patch.object(package_tui, "REPO_ROOT", repo_root):
                 rows = package_tui.inspect_six_matrix(opts, {}, verify_hashes=True)
 
             by_key = {row.key: row for row in rows}
             self.assertEqual(by_key["windows"].state, "OK")
-            self.assertEqual(by_key["android"].state, "MISSING")
+            self.assertEqual(by_key["windows"].git_sha, sha_a)
+            self.assertEqual(by_key["android"].state, "OK")
+            self.assertEqual(by_key["android"].git_sha, sha_a)
             self.assertEqual(by_key["ios"].state, "MISSING")
             self.assertEqual(by_key["ohos"].state, "OK")
+            self.assertEqual(by_key["ohos"].git_sha, sha_a)
             self.assertEqual(by_key["linux-ci"].state, "OK")
+            self.assertEqual(by_key["linux-ci"].git_sha, sha_a)
             self.assertEqual(by_key["macos-ci"].state, "OK")
+            self.assertEqual(by_key["macos-ci"].git_sha, sha_b)
             self.assertTrue(by_key["linux-ci"].sums_ok)
             self.assertTrue(by_key["macos-ci"].sums_ok)
             self.assertEqual(package_tui.detect_sha_mismatch(rows), ["aaaaaaa", "bbbbbbb"])
 
+            # Add iOS full IPA and switch macOS to native DMG + package.json with sha_c
+            ios_dir = dist_ver / "ios"
+            ios_dir.mkdir(parents=True)
+            ipa = ios_dir / f"ImoutoLife-{ver}-shell-ios-arm64-full.ipa"
+            ipa.write_bytes(b"ios-ipa")
+            (ios_dir / "SHA256SUMS.txt").write_text(f"{_sha256(b'ios-ipa')}  {ipa.name}\n", encoding="utf-8")
+
+            mz.unlink()
+            bi.unlink()
+            dmg = mac_dir / f"ImoutoLife-{ver}-shell-macos-arm64-ad-hoc.dmg"
+            dmg.write_bytes(b"mac-dmg")
+            mac_pkg = mac_dir / "package.json"
+            mac_pkg.write_text(
+                json.dumps({"git_sha": sha_c, "dmg": dmg.name, "signing": "ad-hoc"}),
+                encoding="utf-8",
+            )
+            (mac_dir / "SHA256SUMS.txt").write_text(
+                f"{_sha256(b'mac-dmg')}  {dmg.name}\n"
+                f"{_sha256(mac_pkg.read_bytes())}  package.json\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(package_tui, "REPO_ROOT", repo_root):
+                rows_dmg = package_tui.inspect_six_matrix(opts, {}, verify_hashes=True)
+            by_key_dmg = {row.key: row for row in rows_dmg}
+            self.assertEqual(by_key_dmg["ios"].state, "OK")
+            self.assertEqual(by_key_dmg["ios"].git_sha, sha_a)
+            self.assertEqual(by_key_dmg["macos-ci"].state, "OK")
+            self.assertEqual(by_key_dmg["macos-ci"].artifact_name, ".dmg")
+            self.assertEqual(by_key_dmg["macos-ci"].git_sha, sha_c)
+            self.assertEqual(package_tui.detect_sha_mismatch(rows_dmg), ["aaaaaaa", "ccccccc"])
+
             # Corrupt Linux AppImage -> BAD state
             ai.write_bytes(b"corrupt")
-            with mock.patch.object(package_tui, "WORK_OUT", work_out):
+            with mock.patch.object(package_tui, "REPO_ROOT", repo_root):
                 rows_bad = package_tui.inspect_six_matrix(opts, {}, verify_hashes=True)
             self.assertEqual({r.key: r for r in rows_bad}["linux-ci"].state, "BAD")
 

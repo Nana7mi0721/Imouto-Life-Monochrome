@@ -103,7 +103,7 @@ jobs:
           print(match.group(1))
           ')"
           fi
-          [[ "$VERSION" =~ ^[0-9]{1,5}(\.[0-9]{1,5}){2}(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}(-rc[1-9][0-9]{0,4})?$ ]]
           BUILD_ID="imouto/$SHA/$VERSION/"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -111,7 +111,9 @@ jobs:
           echo "macOS candidate $BUILD_ID (request $REQUEST_ID, run $GITHUB_RUN_ID)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build wolf-shell release-dist binary
-        run: bash tools/build-shell-macos.sh --version "${{ steps.meta.outputs.version }}"
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash tools/build-shell-macos.sh --version "${META_VERSION}"
 
       - name: Inspect Mach-O metadata, write build.json and checksums
         env:

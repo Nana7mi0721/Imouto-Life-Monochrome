@@ -12,7 +12,7 @@
 | `◆GenJyuuGothicX-P-Bold.ttf` | 零售数据附带，版本 1.001.20150116，摘要前缀 `7be46e2a309afdcf` | name 表列有 Adobe 版权和 Apache License 2.0。待核对该派生版本来源、完整许可证、修改说明和上游声明，暂不公开 |
 | `07やさしさゴシックボールド.ttf` | 零售数据附带，当前输入清单未选入 | 未核实许可，继续排除 |
 | `NotoSansCJKsc-Bold.otf` | iOS 本地可选输入，版本 2.004，摘要前缀 `b5f0d1a190a7f9b4` | name 表列有 SIL Open Font License 1.1。需核实文件来源并随件提供版权声明与完整许可，暂不公开。系统字体仅在设备上查找 |
-| 桌面、Android 与 iOS 图标 | [桌面图标](../../crates/wolf-shell/assets/icons/)沿用原作图像裁切，见[历史记录](../HANDOFF_PROGRESS.md#L1877)。另核对 [Android 资源](../../android-shell/app/src/main/res/)及 [iOS 图标](../../ios-shell/Assets.xcassets/AppIcon.appiconset/) | 各尺寸及嵌入应用的版本均需确认原图来源、改编和分发范围。未取得可核验声明，暂不公开 |
+| 桌面、Android 与 iOS 图标 | [桌面图标](../../crates/wolf-shell/assets/icons/)沿用原作图像裁切，见[历史记录](../HANDOFF_PROGRESS.md#L1877)。另核对 [Android 资源](../../platforms/android/app/src/main/res/)及 [iOS 图标](../../platforms/ios/Assets.xcassets/AppIcon.appiconset/) | 各尺寸及嵌入应用的版本均需确认原图来源、改编和分发范围。未取得可核验声明，暂不公开 |
 | 引擎、宿主与第三方组件 | 工作区代码、[Cargo.lock](../../Cargo.lock)、Android Gradle 依赖、安装器及其插件。参考实现另有[上游许可](../vendor/uberwolf-ref/LICENSE) | 按目标、特性和实际静态链接或随包文件生成依赖清单，核对各版本的版权、许可全文及适用的 NOTICE。参考源码、构建工具和随包组件分别统计。未完成逐包核对前暂不公开 |
 
 ### 旧包抽样

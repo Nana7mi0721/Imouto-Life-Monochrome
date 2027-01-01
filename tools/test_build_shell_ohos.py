@@ -15,11 +15,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools/build-shell-ohos.sh"
-SPEC = importlib.util.spec_from_file_location("ohos_probe", ROOT / "harmony-shell/probe.py")
+SPEC = importlib.util.spec_from_file_location("ohos_probe", ROOT / "platforms/harmony/probe.py")
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
 HAP_SPEC = importlib.util.spec_from_file_location(
-    "ohos_build_unsigned_hap", ROOT / "harmony-shell/build_unsigned_hap.py"
+    "ohos_build_unsigned_hap", ROOT / "platforms/harmony/build_unsigned_hap.py"
 )
 build_unsigned_hap = importlib.util.module_from_spec(HAP_SPEC)
 HAP_SPEC.loader.exec_module(build_unsigned_hap)
@@ -251,7 +251,7 @@ class UnsignedHapBuilderTests(unittest.TestCase):
         self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def _make_fake_harmony_dir(self) -> Path:
-        harmony_dir = self.root / "harmony-shell"
+        harmony_dir = self.root / "platforms/harmony"
         hap_path = harmony_dir / "entry/build/default/outputs/default/entry-default-unsigned.hap"
         hap_path.parent.mkdir(parents=True, exist_ok=True)
         hap_path.write_bytes(b"fake-hap")
@@ -571,9 +571,15 @@ class UnsignedHapBuilderTests(unittest.TestCase):
                     self.assertNotIn(token, cmd)
 
     def test_publish_to_dist_writes_canonical_name_and_sha256sums(self):
+        import inspect
+
+        self.assertEqual(
+            inspect.signature(build_unsigned_hap.publish_to_dist).parameters["dist_root"].default,
+            ROOT / "dist",
+        )
         fake_hap = self.root / "entry-default-unsigned.hap"
         fake_hap.write_bytes(b"OHOS-HAP-PAYLOAD")
-        dist_root = self.root / "dist/shell-ohos"
+        dist_root = self.root / "dist"
 
         dst_full, sums_full, sha_full = build_unsigned_hap.publish_to_dist(
             fake_hap,
@@ -582,7 +588,7 @@ class UnsignedHapBuilderTests(unittest.TestCase):
             dist_root=dist_root,
         )
         self.assertEqual(dst_full.name, "ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap")
-        self.assertEqual(dst_full.parent, dist_root / "0.2.0")
+        self.assertEqual(dst_full.parent, dist_root / "0.2.0" / "ohos")
         self.assertEqual(
             sums_full.read_text(encoding="utf-8"),
             f"{sha_full}  ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap\n",
@@ -595,4 +601,5 @@ class UnsignedHapBuilderTests(unittest.TestCase):
             dist_root=dist_root,
         )
         self.assertEqual(dst_empty.name, "ImoutoLife-0.2.0-shell-ohos-arm64-unsigned.hap")
+        self.assertEqual(dst_empty.parent, dist_root / "0.2.0" / "ohos")
         self.assertRegex(build_unsigned_hap.read_workspace_version(), r"^[0-9]+\.[0-9]+\.[0-9]+")

@@ -28,25 +28,32 @@ TEXT_SUFFIXES = {
     ".cfg",
     ".checksums",
     ".cmd",
+    ".desktop",
+    ".ets",
     ".gd",
     ".gdextension",
     ".gdshader",
     ".godot",
     ".gradle",
+    ".h",
     ".import",
     ".ini",
     ".java",
     ".json",
+    ".json5",
     ".kt",
     ".kts",
+    ".m",
     ".md",
     ".mm",
+    ".properties",
     ".ps1",
     ".py",
     ".rs",
     ".sha256",
     ".sh",
     ".toml",
+    ".ts",
     ".tscn",
     ".tsv",
     ".txt",
@@ -1947,7 +1954,16 @@ def _audit_path(
                 _verify_checksums(item, errors, stats)
 
 
-REPO_WALK_SKIP_DIRS = frozenset({".git", ".gradle", "target", "work", "__pycache__"})
+REPO_WALK_SKIP_DIRS = frozenset({
+    ".git",
+    ".gradle",
+    ".hvigor",
+    "dist",
+    "oh_modules",
+    "target",
+    "work",
+    "__pycache__",
+})
 
 
 def _walk_repo_files(repo: Path) -> list[str]:
@@ -1986,6 +2002,11 @@ def _repo_files(repo: Path) -> list[str]:
 def _repo_scan(repo: Path) -> list[str]:
     errors: list[str] = []
     for relative in _repo_files(repo):
+        normalized = relative.replace("\\", "/")
+        parts = PurePosixPath(normalized).parts
+        if parts and parts[0] == "dist":
+            errors.append(f"{normalized}: forbidden tracked dist/ output in repository")
+            continue
         path = repo / relative
         if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
             continue

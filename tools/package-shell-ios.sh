@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/package-shell-ios.sh - engine-only unsigned IPA packager for ios-shell/.
+# tools/package-shell-ios.sh - engine-only unsigned IPA packager for platforms/ios/.
 #
 # Produces (without any game Data/ payload):
 #   <out-dir>/ImoutoLife-<version>-shell-ios-arm64-unsigned.ipa
@@ -31,7 +31,7 @@ SKIP_XCODEBUILD=0
 SKIP_AUDIT=0
 DRY_RUN=0
 
-IOS_SHELL_DIR="$REPO/ios-shell"
+IOS_SHELL_DIR="$REPO/platforms/ios"
 BUILD_SCRIPT="$REPO/tools/build-shell-ios.sh"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 SCHEME="ImoutoLife"
@@ -44,10 +44,10 @@ Usage: tools/package-shell-ios.sh [options]
   --version <ver>       Full candidate version, including any prerelease suffix
                         (default: [workspace.package] in Cargo.toml)
   --out-dir <dir>       Output directory
-                        (default: work/out/dist/shell-ios/<version>)
+                        (default: dist/<version>/ios)
   --lib <dir-or-a>      Prebuilt libwolf_shell.a file or directory containing it;
                         skips tools/build-shell-ios.sh and passes WOLF_LIB_DIR to xcodebuild
-  --project <path>      Xcode project path (default: ios-shell/ImoutoLife.xcodeproj)
+  --project <path>      Xcode project path (default: platforms/ios/ImoutoLife.xcodeproj)
   --app-dir <dir>       Package an existing .app directory directly as Payload/ImoutoLife.app
                         (implies --skip-build --skip-xcodegen --skip-xcodebuild)
   --from-app <dir>      Alias for --app-dir
@@ -210,7 +210,7 @@ if [ -n "${IMOUTO_IOS_BUILD_NUMBER:-}" ]; then
 fi
 
 if [ -z "$OUT_DIR" ]; then
-    OUT_DIR="$REPO/work/out/dist/shell-ios/$VERSION"
+    OUT_DIR="$REPO/dist/$VERSION/ios"
 fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 
@@ -279,7 +279,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ -z "$APP_DIR_OPT" ]; then
         if [ "$SKIP_XCODEGEN" -eq 0 ]; then
-            echo "    would run   : (cd ios-shell && xcodegen generate)"
+            echo "    would run   : (cd platforms/ios && xcodegen generate)"
         fi
         if [ "$SKIP_XCODEBUILD" -eq 0 ]; then
             echo "    would run   : xcodebuild -project $XCODEPROJ -scheme $SCHEME -configuration $CONFIGURATION -sdk iphoneos -derivedDataPath $DERIVED_DATA CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build"

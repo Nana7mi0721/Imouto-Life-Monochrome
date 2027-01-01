@@ -30,7 +30,7 @@ targets:
         CLANG_CXX_LANGUAGE_STANDARD: c++17
         ARCHS: arm64
         TARGETED_DEVICE_FAMILY: "1,2"
-        WOLF_LIB_DIR: "$(SRCROOT)/../target/aarch64-apple-ios/release-dist"
+        WOLF_LIB_DIR: "$(SRCROOT)/../../target/aarch64-apple-ios/release-dist"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(WOLF_LIB_DIR)"

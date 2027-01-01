@@ -159,9 +159,10 @@ class MultiplatformTests(unittest.TestCase):
         self.assertIn("--notarize", package.argv)
         self.assertEqual(verify.call_args.args[0], ["macos"])
         self.assertTrue(verify.call_args.kwargs["strict"])
-        self.batch.assert_not_called()
+        self.batch.return_value.record.assert_called_once()
+        self.assertEqual(self.batch.return_value.record.call_args.args[0], "macos")
         specs = self.bundle("macos")
-        self.assertEqual(specs[0].path.parent.name, "201-developer-id-notarized")
+        self.assertEqual(specs[0].path.parent, self.root / "dist" / VERSION / "macos")
         self.audit.side_effect = None
         self.audit.return_value = subprocess.CompletedProcess([], 0, "OK")
         self.assertEqual(tui.verify_many(["macos"], self.opts, True), 0)
@@ -172,7 +173,9 @@ class MultiplatformTests(unittest.TestCase):
         self.assertEqual(arg(argv, "--expected-build-id"), SOURCE)
         self.assertIn("--macos-notarize", argv)
         self.assertIn("--check-source", argv)
-        self.manifest.assert_not_called()
+        self.manifest.assert_called_once()
+        self.assertEqual(self.manifest.call_args.args[2], {"macos": specs[1].path})
+        self.assertTrue(self.manifest.call_args.kwargs["strict"])
 
     def test_mac_signing_invalid_options_and_missing_tools_stop_before_build(self):
         for flags in (["--macos-notarize"], ["--macos-build-number", "0"],
@@ -214,7 +217,12 @@ class MultiplatformTests(unittest.TestCase):
         self.assertNotIn("--appimagetool", argv)
         self.assertNotIn("sensitive", self.out.getvalue())
         self.assertNotIn("linux", tui.CONFIG_PATH.read_text(encoding="utf-8"))
-        self.manifest.assert_not_called()
+        self.manifest.assert_called_once()
+        self.assertEqual(
+            self.manifest.call_args.args[2],
+            {"linux": self.root / "dist" / VERSION / "linux" / f"ImoutoLife-{VERSION}-shell-linux-x86_64.tar.gz"},
+        )
+        self.assertTrue(self.manifest.call_args.kwargs["strict"])
 
     def test_linux_environment_binary_is_shared_by_package_and_audit(self):
         self.inputs()
@@ -247,7 +255,7 @@ class MultiplatformTests(unittest.TestCase):
         self.assertIn("可信 wolf-shell", self.out.getvalue())
         self.run.assert_not_called()
         self.audit.assert_not_called()
-        self.assertFalse((self.work / "dist").exists())
+        self.assertFalse((self.root / "dist" / VERSION / "linux").exists())
 
     def test_linux_default_build_and_environment_runtime_and_tool(self):
         self.system.return_value = "Linux"
@@ -293,7 +301,9 @@ class MultiplatformTests(unittest.TestCase):
         self.assertIn("SHA-256", self.out.getvalue())
         self.run.assert_not_called()
         self.batch.assert_not_called()
-        self.manifest.assert_not_called()
+        self.assertEqual(self.manifest.call_count, 2)
+        self.assertEqual(self.manifest.call_args.args[2], {"linux": files[1].path})
+        self.assertTrue(self.manifest.call_args.kwargs["strict"])
         self.assertFalse(tui.CONFIG_PATH.exists())
 
     def test_incomplete_inventory_never_loses_desktop_audit_failure(self):
@@ -324,7 +334,9 @@ class MultiplatformTests(unittest.TestCase):
         self.assertEqual(len(self.audit.call_args_list), 2)
         self.run.assert_not_called()
         self.batch.assert_not_called()
-        self.manifest.assert_not_called()
+        self.manifest.assert_called_once()
+        self.assertEqual(set(self.manifest.call_args.args[2]), {"macos", "linux"})
+        self.assertTrue(self.manifest.call_args.kwargs["strict"])
 
     def test_five_way_rechecks_both_reused_packages_after_original_three(self):
         self.inputs()
@@ -369,7 +381,7 @@ class MultiplatformTests(unittest.TestCase):
         self.audit.side_effect = None
         self.audit.return_value = subprocess.CompletedProcess([], 0, "OK")
         self.assertEqual(tui.main(["--profile", "release-all", *self.cli, *self.native, "--verify-only"]), 1)
-        self.assertEqual(set(self.manifest.call_args.args[2]), set(FIVE[:3]))
+        self.assertEqual(set(self.manifest.call_args.args[2]), set(FIVE))
         self.assertEqual({arg(call.args[0], "--platform") for call in self.audit.call_args_list},
                          {"windows-archive", "android-shell", "ios", "macos-shell", "linux-shell"})
         self.run.assert_not_called()

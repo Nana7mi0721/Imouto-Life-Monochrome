@@ -15,11 +15,11 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-ohos"
 OHOS_APP_ICONS = (
-    ROOT / "harmony-shell/AppScope/resources/base/media/app_icon.png",
-    ROOT / "harmony-shell/entry/src/main/resources/base/media/icon.png",
-    ROOT / "harmony-shell/entry/src/main/resources/base/media/startIcon.png",
+    ROOT / "platforms/harmony/AppScope/resources/base/media/app_icon.png",
+    ROOT / "platforms/harmony/entry/src/main/resources/base/media/icon.png",
+    ROOT / "platforms/harmony/entry/src/main/resources/base/media/startIcon.png",
 )
-SOURCE_APP_ICON = ROOT / "ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+SOURCE_APP_ICON = ROOT / "platforms/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 DESKTOP_PACKAGES = {"rfd", "gilrs", "gilrs-core", "libudev-sys"}
 OHOS_BLOCKED_PACKAGES = DESKTOP_PACKAGES | {
     "alsa", "alsa-sys", "cpal", "wayland-client", "winit", "x11-dl", "x11rb",
@@ -181,7 +181,7 @@ class OhosPlatformContractTests(unittest.TestCase):
 
 
 class OhosArkTsHostContractTests(unittest.TestCase):
-    INDEX_ETS = ROOT / "harmony-shell/entry/src/main/ets/pages/Index.ets"
+    INDEX_ETS = ROOT / "platforms/harmony/entry/src/main/ets/pages/Index.ets"
     SAVE_TRANSFER_RS = ROOT / "crates/wolf-shell/src/save_transfer.rs"
 
     def setUp(self) -> None:

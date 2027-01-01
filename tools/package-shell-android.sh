@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/package-shell-android.sh - standalone release-only Android arm64-v8a APK packager for wolf-shell (android-shell/).
+# tools/package-shell-android.sh - standalone release-only Android arm64-v8a APK packager for wolf-shell (platforms/android/).
 #
 # Produces:
 #   <out-dir>/
@@ -13,7 +13,7 @@
 #   - Data/staging_manifest.txt (UTF-8, LF): sorted `<rel_posix_path>\t<byte_size>` entries
 #   - Data/.staging_stamp       (UTF-8, LF): `<version>-<12-hex SHA-256 over manifest + media.pak size>`
 #   - Data/media.pak            (uncompressed in APK via noCompress += listOf("pak"))
-#   - android-shell/app/src/main/assets/Data is ALWAYS removed on EXIT via trap.
+#   - platforms/android/app/src/main/assets/Data is ALWAYS removed on EXIT via trap.
 #
 # Usage:
 #   bash tools/package-shell-android.sh [options]
@@ -55,7 +55,7 @@ DELTA_MEDIA_TOOL="${DELTA_MEDIA_TOOL:-$REPO/tools/package/delta_media.py}"
 RELEASE_AUDIT_TOOL="$REPO/tools/release_audit.py"
 BUILD_SHELL_ANDROID_SCRIPT="$REPO/tools/build-shell-android.sh"
 
-ANDROID_SHELL_DIR="$REPO/android-shell"
+ANDROID_SHELL_DIR="$REPO/platforms/android"
 APP_MAIN_DIR="$ANDROID_SHELL_DIR/app/src/main"
 RES_DIR="$APP_MAIN_DIR/res"
 ASSETS_DIR="$APP_MAIN_DIR/assets"
@@ -91,7 +91,7 @@ Usage: tools/package-shell-android.sh [options]
   --version-code <int>  Android versionCode (default: IMOUTO_VERSION_CODE or 106;
                         must be integer >= 106 to upgrade over v0.1.5 versionCode=105)
   --data-root <dir>     Unpacked game data root (default: work/Data)
-  --out-dir <dir>       Output directory (default: work/out/dist/shell-android/<version>)
+  --out-dir <dir>       Output directory (default: dist/<version>/android)
   --system-save <file>  Clean retail System.sav (default: work/out/retail_saves/System.sav,
                         fallback: <data-root>/Save/System.sav)
   --media-pak <file>    Prebuilt media.pak to embed uncompressed as Data/media.pak
@@ -129,7 +129,7 @@ Usage: tools/package-shell-android.sh [options]
                         Expected release APK signing certificate SHA-256 fingerprint
                         (default: v0.1.5 release cert 568b54bb...d36f; also overridable
                         via IMOUTO_EXPECTED_CERT_SHA256; empty/invalid values rejected)
-  --gradle <path>       Gradle or gradlew executable (auto-detects android-shell/gradlew,
+  --gradle <path>       Gradle or gradlew executable (auto-detects platforms/android/gradlew,
                         GRADLE_BIN, or gradle on PATH)
   --dry-run             Validate inputs/paths and print planned steps without writing files
   -h, --help            Show this help message
@@ -282,13 +282,6 @@ find_android_sdk() {
     for raw in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
         [ -n "$raw" ] || continue
         candidate="$(to_posix_path "$raw")"
-        if is_valid_android_sdk_dir "$candidate"; then
-            SDK_DIR="$candidate"
-            return 0
-        fi
-    done
-
-    for candidate in "/d/Program/Android/Sdk" "/d/ProgramData/android-sdk"; do
         if is_valid_android_sdk_dir "$candidate"; then
             SDK_DIR="$candidate"
             return 0
@@ -492,6 +485,25 @@ resolve_compatible_jdk() {
         done
     fi
 
+    if [ -n "${PROGRAMFILES:-}" ]; then
+        local pf_root
+        pf_root="$(to_posix_path "$PROGRAMFILES")"
+        candidates+=(
+            "$pf_root/Java/latest/jdk-21"
+            "$pf_root/Java/latest/jdk-17"
+        )
+        for pattern in \
+            "$pf_root/Java/jdk-21*" \
+            "$pf_root/Eclipse Adoptium/jdk-21*" \
+            "$pf_root/Microsoft/jdk-21*" \
+            "$pf_root/Java/jdk-17*" \
+            "$pf_root/Eclipse Adoptium/jdk-17*" \
+            "$pf_root/Microsoft/jdk-17*"
+        do
+            append_glob_candidates "$pattern"
+        done
+    fi
+
     candidates+=(
         "/c/Program Files/Java/latest/jdk-21"
         "/c/Program Files/Java/latest/jdk-17"
@@ -499,15 +511,11 @@ resolve_compatible_jdk() {
 
     local search_patterns=(
         "/c/Program Files/Java/jdk-21*"
-        "/d/Program Files/Java/jdk-21*"
-        "/d/Program/Java/jdk-21*"
         "/c/Program Files/Eclipse Adoptium/jdk-21*"
         "/c/Program Files/Microsoft/jdk-21*"
         "/usr/lib/jvm/java-21-*"
         "/Library/Java/JavaVirtualMachines/jdk-21*/Contents/Home"
         "/c/Program Files/Java/jdk-17*"
-        "/d/Program Files/Java/jdk-17*"
-        "/d/Program/Java/jdk-17*"
         "/c/Program Files/Eclipse Adoptium/jdk-17*"
         "/c/Program Files/Microsoft/jdk-17*"
         "/usr/lib/jvm/java-17-*"
@@ -846,7 +854,7 @@ DATA_ROOT="$(abs_path "$DATA_ROOT")"
 [ -d "$DATA_ROOT/BasicData" ] || die "data root has no BasicData directory: $DATA_ROOT"
 
 if [ -z "$OUT_DIR" ]; then
-    OUT_DIR="$REPO/work/out/dist/shell-android/$VERSION"
+    OUT_DIR="$REPO/dist/$VERSION/android"
 fi
 OUT_DIR="$(abs_path "$OUT_DIR")"
 
@@ -1263,7 +1271,7 @@ PY
         if find_gradle; then
             echo "    gradle        : $GRADLE_CMD"
         else
-            echo "    gradle        : not detected (real run needs android-shell/gradlew, --gradle, GRADLE_BIN, or gradle on PATH)"
+            echo "    gradle        : not detected (real run needs platforms/android/gradlew, --gradle, GRADLE_BIN, or gradle on PATH)"
         fi
         if find_android_sdk; then
             echo "    android-sdk   : $SDK_DIR"
@@ -1320,7 +1328,7 @@ fi
 
 cleanup() {
     local expected actual
-    expected="$REPO/android-shell/app/src/main/assets/Data"
+    expected="$REPO/platforms/android/app/src/main/assets/Data"
     if [ "$STAGE_OWNED" -eq 1 ] && [ -d "$STAGE_DATA_DIR" ] && [ ! -L "$STAGE_DATA_DIR" ]; then
         actual="$(realpath -m -- "$STAGE_DATA_DIR")"
         if [ "$actual" = "$expected" ]; then
@@ -1644,7 +1652,7 @@ fi
 
 # 9. Resolve Gradle, Android SDK, signing environment, and assemble APK.
 echo "==> Step 4/5: assembling Android APK ($GRADLE_TASK)"
-find_gradle || die "Gradle executable not found (checked android-shell/gradlew, --gradle, GRADLE_BIN, and PATH)"
+find_gradle || die "Gradle executable not found (checked platforms/android/gradlew, --gradle, GRADLE_BIN, and PATH)"
 
 if find_android_sdk; then
     export ANDROID_HOME="$(to_native_path "$SDK_DIR")"
