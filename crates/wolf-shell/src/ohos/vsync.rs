@@ -152,6 +152,61 @@ impl OhosVsync {
     pub fn is_armed(&self) -> bool {
         self.tracker.is_armed()
     }
+
+    #[allow(unsafe_code)]
+    pub fn period_hz(&mut self) -> Option<f32> {
+        let mut period_ns: i64 = 0;
+        // SAFETY: `self.ptr` is live until `Drop` and `&mut period_ns` is valid.
+        let rc = unsafe { ffi::OH_NativeVSync_GetPeriod(self.ptr, &mut period_ns) };
+        if rc == 0 {
+            fps_from_period_ns(period_ns)
+        } else {
+            None
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub fn set_expected_frame_rate(&mut self, target_fps: u32) -> bool {
+        let mut range = expected_rate_range_for_fps(target_fps);
+        // SAFETY: `self.ptr` is live until `Drop` and `range` lives for the synchronous call.
+        let rc = unsafe { ffi::OH_NativeVSync_SetExpectedFrameRateRange(self.ptr, &mut range) };
+        if rc == 0 {
+            log::info(&format!(
+                "OH_NativeVSync_SetExpectedFrameRateRange({}..={}, expected={}) ok",
+                range.min, range.max, range.expected
+            ));
+            true
+        } else {
+            log::warn(&format!(
+                "OH_NativeVSync_SetExpectedFrameRateRange({}) failed: {rc}",
+                range.expected
+            ));
+            false
+        }
+    }
+}
+
+pub(crate) fn expected_rate_range_for_fps(
+    target_fps: u32,
+) -> ffi::OH_NativeVSync_ExpectedRateRange {
+    let fps = target_fps.clamp(15, 120) as i32;
+    ffi::OH_NativeVSync_ExpectedRateRange {
+        min: fps,
+        max: fps,
+        expected: fps,
+    }
+}
+
+pub(crate) fn fps_from_period_ns(period_ns: i64) -> Option<f32> {
+    if period_ns <= 0 {
+        return None;
+    }
+    let hz = 1_000_000_000.0_f64 / (period_ns as f64);
+    if hz.is_finite() && (20.0..=360.0).contains(&hz) {
+        Some(hz as f32)
+    } else {
+        None
+    }
 }
 
 impl Drop for OhosVsync {
@@ -214,5 +269,46 @@ mod tests {
         assert_ne!(g1, g2);
         assert!(!tracker.on_callback(g1));
         assert!(tracker.on_callback(g2));
+    }
+
+    #[test]
+    fn expected_rate_range_and_period_hz_helpers_clamp_cleanly() {
+        assert_eq!(
+            expected_rate_range_for_fps(60),
+            ffi::OH_NativeVSync_ExpectedRateRange {
+                min: 60,
+                max: 60,
+                expected: 60,
+            }
+        );
+        assert_eq!(
+            expected_rate_range_for_fps(90),
+            ffi::OH_NativeVSync_ExpectedRateRange {
+                min: 90,
+                max: 90,
+                expected: 90,
+            }
+        );
+        assert_eq!(
+            expected_rate_range_for_fps(240),
+            ffi::OH_NativeVSync_ExpectedRateRange {
+                min: 120,
+                max: 120,
+                expected: 120,
+            }
+        );
+        assert_eq!(
+            expected_rate_range_for_fps(5),
+            ffi::OH_NativeVSync_ExpectedRateRange {
+                min: 15,
+                max: 15,
+                expected: 15,
+            }
+        );
+        assert_eq!(fps_from_period_ns(0), None);
+        assert_eq!(fps_from_period_ns(-100), None);
+        assert_eq!(fps_from_period_ns(1), None);
+        assert!((fps_from_period_ns(8_333_333).expect("120Hz") - 120.0).abs() < 0.1);
+        assert!((fps_from_period_ns(16_666_667).expect("60Hz") - 60.0).abs() < 0.1);
     }
 }

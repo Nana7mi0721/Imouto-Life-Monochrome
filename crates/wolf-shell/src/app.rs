@@ -297,6 +297,49 @@ pub fn run_windowed(opts: LaunchOptions) -> Result<(), String> {
     run_windowed_detailed(opts).map_err(|err| err.message)
 }
 
+fn resolve_recorded_window_pos(
+    outer_pos: Option<PhysicalPosition<i32>>,
+    previous: Option<WindowRect>,
+) -> (i32, i32) {
+    if let Some(pos) = outer_pos {
+        (pos.x, pos.y)
+    } else if let Some(prev) = previous {
+        (prev.x, prev.y)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn parse_gamescope_refresh_rate(raw: Option<&str>) -> Option<f32> {
+    let hz = raw?.trim().parse::<f32>().ok()?;
+    (hz.is_finite() && hz > 0.0).then_some(hz)
+}
+
+fn format_idle_window_title(is_macos: bool) -> String {
+    if is_macos {
+        format!("{BASE_WINDOW_TITLE}    Ctrl+Cmd+F:Fullscreen / Cmd+,:Settings")
+    } else {
+        format!("{BASE_WINDOW_TITLE}    F4:Change Display / F8:Change Info")
+    }
+}
+
+fn format_fps_window_title(
+    screen: u32,
+    inner: u32,
+    spec: &str,
+    target: u32,
+    is_macos: bool,
+) -> String {
+    if is_macos {
+        format!("[ScreenFPS{screen}/InnerFPS{inner}] [{spec}] [{target} FPS]")
+    } else {
+        format!(
+            "[ScreenFPS{screen}/InnerFPS{inner}] [{spec}(Change w/ F5)] [{target} FPS]  F8:Change Info"
+        )
+    }
+}
+
 #[must_use]
 pub fn handle_macos_key_press(
     session: &mut ShellSession,
@@ -305,11 +348,37 @@ pub fn handle_macos_key_press(
     repeat: bool,
     request_exit: impl FnOnce(),
 ) -> bool {
+    handle_macos_key_press_with_actions(
+        session,
+        key,
+        modifiers,
+        repeat,
+        request_exit,
+        || {},
+        || {},
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_macos_key_press_with_actions(
+    session: &mut ShellSession,
+    key: &Key,
+    modifiers: ModifiersState,
+    repeat: bool,
+    request_exit: impl FnOnce(),
+    hide_app: impl FnOnce(),
+    minimize_window: impl FnOnce(),
+    toggle_fullscreen: impl FnOnce(),
+) -> bool {
     match command_for_press(key, modifiers, repeat, &session.overlay) {
         Some(DesktopCommand::OpenSettings) => {
             session.toggle_quick_settings();
         }
-        Some(DesktopCommand::Quit) => request_exit(),
+        Some(DesktopCommand::Hide) => hide_app(),
+        Some(DesktopCommand::Minimize) => minimize_window(),
+        Some(DesktopCommand::Close) | Some(DesktopCommand::Quit) => request_exit(),
+        Some(DesktopCommand::ToggleFullscreen) => toggle_fullscreen(),
         Some(DesktopCommand::Consume) => {}
         None => return false,
     }
@@ -1270,7 +1339,9 @@ impl DesktopApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.trim_text_atlas();
             }
-            self.session.flight.record("ios memory_warning_trim");
+            self.session
+                .flight
+                .record(&format!("{} memory_warning_trim", CurrentPlatform::NAME));
         }
         if route_restart {
             self.session.audio_bridge.request_stream_rebuild();
@@ -1470,9 +1541,14 @@ impl DesktopApp {
                     .filter(|r| r.is_finite() && *r > 0.0)
                     .collect();
                 if hz.is_empty() {
-                    if let Some(mhz) = monitor.refresh_rate_millihertz() {
+                    if let Some(mhz) = monitor.refresh_rate_millihertz().filter(|&v| v > 0) {
                         hz.push(mhz as f32 / 1000.0);
                     }
+                }
+                if hz.is_empty() {
+                    // Gamescope (e.g. Steam Deck OLED 90Hz) may omit video_modes() and millihertz.
+                    let env_val = std::env::var("GAMESCOPE_REFRESH_RATE").ok();
+                    hz.push(parse_gamescope_refresh_rate(env_val.as_deref()).unwrap_or(60.0));
                 }
                 hz
             })
@@ -1575,13 +1651,14 @@ impl DesktopApp {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let pos = window
-            .outer_position()
-            .unwrap_or(PhysicalPosition::new(0, 0));
+        let (x, y) = resolve_recorded_window_pos(
+            window.outer_position().ok(),
+            self.session.config.window_rect,
+        );
         self.session.config.record_window_rect(
             WindowRect {
-                x: pos.x,
-                y: pos.y,
+                x,
+                y,
                 width: size.width,
                 height: size.height,
             },
@@ -1592,7 +1669,7 @@ impl DesktopApp {
 
     fn window_title_text(&self) -> String {
         if !self.session.config.show_fps_title {
-            return format!("{BASE_WINDOW_TITLE}    F4:Change Display / F8:Change Info");
+            return format_idle_window_title(cfg!(target_os = "macos"));
         }
         let target = self.session.effective_target_fps;
         let spec = match target {
@@ -1600,9 +1677,12 @@ impl DesktopApp {
             30 => "Med Spec/Normal",
             _ => "High Spec/Smooth",
         };
-        format!(
-            "[ScreenFPS{}/InnerFPS{}] [{spec}(Change w/ F5)] [{target} FPS]  F8:Change Info",
-            self.title_fps.screen, self.title_fps.inner
+        format_fps_window_title(
+            self.title_fps.screen,
+            self.title_fps.inner,
+            spec,
+            target,
+            cfg!(target_os = "macos"),
         )
     }
 
@@ -1880,6 +1960,42 @@ impl DesktopApp {
         window.request_redraw();
     }
 
+    fn handle_macos_shortcut(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        key: &Key,
+        repeat: bool,
+    ) -> bool {
+        let mut should_toggle_fullscreen = false;
+        let window_for_min = self.window.clone();
+        let handled = handle_macos_key_press_with_actions(
+            &mut self.session,
+            key,
+            self.modifiers,
+            repeat,
+            || event_loop.exit(),
+            || {
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::platform::macos::ActiveEventLoopExtMacOS;
+                    event_loop.hide_application();
+                }
+            },
+            || {
+                if let Some(window) = window_for_min.as_ref() {
+                    window.set_minimized(true);
+                }
+            },
+            || {
+                should_toggle_fullscreen = true;
+            },
+        );
+        if should_toggle_fullscreen {
+            self.toggle_fullscreen();
+        }
+        handled
+    }
+
     fn toggle_fullscreen(&mut self) {
         self.pending_display_rect = None;
         let Some(window) = self.window.clone() else {
@@ -1919,23 +2035,26 @@ impl DesktopApp {
 
     fn poll_gamepad_tick(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> bool {
         let owner_hwnd = self.owner_hwnd();
+        let parent_window = self.window.clone();
         let Some(poller) = self.gamepad_poller.as_mut() else {
             return false;
         };
         let cursor = self.gamepad_router.cursor();
         let previous = cursor.is_visible().then(|| cursor.position());
-        let active = self.gamepad_router.tick(
-            &mut ShellInput {
-                session: &mut self.session,
-                renderer: self.renderer.as_mut(),
-                owner_hwnd,
-                exit: &|| event_loop.exit(),
-            },
-            poller,
-            self.window_focused,
-            self.left_mouse_held || !self.held_confirm_keys.is_empty(),
-            now,
-        );
+        let active = crate::platform_dialog::with_parent_window(parent_window.as_ref(), || {
+            self.gamepad_router.tick(
+                &mut ShellInput {
+                    session: &mut self.session,
+                    renderer: self.renderer.as_mut(),
+                    owner_hwnd,
+                    exit: &|| event_loop.exit(),
+                },
+                poller,
+                self.window_focused,
+                self.left_mouse_held || !self.held_confirm_keys.is_empty(),
+                now,
+            )
+        });
         let cursor = self.gamepad_router.cursor();
         if cursor.is_visible() && previous != Some(cursor.position()) {
             let [x, y] = cursor.position();
@@ -2045,16 +2164,7 @@ impl ApplicationHandler for DesktopApp {
                     .and_then(|saved| {
                         let monitors: Vec<MonitorBounds> = event_loop
                             .available_monitors()
-                            .map(|m| {
-                                let pos = m.position();
-                                let size = m.size();
-                                MonitorBounds {
-                                    x: pos.x,
-                                    y: pos.y,
-                                    width: size.width,
-                                    height: size.height,
-                                }
-                            })
+                            .map(|m| usable_bounds(&m))
                             .collect();
                         clamp_window_rect_to_monitors(saved, &monitors)
                     });
@@ -2082,6 +2192,9 @@ impl ApplicationHandler for DesktopApp {
                 return;
             }
         };
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        window.set_ime_allowed(false);
 
         #[cfg(target_os = "ios")]
         {
@@ -2383,13 +2496,7 @@ impl ApplicationHandler for DesktopApp {
                 if event.state == ElementState::Pressed {
                     self.maybe_resume_audio_after_noisy_input();
                     if cfg!(target_os = "macos")
-                        && handle_macos_key_press(
-                            &mut self.session,
-                            &event.logical_key,
-                            self.modifiers,
-                            event.repeat,
-                            || event_loop.exit(),
-                        )
+                        && self.handle_macos_shortcut(event_loop, &event.logical_key, event.repeat)
                     {
                         return;
                     }
@@ -2652,7 +2759,11 @@ impl DesktopApp {
                                     received_at,
                                 );
                             }
-                            self.shell_input(exit).handle_shell_left_click(pos)
+                            let parent_window = self.window.clone();
+                            crate::platform_dialog::with_parent_window(
+                                parent_window.as_ref(),
+                                || self.shell_input(exit).handle_shell_left_click(pos),
+                            )
                         } {
                             return;
                         }
@@ -2754,21 +2865,25 @@ impl DesktopApp {
                 };
                 let any_held = self.any_confirm_or_left_held();
                 let owner_hwnd = self.owner_hwnd();
-                let mut input = ShellInput {
-                    owner_hwnd,
-                    session: &mut self.session,
-                    renderer: self.renderer.as_mut(),
-                    exit,
-                };
-                let outcome = self.touch.handle_touch_event(
-                    &mut input,
-                    touch.id,
-                    phase,
-                    location_finite,
-                    logical,
-                    received_at,
-                    any_held,
-                );
+                let parent_window = self.window.clone();
+                let outcome =
+                    crate::platform_dialog::with_parent_window(parent_window.as_ref(), || {
+                        let mut input = ShellInput {
+                            owner_hwnd,
+                            session: &mut self.session,
+                            renderer: self.renderer.as_mut(),
+                            exit,
+                        };
+                        self.touch.handle_touch_event(
+                            &mut input,
+                            touch.id,
+                            phase,
+                            location_finite,
+                            logical,
+                            received_at,
+                            any_held,
+                        )
+                    });
                 if outcome.wake_restore_ui {
                     self.gamepad_router.cursor_mut().hide();
                     self.wheel_pixel_accum = 0.0;
@@ -2972,11 +3087,12 @@ impl DesktopApp {
             render_interval,
             self.pace_spin_lead,
         );
-        let high_precision_pacing =
-            !matches!(platform, RefreshPlatform::Android | RefreshPlatform::Ios)
-                && !self.last_idle_throttled
-                && self.session.fps_power_saving_stride == 1
-                && !spin_lead.is_zero();
+        let high_precision_pacing = !matches!(
+            platform,
+            RefreshPlatform::Android | RefreshPlatform::Ios | RefreshPlatform::Harmony
+        ) && !self.last_idle_throttled
+            && self.session.fps_power_saving_stride == 1
+            && !spin_lead.is_zero();
 
         let mut now = now;
         if let WakePlan::SpinThenRun { target } =
@@ -3106,11 +3222,12 @@ impl DesktopApp {
             }
         }
 
-        let high_precision_next =
-            !matches!(platform, RefreshPlatform::Android | RefreshPlatform::Ios)
-                && !self.last_idle_throttled
-                && self.session.fps_power_saving_stride == 1
-                && !spin_lead.is_zero();
+        let high_precision_next = !matches!(
+            platform,
+            RefreshPlatform::Android | RefreshPlatform::Ios | RefreshPlatform::Harmony
+        ) && !self.last_idle_throttled
+            && self.session.fps_power_saving_stride == 1
+            && !spin_lead.is_zero();
         let wake_at = match plan_frame_wake(
             Instant::now(),
             self.next_wake,
@@ -4743,6 +4860,64 @@ mod tests {
                 true
             ));
         });
+    }
+
+    #[test]
+    fn resolve_recorded_window_pos_preserves_previous_on_wayland_err() {
+        let prev = WindowRect {
+            x: 320,
+            y: 180,
+            width: 1024,
+            height: 576,
+        };
+        assert_eq!(resolve_recorded_window_pos(None, Some(prev)), (320, 180));
+        assert_eq!(resolve_recorded_window_pos(None, None), (0, 0));
+        assert_eq!(
+            resolve_recorded_window_pos(Some(PhysicalPosition::new(-100, 42)), Some(prev)),
+            (-100, 42)
+        );
+    }
+
+    #[test]
+    fn parse_gamescope_refresh_rate_validates_positive_finite_hz() {
+        assert_eq!(parse_gamescope_refresh_rate(Some("90")), Some(90.0));
+        assert_eq!(parse_gamescope_refresh_rate(Some(" 59.94 ")), Some(59.94));
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-60"),
+            Some("NaN"),
+            Some("inf"),
+            Some("-inf"),
+            Some("90Hz"),
+        ] {
+            assert_eq!(
+                parse_gamescope_refresh_rate(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_window_title_omits_windows_function_key_hints() {
+        let mac_idle = format_idle_window_title(true);
+        assert!(mac_idle.contains(BASE_WINDOW_TITLE));
+        assert!(!mac_idle.contains("F4"));
+        assert!(!mac_idle.contains("F8"));
+
+        let mac_fps = format_fps_window_title(60, 60, "High Spec/Smooth", 60, true);
+        assert!(mac_fps.contains("[ScreenFPS60/InnerFPS60]"));
+        assert!(!mac_fps.contains("F5"));
+        assert!(!mac_fps.contains("F8"));
+
+        let desktop_idle = format_idle_window_title(false);
+        assert!(desktop_idle.contains("F4:Change Display / F8:Change Info"));
+        let desktop_fps = format_fps_window_title(60, 60, "High Spec/Smooth", 60, false);
+        assert!(desktop_fps.contains("(Change w/ F5)"));
+        assert!(desktop_fps.contains("F8:Change Info"));
     }
 
     #[test]

@@ -88,6 +88,10 @@ class HostProbeTests(unittest.TestCase):
              "buildMode=debug", "buildMode=release"),
             (["--build-unsigned-hap", "--profile", "release", "--dry-run"],
              "buildMode=release", "buildMode=debug"),
+            (["--build-unsigned-hap", "--profile", "release-dist", "--dry-run"],
+             "buildMode=release", "buildMode=debug"),
+            (["--build-unsigned-hap", "--profile=release-dist", "--dry-run"],
+             "buildMode=release", "buildMode=debug"),
         ]:
             with self.subTest(args=args):
                 result = subprocess.run(
@@ -97,6 +101,9 @@ class HostProbeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(expected_mode, result.stdout)
                 self.assertNotIn(wrong_mode, result.stdout)
+                if "release-dist" in " ".join(args):
+                    self.assertIn("--profile release-dist", result.stdout)
+                    self.assertIn("profile=release-dist", result.stdout)
                 self.assertFalse(list(self.root.iterdir()))
 
     def test_target_list_is_not_proof_of_installed_std_or_correct_cfg(self):
@@ -388,6 +395,7 @@ class UnsignedHapBuilderTests(unittest.TestCase):
             for profile, expected_mode, wrong_mode in [
                 ("debug", "buildMode=debug", "buildMode=release"),
                 ("release", "buildMode=release", "buildMode=debug"),
+                ("release-dist", "buildMode=release", "buildMode=debug"),
             ]:
                 with self.subTest(branch="bundled-node", profile=profile):
                     run_mock.reset_mock()
@@ -409,6 +417,7 @@ class UnsignedHapBuilderTests(unittest.TestCase):
             for profile, expected_mode, wrong_mode in [
                 ("debug", "buildMode=debug", "buildMode=release"),
                 ("release", "buildMode=release", "buildMode=debug"),
+                ("release-dist", "buildMode=release", "buildMode=debug"),
             ]:
                 with self.subTest(branch="hvigorw-launcher", profile=profile):
                     run_mock.reset_mock()
@@ -439,14 +448,13 @@ class UnsignedHapBuilderTests(unittest.TestCase):
         so_path.write_bytes(b"fake-so")
 
         fake_result = subprocess.CompletedProcess(args=[], returncode=0)
-        for cli_extra, profile in [
-            (["--profile", "debug"], "debug"),
-            (["--profile", "release"], "release"),
-            ([], "release"),
+        for cli_extra, profile, expected_mode, wrong_mode in [
+            (["--profile", "debug"], "debug", "buildMode=debug", "buildMode=release"),
+            (["--profile", "release"], "release", "buildMode=release", "buildMode=debug"),
+            (["--profile", "release-dist"], "release-dist", "buildMode=release", "buildMode=debug"),
+            ([], "release", "buildMode=release", "buildMode=debug"),
         ]:
             with self.subTest(cli_extra=cli_extra, profile=profile):
-                expected_mode = f"buildMode={profile}"
-                wrong_mode = "buildMode=release" if profile == "debug" else "buildMode=debug"
                 with (mock.patch.object(build_unsigned_hap, "HARMONY_DIR", harmony_dir),
                       mock.patch.dict(build_unsigned_hap.os.environ, {}, clear=True),
                       mock.patch.object(build_unsigned_hap.probe, "main", return_value=0),
@@ -533,6 +541,34 @@ class UnsignedHapBuilderTests(unittest.TestCase):
         self.assertFalse((dest_dir / "◆GenJyuuGothicX-P-Bold.ttf").exists())
         self.assertFalse((dest_dir / "07やさしさゴシックボールド.ttf").exists())
         self.assertEqual((dest_dir / "media.pak").read_bytes(), b"FAKEPAKDATA")
+
+    def test_build_rust_so_passes_profile_flags(self):
+        sdk_root = self.root / "sdk/default/openharmony"
+        sdk_root.mkdir(parents=True)
+        so_path = self.root / "libwolf_shell.so"
+        so_path.write_bytes(b"fake-so")
+        json_line = (
+            '{"reason":"compiler-artifact","target":{"name":"wolf_shell"},'
+            f'"filenames":["{so_path.as_posix()}"]}}\n'
+        )
+        fake_result = subprocess.CompletedProcess(args=[], returncode=0, stdout=json_line)
+        for profile, expected_subseq, forbidden in [
+            ("debug", None, ("--release", "release-dist")),
+            ("release", ("--release",), ("release-dist",)),
+            ("release-dist", ("--profile", "release-dist"), ("--release",)),
+        ]:
+            with self.subTest(profile=profile):
+                with mock.patch.object(
+                    build_unsigned_hap.subprocess, "run", return_value=fake_result
+                ) as run_mock:
+                    emitted = build_unsigned_hap.build_rust_so("cargo", sdk_root, profile)
+                self.assertEqual(emitted, so_path)
+                cmd = run_mock.call_args.args[0]
+                if expected_subseq is not None:
+                    for token in expected_subseq:
+                        self.assertIn(token, cmd)
+                for token in forbidden:
+                    self.assertNotIn(token, cmd)
 
     def test_publish_to_dist_writes_canonical_name_and_sha256sums(self):
         fake_hap = self.root / "entry-default-unsigned.hap"

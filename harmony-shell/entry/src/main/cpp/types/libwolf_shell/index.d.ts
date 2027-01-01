@@ -18,5 +18,7 @@ export const deliverPickerResult: (
   path: string,
   status: number
 ) => void;
+export const notifyMemoryLevel: (level: number) => void;
+export const notifyBackPressed: () => boolean;
 export const getStatusJson: () => string;
 export const getDiagnosticsJson: () => string;

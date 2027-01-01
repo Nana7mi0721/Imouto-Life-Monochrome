@@ -63,6 +63,23 @@ pub fn registered_sandbox() -> Option<HarmonySandbox> {
         .clone()
 }
 
+/// Ordered HarmonyOS NEXT system CJK font candidates, prioritizing HarmonyOS Sans
+/// before falling back to generic CJK system faces.
+pub const HARMONY_CJK_CANDIDATES: &[&str] = &[
+    "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC_Medium.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC_Bold.ttf",
+    "/system/fonts/HarmonyOS_Sans_TC_Regular.ttf",
+    "/system/fonts/NotoSansSC-Regular.otf",
+    "/system/fonts/NotoSansSC-Regular.ttf",
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/SysFont-Regular.ttf",
+    "/system/fonts/NotoSansJP-Regular.otf",
+    "/system/fonts/DroidSansFallback.ttf",
+];
+
 /// Read-only system font prefixes used by HarmonyOS and its Linux-compatible runtime.
 pub const READONLY_FONT_PREFIXES: &[&str] =
     &["/system/fonts/", "/system/product/fonts/", "/vendor/fonts/"];
@@ -74,7 +91,7 @@ impl PlatformServices for HarmonyPlatform {
     const NAME: &'static str = "harmony";
     const PATH_LAYOUT: PathLayout = PathLayout::Harmony;
     const IS_MOBILE: bool = mobile::IS_MOBILE;
-    const REFRESH_PLATFORM: RefreshPlatform = RefreshPlatform::Android;
+    const REFRESH_PLATFORM: RefreshPlatform = RefreshPlatform::Harmony;
 
     fn runtime_paths(opts: &crate::cli::LaunchOptions) -> Result<RuntimePaths, String> {
         PathEnvironment {
@@ -105,7 +122,7 @@ impl PlatformServices for HarmonyPlatform {
     }
 
     fn cjk_font_candidates() -> &'static [&'static str] {
-        font_loader::ANDROID_CJK_CANDIDATES
+        HARMONY_CJK_CANDIDATES
     }
 
     fn readonly_font_prefixes() -> &'static [&'static str] {
@@ -113,7 +130,21 @@ impl PlatformServices for HarmonyPlatform {
     }
 
     fn discover_system_font() -> Option<PathBuf> {
-        font_loader::discover_android_cjk_fallback()
+        let candidates: Vec<PathBuf> = HARMONY_CJK_CANDIDATES.iter().map(PathBuf::from).collect();
+        // `discover_ios_cjk_fallback_in` is a pure cross-platform candidate probe with no OS gate.
+        font_loader::discover_ios_cjk_fallback_in(&candidates)
+            .or_else(font_loader::discover_android_cjk_fallback)
+    }
+
+    fn on_target_fps_changed(fps: u32) {
+        #[cfg(all(target_os = "linux", target_env = "ohos"))]
+        {
+            crate::ohos::on_target_fps_changed(fps);
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+        {
+            let _ = fps;
+        }
     }
 
     fn process_rss_bytes() -> Option<u64> {
@@ -363,5 +394,15 @@ mod tests {
         assert_eq!(resolved.cache_dir, cache_dir);
         assert_eq!(resolved.temp_dir, cache_dir.join("tmp"));
         assert_eq!(resolved.legacy_config, None);
+    }
+
+    #[test]
+    fn harmony_uses_dedicated_refresh_platform_and_cjk_candidates() {
+        assert_eq!(HarmonyPlatform::REFRESH_PLATFORM, RefreshPlatform::Harmony);
+        let candidates = HarmonyPlatform::cjk_font_candidates();
+        assert_eq!(candidates, HARMONY_CJK_CANDIDATES);
+        assert_ne!(candidates, font_loader::ANDROID_CJK_CANDIDATES);
+        assert!(candidates[0].contains("HarmonyOS_Sans_SC_Regular"));
+        assert!(candidates.iter().all(|p| p.starts_with("/system/fonts/")));
     }
 }

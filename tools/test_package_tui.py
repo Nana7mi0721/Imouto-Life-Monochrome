@@ -69,8 +69,10 @@ class PackageTuiTests(unittest.TestCase):
             package_tui.expand_profile("release-all"),
             ["windows", "android", "ios", "macos", "linux"],
         )
-        for name in ("macos", "linux", "release-all"):
+        for name in ("macos", "linux", "ohos", "harmony", "release-all"):
             self.assertIn(name, package_tui.ALL_PROFILE_CHOICES)
+        self.assertEqual(package_tui.expand_profile("harmony"), ["ohos"])
+        self.assertIn("ohos", package_tui.PROFILES)
         for legacy in ("godot", "playable", "ios-shell", "windows-all"):
             self.assertNotIn(legacy, package_tui.PROFILES)
             self.assertNotIn(legacy, package_tui.ALL_PROFILE_CHOICES)
@@ -1243,6 +1245,69 @@ class PackageTuiTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in choose.call_args_list], ["macos", "linux", "release-all"])
         for label in ("macos", "linux", "release-all"):
             self.assertIn(label, output.getvalue())
+
+    def test_ohos_profile_commands_menu_and_audit_wiring(self) -> None:
+        data = self.root / "Data"
+        (data / "BasicData").mkdir(parents=True)
+        pak = self.root / "work/out/android/media.pak"
+        pak.parent.mkdir(parents=True)
+        pak.write_bytes(b"PAK")
+        opts = package_tui.Options(
+            version="0.2.0",
+            data_root=str(data),
+            dry_run=True,
+        )
+        with mock.patch.object(package_tui, "find_reusable_media_pak", return_value=pak):
+            cmds = package_tui.build_commands("ohos", opts, "bash")
+        assert cmds is not None
+        self.assertEqual(len(cmds), 1)
+        cmd = cmds[0]
+        self.assertEqual(cmd.profile, "ohos")
+        self.assertTrue(cmd.native_dry_run)
+        self.assertTrue(any("build-shell-ohos.sh" in a for a in cmd.argv))
+        self.assertIn("--build-unsigned-hap", cmd.argv)
+        self.assertIn("--profile", cmd.argv)
+        self.assertEqual(cmd.argv[cmd.argv.index("--profile") + 1], "release-dist")
+        self.assertIn("--game-data", cmd.argv)
+        self.assertIn("--media-pak", cmd.argv)
+        self.assertIn("--dry-run", cmd.argv)
+
+        ui = package_tui.UI()
+        ui.console = None
+        output = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=["h", "0"]),
+            mock.patch.object(package_tui, "interactive_options", return_value=None) as choose,
+            redirect_stdout(output),
+        ):
+            package_tui._advanced_menu_loop(ui, opts, opts, {})
+        self.assertEqual([call.args[0] for call in choose.call_args_list], ["ohos"])
+        self.assertIn("ohos", output.getvalue())
+
+        fake_root = self.root / "ohos-audit-root"
+        (fake_root / "tools").mkdir(parents=True)
+        (fake_root / "tools/release_audit.py").write_text("", encoding="utf-8")
+        ohos_dir = fake_root / "work/out/dist/shell-ohos/0.2.0"
+        ohos_dir.mkdir(parents=True)
+        calls: list[list[str]] = []
+
+        def fake_audit(argv: list[str], **_: object) -> types.SimpleNamespace:
+            calls.append(list(argv))
+            return types.SimpleNamespace(returncode=0, stdout="RELEASE_AUDIT_OK\n")
+
+        with (
+            mock.patch.object(package_tui, "REPO_ROOT", fake_root),
+            mock.patch.object(package_tui.artifact_verify.subprocess, "run", side_effect=fake_audit),
+            redirect_stdout(io.StringIO()),
+        ):
+            failures = package_tui.run_release_audit_for_profiles(
+                ["ohos"],
+                package_tui.Options(version="0.2.0"),
+                strict=True,
+            )
+        self.assertEqual(failures, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][calls[0].index("--platform") + 1], "ohos-shell")
 
     def test_dry_run_survives_main_menu_enter(self) -> None:
         opts = package_tui.Options(version="0.2.0", dry_run=True)

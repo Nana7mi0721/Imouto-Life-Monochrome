@@ -206,6 +206,31 @@ function unlinkBestEffort(path: string): void {
   }
 }
 
+function unlinkImportTmpIfOwned(path: string, importDir: string): void {
+  if (path.length === 0 || importDir.length === 0) {
+    return;
+  }
+  const cleanDir: string = stripTrailingSlashes(importDir);
+  const cleanPath: string = stripTrailingSlashes(path);
+  const prefix: string = `${cleanDir}/`;
+  if (!isCleanAbsolutePath(cleanDir) || !isCleanAbsolutePath(cleanPath) || !cleanPath.startsWith(prefix)) {
+    return;
+  }
+  const leaf: string = cleanPath.substring(prefix.length);
+  if (leaf.length === 0 || leaf.includes('/')) {
+    return;
+  }
+  try {
+    const stat: fileIo.Stat = fileIo.lstatSync(cleanPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return;
+    }
+    fileIo.unlinkSync(cleanPath);
+  } catch (_err) {
+    // Best-effort cleanup of temp import file.
+  }
+}
+
 function closeBestEffort(file: fileIo.File | undefined): void {
   if (file === undefined) {
     return;
@@ -238,6 +263,18 @@ struct Index {
 
   aboutToDisappear(): void {
     this.clearPollTimer();
+  }
+
+  onBackPress(): boolean {
+    if (this.stage !== 'ready') {
+      return false;
+    }
+    try {
+      return wolfShell.notifyBackPressed();
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'notifyBackPressed failed: %{public}s', String(err));
+      return false;
+    }
   }
 
   private clearPollTimer(): void {
@@ -355,11 +392,13 @@ struct Index {
     }
   }
 
-  private deliverResultSafe(requestId: number, path: string, status: number): void {
+  private deliverResultSafe(requestId: number, path: string, status: number): boolean {
     try {
       wolfShell.deliverPickerResult(requestId, path, status);
+      return true;
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'deliverPickerResult failed: %{public}s', String(err));
+      return false;
     }
   }
 
@@ -367,6 +406,7 @@ struct Index {
     abilityContext: common.UIAbilityContext,
     requestId: number
   ): Promise<void> {
+    let importDir: string = '';
     let tmpPath: string = '';
     let ownsTmpFile: boolean = false;
     let srcFile: fileIo.File | undefined = undefined;
@@ -399,33 +439,33 @@ struct Index {
       }
 
       const safeName: string = sanitizeBaseName(rawName, 'import.sav');
-      const importDir: string = `${stripTrailingSlashes(abilityContext.cacheDir)}/import_tmp`;
+      importDir = `${stripTrailingSlashes(abilityContext.cacheDir)}/import_tmp`;
       ensureDirectoryNoSymlink(importDir);
 
       const nonce: string = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
       const candidatePath: string = `${importDir}/${requestId}_${nonce}_${safeName}`;
       assertNoSymlinkForCreate(candidatePath);
-      tmpPath = candidatePath;
-      ownsTmpFile = true;
       dstFile = fileIo.openSync(
-        tmpPath,
+        candidatePath,
         fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.NOFOLLOW
       );
+      tmpPath = candidatePath;
+      ownsTmpFile = true;
       copyFileDescriptors(srcFile.fd, dstFile.fd, MAX_ARCHIVE_BYTES);
       closeBestEffort(dstFile);
       dstFile = undefined;
       closeBestEffort(srcFile);
       srcFile = undefined;
 
-      committed = true;
-      this.deliverResultSafe(requestId, tmpPath, PICKER_STATUS_OK);
+      committed = this.deliverResultSafe(requestId, tmpPath, PICKER_STATUS_OK);
     } catch (err) {
       closeBestEffort(dstFile);
       dstFile = undefined;
       closeBestEffort(srcFile);
       srcFile = undefined;
       if (ownsTmpFile) {
-        unlinkBestEffort(tmpPath);
+        unlinkImportTmpIfOwned(tmpPath, importDir);
+        ownsTmpFile = false;
       }
       const rawErr: string = String(err);
       const errPayload: string = rawErr.includes(ERR_FILE_TOO_LARGE) ? ERR_FILE_TOO_LARGE : rawErr;
@@ -435,7 +475,7 @@ struct Index {
       closeBestEffort(dstFile);
       closeBestEffort(srcFile);
       if (ownsTmpFile && !committed) {
-        unlinkBestEffort(tmpPath);
+        unlinkImportTmpIfOwned(tmpPath, importDir);
       }
       this.pickerBusy = false;
     }

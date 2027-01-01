@@ -22,6 +22,100 @@ use super::log;
 const PREFERRED_SAMPLE_RATE: i32 = 48_000;
 const PREFERRED_CHANNELS: i32 = 2;
 const RT_SCRATCH_SAMPLES: usize = 512;
+const DUCK_GAIN: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlaybackOutputMode {
+    Silent,
+    Active { gain: f32 },
+}
+
+fn playback_output_mode(muted: bool, state: InterruptState) -> PlaybackOutputMode {
+    if muted || matches!(state, InterruptState::Paused | InterruptState::Stopped) {
+        PlaybackOutputMode::Silent
+    } else if state == InterruptState::Ducked {
+        PlaybackOutputMode::Active { gain: DUCK_GAIN }
+    } else {
+        PlaybackOutputMode::Active { gain: 1.0 }
+    }
+}
+
+/// Fills `out_bytes` according to `mode` without invoking `render_chunk` when silent.
+/// Returns `false` if `sample_format` is unsupported.
+fn fill_audio_bytes(
+    mode: PlaybackOutputMode,
+    sample_format: i32,
+    channels: usize,
+    out_bytes: &mut [u8],
+    mut render_chunk: impl FnMut(&mut [f32]),
+) -> bool {
+    let gain = match mode {
+        PlaybackOutputMode::Silent => {
+            out_bytes.fill(0);
+            return true;
+        }
+        PlaybackOutputMode::Active { gain } => gain,
+    };
+
+    let ch = channels.max(1);
+    let mut scratch = [0.0_f32; RT_SCRATCH_SAMPLES];
+
+    match sample_format {
+        ffi::AUDIOSTREAM_SAMPLE_F32LE => {
+            let sample_bytes = core::mem::size_of::<f32>();
+            let total_samples = out_bytes.len() / sample_bytes;
+            let frame_aligned_samples = (total_samples / ch) * ch;
+            let mut written_bytes = 0usize;
+            let mut remaining = frame_aligned_samples;
+            while remaining > 0 {
+                let chunk = remaining.min((RT_SCRATCH_SAMPLES / ch).max(1) * ch);
+                let buf = &mut scratch[..chunk];
+                render_chunk(buf);
+                let chunk_bytes = chunk * sample_bytes;
+                // Copy sample-by-sample via `to_le_bytes` so unaligned `audio_data` is always UB-free.
+                for (i, &s) in buf.iter().enumerate() {
+                    let scaled = sanitize_f32_sample(s) * gain;
+                    let off = written_bytes + i * sample_bytes;
+                    out_bytes[off..off + sample_bytes].copy_from_slice(&scaled.to_le_bytes());
+                }
+                written_bytes += chunk_bytes;
+                remaining -= chunk;
+            }
+            if written_bytes < out_bytes.len() {
+                out_bytes[written_bytes..].fill(0);
+            }
+            true
+        }
+        ffi::AUDIOSTREAM_SAMPLE_S16LE => {
+            let sample_bytes = core::mem::size_of::<i16>();
+            let total_samples = out_bytes.len() / sample_bytes;
+            let frame_aligned_samples = (total_samples / ch) * ch;
+            let mut written_bytes = 0usize;
+            let mut remaining = frame_aligned_samples;
+            while remaining > 0 {
+                let chunk = remaining.min((RT_SCRATCH_SAMPLES / ch).max(1) * ch);
+                let buf = &mut scratch[..chunk];
+                render_chunk(buf);
+                let chunk_bytes = chunk * sample_bytes;
+                for (i, &s) in buf.iter().enumerate() {
+                    let pcm = (sanitize_f32_sample(s) * gain * i16::MAX as f32) as i16;
+                    let off = written_bytes + i * sample_bytes;
+                    out_bytes[off..off + sample_bytes].copy_from_slice(&pcm.to_le_bytes());
+                }
+                written_bytes += chunk_bytes;
+                remaining -= chunk;
+            }
+            if written_bytes < out_bytes.len() {
+                out_bytes[written_bytes..].fill(0);
+            }
+            true
+        }
+        _ => {
+            out_bytes.fill(0);
+            false
+        }
+    }
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,71 +195,27 @@ unsafe extern "C" fn on_write_data(
         let out_bytes =
             unsafe { core::slice::from_raw_parts_mut(audio_data.cast::<u8>(), byte_len) };
 
+        let muted = ctx.interrupt_muted.load(Ordering::Acquire);
+        let state = InterruptState::from_u8(ctx.interrupt_state.load(Ordering::Acquire));
+        let mode = playback_output_mode(muted, state);
+        if mode == PlaybackOutputMode::Silent {
+            out_bytes.fill(0);
+            return ffi::AUDIO_DATA_CALLBACK_RESULT_VALID;
+        }
+
         let Ok(mut mixer) = ctx.mixer.try_lock() else {
             out_bytes.fill(0);
             return ffi::AUDIO_DATA_CALLBACK_RESULT_VALID;
         };
 
-        let ch = ctx.channels.max(1);
-        let mut scratch = [0.0_f32; RT_SCRATCH_SAMPLES];
-
-        match ctx.sample_format {
-            ffi::AUDIOSTREAM_SAMPLE_F32LE => {
-                let sample_bytes = core::mem::size_of::<f32>();
-                let total_samples = byte_len / sample_bytes;
-                let frame_aligned_samples = (total_samples / ch) * ch;
-                let mut written_bytes = 0usize;
-                let mut remaining = frame_aligned_samples;
-                while remaining > 0 {
-                    let chunk = remaining.min((RT_SCRATCH_SAMPLES / ch).max(1) * ch);
-                    let buf = &mut scratch[..chunk];
-                    mixer.render_into(buf);
-                    let chunk_bytes = chunk * sample_bytes;
-                    // Copy sample-by-sample via `to_le_bytes` so unaligned `audio_data` is always UB-free.
-                    for (i, &s) in buf.iter().enumerate() {
-                        let clamped = sanitize_f32_sample(s);
-                        let off = written_bytes + i * sample_bytes;
-                        out_bytes[off..off + sample_bytes].copy_from_slice(&clamped.to_le_bytes());
-                    }
-                    written_bytes += chunk_bytes;
-                    remaining -= chunk;
-                }
-                if written_bytes < byte_len {
-                    out_bytes[written_bytes..].fill(0);
-                }
-                ffi::AUDIO_DATA_CALLBACK_RESULT_VALID
-            }
-            ffi::AUDIOSTREAM_SAMPLE_S16LE => {
-                let sample_bytes = core::mem::size_of::<i16>();
-                let total_samples = byte_len / sample_bytes;
-                let frame_aligned_samples = (total_samples / ch) * ch;
-                let mut written_bytes = 0usize;
-                let mut remaining = frame_aligned_samples;
-                while remaining > 0 {
-                    let chunk = remaining.min((RT_SCRATCH_SAMPLES / ch).max(1) * ch);
-                    let buf = &mut scratch[..chunk];
-                    mixer.render_into(buf);
-                    let chunk_bytes = chunk * sample_bytes;
-                    for (i, &s) in buf.iter().enumerate() {
-                        let pcm = (sanitize_f32_sample(s) * i16::MAX as f32) as i16;
-                        let off = written_bytes + i * sample_bytes;
-                        out_bytes[off..off + sample_bytes].copy_from_slice(&pcm.to_le_bytes());
-                    }
-                    written_bytes += chunk_bytes;
-                    remaining -= chunk;
-                }
-                if written_bytes < byte_len {
-                    out_bytes[written_bytes..].fill(0);
-                }
-                ffi::AUDIO_DATA_CALLBACK_RESULT_VALID
-            }
-            _ => {
-                out_bytes.fill(0);
-                ctx.error_count.fetch_add(1, Ordering::Release);
-                ctx.error_flag.store(true, Ordering::Release);
-                ffi::AUDIO_DATA_CALLBACK_RESULT_VALID
-            }
+        let ok = fill_audio_bytes(mode, ctx.sample_format, ctx.channels, out_bytes, |buf| {
+            mixer.render_into(buf);
+        });
+        if !ok {
+            ctx.error_count.fetch_add(1, Ordering::Release);
+            ctx.error_flag.store(true, Ordering::Release);
         }
+        ffi::AUDIO_DATA_CALLBACK_RESULT_VALID
     }));
     result.unwrap_or(ffi::AUDIO_DATA_CALLBACK_RESULT_INVALID)
 }
@@ -501,5 +551,147 @@ mod tests {
         assert_eq!(s, InterruptState::Stopped);
         s = next_interrupt_state(s, ffi::AUDIOSTREAM_INTERRUPT_HINT_RESUME);
         assert_eq!(s, InterruptState::Active);
+    }
+
+    #[test]
+    fn playback_output_mode_covers_mute_pause_stop_duck_and_resume() {
+        assert_eq!(
+            playback_output_mode(false, InterruptState::Active),
+            PlaybackOutputMode::Active { gain: 1.0 }
+        );
+        assert_eq!(
+            playback_output_mode(false, InterruptState::Ducked),
+            PlaybackOutputMode::Active { gain: DUCK_GAIN }
+        );
+        assert_eq!(
+            playback_output_mode(false, InterruptState::Paused),
+            PlaybackOutputMode::Silent
+        );
+        assert_eq!(
+            playback_output_mode(false, InterruptState::Stopped),
+            PlaybackOutputMode::Silent
+        );
+        for state in [
+            InterruptState::Active,
+            InterruptState::Ducked,
+            InterruptState::Paused,
+            InterruptState::Stopped,
+        ] {
+            assert_eq!(
+                playback_output_mode(true, state),
+                PlaybackOutputMode::Silent
+            );
+        }
+    }
+
+    #[test]
+    fn fill_audio_bytes_silences_without_advancing_and_applies_duck_gain() {
+        // Silent states (mute / pause / stop) zero the buffer without invoking render_chunk.
+        for mode in [
+            playback_output_mode(true, InterruptState::Active),
+            playback_output_mode(false, InterruptState::Paused),
+            playback_output_mode(false, InterruptState::Stopped),
+        ] {
+            let mut f32_buf = [0xAA_u8; 16];
+            let mut calls = 0usize;
+            assert!(fill_audio_bytes(
+                mode,
+                ffi::AUDIOSTREAM_SAMPLE_F32LE,
+                2,
+                &mut f32_buf,
+                |buf| {
+                    calls += 1;
+                    buf.fill(0.8);
+                }
+            ));
+            assert_eq!(calls, 0);
+            assert!(f32_buf.iter().all(|&b| b == 0));
+
+            let mut s16_buf = [0xBB_u8; 8];
+            assert!(fill_audio_bytes(
+                mode,
+                ffi::AUDIOSTREAM_SAMPLE_S16LE,
+                2,
+                &mut s16_buf,
+                |buf| {
+                    calls += 1;
+                    buf.fill(0.8);
+                }
+            ));
+            assert_eq!(calls, 0);
+            assert!(s16_buf.iter().all(|&b| b == 0));
+        }
+
+        // Duck attenuates both F32LE and S16LE by DUCK_GAIN (0.25), clamping before attenuation.
+        let mut f32_duck = [0_u8; 16];
+        let mut duck_calls = 0usize;
+        assert!(fill_audio_bytes(
+            playback_output_mode(false, InterruptState::Ducked),
+            ffi::AUDIOSTREAM_SAMPLE_F32LE,
+            2,
+            &mut f32_duck,
+            |buf| {
+                duck_calls += 1;
+                buf[0] = 0.8;
+                buf[1] = -0.8;
+                buf[2] = 2.0; // clamps to 1.0 before ducking
+                buf[3] = f32::NAN;
+            }
+        ));
+        assert_eq!(duck_calls, 1);
+        let decoded_f32: Vec<f32> = f32_duck
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!((decoded_f32[0] - 0.8 * DUCK_GAIN).abs() < 1e-6);
+        assert!((decoded_f32[1] + 0.8 * DUCK_GAIN).abs() < 1e-6);
+        assert!((decoded_f32[2] - DUCK_GAIN).abs() < 1e-6);
+        assert_eq!(decoded_f32[3], 0.0);
+
+        let mut s16_duck = [0_u8; 4];
+        assert!(fill_audio_bytes(
+            playback_output_mode(false, InterruptState::Ducked),
+            ffi::AUDIOSTREAM_SAMPLE_S16LE,
+            2,
+            &mut s16_duck,
+            |buf| {
+                buf[0] = 1.0;
+                buf[1] = -0.5;
+            }
+        ));
+        let l = i16::from_le_bytes([s16_duck[0], s16_duck[1]]);
+        let r = i16::from_le_bytes([s16_duck[2], s16_duck[3]]);
+        assert_eq!(l, (DUCK_GAIN * i16::MAX as f32) as i16);
+        assert_eq!(r, (-0.5 * DUCK_GAIN * i16::MAX as f32) as i16);
+
+        // Resume restores full gain (1.0).
+        let mut f32_resume = [0_u8; 8];
+        assert!(fill_audio_bytes(
+            playback_output_mode(false, InterruptState::Active),
+            ffi::AUDIOSTREAM_SAMPLE_F32LE,
+            2,
+            &mut f32_resume,
+            |buf| {
+                buf[0] = 0.6;
+                buf[1] = -0.4;
+            }
+        ));
+        let l_res =
+            f32::from_le_bytes([f32_resume[0], f32_resume[1], f32_resume[2], f32_resume[3]]);
+        let r_res =
+            f32::from_le_bytes([f32_resume[4], f32_resume[5], f32_resume[6], f32_resume[7]]);
+        assert!((l_res - 0.6).abs() < 1e-6);
+        assert!((r_res + 0.4).abs() < 1e-6);
+
+        // Unsupported format returns false and clears output.
+        let mut bad_buf = [0xFF_u8; 8];
+        assert!(!fill_audio_bytes(
+            playback_output_mode(false, InterruptState::Active),
+            999,
+            2,
+            &mut bad_buf,
+            |_| {}
+        ));
+        assert!(bad_buf.iter().all(|&b| b == 0));
     }
 }

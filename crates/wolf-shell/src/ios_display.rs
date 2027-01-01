@@ -55,6 +55,28 @@ const DEFAULT_IOS_TARGET_FPS: u32 = 60;
 
 static IOS_LAST_TARGET_FPS: AtomicU32 = AtomicU32::new(DEFAULT_IOS_TARGET_FPS);
 
+/// Cached main-thread `UIScreen.mainScreen.maximumFramesPerSecond` reading (`f32::to_bits`).
+#[cfg(target_os = "ios")]
+static IOS_MAX_REFRESH_HZ_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+
+/// Resolves the maximum display refresh rate using `cache` so off-main-thread callers
+/// reuse the last valid finite positive reading observed on the main thread.
+#[cfg(any(target_os = "ios", test))]
+fn resolve_cached_max_refresh_hz(
+    cache: &AtomicU32,
+    is_main_thread: bool,
+    read_on_main: impl FnOnce() -> f32,
+) -> f32 {
+    if !is_main_thread {
+        return f32::from_bits(cache.load(Ordering::Acquire));
+    }
+    let hz = read_on_main();
+    if hz.is_finite() && hz > 0.0 {
+        cache.store(hz.to_bits(), Ordering::Release);
+    }
+    hz
+}
+
 /// Clamps `target_fps` to `{60, 80, 120}`: exact tiers pass through, other values snap
 /// to the nearest tier (ties pick the smaller tier, e.g. `70 -> 60`, `100 -> 80`; `90 -> 80`).
 #[must_use]
@@ -403,18 +425,21 @@ mod imp {
     }
 
     pub(super) fn query_max_refresh_hz() -> f32 {
-        if !is_main_thread() {
-            return 0.0;
-        }
-        let screen_cls = unsafe { objc_getClass(c"UIScreen".as_ptr()) };
-        if screen_cls.is_null() {
-            return 0.0;
-        }
-        let screen = send_id(screen_cls, sel(b"mainScreen\0"));
-        if screen.is_null() {
-            return 0.0;
-        }
-        send_isize(screen, sel(b"maximumFramesPerSecond\0")) as f32
+        super::resolve_cached_max_refresh_hz(
+            &super::IOS_MAX_REFRESH_HZ_BITS,
+            is_main_thread(),
+            || {
+                let screen_cls = unsafe { objc_getClass(c"UIScreen".as_ptr()) };
+                if screen_cls.is_null() {
+                    return 0.0;
+                }
+                let screen = send_id(screen_cls, sel(b"mainScreen\0"));
+                if screen.is_null() {
+                    return 0.0;
+                }
+                send_isize(screen, sel(b"maximumFramesPerSecond\0")) as f32
+            },
+        )
     }
 }
 
@@ -529,5 +554,55 @@ mod tests {
         let cache = NonZeroCache::<u32>::new();
         assert_eq!(cache.get_or_try_init(|v| *v > 0, || 120), Some(120));
         assert_eq!(cache.get(), Some(120));
+    }
+
+    #[test]
+    fn resolve_cached_max_refresh_hz_caches_valid_main_thread_reading_only() {
+        let cache = AtomicU32::new(0.0_f32.to_bits());
+
+        // Initially 0.0 off main thread without invoking the reader.
+        let initial = resolve_cached_max_refresh_hz(&cache, false, || {
+            panic!("reader must not run off main thread");
+        });
+        assert_eq!(initial, 0.0);
+
+        // Non-positive, NaN, and infinite readings on main thread must not overwrite cache.
+        for invalid in [0.0_f32, -60.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let _ = resolve_cached_max_refresh_hz(&cache, true, || invalid);
+            let off_main = resolve_cached_max_refresh_hz(&cache, false, || {
+                panic!("reader must not run off main thread");
+            });
+            assert_eq!(off_main, 0.0, "invalid value {invalid} must not be cached");
+        }
+
+        // Valid positive main-thread reading is cached and returned off main thread.
+        assert_eq!(resolve_cached_max_refresh_hz(&cache, true, || 120.0), 120.0);
+        assert_eq!(
+            resolve_cached_max_refresh_hz(&cache, false, || {
+                panic!("reader must not run off main thread");
+            }),
+            120.0
+        );
+
+        // Invalid readings must preserve the previously cached positive value.
+        for invalid in [0.0_f32, -120.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let _ = resolve_cached_max_refresh_hz(&cache, true, || invalid);
+            assert_eq!(
+                resolve_cached_max_refresh_hz(&cache, false, || {
+                    panic!("reader must not run off main thread");
+                }),
+                120.0,
+                "invalid value {invalid} must not clobber cached 120.0 Hz"
+            );
+        }
+
+        // A later valid main-thread reading updates the cache.
+        assert_eq!(resolve_cached_max_refresh_hz(&cache, true, || 60.0), 60.0);
+        assert_eq!(
+            resolve_cached_max_refresh_hz(&cache, false, || {
+                panic!("reader must not run off main thread");
+            }),
+            60.0
+        );
     }
 }

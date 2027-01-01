@@ -105,6 +105,7 @@ extern "C" {
         data: *mut *mut c_void,
     ) -> napi_status;
     pub fn napi_get_value_bool(env: napi_env, value: napi_value, result: *mut bool) -> napi_status;
+    pub fn napi_get_boolean(env: napi_env, value: bool, result: *mut napi_value) -> napi_status;
     pub fn napi_get_value_int32(env: napi_env, value: napi_value, result: *mut i32) -> napi_status;
     pub fn napi_get_value_uint32(env: napi_env, value: napi_value, result: *mut u32)
         -> napi_status;
@@ -236,6 +237,14 @@ pub struct OH_NativeVSync {
 pub type OH_NativeVSync_FrameCallback =
     Option<unsafe extern "C" fn(timestamp: i64, data: *mut c_void)>;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OH_NativeVSync_ExpectedRateRange {
+    pub min: i32,
+    pub max: i32,
+    pub expected: i32,
+}
+
 #[link(name = "native_vsync")]
 extern "C" {
     pub fn OH_NativeVSync_Create(name: *const c_char, length: c_uint) -> *mut OH_NativeVSync;
@@ -244,6 +253,13 @@ extern "C" {
         native_vsync: *mut OH_NativeVSync,
         callback: OH_NativeVSync_FrameCallback,
         data: *mut c_void,
+    ) -> c_int;
+    /// `@since 10` (compatible with API 20 baseline).
+    pub fn OH_NativeVSync_GetPeriod(native_vsync: *mut OH_NativeVSync, period: *mut i64) -> c_int;
+    /// `@since 20` (matches `compatibleSdkVersion: 6.0.0(20)`).
+    pub fn OH_NativeVSync_SetExpectedFrameRateRange(
+        native_vsync: *mut OH_NativeVSync,
+        range: *mut OH_NativeVSync_ExpectedRateRange,
     ) -> c_int;
 }
 

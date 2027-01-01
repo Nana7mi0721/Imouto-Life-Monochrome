@@ -4,11 +4,11 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: tools/build-shell-ohos.sh [--check-only] [--dry-run]' \
-        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release] [--game-data <path>] [--media-pak <file>] [--no-media-pak] [--keep-extra-fonts] [--allow-empty-data] [--keep-staged-rawfile] [--dry-run]' \
+        '       tools/build-shell-ohos.sh --build-unsigned-hap [--profile debug|release|release-dist] [--game-data <path>] [--media-pak <file>] [--no-media-pak] [--keep-extra-fonts] [--allow-empty-data] [--keep-staged-rawfile] [--dry-run]' \
         '       tools/build-shell-ohos.sh -h | --help' \
         '  --check-only          Offline development probe for aarch64-unknown-linux-ohos (default).' \
         '  --build-unsigned-hap  Build libwolf_shell.so and package entry-default-unsigned.hap.' \
-        '  --profile <p>         Rust profile for --build-unsigned-hap (debug or release, default release).' \
+        '  --profile <p>         Rust profile for --build-unsigned-hap (debug, release, or release-dist; default release; release-dist maps to hvigor buildMode=release).' \
         '  --game-data <path>    Stage read-only game data directory into HAP rawfile/wolf_data/.' \
         '  --media-pak <file>    Embed pruned media.pak (default: work/out/android/media.pak when present).' \
         '  --no-media-pak        Stage loose media files instead of pruned media.pak.' \
@@ -38,8 +38,8 @@ expect_media_pak=0
 for arg in "$@"; do
     if (( expect_profile )); then
         case "$arg" in
-            debug|release) profile="$arg" ;;
-            *) printf '%s\n' 'error: --profile expects debug or release' >&2; usage >&2; exit 2 ;;
+            debug|release|release-dist) profile="$arg" ;;
+            *) printf '%s\n' 'error: --profile expects debug, release, or release-dist' >&2; usage >&2; exit 2 ;;
         esac
         expect_profile=0
         continue
@@ -70,6 +70,7 @@ for arg in "$@"; do
         --profile) expect_profile=1 ;;
         --profile=debug) profile="debug" ;;
         --profile=release) profile="release" ;;
+        --profile=release-dist) profile="release-dist" ;;
         --game-data) expect_game_data=1 ;;
         --game-data=*)
             game_data="${arg#--game-data=}"
@@ -123,13 +124,21 @@ fi
 
 if (( dry_run )); then
     if (( build_hap )); then
+        hvigor_mode="$profile"
+        cargo_profile_flag=""
+        if [[ "$profile" == "release-dist" ]]; then
+            hvigor_mode="release"
+            cargo_profile_flag=" --profile release-dist"
+        elif [[ "$profile" == "release" ]]; then
+            cargo_profile_flag=" --release"
+        fi
         printf '%s\n' \
             "OHOS dry-run (build unsigned HAP, profile=$profile)" \
             'Run offline probe (harmony-shell/probe.py).' \
             'Stage game data (if provided or work/Data exists) -> harmony-shell/entry/src/main/resources/rawfile/wolf_data/' \
-            "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib (profile=$profile)" \
+            "cargo build --offline --frozen --target aarch64-unknown-linux-ohos -p wolf-shell --lib${cargo_profile_flag} (profile=$profile)" \
             'Copy libwolf_shell.so -> harmony-shell/entry/libs/arm64-v8a/libwolf_shell.so' \
-            "hvigorw assembleHap --mode module -p product=default -p buildMode=$profile --no-daemon" \
+            "hvigorw assembleHap --mode module -p product=default -p buildMode=$hvigor_mode --no-daemon" \
             'Print unsigned HAP path and SHA-256; verify work/Data/Save/System.sav unchanged.' \
             'No tools executed. No build or HAP output.'
     else

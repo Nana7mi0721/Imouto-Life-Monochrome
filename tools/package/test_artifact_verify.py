@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
+import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest import mock
 import sys
@@ -157,3 +161,127 @@ class ArtifactVerifyTests(unittest.TestCase):
                 ),
                 1,
             )
+
+    @staticmethod
+    def _make_elf_aarch64() -> bytes:
+        hdr = bytearray(64)
+        hdr[0:4] = b"\x7fELF"
+        hdr[4] = 2
+        hdr[5] = 1
+        hdr[6] = 1
+        struct.pack_into("<H", hdr, 18, 183)
+        return bytes(hdr)
+
+    def _write_ohos_hap(
+        self,
+        hap_path: Path,
+        *,
+        orientation: str = "auto_rotation_landscape",
+        stamp_override: bytes | None = None,
+        extra_entries: dict[str, bytes] | None = None,
+        omit: set[str] | None = None,
+    ) -> None:
+        omit = omit or set()
+        data_files = {
+            "BasicData/CommonEvent.dat": b"common",
+            "Save/System.sav": b"system",
+            "media.pak": b"PAK",
+        }
+        sorted_rels = sorted(data_files)
+        manifest = ("\n".join(sorted_rels) + "\n").encode("utf-8")
+        digest = hashlib.sha256()
+        for rel in sorted_rels:
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(data_files[rel])
+            digest.update(b"\0")
+        stamp = stamp_override if stamp_override is not None else (digest.hexdigest() + "\n").encode("utf-8")
+        module_json = json.dumps(
+            {"module": {"abilities": [{"name": "EntryAbility", "orientation": orientation}]}}
+        ).encode("utf-8")
+        entries = {
+            "libs/arm64-v8a/libwolf_shell.so": self._make_elf_aarch64(),
+            "module.json": module_json,
+            "resources/rawfile/wolf_data/_wolf_manifest.txt": manifest,
+            "resources/rawfile/wolf_data/_wolf_stamp.txt": stamp,
+        }
+        for rel, body in data_files.items():
+            entries[f"resources/rawfile/wolf_data/{rel}"] = body
+        if extra_entries:
+            entries.update(extra_entries)
+        with zipfile.ZipFile(hap_path, "w") as zf:
+            for arcname, body in entries.items():
+                if arcname not in omit:
+                    zf.writestr(arcname, body)
+
+    def test_ohos_shell_specs_hap_verification_and_audit_wiring(self) -> None:
+        for profile in ("ohos", "harmony"):
+            specs = artifact_verify.archive_specs(profile, VERSION, repo_root=self.root)
+            paths = {spec.path.relative_to(self.root).as_posix() for spec in specs}
+            self.assertEqual(
+                paths,
+                {
+                    f"work/out/dist/shell-ohos/{VERSION}/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap",
+                    f"work/out/dist/shell-ohos/{VERSION}/SHA256SUMS.txt",
+                },
+            )
+            self.assertEqual({spec.kind for spec in specs}, {"hap", "checksums"})
+
+        hap_path = (
+            self.root
+            / f"work/out/dist/shell-ohos/{VERSION}/ImoutoLife-{VERSION}-shell-ohos-arm64-full-unsigned.hap"
+        )
+        hap_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_ohos_hap(hap_path)
+        self.assertEqual(artifact_verify.check_magic(hap_path, "hap"), (True, ""))
+        self.assertEqual(artifact_verify.verify_ohos_hap(hap_path), [])
+
+        sums_path = hap_path.parent / "SHA256SUMS.txt"
+        sums_path.write_text(
+            f"{artifact_verify.hash_file(hap_path)}  {hap_path.name}\n",
+            encoding="utf-8",
+        )
+        specs = artifact_verify.archive_specs("ohos", VERSION, repo_root=self.root)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = artifact_verify.verify_specs(specs, strict=True, repo_root=self.root)
+        self.assertEqual(summary.failed, 0)
+        self.assertEqual(summary.hashed, 1)
+
+        bad_stamp = self.root / "bad-stamp.hap"
+        self._write_ohos_hap(bad_stamp, stamp_override=(b"f" * 64) + b"\n")
+        self.assertTrue(any("digest mismatch" in e for e in artifact_verify.verify_ohos_hap(bad_stamp)))
+
+        bad_orient = self.root / "bad-orient.hap"
+        self._write_ohos_hap(bad_orient, orientation="portrait")
+        self.assertTrue(any("auto_rotation_landscape" in e for e in artifact_verify.verify_ohos_hap(bad_orient)))
+
+        bad_save = self.root / "bad-save.hap"
+        self._write_ohos_hap(
+            bad_save,
+            extra_entries={"resources/rawfile/wolf_data/Save/SaveData01.sav": b"player"},
+        )
+        self.assertTrue(any("forbidden save artifact" in e for e in artifact_verify.verify_ohos_hap(bad_save)))
+
+        bad_undeclared = self.root / "bad-undeclared.hap"
+        self._write_ohos_hap(
+            bad_undeclared,
+            extra_entries={"resources/rawfile/wolf_data/extra.dat": b"extra"},
+        )
+        self.assertTrue(any("undeclared asset" in e for e in artifact_verify.verify_ohos_hap(bad_undeclared)))
+
+        (self.root / "tools").mkdir()
+        (self.root / "tools/release_audit.py").write_text("# synthetic\n", encoding="utf-8")
+        opts = SimpleNamespace(version=VERSION)
+        completed = subprocess.CompletedProcess([], 0, "RELEASE_AUDIT_OK files=2\n", "")
+        with mock.patch.object(artifact_verify.subprocess, "run", return_value=completed) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    artifact_verify.run_release_audit_for_profiles(
+                        ("ohos",), opts, strict=True, repo_root=self.root,
+                    ),
+                    0,
+                )
+        cmd = run.call_args.args[0]
+        self.assertIn("--platform", cmd)
+        self.assertIn("ohos-shell", cmd)
+        self.assertIn(str(hap_path.parent), cmd)

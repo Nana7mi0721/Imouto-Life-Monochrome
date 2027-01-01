@@ -399,6 +399,7 @@ mod imp {
     #[no_mangle]
     pub extern "C" fn wolf_shell_ios_main() -> i32 {
         catch_ffi_panic("wolf_shell_ios_main", 1, || {
+            crate::lifecycle::install_panic_hook();
             let data_root = data_root_dir();
             let home = home_dir();
             let opts = build_ios_launch_options(data_root.clone(), &home);

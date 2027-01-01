@@ -682,15 +682,19 @@ extern "C" void wolf_ios_present_export_picker(const char *source_path,
             WolfReportErrorAsync(request_id, @"待导出的存档备份超过 64 MiB 上限。");
             return;
         }
+        NSString *sourceExt = source.pathExtension.lowercaseString;
+        BOOL sourceIsSav = [sourceExt isEqualToString:@"sav"];
+        NSString *defaultExt = sourceIsSav ? @".sav" : @".zip";
         NSString *fileName = name.length
                 ? [name componentsSeparatedByString:@"\\"].lastObject.lastPathComponent
                 : nil;
         if (!fileName.length || [fileName isEqualToString:@"."]
                 || [fileName isEqualToString:@".."]) {
-            fileName = @"ImoutoLife-saves.zip";
+            fileName = sourceIsSav ? @"ImoutoLife-save.sav" : @"ImoutoLife-saves.zip";
         }
-        if (![fileName.lowercaseString hasSuffix:@".zip"]) {
-            fileName = [fileName stringByAppendingString:@".zip"];
+        NSString *lowerFileName = fileName.lowercaseString;
+        if (![lowerFileName hasSuffix:@".sav"] && ![lowerFileName hasSuffix:@".zip"]) {
+            fileName = [fileName stringByAppendingString:defaultExt];
         }
         NSString *tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
                 [NSString stringWithFormat:@"ImoutoLife-export-%@", NSUUID.UUID.UUIDString]];

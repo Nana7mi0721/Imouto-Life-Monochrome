@@ -26,6 +26,10 @@ use staging::NativeResMgr;
 
 const MAX_NAPI_STRING_BYTES: usize = 64 * 1024;
 
+pub(crate) fn on_target_fps_changed(fps: u32) {
+    runtime().set_target_fps(fps);
+}
+
 static mut XCOMPONENT_CALLBACK: ffi::OH_NativeXComponent_Callback =
     ffi::OH_NativeXComponent_Callback {
         OnSurfaceCreated: Some(on_surface_created),
@@ -425,6 +429,55 @@ unsafe extern "C" fn napi_deliver_picker_result(
 }
 
 #[allow(unsafe_code)]
+unsafe extern "C" fn napi_notify_memory_level(
+    env: ffi::napi_env,
+    info: ffi::napi_callback_info,
+) -> ffi::napi_value {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut argc: usize = 1;
+        let mut argv: [ffi::napi_value; 1] = [ptr::null_mut()];
+        // SAFETY: `env`, `info`, and stack buffers match `napi_get_cb_info` contract.
+        if unsafe {
+            ffi::napi_get_cb_info(
+                env,
+                info,
+                &mut argc,
+                argv.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } != ffi::NAPI_OK
+            || argc < 1
+        {
+            return;
+        }
+        let mut level: i32 = 0;
+        // SAFETY: `argv[0]` was populated by `napi_get_cb_info` since `argc >= 1`.
+        if unsafe { ffi::napi_get_value_int32(env, argv[0], &mut level) } == ffi::NAPI_OK {
+            runtime().on_memory_level(level);
+        }
+    }));
+    // SAFETY: Called synchronously on the ArkTS JS thread.
+    unsafe { napi_undefined(env) }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn napi_notify_back_pressed(
+    env: ffi::napi_env,
+    _info: ffi::napi_callback_info,
+) -> ffi::napi_value {
+    let consumed = catch_unwind(AssertUnwindSafe(|| runtime().on_back_pressed())).unwrap_or(false);
+    let mut out: ffi::napi_value = ptr::null_mut();
+    // SAFETY: `env` is a valid NAPI environment inside a synchronous ArkTS callback.
+    if unsafe { ffi::napi_get_boolean(env, consumed, &mut out) } == ffi::NAPI_OK {
+        out
+    } else {
+        // SAFETY: Fallback executed synchronously on the ArkTS JS thread.
+        unsafe { napi_undefined(env) }
+    }
+}
+
+#[allow(unsafe_code)]
 unsafe extern "C" fn napi_get_status_json(
     env: ffi::napi_env,
     _info: ffi::napi_callback_info,
@@ -471,6 +524,8 @@ unsafe extern "C" fn init_module(env: ffi::napi_env, exports: ffi::napi_value) -
             prop_desc(c"startStagingAndGame", Some(napi_start_staging_and_game)),
             prop_desc(c"pollPickerRequest", Some(napi_poll_picker_request)),
             prop_desc(c"deliverPickerResult", Some(napi_deliver_picker_result)),
+            prop_desc(c"notifyMemoryLevel", Some(napi_notify_memory_level)),
+            prop_desc(c"notifyBackPressed", Some(napi_notify_back_pressed)),
             prop_desc(c"getStatusJson", Some(napi_get_status_json)),
             prop_desc(c"getDiagnosticsJson", Some(napi_get_status_json)),
         ];

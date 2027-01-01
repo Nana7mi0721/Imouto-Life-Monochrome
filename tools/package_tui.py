@@ -173,6 +173,14 @@ PROFILES: dict[str, Profile] = {
         needs_data=True,
         native_dry_run=True,
     ),
+    "ohos": Profile(
+        "ohos",
+        "HarmonyOS NEXT arm64 未签名 HAP",
+        "wolf-shell HarmonyOS NEXT 未签名 HAP（--profile release-dist，含 pruned media.pak 与 SHA256SUMS.txt）",
+        "tools/build-shell-ohos.sh",
+        needs_data=True,
+        native_dry_run=True,
+    ),
     "ios": Profile(
         "ios",
         "iOS 纯 Rust Metal 壳：Actions + 本地注入",
@@ -228,6 +236,7 @@ MACROS: dict[str, tuple[str, ...]] = {
     "all": ("cli", *RELEASE),
     "release-four": (*RELEASE, "linux"),
     "release-all": (*RELEASE, *artifact_verify.DESKTOP),
+    "harmony": ("ohos",),
 }
 
 ALL_PROFILE_CHOICES = tuple(PROFILES) + tuple(MACROS) + ("verify",)
@@ -1276,6 +1285,32 @@ def build_commands(profile_name: str, opts: Options, bash: str) -> list[Command]
         )
         return commands
 
+    if profile_name == "ohos":
+        script_path = to_posix_path(REPO_ROOT / profile.script)
+        args = [
+            bash,
+            script_path,
+            "--build-unsigned-hap",
+            "--profile",
+            "release-dist",
+            "--game-data",
+            data_root,
+        ]
+        reusable_pak = None if opts.force else find_reusable_media_pak(version, opts)
+        if reusable_pak is not None:
+            args.extend(["--media-pak", shell_path(reusable_pak)])
+        if opts.dry_run:
+            args.append("--dry-run")
+        commands.append(
+            Command(
+                "ohos",
+                profile.title,
+                args,
+                native_dry_run=profile.native_dry_run,
+            )
+        )
+        return commands
+
     if profile_name == "ios":
         engine_out = expected_ios_engine_ipa(opts)
         actions_args = [
@@ -1615,6 +1650,25 @@ def preflight(
         if saves:
             errors.append(
                 "Android 输出目录含玩家存档或备份，拒绝覆盖: " + ", ".join(saves[:5])
+            )
+
+    if "ohos" in profile_names:
+        ohos_rust_target = rust_target_installed("aarch64-unknown-linux-ohos")
+        if ohos_rust_target is True:
+            print("Rust 目标: aarch64-unknown-linux-ohos [OK]")
+        elif ohos_rust_target is False:
+            warnings.append(
+                "未安装 Rust 目标 aarch64-unknown-linux-ohos；需要执行 "
+                "rustup target add aarch64-unknown-linux-ohos。"
+            )
+        ohos_dir = WORK_OUT / "dist/shell-ohos" / opts.version
+        ohos_hap = ohos_dir / f"ImoutoLife-{opts.version}-shell-ohos-arm64-full-unsigned.hap"
+        if ohos_hap.exists() and not opts.force:
+            errors.append(f"OHOS 输出已存在且未加 --force: {rel(ohos_hap)}")
+        saves = _scan_player_saves(ohos_dir)
+        if saves:
+            errors.append(
+                "OHOS 输出目录含玩家存档或备份，拒绝覆盖: " + ", ".join(saves[:5])
             )
 
     def check_injection_data(
@@ -2463,6 +2517,32 @@ def interactive_options(
             opts.linux_binary = prompt("可信 wolf-shell 路径（旁需 build.json，留空沿用默认）") or opts.linux_binary
     if opts.verify_only:
         return opts
+    if profile_name == "ohos":
+        script_path = to_posix_path(REPO_ROOT / profile.script)
+        args = [
+            bash,
+            script_path,
+            "--build-unsigned-hap",
+            "--profile",
+            "release-dist",
+            "--game-data",
+            data_root,
+        ]
+        reusable_pak = None if opts.force else find_reusable_media_pak(version, opts)
+        if reusable_pak is not None:
+            args.extend(["--media-pak", shell_path(reusable_pak)])
+        if opts.dry_run:
+            args.append("--dry-run")
+        commands.append(
+            Command(
+                "ohos",
+                profile.title,
+                args,
+                native_dry_run=profile.native_dry_run,
+            )
+        )
+        return commands
+
     if profile_name == "ios":
         opts.ios_ref = prompt(
             "iOS Actions 触发分支/标签（留空=当前分支）", opts.ios_ref
@@ -2546,6 +2626,7 @@ def _print_advanced_menu(ui: UI) -> None:
         ("7", "linux         Linux / SteamOS AppImage + tar.gz", "green"),
         ("8", "release-all   Windows 上复用已核验 macos + linux，执行三端并严格校验五端", "bold green"),
         ("9", "release-four  Windows ZIP 与 NSIS、Android、iOS、Linux 双包", "bold green"),
+        ("h", "ohos          HarmonyOS NEXT arm64 未签名 HAP (release-dist)", "green"),
         ("a", "all           cli + windows + android + ios", "bold cyan"),
         ("m", "media-stage   预生成 / 核验 WOLFDLT1 v2 无损媒体 staging", "magenta"),
         ("d", "diagnose      环境体检与仓库隐私路径审计（release_audit --repo-scan）", "white"),
@@ -2579,6 +2660,7 @@ def _advanced_menu_loop(
         "7": "linux",
         "8": "release-all",
         "9": "release-four",
+        "h": "ohos",
         "a": "all",
         "m": "media-stage",
     }
@@ -2614,7 +2696,7 @@ def _advanced_menu_loop(
             continue
         profile_name = menu_map.get(choice)
         if profile_name is None:
-            print("无效选择，请输入 1-9、a、m、d、n、r、c、l 或 0。")
+            print("无效选择，请输入 1-9、h、a、m、d、n、r、c、l 或 0。")
             continue
         local = interactive_options(profile_name, opts, config)
         if local is None:
@@ -2751,6 +2833,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "  python tools/package_tui.py --profile release-all --verify-only --linux-runtime-file FILE\n"
             "  python tools/package_tui.py --profile windows --skip-build --yes\n"
             "  python tools/package_tui.py --profile android --verify --yes\n"
+            "  python tools/package_tui.py --profile ohos --dry-run\n"
             "  python tools/package_tui.py --profile ios --dry-run\n"
             "  python tools/package_tui.py --profile ios-inject --ios-ipa <ipa>"
         ),

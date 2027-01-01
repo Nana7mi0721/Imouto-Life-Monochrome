@@ -180,24 +180,6 @@ find_ndk() {
         fi
     done
 
-    if found="$(pick_latest_ndk_glob "/d/Program/Android/Sdk/ndk" "")"; then
-        printf '%s\n' "$found"
-        return 0
-    fi
-
-    for raw in "${PROGRAMDATA:-}"; do
-        [ -n "$raw" ] || continue
-        if found="$(pick_latest_ndk_glob "$(to_posix_path "$raw")/android-sdk/ndk" "")"; then
-            printf '%s\n' "$found"
-            return 0
-        fi
-    done
-
-    if found="$(pick_latest_ndk_glob "/d/ProgramData/android-sdk/ndk" "")"; then
-        printf '%s\n' "$found"
-        return 0
-    fi
-
     if [ -n "${LOCALAPPDATA:-}" ]; then
         if found="$(pick_latest_ndk_glob "$(to_posix_path "$LOCALAPPDATA")/Android/Sdk/ndk" "")"; then
             printf '%s\n' "$found"
@@ -205,9 +187,13 @@ find_ndk() {
         fi
     fi
 
-    if found="$(pick_latest_ndk_glob "$REPO/work/out/tools" "android-ndk")"; then
-        printf '%s\n' "$found"
-        return 0
+    if [ -n "${HOME:-}" ]; then
+        for sdk_dir in "$(to_posix_path "$HOME")/Android/Sdk" "$(to_posix_path "$HOME")/Library/Android/sdk"; do
+            if found="$(pick_latest_ndk_glob "$sdk_dir/ndk" "")"; then
+                printf '%s\n' "$found"
+                return 0
+            fi
+        done
     fi
 
     return 1
@@ -227,10 +213,8 @@ error: Android NDK was not found.
 Searched in order:
   1. $ANDROID_NDK_HOME / $ANDROID_NDK_ROOT
   2. $ANDROID_SDK_ROOT/ndk/* / $ANDROID_HOME/ndk/*
-  3. /d/Program/Android/Sdk/ndk/*
-  4. $PROGRAMDATA/android-sdk/ndk/* / /d/ProgramData/android-sdk/ndk/*
-  5. $LOCALAPPDATA/Android/Sdk/ndk/*
-  6. work/out/tools/android-ndk*
+  3. $LOCALAPPDATA/Android/Sdk/ndk/*
+  4. $HOME/Android/Sdk/ndk/* / $HOME/Library/Android/sdk/ndk/*
 EOF
     exit 1
 fi

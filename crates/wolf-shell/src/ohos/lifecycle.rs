@@ -9,7 +9,8 @@
 //!   The render thread NEVER blocks waiting on the ArkTS thread.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -20,6 +21,7 @@ use wolf_render::{fit_scale, integer_scale, Renderer, ScaleMode};
 
 use crate::cli::{EntryMode, LaunchOptions, ScalePreset};
 use crate::config::CONFIG_FILENAME;
+use crate::frame_pacing::{available_fps_tiers, RefreshPlatform};
 use crate::mobile_host::{
     self, MobilePickerAction, MobilePickerKind, MobilePickerOutcome, MobileStartupError,
     SafeAreaInsets,
@@ -46,6 +48,74 @@ const MAX_SAFE_AREA_DPI: f32 = 2048.0;
 const MAX_COMMANDS_PER_FRAME: usize = 64;
 const ATTACH_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const ATTACH_BACKOFF_MAX: Duration = Duration::from_millis(500);
+const BACK_DEDUP_WINDOW: Duration = Duration::from_millis(80);
+// `AbilityConstant.MemoryLevel` values from OpenHarmony SDK `@ohos.app.ability.AbilityConstant.d.ts`:
+// LOW (1) and CRITICAL (2) since API 9; BACKGROUND_LOW (5) and BACKGROUND_CRITICAL (6) since API 24.
+const MEMORY_LEVEL_LOW: i32 = 1;
+const MEMORY_LEVEL_CRITICAL: i32 = 2;
+const MEMORY_LEVEL_BACKGROUND_LOW: i32 = 5;
+const MEMORY_LEVEL_BACKGROUND_CRITICAL: i32 = 6;
+
+fn should_trim_for_memory_level(level: i32) -> bool {
+    matches!(
+        level,
+        MEMORY_LEVEL_LOW
+            | MEMORY_LEVEL_CRITICAL
+            | MEMORY_LEVEL_BACKGROUND_LOW
+            | MEMORY_LEVEL_BACKGROUND_CRITICAL
+    )
+}
+
+fn should_handle_back_press(last: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(prev) = *last {
+        if now.saturating_duration_since(prev) < BACK_DEDUP_WINDOW {
+            return false;
+        }
+    }
+    *last = Some(now);
+    true
+}
+
+/// Removes `path` only when it is a direct, non-symlink regular file child of
+/// `<cache_dir>/import_tmp` and `<cache_dir>/import_tmp` itself is a non-symlink directory.
+pub(crate) fn cleanup_import_tmp_file_in(cache_dir: &Path, path: &Path) -> bool {
+    if !crate::platform::harmony::is_clean_sandbox_path(cache_dir)
+        || !crate::platform::harmony::is_clean_sandbox_path(path)
+    {
+        return false;
+    }
+    let import_dir = cache_dir.join("import_tmp");
+    if path.parent() != Some(import_dir.as_path()) {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Ok(dir_meta) = fs::symlink_metadata(&import_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let target = import_dir.join(file_name);
+    let Ok(meta) = fs::symlink_metadata(&target) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    fs::remove_file(&target).is_ok()
+}
+
+fn cleanup_registered_import_tmp(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let Some(sandbox) = crate::platform::harmony::registered_sandbox() else {
+        return;
+    };
+    let _ = cleanup_import_tmp_file_in(&sandbox.cache_dir, Path::new(path));
+}
 
 fn attach_backoff_duration(consecutive_failures: u32) -> Option<Duration> {
     if consecutive_failures == 0 {
@@ -203,6 +273,8 @@ enum HostCommand {
     },
     SafeArea(SafeAreaPixels),
     Foreground(bool),
+    BackPressed,
+    SetTargetFps(u32),
     Vsync {
         timestamp_ns: i64,
         generation: u64,
@@ -315,6 +387,7 @@ pub fn runtime() -> &'static OhosHostRuntime {
 
 impl OhosHostRuntime {
     fn spawn() -> Self {
+        crate::lifecycle::install_panic_hook();
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let picker_queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -411,6 +484,29 @@ impl OhosHostRuntime {
         let _ = self.tx.send(HostCommand::Foreground(active));
     }
 
+    pub fn on_memory_level(&self, level: i32) {
+        if should_trim_for_memory_level(level) {
+            log::warn(&format!("MemoryLevel({level}) requesting cache trim"));
+            mobile_host::lock_host_bridge().notify_memory_warning();
+            let _ = self.tx.send(HostCommand::Wake);
+        }
+    }
+
+    pub fn on_back_pressed(&self) -> bool {
+        let ready = {
+            let snap = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            snap.stage == "ready"
+        };
+        if !ready {
+            return false;
+        }
+        self.tx.send(HostCommand::BackPressed).is_ok()
+    }
+
+    pub fn set_target_fps(&self, fps: u32) {
+        let _ = self.tx.send(HostCommand::SetTargetFps(fps));
+    }
+
     pub fn on_vsync(&self, timestamp_ns: i64, generation: u64) {
         let _ = self.tx.send(HostCommand::Vsync {
             timestamp_ns,
@@ -450,6 +546,9 @@ impl OhosHostRuntime {
     }
 
     pub fn deliver_picker_result(&self, request_id: u64, path: String, status: i32) {
+        if status != mobile_host::IOS_PICKER_STATUS_OK {
+            cleanup_registered_import_tmp(&path);
+        }
         mobile_host::deliver_ios_picker_callback(request_id, path, status);
         let _ = self.tx.send(HostCommand::Wake);
     }
@@ -550,6 +649,10 @@ fn render_thread_main(
     let mut pending_vsync = false;
     let mut pending_vsync_ts: Option<i64> = None;
     let mut step_clock = FrameStepClock::default();
+    let mut last_back_handled_at: Option<Instant> = None;
+    let mut active_import_tmp: Option<PathBuf> = None;
+    let mut applied_vsync_fps: Option<u32> = None;
+    let mut vsync_tiers_synced = false;
 
     let mut vsync = OhosVsync::new();
     let mut vsync_fallback = vsync.is_none();
@@ -816,6 +919,8 @@ fn render_thread_main(
                             }
                             session = Some(new_session);
                             last_viewport_key = None;
+                            applied_vsync_fps = None;
+                            vsync_tiers_synced = false;
                             {
                                 let mut snap = status.lock().unwrap_or_else(|p| p.into_inner());
                                 snap.stage = "ready".to_owned();
@@ -941,6 +1046,23 @@ fn render_thread_main(
                         step_clock.reset();
                     }
                 }
+                HostCommand::BackPressed => {
+                    if let Some(s) = session.as_mut() {
+                        if should_handle_back_press(&mut last_back_handled_at, Instant::now()) {
+                            let _outcome = s.handle_android_back();
+                            had_input = true;
+                        }
+                    }
+                }
+                HostCommand::SetTargetFps(fps) => {
+                    if applied_vsync_fps != Some(fps) {
+                        if let Some(v) = vsync.as_mut() {
+                            if v.set_expected_frame_rate(fps) {
+                                applied_vsync_fps = Some(fps);
+                            }
+                        }
+                    }
+                }
                 HostCommand::Vsync {
                     timestamp_ns,
                     generation,
@@ -951,6 +1073,17 @@ fn render_thread_main(
                         vsync.as_mut().is_some_and(|v| v.mark_fired(generation))
                     };
                     if accepted && foreground && active_window.is_some() && session.is_some() {
+                        if !vsync_tiers_synced {
+                            if let (Some(v), Some(s)) = (vsync.as_mut(), session.as_mut()) {
+                                if let Some(hz) = v.period_hz() {
+                                    let tiers =
+                                        available_fps_tiers(RefreshPlatform::Harmony, &[hz]);
+                                    s.set_available_fps_tiers(tiers);
+                                    applied_vsync_fps = None;
+                                    vsync_tiers_synced = true;
+                                }
+                            }
+                        }
                         pending_vsync = true;
                         pending_vsync_ts = Some(timestamp_ns);
                     }
@@ -974,10 +1107,40 @@ fn render_thread_main(
             }
             for outcome in picker_outcomes {
                 match outcome {
-                    MobilePickerOutcome::Import(res) => s.handle_saf_import_result(res),
+                    MobilePickerOutcome::Import(res) => {
+                        let staged_path = res.staged_path.clone();
+                        if let Some(prev) = active_import_tmp.take() {
+                            if staged_path.as_ref() != Some(&prev) {
+                                cleanup_registered_import_tmp(&prev.to_string_lossy());
+                            }
+                        }
+                        s.handle_saf_import_result(res);
+                        if let Some(path) = staged_path {
+                            if s.overlay.modal.is_some() {
+                                active_import_tmp = Some(path);
+                            } else {
+                                cleanup_registered_import_tmp(&path.to_string_lossy());
+                            }
+                        }
+                    }
                     MobilePickerOutcome::Export(res) => s.handle_saf_export_result(res),
                 }
                 had_input = true;
+            }
+            if let Some(path) = active_import_tmp.as_ref() {
+                if s.overlay.modal.is_none() {
+                    let path_str = path.to_string_lossy().into_owned();
+                    active_import_tmp = None;
+                    cleanup_registered_import_tmp(&path_str);
+                }
+            }
+            if !vsync_fallback && applied_vsync_fps != Some(s.effective_target_fps) {
+                let target_fps = s.effective_target_fps;
+                if let Some(v) = vsync.as_mut() {
+                    if v.set_expected_frame_rate(target_fps) {
+                        applied_vsync_fps = Some(target_fps);
+                    }
+                }
             }
             if let Some(action) = s.take_pending_saf_action() {
                 queue_picker_action(s, &picker_queue, action);
@@ -1135,6 +1298,9 @@ fn render_thread_main(
         );
     }
 
+    if let Some(path) = active_import_tmp.take() {
+        cleanup_registered_import_tmp(&path.to_string_lossy());
+    }
     if let Some(s) = session.as_mut() {
         s.save_config_best_effort();
     }
@@ -1279,5 +1445,80 @@ mod tests {
             ..StatusSnapshot::default()
         })
         .contains("\\u0000"));
+    }
+
+    #[test]
+    fn should_trim_for_memory_level_matches_low_and_critical_levels() {
+        assert!(!should_trim_for_memory_level(0)); // MODERATE
+        assert!(should_trim_for_memory_level(MEMORY_LEVEL_LOW));
+        assert!(should_trim_for_memory_level(MEMORY_LEVEL_CRITICAL));
+        assert!(!should_trim_for_memory_level(3)); // UI_HIDDEN
+        assert!(!should_trim_for_memory_level(4)); // BACKGROUND_MODERATE
+        assert!(should_trim_for_memory_level(MEMORY_LEVEL_BACKGROUND_LOW));
+        assert!(should_trim_for_memory_level(
+            MEMORY_LEVEL_BACKGROUND_CRITICAL
+        ));
+    }
+
+    #[test]
+    fn should_handle_back_press_deduplicates_within_window() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_handle_back_press(&mut last, t0));
+        assert!(!should_handle_back_press(
+            &mut last,
+            t0 + Duration::from_millis(30)
+        ));
+        assert!(should_handle_back_press(&mut last, t0 + BACK_DEDUP_WINDOW));
+    }
+
+    #[test]
+    fn cleanup_import_tmp_file_in_enforces_prefix_and_no_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "wolf_ohos_import_cleanup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let import_dir = cache_dir.join("import_tmp");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&import_dir).expect("create import_tmp");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+
+        let valid_file = import_dir.join("1_123_save.sav");
+        let outside_file = outside_dir.join("keep.sav");
+        let sibling_dir = cache_dir.join("import_tmp_evil");
+        fs::create_dir_all(&sibling_dir).expect("create sibling");
+        let sibling_file = sibling_dir.join("keep.sav");
+        fs::write(&valid_file, b"tmp").expect("write valid");
+        fs::write(&outside_file, b"keep").expect("write outside");
+        fs::write(&sibling_file, b"keep").expect("write sibling");
+
+        assert!(!cleanup_import_tmp_file_in(&cache_dir, &outside_file));
+        assert!(!cleanup_import_tmp_file_in(&cache_dir, &sibling_file));
+        assert!(!cleanup_import_tmp_file_in(
+            &cache_dir,
+            &import_dir.join("../outside/keep.sav")
+        ));
+        assert!(outside_file.is_file());
+        assert!(sibling_file.is_file());
+
+        #[cfg(unix)]
+        {
+            let link_path = import_dir.join("link.sav");
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+            assert!(!cleanup_import_tmp_file_in(&cache_dir, &link_path));
+            assert!(outside_file.is_file());
+            assert!(link_path.symlink_metadata().is_ok());
+        }
+
+        assert!(cleanup_import_tmp_file_in(&cache_dir, &valid_file));
+        assert!(!valid_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

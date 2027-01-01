@@ -1670,6 +1670,153 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertEqual(len(errors_real), 1, msg=errors_real)
         self.assertTrue(errors_real[0].startswith("megabyte.txt:2: personal email:"), msg=errors_real)
 
+    def _make_retail_system_sav_bytes(self) -> bytes:
+        retail = REPO_ROOT / "work/Data/Save/System.sav"
+        if retail.is_file() and sha256(retail) == release_audit.RETAIL_SYSTEM_SAV_SHA256:
+            return retail.read_bytes()
+        retail_backup = REPO_ROOT / "work/out/retail_saves/System.sav"
+        if retail_backup.is_file() and sha256(retail_backup) == release_audit.RETAIL_SYSTEM_SAV_SHA256:
+            return retail_backup.read_bytes()
+        self.skipTest("retail System.sav fixture unavailable for exact SHA-256 test")
+
+    def _write_ohos_shell_hap(
+        self,
+        hap_path: Path,
+        *,
+        orientation: str | None = "auto_rotation_landscape",
+        system_sav_bytes: bytes | None = None,
+        so_bytes: bytes | None = None,
+        manifest_override: bytes | None = None,
+        stamp_override: bytes | None = None,
+        extra_entries: dict[str, bytes] | None = None,
+        omit: set[str] | None = None,
+    ) -> None:
+        import json
+
+        omit = omit or set()
+        if system_sav_bytes is None:
+            system_sav_bytes = self._make_retail_system_sav_bytes()
+        if so_bytes is None:
+            so_bytes = self._make_elf(183, ei_class=2, ei_data=1)
+        ability: dict[str, object] = {"name": "EntryAbility"}
+        if orientation is not None:
+            ability["orientation"] = orientation
+        module_json = json.dumps(
+            {"module": {"name": "entry", "mainElement": "EntryAbility", "abilities": [ability]}}
+        ).encode("utf-8")
+
+        data_files: dict[str, bytes] = {
+            "BasicData/CommonEvent.dat": b"common-event-data",
+            "Save/System.sav": system_sav_bytes,
+            "media.pak": b"PAK",
+        }
+        sorted_rels = sorted(data_files)
+        manifest_bytes = manifest_override
+        if manifest_bytes is None:
+            manifest_bytes = ("\n".join(sorted_rels) + "\n").encode("utf-8")
+        stamp_bytes = stamp_override
+        if stamp_bytes is None:
+            digest = hashlib.sha256()
+            for rel in sorted_rels:
+                digest.update(rel.encode("utf-8"))
+                digest.update(b"\0")
+                digest.update(data_files[rel])
+                digest.update(b"\0")
+            stamp_bytes = (digest.hexdigest() + "\n").encode("utf-8")
+
+        entries: dict[str, bytes] = {
+            "libs/arm64-v8a/libwolf_shell.so": so_bytes,
+            "module.json": module_json,
+            "resources/rawfile/wolf_data/_wolf_manifest.txt": manifest_bytes,
+            "resources/rawfile/wolf_data/_wolf_stamp.txt": stamp_bytes,
+        }
+        for rel, body in data_files.items():
+            entries[f"resources/rawfile/wolf_data/{rel}"] = body
+        if extra_entries:
+            entries.update(extra_entries)
+        with zipfile.ZipFile(hap_path, "w") as archive:
+            for arcname, body in entries.items():
+                if arcname in omit:
+                    continue
+                archive.writestr(arcname, body)
+
+    def test_ohos_shell_valid_hap_passes_dir_and_cli_flag(self) -> None:
+        ohos_dir = self.root / "ohos-ok"
+        ohos_dir.mkdir()
+        hap = ohos_dir / "ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap"
+        self._write_ohos_shell_hap(hap)
+        self._write_sums(ohos_dir, [hap.name])
+
+        errors, stats = self.audit(ohos_dir, "ohos-shell")
+        self.assertEqual(errors, [], msg=errors)
+        self.assertEqual(stats["archives"], 1)
+        self.assertEqual(stats["hashed"], 1)
+        self.assertEqual(release_audit.main(["--ohos-hap", str(hap)]), 0)
+        self.assertEqual(
+            release_audit.main(["--dist", str(ohos_dir), "--platform", "ohos-shell"]), 0
+        )
+
+    def test_ohos_shell_rejects_redline_and_save_violations(self) -> None:
+        retail_bytes = self._make_retail_system_sav_bytes()
+        cases = (
+            ("missing-orientation", {"orientation": None}, "auto_rotation_landscape"),
+            ("portrait-orientation", {"orientation": "portrait"}, "portrait"),
+            (
+                "contains-savedata",
+                {"extra_entries": {"resources/rawfile/wolf_data/Save/SaveData01.sav": b"player"}},
+                "forbidden save artifact",
+            ),
+            (
+                "contains-prev-and-bg",
+                {
+                    "extra_entries": {
+                        "resources/rawfile/wolf_data/Save/System.sav.prev": b"prev",
+                        "resources/rawfile/wolf_data/Save/_bg_resume.sav": b"bg",
+                    }
+                },
+                "forbidden save artifact",
+            ),
+            (
+                "system-sav-hash-mismatch",
+                {"system_sav_bytes": b"tampered-system-sav"},
+                "SHA-256 mismatch",
+            ),
+            (
+                "non-aarch64-so",
+                {"so_bytes": self._make_elf(0x3E)},
+                "not AArch64",
+            ),
+            (
+                "stamp-mismatch",
+                {"stamp_override": (b"0" * 64) + b"\n"},
+                "digest mismatch",
+            ),
+            (
+                "undeclared-rawfile",
+                {"extra_entries": {"resources/rawfile/wolf_data/extra.bin": b"x"}},
+                "not declared in _wolf_manifest.txt",
+            ),
+            (
+                "keystore-in-hap",
+                {"extra_entries": {"signing/debug.keystore": b"secret"}},
+                "signing keystore",
+            ),
+        )
+        for name, kwargs, expected in cases:
+            with self.subTest(case=name):
+                out = self.root / f"ohos-{name}"
+                out.mkdir()
+                hap = out / "ImoutoLife-0.2.0-shell-ohos-arm64-full-unsigned.hap"
+                if "system_sav_bytes" not in kwargs:
+                    kwargs = dict(kwargs, system_sav_bytes=retail_bytes)
+                self._write_ohos_shell_hap(hap, **kwargs)
+                self._write_sums(out, [hap.name])
+                errors, _ = self.audit(out, "ohos-shell")
+                self.assertTrue(
+                    any(expected in e for e in errors),
+                    msg=f"expected {expected!r} in {errors}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

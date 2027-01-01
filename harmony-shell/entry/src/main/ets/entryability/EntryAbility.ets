@@ -226,8 +226,6 @@ export default class EntryAbility extends UIAbility {
         levelName = 'OTHER';
         break;
     }
-    // libwolf_shell.so exports no memory-trim NAPI and EntryAbility holds no disposable
-    // ArkTS cache; never release live window objects or block the main thread here.
     hilog.warn(
       LOG_DOMAIN,
       LOG_TAG,
@@ -235,6 +233,11 @@ export default class EntryAbility extends UIAbility {
       level,
       levelName
     );
+    try {
+      wolfShell.notifyMemoryLevel(level);
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'notifyMemoryLevel(%{public}d) failed: %{public}s', level, String(err));
+    }
   }
 
   onForeground(): void {

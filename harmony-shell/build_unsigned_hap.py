@@ -43,6 +43,15 @@ EXCLUDED_FONTS_LOWER = frozenset(name.casefold() for name in EXCLUDED_FONTS)
 RETAIL_SYSTEM_SAV_SHA256 = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
 SAVEDATA_RE = re.compile(r"^savedata.*\.sav$", re.IGNORECASE)
 CMD_META_RE = re.compile(r'[&|^%!<>";\r\n\0]')
+SUPPORTED_PROFILES = ("debug", "release", "release-dist")
+
+
+def hvigor_build_mode(profile: str) -> str:
+    if profile == "debug":
+        return "debug"
+    if profile in ("release", "release-dist"):
+        return "release"
+    raise ValueError(f"Unsupported profile: {profile!r}")
 
 
 def sha256_file(path: Path) -> str:
@@ -402,6 +411,10 @@ def build_rust_so(cargo: str, sdk_root: Path, profile: str) -> Path:
     ]
     if profile == "release":
         cmd.append("--release")
+    elif profile == "release-dist":
+        cmd.extend(["--profile", "release-dist"])
+    elif profile != "debug":
+        raise ValueError(f"Unsupported Rust profile: {profile!r}")
 
     print(f"==> Building wolf-shell ({profile}) for {TARGET}")
     result = subprocess.run(
@@ -472,8 +485,7 @@ def validate_no_cmd_metacharacters(values: list[str]) -> None:
 
 
 def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path, profile: str = "release") -> Path:
-    if profile not in ("debug", "release"):
-        raise ValueError(f"Unsupported hvigor profile: {profile!r}")
+    build_mode = hvigor_build_mode(profile)
     env = os.environ.copy()
     # HarmonyOS CLT expects DEVECO_SDK_HOME pointing at `<clt>/sdk` (parent of `default/openharmony`).
     deveco_sdk = (
@@ -494,7 +506,7 @@ def run_hvigor_unsigned(hvigorw: Path, sdk_root: Path, profile: str = "release")
         "-p",
         "product=default",
         "-p",
-        f"buildMode={profile}",
+        f"buildMode={build_mode}",
         "--no-daemon",
     ]
     direct = find_bundled_node_and_hvigor_js(hvigorw)
@@ -569,7 +581,12 @@ def publish_to_dist(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build unsigned OHOS HAP")
-    parser.add_argument("--profile", choices=("debug", "release"), default="release")
+    parser.add_argument(
+        "--profile",
+        choices=SUPPORTED_PROFILES,
+        default="release",
+        help="Rust profile for libwolf_shell.so (debug, release, or release-dist; release-dist maps to hvigor buildMode=release)",
+    )
     parser.add_argument("--game-data", default=None, help="Path to game Data directory to bundle under rawfile/wolf_data")
     parser.add_argument("--media-pak", default=None, help="Path to pruned media.pak to embed (default: work/out/android/media.pak when present)")
     parser.add_argument("--no-media-pak", action="store_true", help="Bundle loose media files instead of pruned media.pak")

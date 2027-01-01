@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -53,7 +54,7 @@ TEXT_SUFFIXES = {
     ".yaml",
     ".yml",
 }
-ARCHIVE_SUFFIXES = {".apk", ".ipa", ".zip"}
+ARCHIVE_SUFFIXES = {".apk", ".hap", ".ipa", ".zip"}
 EXPORT_PACK_SUFFIXES = {".pck"}
 LARGE_TEXT_THRESHOLD = 2 * 1024 * 1024
 FORBIDDEN_EXPORT_MARKERS = (b"addons/godot_ai", b"_mcp_game_helper")
@@ -180,6 +181,18 @@ PE_MZ_MAGIC = b"MZ"
 PE_SIGNATURE = b"PE\x00\x00"
 PE_MACHINE_AMD64 = 0x8664
 PE_HEADER_READ_LIMIT = 1024 * 1024
+RETAIL_SYSTEM_SAV_SHA256 = "aaf62fc54c1df1ee63f3e5338b05ec349476346ec1a42b532c8cba0e3b3d888d"
+OHOS_SHELL_HAP_GLOB = "ImoutoLife-*-shell-ohos-arm64*.hap"
+OHOS_SHELL_NATIVE_SO_ENTRY = "libs/arm64-v8a/libwolf_shell.so"
+OHOS_SHELL_MODULE_JSON_ENTRY = "module.json"
+OHOS_SHELL_RAWFILE_PREFIX = "resources/rawfile/wolf_data/"
+OHOS_SHELL_MANIFEST_ENTRY = "resources/rawfile/wolf_data/_wolf_manifest.txt"
+OHOS_SHELL_STAMP_ENTRY = "resources/rawfile/wolf_data/_wolf_stamp.txt"
+OHOS_SHELL_SYSTEM_SAV_ENTRY = "resources/rawfile/wolf_data/Save/System.sav"
+OHOS_SHELL_META_FILES = frozenset({"_wolf_manifest.txt", "_wolf_stamp.txt"})
+OHOS_SHELL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OHOS_SHELL_REQUIRED_ORIENTATION = "auto_rotation_landscape"
+MAX_OHOS_MODULE_JSON_BYTES = 1024 * 1024
 ELF_MAGIC = b"\x7fELF"
 ELF_CLASS_64 = 2
 ELF_DATA_LSB = 1
@@ -1237,6 +1250,244 @@ def _verify_ios_ipa(
         )
 
 
+def _sha256_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    digest = hashlib.sha256()
+    with archive.open(info) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_ohos_shell_hap(
+    archive: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    relative: str,
+    errors: list[str],
+) -> None:
+    entries = {
+        info.filename.replace("\\", "/"): info
+        for info in infos
+        if not info.filename.endswith("/")
+    }
+    so_info = entries.get(OHOS_SHELL_NATIVE_SO_ENTRY)
+    if so_info is None or so_info.file_size <= 0:
+        errors.append(
+            f"{relative}: OHOS shell HAP missing non-empty {OHOS_SHELL_NATIVE_SO_ENTRY}"
+        )
+    else:
+        try:
+            with archive.open(so_info) as stream:
+                so_header = stream.read(64)
+        except (KeyError, OSError, RuntimeError) as error:
+            errors.append(
+                f"{relative}: cannot read {OHOS_SHELL_NATIVE_SO_ENTRY}: {error}"
+            )
+        else:
+            _verify_elf_aarch64(
+                so_header,
+                f"{relative}!{OHOS_SHELL_NATIVE_SO_ENTRY}",
+                errors,
+            )
+
+    module_info = entries.get(OHOS_SHELL_MODULE_JSON_ENTRY)
+    if module_info is None or module_info.file_size <= 0:
+        errors.append(
+            f"{relative}: OHOS shell HAP missing non-empty {OHOS_SHELL_MODULE_JSON_ENTRY}"
+        )
+    else:
+        try:
+            raw_module = _read_zip_bounded(
+                archive, module_info, MAX_OHOS_MODULE_JSON_BYTES
+            )
+            module_doc = json.loads(raw_module.decode("utf-8"))
+        except Exception as error:
+            errors.append(
+                f"{relative}: invalid {OHOS_SHELL_MODULE_JSON_ENTRY} in HAP: {error}"
+            )
+        else:
+            module_obj = module_doc.get("module") if isinstance(module_doc, dict) else None
+            abilities = module_obj.get("abilities") if isinstance(module_obj, dict) else None
+            if not isinstance(abilities, list) or not abilities:
+                errors.append(
+                    f"{relative}: {OHOS_SHELL_MODULE_JSON_ENTRY} missing non-empty module.abilities"
+                )
+            else:
+                main_element = module_obj.get("mainElement")
+                has_landscape = False
+                for ability in abilities:
+                    if not isinstance(ability, dict):
+                        continue
+                    orientation = ability.get("orientation")
+                    if isinstance(orientation, str):
+                        if "portrait" in orientation.lower():
+                            errors.append(
+                                f"{relative}: {OHOS_SHELL_MODULE_JSON_ENTRY} ability "
+                                f"{ability.get('name')!r} has forbidden portrait orientation: {orientation!r}"
+                            )
+                        if orientation == OHOS_SHELL_REQUIRED_ORIENTATION:
+                            has_landscape = True
+                    if main_element and ability.get("name") == main_element:
+                        if orientation != OHOS_SHELL_REQUIRED_ORIENTATION:
+                            errors.append(
+                                f"{relative}: {OHOS_SHELL_MODULE_JSON_ENTRY} main ability "
+                                f"{main_element!r} must set orientation={OHOS_SHELL_REQUIRED_ORIENTATION!r} "
+                                f"(got {orientation!r})"
+                            )
+                if not has_landscape:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MODULE_JSON_ENTRY} missing required "
+                        f"orientation={OHOS_SHELL_REQUIRED_ORIENTATION!r}"
+                    )
+
+    sys_info = entries.get(OHOS_SHELL_SYSTEM_SAV_ENTRY)
+    if sys_info is None or sys_info.file_size <= 0:
+        errors.append(
+            f"{relative}: OHOS shell HAP missing non-empty {OHOS_SHELL_SYSTEM_SAV_ENTRY}"
+        )
+    else:
+        try:
+            actual_sha = _sha256_zip_entry(archive, sys_info)
+        except (KeyError, OSError, RuntimeError) as error:
+            errors.append(
+                f"{relative}: cannot read {OHOS_SHELL_SYSTEM_SAV_ENTRY}: {error}"
+            )
+        else:
+            if actual_sha != RETAIL_SYSTEM_SAV_SHA256:
+                errors.append(
+                    f"{relative}: {OHOS_SHELL_SYSTEM_SAV_ENTRY} SHA-256 mismatch: "
+                    f"{actual_sha} != {RETAIL_SYSTEM_SAV_SHA256}"
+                )
+
+    flagged_rawfiles: set[str] = set()
+    for name in sorted(entries):
+        if not name.startswith(OHOS_SHELL_RAWFILE_PREFIX):
+            continue
+        rel_in_data = name[len(OHOS_SHELL_RAWFILE_PREFIX) :]
+        if (
+            _is_forbidden_save_name(name)
+            or rel_in_data.casefold().endswith(".prev")
+            or (
+                rel_in_data.casefold().startswith("save/")
+                and rel_in_data != "Save/System.sav"
+            )
+        ):
+            flagged_rawfiles.add(name)
+            errors.append(
+                f"{relative}: OHOS shell HAP contains forbidden save artifact: {name}"
+            )
+
+    manifest_rels: list[str] | None = None
+    manifest_info = entries.get(OHOS_SHELL_MANIFEST_ENTRY)
+    if manifest_info is None or manifest_info.file_size <= 0:
+        errors.append(
+            f"{relative}: OHOS shell HAP missing non-empty {OHOS_SHELL_MANIFEST_ENTRY}"
+        )
+    else:
+        try:
+            manifest_text = _read_zip_bounded(
+                archive, manifest_info, 16 * 1024 * 1024
+            ).decode("utf-8")
+        except Exception as error:
+            errors.append(
+                f"{relative}: invalid {OHOS_SHELL_MANIFEST_ENTRY}: {error}"
+            )
+        else:
+            seen_rels: set[str] = set()
+            parsed: list[str] = []
+            valid_manifest = True
+            for lineno, raw_line in enumerate(manifest_text.splitlines(), 1):
+                rel_path = raw_line.strip()
+                if not rel_path:
+                    continue
+                path_error = _validate_staging_rel_path(rel_path)
+                if path_error is not None:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY}:{lineno}: {path_error}"
+                    )
+                    valid_manifest = False
+                    continue
+                if rel_path in OHOS_SHELL_META_FILES:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY}:{lineno}: "
+                        f"forbidden meta entry in manifest: {rel_path}"
+                    )
+                    valid_manifest = False
+                    continue
+                if rel_path in seen_rels:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY}:{lineno}: "
+                        f"duplicate manifest entry: {rel_path}"
+                    )
+                    valid_manifest = False
+                    continue
+                seen_rels.add(rel_path)
+                parsed.append(rel_path)
+                if f"{OHOS_SHELL_RAWFILE_PREFIX}{rel_path}" not in entries:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY}:{lineno}: "
+                        f"declared asset missing from HAP: {OHOS_SHELL_RAWFILE_PREFIX}{rel_path}"
+                    )
+                    valid_manifest = False
+            if not parsed:
+                errors.append(
+                    f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY} contains no file entries"
+                )
+                valid_manifest = False
+            else:
+                if "Save/System.sav" not in seen_rels:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_MANIFEST_ENTRY} missing Save/System.sav"
+                    )
+                for name in sorted(entries):
+                    if not name.startswith(OHOS_SHELL_RAWFILE_PREFIX) or name in flagged_rawfiles:
+                        continue
+                    rel_in_data = name[len(OHOS_SHELL_RAWFILE_PREFIX) :]
+                    if rel_in_data in OHOS_SHELL_META_FILES:
+                        continue
+                    if rel_in_data not in seen_rels:
+                        errors.append(
+                            f"{relative}: HAP contains asset under {OHOS_SHELL_RAWFILE_PREFIX} "
+                            f"not declared in _wolf_manifest.txt: {name}"
+                        )
+            if valid_manifest:
+                manifest_rels = sorted(parsed)
+
+    stamp_info = entries.get(OHOS_SHELL_STAMP_ENTRY)
+    if stamp_info is None or stamp_info.file_size <= 0:
+        errors.append(
+            f"{relative}: OHOS shell HAP missing non-empty {OHOS_SHELL_STAMP_ENTRY}"
+        )
+    else:
+        try:
+            stamp_text = _read_zip_bounded(archive, stamp_info, 4096).decode("utf-8")
+        except Exception as error:
+            errors.append(
+                f"{relative}: invalid {OHOS_SHELL_STAMP_ENTRY}: {error}"
+            )
+        else:
+            stamp_body = stamp_text[:-1] if stamp_text.endswith("\n") else stamp_text
+            if OHOS_SHELL_SHA256_RE.fullmatch(stamp_body) is None:
+                errors.append(
+                    f"{relative}: {OHOS_SHELL_STAMP_ENTRY} must be a single 64-hex SHA-256 line: {stamp_text!r}"
+                )
+            elif manifest_rels is not None:
+                digest = hashlib.sha256()
+                for rel_path in manifest_rels:
+                    entry_info = entries[f"{OHOS_SHELL_RAWFILE_PREFIX}{rel_path}"]
+                    digest.update(rel_path.encode("utf-8"))
+                    digest.update(b"\0")
+                    with archive.open(entry_info) as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    digest.update(b"\0")
+                expected_stamp = digest.hexdigest()
+                if stamp_body != expected_stamp:
+                    errors.append(
+                        f"{relative}: {OHOS_SHELL_STAMP_ENTRY} digest mismatch: "
+                        f"stamp={stamp_body[:12]}, expected={expected_stamp[:12]}"
+                    )
+
+
 def _audit_archive(
     path: Path,
     relative: str,
@@ -1257,6 +1508,8 @@ def _audit_archive(
                 _verify_ios_shell_ipa(archive, infos, relative, errors)
             elif platform == "android-shell" and path.suffix.lower() == ".apk":
                 _verify_android_shell_apk(archive, infos, relative, errors)
+            elif platform == "ohos-shell" and path.suffix.lower() == ".hap":
+                _verify_ohos_shell_hap(archive, infos, relative, errors)
             for info in infos:
                 name = info.filename.replace("\\", "/")
                 if (
@@ -1619,6 +1872,22 @@ def _audit_path(
             for apk in path.glob("*.apk"):
                 if apk.name not in listed:
                     errors.append("SHA256SUMS.txt does not cover Android APK")
+    elif platform == "ohos-shell":
+        haps = sorted(
+            item for item in path.glob(OHOS_SHELL_HAP_GLOB) if item.is_file()
+        )
+        if not haps:
+            errors.append(
+                f"OHOS shell release has no matching HAP ({OHOS_SHELL_HAP_GLOB})"
+            )
+        manifest = path / "SHA256SUMS.txt"
+        if not manifest.is_file():
+            errors.append("OHOS shell release missing: SHA256SUMS.txt")
+        else:
+            listed = _checksum_listed_relpaths(manifest)
+            for hap in path.glob("*.hap"):
+                if hap.name not in listed:
+                    errors.append("SHA256SUMS.txt does not cover OHOS HAP")
     elif platform == "ios":
         if not any(
             any(path.glob(pattern)) for pattern in IOS_FULL_IPA_GLOBS
@@ -1741,6 +2010,7 @@ def main(argv: list[str] | None = None) -> int:
             "windows-archive",
             "android",
             "android-shell",
+            "ohos-shell",
             "ios",
             "ios-shell",
             "macos-shell",
@@ -1748,6 +2018,10 @@ def main(argv: list[str] | None = None) -> int:
             "generic",
         ),
         default="generic",
+    )
+    parser.add_argument(
+        "--ohos-hap",
+        help="HarmonyOS NEXT .hap file to audit under ohos-shell rules",
     )
     parser.add_argument("--repo-scan", action="store_true")
     parser.add_argument(
@@ -1770,6 +2044,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.verify_android_signing and (args.platform != "android-shell" or not args.dist):
         parser.error("--verify-android-signing requires --platform android-shell and --dist")
+    if args.ohos_hap and args.platform not in ("generic", "ohos-shell"):
+        parser.error("--ohos-hap requires --platform ohos-shell")
     if (args.linux_binary is not None or args.runtime_file is not None or args.system_save is not None) and args.platform != "linux-shell":
         parser.error("Linux input options require --platform linux-shell")
     if (args.macos_build_number is not None or args.macos_sign or args.macos_notarize) and args.platform != "macos-shell":
@@ -1826,6 +2102,8 @@ def main(argv: list[str] | None = None) -> int:
             _audit_path(path, args.platform, errors, stats)
             if args.verify_android_signing and not errors:
                 _verify_android_signing(path, errors)
+    if args.ohos_hap:
+        _audit_path(Path(args.ohos_hap).resolve(), "ohos-shell", errors, stats)
     if args.repo_scan:
         errors.extend(_repo_scan(Path(__file__).resolve().parent.parent))
 

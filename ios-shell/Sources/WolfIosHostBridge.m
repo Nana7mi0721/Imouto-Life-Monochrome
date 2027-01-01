@@ -4,9 +4,15 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_lastSafeLeft = -1;
@@ -233,33 +239,190 @@ static BOOL WolfIsRegularNonSymlinkFile(NSString *path) {
     return YES;
 }
 
+static const int kWolfMaxSweepDepth = 16;
+
+// Removes a non-symlink directory tree relative to `parentFd` without following
+// symlinks. Aborts without unlinking anything in a directory if a symlink or
+// non-regular/non-directory entry is present.
+static BOOL WolfRemoveDirectoryTreeAtFd(int parentFd,
+        const char *name,
+        int depth,
+        BOOL checkIdentity,
+        dev_t expectedDev,
+        ino_t expectedIno) {
+    if (parentFd < 0
+            || name == NULL
+            || name[0] == '\0'
+            || strcmp(name, ".") == 0
+            || strcmp(name, "..") == 0
+            || strchr(name, '/') != NULL
+            || depth > kWolfMaxSweepDepth) {
+        return NO;
+    }
+    int dirFd = openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirFd < 0) {
+        return NO;
+    }
+    struct stat dirStat;
+    if (fstat(dirFd, &dirStat) != 0
+            || !S_ISDIR(dirStat.st_mode)
+            || (checkIdentity
+                && (dirStat.st_dev != expectedDev || dirStat.st_ino != expectedIno))) {
+        close(dirFd);
+        return NO;
+    }
+    DIR *dir = fdopendir(dirFd);
+    if (dir == NULL) {
+        close(dirFd);
+        return NO;
+    }
+    // `closedir(dir)` owns and closes `dirFd` from here on.
+    int scanFd = dirfd(dir);
+    if (scanFd < 0) {
+        closedir(dir);
+        return NO;
+    }
+
+    NSMutableArray<NSData *> *childNames = [NSMutableArray array];
+    BOOL ok = YES;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (entry == NULL) {
+            if (errno != 0) {
+                ok = NO;
+            }
+            break;
+        }
+        const char *entryName = entry->d_name;
+        if (strcmp(entryName, ".") == 0 || strcmp(entryName, "..") == 0) {
+            continue;
+        }
+        if (entryName[0] == '\0' || strchr(entryName, '/') != NULL) {
+            ok = NO;
+            break;
+        }
+        struct stat entryStat;
+        if (fstatat(scanFd, entryName, &entryStat, AT_SYMLINK_NOFOLLOW) != 0) {
+            ok = NO;
+            break;
+        }
+        if (S_ISLNK(entryStat.st_mode)
+                || (!S_ISREG(entryStat.st_mode) && !S_ISDIR(entryStat.st_mode))) {
+            ok = NO;
+            break;
+        }
+        [childNames addObject:[NSData dataWithBytes:entryName length:strlen(entryName) + 1]];
+    }
+
+    if (ok) {
+        for (NSData *childData in childNames) {
+            const char *childName = (const char *)childData.bytes;
+            struct stat entryStat;
+            if (fstatat(scanFd, childName, &entryStat, AT_SYMLINK_NOFOLLOW) != 0
+                    || S_ISLNK(entryStat.st_mode)) {
+                ok = NO;
+                break;
+            }
+            if (S_ISDIR(entryStat.st_mode)) {
+                if (!WolfRemoveDirectoryTreeAtFd(
+                        scanFd, childName, depth + 1, YES, entryStat.st_dev, entryStat.st_ino)) {
+                    ok = NO;
+                    break;
+                }
+            } else if (S_ISREG(entryStat.st_mode)) {
+                if (unlinkat(scanFd, childName, 0) != 0) {
+                    ok = NO;
+                    break;
+                }
+            } else {
+                ok = NO;
+                break;
+            }
+        }
+    }
+
+    closedir(dir);
+    if (!ok) {
+        return NO;
+    }
+    return unlinkat(parentFd, name, AT_REMOVEDIR) == 0;
+}
+
 static void WolfSweepStalePickerTempFiles(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSFileManager *manager = [NSFileManager defaultManager];
         NSString *tempDir = NSTemporaryDirectory();
-        NSArray<NSString *> *names = [manager contentsOfDirectoryAtPath:tempDir error:nil];
+        if (tempDir.length == 0) {
+            return;
+        }
+        // Canonicalize NSTemporaryDirectory() and remove any trailing slash before O_NOFOLLOW.
+        char tempResolved[PATH_MAX];
+        const char *rawTempFs = tempDir.fileSystemRepresentation;
+        if (rawTempFs == NULL || realpath(rawTempFs, tempResolved) == NULL) {
+            return;
+        }
+        NSString *resolvedTempDir = [manager stringWithFileSystemRepresentation:tempResolved
+                                                                        length:strlen(tempResolved)];
+        if (resolvedTempDir.length == 0) {
+            return;
+        }
+        int tempFd = open(tempResolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (tempFd < 0) {
+            return;
+        }
+
+        NSArray<NSString *> *names = [manager contentsOfDirectoryAtPath:resolvedTempDir error:nil];
         NSDate *now = [NSDate date];
+        time_t nowEpoch = time(NULL);
         NSTimeInterval maxAge = 24.0 * 60.0 * 60.0;
         for (NSString *name in names) {
-            if (![name hasPrefix:@"ImoutoLife-import-"] && ![name hasPrefix:@"ImoutoLife-export-"]) {
+            BOOL isImport = [name hasPrefix:@"ImoutoLife-import-"];
+            BOOL isExport = [name hasPrefix:@"ImoutoLife-export-"];
+            if (!isImport && !isExport) {
                 continue;
             }
-            NSString *fullPath = [tempDir stringByAppendingPathComponent:name];
-            if (!WolfIsRegularNonSymlinkFile(fullPath)) {
-                continue;
-            }
-            NSDictionary<NSFileAttributeKey, id> *attributes =
-                [manager attributesOfItemAtPath:fullPath error:nil];
-            NSDate *modified = attributes[NSFileModificationDate];
-            if (modified != nil && [now timeIntervalSinceDate:modified] > maxAge) {
-                if (WolfIsRegularNonSymlinkFile(fullPath)) {
-                    const char *fsPath = fullPath.fileSystemRepresentation;
-                    if (fsPath != NULL) {
-                        unlink(fsPath);
+            NSString *fullPath = [resolvedTempDir stringByAppendingPathComponent:name];
+            if (isImport) {
+                if (!WolfIsRegularNonSymlinkFile(fullPath)) {
+                    continue;
+                }
+                NSDictionary<NSFileAttributeKey, id> *attributes =
+                    [manager attributesOfItemAtPath:fullPath error:nil];
+                NSDate *modified = attributes[NSFileModificationDate];
+                if (modified != nil && [now timeIntervalSinceDate:modified] > maxAge) {
+                    if (WolfIsRegularNonSymlinkFile(fullPath)) {
+                        const char *fsPath = fullPath.fileSystemRepresentation;
+                        if (fsPath != NULL) {
+                            unlink(fsPath);
+                        }
                     }
                 }
+                continue;
+            }
+            if (name.length <= [@"ImoutoLife-export-" length]) {
+                continue;
+            }
+            const char *entryName = name.fileSystemRepresentation;
+            if (entryName == NULL
+                    || entryName[0] == '\0'
+                    || strcmp(entryName, ".") == 0
+                    || strcmp(entryName, "..") == 0
+                    || strchr(entryName, '/') != NULL) {
+                continue;
+            }
+            struct stat lst;
+            if (fstatat(tempFd, entryName, &lst, AT_SYMLINK_NOFOLLOW) != 0
+                    || S_ISLNK(lst.st_mode)
+                    || !S_ISDIR(lst.st_mode)) {
+                continue;
+            }
+            if (nowEpoch != (time_t)-1 && difftime(nowEpoch, lst.st_mtime) > maxAge) {
+                (void)WolfRemoveDirectoryTreeAtFd(
+                    tempFd, entryName, 0, YES, lst.st_dev, lst.st_ino);
             }
         }
+        close(tempFd);
     });
 }
 

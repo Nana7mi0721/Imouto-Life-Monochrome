@@ -288,7 +288,7 @@ mod tests {
         {
             assert_eq!(CurrentPlatform::NAME, "harmony");
             const { assert!(CurrentPlatform::IS_MOBILE) };
-            assert_eq!(CurrentPlatform::REFRESH_PLATFORM, RefreshPlatform::Android);
+            assert_eq!(CurrentPlatform::REFRESH_PLATFORM, RefreshPlatform::Harmony);
             assert!(!CurrentPlatform::uses_native_desktop_dialog());
             assert!(!CurrentPlatform::supports_window_icon());
             assert!(!CurrentPlatform::persists_window_rect());

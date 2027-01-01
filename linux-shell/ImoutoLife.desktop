@@ -5,3 +5,4 @@ Exec=/bin/sh -c "p=\\$0; case \\$p in file://*) p=\\${p#file://};; esac; dir=\\$
 Icon=ImoutoLife
 Terminal=false
 Categories=Game;
+StartupWMClass=wolf-shell

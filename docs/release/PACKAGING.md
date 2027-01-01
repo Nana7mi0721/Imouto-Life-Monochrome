@@ -382,7 +382,7 @@ NSIS 安装包。发布前可额外运行 `python tools/release_audit.py --repo-
 
 ### 8.4 NSIS 安装版
 
-安装脚本模板是 `tools/package/ImoutoLife.nsi.in`，由
+安装脚本模板由 `tools/package-shell.sh` 内的 `write_shell_nsis_template()` 生成，再由
 `tools/package/render_nsis.py` 注入实际路径、版本、发布者、版权和图标；
 安装包图标来自 `tools/package/icon_windows.ico`（16/24/32/48/64/128/256）。
 

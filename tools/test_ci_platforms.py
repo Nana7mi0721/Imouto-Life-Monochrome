@@ -85,6 +85,7 @@ class PlatformCiTests(unittest.TestCase):
             "macos-check": "macos-15",
             "android-check": "ubuntu-latest",
             "ios-check": "macos-15",
+            "ohos-check": "ubuntu-latest",
             "tooling-and-audit": "ubuntu-latest",
         })
         for key, job in self.jobs.items():
@@ -124,8 +125,8 @@ class PlatformCiTests(unittest.TestCase):
         self.assertEqual(self.plan("check-and-test"), [
             CHECKOUT, RUST, CACHE,
             "cargo fmt --all -- --check",
-            "cargo clippy --workspace --all-targets -- -D warnings",
-            "cargo test --workspace --no-fail-fast -- --show-output",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "cargo test --workspace --locked --no-fail-fast -- --show-output",
         ])
 
     def test_ios_checks_only_the_device_library(self):
@@ -134,6 +135,14 @@ class PlatformCiTests(unittest.TestCase):
         self.assertEqual(self.plan("ios-check"), [
             CHECKOUT, RUST,
             "cargo check --target aarch64-apple-ios -p wolf-shell --lib --locked",
+        ])
+
+    def test_ohos_checks_only_the_device_library(self):
+        self.assertEqual(self.inputs("ohos-check", RUST),
+                         {"toolchain": "stable", "targets": "aarch64-unknown-linux-ohos"})
+        self.assertEqual(self.plan("ohos-check"), [
+            CHECKOUT, RUST,
+            "cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib --locked",
         ])
 
     def shell(self, script, *, cwd=ROOT, ok=True, **env):
@@ -228,20 +237,32 @@ class PlatformCiTests(unittest.TestCase):
         ios = ("<string>UIInterfaceOrientationLandscapeLeft</string>\n"
                "<string>UIInterfaceOrientationLandscapeRight</string>\n"
                "<key>CADisableMinimumFrameDurationOnPhone</key>\n")
+        ohos = '"orientation": "auto_rotation_landscape"\n'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = root / "android-shell/app/src/main/AndroidManifest.xml"
             plist = root / "ios-shell/Info.plist"
+            module = root / "harmony-shell/entry/src/main/module.json5"
             manifest.parent.mkdir(parents=True)
             plist.parent.mkdir()
-            cases = [(android, ios, True), ("", ios, False), (android * 2, ios, False),
-                     (android + 'android:screenOrientation="sensorPortrait"', ios, False),
-                     (android, ios + "UIInterfaceOrientationPortrait", False)]
-            cases.extend((android, ios.replace(item, ""), False) for item in ios.splitlines())
-            for manifest_text, plist_text, valid in cases:
-                with self.subTest(android=manifest_text, ios=plist_text):
+            module.parent.mkdir(parents=True)
+            cases = [
+                (android, ios, ohos, True),
+                ("", ios, ohos, False),
+                (android * 2, ios, ohos, False),
+                (android + 'android:screenOrientation="sensorPortrait"', ios, ohos, False),
+                (android, ios + "UIInterfaceOrientationPortrait", ohos, False),
+                (android, ios, "", False),
+                (android, ios, ohos * 2, False),
+                (android, ios, ohos + '"orientation": "portrait"\n', False),
+                (android, ios, ohos + '"orientation": "auto_rotation_portrait"\n', False),
+            ]
+            cases.extend((android, ios.replace(item, ""), ohos, False) for item in ios.splitlines())
+            for manifest_text, plist_text, module_text, valid in cases:
+                with self.subTest(android=manifest_text, ios=plist_text, ohos=module_text):
                     manifest.write_bytes(manifest_text.encode())
                     plist.write_bytes(plist_text.encode())
+                    module.write_bytes(module_text.encode())
                     self.shell(guard, cwd=root, ok=valid)
 
 

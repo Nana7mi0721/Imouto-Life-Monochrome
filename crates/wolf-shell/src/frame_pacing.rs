@@ -31,6 +31,8 @@ pub enum RefreshPlatform {
     Android,
     /// iOS (`wolf-shell` + `wgpu` Metal).
     Ios,
+    /// HarmonyOS NEXT (`wolf-shell` + `OH_NativeXComponent` / `OH_NativeVSync`).
+    Harmony,
 }
 
 /// Returns the current host's [`RefreshPlatform`].
@@ -111,8 +113,9 @@ impl RefreshCap {
 /// Computes the sorted, ascending FPS tiers offered to the user for `platform`.
 ///
 /// * `Desktop`: always `60`; adds `90` when `max_hz >= 88.5`; adds `120` when `max_hz >= 118.5`.
-/// * `Android`: always `60`; adds `90` only when a reported mode lies in `[88.5, 91.5]`;
-///   adds `120` only when a reported mode is `>= 118.5` (never offers `90` on 60/120 LTPO panels).
+/// * `Android` / `Harmony`: always `60`; adds `90` only when a reported mode lies in
+///   `[88.5, 91.5]`; adds `120` only when a reported mode is `>= 118.5` (never offers `90`
+///   on 60/120 LTPO panels).
 /// * `Ios`: always `60`; on ProMotion (`max_hz >= 118.5`) offers `[60, 80, 120]`; never `90`.
 #[must_use]
 pub fn available_fps_tiers(platform: RefreshPlatform, reported_modes_hz: &[f32]) -> Vec<u32> {
@@ -133,7 +136,7 @@ pub fn available_fps_tiers(platform: RefreshPlatform, reported_modes_hz: &[f32])
             }
             tiers
         }
-        RefreshPlatform::Android => {
+        RefreshPlatform::Android | RefreshPlatform::Harmony => {
             let mut tiers = vec![60];
             if valid.iter().any(|&hz| (88.5..=91.5).contains(&hz)) {
                 tiers.push(90);
@@ -158,7 +161,7 @@ pub fn available_fps_tiers(platform: RefreshPlatform, reported_modes_hz: &[f32])
 pub fn default_target_fps(platform: RefreshPlatform, tiers: &[u32]) -> u32 {
     match platform {
         RefreshPlatform::Desktop => tiers.last().copied().unwrap_or(60),
-        RefreshPlatform::Android | RefreshPlatform::Ios => 60,
+        RefreshPlatform::Android | RefreshPlatform::Ios | RefreshPlatform::Harmony => 60,
     }
 }
 
@@ -281,7 +284,7 @@ pub fn render_interval_for_fps(effective_fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(effective_fps.max(1)))
 }
 
-/// Effective spin lead time: `0` on Android/iOS (VSync/Choreographer/CADisplayLink
+/// Effective spin lead time: `0` on Android/iOS/Harmony (VSync/Choreographer/CADisplayLink
 /// owns pacing, zero busy-wait); on desktop high refresh (`> 60` Hz) clamped to
 /// `base_lead.min(render_interval / 4)`; at desktop 60 Hz `base_lead` unchanged.
 #[must_use]
@@ -292,7 +295,9 @@ pub fn effective_spin_lead(
     base_lead: Duration,
 ) -> Duration {
     match platform {
-        RefreshPlatform::Android | RefreshPlatform::Ios => Duration::ZERO,
+        RefreshPlatform::Android | RefreshPlatform::Ios | RefreshPlatform::Harmony => {
+            Duration::ZERO
+        }
         RefreshPlatform::Desktop => {
             if target_fps > 60 {
                 base_lead.min(render_interval / 4)
@@ -655,6 +660,16 @@ mod fps_model_tests {
         assert_eq!(ios60, vec![60]);
         assert_eq!(default_target_fps(RefreshPlatform::Ios, &ios60), 60);
 
+        let harmony_full = available_fps_tiers(RefreshPlatform::Harmony, &[60.0, 90.0, 120.0]);
+        assert_eq!(harmony_full, vec![60, 90, 120]);
+        assert_eq!(
+            default_target_fps(RefreshPlatform::Harmony, &harmony_full),
+            60
+        );
+        let harmony_ltpo = available_fps_tiers(RefreshPlatform::Harmony, &[60.0, 120.0]);
+        assert_eq!(harmony_ltpo, vec![60, 120]);
+        assert_eq!(available_fps_tiers(RefreshPlatform::Harmony, &[]), vec![60]);
+
         assert_eq!(RefreshCap::parse("auto"), Some(RefreshCap::Auto));
         assert_eq!(RefreshCap::parse("120"), Some(RefreshCap::Hz120));
         assert_eq!(RefreshCap::parse("75"), None);
@@ -781,6 +796,16 @@ mod fps_model_tests {
             false,
         );
         assert_eq!(android_auto.target_fps, 60);
+        let harmony_auto = resolve_frame_rate(
+            RefreshPlatform::Harmony,
+            &[60, 90, 120],
+            RefreshCap::Auto,
+            FpsTier::High,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(harmony_auto.target_fps, 60);
     }
 
     #[test]
@@ -808,13 +833,17 @@ mod fps_model_tests {
             ),
             big_base
         );
-        // Android and iOS never busy-wait spin.
+        // Android, iOS, and Harmony never busy-wait spin.
         assert_eq!(
             effective_spin_lead(RefreshPlatform::Android, 120, i120, base),
             Duration::ZERO
         );
         assert_eq!(
             effective_spin_lead(RefreshPlatform::Ios, 80, i120, base),
+            Duration::ZERO
+        );
+        assert_eq!(
+            effective_spin_lead(RefreshPlatform::Harmony, 120, i120, base),
             Duration::ZERO
         );
     }

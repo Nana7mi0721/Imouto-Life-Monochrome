@@ -162,7 +162,8 @@ pub fn pick_file(
 ///
 /// `owner_hwnd` is retained for API compatibility with host callers; this crate
 /// enforces `#![deny(unsafe_code)]`, so the cross-platform `rfd::FileDialog`
-/// backend runs modally without borrowing a raw `HWND` via `unsafe`.
+/// backend attaches any parent window provided via [`with_parent_window`] or
+/// [`pick_file_with_parent`] without borrowing a raw `HWND` via `unsafe`.
 ///
 /// On Windows, the process working directory is captured before invoking the
 /// dialog and restored unconditionally on return so relative paths never drift.
@@ -172,6 +173,53 @@ pub fn pick_file_with_owner(
     owner_hwnd: Option<isize>,
 ) -> Result<Option<PathBuf>, String> {
     platform_impl::pick_file(kind, initial_dir, owner_hwnd)
+}
+
+/// Opens a native OS file picker parented to `parent` via safe `HasWindowHandle` /
+/// `HasDisplayHandle` bounds (zero `unsafe`), keeping the dialog above fullscreen
+/// or borderless windows.
+#[cfg(not(target_env = "ohos"))]
+pub fn pick_file_with_parent(
+    kind: FileDialogKind,
+    initial_dir: Option<&Path>,
+    parent: Option<&winit::window::Window>,
+) -> Result<Option<PathBuf>, String> {
+    platform_impl::pick_file_with_parent(kind, initial_dir, parent)
+}
+
+#[cfg(all(
+    not(target_env = "ohos"),
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+thread_local! {
+    static ACTIVE_PARENT_WINDOW: std::cell::RefCell<Option<std::sync::Arc<winit::window::Window>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Temporarily binds `parent` as the safe parent window for any nested
+/// [`pick_file_with_owner`] calls on the current thread, restoring the previous
+/// binding on return or unwind.
+#[cfg(not(target_env = "ohos"))]
+pub fn with_parent_window<R>(
+    parent: Option<&std::sync::Arc<winit::window::Window>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let prev = ACTIVE_PARENT_WINDOW
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), parent.cloned()));
+        let _restore = RestoreGuard::new(move || {
+            ACTIVE_PARENT_WINDOW.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        });
+        f()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = parent;
+        f()
+    }
 }
 
 #[cfg(any(
@@ -195,7 +243,64 @@ fn with_linux_portal<T>(
     target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
+const MAX_PORTAL_STDERR_BYTES: u64 = 4096;
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+const PORTAL_PROBE_TIMEOUT_MS: u64 = 800;
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+static PORTAL_AVAILABLE_CACHE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn cached_portal_availability(
+    cache: &std::sync::atomic::AtomicBool,
+    probe: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+
+    if cache.load(Ordering::Relaxed) {
+        return Some(true);
+    }
+    let result = probe();
+    if result == Some(true) {
+        cache.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn linux_portal_available() -> Option<bool> {
+    cached_portal_availability(&PORTAL_AVAILABLE_CACHE, probe_linux_portal_uncached)
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn probe_linux_portal_uncached() -> Option<bool> {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -219,7 +324,7 @@ fn linux_portal_available() -> Option<bool> {
             "/usr/bin/busctl",
             &[
                 "--user",
-                "--timeout=2s",
+                "--timeout=1s",
                 "get-property",
                 "org.freedesktop.portal.Desktop",
                 "/org/freedesktop/portal/desktop",
@@ -233,17 +338,34 @@ fn linux_portal_available() -> Option<bool> {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
         {
             Ok(child) => child,
             Err(_) => continue,
         };
         // Probe only the portal property, never open a window or print D-Bus addresses.
-        return poll_portal_probe(&mut child, Duration::from_secs(2));
+        return poll_portal_probe(&mut child, Duration::from_millis(PORTAL_PROBE_TIMEOUT_MS));
     }
     // Some minimal systems lack both optional probe utilities; keep the rfd backend usable.
     None
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn read_bounded_stderr(child: &mut std::process::Child) -> String {
+    use std::io::Read;
+
+    let Some(stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = stderr.take(MAX_PORTAL_STDERR_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(any(
@@ -261,32 +383,68 @@ fn poll_portal_probe(
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return portal_probe_availability(Some(status.success())),
+            Ok(Some(status)) => {
+                let stderr = if status.success() {
+                    String::new()
+                } else {
+                    read_bounded_stderr(child)
+                };
+                return portal_probe_result(Some(status.success()), &stderr);
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return portal_probe_availability(None);
+                return portal_probe_result(None, "");
             }
         }
     }
 }
 
-/// Only a confirmed portal interface maps to `Some(true)`; timeouts, probe errors,
-/// and non-zero probe exits return `None` so the caller falls back to `rfd::FileDialog`.
+/// Maps a probe exit status and bounded `stderr` output to portal availability.
+///
+/// Only a confirmed portal interface maps to `Some(true)`. Normal non-zero exits
+/// map to `Some(false)` **only** when `stderr` explicitly reports a missing D-Bus
+/// service signature (`ServiceUnknown`, `NameHasNoOwner`, `UnknownObject`).
+/// Timeouts, spawn failures, and unrecognized errors return `None` so callers fall
+/// back to `rfd::FileDialog`.
 #[cfg(any(
     test,
     target_os = "windows",
     target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
-fn portal_probe_availability(exit_success: Option<bool>) -> Option<bool> {
+fn portal_probe_result(exit_success: Option<bool>, stderr: &str) -> Option<bool> {
     match exit_success {
         Some(true) => Some(true),
+        Some(false) if is_missing_portal_dbus_error(stderr) => Some(false),
         Some(false) | None => None,
     }
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn is_missing_portal_dbus_error(stderr: &str) -> bool {
+    stderr.contains("ServiceUnknown")
+        || stderr.contains("NameHasNoOwner")
+        || stderr.contains("UnknownObject")
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn portal_probe_availability(exit_success: Option<bool>) -> Option<bool> {
+    portal_probe_result(exit_success, "")
 }
 
 /// RAII drop guard running a cleanup closure unconditionally on return or unwind.
@@ -339,20 +497,36 @@ mod platform_impl {
         initial_dir: Option<&Path>,
         _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
+        let scoped_parent = super::ACTIVE_PARENT_WINDOW.with(|slot| slot.borrow().clone());
+        pick_file_with_parent(kind, initial_dir, scoped_parent.as_deref())
+    }
+
+    pub(super) fn pick_file_with_parent(
+        kind: FileDialogKind,
+        initial_dir: Option<&Path>,
+        parent: Option<&winit::window::Window>,
+    ) -> Result<Option<PathBuf>, String> {
         if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
             super::with_linux_portal(super::linux_portal_available(), || {
-                select_file(kind, initial_dir)
+                select_file(kind, initial_dir, parent)
             })
         } else {
-            Ok(select_file(kind, initial_dir))
+            Ok(select_file(kind, initial_dir, parent))
         }
     }
 
-    fn select_file(kind: FileDialogKind, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    fn select_file(
+        kind: FileDialogKind,
+        initial_dir: Option<&Path>,
+        parent: Option<&winit::window::Window>,
+    ) -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let _cwd_guard = super::capture_cwd_guard();
 
         let mut dialog = rfd::FileDialog::new().set_title(dialog_title_for(&kind));
+        if let Some(window) = parent {
+            dialog = dialog.set_parent(window);
+        }
         if let Some(dir) = initial_dir.filter(|dir| dir.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
@@ -392,6 +566,15 @@ mod platform_impl {
         _owner_hwnd: Option<isize>,
     ) -> Result<Option<PathBuf>, String> {
         Err("native desktop file dialog is not used on mobile platforms".to_string())
+    }
+
+    #[cfg(not(target_env = "ohos"))]
+    pub(super) fn pick_file_with_parent(
+        kind: FileDialogKind,
+        initial_dir: Option<&Path>,
+        _parent: Option<&winit::window::Window>,
+    ) -> Result<Option<PathBuf>, String> {
+        pick_file(kind, initial_dir, None)
     }
 }
 
@@ -471,6 +654,68 @@ mod tests {
             );
             assert_eq!(result, Ok(Some(PathBuf::from("fallback/存档.sav"))));
         }
+    }
+
+    #[test]
+    fn portal_probe_result_maps_missing_dbus_signatures_only() {
+        for stderr in [
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name was not provided",
+            "Failed to get property version: NameHasNoOwner",
+            "org.freedesktop.DBus.Error.UnknownObject: /org/freedesktop/portal/desktop",
+        ] {
+            assert_eq!(portal_probe_result(Some(false), stderr), Some(false));
+        }
+
+        // Unknown stderr, empty stderr, and timeouts fall back to rfd (`None`).
+        for stderr in [
+            "",
+            "Failed to connect to user scope bus via local transport",
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.Timeout",
+        ] {
+            assert_eq!(portal_probe_result(Some(false), stderr), None);
+        }
+        assert_eq!(portal_probe_result(None, "ServiceUnknown"), None);
+        assert_eq!(
+            portal_probe_result(Some(true), "ServiceUnknown"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn portal_probe_cache_persists_only_confirmed_availability() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cache = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+
+        let r1 = cached_portal_availability(&cache, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(r1, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let r2 = cached_portal_availability(&cache, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(false)
+        });
+        assert_eq!(r2, Some(false));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let r3 = cached_portal_availability(&cache, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(true)
+        });
+        assert_eq!(r3, Some(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // Once confirmed, subsequent calls must not spawn another probe.
+        let r4 = cached_portal_availability(&cache, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            panic!("confirmed portal must be served from cache");
+        });
+        assert_eq!(r4, Some(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     fn decode_utf16_lossy(units: &[u16]) -> String {

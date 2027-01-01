@@ -702,6 +702,7 @@ pub mod platform {
     #[allow(unsafe_code)]
     pub fn android_main(app: AndroidApp) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::lifecycle::install_panic_hook();
             android_main_inner(app);
         }));
         if let Err(payload) = result {

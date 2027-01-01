@@ -40,7 +40,7 @@
 | `package/lossless_media.py` | 单图像无损编码/择优库 | 提供 PNG/JPG 的 VP8L 与 JPG 纯元数据剥离候选 |
 | `package/release_data.py` | 发行 Data 清单校验与 staging | 依据 `release-data.manifest` 安全复制与校验明文 Data 文件 |
 | `package/android_data.py` | Android 资产校验辅助 | Android Data manifest / APK 载荷校验辅助 |
-| `package/render_nsis.py` | NSIS 脚本渲染 | 由 `ImoutoLife.nsi.in` 渲染版本/图标/路径配置 |
+| `package/render_nsis.py` | NSIS 脚本渲染 | 渲染 `tools/package-shell.sh` 内 `write_shell_nsis_template()` 生成的 NSIS 模板（注入版本/图标/路径配置） |
 | `package/normalize_windows_integrity.sh` | 修复 Windows Low 完整性标签 | 在不提权前提下把 Low-IL 的 Setup 可执行文件改回 Medium，内容与哈希不变 |
 | `package/windows_version_language.py` | PE 版本资源语言修正 | 将 `RT_VERSION` 语言调整为简体中文（`0x0804`）并重算 PE checksum |
 | `package/make_windows_icon.py` | Windows 多帧 ICO 构建 | 从 `icon_windows.png` 生成九帧 ICO |
@@ -52,5 +52,5 @@
 
 - 打包与脚本单元测试：`tools/test_*.py` 与 `tools/package/test_*.py`（运行 `python -m unittest discover -s tools -p "test_*.py"` 与 `python -m unittest discover -s tools/package -p "test_*.py"`）。
 - 字节码与评审工具：`audit_bytecode.py`、`pack_review_bundle.py`、`pack_gemini_review.py`、`pack_offline_deps.py`、`split_review_bundle.py`。
-- `tools/package/`：打包模板文件（`ImoutoLife.nsi.in`、启动器模板、图标及 `release-data.manifest`、`text_cleanup_map.toml`）。
+- `tools/package/`：打包模板与辅助文件（启动器模板、图标及 `release-data.manifest`、`text_cleanup_map.toml`）。
 - `tools/re/`：逆向工程分析辅助工具（Ghidra 脚本、字节码解析等）。

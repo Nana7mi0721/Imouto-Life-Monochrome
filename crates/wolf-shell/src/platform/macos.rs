@@ -16,6 +16,10 @@ use crate::ui_state::OverlayState;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopCommand {
     OpenSettings,
+    Hide,
+    Minimize,
+    Close,
+    ToggleFullscreen,
     Quit,
     Consume,
 }
@@ -30,18 +34,33 @@ pub fn command_for_press(
     repeat: bool,
     overlay: &OverlayState,
 ) -> Option<DesktopCommand> {
-    if modifiers != ModifiersState::SUPER {
-        return None;
+    if modifiers == ModifiersState::SUPER {
+        return match key.as_ref() {
+            Key::Character(",")
+                if repeat || overlay.modal.is_some() || overlay.quick_settings.open =>
+            {
+                Some(DesktopCommand::Consume)
+            }
+            Key::Character(",") => Some(DesktopCommand::OpenSettings),
+            Key::Character("h" | "H") if repeat => Some(DesktopCommand::Consume),
+            Key::Character("h" | "H") => Some(DesktopCommand::Hide),
+            Key::Character("m" | "M") if repeat => Some(DesktopCommand::Consume),
+            Key::Character("m" | "M") => Some(DesktopCommand::Minimize),
+            Key::Character("w" | "W") if repeat => Some(DesktopCommand::Consume),
+            Key::Character("w" | "W") => Some(DesktopCommand::Close),
+            Key::Character("q" | "Q") if repeat => Some(DesktopCommand::Consume),
+            Key::Character("q" | "Q") => Some(DesktopCommand::Quit),
+            _ => None,
+        };
     }
-    match key.as_ref() {
-        Key::Character(",") if repeat || overlay.modal.is_some() || overlay.quick_settings.open => {
-            Some(DesktopCommand::Consume)
-        }
-        Key::Character(",") => Some(DesktopCommand::OpenSettings),
-        Key::Character("q" | "Q") if repeat => Some(DesktopCommand::Consume),
-        Key::Character("q" | "Q") => Some(DesktopCommand::Quit),
-        _ => None,
+    if modifiers == (ModifiersState::SUPER | ModifiersState::CONTROL) {
+        return match key.as_ref() {
+            Key::Character("f" | "F") if repeat => Some(DesktopCommand::Consume),
+            Key::Character("f" | "F") => Some(DesktopCommand::ToggleFullscreen),
+            _ => None,
+        };
     }
+    None
 }
 
 /// Ordered macOS system CJK font paths in descending priority.
@@ -146,5 +165,54 @@ impl PlatformServices for MacosPlatform {
         bridge_activity_paused: bool,
     ) -> bool {
         desktop::should_block_gpu_work(lifecycle_paused, bridge_suspended, bridge_activity_paused)
+    }
+}
+
+#[cfg(all(test, not(target_env = "ohos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_for_press_handles_standard_macos_window_shortcuts() {
+        let overlay = OverlayState::new();
+        let cmd = ModifiersState::SUPER;
+        let cmd_ctrl = ModifiersState::SUPER | ModifiersState::CONTROL;
+
+        for (ch, expected) in [
+            ("h", DesktopCommand::Hide),
+            ("H", DesktopCommand::Hide),
+            ("m", DesktopCommand::Minimize),
+            ("M", DesktopCommand::Minimize),
+            ("w", DesktopCommand::Close),
+            ("W", DesktopCommand::Close),
+        ] {
+            let key = Key::Character(ch.into());
+            assert_eq!(
+                command_for_press(&key, cmd, false, &overlay),
+                Some(expected)
+            );
+            assert_eq!(
+                command_for_press(&key, cmd, true, &overlay),
+                Some(DesktopCommand::Consume)
+            );
+            assert_eq!(command_for_press(&key, cmd_ctrl, false, &overlay), None);
+        }
+
+        for ch in ["f", "F"] {
+            let key = Key::Character(ch.into());
+            assert_eq!(
+                command_for_press(&key, cmd_ctrl, false, &overlay),
+                Some(DesktopCommand::ToggleFullscreen)
+            );
+            assert_eq!(
+                command_for_press(&key, cmd_ctrl, true, &overlay),
+                Some(DesktopCommand::Consume)
+            );
+            assert_eq!(command_for_press(&key, cmd, false, &overlay), None);
+            assert_eq!(
+                command_for_press(&key, cmd_ctrl | ModifiersState::SHIFT, false, &overlay),
+                None
+            );
+        }
     }
 }
