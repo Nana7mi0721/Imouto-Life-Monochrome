@@ -4925,7 +4925,7 @@ mod tests {
         with_pointer_app("title_fps", |app| {
             assert_eq!(
                 app.window_title_text(),
-                format!("{BASE_WINDOW_TITLE}    F4:Change Display / F8:Change Info")
+                format_idle_window_title(cfg!(target_os = "macos"))
             );
             let start = app.title_fps.since;
             for _ in 0..30 {
@@ -4945,10 +4945,16 @@ mod tests {
                 app.session.cycle_fps_tier();
             }
             let info = app.window_title_text();
-            assert!(info.contains("[ScreenFPS120/InnerFPS60]"));
-            assert!(info.contains("High Spec/Smooth(Change w/ F5)"));
-            assert!(info.contains("[120 FPS]"));
-            assert!(info.contains("F8:Change Info"));
+            assert_eq!(
+                info,
+                format_fps_window_title(
+                    120,
+                    60,
+                    "High Spec/Smooth",
+                    120,
+                    cfg!(target_os = "macos"),
+                )
+            );
             app.session.cycle_fps_tier();
             assert!(app.window_title_text().contains("[60 FPS]"));
 
