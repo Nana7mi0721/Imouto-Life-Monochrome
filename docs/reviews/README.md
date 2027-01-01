@@ -50,21 +50,33 @@
 
 ## 4. 本地留存的工单与原始输入（不入库）
 
-以下文件只存在于本机，用于回溯审计链；结论已登记在已入库报告与进度日志中：
+以下文件只存在于本机，已按类型归拢至本地 `.gitignore` 归档目录（不随仓库分发），用于回溯审计链；结论已登记在已入库报告与进度日志中：
 
-| 文件 | 主题 | 结论留档位置 |
-|---|---|---|
-| `work_order_003fa458_v015_release_fixpack.md` | 0.1.5 发包前 14 项整改（Batch A） | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-23 条目、CHANGELOG.md |
-| `work_order_f38f645f_v015_final_hardening_and_perf.md` | 0.1.5 加固与性能 Batch B/C | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-20 条目、CHANGELOG.md |
-| `work_order_d6093022_two_phase.md` | 两阶段安全纵深加固 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-18 条目、CHANGELOG.md |
-| `work_order_audit_da945228_remediation.md` | 审计整改轮 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
-| `work_order_round2_audit_397a3828_remediation.md` | 第二轮审计 22 项整改 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
-| `code_review_c87462a2_rng_acceptance_report.md` | RNG 验收原始报告 | `code_review_c87462a2_rng_acceptance_FIX_REPORT.md` |
-| `code_review_fb7cab87_acceptance_report.md` | 验收轮原始报告 | `code_review_fb7cab87_acceptance_FIX_REPORT.md` |
-| `code_review_f6881207_m8_ui_ux_acceptance_report.md` | M8 UI/UX 验收原始报告 | `code_review_f6881207_m8_ui_ux_FIX_REPORT.md` |
-| `full_static_code_review_bee519fe_report.md` | 静态审查原始报告 | `full_static_code_review_bee519fe_FIX_REPORT.md` |
-| `rng_and_random_events_fidelity_audit_report.md` | 随机保真度审计原始报告 | `rng_and_random_events_fidelity_audit_FIX_REPORT.md` |
-| `lossless_delta_v2_media_compression_workorder.md` | 无损差分工单 | `lossless_delta_v2_media_compression_FIX_REPORT.md` |
-| `sensor_landscape_investigation_and_workorder_report.md` | 传感器勘察原始报告 | `sensor_landscape_investigation_and_workorder_FIX_REPORT.md` |
-| `plan2_text_cleanup_and_encoding_remediation_report.md` | 文本/编码整改原始报告 | `plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md` |
-| `lwsmf_to_monochrome_transferable_features_analysis.md` | 姊妹作 LWSMF 可迁移特性分析 | [../plans/](../plans/README.md) 路线图、[../HANDOFF_M0.md](../HANDOFF_M0.md) |
+- **已完成/历史审查与审计原始报告** → 本地目录 `docs/reviews/archive/`（共 19 份，不入库）
+- **历史工单与任务书** → 本地目录 `work/archive/work_orders/`（含来自 `docs/plans/` 与 `docs/reviews/` 的全部 30 份本地工单，索引见 `work/archive/work_orders/INDEX.md`，不入库）
+
+| 文件 | 本地归档位置 | 主题 | 结论留档位置 |
+|---|---|---|---|
+| `work_order_003fa458_v015_release_fixpack.md` | `work/archive/work_orders/` | 0.1.5 发包前 14 项整改（Batch A） | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-23 条目、CHANGELOG.md |
+| `work_order_f38f645f_v015_final_hardening_and_perf.md` | `work/archive/work_orders/` | 0.1.5 加固与性能 Batch B/C | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-20 条目、CHANGELOG.md |
+| `work_order_d6093022_two_phase.md` | `work/archive/work_orders/` | 两阶段安全纵深加固 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-18 条目、CHANGELOG.md |
+| `work_order_audit_da945228_remediation.md` | `work/archive/work_orders/` | 审计整改轮 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
+| `work_order_round2_audit_397a3828_remediation.md` | `work/archive/work_orders/` | 第二轮审计 22 项整改 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) 2026-12-16 条目、CHANGELOG.md |
+| `lossless_delta_v2_media_compression_workorder.md` | `work/archive/work_orders/` | 无损差分工单 | [lossless_delta_v2_media_compression_FIX_REPORT.md](lossless_delta_v2_media_compression_FIX_REPORT.md) |
+| `work_order_ba979aa_wolf_shell_hardening.md` | `work/archive/work_orders/` | `wolf-shell` 四批加固工单 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `work_order_d707b8a3_quickdock_hidpi_text_high_fps.md` | `work/archive/work_orders/` | `QuickDock`、Pass 2.5 高清文本与高帧率 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `work_order_3b04dde_crossplatform_hardening_and_ohos_fixes.md` | `work/archive/work_orders/` | 全端 P1 加固与鸿蒙实机修复 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `code_review_c87462a2_rng_acceptance_report.md` | `docs/reviews/archive/` | RNG 验收原始报告 | [code_review_c87462a2_rng_acceptance_FIX_REPORT.md](code_review_c87462a2_rng_acceptance_FIX_REPORT.md) |
+| `code_review_fb7cab87_acceptance_report.md` | `docs/reviews/archive/` | 验收轮原始报告 | [code_review_fb7cab87_acceptance_FIX_REPORT.md](code_review_fb7cab87_acceptance_FIX_REPORT.md) |
+| `code_review_f6881207_m8_ui_ux_acceptance_report.md` | `docs/reviews/archive/` | M8 UI/UX 验收原始报告 | [code_review_f6881207_m8_ui_ux_FIX_REPORT.md](code_review_f6881207_m8_ui_ux_FIX_REPORT.md) |
+| `full_static_code_review_bee519fe_report.md` | `docs/reviews/archive/` | 静态审查原始报告 | [full_static_code_review_bee519fe_FIX_REPORT.md](full_static_code_review_bee519fe_FIX_REPORT.md) |
+| `rng_and_random_events_fidelity_audit_report.md` | `docs/reviews/archive/` | 随机保真度审计原始报告 | [rng_and_random_events_fidelity_audit_FIX_REPORT.md](rng_and_random_events_fidelity_audit_FIX_REPORT.md) |
+| `sensor_landscape_investigation_and_workorder_report.md` | `docs/reviews/archive/` | 传感器勘察原始报告 | [sensor_landscape_investigation_and_workorder_FIX_REPORT.md](sensor_landscape_investigation_and_workorder_FIX_REPORT.md) |
+| `plan2_text_cleanup_and_encoding_remediation_report.md` | `docs/reviews/archive/` | 文本/编码整改原始报告 | [plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md](plan2_text_cleanup_and_encoding_remediation_FIX_REPORT.md) |
+| `lwsmf_to_monochrome_transferable_features_analysis.md` | `docs/reviews/archive/` | 姊妹作 LWSMF 可迁移特性分析 | [../plans/](../plans/README.md) 路线图、[../HANDOFF_M0.md](../HANDOFF_M0.md) |
+| `sharded_code_review_a2f39dd.md` | `docs/reviews/archive/` | `a2f39dd` 六分片独立只读审查总报告 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `shell-audit-S1`..`S5` & `shell-audit-SUMMARY.md` | `docs/reviews/archive/` | `wolf-shell` 五路分片审查与汇总（6 份） | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `wolf_shell_desktop_acceptance_20261225.md` | `docs/reviews/archive/` | `wolf-shell` Win 桌面验收与试打包报告 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `imouto_life_monochrome_stability_audit.md` | `docs/reviews/archive/` | 运行稳定性专项审查报告 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `ilm_multiplatform_static_audit_3b04dde5.md` | `docs/reviews/archive/` | 多端 Rust 引擎 6 切片静态审查 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `ilm_multiplatform_parity_and_release_audit_d4f8fe17.md` | `docs/reviews/archive/` | 多端适配缺漏与发包链路审查 | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |

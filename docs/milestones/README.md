@@ -1,6 +1,6 @@
 # 里程碑研发记录（docs/milestones）
 
-本目录归档项目从 M0 数据勘察至 M13 三端候选包准备的专题研发记录、设计草稿与阶段性验证报告。
+本目录归档项目从 M0 数据勘察至 M19 / 单机六端闭环（`0.2.0` 开发主干，尚未在 GitHub Releases 发布；最新已发布版本仍为 `v0.1.5`）的专题研发记录、设计草稿与阶段性验证报告。
 
 > **阅读说明**：本目录文档记录各里程碑攻坚时的一手推导过程与设计决策。如需查询当前实现的最新事实标准，请优先查阅根目录 [HANDOFF_M0.md](../HANDOFF_M0.md) 与 [engine/](../engine/README.md)。
 
@@ -56,3 +56,13 @@
 ### M13 Windows、Android 与 iOS 候选包准备
 
 - [M13_PLATFORM_CANDIDATES.md](M13_PLATFORM_CANDIDATES.md) 记录安装器保档、正式包校验、iOS 注入、开发门禁及尚未完成的设备验收。
+
+### M14 ~ M16：macOS、Linux/SteamOS 与验收口径
+
+- [M14_MACOS_APP_DMG.md](M14_MACOS_APP_DMG.md) — macOS `.app` / `.dmg` 打包链路与验证记录
+- [M15_LINUX_STEAMOS.md](M15_LINUX_STEAMOS.md) — Linux / SteamOS 便携包、AppImage 与打包审计记录
+- [M16_RELEASE_ACCEPTANCE.md](M16_RELEASE_ACCEPTANCE.md) — 统一发布验收清单、场景报告与诊断口径
+
+### M17 ~ M19 与单机六端闭环
+
+- [M17_OHOS_FEASIBILITY.md](M17_OHOS_FEASIBILITY.md) — HarmonyOS NEXT Phase 1–3（架构解耦、首帧与完整游戏接入）、M18 多平台加固（`266abeb` / `d4f8fe1`）、M19 HarmonyOS 正式宿主与 `release-dist` 闭环（`45a864b` / `630ef6e`），以及 `a65a12a` 单机六端打包控制台闭环（`0.2.0` 开发主干，未发版）

@@ -10,6 +10,13 @@
 | [HANDOFF_NEXT_AGENT.md](HANDOFF_NEXT_AGENT.md) | 2026-11-11 的 POST_DEEPSEEK 19 项修复交接，任务已完成并闭环 | [../HANDOFF_M0.md](../HANDOFF_M0.md)（项目现状）、[../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md)（历史日志）、[../HANDOFF_DEEP_REVIEW_FIX.md](../reviews/HANDOFF_DEEP_REVIEW_FIX.md)（当前修复交接） |
 | [reviews/CODE_REVIEW_1_2ROUND_superseded.md](reviews/CODE_REVIEW_1_2ROUND_superseded.md) | 第一、二轮审查单行本（BUG-25..40），已被第一至四轮总报告完整收录 | [../reviews/CODE_REVIEW_4ROUND.md](../reviews/CODE_REVIEW_4ROUND.md) |
 
+### 2027-01-01 无损拆分归档（`WO-M20` 文档整理轮）
+
+| 文件 | 归档原因 | 现行替代 |
+|---|---|---|
+| [HANDOFF_PROGRESS_M0_M16.md](HANDOFF_PROGRESS_M0_M16.md) | 原 `docs/HANDOFF_PROGRESS.md` L1–L4401（M0–M16 完整历史日志，逐字零删减） | [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md)（M17–M20 活跃日志） |
+| [HANDOFF_M0_HISTORICAL_M0_M16.md](HANDOFF_M0_HISTORICAL_M0_M16.md) | 原 `docs/HANDOFF_M0.md` L337–L1929（M0–M16 历史 §11.1 台账）与 L1930–L1947（旧 §11.2/§11.3，逐字零删减） | [../HANDOFF_M0.md](../HANDOFF_M0.md)（现行基线 `a65a12a`、六端状态与 §11.1–§11.3） |
+
 ### 2026-11-18 归位与归档（文档整理轮）
 
 | 文件 | 归档原因 | 现行替代 |

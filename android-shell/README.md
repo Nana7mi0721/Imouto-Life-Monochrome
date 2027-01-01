@@ -64,6 +64,7 @@ Alternatively pass `--keystore <file>`, `--ks-user <alias>`, and `--ks-pass-file
 ```kotlin
 androidResources {
     noCompress += listOf("pak")
+    ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~"
 }
 ```
 

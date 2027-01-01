@@ -2,9 +2,9 @@
 
 本文件是《妹！生活 ～単色～》Rust 重构工程的**唯一全局文档导航中心**。所有文档按功能领域进行模块化收归：
 
-> **状态（2026-12-28）**　主干已切换至 9 个 crate 的纯 Rust `wolf-shell` 架构。历史 Godot 前端与 `wolf-gdext` 已归档至本地 `work/backup/godot-legacy-c98fc04/`。
-> 已发布的 [v0.1.5](../CHANGELOG.md) 是本轮升级测试的起点。五端候选包的准备和验收安排见[发行准备任务书](release/MULTIPLATFORM_RELEASE_TASKS.md)。
-> 需要"现在是什么状态"时，先读 [HANDOFF_M0.md](HANDOFF_M0.md) §11.1，再按下面的索引下钻。
+> **状态（2027-01-01，基线 `a65a12a`）**　主干为 9 个 crate 的纯 Rust `wolf-shell` 六端架构（Workspace `0.2.0`，Windows / Android / iOS / HarmonyOS NEXT / Linux x86_64 / macOS arm64）；历史 Godot 前端与 `wolf-gdext` 已归档至本地 `work/backup/godot-legacy-c98fc04/`。
+> 最新已发布的 [v0.1.5](../CHANGELOG.md) 为升级测试起点，`v0.2.0` 尚未创建 tag / Release。六端统一发包入口已重构为 `tools/package/tui/`（`release-six`），CI 7/7 全绿（`caf1ae2` run `53141465282`）。
+> 需要“现在是什么状态”时，先读 [HANDOFF_M0.md](HANDOFF_M0.md) §11.1，再按下面的索引下钻。
 
 ```mermaid
 graph LR
@@ -14,7 +14,7 @@ graph LR
     Root --> Frontend["frontend/ (纯 Rust wolf-shell)"]
     Root --> Release["release/ (三端打包与资产)"]
     Root --> Reviews["reviews/ (审查与修复台账)"]
-    Root --> Milestones["milestones/ (M0-M16 研发记录)"]
+    Root --> Milestones["milestones/ (M0-M17 研发记录)"]
     Root --> RE["re/ (逆向工程底稿)"]
     Root --> Research["research/ (调研与前置实验)"]
     Root --> Translations["translations/ (多语言 TSV)"]
@@ -55,8 +55,8 @@ graph LR
 
 | 文档 | 状态 | 内容与定位 |
 |---|---|---|
-| [HANDOFF_M0.md](HANDOFF_M0.md) | **现行 · 先读** | 全局交接总览：架构地图、实测硬事实、世代差异、陷阱与避坑指南、当前状态摘要 |
-| [HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md) | 现行 · 记录 | 完整历史进度台账（自 M0 骨架搭建至 0.1.4 发包、0.1.5 预发布加固及纯 Rust 壳迁移） |
+| [HANDOFF_M0.md](HANDOFF_M0.md) | **现行 · 先读** | 全局交接总览：基线 `a65a12a`、六端架构地图、实测硬事实、世代差异、陷阱指南、当前状态摘要（历史 §11.1–§11.3 已归档） |
+| [HANDOFF_PROGRESS.md](HANDOFF_PROGRESS.md) | 现行 · 记录 | 活跃进度日志（M17–M20 / 2026-12-30 起；M0–M16 完整历史见 [archive/HANDOFF_PROGRESS_M0_M16.md](archive/HANDOFF_PROGRESS_M0_M16.md)） |
 | [BASELINE.json](BASELINE.json) | **现行 · 权威** | 自动化测试与一致性校验基线（包含 Game.dat 字段、公共事件、地图事件及 DXArchive 统计） |
 | [REFERENCE.md](REFERENCE.md) | 现行 · 参考 | 日文原版资源路径、攻略参考链接、10 张实机截图与存档样本索引 |
 | [../AGENTS.md](../AGENTS.md) | **现行 · 必读** | 自动化开发与协作约定（写作用域隔离、测试路径要求、不抢前台、内容安全） |
@@ -98,19 +98,21 @@ graph LR
 - [frontend/rust_shell_rfc.md](frontend/rust_shell_rfc.md) — **纯 Rust `wolf-shell` 架构 RFC**（桌面单文件 / Android `GameActivity` / iOS Metal 壳）
 - [IOS_METAL_SHELL.md](IOS_METAL_SHELL.md) — iOS Metal 壳宿主与 ProMotion `CADisplayLink` 契约
 - [../android-shell/README.md](../android-shell/README.md) — Android `GameActivity` 宿主、纯 release 正式签名与 `shortEdges` 刘海屏适配
+- [../harmony-shell/README.md](../harmony-shell/README.md) — HarmonyOS NEXT ArkTS Stage 宿主、`auto_rotation_landscape` 双横屏与未签名 HAP 构建
 - [frontend/MCP_AUDIT_PROBE.md](frontend/MCP_AUDIT_PROBE.md) — 早期 Godot 阶段 MCP 运行时探针记录（历史参考）
 
 ---
 
 ## 5. 发布流水线与资产管理（[release/](release/README.md)）
 
-纯 Rust `wolf-shell` 三端发包、安装器构建、签名审计与仓库资产清单；历史 Godot 打包文档与脚本（`GODOT_TEMPLATE.md` 等）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
+纯 Rust `wolf-shell` 六端发包（`release-six`）、安装器构建、签名审计与仓库资产清单；历史 Godot 打包文档与脚本（`GODOT_TEMPLATE.md` 等）已归档至本地 `work/backup/godot-legacy-c98fc04/`：
 
 - [release/README.md](release/README.md) — 发布流水线总览
-- [release/MULTIPLATFORM_RELEASE_TASKS.md](release/MULTIPLATFORM_RELEASE_TASKS.md) — M12–M17 五端发行准备、实机验收与 HarmonyOS NEXT 预研
-- [release/PACKAGING.md](release/PACKAGING.md) — **全平台打包指南**（Windows 流式 ZIP/NSIS、Android 纯 release 正式签名 APK、iOS 注入流水线与历史 0.1.0–0.1.5 台账）
+- [release/MULTIPLATFORM_RELEASE_TASKS.md](release/MULTIPLATFORM_RELEASE_TASKS.md) — M12–M17 多端发行准备、实机验收与 HarmonyOS NEXT 预研
+- [release/PACKAGING.md](release/PACKAGING.md) — **全平台打包指南**（Windows 流式 ZIP/NSIS、Android 纯 release 正式签名 APK、iOS 注入流水线、OHOS/Linux/macOS 入口与历史 0.1.0–0.1.5 台账）
 - [release/IOS_PRIVATE_BUILD.md](release/IOS_PRIVATE_BUILD.md) — iOS 未签名 shell IPA：`ios-shell-unsigned.yml`、流式 Data 注入与 Sideloadly 安装
-- [release/PACKAGE_TUI.md](release/PACKAGE_TUI.md) — 三端打包 TUI（`windows` / `android` / `ios` / `ios-inject` / `media-stage` / `cli` 与 `release` 宏）
+- [release/PACKAGE_TUI.md](release/PACKAGE_TUI.md) — 六端统一打包 TUI（`tools/package/tui/`：`release-six`、`linux-ci`、`macos-ci`、`ohos`、`--matrix`）
+- [../tools/package/linux-packager/README.md](../tools/package/linux-packager/README.md) — Linux x86_64 离线容器封装（Actions → Docker `AppImage`/`.tar.gz`）
 - [release/ASSETS.md](release/ASSETS.md) — 素材导出工具 `wolf-cli assets`、媒体清单与数据库资源提取规范
 - [release/PROJECT_ASSETS.md](release/PROJECT_ASSETS.md) — 仓库资产盘点与清理台账
 
@@ -149,14 +151,14 @@ graph LR
 
 ## 7. 历次里程碑研发记录（[milestones/](milestones/README.md)）
 
-收纳 M0~M16（含 M25 实机 UX）历次研发攻坚的一手技术备忘录：
+收纳 M0~M17（含 M25 实机 UX）历次研发攻坚的一手技术备忘录：
 
 - [milestones/README.md](milestones/README.md) — 里程碑总览
 - **日常与运行时（M2~M3）**：[M2_SLICE.md](milestones/M2_SLICE.md)、[M25_LIVE_UX.md](milestones/M25_LIVE_UX.md)、[M3_RUNTIME.md](milestones/M3_RUNTIME.md)、[M3_EVENT_GRAPH.md](milestones/M3_EVENT_GRAPH.md)、[M3_EVENT_MAP.md](milestones/M3_EVENT_MAP.md)、[M3_MAP_EVENTS.md](milestones/M3_MAP_EVENTS.md)、[M3_EVENT_INPUTS.md](milestones/M3_EVENT_INPUTS.md)、[M3_ENDINGS.md](milestones/M3_ENDINGS.md)、[M3_TITLE_UX.md](milestones/M3_TITLE_UX.md)、[M3_STRING_DECODE.md](milestones/M3_STRING_DECODE.md)、[M3_ASSET_REFS.md](milestones/M3_ASSET_REFS.md)、[M3_VARDB_BUG.md](milestones/M3_VARDB_BUG.md)、[M3_MANUAL_ALIGNMENT.md](milestones/M3_MANUAL_ALIGNMENT.md)
 - **对等与调优（M4）**：[M4_PARITY.md](milestones/M4_PARITY.md)、[M4_HUD.md](milestones/M4_HUD.md)、[M4_SETTINGS_UI.md](milestones/M4_SETTINGS_UI.md)、[M4_PERF.md](milestones/M4_PERF.md)、[M4_V8_AUDIT.md](milestones/M4_V8_AUDIT.md)
 - **超越与扩展（M5~M7）**：[M5_BEYOND.md](milestones/M5_BEYOND.md)、[M6_INPUT.md](milestones/M6_INPUT.md)、[M7_I18N.md](milestones/M7_I18N.md)、[M7_PATCH.md](milestones/M7_PATCH.md)、[M7_HOTKEYS.md](milestones/M7_HOTKEYS.md)
 - **前端与发包（M8~M11）**：[M8_FRONTEND_UX.md](milestones/M8_FRONTEND_UX.md)、[M9_PACKAGE_0.1.4.md](milestones/M9_PACKAGE_0.1.4.md)、[M10_PERF_0.1.5.md](milestones/M10_PERF_0.1.5.md)、[M10_QUICKDOCK_HIDPI_HFR.md](milestones/M10_QUICKDOCK_HIDPI_HFR.md)、[M11_IOS_RUST_METAL_SHELL.md](milestones/M11_IOS_RUST_METAL_SHELL.md)
-- **发行准备（M12~M16）**：[M12_STARTUP_SAVES_BUILDS.md](milestones/M12_STARTUP_SAVES_BUILDS.md)、[M13_PLATFORM_CANDIDATES.md](milestones/M13_PLATFORM_CANDIDATES.md)、[M14_MACOS_APP_DMG.md](milestones/M14_MACOS_APP_DMG.md)、[M15_LINUX_STEAMOS.md](milestones/M15_LINUX_STEAMOS.md)、[M16_RELEASE_ACCEPTANCE.md](milestones/M16_RELEASE_ACCEPTANCE.md)
+- **发行准备与鸿蒙适配（M12~M17）**：[M12_STARTUP_SAVES_BUILDS.md](milestones/M12_STARTUP_SAVES_BUILDS.md)、[M13_PLATFORM_CANDIDATES.md](milestones/M13_PLATFORM_CANDIDATES.md)、[M14_MACOS_APP_DMG.md](milestones/M14_MACOS_APP_DMG.md)、[M15_LINUX_STEAMOS.md](milestones/M15_LINUX_STEAMOS.md)、[M16_RELEASE_ACCEPTANCE.md](milestones/M16_RELEASE_ACCEPTANCE.md)、[M17_OHOS_FEASIBILITY.md](milestones/M17_OHOS_FEASIBILITY.md)
 
 ---
 
@@ -168,4 +170,4 @@ graph LR
 - **攻略叙述与数据定稿**：[guide/README.md](guide/README.md)（14 章叙述与数据定稿层）
 - **百科数据手册**：[wiki/README.md](wiki/README.md)（原百科层数据手册，九册制）
 - **外部参考实现**：[vendor/uberwolf-ref/LICENSE](vendor/uberwolf-ref/LICENSE)（DXLib 与解包参考工具）
-- **历史归档区**：[archive/README.md](archive/README.md)（已过时交接与历史会话快照）
+- **历史归档区**：[archive/README.md](archive/README.md)（含 [HANDOFF_PROGRESS_M0_M16.md](archive/HANDOFF_PROGRESS_M0_M16.md)、[HANDOFF_M0_HISTORICAL_M0_M16.md](archive/HANDOFF_M0_HISTORICAL_M0_M16.md) 与已取代审查/交接快照）

@@ -71,6 +71,16 @@
   - 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib --offline --frozen`（**0 error / 0 warning**）、`cargo check --target aarch64-apple-ios -p wolf-shell --lib --offline --frozen`、`bash tools/build-shell-android.sh --check-only`、`bash tools/build-shell-ohos.sh --check-only`（全部 6 个原生头文件通过）、`wolf-audio --no-default-features`（120 passed）、离线 `--workspace`（2,258 passed / 0 failed）、`test_build_shell_ohos.py` + `test_ohos_platform.py`（15/15 OK）、`release_audit.py --repo-scan`（`leaks=0`）全绿；`work/Data/Save/System.sav` 哈希不变。
 - **待人工实机验收**：在 HarmonyOS 7.0 虚拟机安装带数据的 `entry-default-unsigned.hap` 验证图标、标题画面/字体/BGM/音效、滑动预选与 4 页存档翻页、存档读写与导入导出、前后台切换。
 
+## 后续演进：M18 多平台加固、M19 HarmonyOS 闭环与单机六端闭环
+
+- **M18 多平台加固（`266abeb` / `d4f8fe1`）**：完成跨平台 P1 加固与 OHOS 裁剪 `media.pak` HAP 支持（`WO-021`），随后完成 `WO-M18-P2-HARDENING-CI-FIX` 的 P2 加固与 Linux CI 测试修复（含 `959be04` 修正 macOS 窗口标题 FPS 测试格式）。
+- **M19 HarmonyOS 正式宿主与 `release-dist` 闭环（`45a864b` / `630ef6e`，`WO-M19`）**：
+  - 支持 `--profile release-dist`（映射至 `hvigor` `buildMode=release`），规范归档至 `work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`。
+  - 接入音频中断无锁原子状态机（`on_interrupt` + `request_resume_after_interruption`）、`notifyMemoryLevel` 内存分级回调、`onBackPress` 返回键路由及 `OH_NativeVSync_SetExpectedFrameRateRange` 帧率区间请求。
+  - 接入 `tools/release_audit.py`（`--platform ohos-shell` / `--ohos-hap`）、`tools/package/artifact_verify.py`（`verify_ohos_hap`）与 `.github/workflows/ci.yml` 的 `ohos-check` 门禁。
+- **单机六端闭环（`caac6d4` ~ `a65a12a`）**：补齐 Linux Actions -> Docker AppImage（`tools/package-shell-linux-ci.sh`、`tools/package/linux_actions.py`、`tools/package/linux-packager/`）与 macOS Actions -> 未签名 `.app.zip`（`tools/package-shell-macos-ci.sh`、`tools/package/macos_actions.py`）两条自动化链路，并将 `tools/package_tui.py` 模块化拆分为 `tools/package/tui/`（10 个模块）及 `tools/package/test_tui_six.py`，形成 Windows / Android / iOS / Linux / macOS / HarmonyOS 单机六端统一打包闭环。
+- **发版状态说明**：上述提交位于 `0.2.0` 开发主干（`master`）；GitHub Releases 最新已发布版本仍为 `v0.1.5`，`v0.2.0` 尚未发布。
+
 ## M15 与 M16 复核收尾
 
 M15 初轮独立复核发现两个 P2：实体鼠标接管后残留虚拟按钮，以及 Linux 打包与审计的可信程序路径不一致。路径选择现统一处理环境变量及显式参数，失效路径在打包前停止。输入第一轮修复又暴露相邻点击坐标覆盖，后续使用最多 16 项的有界交接队列，每次点击保留独立按钮及坐标、同键之间插入释放帧，失焦清空。原线程独立验证短按、持续按住及三次同键点击，全部关闭；普通同帧合并行为不变，交接积压可增加等待帧数。

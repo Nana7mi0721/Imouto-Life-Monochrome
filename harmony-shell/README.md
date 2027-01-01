@@ -1,6 +1,6 @@
-# HarmonyOS NEXT 宿主（Phase 3 完整游戏接入）
+# HarmonyOS NEXT 正式宿主与 `release-dist` 闭环
 
-当前已实现完整的 HarmonyOS NEXT（`aarch64-unknown-linux-ohos`）纯 Rust 引擎宿主与未签名 `.hap` 打包闭环：`OH_NativeVSync`（60 Hz 逻辑限频 + 定时器回退）、`librawfile.z.so` 首次启动原子资源暂存、真实 `ShellSession` + `OhosAudioBackend`、`mobile_touch::MobileTouchController` 共享移动端触控状态机、`HarmonySandbox` 显式沙盒路径校验，以及 ArkTS `DocumentViewPicker` 存档导入导出桥接。原生宿主未提供显式沙箱路径前，仍拒绝回落到桌面 `HOME`/`XDG_*` 目录。
+当前已实现完整的 HarmonyOS NEXT（`aarch64-unknown-linux-ohos`）纯 Rust 引擎宿主与 `release-dist` 未签名 `.hap` 打包/审计闭环：`OH_NativeVSync`（60 Hz 逻辑限频 + `OH_NativeVSync_SetExpectedFrameRateRange` + 定时器回退）、`librawfile.z.so` 首次启动原子资源暂存、真实 `ShellSession` + `OhosAudioBackend`（含无锁音频中断状态机 `on_interrupt`）、`notifyMemoryLevel` 内存分级回调、`onBackPress` 返回键路由、`mobile_touch::MobileTouchController` 共享移动端触控状态机、`HarmonySandbox` 显式沙盒路径校验、ArkTS `DocumentViewPicker` 存档导入导出桥接，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.py` 验真与 `.github/workflows/ci.yml` 的 `ohos-check` 门禁。原生宿主未提供显式沙箱路径前，仍拒绝回落到桌面 `HOME`/`XDG_*` 目录。
 
 ## 使用
 
@@ -12,12 +12,12 @@ export PYTHONUTF8=1
 bash tools/build-shell-ohos.sh --help
 bash tools/build-shell-ohos.sh --dry-run
 bash tools/build-shell-ohos.sh --check-only
-bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release --dry-run
-bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release
-bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release --game-data /path/to/Data
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist --dry-run
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist
+bash tools/build-shell-ohos.sh --build-unsigned-hap --profile release-dist --game-data /path/to/Data
 ```
 
-省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release`，默认 `release`；可选 `--game-data <path>`、`--allow-empty-data`、`--keep-staged-rawfile`）会先执行离线探针，再将只读游戏资产暂存到 `harmony-shell/entry/src/main/resources/rawfile/wolf_data/`（自动生成 `_wolf_manifest.txt` 与无前导点的 `_wolf_stamp.txt` 内容摘要，避免 `hvigor` 资源编译器跳过 dotfile，并剔除玩家 `SaveData*.sav`），交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon` 产出 `harmony-shell/entry/build/default/outputs/default/entry-default-unsigned.hap`（校验包内存在 `_wolf_manifest.txt` 与 `_wolf_stamp.txt`、打印路径/大小/SHA-256、清理临时 `rawfile/wolf_data/` 并核对 `work/Data/Save/System.sav` 未变）。
+省略参数时执行 `--check-only`。`--build-unsigned-hap`（可选 `--profile debug|release|release-dist`，默认 `release`，其中 `release-dist` 映射到 `hvigor` `buildMode=release`；可选 `--game-data <path>`、`--media-pak <file>`、`--no-media-pak`、`--keep-extra-fonts`、`--allow-empty-data`、`--keep-staged-rawfile`、`--dry-run`）会先执行离线探针，再将只读游戏资产暂存到 `harmony-shell/entry/src/main/resources/rawfile/wolf_data/`（自动生成 `_wolf_manifest.txt` 与无前导点的 `_wolf_stamp.txt` 内容摘要，避免 `hvigor` 资源编译器跳过 dotfile，并剔除玩家 `SaveData*.sav`），交叉构建 `libwolf_shell.so` 并拷入 `harmony-shell/entry/libs/arm64-v8a/`，最后调用 `hvigorw` 产出未签名 `.hap`（规范发布归档位置为 `work/out/dist/shell-ohos/<version>/ImoutoLife-<version>-shell-ohos-arm64-full-unsigned.hap`），并可经 `release_audit.py --platform ohos-shell`（或 `--ohos-hap <file>`）与 `tools/package/artifact_verify.py`（`verify_ohos_hap`）完成包体与结构审计。
 
 使用 Command Line Tools（例如 `D:\Program\Huawei\command-line-tools`）时建议同时导出：
 ```bash
@@ -30,12 +30,14 @@ source tools/env.sh >/dev/null 2>&1
 
 注意：首次运行 `hvigorw` 需要下载 `pnpm@10.28.2` 至用户缓存（可配合 `HTTP_PROXY` / `HTTPS_PROXY`）。
 
-### Phase 3 产物与虚拟机验收清单
+### 正式宿主与 `release-dist` 闭环清单
 - 应用图标统一由 `ios-shell/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` 生成 512×512 不透明 RGB PNG（`app_icon.png` / `icon.png` / `startIcon.png`），`tools/test_ohos_platform.py` 强制校验尺寸与零透明通道。
 - HarmonyOS Stage 模型：`EntryAbility` 双横屏锁枚举 `"auto_rotation_landscape"`，`compileSdkVersion` / `targetSdkVersion` 为 `"26.0.1"`，`compatibleSdkVersion` 为 `"6.0.0(20)"`。
 - 首次启动由 `crates/wolf-shell/src/ohos/staging.rs` 经 `librawfile.z.so` 在后台线程原子解压到 `<filesDir>/data/`，完成后原子写入 `<filesDir>/data/.staging_stamp`；`Save/System.sav` 采用 `preserve_if_exists = true`，绝不覆盖玩家存档。
-- 主循环由 `OH_NativeVSync`（60 Hz 逻辑限频 + 100 ms 看门狗/16 ms 定时器回退）驱动 `ShellSession` + `OhosAudioBackend` + 共享 `mobile_touch::MobileTouchController`，`DocumentViewPicker` 经 `MobileHostBridge` 复用 `save_transfer.rs` 校验与原子导入导出。
-- 人工在 HarmonyOS 7.0 虚拟机安装带游戏数据的 `entry-default-unsigned.hap` 验收：桌面图标、标题画面与字体/BGM/点击音效、标题与存档滑动预选、4 页存档（1–16 槽）翻页、新建/读取存档、导入导出与前后台切换。
+- 主循环由 `OH_NativeVSync`（60 Hz 逻辑限频 + `OH_NativeVSync_SetExpectedFrameRateRange` 帧率区间请求 + 100 ms 看门狗/16 ms 定时器回退）驱动 `ShellSession` + `OhosAudioBackend`（`on_interrupt` 仅执行无锁原子状态转移与静音标记，配合 `request_resume_after_interruption` 恢复）+ 共享 `mobile_touch::MobileTouchController`。
+- 系统生命周期桥接：`EntryAbility.ets` 转发 `wolfShell.notifyMemoryLevel(level)` 至原生层；`Index.ets` 实现 `onBackPress(): boolean` 统一返回键交互；`DocumentViewPicker` 经 `MobileHostBridge` 复用 `save_transfer.rs` 校验与原子导入导出。
+- 审计与 CI 门禁：`tools/release_audit.py` 支持 `--platform ohos-shell`（及 `--ohos-hap`），`tools/package/artifact_verify.py` 提供 `verify_ohos_hap` 验真，`tools/package_tui.py` 覆盖 `ohos` profile；`.github/workflows/ci.yml` 的 `ohos-check` job 持续执行 `cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib --locked`。
+- 人工在 HarmonyOS 7.0 虚拟机安装带游戏数据的未签名 HAP 验收：桌面图标、标题画面与字体/BGM/点击音效、音频中断恢复、标题与存档滑动预选、4 页存档（1–16 槽）翻页、返回键、新建/读取存档、导入导出与前后台切换。
 
 省略参数时执行 `--check-only`。帮助和预览只用 Bash 内建命令。检查结果写到标准输出，可重定向到本地日志。退出码 0 表示本次预检没有命中已知阻塞，1 表示存在阻塞或证据不足，2 表示参数无效。通过预检仅说明可继续开发验证。
 

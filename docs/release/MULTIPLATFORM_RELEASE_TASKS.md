@@ -1,8 +1,8 @@
-# 五端发行准备任务书（M12–M17）
+# 六端发行准备任务书（M12–M17，含 HarmonyOS NEXT）
 
-> **本轮 0.2.0 状态（2026-12-31）**　本轮先行交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA 三端；Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓。三端真实候选已从 `2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b` 构建，`release --verify-only` 与 Windows 隔离离屏基准均通过，设备验收尚未完成，发布闸门尚未获得授权。
+> **当前版本口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）统一入口已升级为 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms`、`--reuse-latest`），补齐 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。设备验收与发布闸门均尚未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
 >
-> Windows 上三端使用 `release`；`release-four` 保留用于后续补齐四端，它先严格复验本地同源 Linux，再执行三端 `release`，最后严格复验四端。Linux 可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。工具只读审计，不下载，也不启动 Linux 构建。交互主菜单按 `5` 进入四端，回车进入三端。
+> 交互主菜单按 `1`（默认回车）进入六端 `release-six`，按 `2` 单平台选择，按 `3` 六端产物校验，按 `5` 进入高级菜单（含 `release`、`release-four`、`release-all`）。
 
 **状态**　M12–M16 开发检查与既有代码复核待办收尾，M17 平台隔离通过开发复核，可行性结论为暂缓完整宿主移植；进入[统一候选与验收准备](COMBINED_ACCEPTANCE.md)，三端真实候选已构建并通过只读复验，Linux 暂缓，实机项目仍待测　｜　**审查基线**　`660d7d8`（2026-12-28）　｜　**升级起点**　已发布的 `v0.1.5`
 
@@ -22,7 +22,7 @@
 | M13 | Windows、Android、iOS 可供验收的候选包 | Windows 安装器保护可先做，移动端按各自依赖推进 |
 | M14 | macOS arm64 应用及 DMG | 路径约定确定后与 M15 并行 |
 | M15 | Linux 便携包、AppImage 和 Steam Deck 操作验证 | 单独记录 Linux 桌面与 SteamOS 结论 |
-| M16 | 五端打包入口、持续集成、性能记录和验收表 | 测试与工具随平台开发，最后复核同一批候选包 |
+| M16 | 六端（含 HarmonyOS NEXT）打包入口、持续集成、性能记录和验收表 | 测试与工具随平台开发，最后复核同一批候选包 |
 | M17 | OHOS 依赖隔离及可行性报告 | 统一验收前完成开发与预研结论，记录第三方阻塞；设备结果随统一验收登记 |
 
 **优先级**　P0 涉及玩家数据、启动或产物可信度，出现问题先修复。P1 在对应平台交付前完成。P2 为可选优化或预研。只交付部分平台时，在验收表中列出范围，未测平台保留待测状态。
@@ -174,19 +174,19 @@
 
 - [ ] **M16-03 · P1 · 工具负责人 · 扩展打包入口与最终审计**
   - `blocked_by` M12-05、M13-01、M13-03、M13-05、M14-01、M15-01　`write_scopes` `tools/{package_tui,release_audit,test_package_tui,test_release_audit,test_package_multiplatform,test_release_audit_linux}.py`、`tools/package/{artifact_verify,test_artifact_verify}.py`
-- macOS/Linux 独立入口、Windows 四端组合、五端组合和严格只读复验已实现，并通过合成回归及限定范围只读复审。三端真实候选已构建并通过签名审计，Linux 补齐待 Docker Desktop 恢复。
-  - 在 [现有三端入口](../../tools/package_tui.py#L156) 增加 macOS、Linux 独立选项、四端组合和五端组合，保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
+- macOS/Linux 独立入口、Actions CI 封装入口（`linux-shell-build.yml` + `linux-packager` Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`）、六端组合 `release-six`（含 HarmonyOS NEXT 与 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`）、旧四端/五端组合和严格只读复验已实现。
+  - 在 [统一入口](../../tools/package_tui.py)（薄外观 + `tools/package/tui/` 10 模块）增加 `ohos`、`linux-ci`、`macos-ci` 与 `release-six`（支持 `--platforms`、`--reuse-latest`），保留已有 CLI 兼容性。按实际选定平台列出拟构建、复用、缺失及校验失败的产物。预检不触发远程构建。
   - 严格校验结构、架构、来源提交、资源清单、签名状态及逐包 SHA-256。缺件、错版、调试 APK、内部 IPA、个人存档、密钥或用户日志混入均须失败。测试中使用合成夹具，禁止将真实游戏数据和签名材料放入仓库。
 
 - [ ] **M16-04 · P1 · CI 负责人 · 扩大持续验证范围**
   - `blocked_by` M12-06、M14-01、M15-01　`write_scopes` `.github/workflows/ci.yml`、`tools/test_ci_platforms.py`
-  - 已配置五端开发检查，CI 契约及本地可用检查通过；同提交远端 Actions、macOS/Linux 原生开发链接和 CI 的 JDK 17 编译结果尚待运行记录。
+  - 已配置六端（含 HarmonyOS NEXT）开发与构建检查，CI 契约及本地可用检查通过；同提交远端 Actions、macOS/Linux 原生开发链接和 CI 的 JDK 17 编译结果尚待运行记录。
   - 保留 Windows 工作区测试和工具审计。增加 Android NDK 交叉检查、Kotlin 编译、iOS Rust 检查及 macOS arm64、Linux x86_64 原生构建。原生脚本就绪后接入 M14-01、M15-01 的无私有数据打包测试。iOS 完整链接走独立 macOS 工作流。
   - 用同一提交记录各任务链接及结果。缺少驱动或数据的跳过项单列。CI 不接入正式签名私钥，不自动发布。Android 正式签名仍在受控环境完成。
 
 - [ ] **M16-05 · P1 · 文档负责人 · 校准玩家指南和恢复说明**
   - `blocked_by` M16-03　`write_scopes` `README.md`、`README_EN.md`、`PLAYER_GUIDE.md`、`docs/release/{README,PACKAGE_TUI,PACKAGING,IOS_PRIVATE_BUILD}.md`、`docs/IOS_METAL_SHELL.md`
-  - 玩家入口和五端打包接口已按实际实现校准；干净账户安装、导出恢复及卸载操作仍待测，文档不列未经验证的下载候选。
+  - 玩家入口和六端（含 HarmonyOS NEXT）打包接口已按实际实现校准；干净账户安装、导出恢复及卸载操作仍待测，文档不列未经验证的下载候选。
   - 按实际包更正 Android API 26、Start 设置键、Windows 启动程序、iOS 完整包命名及存档位置。补充 macOS、Linux、SteamOS 安装和卸载说明、恢复备份、最低实测系统与已知限制。核对中英文入口一致。
   - 使用干净账户仅按指南安装、建档、导出、恢复和卸载，检查每个可下载文件名、配置路径和手柄提示。
 
@@ -251,7 +251,7 @@ WOLF_DATA_ROOT="$PWD/work/Data" WOLF_GAME_DIR="$PWD/work/out/no-such-game" WOLF_
 python tools/bench-shell.py --bin "${CANDIDATE_EXE:?请指定待验收程序的绝对路径}" --data-root "$PWD/work/Data" --capture --strict
 ```
 
-运行前将 `CANDIDATE_EXE` 设为待验收 Windows 程序的绝对路径，确认已构建本次 `wolf-cli`。基线 `verify` 为 64 项通过、1 项跳过，记录实际跳过原因。不得抢前台或模拟按键截图。检查完成后复核 `work/Data/Save/` 与运行前一致。打包预检只验证计划，本轮先跑 `release` 三端宏；`release-four` 宏保留覆盖 Windows、Android、iOS、Linux，`release-all` 五端宏继续保留。
+运行前将 `CANDIDATE_EXE` 设为待验收 Windows 程序的绝对路径，确认已构建本次 `wolf-cli`。基线 `verify` 为 64 项通过、1 项跳过，记录实际跳过原因。不得抢前台或模拟按键截图。检查完成后复核 `work/Data/Save/` 与运行前一致。打包预检只验证计划，六端（含 HarmonyOS NEXT）使用 `release-six`（支持 `--platforms`），`release` / `release-four` / `release-all` 宏保留。
 
 ### 候选包实机检查
 

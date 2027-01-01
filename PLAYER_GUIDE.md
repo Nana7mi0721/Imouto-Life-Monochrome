@@ -1,15 +1,15 @@
-# 玩家操作说明（Windows / macOS / Linux-Steam Deck / Android / iOS）
+# 玩家操作说明（Windows / macOS / Linux-Steam Deck / Android / iOS / HarmonyOS NEXT）
 
-> 本文档为《妹！生活 ～单色～》（Imouto! Life ~Monochrome~）纯 Rust `wolf-shell` 跨平台运行时的统一玩家操作指南。GitHub Releases 最新已发布正式版标签为 `v0.1.5`；当前 `master` 主干已切换为纯 Rust `wolf-shell`（`wgpu`），覆盖 Windows、macOS、Linux（Steam Deck）、Android 与 iOS。各端完整安装说明、快捷键、长按快进、智能返回、手柄虚拟准星、跨端传档与故障排查均以本文档为准。
+> 本文档为《妹！生活 ～单色～》（Imouto! Life ~Monochrome~）纯 Rust `wolf-shell` 跨平台运行时的统一玩家操作指南。GitHub Releases 最新已发布正式版标签为 `v0.1.5`；当前 `master` 主干（Workspace `0.2.0`，尚未公开发布）已切换为纯 Rust `wolf-shell`（`wgpu`），覆盖 Windows、macOS、Linux（SteamOS / Steam Deck）、Android、iOS 与 HarmonyOS NEXT 六端。各端完整安装说明、快捷键、长按快进、智能返回、手柄虚拟准星、跨端传档与故障排查均以本文档为准。
 
 ---
 
 ## 目录
 
 - [1. 各平台安装、签名与更新指引](#1-各平台安装签名与更新指引)
-- [2. Windows 键鼠操作与快捷键全表](#2-windows-键鼠操作与快捷键全表)
-- [3. 手柄键位说明（试验性 / Experimental）](#3-手柄键位说明试验性--experimental)
-- [4. Android / iOS 移动端触控与工具栏指南](#4-android--ios-移动端触控与工具栏指南)
+- [2. 桌面端键鼠操作与快捷键全表（Windows / macOS / Linux）](#2-桌面端键鼠操作与快捷键全表windows--macos--linux)
+- [3. 手柄键位说明（Windows / macOS / Linux-Steam Deck）](#3-手柄键位说明windows--macos--linux-steam-deck)
+- [4. Android / iOS / HarmonyOS NEXT 移动端触控与工具栏指南](#4-android--ios--harmonyos-next-移动端触控与工具栏指南)
 - [5. 存档位置、原版 `.sav` 互通与导入导出备份](#5-存档位置原版-sav-互通与导入导出备份)
 - [6. Mod 与多语言文本扩展（试验性）](#6-mod-与多语言文本扩展试验性)
 - [7. 常见问题与诊断反馈（黑匣子日志 / 切后台恢复）](#7-常见问题与诊断反馈黑匣子日志--切后台恢复)
@@ -20,16 +20,17 @@
 
 正式发行包应包含运行所需数据，**无需另装 Python、Rust 或 .NET 运行时**。
 
-以下说明对应当前主干的包格式。macOS、Linux 和 SteamOS 的候选构建与平台验收仍待完成，最低实测系统、glibc 及具体设备支持以最终验收记录为准；请仅下载实际 Release 页面提供的文件。
+以下说明对应当前 `master` 主干（`0.2.0`）的六端包格式；公开发布包仍以 GitHub Releases 页面实际列出的文件（当前最新 `v0.1.5`）为准，最低实测系统、glibc 及具体设备支持以最终验收记录为准。
 
 | 平台 | 发行文件 | 安装与升级说明 |
 | :--- | :--- | :--- |
 | **Windows x64（便携 ZIP）** | `ImoutoLife-<ver>-shell-windows-amd64.zip` | 完整解压到可写文件夹，双击 `Imouto Life.exe`。不要单独拖出 exe。删除旧目录前先导出存档，并保留 `Data\Save\` 和同级备份。 |
 | **Windows x64（NSIS 安装版）** | `ImoutoLife-<ver>-shell-windows-amd64-setup.exe` | 向导默认安装到当前用户目录，也可自选位置。升级前请先导出存档，并单独保留旧备份。新版存档位置见第 5.1 节。 |
-| **macOS Apple Silicon** | `ImoutoLife-<ver>-shell-macos-arm64-<签名状态>.dmg`（候选待构建） | 挂载后将 `ImoutoLife.app` 复制到“应用程序”，弹出镜像后再启动。签名、公证和 Gatekeeper 状态须查看对应候选记录；macOS 11.0 是声明部署目标，最低实测版本待测。 |
-| **Linux / SteamOS x86_64** | AppImage 或 `tar.gz`（候选待构建） | 给 AppImage 执行权限后启动。无法挂载时将便携包完整解压到保留 Unix 权限的目录，运行 `AppRun`，保留 `usr/`。需系统图形、音频及门户组件，实际兼容范围待测。 |
+| **macOS Apple Silicon** | `ImoutoLife-<ver>-shell-macos-arm64-unsigned.app.zip`（或原生 DMG） | 解压 `.app.zip`（或挂载 DMG）后将 `ImoutoLife.app` 复制到「应用程序」。macOS 11.0 为声明部署目标；未公证候选包若被 Gatekeeper 拦截，请先核对校验和后按系统提示处理。 |
+| **Linux / SteamOS x86_64** | `ImoutoLife-<ver>-shell-linux-x86_64.AppImage` 或 `ImoutoLife-<ver>-shell-linux-x86_64.tar.gz` | 给 AppImage 执行权限后启动；无法挂载时将便携 `.tar.gz` 完整解压到保留 Unix 权限的目录并运行 `AppRun`（保留 `usr/`）。SteamOS/gamescope 下可通过 `GAMESCOPE_REFRESH_RATE` 同步刷新率。 |
 | **Android (arm64-v8a)** | `ImoutoLife-<ver>-shell-android-arm64.apk` | 需要 64 位 ARM 设备，Android 8.0（API 26）及以上。升级前请先导出存档。卸载旧版会清除应用私有目录里的存档。 |
 | **iOS (arm64)** | `ImoutoLife-<ver>-shell-ios-arm64-full.ipa` | 需要 iOS 15.0+ 的完整包。请用 AltStore / SideStore / Sideloadly 等工具自签后安装。支持「文件」App 与 Finder 文件共享备份，iPhone 与 iPad 均支持左右横屏。 |
+| **HarmonyOS NEXT (arm64)** | `ImoutoLife-<ver>-shell-ohos-arm64-full-unsigned.hap` | 面向 HarmonyOS NEXT（`compatibleSdkVersion` 6.0.0 / API 20+）的未签名完整包，内置裁剪 `media.pak` 与首次启动 `rawfile` 原子暂存。安装前需使用本地/调试证书签名；双横屏锁 `auto_rotation_landscape`。 |
 
 补充说明：
 
@@ -43,23 +44,25 @@ macOS 的 DMG 需要先复制应用再启动。若系统拦截，先核对文件
 
 Linux AppImage 无法挂载时可改用同版本便携包。完整解压并保留执行权限后运行 `AppRun`，无需从 `usr/` 中单独移动程序。文件选择器提示门户不可用时，检查桌面环境的 `xdg-desktop-portal` 及对应后端，返回游戏后可重试，取消选择不会写入存档。
 
-SteamOS 使用同一 Linux 包。将 AppImage 或解压后的 `AppRun` 作为非 Steam 游戏添加；使用 Gamepad 模板时可添加启动选项 `--input-mode gamepad`，使用键鼠映射模板时可选 `--input-mode keyboard-mouse`。前者忽略键盘和鼠标输入，后者停止原生手柄轮询。默认 `mixed` 接收两类输入，不能保证 Steam 同时映射两类输入时自动去重。游戏模式、休眠唤醒、内外屏与 60/90 Hz 设备仍待实测。
+SteamOS 使用同一 Linux 包。将 AppImage 或解压后的 `AppRun` 作为非 Steam 游戏添加；使用 Gamepad 模板时可添加启动选项 `--input-mode gamepad`，使用键鼠映射模板时可选 `--input-mode keyboard-mouse`。前者忽略键盘和鼠标输入，后者停止原生手柄轮询。默认 `mixed` 接收两类输入，不能保证 Steam 同时映射两类输入时自动去重。在 gamescope 会话下引擎会读取环境变量 `GAMESCOPE_REFRESH_RATE`（缺省回退 `60 Hz`）以匹配目标刷新率。
 
 卸载前先在标题读档页导出 ZIP，再备份第 5.1 节的用户数据目录及同级恢复备份。默认设置下，移除 Linux 包或 macOS 应用会保留用户目录。若曾指定自定义存档目录，先确认实际位置再删除任何文件；需要清空进度时，先验证外部备份能正常导入。
 
 ---
 
-## 2. Windows 键鼠操作与快捷键全表
+## 2. 桌面端键鼠操作与快捷键全表（Windows / macOS / Linux）
 
 ### 2.1 窗口与显示
 
 | 按键 | 功能说明 |
 | :--- | :--- |
 | `F4` | 窗口尺寸循环：从 `100%`（`1024×576` 内容区）逐级放大（200%、300%……）；下一档超出当前显示器可用区域时进入无边框全屏，再按一次回到 `100%` 窗口（在 `1920×1080` 桌面上通常表现为 `100% 窗口 ↔ 全屏`）。 |
-| `F11` / `Alt+Enter` | 进入 / 退出无边框全屏；退出全屏时自动恢复进入全屏前的窗口尺寸和位置（优先于弹窗处理，弹窗开着也能切）。 |
+| `F11` / `Alt+Enter`（macOS 另支持 `Cmd+Ctrl+F`） | 进入 / 退出无边框全屏；退出全屏时自动恢复进入全屏前的窗口尺寸和位置（优先于弹窗处理，弹窗开着也能切）。 |
 | `F5` | 循环切换显示档位：`High Spec/Smooth`（60 fps）→ `Med Spec/Normal`（30 fps）→ `Low Spec/Rough`（15 fps）。 |
 | `F8` | 显示 / 隐藏窗口标题栏运行信息（`ScreenFPS` / `InnerFPS` 与当前档位）。信息栏显示期间按 `W` 也可切换上述 60/30/15 档位。 |
-| `Alt+F4` | 关闭游戏窗口。 |
+| `Alt+F4`（macOS 为 `Cmd+Q`） | 退出游戏程序。 |
+| `Cmd+H` / `Cmd+M` / `Cmd+W`（仅 macOS） | 分别为隐藏应用、最小化窗口、关闭窗口。 |
+| `Cmd+,`（仅 macOS） | 打开「显示与辅助设置」面板（等效自由行动画面下的 `F2`）。 |
 
 ### 2.2 前端辅助功能与导航快捷键
 
@@ -145,7 +148,7 @@ SteamOS 使用同一 Linux 包。将 AppImage 或解压后的 `AppRun` 作为非
 
 ---
 
-## 4. Android / iOS 移动端触控与工具栏指南
+## 4. Android / iOS / HarmonyOS NEXT 移动端触控与工具栏指南
 
 ### 4.1 触控手势与系统返回键
 
@@ -162,7 +165,12 @@ SteamOS 使用同一 Linux 包。将 AppImage 或解压后的 `AppRun` 作为非
 | **左边缘下半段向右滑**（起点在屏幕左缘约 60 像素内、y 坐标在 210 像素及以下区域） | 展开原版**物品列表侧边栏**。 |
 | **侧边栏展开时向左滑** | 收起已展开的侧边面板。 |
 | **点击工具条外部空白处**（工具条展开时） | 收起工具条，且这次点击会被吞掉、**不会穿透**误触地图或菜单。 |
-| **Android 系统返回键 / 返回手势** | 按当前状态智能分发：① 有确认弹窗开着 → 关闭弹窗（不执行破坏性操作）；② 有侧边栏展开 → 收起侧边栏；③ 在标题画面（非读档页）→ 弹出「退出游戏？」（默认焦点在「否」）；④ 在设置/读档等子菜单 → 取消并返回上一级；⑤ 在地图自由行动中 → 弹出「返回标题画面？」（默认焦点在「否」）。 |
+| **Android / HarmonyOS 系统返回键 / 返回手势** | 按当前状态智能分发：① 有确认弹窗开着 → 关闭弹窗（不执行破坏性操作）；② 有侧边栏展开 → 收起侧边栏；③ 在标题画面（非读档页）→ 弹出「退出游戏？」（默认焦点在「否」）；④ 在设置/读档等子菜单 → 取消并返回上一级；⑤ 在地图自由行动中 → 弹出「返回标题画面？」（默认焦点在「否」）。HarmonyOS 通过 `EntryAbility` / `Index.ets` 的 `onBackPress()` 接管返回手势并复用同一取消分发逻辑。 |
+
+- **HarmonyOS NEXT 专项适配**：
+  - **安全区避让**：`EntryAbility` 监听 `avoidAreaChange`（`TYPE_SYSTEM` / `TYPE_CUTOUT` / `TYPE_NAVIGATION_INDICATOR`），将挖孔与导航栏边距实时同步到引擎。
+  - **音频中断恢复**：`OHAudio` 回调通过无锁原子状态处理来电/闹钟/其它应用抢占导致的 `PAUSE` / `STOP` / `DUCK` / `UNDUCK` / `RESUME` 事件。
+  - **存档文件选择器**：调用系统 `DocumentViewPicker` 进行 `.sav` / `.zip` 导入导出；由于系统暂无 `.sav` UTD，选择时不设 `fileSuffixFilters`（默认放行所有文件，由 Rust 端严格校验格式与体积上限）。
 
 - **触控防锁死保护**：若系统多任务手势、通知栏下拉等吞掉了抬手事件，前端设有 **15 秒孤儿触点超时自愈**——触点超过 15 秒没有任何新活动会自动清除残留触点状态（含工具栏触点），避免屏幕像被手指一直按着一样无法操作。切后台也会自动清理所有触点与长按快进状态。
 
@@ -194,6 +202,7 @@ SteamOS 使用同一 Linux 包。将 AppImage 或解压后的 `AppRun` 作为非
 | **Windows 新版安装版** | `%LOCALAPPDATA%\ImoutoLifeMonochrome\Save\` | 首次启动会检查安装目录里的旧 `Data\Save\`，复制并校验旧档，保留来源。两边都有进度时请选择本次要用的目录。旧版卸载前请把旧目录及同级备份另存到安装目录外。 |
 | **Android** | 应用私有目录 `files/Save/` | 更新资源时保留存档。卸载应用或清除数据前，请先导出到应用外。 |
 | **iOS** | 应用的 `Documents/Save/` | 也可在「文件」中打开「我的 iPhone/iPad」下的本游戏目录，备份或放回存档。 |
+| **HarmonyOS NEXT** | 应用沙盒 `<filesDir>/data/Save/` | 首次启动从 `rawfile/wolf_data/` 原子解压，且 `Save/System.sav` 采用不覆盖既有玩家存档策略。卸载前请通过标题读档页「导出」备份 ZIP。 |
 | **macOS** | `~/Library/Application Support/ImoutoLifeMonochrome/Save/` | 位于应用包外。 |
 | **Linux / SteamOS** | `$XDG_DATA_HOME/ImoutoLifeMonochrome/Save/` | 未设置时使用 `~/.local/share/ImoutoLifeMonochrome/Save/`。 |
 
@@ -323,14 +332,14 @@ requires=base, base-ui
 
 - 它在 `user://flight_recorder.log` 中持续维护一个**最多 32 条、不超过 8 KiB** 的循环事件轨迹，记录启动、切图、大资源加载、内存警告、切后台/恢复与正常退出标记。写入前会**自动把本机用户名和绝对路径脱敏**。
 - 如果上一次运行没有写入正常退出标记（`clean_exit`，例如闪退、被系统强杀或断电），下次启动时会自动把上一次的轨迹保全到 `user://last_crash_flight.log`，不会被新日志覆盖。
-- 两个 `.log` 文件就在 `user://` 目录下，各平台取出方式如下：
+- 两个 `.log` 文件（三端移动端 Android / iOS / HarmonyOS NEXT 与桌面端均统一写入 `flight_recorder.log`，并在异常退出后的下次启动保全为 `last_crash_flight.log`），各平台取出方式如下：
   - **Windows**：按 `Win+R`，粘贴以下路径回车即可打开目录，把里面的 `last_crash_flight.log`（若有）和 `flight_recorder.log` 直接发给开发者：
     ```
     %APPDATA%\ImoutoLifeMonochrome
     ```
-  - **macOS / Linux (Steam Deck)**：分别位于 `~/Library/Application Support/ImoutoLifeMonochrome/` 与 `~/.config/ImoutoLifeMonochrome/`（或 `$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`）。
+  - **macOS / Linux (SteamOS / Steam Deck)**：分别位于 `~/Library/Application Support/ImoutoLifeMonochrome/` 与 `~/.config/ImoutoLifeMonochrome/`（或 `$XDG_CONFIG_HOME/ImoutoLifeMonochrome/`）。
   - **iOS**：直接打开系统**「文件」App → 我的 iPhone/iPad → 本游戏目录**，根目录下就能看到 `flight_recorder.log` / `last_crash_flight.log`（`user://` 在 iOS 即 `Documents` 且已开启文件共享），长按即可分享导出。
-  - **Android**：黑匣子位于应用私有数据目录内，普通设备不便直接取出；如遇闪退请尽量写清机型、系统版本与复现操作步骤（具备 root 或 ADB 调试条件的用户可在应用数据目录内提取同名文件）。
+  - **Android / HarmonyOS NEXT**：黑匣子分别位于应用私有目录 `files/`（Android）与 `<filesDir>/config/`（HarmonyOS NEXT）内，统一命名为 `flight_recorder.log` / `last_crash_flight.log`；普通设备不便直接取出，如遇闪退请尽量写清机型、系统版本与复现操作步骤（具备调试条件的用户可在应用沙盒目录提取同名文件）。
 
 提 Issue 时建议按这个模板写：
 

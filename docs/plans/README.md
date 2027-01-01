@@ -17,10 +17,13 @@
 
 ## 本地留存的工单（不入库）
 
-| 文件 | 状态 | 主题 |
-|---|---|---|
-| `agent_workorder_ilm_latency_and_low1pct.md` | **进行中 · 待实测** | 延迟与 1% Low 攻坚：明确不再死磕降内存（`DESKTOP_ASSET_CACHE_BYTES` 保持 64 MiB），聚焦 S3b 夜间 UI 归因与 Android 子集包复验；结论登记在 [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
-| `work_order_cross_platform_adaptations_p0_p1.md` | **已收口** | T1–T6 跨平台适配 P0/P1；完成记录见 [../HANDOFF_M0.md](../HANDOFF_M0.md) §11.1 与 [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+本目录下原本地留存的 **21** 份工单（含 `work_order_*.md` 与 `agent_workorder_ilm_latency_and_low1pct.md`）已统一移至本地 `.gitignore` 归档目录 `work/archive/work_orders/`，完整索引见该目录下的 `INDEX.md`（不随仓库分发）。
 
-已删除的旧工单：`work_order_c87d9f8a_toolchain_streamline.md`（2026-12-19 打包工具链改造，已落地）、
+| 文件 | 本地归档位置 | 状态 | 主题 |
+|---|---|---|---|
+| `agent_workorder_ilm_latency_and_low1pct.md` | `work/archive/work_orders/` | 已归档（Godot 时期） | 延迟与 1% Low 尾帧优化、Android 子集收口；结论登记在 [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| `work_order_cross_platform_adaptations_p0_p1.md` | `work/archive/work_orders/` | 已收口 | T1–T6 跨平台适配 P0/P1；完成记录见 [../HANDOFF_M0.md](../HANDOFF_M0.md) §11.1 与 [../HANDOFF_PROGRESS.md](../HANDOFF_PROGRESS.md) |
+| 其余 19 份 `work_order_*.md` | `work/archive/work_orders/` | 已归档 / 执行中（WO-M20） | 见本机 `work/archive/work_orders/INDEX.md` |
+
+已删除的历史旧工单：`work_order_c87d9f8a_toolchain_streamline.md`（2026-12-19 打包工具链改造，已落地）、
 `work_order_50fa53b2_ram_breakthrough_100.md`（RAM 降内存目标已被后续工单明确放弃）。

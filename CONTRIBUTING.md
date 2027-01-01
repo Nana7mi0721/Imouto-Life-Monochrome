@@ -16,11 +16,12 @@
 - `crates/wolf-game`：游戏业务层（地图逻辑、UI 状态机、交互判定、设置与相册）
 - `crates/wolf-cli`：命令行工具（验证 `verify`、预编译 `precompile`、回放、严格参数检查与 `--allow-bad-checksum`）
 - `crates/wolf-launcher`：Windows 无控制台启动引导器（符号链接/重解析点防护、参数白名单、`PerMonitorV2` DPI 清单）
-- `crates/wolf-shell`：纯 Rust 跨平台宿主壳（`#![deny(unsafe_code)]`），内置 `platform/` 编译期平台抽象层（`desktop`/`windows`/`macos`/`linux`/`mobile`/`android`/`ios`），桌面端通过 `rfd`（Linux 仅 `xdg-portal` 无 `gtk3`）与 `gilrs` 提供原生文件对话框与手柄支持，移动端零泄漏
+- `crates/wolf-shell`：纯 Rust 跨平台宿主壳（`#![deny(unsafe_code)]`），内置 `platform/` 编译期平台抽象层（`desktop`/`windows`/`macos`/`linux`/`mobile`/`android`/`ios`/`harmony`），桌面端通过 `rfd`（Linux 仅 `xdg-portal` 无 `gtk3`）与 `gilrs` 提供原生文件对话框与手柄支持，移动端（Android / iOS / OHOS）零泄漏
 
 薄宿主工程（非 Cargo crate）：
 - `android-shell/`：Gradle 工程（`GameActivity`、`shortEdges` 刘海屏主题，release-only 正式签名 APK）
 - `ios-shell/`：XcodeGen + ObjC 薄 Metal 宿主（链接 `wolf-shell` 静态库，契约见 [docs/IOS_METAL_SHELL.md](docs/IOS_METAL_SHELL.md)，禁提交 `.xcodeproj`）
+- `harmony-shell/`：HarmonyOS NEXT ArkTS Stage 薄宿主（`XComponent`/GLES、`OHAudio`、`OH_NativeVSync`、`DocumentViewPicker`、`auto_rotation_landscape`，详见 [harmony-shell/README.md](harmony-shell/README.md)）
 
 ---
 
@@ -34,7 +35,7 @@
      ```bash
      source tools/env.sh
      ```
-3. **移动端可选工具**：Android 打包需 NDK / JDK / Gradle 及正式 release keystore；iOS 构建需 macOS + Xcode + XcodeGen（或通过 `.github/workflows/ios-shell-unsigned.yml` 在 CI 构建 engine-only IPA 后本地注入 Data）。
+3. **移动端可选工具**：Android 打包需 NDK / JDK / Gradle 及正式 release keystore；iOS 构建需 macOS + Xcode + XcodeGen（或通过 `.github/workflows/ios-shell-unsigned.yml` 在 CI 构建 engine-only IPA 后本地注入 Data）；HarmonyOS NEXT 打包需 Command Line Tools（`ohos` SDK / `hvigor`）与 `aarch64-unknown-linux-ohos` target。
 
 ---
 
@@ -65,10 +66,11 @@ cargo run -p wolf-shell -- --data-root="$PWD/work/Data"
 ```bash
 cargo check -p wolf-shell --all-targets
 cargo test -p wolf-shell --lib
-cargo check --target aarch64-apple-ios -p wolf-shell --lib   # 已安装 target 时
+cargo check --target aarch64-apple-ios -p wolf-shell --lib            # 已安装 target 时
+cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib   # 已安装 target 时
 ```
 
-CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）会自动运行 `check-and-test`（Windows）、`linux-check`（无 `libgtk-3-dev`）、`macos-check` 与 `tooling-and-audit`。
+CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）会自动运行全部 **7 个 job**：`check-and-test`（Windows `--locked`）、`linux-check`（无 `libgtk-3-dev` + 合成打包）、`macos-check`（arm64 + 合成打包）、`android-check`、`ios-check`、`ohos-check` 与 `tooling-and-audit`。
 
 ---
 
@@ -82,8 +84,9 @@ cargo clippy -q --workspace --all-targets -- -D warnings
 cargo test -q --workspace
 cargo check -p wolf-shell --all-targets
 cargo check --target aarch64-apple-ios -p wolf-shell --lib           # 已安装 target 时
+cargo check --target aarch64-unknown-linux-ohos -p wolf-shell --lib  # 已安装 target 时
 WOLF_DATA_ROOT="$PWD/work/Data" ./target/debug/wolf-cli.exe verify   # 基线 PASS 64 / 1 SKIP
-python tools/package_tui.py --profile release --dry-run              # 演练 windows+android+ios
+python tools/package_tui.py --profile release-six --dry-run          # 演练六端宏（或 --profile release --dry-run）
 python tools/release_audit.py --repo-scan                            # leaks=0
 python -m unittest discover -s tools -p "test_*.py"
 python -m unittest discover -s tools/package -p "test_*.py"
@@ -107,7 +110,7 @@ python -m unittest discover -s tools/package -p "test_*.py"
 1. **写作用域隔离**：在并行开发或多模块重构时，各任务涉及的文件范围需明确界定，避免修改冲突。
 2. **`unsafe` 与依赖边界**：
    - `wolf-render`、`wolf-save`、`wolf-audio` 保持 `#![forbid(unsafe_code)]`；`wolf-shell` 保持 `#![deny(unsafe_code)]`。
-   - 桌面专用依赖（`rfd`、`gilrs`）严禁泄漏到 Android / iOS 目标。
+   - 桌面专用依赖（`rfd`、`gilrs`）严禁泄漏到 Android / iOS / OHOS 目标。
 3. **数据与敏感文件保护**：
    - 绝对不要提交原始受限游戏解包资产（`work/Data/`）、`*.wolf` 或签名凭据（`*.keystore`/`*.jks`/`*.p12`/`*.mobileprovision`）。
    - 构建生成物、`.xcodeproj`、临时分析探针与私有截图切勿提交至版本库。

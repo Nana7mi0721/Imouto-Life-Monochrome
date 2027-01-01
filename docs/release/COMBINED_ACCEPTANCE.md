@@ -1,8 +1,8 @@
 # M12–M17 统一候选与验收准备
 
-> **本轮 0.2.0 更新（2026-12-31）**　本轮先交付 Windows x64 ZIP 与 NSIS、Android arm64-v8a 正式签名 Release APK、iOS arm64 full IPA 三端候选。Linux x86_64（AppImage 与 `tar.gz`）因本机 Docker Desktop 暂不可用而暂缓，后续用同一 `release-four` 入口补齐。三端真实候选已从 `2d68ffe01c6b7e9a5327ab44a2173b9e3b93ed0b` 构建并通过 `release --verify-only` 与 Windows 隔离离屏基准，设备验收尚未完成，发布闸门尚未获得授权。
+> **最新状态口径（`0.2.0` 开发主干）**　最新已发布的 GitHub Release 仍为 `v0.1.5`；当前 `master` 为 `0.2.0` 开发主干。六端（含 HarmonyOS NEXT）打包入口已整合至 `tools/package_tui.py`（`--profile release-six`，支持 `--platforms` 与 `--reuse-latest`），包括 `linux-shell-build.yml` + 本地 `linux-packager` 极简 Docker、`macos-shell-build.yml` + 本地离线 `.app.zip`，以及 `release_audit.py --platform ohos-shell` / `artifact_verify.verify_ohos_hap`。下文 2026-12-31 三端表格保留为历史实测证据，设备验收与发布闸门均未完成，**未获用户当轮明示授权前不得发布 `v0.2.0`**。
 >
-> Windows 上三端使用 `release`；四端入口 `release-four` 保留，它先严格复验本地同源 Linux，再执行三端 `release`，最后严格复验四端。Linux 审计可由 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查。工具只读审计，不下载，也不启动 Linux 构建。交互主菜单按 `5` 进入四端，回车进入三端。
+> Windows 上六端使用 `release-six`（主菜单回车或 `1`）；三端使用 `release`；四端入口 `release-four` 保留用于原生 Linux 审计。Linux 可通过 `IMOUTO_LINUX_AUDIT_IMAGE` 指定本机预先准备的镜像，执行断网只读 `unsquashfs` 检查；CI + Docker 路径使用 `linux-shell-build.yml` + `tools/package/linux-packager/`。交互主菜单按 `5` 进入高级菜单。
 
 > **RC2 后更新**：下文是 `714e4d129881c0d68af1b34b77d37eeab5200624` 的构建记录和操作顺序。该提交六项 CI 和三端候选复验已通过，实机验收仍未完成。RC2 不包含后续 [F4 修复](../frontend/GODOT_015_PARITY.md)。勿复用 RC2 版本号覆盖存量包；下一批需用新版本和同一新提交，补测 F4、F11、Alt+Enter 交替操作以及完整输入与存档恢复流程。
 
