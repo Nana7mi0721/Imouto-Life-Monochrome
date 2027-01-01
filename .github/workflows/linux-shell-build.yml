@@ -1,0 +1,149 @@
+name: linux-shell-build
+run-name: linux-shell-build ${{ inputs.request_id || 'manual' }} ${{ inputs.version || 'workspace' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Candidate package version (blank = Cargo.toml workspace version)"
+        required: false
+        default: ""
+        type: string
+      request_id:
+        description: "Optional caller request id shown in the run title"
+        required: false
+        default: "manual"
+        type: string
+      expected_sha:
+        description: "Optional full 40-hex Git SHA check (blank = current ref HEAD)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WOLF_DATA_ROOT: ${{ github.workspace }}/work/out/no-data-for-tests
+  WOLF_GAME_DIR: ${{ github.workspace }}/work/out/no-such-game
+
+jobs:
+  build:
+    name: Build Linux x86_64 wolf-shell (release-dist, GTK-free)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Linux audio, input and ELF inspection tools (no libgtk-3-dev)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev pkg-config binutils
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies and Linux target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            work/out/linux-target/
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-release-dist-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-linux-release-dist-
+
+      - name: Verify native x86_64 toolchain and host glibc
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          ldd --version | head -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Require xdg-portal without GTK
+        run: |
+          set -euo pipefail
+          deps="$(cargo tree --locked --color never -p wolf-shell --target x86_64-unknown-linux-gnu --prefix none -e features)"
+          grep -Fx 'rfd feature "xdg-portal"' <<< "$deps"
+          test "$(grep -Ec '^(gtk|gdk)(3|4)?(-sys)? ' <<< "$deps")" -eq 0
+
+      - name: Resolve candidate identity
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SHA: ${{ inputs.expected_sha }}
+          INPUT_REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          set -euo pipefail
+          REQUEST_ID="${INPUT_REQUEST_ID:-manual}"
+          [[ "$REQUEST_ID" =~ ^[0-9A-Za-z_-]{1,64}$ ]]
+          SHA="$(git rev-parse --verify HEAD)"
+          test "$SHA" = "$GITHUB_SHA"
+          if [[ -n "$INPUT_SHA" ]]; then
+            [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$SHA" = "$INPUT_SHA"
+          fi
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          section = text.partition("[workspace.package]")[2].partition("\n[")[0]
+          match = re.search(r"^version\s*=\s*\"([^\"]+)\"", section, re.M)
+          assert match, "missing workspace version"
+          print(match.group(1))
+          ')"
+          fi
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}(-rc[1-9][0-9]{0,4})?$ ]]
+          BUILD_ID="imouto/$SHA/$VERSION/"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "IMOUTO_BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "Linux candidate $BUILD_ID (request $REQUEST_ID, run $GITHUB_RUN_ID)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch Cargo dependencies for offline release-dist build
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+
+      - name: Build wolf-shell release-dist binary
+        run: bash tools/build-shell-linux.sh --version "${{ steps.meta.outputs.version }}"
+
+      - name: Write checksums and summary
+        run: |
+          set -euo pipefail
+          out_dir="work/out/linux-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}"
+          test -x "$out_dir/wolf-shell"
+          test -f "$out_dir/build.json"
+          (cd "$out_dir" && sha256sum wolf-shell build.json > SHA256SUMS.txt)
+          cat "$out_dir/build.json" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out_dir/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux wolf-shell binary artifact (no game data)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ImoutoLife-${{ steps.meta.outputs.version }}-shell-linux-x86_64-bin
+          path: |
+            work/out/linux-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/wolf-shell
+            work/out/linux-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/build.json
+            work/out/linux-shell/${{ steps.meta.outputs.sha }}/${{ steps.meta.outputs.version }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
